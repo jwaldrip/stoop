@@ -1,0 +1,1035 @@
+//! The guard owns mount locks and remains the command's parent until teardown.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, OsStr, OsString};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::{marker, read_message, write_message, Finished, Report, Request, CONTROL_TIMEOUT};
+
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_MS: i32 = 50;
+
+#[derive(Clone, Debug)]
+struct MountInfo {
+    id: u64,
+    parent: u64,
+    path: PathBuf,
+    filesystem: Vec<u8>,
+    source: Vec<u8>,
+    uid: Option<u32>,
+}
+
+fn decode_mount_field(field: &[u8]) -> io::Result<Vec<u8>> {
+    let mut result = Vec::with_capacity(field.len());
+    let mut index = 0;
+    while index < field.len() {
+        if field[index] != b'\\' {
+            result.push(field[index]);
+            index += 1;
+            continue;
+        }
+        if index + 3 >= field.len()
+            || !field[index + 1..index + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid mountinfo escape",
+            ));
+        }
+        let value = ((field[index + 1] - b'0') as u16) * 64
+            + ((field[index + 2] - b'0') as u16) * 8
+            + (field[index + 3] - b'0') as u16;
+        if value > u8::MAX as u16 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mountinfo escape out of range",
+            ));
+        }
+        result.push(value as u8);
+        index += 4;
+    }
+    Ok(result)
+}
+
+fn number<T: std::str::FromStr>(bytes: &[u8]) -> io::Result<T> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid mountinfo number"))
+}
+
+fn parse_mountinfo(input: &[u8]) -> io::Result<Vec<MountInfo>> {
+    let mut result = Vec::new();
+    for line in input.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
+        let fields: Vec<_> = line.split(|b| *b == b' ').collect();
+        let separator = fields
+            .iter()
+            .position(|field| *field == b"-")
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "missing mountinfo separator")
+            })?;
+        if separator < 6 || fields.len() < separator + 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short mountinfo record",
+            ));
+        }
+        let uid = fields[separator + 3]
+            .split(|b| *b == b',')
+            .find_map(|option| option.strip_prefix(b"user_id="))
+            .map(number)
+            .transpose()?;
+        result.push(MountInfo {
+            id: number(fields[0])?,
+            parent: number(fields[1])?,
+            path: PathBuf::from(OsString::from_vec(decode_mount_field(fields[4])?)),
+            filesystem: decode_mount_field(fields[separator + 1])?,
+            source: decode_mount_field(fields[separator + 2])?,
+            uid,
+        });
+    }
+    Ok(result)
+}
+
+fn mountinfo() -> io::Result<Vec<MountInfo>> {
+    parse_mountinfo(&fs::read("/proc/self/mountinfo")?)
+}
+
+fn owned_mount(entry: &MountInfo, uid: u32) -> bool {
+    entry.filesystem == b"fuse.stoop" && entry.source == b"stoop" && entry.uid == Some(uid)
+}
+
+fn topmost(entries: &[MountInfo], id: u64, path: &Path, uid: u32) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.id == id && entry.path == path && owned_mount(entry, uid))
+        && !entries
+            .iter()
+            .any(|entry| entry.parent == id && entry.path == path)
+}
+
+fn mount_present(entries: &[MountInfo], id: u64) -> bool {
+    entries.iter().any(|entry| entry.id == id)
+}
+
+fn lock_directory() -> io::Result<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    let path = PathBuf::from(format!("/tmp/stoop-fuse-locks-{uid}"));
+    match fs::DirBuilder::new().mode(0o700).create(&path) {
+        Ok(()) => (),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe FUSE lock directory",
+        ));
+    }
+    Ok(path)
+}
+
+fn lock_at(directory: &Path, root: &Path) -> io::Result<File> {
+    let name = blake3::hash(root.as_os_str().as_bytes())
+        .to_hex()
+        .to_string();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(directory.join(name))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != unsafe { libc::getuid() } || metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe FUSE root lock",
+        ));
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+fn root_locks(roots: &[PathBuf]) -> io::Result<Vec<File>> {
+    let directory = lock_directory()?;
+    let mut order: Vec<_> = roots.iter().collect();
+    order.sort();
+    if order.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "duplicate FUSE root",
+        ));
+    }
+    order
+        .into_iter()
+        .map(|root| lock_at(&directory, root))
+        .collect()
+}
+
+fn owner_state(control: &UnixStream, cancel: bool) -> io::Result<()> {
+    let mut byte = 0u8;
+    let result = unsafe {
+        libc::recv(
+            control.as_raw_fd(),
+            (&mut byte as *mut u8).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if result == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "FUSE owner disconnected",
+        ));
+    }
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+        ) {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    if cancel && byte == b'X' {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "FUSE setup cancelled",
+        ));
+    }
+    Ok(())
+}
+
+fn poll_fd(fd: RawFd, timeout: i32) -> io::Result<i16> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN | libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
+        if rc >= 0 {
+            return Ok(pfd.revents);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn wait_child(child: &mut Child, timeout: Duration) -> io::Result<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FUSE helper did not exit",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS as u64));
+    }
+}
+
+fn stop_helper(child: &mut Child) -> io::Result<()> {
+    if child.try_wait()?.is_none() {
+        match child.kill() {
+            Ok(()) => (),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => (),
+            Err(error) => return Err(error),
+        }
+    }
+    wait_child(child, CLEANUP_TIMEOUT).map(|_| ())
+}
+
+fn unmount(id: u64, root: &Path, uid: u32) -> io::Result<()> {
+    let entries = mountinfo()?;
+    if !topmost(&entries, id, root, uid) {
+        return Err(io::Error::other("FUSE mount changed or is covered"));
+    }
+    let mut child = Command::new("fusermount3")
+        .args(["-u", "-z", "--"])
+        .arg(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let status = match wait_child(&mut child, CLEANUP_TIMEOUT) {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = stop_helper(&mut child);
+            return Err(error);
+        }
+    };
+    if !status.success() {
+        return Err(io::Error::other("fusermount3 could not unmount FUSE root"));
+    }
+    if mount_present(&mountinfo()?, id) {
+        return Err(io::Error::other("FUSE mount still present after unmount"));
+    }
+    Ok(())
+}
+
+// Probe in a child so an unresponsive live FUSE connection cannot hang startup.
+fn stat_errno(root: &Path) -> io::Result<Option<i32>> {
+    let path = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in FUSE root"))?;
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        let code = if unsafe { libc::stat(path.as_ptr(), &mut stat) } == 0 {
+            0
+        } else {
+            unsafe { *libc::__errno_location() }.clamp(1, 255)
+        };
+        unsafe { libc::_exit(code) }
+    }
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    loop {
+        let mut status = 0;
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            if !libc::WIFEXITED(status) {
+                return Err(io::Error::other("FUSE stat probe terminated"));
+            }
+            let code = libc::WEXITSTATUS(status);
+            return Ok(if code == 0 { None } else { Some(code) });
+        }
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if Instant::now() >= deadline {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FUSE stat probe did not exit",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS as u64));
+    }
+}
+
+fn stale_at(root: &Path, uid: u32) -> io::Result<()> {
+    let entries = mountinfo()?;
+    let candidates: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry.path == root && owned_mount(entry, uid))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    if candidates.len() != 1 || !topmost(&entries, candidates[0].id, root, uid) {
+        return Err(io::Error::other(
+            "existing FUSE mount is covered or ambiguous",
+        ));
+    }
+    if stat_errno(root)? != Some(libc::ENOTCONN) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "existing FUSE mount is connected",
+        ));
+    }
+    unmount(candidates[0].id, root, uid)
+}
+
+pub(super) fn cleanup_stale() -> io::Result<()> {
+    let uid = unsafe { libc::getuid() };
+    let directory = lock_directory()?;
+    let entries = mountinfo()?;
+    let mut paths: Vec<_> = entries
+        .iter()
+        .filter(|entry| owned_mount(entry, uid))
+        .map(|entry| entry.path.clone())
+        .collect();
+    paths.sort();
+    paths.dedup();
+    for root in paths {
+        let _lock = match lock_at(&directory, &root) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(error),
+        };
+        let current = mountinfo()?;
+        let candidates: Vec<_> = current
+            .iter()
+            .filter(|entry| entry.path == root && owned_mount(entry, uid))
+            .collect();
+        if candidates.len() != 1 || !topmost(&current, candidates[0].id, &root, uid) {
+            continue;
+        }
+        if stat_errno(&root)? == Some(libc::ENOTCONN) {
+            unmount(candidates[0].id, &root, uid)?;
+        }
+    }
+    Ok(())
+}
+
+struct Mounted {
+    id: u64,
+    root: PathBuf,
+    comm: UnixStream,
+    helper: Child,
+}
+
+fn new_mount(
+    entries: &[MountInfo],
+    before: &HashSet<u64>,
+    root: &Path,
+    uid: u32,
+) -> io::Result<Option<u64>> {
+    let found: Vec<_> = entries
+        .iter()
+        .filter(|entry| {
+            entry.path == root && !before.contains(&entry.id) && owned_mount(entry, uid)
+        })
+        .collect();
+    match found.as_slice() {
+        [] => Ok(None),
+        [entry] if topmost(entries, entry.id, root, uid) => Ok(Some(entry.id)),
+        _ => Err(io::Error::other("new FUSE mount is covered or ambiguous")),
+    }
+}
+
+fn spawn_mount(root: &Path) -> io::Result<(Child, UnixStream)> {
+    let (comm, child_comm) = UnixStream::pair()?;
+    let fd = child_comm.as_raw_fd();
+    let mut command = Command::new("fusermount3");
+    command
+        .args([
+            "-o",
+            "fsname=stoop,subtype=stoop,default_permissions,auto_unmount",
+            "--",
+        ])
+        .arg(root)
+        .env("_FUSE_COMMFD", fd.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command.spawn()?;
+    drop(child_comm);
+    Ok((child, comm))
+}
+
+fn receive_mount_fd(
+    control: &UnixStream,
+    child: &mut Child,
+    comm: &UnixStream,
+) -> io::Result<OwnedFd> {
+    let deadline = Instant::now() + MOUNT_TIMEOUT;
+    loop {
+        owner_state(control, true)?;
+        let events = poll_fd(comm.as_raw_fd(), POLL_MS)?;
+        if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            return super::super::fdpass::receive_fusermount_fd(comm);
+        }
+        if child.try_wait()?.is_some() {
+            return Err(io::Error::other(
+                "fusermount3 exited before sending its descriptor",
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "fusermount3 did not send its descriptor",
+            ));
+        }
+    }
+}
+
+fn mount_one(
+    control: &mut UnixStream,
+    root: &Path,
+    mounts: &mut Vec<Mounted>,
+    uid: u32,
+    uncertain: &mut bool,
+) -> io::Result<()> {
+    owner_state(control, true)?;
+    stale_at(root, uid)?;
+    let before: HashSet<_> = mountinfo()?.into_iter().map(|entry| entry.id).collect();
+    let (mut helper, comm) = spawn_mount(root)?;
+    let received = receive_mount_fd(control, &mut helper, &comm);
+    if received.is_err() {
+        if stop_helper(&mut helper).is_err() {
+            *uncertain = true;
+        }
+    }
+    let candidate = match mountinfo().and_then(|entries| new_mount(&entries, &before, root, uid)) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            *uncertain = true;
+            let _ = stop_helper(&mut helper);
+            return Err(error);
+        }
+    };
+    if let Some(id) = candidate {
+        mounts.push(Mounted {
+            id,
+            root: root.to_path_buf(),
+            comm,
+            helper,
+        });
+    } else {
+        if received.is_ok() {
+            *uncertain = true;
+        }
+        let _ = stop_helper(&mut helper);
+        return received.and_then(|_| {
+            Err(io::Error::other(
+                "fusermount3 sent a descriptor without a mount",
+            ))
+        });
+    }
+    let fd = received?;
+    if mounts.last_mut().unwrap().helper.try_wait()?.is_some() {
+        return Err(io::Error::other("fusermount3 auto-unmount helper exited"));
+    }
+    owner_state(control, true)?;
+    control.write_all(b"M")?;
+    super::super::fdpass::send_fd(control, fd.as_raw_fd())?;
+    Ok(())
+}
+
+fn teardown(mounts: &mut Vec<Mounted>, uid: u32) -> io::Result<()> {
+    let mut error = None;
+    while let Some(mut mount) = mounts.pop() {
+        let result = unmount(mount.id, &mount.root, uid);
+        if let Err(e) = result {
+            error.get_or_insert(e);
+        }
+        // Stop the auto-unmounter before closing its socket, including if a foreign
+        // mount now covers ours. It must not unmount a replacement by pathname.
+        if let Err(e) = stop_helper(&mut mount.helper) {
+            error.get_or_insert(e);
+        }
+        drop(mount.comm);
+        match mountinfo() {
+            Ok(entries) if !mount_present(&entries, mount.id) => (),
+            Ok(_) => {
+                error.get_or_insert_with(|| io::Error::other("FUSE mount remains after teardown"));
+            }
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    error.map_or(Ok(()), Err)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Process {
+    pid: i32,
+    parent: i32,
+    start: u64,
+    state: u8,
+}
+
+fn process(pid: i32) -> io::Result<Process> {
+    let data = fs::read(format!("/proc/{pid}/stat"))?;
+    let end = data
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid process stat"))?;
+    let fields: Vec<_> = data[end + 1..]
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .collect();
+    if fields.len() < 20 || fields[0].len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "short process stat",
+        ));
+    }
+    Ok(Process {
+        pid,
+        state: fields[0][0],
+        parent: number(fields[1])?,
+        start: number(fields[19])?,
+    })
+}
+
+fn processes() -> io::Result<HashMap<i32, Process>> {
+    let mut result = HashMap::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        match process(pid) {
+            Ok(p) => {
+                result.insert(pid, p);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                ()
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(result)
+}
+
+fn descendants(
+    all: &HashMap<i32, Process>,
+    guard: i32,
+    helpers: &HashSet<(i32, u64)>,
+) -> Vec<Process> {
+    let mut included = HashSet::from([guard]);
+    let mut excluded: HashSet<i32> = helpers
+        .iter()
+        .filter_map(|(pid, start)| {
+            all.get(pid)
+                .filter(|process| process.start == *start)
+                .map(|_| *pid)
+        })
+        .collect();
+    loop {
+        let previous = (included.len(), excluded.len());
+        for p in all.values() {
+            if excluded.contains(&p.parent) {
+                excluded.insert(p.pid);
+            } else if included.contains(&p.parent) && !excluded.contains(&p.pid) {
+                included.insert(p.pid);
+            }
+        }
+        if previous == (included.len(), excluded.len()) {
+            break;
+        }
+    }
+    included.remove(&guard);
+    included
+        .into_iter()
+        .filter_map(|pid| all.get(&pid).copied())
+        .collect()
+}
+
+fn kill_process(p: Process) -> io::Result<()> {
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, p.pid, 0) as i32 };
+    if raw < 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    match process(p.pid) {
+        Ok(current) if current.start == p.start => (),
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn kill_descendants(helpers: &HashSet<(i32, u64)>) -> io::Result<()> {
+    let guard = std::process::id() as i32;
+    let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    loop {
+        let all = processes()?;
+        let children = descendants(&all, guard, helpers);
+        if children.is_empty() {
+            return Ok(());
+        }
+        for child in children {
+            if child.state != b'Z' {
+                kill_process(child)?;
+            }
+            if child.parent == guard {
+                let mut status = 0;
+                let _ = unsafe { libc::waitpid(child.pid, &mut status, libc::WNOHANG) };
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "command descendants did not exit",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(POLL_MS as u64));
+    }
+}
+
+fn command(req: &Request) -> io::Result<Command> {
+    if req.argv.is_empty()
+        || req.roots.is_empty()
+        || req.cwd.first() != Some(&b'/')
+        || req.roots.iter().any(|root| root.first() != Some(&b'/'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid FUSE guard request",
+        ));
+    }
+    let mut cmd = Command::new(OsString::from_vec(req.argv[0].clone()));
+    for arg in &req.argv[1..] {
+        cmd.arg(OsString::from_vec(arg.clone()));
+    }
+    cmd.env_clear();
+    for (key, value) in &req.env {
+        cmd.env(
+            OsString::from_vec(key.clone()),
+            OsString::from_vec(value.clone()),
+        );
+    }
+    cmd.current_dir(OsString::from_vec(req.cwd.clone()));
+    if req.stdin_null {
+        cmd.stdin(Stdio::null());
+    }
+    if req.stdout_null {
+        cmd.stdout(Stdio::null());
+    }
+    if req.stderr_null {
+        cmd.stderr(Stdio::null());
+    }
+    Ok(cmd)
+}
+
+fn owner_ack(control: &mut UnixStream, expected: u8) -> io::Result<()> {
+    let deadline = Instant::now() + CONTROL_TIMEOUT;
+    loop {
+        owner_state(control, false)?;
+        if poll_fd(control.as_raw_fd(), POLL_MS)? & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)
+            != 0
+        {
+            let found = marker(control)?;
+            return if found == expected {
+                Ok(())
+            } else {
+                Err(io::Error::other("invalid FUSE guard acknowledgement"))
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "FUSE owner did not acknowledge",
+            ));
+        }
+    }
+}
+
+fn run_command(
+    control: &UnixStream,
+    req: &Request,
+    mounts: &mut [Mounted],
+) -> (Option<i32>, Option<String>, bool) {
+    let mut cmd = match command(req) {
+        Ok(cmd) => cmd,
+        Err(error) => return (None, Some(error.to_string()), false),
+    };
+    let before = match processes() {
+        Ok(p) => p,
+        Err(error) => return (None, Some(error.to_string()), false),
+    };
+    let guard = std::process::id() as i32;
+    let helpers: HashSet<_> = before
+        .values()
+        .filter(|p| p.parent == guard)
+        .map(|p| (p.pid, p.start))
+        .collect();
+    let mut pipe = [0; 2];
+    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+        return (None, Some(io::Error::last_os_error().to_string()), false);
+    }
+    let read_end = unsafe { OwnedFd::from_raw_fd(pipe[0]) };
+    let write_end = unsafe { OwnedFd::from_raw_fd(pipe[1]) };
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return (None, Some(io::Error::last_os_error().to_string()), false);
+    }
+    if pid == 0 {
+        drop(read_end);
+        if unsafe { libc::setpgid(0, 0) } != 0 {
+            let errno = unsafe { *libc::__errno_location() };
+            unsafe {
+                libc::write(
+                    write_end.as_raw_fd(),
+                    (&errno as *const i32).cast(),
+                    std::mem::size_of::<i32>(),
+                );
+                libc::_exit(127)
+            }
+        }
+        let error = cmd.exec();
+        let errno = error.raw_os_error().unwrap_or(libc::EIO);
+        unsafe {
+            libc::write(
+                write_end.as_raw_fd(),
+                (&errno as *const i32).cast(),
+                std::mem::size_of::<i32>(),
+            );
+            libc::_exit(127)
+        }
+    }
+    drop(write_end);
+    let mut status = None;
+    let mut error = None;
+    let mut abandoned = false;
+    let mut exec_error = [0u8; std::mem::size_of::<i32>()];
+    loop {
+        let n = unsafe {
+            libc::read(
+                read_end.as_raw_fd(),
+                exec_error.as_mut_ptr().cast(),
+                exec_error.len(),
+            )
+        };
+        if n == exec_error.len() as isize {
+            error = Some(io::Error::from_raw_os_error(i32::from_ne_bytes(exec_error)).to_string());
+        }
+        if owner_state(control, false).is_err() {
+            abandoned = true;
+            break;
+        }
+        let mut raw = 0;
+        let rc = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
+        if rc == pid {
+            status = Some(raw);
+            break;
+        }
+        if rc < 0 {
+            error = Some(io::Error::last_os_error().to_string());
+            break;
+        }
+        for mount in mounts.iter_mut() {
+            match mount.helper.try_wait() {
+                Ok(None) => (),
+                Ok(Some(_)) => {
+                    error = Some("fusermount3 auto-unmount helper exited".into());
+                    break;
+                }
+                Err(e) => {
+                    error = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        if error.is_some() {
+            break;
+        }
+        let _ = poll_fd(control.as_raw_fd(), POLL_MS);
+    }
+    #[cfg(feature = "fault-injection")]
+    let skip_orphan_kill = abandoned
+        && std::env::var_os("STOOP_TEST_FUSE_NO_GUARD").as_deref() == Some(OsStr::new("1"));
+    #[cfg(not(feature = "fault-injection"))]
+    let skip_orphan_kill = false;
+    if !skip_orphan_kill {
+        if let Err(e) = kill_descendants(&helpers) {
+            error = Some(e.to_string());
+        }
+        if status.is_none() {
+            let mut raw = 0;
+            let rc = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
+            if rc == pid {
+                status = Some(raw);
+            }
+        }
+    }
+    (status, error, abandoned)
+}
+
+fn guard(mut control: UnixStream) -> i32 {
+    let mut mounts = Vec::new();
+    let mut uncertain = false;
+    let mut started = false;
+    let mut status = None;
+    let mut owner_gone = false;
+    let uid = unsafe { libc::getuid() };
+    let mut locks = Vec::new();
+    let result: io::Result<()> = (|| {
+        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        control.set_read_timeout(Some(CONTROL_TIMEOUT))?;
+        control.set_write_timeout(Some(CONTROL_TIMEOUT))?;
+        let req: Request = read_message(&mut control)?;
+        let _ = command(&req)?;
+        let roots: Vec<_> = req
+            .roots
+            .iter()
+            .map(|root| PathBuf::from(OsString::from_vec(root.clone())))
+            .collect();
+        locks = root_locks(&roots)?;
+        for root in &roots {
+            mount_one(&mut control, root, &mut mounts, uid, &mut uncertain)?;
+        }
+        control.write_all(b"G")?;
+        owner_ack(&mut control, b'R')?;
+        owner_state(&control, false)?;
+        started = true;
+        let (raw, command_error, abandoned) = run_command(&control, &req, &mut mounts);
+        status = raw;
+        owner_gone = abandoned;
+        if abandoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "FUSE owner disconnected",
+            ));
+        }
+        control.write_all(b"T")?;
+        write_message(
+            &mut control,
+            &Finished {
+                status,
+                error: command_error,
+            },
+        )?;
+        owner_ack(&mut control, b'D')?;
+        Ok(())
+    })();
+    let cleanup = teardown(&mut mounts, uid);
+    drop(locks);
+    let teardown_failed = uncertain || cleanup.is_err();
+    match (result, cleanup) {
+        (Ok(()), Ok(())) if !uncertain => {
+            if control.write_all(b"C").is_ok() {
+                0
+            } else {
+                1
+            }
+        }
+        (result, cleanup) => {
+            let message = result
+                .err()
+                .or_else(|| cleanup.err())
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "FUSE mount state is uncertain".into());
+            if !owner_gone {
+                let report = Report {
+                    message,
+                    child_started: started,
+                    teardown_failed,
+                    status,
+                };
+                let _ = control
+                    .write_all(b"E")
+                    .and_then(|_| write_message(&mut control, &report));
+            }
+            1
+        }
+    }
+}
+
+pub(super) fn main() -> i32 {
+    let Some(fd) = std::env::args_os()
+        .nth(2)
+        .and_then(|arg| arg.to_str().and_then(|s| s.parse::<i32>().ok()))
+    else {
+        return 1;
+    };
+    if fd < 0 {
+        return 1;
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return 1;
+    }
+    let control = unsafe { UnixStream::from_raw_fd(fd) };
+    guard(control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_decodes_paths_and_ownership() {
+        let entries = parse_mountinfo(b"21 8 0:9 / /tmp/with\\040space\\134name rw,nosuid - fuse.stoop stoop rw,user_id=1000,group_id=1000\n").unwrap();
+        assert_eq!(
+            entries[0].path.as_os_str().as_bytes(),
+            b"/tmp/with space\\name"
+        );
+        assert!(owned_mount(&entries[0], 1000));
+        assert!(!owned_mount(&entries[0], 1001));
+        assert!(decode_mount_field(b"bad\\09x").is_err());
+    }
+
+    #[test]
+    fn covered_or_replaced_mount_cannot_be_unmounted() {
+        let root = Path::new("/mnt/root");
+        let one = b"21 8 0:9 / /mnt/root rw - fuse.stoop stoop rw,user_id=1000\n";
+        let covered = b"21 8 0:9 / /mnt/root rw - fuse.stoop stoop rw,user_id=1000\n22 21 0:10 / /mnt/root rw - tmpfs foreign rw\n";
+        assert!(topmost(&parse_mountinfo(one).unwrap(), 21, root, 1000));
+        assert!(!topmost(&parse_mountinfo(covered).unwrap(), 21, root, 1000));
+        assert!(!topmost(&parse_mountinfo(one).unwrap(), 22, root, 1000));
+        assert!(!topmost(&parse_mountinfo(one).unwrap(), 21, root, 1001));
+    }
+
+    #[test]
+    fn root_lock_is_exclusive_and_released_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "stoop-fuse-lock-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&base).unwrap();
+        let root = Path::new("/tmp/a root");
+        let first = lock_at(&base, root).unwrap();
+        assert_eq!(
+            lock_at(&base, root).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(first);
+        let second = lock_at(&base, root).unwrap();
+        drop(second);
+        fs::remove_dir_all(&base).unwrap();
+    }
+}
