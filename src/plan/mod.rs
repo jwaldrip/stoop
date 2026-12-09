@@ -804,7 +804,6 @@ mod tests {
                 arch: "x86_64".into(),
                 tracer: "ptrace-seccomp".into(),
                 version: crate::trace::version::TRACER_VERSION,
-                contract: None,
             }),
             env: BTreeMap::new(),
             inputs: vec![input::Input {
@@ -829,7 +828,6 @@ mod tests {
             removed: vec![],
             ignore: Some(crate::ignore::Ignore::new(&[], None, &[]).patterns()),
             allow_network: Some(false),
-            view: None,
             priors: Some(vec![]),
             unplannable: vec![],
             probes: BTreeMap::new(),

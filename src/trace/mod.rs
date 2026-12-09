@@ -74,9 +74,6 @@ pub struct Provenance {
     pub arch: String,
     pub tracer: String,
     pub version: u32,
-    /// Overlay contract 2 leaves network traffic, time and randomness untracked.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub contract: Option<u32>,
 }
 
 impl Provenance {
@@ -87,32 +84,6 @@ impl Provenance {
             arch: std::env::consts::ARCH.into(),
             tracer,
             version,
-            contract: None,
-        }
-    }
-    /// The observe-only overlay records access through its selected roots.
-    pub fn overlay() -> Self {
-        Self {
-            os: std::env::consts::OS.into(),
-            arch: std::env::consts::ARCH.into(),
-            tracer: if cfg!(windows) {
-                "overlay-smb"
-            } else {
-                "overlay-nfs"
-            }
-            .into(),
-            version: version::OVERLAY_VERSION,
-            contract: Some(2),
-        }
-    }
-    #[cfg(target_os = "macos")]
-    pub fn dtrace() -> Self {
-        Self {
-            os: std::env::consts::OS.into(),
-            arch: std::env::consts::ARCH.into(),
-            tracer: macos::tracer_name(),
-            version: macos::TRACER_VERSION,
-            contract: None,
         }
     }
 
@@ -122,7 +93,6 @@ impl Provenance {
             && self.os == std::env::consts::OS
             && self.arch == std::env::consts::ARCH
             && self.tracer == tracer
-            && self.contract.is_none()
             && self.version == version
     }
 }
@@ -245,12 +215,6 @@ pub struct Trace {
     /// First getdents observations.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub listings: HashMap<PathBuf, identity::ListSeen>,
-    /// Paths hidden from an overlay directory listing, in host filesystem coordinates.
-    pub(crate) overlay_hidden: HashSet<PathBuf>,
-    /// Hash of the active overlay view, absent for syscall observers.
-    pub(crate) overlay_view: Option<String>,
-    /// Canonical export roots used to scope runtime-hook evidence.
-    pub(crate) overlay_roots: Vec<PathBuf>,
     /// Paths and inodes that the run may have modified.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub footprint: identity::Footprint,
@@ -397,7 +361,6 @@ mod tests {
             arch: "x86_64".into(),
             tracer: TRACER.into(),
             version: TRACER_VERSION,
-            contract: None,
         };
         assert!(!linux.is_current());
         assert!(!Provenance::current().is_current());

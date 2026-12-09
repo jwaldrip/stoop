@@ -8,7 +8,7 @@ Confinement is dropped on every OS. Where the spec below describes it, read as f
 - Observed roots: the checkout, plus tool-cache roots taken from PATH (`~/.cargo`, `~/.npm`, `$RUNNER_TOOL_CACHE`), plus any `--root PATH`. Everything else is untracked.
 - Linux: no `pivot_root` and no minimal `/dev`. The launcher unshares a mount namespace and a PID namespace. Neither restricts what the command may read: they exist only so teardown is unconditional, because when the namespace's init dies the kernel kills every descendant (setsid and daemonized children included) and destroys the private NFS mounts. It mounts the NFS export over the checkout path (and the other roots) before running the command as the caller's uid, with a fresh procfs inside the private mount namespace.
 - macOS: no Seatbelt profile and no `sandbox_init`. Mount over the observed roots, with the watchdog below.
-- Windows: no confinement gate. The command runs from a mapped SMB drive, with its working directory translated to the same relative location in that drive. The original checkout stays in place. Arguments and environment variables are unchanged, so absolute paths they contain can still refer to the unobserved host checkout. Tools that embed their working directory see the drive-letter path. The path mode is part of the proof's view hash.
+- Windows: no confinement gate. Section 6's decision D1 and slice S9's canary-escape tests are removed; Windows is the same kind of observer as the others. D2 (host sockets) is moot: they stay reachable and untracked.
 - Unconditional teardown (section 7), the veto list, the `view` hash, and the `overlay-nfs` / `overlay-smb` observer kinds all stay. `confinement` in the provenance fields is dropped.
 
 Everything else in the spec stands, including write-through (not copy-up), directory-handle host reads, SMB 2.1 with NTLMv2 and HMAC-SHA256 signing, no new crates, and the slice order.
@@ -161,9 +161,10 @@ pub trait Host: Send + Sync {
 - **Claim:** every readable path was recorded, pinned to the OS build, or refused the same way every run.
 - **v1 scope:** command-line toolchains only. xcodebuild and simulator jobs fall back to DTrace.
 
-**Windows drive-letter mode.**
-- The launcher maps each observed root to a drive and runs the command in the corresponding working directory. It does not rename or replace the host checkout.
-- Absolute paths in arguments or the environment still name their original locations; only accesses through the mapped drive are recorded.
+**Windows ships third, behind a gate.**
+- **Path identity:** rename the checkout to a marked sibling and point the original path at the share.
+  - On windows-2025, use CreateBindLink. It is documented, requires admin, supports remote backing paths, and exists only on 24H2 / Server 2025.
+  - On windows-2022, use a directory symlink. Local-to-remote symlink evaluation is on by default.
 - **Teardown support:** the command tree runs in a job object.
 - **Confinement:** no documented mechanism is known to restrict an unmodified toolchain's reads.
   - AppContainer/LPAC needs network capabilities just to reach SMB, and breaks registry, temp and pipe access.
@@ -189,9 +190,9 @@ pub trait Host: Send + Sync {
 
 **Windows:**
 - **The command tree:** kill-on-job-close kills it when stoop dies.
-- **The watchdog:** it runs outside the command's job, waits on stoop's process handle, then cancels the drive mappings. If an enclosing job kills both stoop and the watchdog, the next start repairs the mappings.
+- **The watchdog:** it breaks away from the job, waits on stoop's process handle, then cancels the drive mapping, removes the bind link or symlink, and renames the checkout back.
 - **Next start:** each start repairs anything left over.
-- **Stale mappings:** each mapping is recorded before it is created so the watchdog or next start can remove it.
+- **Stale mappings:** a random 127.x.y.z address per run avoids error 1219 when a stale mapping survives [INFERENCE].
 
 ## 8. Slices
 "Depends on" lists what must land first. S2 and S7 only need S1's signatures, so they start in parallel with S1.
@@ -247,8 +248,8 @@ pub trait Host: Send + Sync {
 - Runs on windows-2022 (build 20348, port 445 with LanmanServer stopped in a setup step) and windows-2025 (build 26100, any port via the transport option).
 - Done when:
   - the conformance script passes on the mapped drive;
-  - the command runs at the corresponding relative path on the mapped drive;
-  - after a kill, the sweep removes the stale mappings;
+  - realpath returns the original checkout path;
+  - after a kill, the sweep restores the checkout;
   - Defender's cost is measured with and without an exclusion;
   - for each confinement candidate, a canary read outside the view is blocked while `cargo` and `node` hello-world builds still pass.
 
