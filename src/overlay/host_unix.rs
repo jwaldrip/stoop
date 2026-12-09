@@ -1424,20 +1424,27 @@ mod host_tests {
     }
 
     #[test]
-    fn later_hard_link_alias_inherits_prior_content_read() {
+    fn hard_link_aliases_record_content_in_both_lookup_orders() {
         let f = Fixture::new();
         std::fs::write(f.0.join("a"), b"shared").unwrap();
         hard_link(f.0.join("a"), f.0.join("b")).unwrap();
-        let host = f.host();
-        let root = host.root(0);
-        let a = host.lookup(root, OsStr::new("a")).unwrap().0;
-        let mut bytes = [0u8; 6];
-        assert_eq!(host.read(a, 0, &mut bytes).unwrap().0, 6);
-        assert_eq!(&bytes, b"shared");
-        assert_eq!(host.lookup(root, OsStr::new("b")).unwrap().0, a);
-        let trace = host.finish();
-        assert!(trace.touched[&f.0.join("a")].content);
-        assert!(trace.touched[&f.0.join("b")].content);
+        for alias_before_read in [false, true] {
+            let host = f.host();
+            let root = host.root(0);
+            let a = host.lookup(root, OsStr::new("a")).unwrap().0;
+            if alias_before_read {
+                assert_eq!(host.lookup(root, OsStr::new("b")).unwrap().0, a);
+            }
+            let mut bytes = [0u8; 6];
+            assert_eq!(host.read(a, 0, &mut bytes).unwrap().0, 6);
+            assert_eq!(&bytes, b"shared");
+            if !alias_before_read {
+                assert_eq!(host.lookup(root, OsStr::new("b")).unwrap().0, a);
+            }
+            let trace = host.finish();
+            assert!(trace.touched[&f.0.join("a")].content);
+            assert!(trace.touched[&f.0.join("b")].content);
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
