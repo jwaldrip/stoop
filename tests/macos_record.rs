@@ -959,6 +959,22 @@ int main(void) {
             "EFAULT\n"
         );
     }
+    let (code, report) = w.diagnostic("raw", script);
+    assert_eq!(code, 0, "{report}");
+    let context = report
+        .lines()
+        .find(|line| line.contains("dtrace raw DFAULT") && line.contains("exec=invalid-pointer"))
+        .unwrap_or_else(|| panic!("invalid pointer fault context missing:\n{report}"));
+    assert!(
+        context.contains("errno=14")
+            && context.contains("address=0x8")
+            && context.contains("saved=0x8"),
+        "{context}"
+    );
+    eprintln!(
+        "invalid pointer fault on {}: {context}",
+        std::env::consts::ARCH
+    );
 }
 
 #[test]

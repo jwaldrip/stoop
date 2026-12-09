@@ -39,6 +39,7 @@
 //! second time.
 
 mod script;
+mod stderr;
 
 use super::{ExitKind, Scope, Touch, Trace};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1913,6 +1914,8 @@ struct StderrSeen {
     lines: usize,
     /// The start of the output, for the reason text.
     first: String,
+    /// Structured candidates for later reconciliation. They are not yet accepted as safe.
+    faults: stderr::Faults,
     /// A read failed, so the rest of the stream is unknown.
     failed: bool,
 }
@@ -1928,6 +1931,7 @@ fn read_stderr(mut reader: impl Read) -> StderrSeen {
             Ok(read) => {
                 seen.bytes += read;
                 seen.lines += chunk[..read].iter().filter(|byte| **byte == b'\n').count();
+                seen.faults.push(&chunk[..read]);
                 if seen.first.len() < 256 {
                     seen.first
                         .push_str(&String::from_utf8_lossy(&chunk[..read]));
@@ -1940,6 +1944,7 @@ fn read_stderr(mut reader: impl Read) -> StderrSeen {
             }
         }
     }
+    seen.faults.finish();
     seen
 }
 
@@ -1948,6 +1953,9 @@ fn read_stderr(mut reader: impl Read) -> StderrSeen {
 fn note_stderr(observer: &mut Observer, seen: &StderrSeen) {
     if seen.bytes > 0 {
         observer.tracer_stderr(seen.lines, &seen.first);
+        if seen.faults.invalid {
+            observer.flag("the tracer's error stream contained an unclassified or incomplete line");
+        }
     }
     if seen.failed {
         observer.push_reason(OUTPUT_LOST);
@@ -3619,6 +3627,21 @@ mod tests {
         let d = o.finish(0);
         assert_eq!(d.losses, 1);
         assert!(reasons(&d).iter().any(|r| r.contains("error stream")));
+    }
+
+    #[test]
+    fn a_classified_error_is_still_a_loss_until_reconciled() {
+        let line = b"dtrace: error on enabled probe ID 114 (ID 969: syscall::open_nocancel:return): invalid address (0x8) in action #1 at DIF offset 12\n";
+        let seen = read_stderr(&line[..]);
+        assert!(!seen.faults.invalid);
+        assert_eq!(seen.faults.faults.len(), 1);
+        let mut observer = recorder();
+        note_stderr(&mut observer, &seen);
+        let d = finished(observer);
+        assert_eq!(d.losses, 1);
+        assert!(reasons(&d)
+            .iter()
+            .any(|reason| reason.contains("error stream")));
     }
 
     #[test]
