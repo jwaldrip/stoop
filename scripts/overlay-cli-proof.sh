@@ -9,7 +9,7 @@ W="$T/work"
 mkdir -p "$W"
 printf 'input-version-one\n' > "$W/in"
 printf 'unused-version-one\n' > "$W/unused"
-printf 'all:\n\tcat in > out\n' > "$W/Makefile"
+printf 'all:\n\t@echo overlay-cli-command-executed\n\tcat in > out\n' > "$W/Makefile"
 sleep 2
 fail=0
 check() { # check <label> <command output file> <expected substring>
@@ -39,9 +39,27 @@ run unread-change-still-skips "skip ci"
 if cp -a "$W" "$T/moved"; then
   W="$T/moved"
   run copied-checkout "skip ci"
+  if grep -qF "overlay-cli-command-executed" "$T/copied-checkout.out"; then
+    echo "FAIL copied checkout ran the command"
+    cat "$T/copied-checkout.out"
+    fail=1
+  else
+    echo "PASS copied checkout skipped the command"
+  fi
   mkdir -p "$T/alternate-tool/bin"
   PATH="$T/alternate-tool/bin:$PATH" RUNNER_TOOL_CACHE="$T/alternate-tool" \
     run changed-tool-root "view changed"
+  if awk '
+    /view changed/ { changed = 1; next }
+    changed && /overlay-cli-command-executed/ { ran = 1 }
+    END { exit !ran }
+  ' "$T/changed-tool-root.out"; then
+    echo "PASS changed tool root ran the command after the view changed"
+  else
+    echo "FAIL changed tool root did not run the command after the view changed"
+    cat "$T/changed-tool-root.out"
+    fail=1
+  fi
   run restored-tool-root "skip ci"
 else
   echo "FAIL could not copy checkout"
