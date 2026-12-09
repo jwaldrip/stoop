@@ -1,0 +1,170 @@
+//! The overlay observer contract.
+//!
+//! `stoop run` can serve the files a command reads from an in-process filesystem and record every
+//! access, instead of tracing the command's system calls. One [`Host`] implementation per OS family
+//! reads and writes the real files and records what the command touched. A protocol server (NFSv3
+//! on Unix, SMB 2.1 on Windows) turns the client's requests into [`Host`] calls and never records
+//! anything itself, so both frontends record identically.
+//!
+//! The filesystem lives only for one stoop command: it starts before the command and stops after
+//! it, on every exit path. There is no persistent daemon and no state outside the run.
+//!
+//! Soundness claim: everything the command read through the observed view was recorded. Reads
+//! outside the observed roots, network traffic, time and randomness are not tracked, by contract.
+//!
+//! This module owns the types every slice shares. Change a signature here only in a change that
+//! updates every implementation.
+#![allow(dead_code)]
+
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+/// A host object, stable for one run and never reused within it. On Unix it stands for a
+/// (device, inode) pair, on Windows for a (volume serial, 128-bit file id) pair; the `Host`
+/// implementation keeps the table that maps it to a directory-relative handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Node(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+    Fifo,
+    Socket,
+    CharDev,
+    BlockDev,
+}
+
+/// Attributes as the host reports them. Times are wall-clock; `mode` carries Unix permission bits
+/// only (Windows implementations derive them the way ovnfs does).
+#[derive(Clone, Debug)]
+pub struct Attr {
+    pub kind: Kind,
+    pub mode: u32,
+    pub nlink: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub used: u64,
+    pub rdev: (u32, u32),
+    pub atime: SystemTime,
+    pub mtime: SystemTime,
+    pub ctime: SystemTime,
+    pub birthtime: Option<SystemTime>,
+    /// The host's own file identity, for a change-detection check at recording time.
+    pub fileid: u64,
+}
+
+/// A change to attributes; absent fields are left alone.
+#[derive(Clone, Debug, Default)]
+pub struct SetAttr {
+    pub mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub size: Option<u64>,
+    pub atime: Option<SystemTime>,
+    pub mtime: Option<SystemTime>,
+}
+
+/// What `create` makes. Device nodes are refused.
+#[derive(Clone, Debug)]
+pub enum NewKind {
+    File { mode: u32 },
+    Dir { mode: u32 },
+    Symlink { target: OsString },
+    Fifo { mode: u32 },
+    Socket { mode: u32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct DirEntry {
+    pub name: OsString,
+    pub node: Node,
+    pub kind: Kind,
+    /// Present when the listing was asked for attributes.
+    pub attr: Option<Attr>,
+}
+
+/// A whole directory snapshot, taken once. Protocol code pages it by cookie; the implementation
+/// records the names it actually returned.
+#[derive(Debug)]
+pub struct Listing {
+    pub entries: Vec<DirEntry>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Statfs {
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    pub avail_bytes: u64,
+    pub total_files: u64,
+    pub free_files: u64,
+}
+
+/// The view a command sees. Each method is one filesystem request. Implementations are
+/// `Send + Sync`: protocol servers call them from several threads.
+///
+/// Reads and lookups record; writes save the path's prior state first and then write through to
+/// the host, so a failed or killed run leaves the real checkout as the command left it, which is
+/// what `Trace::priors` needs.
+pub trait Host: Send + Sync {
+    /// The root of an export. Export 0 is the checkout; further exports are extra observed roots.
+    fn root(&self, export: u32) -> Node;
+    fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)>;
+    fn getattr(&self, node: Node) -> io::Result<Attr>;
+    fn setattr(&self, node: Node, set: &SetAttr) -> io::Result<Attr>;
+    fn readlink(&self, node: Node) -> io::Result<OsString>;
+    /// Reads up to `buf.len()` bytes at `offset`; the bool is true at end of file.
+    fn read(&self, node: Node, offset: u64, buf: &mut [u8]) -> io::Result<(usize, bool)>;
+    /// Synchronous and write-through: the bytes are on the host when this returns.
+    fn write(&self, node: Node, offset: u64, data: &[u8]) -> io::Result<Attr>;
+    fn create(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+    ) -> io::Result<(Node, Attr)>;
+    fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()>;
+    fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()>;
+    fn link(&self, node: Node, dir: Node, name: &OsStr) -> io::Result<Attr>;
+    fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>>;
+    fn statfs(&self) -> io::Result<Statfs>;
+}
+
+/// Where a protocol server listens.
+#[derive(Clone, Debug)]
+pub enum Bind {
+    /// A loopback TCP port, random unless given.
+    Loopback { port: Option<u16> },
+    /// A Unix socket in a 0700 directory (macOS NFS).
+    UnixSocket(PathBuf),
+}
+
+/// What a client needs to mount a started server.
+#[derive(Clone, Debug)]
+pub struct Endpoint {
+    pub bind: Bind,
+    /// The port actually bound, for TCP.
+    pub port: Option<u16>,
+    /// A per-run random value: the NFS export path to mount, or the SMB account password.
+    pub secret: String,
+}
+
+/// A started protocol server. Dropping it without `shutdown` must not hang.
+pub trait Running: Send {
+    fn endpoint(&self) -> &Endpoint;
+    /// Stops accepting requests, finishes the ones in flight and returns. Idempotent.
+    fn shutdown(&mut self) -> io::Result<()>;
+}
+
+/// A protocol frontend: NFSv3 or SMB 2.1.
+pub trait Server {
+    fn start(host: Arc<dyn Host>, bind: Bind) -> io::Result<Box<dyn Running>>
+    where
+        Self: Sized;
+}
