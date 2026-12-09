@@ -69,6 +69,16 @@ struct FileBasicInfo {
     attributes: u32,
 }
 
+#[repr(C)]
+#[derive(Default)]
+struct FileStandardInfo {
+    allocation_size: i64,
+    end_of_file: i64,
+    links: u32,
+    delete_pending: u8,
+    directory: u8,
+}
+
 /// The shared Windows `identity::file_stat` has no file ID. The host must compare these
 /// handle-based identities before writes and at finish, and veto changed inputs itself.
 #[derive(Debug, Eq, PartialEq)]
@@ -226,7 +236,7 @@ fn file_id(file: &File) -> io::Result<FileIdInfo> {
     }
 }
 
-fn observe_identity(file: &File) -> io::Result<ObservedIdentity> {
+fn basic_info(file: &File) -> io::Result<FileBasicInfo> {
     let mut basic = FileBasicInfo {
         creation_time: 0,
         last_access_time: 0,
@@ -245,6 +255,11 @@ fn observe_identity(file: &File) -> io::Result<ObservedIdentity> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(basic)
+}
+
+fn observe_identity(file: &File) -> io::Result<ObservedIdentity> {
+    let basic = basic_info(file)?;
     Ok(ObservedIdentity {
         id: file_id(file)?,
         size: file.metadata()?.len(),
@@ -294,14 +309,16 @@ fn read_reparse(file: &File) -> io::Result<OsString> {
         offset = word(8)? as usize;
         length = word(10)? as usize;
     }
-    if offset % 2 != 0 || length % 2 != 0 {
+    if !offset.is_multiple_of(2) || !length.is_multiple_of(2) {
         return Err(invalid());
     }
     let bytes = data
         .get(base + offset..base + offset + length)
         .ok_or_else(invalid)?;
     let utf16: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
         .collect();
     Ok(OsString::from_wide(&utf16))
@@ -312,10 +329,9 @@ fn set_symlink(file: &File, target: &OsStr) -> io::Result<()> {
     let print = target.encode_wide().collect::<Vec<_>>();
     let mut substitute = Vec::new();
     if absolute {
-        let text = target.to_string_lossy();
-        if let Some(network) = text.strip_prefix(r"\\") {
+        if print.starts_with(&[b'\\' as u16, b'\\' as u16]) {
             substitute.extend(OsStr::new(r"\??\UNC\").encode_wide());
-            substitute.extend(OsStr::new(network).encode_wide());
+            substitute.extend(print[2..].iter().copied());
         } else {
             substitute.extend(OsStr::new(r"\??\").encode_wide());
             substitute.extend(print.iter().copied());
@@ -422,14 +438,16 @@ fn directory_names(dir: &File) -> io::Result<Vec<OsString>> {
                     .try_into()
                     .unwrap(),
             ) as usize;
-            if len % 2 != 0 {
+            if !len.is_multiple_of(2) {
                 return Err(bad());
             }
             let name = bytes
                 .get(offset + 104..offset + 104 + len)
                 .ok_or_else(bad)?;
             let wide = name
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect::<Vec<_>>();
             let name = OsString::from_wide(&wide);
@@ -529,6 +547,16 @@ struct FirstAccess {
     identity: ObservedIdentity,
 }
 
+struct PendingChange {
+    path: PathBuf,
+    prior: Option<String>,
+    inode: Option<(u64, u64)>,
+    parent: Option<(u64, u64)>,
+    created_dir: bool,
+}
+
+type DirectoryInfo = (Arc<File>, PathBuf, u32, (u64, u64));
+
 pub(crate) struct WindowsHost {
     table: Mutex<Table>,
     recorder: Recorder,
@@ -550,24 +578,56 @@ fn attributes(file: &File) -> io::Result<Attr> {
     let meta = file.metadata()?;
     let id = file_id(file)?.footprint().1;
     let kind = metadata_kind(&meta);
-    let mode = if meta.permissions().readonly() {
+    let basic = basic_info(file)?;
+    let mut standard = FileStandardInfo::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            1,
+            (&mut standard as *mut FileStandardInfo).cast(),
+            size_of::<FileStandardInfo>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mode = if kind == Kind::File {
+        if meta.permissions().readonly() {
+            0o444
+        } else {
+            0o666
+        }
+    } else if meta.permissions().readonly() {
         0o555
     } else {
         0o777
     };
+    let from_windows = |ticks: i64| {
+        let nanos = (i128::from(ticks) - 116_444_736_000_000_000) * 100;
+        let duration = std::time::Duration::new(
+            (nanos.unsigned_abs() / 1_000_000_000) as u64,
+            (nanos.unsigned_abs() % 1_000_000_000) as u32,
+        );
+        if nanos < 0 {
+            UNIX_EPOCH.checked_sub(duration)
+        } else {
+            UNIX_EPOCH.checked_add(duration)
+        }
+        .unwrap_or(UNIX_EPOCH)
+    };
     Ok(Attr {
         kind,
         mode,
-        nlink: 1,
+        nlink: standard.links,
         uid: 0,
         gid: 0,
         size: meta.len(),
-        used: meta.len(),
+        used: standard.allocation_size.max(0) as u64,
         rdev: (0, 0),
-        atime: meta.accessed().unwrap_or(UNIX_EPOCH),
-        mtime: meta.modified().unwrap_or(UNIX_EPOCH),
-        ctime: meta.created().unwrap_or(UNIX_EPOCH),
-        birthtime: meta.created().ok(),
+        atime: from_windows(basic.last_access_time),
+        mtime: from_windows(basic.last_write_time),
+        ctime: from_windows(basic.change_time),
+        birthtime: Some(from_windows(basic.creation_time)),
         fileid: id,
     })
 }
@@ -755,13 +815,7 @@ impl WindowsHost {
         file: Option<&File>,
         parent: Option<(u64, u64)>,
         created_dir: bool,
-    ) -> (
-        PathBuf,
-        Option<String>,
-        Option<(u64, u64)>,
-        Option<(u64, u64)>,
-        bool,
-    ) {
+    ) -> PendingChange {
         let current_seen = match file {
             None => Ok(Seen::Absent),
             Some(file) => file.metadata().and_then(|meta| {
@@ -804,28 +858,25 @@ impl WindowsHost {
                 alias.path.display()
             ));
         }
-        (
-            alias.path.clone(),
+        PendingChange {
+            path: alias.path.clone(),
             prior,
-            file.and_then(|file| file_id(file).ok())
+            inode: file
+                .and_then(|file| file_id(file).ok())
                 .map(FileIdInfo::footprint),
             parent,
             created_dir,
-        )
+        }
     }
 
-    fn commit_change(
-        &self,
-        change: (
-            PathBuf,
-            Option<String>,
-            Option<(u64, u64)>,
-            Option<(u64, u64)>,
-            bool,
-        ),
-    ) {
-        self.recorder
-            .change(&change.0, change.1, change.2, change.3, change.4);
+    fn commit_change(&self, change: PendingChange) {
+        self.recorder.change(
+            &change.path,
+            change.prior,
+            change.inode,
+            change.parent,
+            change.created_dir,
+        );
     }
 
     fn parent_change(&self, alias: &Alias, after: bool) {
@@ -865,7 +916,7 @@ impl WindowsHost {
 }
 
 impl WindowsHost {
-    fn directory(&self, node: Node) -> io::Result<(Arc<File>, PathBuf, u32, (u64, u64))> {
+    fn directory(&self, node: Node) -> io::Result<DirectoryInfo> {
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;
         if entry.kind != Kind::Dir {
@@ -991,6 +1042,17 @@ impl Host for WindowsHost {
 
     fn root(&self, export: u32) -> Node {
         self.table.lock().unwrap().roots[export as usize]
+    }
+
+    fn export_path(&self, export: u32) -> Option<PathBuf> {
+        let table = self.table.lock().unwrap();
+        let node = table.roots.get(export as usize)?;
+        table
+            .entries
+            .get(node)?
+            .aliases
+            .first()
+            .map(|alias| alias.path.clone())
     }
 
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
@@ -1569,6 +1631,41 @@ mod tests {
         assert_eq!(list.entries[0].name, "visible");
         let trace = host.finish();
         assert_eq!(trace.listings[&fixture.0].names.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn exports_are_distinct_and_publish_canonical_paths() {
+        let first = Fixture::new();
+        let second = Fixture::new();
+        fs::write(first.0.join("a"), b"first").unwrap();
+        fs::write(second.0.join("a"), b"second").unwrap();
+        let host = WindowsHost::new(&[first.0.clone(), second.0.clone()], []).unwrap();
+        assert_eq!(host.export_count(), 2);
+        assert_eq!(host.export_path(0), Some(first.0.clone()));
+        assert_eq!(host.export_path(1), Some(second.0.clone()));
+        assert_eq!(host.export_path(2), None);
+        let (one, _) = host.lookup(host.root(0), OsStr::new("a")).unwrap();
+        let (two, _) = host.lookup(host.root(1), OsStr::new("a")).unwrap();
+        assert_ne!(one, two);
+        let mut data = [0; 6];
+        assert_eq!(host.read(two, 0, &mut data).unwrap().0, 6);
+        assert_eq!(&data, b"second");
+    }
+
+    #[test]
+    fn junction_is_exposed_as_a_symlink() {
+        let fixture = Fixture::new();
+        fs::create_dir(fixture.0.join("target")).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", "junction", "target"])
+            .current_dir(&fixture.0)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let host = fixture.host();
+        let (node, attr) = host.lookup(host.root(0), OsStr::new("junction")).unwrap();
+        assert_eq!(attr.kind, Kind::Symlink);
+        assert!(!host.readlink(node).unwrap().is_empty());
     }
 
     #[test]
