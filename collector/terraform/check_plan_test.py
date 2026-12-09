@@ -483,13 +483,16 @@ class PassesPlanGuardTest(unittest.TestCase):
         candidate["variables"].update(project_number={"value": "123456"}, passes_provisioned={"value": True},
                                       passes_enabled={"value": False}, commit_sha={"value": "a"*40},
                                       image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"})
+        candidate["variables"]["passes_repositories"] = {"value": {
+            "1278135054": {"quota_bytes": None}, "1461965814": {"quota_bytes": None},
+        }}
         values = {
             "GOOGLE_CLOUD_PROJECT": PROJECT,
             "FIRESTORE_DATABASE": "(default)",
             "PASSES_BUCKET": f"{PROJECT}-passes",
             "PASSES_ORIGIN": "https://stoop-passes-123456.us-central1.run.app",
             "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{PROJECT}.iam.gserviceaccount.com",
-            "PASSES_REPOSITORIES": "1278135054,1461965814",
+            "PASSES_REPOSITORIES": '{"1278135054":null,"1461965814":null}',
             "PASSES_ENABLED": "false",
         }
         candidate["resource_changes"].append(change("google_cloud_run_v2_service", {
@@ -522,6 +525,19 @@ class PassesPlanGuardTest(unittest.TestCase):
             bad = copy.deepcopy(good)
             mutate(bad)
             self.assertNotEqual(check("runtime", bad).returncode, 0)
+
+    def test_existing_service_can_enable_with_specific_quota(self):
+        candidate = self.candidate()
+        candidate["variables"]["passes_enabled"]["value"] = True
+        candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 2147483648
+        change = candidate["resource_changes"][-1]["change"]
+        change["actions"] = ["update"]
+        env = change["after"]["template"][0]["containers"][0]["env"]
+        next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "true"
+        next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":null}'
+        self.assertEqual(check("runtime", candidate).returncode, 0)
+        candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 0
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
 
 
 if __name__ == "__main__":

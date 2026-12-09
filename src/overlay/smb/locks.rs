@@ -603,6 +603,11 @@ mod tests {
             .reserve(Node(2), 4, 0, 7, location("other.txt"))
             .unwrap();
         assert_ne!(first, different);
+        assert!(locks.release(1).is_empty());
+        assert!(locks.release(2).is_empty());
+        let pending = locks.release(4);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].name, std::ffi::OsStr::new("renamed.txt"));
     }
 
     #[cfg(windows)]

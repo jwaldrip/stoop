@@ -362,15 +362,19 @@ fn fake_bad_protocol_vectors_refuse_recording() {
         let fixture = ShimFixture::new(name);
         fixture.write("vector.ndjson", vector);
         fixture.write("driver.sh", r#"#!/bin/sh
+set -eu
 /bin/sh "$1" env get GITHUB_GOOD_CONTROL
 sync=true
 [ "$2" = async ] && sync=false
 file=$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson
+set -C
+: > "$file"
+set +C
 hello='{"t":"hello","v":1,"run":"'"$STOOP_SHIM_RUN"'","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":'"$sync"',"seq":0}'
 if [ "$2" = truncated ]; then
-  printf '%s' "$hello" > "$file"
+  printf '%s' "$hello" >> "$file"
 else
-  printf '%s\n' "$hello" > "$file"
+  printf '%s\n' "$hello" >> "$file"
   tail -n +2 vector.ndjson >> "$file"
 fi
 printf 'VECTOR=%s\n' "$2"
@@ -632,7 +636,9 @@ fn fake_empty_stream_refuses_recording() {
         "driver.sh",
         r#"#!/bin/sh
 set -eu
+set -C
 : > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+set +C
 echo "STREAM_PID=$$"
 "#,
     );
@@ -661,7 +667,11 @@ fn fake_hello_only_synchronous_stream_records_and_skips() {
         "driver.sh",
         r#"#!/bin/sh
 set -eu
-printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+file="$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+set -C
+: > "$file"
+set +C
+printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" >> "$file"
 echo HELLO_ONLY_EXECUTED
 "#,
     );
@@ -1930,6 +1940,381 @@ print("LINKED=unresolvable")
     assert_eq!(metadata.st_size, 1, "unexpected linked file size");
 }
 
+#[cfg(target_os = "macos")]
+fn macos_reconciliation_fixture(case: &str) -> (ShimFixture, Vec<String>) {
+    let fixture = ShimFixture::new(case);
+    fixture.write(
+        "driver.sh",
+        r#"#!/bin/sh
+set -eu
+file="$STOOP_SHIM_EVENTS/1-0123456789abcdef.ndjson"
+hello='{"t":"hello","v":1,"run":"'"$STOOP_SHIM_RUN"'","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}'
+case "$1" in
+  alias-*)
+    /bin/ln -s "$STOOP_SHIM_EVENTS" ../events-alias
+    file=../events-alias/1-0123456789abcdef.ndjson
+    ;;
+esac
+case "$1" in
+  hard-link)
+    printf '%s\n' "$hello" > outside-stream
+    /bin/ln outside-stream "$file"
+    /bin/rm outside-stream
+    ;;
+  *)
+    set -C
+    : > "$file"
+    set +C
+    printf '%s\n' "$hello" >> "$file"
+    case "$1" in
+      hello|alias-only)
+        ;;
+      deleted)
+        /bin/rm "$file"
+        ;;
+      truncated|alias-truncated)
+        : > "$file"
+        printf '%s\n' "$hello" >> "$file"
+        ;;
+      external-link)
+        /bin/ln "$file" external-stream
+        [ "$(/usr/bin/stat -f %l "$file")" -eq 2 ]
+        /bin/rm external-stream
+        [ ! -e external-stream ]
+        ;;
+      fd-duplicate-append|fd-duplicate-ftruncate|append-pwrite|append-mmap|anonymous-mmap|unknown-file-mmap|linkat-nofollow|linkat-follow|shm-shared-write|shm-reused-fileport|shm-exec-reuse|shm-after-thread|shm-read-after-thread|dup-mmap)
+        ./scratch-syscall "$1" "$file"
+        ;;
+      *)
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+if [ "$1" != deleted ]; then
+  [ "$(/usr/bin/stat -f %l "$file")" -eq 1 ]
+  if [ "$1" = fd-duplicate-append ]; then
+    [ "$(/bin/cat "$file")" = "$(printf '%s\n%s\n' "$hello" '{"t":"bye","seq":1}')" ]
+    [ "$(/usr/bin/wc -l < "$file")" -eq 2 ]
+  else
+    [ "$(/bin/cat "$file")" = "$hello" ]
+    [ "$(/usr/bin/wc -l < "$file")" -eq 1 ]
+  fi
+fi
+printf 'EXERCISED=%s\n' "$1"
+"#,
+    );
+    if matches!(
+        case,
+        "fd-duplicate-append"
+            | "fd-duplicate-ftruncate"
+            | "append-pwrite"
+            | "append-mmap"
+            | "anonymous-mmap"
+            | "unknown-file-mmap"
+            | "linkat-nofollow"
+            | "linkat-follow"
+            | "shm-shared-write"
+            | "shm-reused-fileport"
+            | "shm-exec-reuse"
+            | "shm-after-thread"
+            | "shm-read-after-thread"
+            | "dup-mmap"
+    ) {
+        fixture.write(
+            "scratch-syscall.c",
+            r#"#include <fcntl.h>
+#include <errno.h>
+#include <stdio.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <sys/fileport.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void require(int condition, const char *operation) {
+    if (!condition) {
+        perror(operation);
+        exit(1);
+    }
+}
+
+static int new_shared_memory(void) {
+    char name[64];
+    require(snprintf(name, sizeof(name), "/stoop-%ld", (long)getpid()) > 0, "shared memory name");
+    int fd = shm_open(name, O_CREAT | O_EXCL | O_RDWR, 0600);
+    require(fd >= 0, "open shared memory");
+    require(shm_unlink(name) == 0, "unlink shared memory name");
+    return fd;
+}
+
+static void rewrite_mapping(int fd, size_t size) {
+    void *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    require(mapping != MAP_FAILED, "map shared descriptor");
+    volatile char *bytes = (volatile char *)mapping;
+    char first = bytes[0];
+    bytes[0] = first;
+    require(msync(mapping, size, MS_SYNC) == 0, "sync shared descriptor");
+    require(munmap(mapping, size) == 0, "unmap shared descriptor");
+}
+
+static void *observe_thread(void *unused) {
+    (void)unused;
+    int fd = open("/dev/null", O_RDONLY);
+    require(fd >= 0, "thread syscall");
+    require(close(fd) == 0, "thread close");
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    require(argc == 3 || (argc == 4 && strcmp(argv[1], "after-exec-fileport") == 0), "arguments");
+    int fd = open(argv[2], O_RDWR | O_APPEND);
+    require(fd >= 0, "open append descriptor");
+    int flags = fcntl(fd, F_GETFL);
+    require(flags >= 0 && (flags & O_APPEND), "append flag");
+
+    struct stat before, after;
+    require(fstat(fd, &before) == 0 && before.st_nlink == 1, "initial stat");
+    char original[4096], expected[4096], restored[4096];
+    require(before.st_size > 0 && before.st_size <= (off_t)sizeof(original), "stream size");
+    size_t size = (size_t)before.st_size;
+    require(pread(fd, original, size, 0) == (ssize_t)size, "read original stream");
+    memcpy(expected, original, size);
+
+    if (strcmp(argv[1], "shm-shared-write") == 0) {
+        int shared = new_shared_memory();
+        require(ftruncate(shared, 4096) == 0, "size shared memory");
+        int duplicate = dup(shared);
+        int duplicate2 = dup2(shared, 64);
+        int duplicate_cloexec = fcntl(shared, F_DUPFD_CLOEXEC, 80);
+        require(duplicate >= 0 && duplicate2 == 64 && duplicate_cloexec >= 80, "duplicate shared memory");
+        int descriptors[] = { shared, duplicate, duplicate2, duplicate_cloexec };
+        for (size_t i = 0; i < sizeof(descriptors) / sizeof(descriptors[0]); i++) {
+            void *mapping = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, descriptors[i], 0);
+            require(mapping != MAP_FAILED, "map shared memory");
+            ((volatile char *)mapping)[0] = (char)('a' + i);
+            require(munmap(mapping, 4096) == 0, "unmap shared memory");
+            require(close(descriptors[i]) == 0, "close shared memory descriptor");
+        }
+    } else if (strcmp(argv[1], "shm-after-thread") == 0 ||
+               strcmp(argv[1], "shm-read-after-thread") == 0) {
+        int shared = new_shared_memory();
+        require(ftruncate(shared, 4096) == 0, "size shared memory");
+        pthread_t thread;
+        require(pthread_create(&thread, NULL, observe_thread, NULL) == 0, "create thread");
+        require(pthread_join(thread, NULL) == 0, "join thread");
+        if (strcmp(argv[1], "shm-read-after-thread") == 0) {
+            void *mapping = mmap(NULL, 4096, PROT_READ, MAP_SHARED, shared, 0);
+            require(mapping != MAP_FAILED, "map read-only shared memory");
+            require(((volatile char *)mapping)[0] == 0, "read shared memory");
+            require(munmap(mapping, 4096) == 0, "unmap read-only shared memory");
+        } else {
+            rewrite_mapping(shared, 4096);
+        }
+        require(close(shared) == 0, "close shared memory descriptor");
+    } else if (strcmp(argv[1], "shm-exec-reuse") == 0) {
+        int shared = new_shared_memory();
+        char number[32];
+        require(snprintf(number, sizeof(number), "%d", shared) > 0, "descriptor number");
+        require(close(fd) == 0, "close stream before exec");
+        execl("./scratch-syscall", "scratch-syscall", "after-exec-fileport", argv[2], number, (char *)NULL);
+        require(0, "exec descriptor fixture");
+    } else if (strcmp(argv[1], "shm-reused-fileport") == 0 ||
+               strcmp(argv[1], "after-exec-fileport") == 0) {
+        int expected;
+        if (strcmp(argv[1], "shm-reused-fileport") == 0) {
+            expected = new_shared_memory();
+            require(close(expected) == 0, "close shared memory descriptor");
+        } else {
+            expected = atoi(argv[3]);
+            errno = 0;
+            require(fcntl(expected, F_GETFD) == -1 && errno == EBADF, "exec closed shared descriptor");
+        }
+        fileport_t port = FILEPORT_NULL;
+        require(fileport_makeport(fd, &port) == 0, "make fileport");
+        int reused = fileport_makefd(port);
+        require(reused == expected, "fileport reused shared descriptor number");
+        rewrite_mapping(reused, size);
+        require(close(reused) == 0, "close fileport descriptor");
+        require(mach_port_deallocate(mach_task_self(), port) == KERN_SUCCESS, "release fileport");
+        if (strcmp(argv[1], "after-exec-fileport") == 0) {
+            printf("SYSCALL_OK=shm-exec-reuse\n");
+        }
+    } else if (strcmp(argv[1], "dup-mmap") == 0) {
+        int duplicate = dup(fd);
+        require(duplicate >= 0, "duplicate stream descriptor");
+        rewrite_mapping(duplicate, size);
+        require(close(duplicate) == 0, "close duplicated stream descriptor");
+    } else if (strcmp(argv[1], "fd-duplicate-ftruncate") == 0 ||
+               strcmp(argv[1], "fd-duplicate-append") == 0) {
+        char path[64];
+        require(snprintf(path, sizeof(path), "/dev/fd/%d", fd) > 0, "descriptor path");
+        int duplicate = open(path, O_RDWR);
+        require(duplicate >= 0, "open descriptor alias");
+        struct stat alias;
+        require(fstat(duplicate, &alias) == 0 && alias.st_dev == before.st_dev &&
+                alias.st_ino == before.st_ino, "descriptor alias identity");
+        flags = fcntl(duplicate, F_GETFL);
+        require(flags >= 0 && (flags & O_APPEND), "descriptor alias append flag");
+        if (strcmp(argv[1], "fd-duplicate-ftruncate") == 0) {
+            require(ftruncate(duplicate, 0) == 0, "ftruncate descriptor alias");
+            require(write(duplicate, original, size) == (ssize_t)size, "restore stream");
+        } else {
+            const char bye[] = "{\"t\":\"bye\",\"seq\":1}\n";
+            size_t extra = sizeof(bye) - 1;
+            require(size + extra <= sizeof(expected), "appended stream size");
+            require(write(duplicate, bye, extra) == (ssize_t)extra, "append through descriptor alias");
+            memcpy(expected + size, bye, extra);
+            size += extra;
+        }
+        require(close(duplicate) == 0, "close descriptor alias");
+    } else if (strcmp(argv[1], "append-pwrite") == 0) {
+        require(pwrite(fd, original, 1, 0) == 1, "pwrite append descriptor");
+    } else if (strcmp(argv[1], "append-mmap") == 0) {
+        void *mapping = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+        require(mapping != MAP_FAILED, "map shared stream");
+        require(mprotect(mapping, size, PROT_READ | PROT_WRITE) == 0, "make mapping writable");
+        ((char *)mapping)[0] = original[0];
+        require(msync(mapping, size, MS_SYNC) == 0, "sync mapped stream");
+        require(munmap(mapping, size) == 0, "unmap stream");
+    } else if (strcmp(argv[1], "anonymous-mmap") == 0 ||
+               strcmp(argv[1], "unknown-file-mmap") == 0) {
+        int anonymous = strcmp(argv[1], "anonymous-mmap") == 0;
+        int flags = MAP_SHARED | (anonymous ? MAP_ANON : 0);
+        void *mapping = mmap(NULL, size, PROT_READ | PROT_WRITE, flags, 0, 0);
+        require(mapping != MAP_FAILED, "map inherited descriptor");
+        volatile char *bytes = (volatile char *)mapping;
+        char first = bytes[0];
+        bytes[0] = first;
+        require(munmap(mapping, size) == 0, "unmap inherited descriptor");
+    } else if (strcmp(argv[1], "linkat-nofollow") == 0 ||
+               strcmp(argv[1], "linkat-follow") == 0) {
+        int follow = strcmp(argv[1], "linkat-follow") == 0;
+        require(symlink(argv[2], "stream-symlink") == 0, "create source symlink");
+        require(linkat(AT_FDCWD, "stream-symlink", AT_FDCWD, "linked-copy",
+                       follow ? AT_SYMLINK_FOLLOW : 0) == 0, "linkat source");
+        struct stat linked;
+        require(lstat("linked-copy", &linked) == 0, "stat linked source");
+        if (follow) {
+            require(S_ISREG(linked.st_mode) && linked.st_ino == before.st_ino, "followed source");
+            require(unlink("linked-copy") == 0, "remove hard link");
+        } else {
+            require(S_ISLNK(linked.st_mode), "unfollowed source");
+        }
+    } else {
+        require(0, "unknown operation");
+    }
+
+    require(fstat(fd, &after) == 0 && after.st_nlink == 1 &&
+            after.st_size == (off_t)size, "final stat");
+    require(pread(fd, restored, size, 0) == (ssize_t)size &&
+            memcmp(expected, restored, size) == 0, "final stream contents");
+    require(close(fd) == 0, "close append descriptor");
+    printf("SYSCALL_OK=%s\n", argv[1]);
+    return 0;
+}
+"#,
+        );
+        let output = std::process::Command::new("cc")
+            .arg(fixture.root.join("scratch-syscall.c"))
+            .arg("-o")
+            .arg(fixture.root.join("scratch-syscall"))
+            .output()
+            .expect("compile scratch syscall helper");
+        assert!(output.status.success(), "{}", output_text(&output));
+    }
+    (fixture, vec!["driver.sh".into(), case.into()])
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_hello_only_stream_records_then_skips() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("hello");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let first = success(&fixture.run(&argv, &[]));
+    assert!(
+        first.contains("EXERCISED=hello") && first.contains("stoop: recorded"),
+        "{first}"
+    );
+    let second = success(&fixture.run(&argv, &[]));
+    assert!(
+        second.contains("stoop: skip") && !second.contains("EXERCISED=hello"),
+        "{second}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_stream_through_directory_alias_records() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("alias-only");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("EXERCISED=alias-only") && text.contains("stoop: recorded"),
+        "{text}"
+    );
+    assert!(fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_append_through_dev_fd_duplicate_records() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("fd-duplicate-append");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=fd-duplicate-append")
+            && text.contains("EXERCISED=fd-duplicate-append")
+            && text.contains("stoop: recorded")
+            && !text.contains("runtime hook evidence:"),
+        "{text}"
+    );
+    assert!(fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+fn macos_refuses_scratch_case(case: &str) {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture(case);
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains(&format!("EXERCISED={case}"))
+            && text.contains("not recorded")
+            && text.contains("runtime hook evidence:"),
+        "{case}: {text}"
+    );
+    if matches!(
+        case,
+        "truncated"
+            | "alias-truncated"
+            | "external-link"
+            | "fd-duplicate-ftruncate"
+            | "append-pwrite"
+            | "append-mmap"
+            | "dup-mmap"
+            | "linkat-follow"
+    ) {
+        assert!(
+            text.contains("a command destructively changed runtime hook scratch"),
+            "{text}"
+        );
+    }
+    if matches!(
+        case,
+        "fd-duplicate-ftruncate" | "append-pwrite" | "append-mmap" | "dup-mmap" | "linkat-follow"
+    ) {
+        assert!(text.contains(&format!("SYSCALL_OK={case}")), "{text}");
+    }
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
 #[cfg(unix)]
 #[test]
 fn fake_lost_beacon_refuses_recording() {
@@ -1953,6 +2338,238 @@ fn fake_lost_beacon_refuses_recording() {
         "{text}"
     );
     assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_deleted_stream_is_not_recorded() {
+    macos_refuses_scratch_case("deleted");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_stream_hard_linked_into_events_is_not_recorded() {
+    macos_refuses_scratch_case("hard-link");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_truncated_and_restored_stream_is_not_recorded() {
+    macos_refuses_scratch_case("truncated");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_stream_truncated_through_directory_alias_is_not_recorded() {
+    macos_refuses_scratch_case("alias-truncated");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_creating_external_hard_link_to_stream_is_not_recorded() {
+    macos_refuses_scratch_case("external-link");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_ftruncate_through_dev_fd_duplicate_is_not_recorded() {
+    macos_refuses_scratch_case("fd-duplicate-ftruncate");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_pwrite_through_append_descriptor_is_not_recorded() {
+    macos_refuses_scratch_case("append-pwrite");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shared_mapping_of_stream_is_not_recorded() {
+    macos_refuses_scratch_case("append-mmap");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_writable_shared_memory_and_duplicates_record() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-shared-write");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-shared-write")
+            && text.contains("EXERCISED=shm-shared-write")
+            && text.contains("stoop: recorded"),
+        "{text}"
+    );
+    assert!(fixture.store.join("proofs/shim.json").exists(), "{text}");
+    let second = success(&fixture.run(&argv, &[]));
+    assert!(
+        second.contains("stoop: skip") && !second.contains("EXERCISED=shm-shared-write"),
+        "{second}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_read_only_shared_mapping_after_second_thread_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-read-after-thread");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-read-after-thread")
+            && text.contains("EXERCISED=shm-read-after-thread")
+            && text.contains("not recorded")
+            && text.contains("guard: thread guard: second syscall thread"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shared_mapping_after_second_thread_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-after-thread");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-after-thread")
+            && text.contains("EXERCISED=shm-after-thread")
+            && text.contains("not recorded")
+            && text
+                .contains("a file was changed through a descriptor the tracer did not see opened"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_reused_shared_memory_descriptor_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-reused-fileport");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-reused-fileport")
+            && text.contains("EXERCISED=shm-reused-fileport")
+            && text.contains("not recorded")
+            && text
+                .contains("a file was changed through a descriptor the tracer did not see opened"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_exec_reused_shared_memory_descriptor_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("shm-exec-reuse");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=shm-exec-reuse")
+            && text.contains("EXERCISED=shm-exec-reuse")
+            && text.contains("not recorded")
+            && text
+                .contains("a file was changed through a descriptor the tracer did not see opened"),
+        "{text}"
+    );
+    assert!(!fixture.store.join("proofs/shim.json").exists(), "{text}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_duplicated_file_shared_mapping_is_not_recorded() {
+    macos_refuses_scratch_case("dup-mmap");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_anonymous_shared_mapping_records() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("anonymous-mmap");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=anonymous-mmap")
+            && text.contains("EXERCISED=anonymous-mmap")
+            && text.contains("stoop: recorded"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_unseen_file_backed_shared_mapping_refuses() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("unknown-file-mmap");
+    let input = fixture.root.join("mapped-stdin");
+    std::fs::write(&input, vec![0u8; 4096]).unwrap();
+    let input = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(input)
+        .unwrap();
+    let mut command = crate::support::stoop();
+    common::clear_env(&mut command);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("STOOP_SHIM") {
+            command.env_remove(name);
+        }
+    }
+    let output = command
+        .current_dir(&fixture.root)
+        .stdin(std::process::Stdio::from(input))
+        .env("STOOP_STORE", &fixture.store)
+        .env("STOOP_SHIM_HOME", &fixture.home)
+        .env("STOOP_SHIMS", "fake")
+        .env("STOOP_LEARN_VOLATILE", "0")
+        .env_remove("GITHUB_STOOP_PROBE")
+        .env_remove("STOOP_TEST_TRACE_DROP")
+        .args(["run", "--root", ".", "--key", "shim", "--"])
+        .args([
+            "/bin/sh",
+            "-c",
+            "\"$@\"; status=$?; exit \"$status\"",
+            "shim-test",
+        ])
+        .arg(shell)
+        .args([args[0].as_str(), args[1].as_str()])
+        .output()
+        .expect("run inherited mapping fixture");
+    let text = success(&output);
+    assert!(
+        text.contains("SYSCALL_OK=unknown-file-mmap")
+            && text.contains("EXERCISED=unknown-file-mmap")
+            && text.contains("not recorded")
+            && text
+                .contains("a file was changed through a descriptor the tracer did not see opened"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_linkat_without_follow_keeps_external_symlink_safe() {
+    let Some(shell) = shell() else { return };
+    let (fixture, args) = macos_reconciliation_fixture("linkat-nofollow");
+    let argv = [shell.to_str().unwrap(), args[0].as_str(), args[1].as_str()];
+    let text = success(&fixture.run(&argv, &[]));
+    assert!(
+        text.contains("SYSCALL_OK=linkat-nofollow")
+            && text.contains("EXERCISED=linkat-nofollow")
+            && text.contains("stoop: recorded"),
+        "{text}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_linkat_following_stream_is_not_recorded() {
+    macos_refuses_scratch_case("linkat-follow");
 }
 
 #[cfg(unix)]
@@ -1990,7 +2607,11 @@ fn fake_start_beacon_precedes_unwritable_events_refusal() {
         "driver.sh",
         r#"#!/bin/sh
 set -eu
-printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" > "$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+file="$STOOP_SHIM_EVENTS/$$-0123456789abcdef.ndjson"
+set -C
+: > "$file"
+set +C
+printf '{"t":"hello","v":2,"run":"%s","rt":"fake","rtv":"1","pid":%s,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}\n' "$STOOP_SHIM_RUN" "$$" >> "$file"
 chmod 0500 "$STOOP_SHIM_EVENTS"
 trap 'chmod 0700 "$STOOP_SHIM_EVENTS"' EXIT
 /bin/sh "$1" env get X

@@ -1691,11 +1691,27 @@ fn check_node_yarn_pnp_preload_order(recording: bool) {
     env.push(("NODE_OPTIONS", &options));
     let output = success(&fixture.run(&argv, &env));
     assert!(
-        output.contains("PNP_PROBE=true") && !output.contains("runtime hook evidence:"),
+        output.contains("PNP_PROBE=true")
+            && output.contains("LOCAL_DATE=true")
+            && !output.contains("runtime hook evidence:"),
         "{output}"
     );
     if recording && tracer() {
-        assert!(output.contains("stoop: recorded"), "{output}");
+        #[cfg(target_os = "macos")]
+        assert!(
+            output.contains("not recorded")
+                && output.contains("guard: thread guard: second syscall thread"),
+            "{output}"
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(output.contains("stoop: recorded"), "{output}");
+            let second = success(&fixture.run(&argv, &env));
+            assert!(
+                second.contains("stoop: skip") && !second.contains("LOCAL_DATE="),
+                "{second}"
+            );
+        }
     }
 }
 

@@ -119,7 +119,7 @@ func TestSharedPassEmulators(t *testing.T) {
 		_, err := rand.Read(b)
 		return b, err
 	}}
-	h := &Handler{Enabled: true, Verifier: testVerifier{&now}, Index: &Firestore{Client: db}, Blobs: blobs, Allowlist: map[string]bool{"100": true, "200": true}, Now: func() time.Time { return now }}
+	h := &Handler{Enabled: true, Verifier: testVerifier{&now}, Index: &Firestore{Client: db}, Blobs: blobs, Allowlist: map[string]int64{"100": RepoQuota, "200": RepoQuota}, Now: func() time.Time { return now }}
 	call := func(repo, run, method, path string, body any) *httptest.ResponseRecorder {
 		t.Helper()
 		b, marshalErr := json.Marshal(body)
@@ -432,16 +432,30 @@ func TestSharedPassEmulators(t *testing.T) {
 	}
 	for i := range 16 {
 		hash := fmt.Sprintf("%064x", i)
-		if _, err := h.Index.Reserve(ctx, "999", hash, MaxBlobSize, now); err != nil {
+		if _, err := h.Index.Reserve(ctx, "999", hash, MaxBlobSize, RepoQuota, now); err != nil {
 			t.Fatalf("reservation %d: %v", i, err)
 		}
 	}
-	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, now); err != ErrQuota {
+	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, RepoQuota, now); err != ErrQuota {
 		t.Fatalf("quota did not refuse excess bytes: %v", err)
 	}
 	later := now.Add(10 * 24 * time.Hour)
-	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, later); err != nil {
+	if _, err := h.Index.Reserve(ctx, "999", fmt.Sprintf("%064x", 16), 1, RepoQuota, later); err != nil {
 		t.Fatalf("quota window did not advance: %v", err)
+	}
+	h.Allowlist["333"] = 64 << 10
+	h.Allowlist["444"] = 128 << 10
+	quotaBody := map[string]any{"hash": strings.Repeat("d", 64), "size": 65537}
+	if w := call("333", "11", "POST", "/v1/blobs:missing", quotaBody); w.Code != 429 || w.Body.Len() != 0 {
+		t.Fatalf("low quota response: %d %s", w.Code, w.Body.String())
+	}
+	if w := call("444", "11", "POST", "/v1/blobs:missing", quotaBody); w.Code != 200 {
+		t.Fatalf("higher repository quota: %d %s", w.Code, w.Body.String())
+	}
+	h.Allowlist["444"] = 64 << 10
+	another := map[string]any{"hash": strings.Repeat("e", 64), "size": 1}
+	if w := call("444", "11", "POST", "/v1/blobs:missing", another); w.Code != 429 {
+		t.Fatalf("lowered quota must refuse instead of treating history as corrupt: %d", w.Code)
 	}
 	otherProcess := &Firestore{Client: db}
 	for i := range 60 {
