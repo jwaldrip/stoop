@@ -902,6 +902,9 @@ impl Files {
             return Err(INVALID);
         }
         let o = self.open(b, 24)?;
+        if b[2] == 1 && matches!(b[3], 4 | 18 | 34 | 35) && o.access & 0x80 == 0 {
+            return Err(0xc0000022);
+        }
         let a = host.getattr(o.node).map_err(err)?;
         let mut data = match (b[2], b[3]) {
             (1, 4) => {

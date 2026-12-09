@@ -1771,3 +1771,45 @@ fn smb_serves_selective_wildcard_beyond_scan_window() {
     let reply = security_query_pattern(&mut client, root, "*.txt", 0, 65536);
     assert_eq!(security_entry_count(&reply), 1);
 }
+
+#[test]
+fn query_info_requires_read_attributes_for_metadata_classes() {
+    let host = Arc::new(TempHost::new());
+    fs::write(host.root.join("metadata.txt"), b"data").unwrap();
+    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
+    let mut client = security_client(server.endpoint());
+    let open = |client: &mut Client, access| {
+        let name = utf16("metadata.txt");
+        let mut body = vec![0; 56];
+        p16(&mut body, 0, 57);
+        p32(&mut body, 24, access);
+        p32(&mut body, 32, 7);
+        p32(&mut body, 36, 1);
+        p32(&mut body, 40, 0x40);
+        p16(&mut body, 44, 120);
+        p16(&mut body, 46, name.len() as u16);
+        body.extend(name);
+        let reply = client.call(5, &body);
+        assert_eq!(u32at(&reply, 8), 0);
+        u64at(&reply, 128)
+    };
+    let denied = open(&mut client, 1);
+    let allowed = open(&mut client, 0x80);
+    for class in [4, 18, 34, 35] {
+        let mut query = vec![0; 40];
+        p16(&mut query, 0, 41);
+        query[2] = 1;
+        query[3] = class;
+        p32(&mut query, 4, 1024);
+        p64(&mut query, 24, denied);
+        p64(&mut query, 32, denied);
+        assert_eq!(
+            u32at(&client.call(16, &query), 8),
+            0xc0000022,
+            "class {class} without FILE_READ_ATTRIBUTES"
+        );
+        p64(&mut query, 24, allowed);
+        p64(&mut query, 32, allowed);
+        assert_eq!(u32at(&client.call(16, &query), 8), 0, "class {class}");
+    }
+}
