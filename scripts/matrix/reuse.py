@@ -131,12 +131,16 @@ def main():
                 raise ValueError("replay needs --archive and --output")
             checks = replay(options.binary.resolve(), options.archive, options.folder, options.operation, modes)
             options.output.parent.mkdir(parents=True, exist_ok=True)
-            options.output.write_text(json.dumps({"checks": {"reuse": checks}}, indent=2) + "\n", encoding="utf-8")
+            options.output.write_text(json.dumps({"runner": os.environ.get("MATRIX_RUNNER"),
+                                                  "scenario": options.operation,
+                                                  "checks": {"reuse": checks}}, indent=2) + "\n", encoding="utf-8")
             print(json.dumps(checks, indent=2))
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
         if options.output:
             options.output.parent.mkdir(parents=True, exist_ok=True)
-            options.output.write_text(json.dumps({"checks": {"reuse": [{"name": options.operation,
+            options.output.write_text(json.dumps({"runner": os.environ.get("MATRIX_RUNNER"),
+                                      "scenario": options.operation,
+                                      "checks": {"reuse": [{"name": options.operation,
                                       "passed": False, "detail": str(error)}]}}, indent=2) + "\n", encoding="utf-8")
         print(f"reuse: {error}", file=sys.stderr)
         return 1
