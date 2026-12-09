@@ -49,8 +49,8 @@ def main():
         run([program("cargo"), "build", "--release", "--locked", "--offline", "--bin", "stoop"])
     elif name == "npm":
         npm = program("npm")
-        run([npm, "ci", "--offline", "--no-audit", "--no-fund"])
-        run([npm, "test", "--", "--runInBand"])
+        run([npm, "--logs-max=0", "ci", "--offline", "--no-audit", "--no-fund"])
+        run([npm, "--logs-max=0", "test", "--", "--runInBand"])
     elif name == "pytest":
         run([sys.executable, "-m", "pytest", "-q", "-s", "tests"])
     elif name == "make":
