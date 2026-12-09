@@ -230,7 +230,7 @@ jobs:
         shell: bash
         run: |
           if [[ ! -f /c/msys64/usr/bin/make.exe ]]; then /c/msys64/usr/bin/pacman.exe -S --noconfirm --needed make; fi
-          echo 'C:\msys64\usr\bin' >> "$GITHUB_PATH"
+          printf '%s\n' 'C:\msys64\usr\bin' >> "$GITHUB_PATH"
       - name: Install pinned pytest
         shell: bash
         run: 'python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt'
@@ -239,13 +239,11 @@ jobs:
       - name: Prepare portable fixtures
         run: python scripts/matrix/portable.py prepare
       - name: Clean native cargo
-        if: ${{ true }}
         continue-on-error: true
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/cargo
         run: cargo clean --release -p stoop
       - name: native cargo record
         id: native_cargo_record
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/cargo
@@ -260,7 +258,6 @@ jobs:
         run: python .matrix-workload.py cargo
       - name: native cargo skip
         id: native_cargo_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/cargo
@@ -275,7 +272,6 @@ jobs:
         run: python .matrix-workload.py cargo
       - name: native npm record
         id: native_npm_record
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/npm
@@ -290,7 +286,6 @@ jobs:
         run: python .matrix-workload.py npm
       - name: native npm skip
         id: native_npm_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/npm
@@ -305,7 +300,6 @@ jobs:
         run: python .matrix-workload.py npm
       - name: native pytest record
         id: native_pytest_record
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/pytest
@@ -320,7 +314,6 @@ jobs:
         run: python .matrix-workload.py pytest
       - name: native pytest skip
         id: native_pytest_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/pytest
@@ -335,7 +328,6 @@ jobs:
         run: python .matrix-workload.py pytest
       - name: native make record
         id: native_make_record
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/make
@@ -350,7 +342,6 @@ jobs:
         run: python .matrix-workload.py make
       - name: native make skip
         id: native_make_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/make
@@ -365,7 +356,6 @@ jobs:
         run: python .matrix-workload.py make
       - name: native walk record
         id: native_walk_record
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/walk
@@ -380,7 +370,6 @@ jobs:
         run: python .matrix-workload.py walk
       - name: native walk skip
         id: native_walk_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/walk
@@ -395,7 +384,6 @@ jobs:
         run: python .matrix-workload.py walk
       - name: native nested record
         id: native_nested_record
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/nested
@@ -410,7 +398,6 @@ jobs:
         run: python .matrix-workload.py nested
       - name: native nested skip
         id: native_nested_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/nested
@@ -621,13 +608,11 @@ jobs:
           STOOP_MACOS_TRACE: dtrace
         run: python .matrix-workload.py nested
       - name: Clean overlay cargo
-        if: ${{ true }}
         continue-on-error: true
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
         run: cargo clean --release -p stoop
       - name: overlay cargo record
         id: overlay_cargo_record
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
@@ -642,7 +627,6 @@ jobs:
         run: python .matrix-workload.py cargo
       - name: overlay cargo skip
         id: overlay_cargo_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
@@ -657,7 +641,6 @@ jobs:
         run: python .matrix-workload.py cargo
       - name: overlay npm record
         id: overlay_npm_record
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/npm
@@ -672,7 +655,6 @@ jobs:
         run: python .matrix-workload.py npm
       - name: overlay npm skip
         id: overlay_npm_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/npm
@@ -687,7 +669,6 @@ jobs:
         run: python .matrix-workload.py npm
       - name: overlay pytest record
         id: overlay_pytest_record
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/pytest
@@ -702,7 +683,6 @@ jobs:
         run: python .matrix-workload.py pytest
       - name: overlay pytest skip
         id: overlay_pytest_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/pytest
@@ -717,7 +697,6 @@ jobs:
         run: python .matrix-workload.py pytest
       - name: overlay make record
         id: overlay_make_record
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/make
@@ -732,7 +711,6 @@ jobs:
         run: python .matrix-workload.py make
       - name: overlay make skip
         id: overlay_make_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/make
@@ -747,7 +725,6 @@ jobs:
         run: python .matrix-workload.py make
       - name: overlay walk record
         id: overlay_walk_record
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/walk
@@ -762,7 +739,6 @@ jobs:
         run: python .matrix-workload.py walk
       - name: overlay walk skip
         id: overlay_walk_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/walk
@@ -777,7 +753,6 @@ jobs:
         run: python .matrix-workload.py walk
       - name: overlay nested record
         id: overlay_nested_record
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested
@@ -792,7 +767,6 @@ jobs:
         run: python .matrix-workload.py nested
       - name: overlay nested skip
         id: overlay_nested_skip
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested
@@ -865,7 +839,6 @@ jobs:
         run: python scripts/matrix/startup.py prepare
       - name: startup native 01
         id: startup_native_01
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -877,7 +850,6 @@ jobs:
         run: "true"
       - name: startup native 02
         id: startup_native_02
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -889,7 +861,6 @@ jobs:
         run: "true"
       - name: startup native 03
         id: startup_native_03
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -901,7 +872,6 @@ jobs:
         run: "true"
       - name: startup native 04
         id: startup_native_04
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -913,7 +883,6 @@ jobs:
         run: "true"
       - name: startup native 05
         id: startup_native_05
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -925,7 +894,6 @@ jobs:
         run: "true"
       - name: startup native 06
         id: startup_native_06
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -937,7 +905,6 @@ jobs:
         run: "true"
       - name: startup native 07
         id: startup_native_07
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -949,7 +916,6 @@ jobs:
         run: "true"
       - name: startup native 08
         id: startup_native_08
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -961,7 +927,6 @@ jobs:
         run: "true"
       - name: startup native 09
         id: startup_native_09
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -973,7 +938,6 @@ jobs:
         run: "true"
       - name: startup native 10
         id: startup_native_10
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -985,7 +949,6 @@ jobs:
         run: "true"
       - name: startup native 11
         id: startup_native_11
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -997,7 +960,6 @@ jobs:
         run: "true"
       - name: startup native 12
         id: startup_native_12
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1009,7 +971,6 @@ jobs:
         run: "true"
       - name: startup native 13
         id: startup_native_13
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1021,7 +982,6 @@ jobs:
         run: "true"
       - name: startup native 14
         id: startup_native_14
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1033,7 +993,6 @@ jobs:
         run: "true"
       - name: startup native 15
         id: startup_native_15
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1045,7 +1004,6 @@ jobs:
         run: "true"
       - name: startup native 16
         id: startup_native_16
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1057,7 +1015,6 @@ jobs:
         run: "true"
       - name: startup native 17
         id: startup_native_17
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1069,7 +1026,6 @@ jobs:
         run: "true"
       - name: startup native 18
         id: startup_native_18
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1081,7 +1037,6 @@ jobs:
         run: "true"
       - name: startup native 19
         id: startup_native_19
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1093,7 +1048,6 @@ jobs:
         run: "true"
       - name: startup native 20
         id: startup_native_20
-        if: ${{ true }}
         continue-on-error: true
         shell: bash
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1365,7 +1319,6 @@ jobs:
         run: "true"
       - name: startup overlay 01
         id: startup_overlay_01
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1377,7 +1330,6 @@ jobs:
         run: "true"
       - name: startup overlay 02
         id: startup_overlay_02
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1389,7 +1341,6 @@ jobs:
         run: "true"
       - name: startup overlay 03
         id: startup_overlay_03
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1401,7 +1352,6 @@ jobs:
         run: "true"
       - name: startup overlay 04
         id: startup_overlay_04
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1413,7 +1363,6 @@ jobs:
         run: "true"
       - name: startup overlay 05
         id: startup_overlay_05
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1425,7 +1374,6 @@ jobs:
         run: "true"
       - name: startup overlay 06
         id: startup_overlay_06
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1437,7 +1385,6 @@ jobs:
         run: "true"
       - name: startup overlay 07
         id: startup_overlay_07
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1449,7 +1396,6 @@ jobs:
         run: "true"
       - name: startup overlay 08
         id: startup_overlay_08
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1461,7 +1407,6 @@ jobs:
         run: "true"
       - name: startup overlay 09
         id: startup_overlay_09
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1473,7 +1418,6 @@ jobs:
         run: "true"
       - name: startup overlay 10
         id: startup_overlay_10
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1485,7 +1429,6 @@ jobs:
         run: "true"
       - name: startup overlay 11
         id: startup_overlay_11
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1497,7 +1440,6 @@ jobs:
         run: "true"
       - name: startup overlay 12
         id: startup_overlay_12
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1509,7 +1451,6 @@ jobs:
         run: "true"
       - name: startup overlay 13
         id: startup_overlay_13
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1521,7 +1462,6 @@ jobs:
         run: "true"
       - name: startup overlay 14
         id: startup_overlay_14
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1533,7 +1473,6 @@ jobs:
         run: "true"
       - name: startup overlay 15
         id: startup_overlay_15
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1545,7 +1484,6 @@ jobs:
         run: "true"
       - name: startup overlay 16
         id: startup_overlay_16
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1557,7 +1495,6 @@ jobs:
         run: "true"
       - name: startup overlay 17
         id: startup_overlay_17
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1569,7 +1506,6 @@ jobs:
         run: "true"
       - name: startup overlay 18
         id: startup_overlay_18
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1581,7 +1517,6 @@ jobs:
         run: "true"
       - name: startup overlay 19
         id: startup_overlay_19
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
@@ -1593,7 +1528,6 @@ jobs:
         run: "true"
       - name: startup overlay 20
         id: startup_overlay_20
-        if: ${{ true }}
         continue-on-error: true
         shell: stoop sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-startup/root
