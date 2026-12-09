@@ -77,7 +77,7 @@ jobs:
   linux:
     name: Linux corpus (${{ matrix.target.runner }})
     needs: [select, build]
-    if: always() && needs.select.result == 'success'
+    if: ${{ !cancelled() && needs.select.result == 'success' }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 180
     strategy:
@@ -118,7 +118,7 @@ jobs:
           MATRIX_REPEAT_COUNT: ${{ github.event_name == 'pull_request' && '1' || inputs.repeats }}
         run: python scripts/matrix/linux.py --binary "$MATRIX_BINARY" --runner "$MATRIX_RUNNER" --tiers "$MATRIX_TIERS" --repeats "$MATRIX_REPEAT_COUNT"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: matrix-linux-${{ matrix.target.runner }}
           path: ${{ runner.temp }}/matrix-evidence/
@@ -127,7 +127,7 @@ jobs:
   slim:
     name: Slim corpus (${{ matrix.workload }})
     needs: [select, build]
-    if: always() && needs.select.result == 'success'
+    if: ${{ !cancelled() && needs.select.result == 'success' }}
     runs-on: ubuntu-slim
     strategy:
       fail-fast: false
@@ -172,7 +172,7 @@ jobs:
           if [[ "$MATRIX_WORKLOAD" != make ]]; then extra+=(--no-supplemental); fi
           python scripts/matrix/linux.py --binary "$MATRIX_BINARY" --runner ubuntu-slim --tiers "$MATRIX_TIERS" --repeats "$MATRIX_REPEAT_COUNT" --workloads "$MATRIX_WORKLOAD" "${extra[@]}"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: matrix-slim-${{ matrix.workload }}
           path: ${{ runner.temp }}/matrix-evidence/
@@ -181,7 +181,7 @@ jobs:
   portable:
     name: Portable ${{ matrix.target.runner }} ${{ matrix.repeat }}
     needs: [select, build]
-    if: always() && needs.select.result == 'success'
+    if: ${{ !cancelled() && needs.select.result == 'success' }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 180
     strategy:
@@ -810,15 +810,15 @@ jobs:
           printf 'matrix=seen\n' >> "${!output_name}"
           printf 'executed\n' >> "$RUNNER_TEMP/matrix-portable/file-command-marker"
       - name: Unsupported Windows fallback
-        if: always() && matrix.target.runner == 'windows-2022'
+        if: ${{ !cancelled() && matrix.target.runner == 'windows-2022' }}
         run: python scripts/matrix/portable.py refusal --binary "${{ runner.temp }}/matrix-bin/${{ matrix.target.binary }}"
       - name: Collect portable results
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           MATRIX_STEPS_JSON: ${{ toJSON(steps) }}
         run: python scripts/matrix/portable.py collect
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: matrix-portable-${{ matrix.target.runner }}-${{ matrix.repeat }}
           path: ${{ runner.temp }}/matrix-portable/evidence/
@@ -827,7 +827,7 @@ jobs:
   startup:
     name: Startup ${{ matrix.target.runner }}
     needs: [select, build]
-    if: always() && needs.select.result == 'success'
+    if: ${{ !cancelled() && needs.select.result == 'success' }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -853,7 +853,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" || true
           python "$GITHUB_WORKSPACE/scripts/matrix/startup.py" --binary "$RUNNER_TEMP/matrix-bin/${{ matrix.target.binary }}" --runner "$MATRIX_RUNNER"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: matrix-startup-${{ matrix.target.runner }}
           path: ${{ runner.temp }}/matrix-startup/evidence/
@@ -862,7 +862,7 @@ jobs:
   reuse_seed:
     name: Reuse seed (${{ matrix.target.runner }})
     needs: [select, build]
-    if: always() && needs.select.result == 'success'
+    if: ${{ !cancelled() && needs.select.result == 'success' }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -891,7 +891,7 @@ jobs:
           MATRIX_MODES: ${{ matrix.target.modes }}
         run: python scripts/matrix/reuse.py seed --binary "$MATRIX_BINARY" --folder "$RUNNER_TEMP/matrix-reuse" --modes "$MATRIX_MODES"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: matrix-seed-${{ matrix.target.runner }}
           path: ${{ runner.temp }}/reuse-seed.tar.gz
@@ -900,7 +900,7 @@ jobs:
   reuse_read:
     name: Reuse ${{ matrix.target.runner }} ${{ matrix.target.scenario }}
     needs: [select, build, reuse_seed]
-    if: always() && needs.select.result == 'success'
+    if: ${{ !cancelled() && needs.select.result == 'success' }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -935,7 +935,7 @@ jobs:
           MATRIX_MODES: ${{ matrix.target.modes }}
         run: python scripts/matrix/reuse.py "$MATRIX_SCENARIO" --binary "$MATRIX_BINARY" --folder "$RUNNER_TEMP/matrix-reuse" --archive "$RUNNER_TEMP/reuse-seed.tar.gz" --modes "$MATRIX_MODES" --output "$RUNNER_TEMP/reuse-evidence/reuse.json"
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: matrix-reuse-${{ matrix.target.runner }}-${{ matrix.target.scenario }}
           path: ${{ runner.temp }}/reuse-evidence/
@@ -944,7 +944,7 @@ jobs:
   summary:
     name: Matrix report and correctness gate
     needs: [select, linux, slim, portable, startup, reuse_read]
-    if: always() && needs.select.result == 'success'
+    if: ${{ !cancelled() && needs.select.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -978,7 +978,7 @@ jobs:
             python scripts/matrix/gate.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/matrix-report.md"
           fi
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           name: matrix-report
           path: |
