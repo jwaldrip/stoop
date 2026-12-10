@@ -969,12 +969,16 @@ impl Host for UnixHost {
             return Err(errno(libc::EEXIST));
         }
         let parent_id = table.get(dir)?.identity;
-        let change = self.before_change(
-            &alias,
-            old.as_ref(),
-            Some(parent_id),
-            old.is_none() && matches!(kind, NewKind::Dir { .. }),
-        );
+        let change = if old.is_some() && matches!(&kind, NewKind::File { .. }) {
+            None
+        } else {
+            Some(self.before_change(
+                &alias,
+                old.as_ref(),
+                Some(parent_id),
+                old.is_none() && matches!(kind, NewKind::Dir { .. }),
+            ))
+        };
         let mut created = old.is_none();
         let result = match &kind {
             NewKind::File { mode } => {
@@ -1044,7 +1048,7 @@ impl Host for UnixHost {
             }
         };
         result?;
-        if created {
+        if let (true, Some(change)) = (created, change) {
             self.commit_changes(vec![change]);
         }
         drop(table);
