@@ -66,7 +66,7 @@ for ($attempt = 1; $attempt -le 1; $attempt++) {
         $env:RUNNER_TEMP = $attemptDir
         $process = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @(
             '-NoLogo', '-NoProfile', '-NonInteractive', '-File',
-            (Join-Path $env:GITHUB_WORKSPACE 'tests\overlay_windows_termination.ps1')
+            ('"' + (Join-Path $env:GITHUB_WORKSPACE 'tests\overlay_windows_termination.ps1') + '"')
         ) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru -NoNewWindow
     } finally {
         $env:RUNNER_TEMP = $savedTemp

@@ -66,6 +66,8 @@ jobs:
             Format-List | Out-String -Width 4096 | Add-Content $out
           if ($env:STOOP_TERMINATION_HANDLE -and (Test-Path -LiteralPath $env:STOOP_TERMINATION_HANDLE)) {
             & $env:STOOP_TERMINATION_HANDLE -accepteula -a -nobanner 'Z:' 2>&1 | Out-String -Width 4096 | Add-Content $out
+            "DRIVE_HANDLES_EXIT=$LASTEXITCODE" | Add-Content $out
+            $global:LASTEXITCODE = 0
           } else { 'DRIVE_HANDLES unavailable: handle.exe not installed' | Add-Content $out }
           Get-Content $out | Write-Host
       - name: Exercise termination and recovery
