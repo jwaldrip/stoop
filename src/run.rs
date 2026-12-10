@@ -7152,6 +7152,91 @@ fn overlay_result(
         Err(error) => Ok((error.status, Some(error.source.to_string()))),
     }
 }
+#[cfg(target_os = "linux")]
+fn launch_linux_overlay(
+    spec: &crate::overlay::launch::LaunchSpec,
+    host: Arc<dyn crate::overlay::Host>,
+) -> (
+    Result<std::process::ExitStatus, crate::overlay::launch::LaunchError>,
+    std::io::Result<()>,
+) {
+    use crate::overlay::launch::{LaunchError, Launcher};
+    use crate::overlay::{Bind, Server};
+
+    const ORDER: [&str; 4] = ["fuse-userns", "fuse-sudo", "nfs-sudo", "fuse-host"];
+    let selected = std::env::var("STOOP_OVERLAY_TIERS").unwrap_or_else(|_| ORDER.join(","));
+    let mut reasons = Vec::new();
+    for tier in selected.split(',').map(str::trim) {
+        let (result, shutdown) = match tier {
+            "fuse-sudo" => (
+                crate::overlay::launch_linux::launch_fuse(spec, host.clone()),
+                Ok(()),
+            ),
+            "nfs-sudo" => match crate::overlay::nfs::NfsServer::start(
+                host.clone(),
+                Bind::Loopback { port: None },
+            ) {
+                Ok(mut server) => {
+                    let result =
+                        crate::overlay::launch_linux::LinuxLauncher.launch(spec, server.as_mut());
+                    let shutdown = server.shutdown();
+                    drop(server);
+                    if result.is_ok() && std::env::var_os("STOOP_DEBUG").is_some() {
+                        eprintln!("stoop: overlay frontend=nfs tier=nfs-sudo");
+                    }
+                    (result, shutdown)
+                }
+                Err(source) => (
+                    Err(LaunchError {
+                        source,
+                        child_started: false,
+                        teardown_failed: false,
+                        status: None,
+                    }),
+                    Ok(()),
+                ),
+            },
+            "fuse-host" => (
+                crate::overlay::launch_fuse_host::launch(spec, host.clone()),
+                Ok(()),
+            ),
+            "fuse-userns" => (
+                crate::overlay::launch_linux::launch_fuse_userns(spec, host.clone()),
+                Ok(()),
+            ),
+            _ => {
+                reasons.push(format!("{tier}: unknown overlay tier"));
+                continue;
+            }
+        };
+        match &result {
+            Err(error)
+                if !error.child_started
+                    && !error.teardown_failed
+                    && error.status.is_none()
+                    && shutdown.is_ok() =>
+            {
+                if std::env::var_os("STOOP_DEBUG").is_some() {
+                    eprintln!("stoop: overlay tier={tier} unavailable: {}", error.source);
+                }
+                reasons.push(format!("{tier}: {}", error.source));
+            }
+            _ => return (result, shutdown),
+        }
+    }
+    (
+        Err(LaunchError {
+            source: std::io::Error::other(format!(
+                "overlay could not start: {}",
+                reasons.join("; ")
+            )),
+            child_started: false,
+            teardown_failed: false,
+            status: None,
+        }),
+        Ok(()),
+    )
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn launch_overlay(
@@ -7160,8 +7245,10 @@ fn launch_overlay(
     real_root: &Path,
     ignore: &Ignore,
 ) -> std::io::Result<Trace> {
-    use crate::overlay::launch::{LaunchSpec, Launcher, ObservedRoot, StdioMode};
-    use crate::overlay::{Bind, Host, Server};
+    use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
+    use crate::overlay::Host;
+    #[cfg(target_os = "macos")]
+    use crate::overlay::{launch::Launcher, Bind, Server};
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::process::ExitStatusExt;
 
@@ -7190,14 +7277,8 @@ fn launch_overlay(
         crate::overlay::host_unix::UnixHost::new(&view.roots, hidden)?.with_ignore(ignore),
     );
     let host_for_server: Arc<dyn Host> = host.clone();
-    #[cfg(target_os = "macos")]
-    let bind = Bind::UnixSocket(socket);
     #[cfg(target_os = "linux")]
-    let bind = {
-        let _ = socket;
-        Bind::Loopback { port: None }
-    };
-    let mut server = crate::overlay::nfs::NfsServer::start(host_for_server, bind)?;
+    let _ = socket;
     let spec = LaunchSpec {
         argv: argv.to_vec(),
         env: vec![],
@@ -7217,11 +7298,16 @@ fn launch_overlay(
         stderr: StdioMode::Inherit,
     };
     #[cfg(target_os = "macos")]
-    let result = crate::overlay::launch_unix::MacLauncher.launch(&spec, server.as_mut());
+    let (result, shutdown) = {
+        let mut server =
+            crate::overlay::nfs::NfsServer::start(host_for_server, Bind::UnixSocket(socket))?;
+        let result = crate::overlay::launch_unix::MacLauncher.launch(&spec, server.as_mut());
+        let shutdown = server.shutdown();
+        drop(server);
+        (result, shutdown)
+    };
     #[cfg(target_os = "linux")]
-    let result = crate::overlay::launch_linux::LinuxLauncher.launch(&spec, server.as_mut());
-    let shutdown = server.shutdown();
-    drop(server);
+    let (result, shutdown) = launch_linux_overlay(&spec, host_for_server);
     let hidden = host.hidden().clone();
     let (status, mut refusal) = overlay_result(result, shutdown)?;
     let (code, kind) = match status {

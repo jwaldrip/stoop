@@ -1,4 +1,4 @@
-//! Linux NFS launcher. The privileged helper owns a private mount and PID namespace.
+//! Linux overlay launcher. The helper owns a private mount and PID namespace.
 
 use std::ffi::{CString, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -7,6 +7,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +25,8 @@ struct Request {
     roots: Vec<(Vec<u8>, u32)>,
     port: u16,
     secret: String,
+    fuse: bool,
+    userns: bool,
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
@@ -41,15 +44,25 @@ fn failure(error: impl Into<io::Error>, started: bool, teardown: bool) -> Launch
     }
 }
 
-fn request(spec: &LaunchSpec, server: &dyn Running) -> io::Result<Request> {
-    let endpoint = server.endpoint();
-    let port = endpoint
-        .port
-        .ok_or_else(|| io::Error::other("NFS server has no TCP port"))?;
-    if spec.argv.is_empty() || spec.roots.is_empty() {
+fn stage_error(stage: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{stage}: {error}"))
+}
+
+fn request(spec: &LaunchSpec, server: Option<&dyn Running>) -> io::Result<Request> {
+    let (port, secret) = match server {
+        Some(server) => (
+            server
+                .endpoint()
+                .port
+                .ok_or_else(|| io::Error::other("NFS server has no TCP port"))?,
+            server.endpoint().secret.clone(),
+        ),
+        None => (0, String::new()),
+    };
+    if spec.argv.is_empty() || spec.roots.is_empty() || !spec.cwd.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "command and observed roots are required",
+            "command, observed roots and an absolute working directory are required",
         ));
     }
     let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
@@ -81,7 +94,9 @@ fn request(spec: &LaunchSpec, server: &dyn Running) -> io::Result<Request> {
             .map(|r| (r.path.as_os_str().as_bytes().to_vec(), r.export))
             .collect(),
         port,
-        secret: endpoint.secret.clone(),
+        secret,
+        fuse: server.is_none(),
+        userns: false,
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         groups,
@@ -98,6 +113,21 @@ impl Drop for SocketDirectory {
         let _ = std::fs::remove_dir(&self.0);
     }
 }
+fn read_control_line(stream: &mut UnixStream) -> io::Result<String> {
+    let mut bytes = Vec::new();
+    loop {
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            return String::from_utf8(bytes)
+                .map_err(|_| io::Error::other("invalid helper response"));
+        }
+        if bytes.len() == 4096 {
+            return Err(io::Error::other("helper response is too long"));
+        }
+        bytes.push(byte[0]);
+    }
+}
 
 impl Launcher for LinuxLauncher {
     fn launch(
@@ -105,126 +135,219 @@ impl Launcher for LinuxLauncher {
         spec: &LaunchSpec,
         server: &mut dyn Running,
     ) -> Result<ExitStatus, LaunchError> {
-        let req = request(spec, server).map_err(|e| failure(e, false, false))?;
-        let mut random = [0u8; 16];
-        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
-            .map_err(|_| failure(io::Error::other("random source unavailable"), false, false))?;
-        let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let dir = SocketDirectory(std::env::temp_dir().join(format!("stoop-linux-{name}")));
-        std::fs::create_dir(&dir.0).map_err(|e| failure(e, false, false))?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| failure(e, false, false))?;
-        let listener =
-            UnixListener::bind(dir.0.join("control")).map_err(|e| failure(e, false, false))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| failure(e, false, false))?;
-        let exe = std::env::current_exe().map_err(|e| failure(e, false, false))?;
-        // sudo resets the environment, so a test helper's control path travels as an argument of env.
+        let req = request(spec, Some(server)).map_err(|e| failure(e, false, false))?;
+        launch_request(req, None)
+    }
+}
+
+pub(crate) fn launch_fuse(
+    spec: &LaunchSpec,
+    host: Arc<dyn super::Host>,
+) -> Result<ExitStatus, LaunchError> {
+    let req = request(spec, None).map_err(|e| failure(e, false, false))?;
+    launch_request(req, Some(host))
+}
+
+pub(crate) fn launch_fuse_userns(
+    spec: &LaunchSpec,
+    host: Arc<dyn super::Host>,
+) -> Result<ExitStatus, LaunchError> {
+    let mut req = request(spec, None).map_err(|e| failure(e, false, false))?;
+    req.userns = true;
+    launch_request(req, Some(host))
+}
+
+fn uses_sudo(userns: bool, euid: u32) -> bool {
+    !userns && euid != 0
+}
+
+fn launch_request(
+    req: Request,
+    host: Option<Arc<dyn super::Host>>,
+) -> Result<ExitStatus, LaunchError> {
+    let mut random = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+        .map_err(|_| failure(io::Error::other("random source unavailable"), false, false))?;
+    let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = SocketDirectory(std::env::temp_dir().join(format!("stoop-linux-{name}")));
+    std::fs::create_dir(&dir.0).map_err(|e| failure(e, false, false))?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| failure(e, false, false))?;
+    let listener =
+        UnixListener::bind(dir.0.join("control")).map_err(|e| failure(e, false, false))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| failure(e, false, false))?;
+    let exe = std::env::current_exe().map_err(|e| failure(e, false, false))?;
+    // sudo resets the environment, so a test helper's control path travels as an argument of env.
+    #[cfg(test)]
+    let helper_env = format!(
+        "STOOP_LINUX_HELPER_PATH={}",
+        dir.0.join("control").display()
+    );
+    let mut command = if uses_sudo(req.userns, unsafe { libc::geteuid() }) {
+        let mut c = Command::new("sudo");
+        c.arg("-n");
         #[cfg(test)]
-        let helper_env = format!(
-            "STOOP_LINUX_HELPER_PATH={}",
-            dir.0.join("control").display()
-        );
-        let mut command = if unsafe { libc::geteuid() } == 0 {
-            Command::new(&exe)
-        } else {
-            let mut c = Command::new("sudo");
-            c.arg("-n");
-            #[cfg(test)]
-            c.arg("env").arg(helper_env);
-            c.arg(&exe);
-            c
-        };
-        #[cfg(test)]
-        command
-            .args([
-                "--exact",
-                "overlay::launch_linux::tests::helper_entry",
-                "--nocapture",
-            ])
-            .env("STOOP_LINUX_HELPER_PATH", dir.0.join("control"));
-        #[cfg(not(test))]
-        command.arg("__sandbox").arg(dir.0.join("control"));
-        let mut helper = command.spawn().map_err(|e| failure(e, false, false))?;
-        let stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if let Some(status) = helper.try_wait().map_err(|e| failure(e, false, false))? {
-                        return Err(failure(
-                            io::Error::other(format!("NFS helper exited before setup: {status}")),
-                            false,
-                            false,
-                        ));
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
+        c.arg("env").arg(helper_env);
+        c.arg(&exe);
+        c
+    } else {
+        Command::new(&exe)
+    };
+    #[cfg(test)]
+    command
+        .args([
+            "--exact",
+            "overlay::launch_linux::tests::helper_entry",
+            "--nocapture",
+        ])
+        .env("STOOP_LINUX_HELPER_PATH", dir.0.join("control"));
+    #[cfg(not(test))]
+    command.arg("__sandbox").arg(dir.0.join("control"));
+    let mut helper = command.spawn().map_err(|e| failure(e, false, false))?;
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if let Some(status) = helper.try_wait().map_err(|e| failure(e, false, false))? {
+                    return Err(failure(
+                        io::Error::other(format!("NFS helper exited before setup: {status}")),
+                        false,
+                        false,
+                    ));
                 }
-                Err(e) => {
-                    let _ = helper.kill();
-                    let _ = helper.wait();
-                    return Err(failure(e, false, false));
-                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-        };
-        let mut stream = stream;
-        let bytes =
-            serde_json::to_vec(&req).map_err(|e| failure(io::Error::other(e), false, false))?;
-        stream
-            .write_all(&(bytes.len() as u64).to_be_bytes())
-            .and_then(|()| stream.write_all(&bytes))
-            .map_err(|e| failure(e, false, false))?;
-        let mut reader = BufReader::new(stream);
-        let mut started = false;
-        let mut status = None;
-        let mut clean = false;
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).map_err(|e| {
-                let mut error = failure(e, started, true);
-                error.status = status.map(ExitStatus::from_raw);
-                error
-            })?;
-            if n == 0 {
-                break;
-            }
-            let line = line.trim_end();
-            if line == "started" {
-                started = true;
-            } else if let Some(raw) = line.strip_prefix("status ") {
-                status = raw.parse::<i32>().ok();
-            } else if line == "clean" {
-                clean = true;
-            } else if let Some(message) = line.strip_prefix("error ") {
+            Err(e) => {
+                let _ = helper.kill();
                 let _ = helper.wait();
-                let mut error = failure(io::Error::other(message.to_owned()), started, started);
-                error.status = status.map(ExitStatus::from_raw);
-                return Err(error);
+                return Err(failure(e, false, false));
             }
         }
-        let helper_status = helper.wait().map_err(|e| {
+    };
+    let mut stream = stream;
+    let bytes = serde_json::to_vec(&req).map_err(|e| failure(io::Error::other(e), false, false))?;
+    stream
+        .write_all(&(bytes.len() as u64).to_be_bytes())
+        .and_then(|()| stream.write_all(&bytes))
+        .map_err(|e| failure(e, false, false))?;
+    let mut fuse_server = if let Some(host) = host {
+        use super::{Bind, Server};
+        use std::os::fd::AsRawFd;
+
+        let setup = (|| -> io::Result<Box<dyn Running>> {
+            stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+            let line = read_control_line(&mut stream)?;
+            if let Some(error) = line.strip_prefix("error ") {
+                return Err(io::Error::other(error.to_owned()));
+            }
+            if line != format!("fds {}", req.roots.len()) {
+                return Err(io::Error::other(format!(
+                    "unexpected FUSE helper response: {line}"
+                )));
+            }
+            let devices = (0..req.roots.len())
+                .map(|_| super::fdpass::receive_fd(&stream))
+                .collect::<io::Result<Vec<_>>>()?;
+            let bind = Bind::Fuse {
+                devices: devices.iter().map(AsRawFd::as_raw_fd).collect(),
+            };
+            let server = super::fuse::FuseServer::start(host, bind)?;
+            drop(devices);
+            stream.set_read_timeout(None)?;
+            stream.write_all(b"R")?;
+            Ok(server)
+        })();
+        match setup {
+            Ok(server) => {
+                if std::env::var_os("STOOP_DEBUG").is_some() {
+                    let tier = if req.userns {
+                        "fuse-userns"
+                    } else {
+                        "fuse-sudo"
+                    };
+                    eprintln!("stoop: overlay frontend=fuse tier={tier}");
+                }
+                Some(server)
+            }
+            Err(error) => {
+                drop(stream);
+                let _ = helper.kill();
+                let _ = helper.wait();
+                return Err(failure(error, false, false));
+            }
+        }
+    } else {
+        None
+    };
+    // Once the helper has permission to spawn, a lost response cannot safely retry.
+    let mut started = req.fuse;
+    let mut server_error = None;
+    let mut reader = BufReader::new(stream);
+    // `started` is set conservatively before authorizing a FUSE child.
+    let mut status = None;
+    let mut clean = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| {
             let mut error = failure(e, started, true);
             error.status = status.map(ExitStatus::from_raw);
             error
         })?;
-        if !helper_status.success() || !clean {
-            let mut error = failure(
-                io::Error::other("NFS helper did not confirm teardown"),
-                started,
-                started,
-            );
+        if n == 0 {
+            break;
+        }
+        let line = line.trim_end();
+        if line == "started" {
+            started = true;
+        } else if let Some(raw) = line.strip_prefix("status ") {
+            status = raw.parse::<i32>().ok();
+        } else if line == "finished" && req.fuse {
+            if let Some(mut server) = fuse_server.take() {
+                server_error = server.shutdown().err();
+            }
+            reader.get_mut().write_all(b"S").map_err(|error| {
+                let mut result = failure(error, started, true);
+                result.status = status.map(ExitStatus::from_raw);
+                result
+            })?;
+        } else if line == "clean" {
+            clean = true;
+        } else if let Some(message) = line.strip_prefix("error ") {
+            let _ = helper.wait();
+            let mut error = failure(io::Error::other(message.to_owned()), started, started);
             error.status = status.map(ExitStatus::from_raw);
             return Err(error);
         }
-        status.map(ExitStatus::from_raw).ok_or_else(|| {
-            failure(
-                io::Error::other("NFS helper did not report command status"),
-                started,
-                started,
-            )
-        })
     }
+    let helper_status = helper.wait().map_err(|e| {
+        let mut error = failure(e, started, true);
+        error.status = status.map(ExitStatus::from_raw);
+        error
+    })?;
+    if !helper_status.success() || !clean {
+        let mut error = failure(
+            io::Error::other("NFS helper did not confirm teardown"),
+            started,
+            started,
+        );
+        error.status = status.map(ExitStatus::from_raw);
+        return Err(error);
+    }
+    if let Some(error) = server_error {
+        let mut result = failure(error, started, true);
+        result.status = status.map(ExitStatus::from_raw);
+        return Err(result);
+    }
+    status.map(ExitStatus::from_raw).ok_or_else(|| {
+        failure(
+            io::Error::other("NFS helper did not report command status"),
+            started,
+            started,
+        )
+    })
 }
 
 fn cstring(bytes: &[u8]) -> io::Result<CString> {
@@ -258,11 +381,67 @@ fn mount_fs(
     }
 }
 
-fn setup(req: &Request) -> io::Result<()> {
-    if unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) } != 0 {
-        return Err(io::Error::last_os_error());
+fn identity_map(id: u32) -> String {
+    format!("{id} {id} 1\n")
+}
+
+fn setup_userns(req: &Request) -> io::Result<()> {
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+        return Err(stage_error(
+            "unshare user namespace",
+            io::Error::last_os_error(),
+        ));
     }
-    mount_fs("none", b"/", "", libc::MS_REC | libc::MS_PRIVATE, "")?;
+    std::fs::write("/proc/self/uid_map", identity_map(req.uid))
+        .map_err(|error| stage_error("uid_map", error))?;
+    std::fs::write("/proc/self/setgroups", "deny")
+        .map_err(|error| stage_error("deny setgroups", error))?;
+    std::fs::write("/proc/self/gid_map", identity_map(req.gid))
+        .map_err(|error| stage_error("gid_map", error))?;
+    Ok(())
+}
+
+fn fuse_mount_options(device: i32, uid: u32, gid: u32, userns: bool) -> String {
+    let allow_other = if userns { "" } else { ",allow_other" };
+    format!(
+        "fd={device},rootmode=40000,user_id={uid},group_id={gid}{allow_other},default_permissions,max_read=1048576"
+    )
+}
+
+fn setup(req: &Request) -> io::Result<Vec<std::fs::File>> {
+    if req.userns {
+        setup_userns(req)?;
+    }
+    if unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) } != 0 {
+        return Err(stage_error(
+            "unshare mount and PID namespaces",
+            io::Error::last_os_error(),
+        ));
+    }
+    mount_fs("none", b"/", "", libc::MS_REC | libc::MS_PRIVATE, "")
+        .map_err(|error| stage_error("make mounts private", error))?;
+    if req.fuse {
+        use std::os::fd::AsRawFd;
+        let mut devices = Vec::with_capacity(req.roots.len());
+        for (root, _) in &req.roots {
+            let device = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/fuse")
+                .map_err(|error| stage_error("open /dev/fuse", error))?;
+            let options = fuse_mount_options(device.as_raw_fd(), req.uid, req.gid, req.userns);
+            mount_fs(
+                "stoop",
+                root,
+                "fuse.stoop",
+                libc::MS_NOSUID | libc::MS_NODEV,
+                &options,
+            )
+            .map_err(|error| stage_error("mount FUSE", error))?;
+            devices.push(device);
+        }
+        return Ok(devices);
+    }
     for (root, export) in &req.roots {
         let source = format!("127.0.0.1:{}/{export}", req.secret);
         let options = format!("vers=3,proto=tcp,port={0},mountport={0},mountproto=tcp,addr=127.0.0.1,nolock,nordirplus,soft,timeo=600,retrans=2", req.port);
@@ -295,7 +474,7 @@ fn setup(req: &Request) -> io::Result<()> {
             eprintln!("stoop: mounted NFS with mount(2)");
         }
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io::Result<()> {
@@ -317,7 +496,8 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         "proc",
         libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         "",
-    )?;
+    )
+    .map_err(|error| stage_error("mount proc", error))?;
     let mut child = Command::new(OsString::from_vec(req.argv[0].clone()));
     child.args(req.argv[1..].iter().cloned().map(OsString::from_vec));
     child.env_clear();
@@ -340,10 +520,13 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
     let uid = req.uid;
     let gid = req.gid;
     let groups = req.groups.clone();
+    let userns = req.userns;
     unsafe {
         child.pre_exec(move || {
-            if libc::setgroups(groups.len(), groups.as_ptr()) != 0
-                || libc::setgid(gid) != 0
+            if !userns && libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setgid(gid) != 0
                 || libc::setuid(uid) != 0
                 || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
                 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
@@ -373,7 +556,20 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
     let mut bytes = vec![0; size as usize];
     control.read_exact(&mut bytes)?;
     let req: Request = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    setup(&req)?;
+    let devices = setup(&req)?;
+    if req.fuse {
+        use std::os::fd::AsRawFd;
+        writeln!(control, "fds {}", devices.len())?;
+        for device in &devices {
+            super::fdpass::send_fd(control, device.as_raw_fd())?;
+        }
+        drop(devices);
+        let mut response = [0];
+        control.read_exact(&mut response)?;
+        if response != *b"R" {
+            return Err(io::Error::other("FUSE observer did not start"));
+        }
+    }
     let (parent_life, child_life) = UnixStream::pair()?;
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -427,6 +623,14 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
             break;
         }
     }
+    if req.fuse {
+        writeln!(control, "finished")?;
+        let mut response = [0];
+        control.read_exact(&mut response)?;
+        if response != *b"S" {
+            return Err(io::Error::other("FUSE observer did not stop"));
+        }
+    }
     let mut failed = false;
     for (root, _) in req.roots.iter().rev() {
         let path = cstring(root)?;
@@ -469,6 +673,29 @@ mod tests {
     use crate::overlay::nfs::NfsServer;
     use crate::overlay::{Bind, Server};
     use std::sync::Arc;
+
+    #[test]
+    fn userns_identity_maps_preserve_caller_ids() {
+        assert_eq!(identity_map(0), "0 0 1\n");
+        assert_eq!(identity_map(1001), "1001 1001 1\n");
+        assert_eq!(identity_map(4_294_967_294), "4294967294 4294967294 1\n");
+    }
+
+    #[test]
+    fn userns_uses_direct_helper_and_private_fuse_permissions() {
+        assert!(!uses_sudo(true, 1001));
+        assert!(!uses_sudo(true, 0));
+        assert!(uses_sudo(false, 1001));
+        assert!(!uses_sudo(false, 0));
+        assert_eq!(
+            fuse_mount_options(7, 1001, 1002, true),
+            "fd=7,rootmode=40000,user_id=1001,group_id=1002,default_permissions,max_read=1048576"
+        );
+        assert_eq!(
+            fuse_mount_options(7, 1001, 1002, false),
+            "fd=7,rootmode=40000,user_id=1001,group_id=1002,allow_other,default_permissions,max_read=1048576"
+        );
+    }
 
     #[test]
     fn helper_entry() {

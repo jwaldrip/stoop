@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Collect non-gating overlay timings in a private runner-temp fixture."""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+FUSE_TIERS = ("fuse-userns", "fuse-sudo", "fuse-host")
+CASES = [
+    ("native", "native", "native-direct", None),
+    ("nfs-sudo-standard-release", "nfs-sudo", "standard-release", None),
+] + [
+    (f"{tier}-{profile}-{mode}", tier, profile, mode)
+    for tier in FUSE_TIERS
+    for profile, mode in (
+        ("standard-release", "cached"),
+        ("instrumented-release", "cached"),
+        ("instrumented-release", "zero"),
+    )
+]
+WORKLOADS = ("walk", "jest")
+PAYLOAD = b"abcdefgh"
+
+# Outside each observed root, so the workload implementation is not one of the
+# 20,000 inputs. Both invocations use exactly the same command and environment.
+WORKER = r'''import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+
+mode = sys.argv[1]
+if mode == "walk":
+    files = directories = size = 0
+    for directory, children, names in os.walk("."):
+        directories += len(children)
+        for name in names:
+            path = os.path.join(directory, name)
+            info = os.stat(path, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_size != 8:
+                raise RuntimeError("unexpected file: " + path)
+            with open(path, "rb") as stream:
+                data = stream.read()
+            if data != b"abcdefgh":
+                raise RuntimeError("unexpected content: " + path)
+            files += 1
+            size += len(data)
+    if (directories, files, size) != (200, 20000, 160000):
+        raise RuntimeError("unexpected walk counts: " + repr((directories, files, size)))
+    print("WALK_OK directories=200 files=20000 bytes=160000", flush=True)
+elif mode == "jest":
+    install = subprocess.run([sys.argv[2], "ci", "--offline", "--ignore-scripts",
+                              "--no-audit", "--no-fund", "--progress=false"])
+    if install.returncode:
+        raise SystemExit(install.returncode)
+    jest = subprocess.run([str(Path.cwd() / "node_modules/.bin/jest"),
+                           "--runInBand", "--ci", "--no-cache", "--json"],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    print(jest.stderr, end="", flush=True)
+    if jest.returncode:
+        print(jest.stdout, end="", flush=True)
+        raise SystemExit(jest.returncode)
+    try:
+        result = json.loads(jest.stdout)
+    except (TypeError, ValueError) as error:
+        print(jest.stdout, end="", flush=True)
+        raise SystemExit("Jest did not return JSON: " + str(error))
+    if (result.get("success") is not True or result.get("numTotalTests") != 1
+            or result.get("numPassedTests") != 1 or result.get("numFailedTests") != 0
+            or result.get("numPendingTests") != 0):
+        print(jest.stdout, end="", flush=True)
+        raise SystemExit("Jest result did not prove the expected passing test")
+    print("JEST_OK total=1 passed=1 failed=0", flush=True)
+else:
+    raise SystemExit("unknown workload")
+'''
+
+
+def run_to_log(command, *, cwd, env, log, timeout):
+    started = time.monotonic()
+    result = {"exit_code": None, "timed_out": False, "error": None}
+    with log.open("w", encoding="utf-8") as output:
+        try:
+            process = subprocess.Popen(
+                command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        except OSError as error:
+            result["error"] = str(error)
+            print(f"Could not start command: {error}", file=output)
+        else:
+            try:
+                process.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                result["timed_out"] = True
+                print(f"Command timed out after {timeout} seconds", file=output, flush=True)
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+            result["exit_code"] = process.returncode
+    result["elapsed_seconds"] = time.monotonic() - started
+    return result
+
+
+def show_log(label, path, result):
+    print(f"--- {label} exit={result['exit_code']} log={path} ---", flush=True)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    # The complete log remains at the printed path for CI artifact collection.
+    if len(text) > 24000:
+        print(f"[log truncated in console; {len(text)} characters on disk]", flush=True)
+        text = text[-24000:]
+    print(text, end="" if text.endswith("\n") else "\n", flush=True)
+
+
+def clean_environment(scratch):
+    excluded = ("STOOP_", "GIT_", "NPM_CONFIG_", "npm_config_")
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(excluded)
+           and key not in ("GITHUB_ACTIONS", "RUNNER_TEMP", "NODE_OPTIONS", "NODE_ENV")}
+    home = scratch / "home"
+    config = scratch / "xdg"
+    home.mkdir()
+    config.mkdir()
+    env.update({
+        "HOME": str(home), "XDG_CONFIG_HOME": str(config), "CI": "true",
+        "STOOP_DEBUG": "1", "STOOP_REPORT": "off", "STOOP_SHIMS": "off",
+        "DO_NOT_TRACK": "1", "PYTHONDONTWRITEBYTECODE": "1",
+    })
+    return env
+
+
+def note_unavailable(row, reason, log):
+    row.update(status="unavailable", error=reason)
+    log.write_text(reason + "\n", encoding="utf-8")
+    print(f"{row['case_id']}/{row['workload']}/{row['invocation']}: {reason}", flush=True)
+
+
+def make_walk(root):
+    root.mkdir(parents=True)
+    for number in range(200):
+        directory = root / f"dir-{number:03d}"
+        directory.mkdir()
+        for item in range(100):
+            (directory / f"file-{item:03d}").write_bytes(PAYLOAD)
+
+
+def prepare_jest(seed, cache, npm, env, log, timeout):
+    if not npm:
+        log.write_text("npm was not found in PATH\n", encoding="utf-8")
+        return "npm was not found in PATH"
+    seed.mkdir()
+    cache.mkdir()
+    (seed / "package.json").write_text(json.dumps({
+        "name": "stoop-overlay-measure-fixture", "version": "1.0.0", "private": True,
+        "devDependencies": {"jest": "29.7.0"},
+    }, indent=2) + "\n", encoding="utf-8")
+    (seed / "sum.js").write_text("module.exports = (a, b) => a + b;\n", encoding="utf-8")
+    (seed / "sum.test.js").write_text(
+        "const sum = require('./sum');\ntest('adds two numbers', () => expect(sum(19, 23)).toBe(42));\n",
+        encoding="utf-8",
+    )
+    warm_env = dict(env, npm_config_cache=str(cache))
+    result = run_to_log([npm, "install", "--ignore-scripts", "--no-audit", "--no-fund",
+                         "--progress=false"], cwd=seed, env=warm_env, log=log, timeout=timeout)
+    show_log("npm warm cache", log, result)
+    if result["error"] or result["timed_out"] or result["exit_code"] != 0:
+        return (f"npm cache setup failed: exit={result['exit_code']}, "
+                f"timed_out={result['timed_out']}, error={result['error']}")
+    try:
+        lock = json.loads((seed / "package-lock.json").read_text(encoding="utf-8"))
+        installed = lock["packages"]["node_modules/jest"]["version"]
+        if installed != "29.7.0":
+            return f"package lock resolved Jest {installed!r}, expected 29.7.0"
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return f"cannot verify Jest package lock: {error}"
+    offline_log = log.with_name("npm-offline-preflight.log")
+    offline = run_to_log([npm, "ci", "--offline", "--ignore-scripts", "--no-audit",
+                          "--no-fund", "--progress=false"], cwd=seed, env=warm_env,
+                         log=offline_log, timeout=timeout)
+    show_log("npm offline cache preflight", offline_log, offline)
+    if offline["error"] or offline["timed_out"] or offline["exit_code"] != 0:
+        return (f"npm offline cache preflight failed: exit={offline['exit_code']}, "
+                f"timed_out={offline['timed_out']}, error={offline['error']}; log={offline_log}")
+    return None
+
+
+def make_jest(root, seed, cache, warmed_cache):
+    root.mkdir(parents=True)
+    for name in ("package.json", "package-lock.json", "sum.js", "sum.test.js"):
+        shutil.copy2(seed / name, root / name)
+    shutil.copytree(warmed_cache, cache)
+
+
+def classify(row, text, process, first):
+    tier, workload, invocation = row["tier_requested"], row["workload"], row["invocation"]
+    row["exit_code"] = process["exit_code"]
+    markers = re.findall(r"^stoop: overlay frontend=(fuse|nfs) tier=(fuse-userns|fuse-sudo|nfs-sudo|fuse-host)$",
+                         text, re.MULTILINE)
+    selected = {name for frontend, name in markers
+                if frontend == ("nfs" if name == "nfs-sudo" else "fuse")}
+    if len(selected) == 1:
+        row.update(actual_tier=next(iter(selected)), actual_tier_source="log")
+    key = "walk" if workload == "walk" else "jest"
+    recorded = bool(re.search(rf"^stoop: recorded [0-9]+ inputs for {key}$", text, re.MULTILINE))
+    skipped = bool(re.search(rf"^stoop: skip {key}:", text, re.MULTILINE))
+    if tier == "native":
+        row.update(state="native", actual_tier="native", actual_tier_source="direct")
+    elif recorded != skipped:
+        row["state"] = "record" if recorded else "skip"
+    expected_marker = ("WALK_OK directories=200 files=20000 bytes=160000" if workload == "walk"
+                       else "JEST_OK total=1 passed=1 failed=0")
+    marker_ok = expected_marker in text.splitlines()
+    reasons = []
+    if process["error"]:
+        reasons.append("command could not start: " + process["error"])
+    if process["timed_out"]:
+        reasons.append("command timed out")
+    if process["exit_code"] not in (None, 0):
+        reasons.append(f"command exited {process['exit_code']}")
+    if tier != "native":
+        if len(selected) > 1:
+            reasons.append("multiple overlay tiers reported")
+        if row["state"] == "skip":
+            if marker_ok:
+                reasons.append("a skipped command unexpectedly emitted a workload result")
+            if (not first or first["status"] != "ok" or first["state"] != "record"
+                    or first["actual_tier"] != tier):
+                reasons.append("skip has no verified preceding record from this tier")
+            elif not selected:
+                # A skip does not launch the overlay, so its tier is tied to the
+                # verified record in this fresh, private store rather than invented.
+                row.update(actual_tier=tier, actual_tier_source="preceding_record")
+        elif row["state"] == "record":
+            if not marker_ok:
+                reasons.append("workload result is missing")
+            if not selected:
+                reasons.append("selected-tier marker is missing")
+        else:
+            reasons.append("record/skip marker is missing or ambiguous")
+        if row["actual_tier"] is not None and row["actual_tier"] != tier:
+            reasons.append(f"reported tier {row['actual_tier']} differs from requested {tier}")
+        if invocation == 1 and row["state"] != "record":
+            reasons.append("first invocation did not record a proof")
+    elif not marker_ok:
+        reasons.append("workload result is missing")
+    if row["requested_validity"] is not None:
+        modes = set(re.findall(r"^stoop: fuse validity=(cached|zero)$", text, re.MULTILINE))
+        if len(modes) > 1:
+            reasons.append("multiple FUSE validity modes reported")
+        elif modes:
+            row.update(actual_validity=next(iter(modes)), actual_validity_source="log")
+        elif (row["state"] == "skip" and first and first["status"] == "ok"
+              and first["actual_validity"] == row["requested_validity"]):
+            # A skip uses the separately keyed proof from the verified first run.
+            row.update(actual_validity=first["actual_validity"],
+                       actual_validity_source="preceding_record")
+        if row["actual_validity"] != row["requested_validity"]:
+            reasons.append(f"requested validity {row['requested_validity']}; "
+                           f"observed {row['actual_validity'] or 'no validity marker'}")
+    row["expected_state"] = "native" if tier == "native" else ("record" if invocation == 1 else "skip")
+    row["expected_state_matched"] = row["state"] == row["expected_state"]
+    if reasons:
+        row["status"] = ("unavailable" if process["error"] or process["timed_out"]
+                         or "overlay could not start:" in text else "failed")
+        row["error"] = "; ".join(reasons)
+    else:
+        row["status"] = "ok"
+        row["elapsed_seconds"] = round(process["elapsed_seconds"], 6)
+    return row
+
+
+def mountpoints_below(root):
+    mounts = []
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split(" - ", 1)[0].split()
+        if len(fields) < 5:
+            continue
+        name = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), fields[4])
+        path = Path(name)
+        if path == root or root in path.parents:
+            mounts.append(path)
+    return sorted(mounts, key=lambda path: len(path.parts), reverse=True)
+
+
+def cleanup(scratch, env, log):
+    # Only paths beneath the mkdtemp directory can be unmounted or removed.
+    mounts = mountpoints_below(scratch)
+    if mounts is None:
+        log.write_text("Cannot inspect mountinfo; scratch retained: " + str(scratch) + "\n", encoding="utf-8")
+        return "mountinfo unavailable; retained scratch " + str(scratch)
+    with log.open("w", encoding="utf-8") as output:
+        for mount in mounts:
+            helpers = []
+            if shutil.which("fusermount3"):
+                helpers.append([shutil.which("fusermount3"), "-uz", str(mount)])
+            if shutil.which("sudo"):
+                helpers.append([shutil.which("sudo"), "-n", "umount", "-l", str(mount)])
+            for command in helpers:
+                try:
+                    result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=output,
+                                            stderr=subprocess.STDOUT, env=env, timeout=10)
+                    print(f"unmount {mount}: exit {result.returncode}", file=output, flush=True)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    print(f"unmount {mount}: {error}", file=output, flush=True)
+                if mount not in (mountpoints_below(scratch) or []):
+                    break
+        remaining = mountpoints_below(scratch)
+        if remaining is None or remaining:
+            print(f"scratch retained, remaining mounts: {remaining}", file=output)
+            return "scratch retained because mounts remain or mountinfo became unavailable"
+        try:
+            shutil.rmtree(scratch)
+        except OSError as error:
+            print(f"scratch cleanup failed: {error}", file=output)
+            # Elevated cleanup is limited to the newly created scratch root.
+            sudo = shutil.which("sudo")
+            if not sudo:
+                return f"scratch cleanup failed: {error}; retained {scratch}"
+            try:
+                result = subprocess.run([sudo, "-n", "rm", "-rf", "--", str(scratch)],
+                                        stdin=subprocess.DEVNULL, stdout=output,
+                                        stderr=subprocess.STDOUT, env=env, timeout=30)
+            except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                return f"scratch cleanup failed: {cleanup_error}; retained {scratch}"
+            if result.returncode or scratch.exists():
+                return f"scratch cleanup failed: sudo exit {result.returncode}; retained {scratch}"
+        print("scratch removed", file=output)
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stoop", help="path to the release musl stoop binary")
+    parser.add_argument("--instrumented-stoop", required=True,
+                        help="optimized musl release binary built with fault-injection and debug assertions")
+    parser.add_argument("--output-dir", required=True, help="new directory under RUNNER_TEMP or the system temp directory")
+    parser.add_argument("--timeout", type=int, default=1800, help="per-command safety timeout in seconds")
+    args = parser.parse_args()
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    temp_root = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()).resolve(strict=True)
+    output = Path(args.output_dir).resolve()
+    if output == temp_root or temp_root not in output.parents:
+        parser.error(f"--output-dir must be a new directory below {temp_root}")
+    output.mkdir(parents=False, exist_ok=False)
+    logs = output / "logs"
+    logs.mkdir()
+    scratch = Path(tempfile.mkdtemp(prefix="stoop-overlay-measure-", dir=temp_root)).resolve()
+    results_file = output / "results.json"
+    rows = [{"case_id": case_id, "tier_requested": tier, "build_profile": profile,
+             "requested_validity": mode, "actual_validity": None, "actual_validity_source": None,
+             "workload": workload, "invocation": invocation, "status": "pending",
+             "state": "unknown", "actual_tier": None, "actual_tier_source": None,
+             "exit_code": None, "elapsed_seconds": None,
+             "log": f"logs/{case_id}-{workload}-{invocation}.log", "error": None}
+            for case_id, tier, profile, mode in CASES
+            for workload in WORKLOADS for invocation in (1, 2)]
+    results = {"architecture": platform.machine(), "system": platform.system(),
+               "timeout_seconds": args.timeout,
+               "build_labels_source": "caller-supplied paths; optimization, libc and assertion settings are not inspected",
+               "fuse_conf": {}, "setup": {}, "runs": rows, "cleanup_error": None}
+
+    def save():
+        results_file.write_text(json.dumps(results, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    try:
+        try:
+            results["fuse_conf"] = {"status": "ok", "path": "/etc/fuse.conf",
+                                    "contents": Path("/etc/fuse.conf").read_text(encoding="utf-8", errors="replace")}
+        except OSError as error:
+            results["fuse_conf"] = {"status": "unavailable", "path": "/etc/fuse.conf", "error": str(error)}
+        print("FUSE_CONF " + json.dumps(results["fuse_conf"], sort_keys=True), flush=True)
+        env = clean_environment(scratch)
+        worker = scratch / "workload.py"
+        worker.write_text(WORKER, encoding="utf-8")
+        seed, warmed_cache = scratch / "seed", scratch / "npm-cache"
+        npm = shutil.which("npm")
+        node = shutil.which("node")
+        for name, program in (("node", node), ("npm", npm)):
+            path = logs / f"{name}-version.log"
+            if program:
+                version = run_to_log([program, "--version"], cwd=scratch, env=env, log=path, timeout=args.timeout)
+                results["setup"][name] = {"path": program, "exit_code": version["exit_code"],
+                                          "output": path.read_text(encoding="utf-8", errors="replace").strip(),
+                                          "error": version["error"] or ("timed out" if version["timed_out"] else None)}
+            else:
+                path.write_text(f"{name} was not found in PATH\n", encoding="utf-8")
+                results["setup"][name] = {"path": None, "exit_code": None, "error": "not found in PATH"}
+        warm_log = logs / "npm-warm.log"
+        try:
+            jest_error = prepare_jest(seed, warmed_cache, npm, env, warm_log, args.timeout)
+        except OSError as error:
+            jest_error = f"npm fixture setup failed: {error}"
+            warm_log.write_text(jest_error + "\n", encoding="utf-8")
+        results["setup"]["jest_cache"] = {"status": "ok" if jest_error is None else "unavailable",
+                                          "error": jest_error, "log": "logs/npm-warm.log"}
+        binaries = {}
+        for profile, supplied in (("standard-release", args.stoop),
+                                  ("instrumented-release", args.instrumented_stoop)):
+            path = Path(supplied).resolve()
+            entry = {"path": str(path), "sha256": None, "error": None,
+                     "supplied_profile": ("release musl" if profile == "standard-release" else
+                                          "optimized release musl, fault-injection, debug assertions")}
+            if not path.is_file() or not os.access(path, os.X_OK):
+                entry["error"] = f"stoop binary is not executable: {path}"
+            else:
+                try:
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    entry["sha256"] = digest.hexdigest()
+                except OSError as error:
+                    entry["error"] = f"cannot read stoop binary {path}: {error}"
+            binaries[profile] = entry
+        if (binaries["standard-release"]["sha256"] is not None
+                and binaries["standard-release"]["sha256"] == binaries["instrumented-release"]["sha256"]):
+            for entry in binaries.values():
+                entry["error"] = "standard and instrumented binaries have identical content"
+        results["setup"]["stoop_binaries"] = binaries
+        save()
+        for case_id, tier, profile, mode in CASES:
+            binary = None if tier == "native" else Path(binaries[profile]["path"])
+            binary_error = None if tier == "native" else binaries[profile]["error"]
+            for workload in WORKLOADS:
+                pair = [row for row in rows if row["case_id"] == case_id and row["workload"] == workload]
+                fixture = scratch / case_id / workload
+                store = scratch / "stores" / case_id / workload
+                cache = scratch / "tier-caches" / case_id
+                error = jest_error if workload == "jest" else None
+                if binary_error:
+                    error = binary_error
+                if tier != "native" and sys.platform != "linux":
+                    error = "overlay tiers require Linux"
+                if not error:
+                    try:
+                        if workload == "walk":
+                            make_walk(fixture)
+                        else:
+                            make_jest(fixture, seed, cache, warmed_cache)
+                    except OSError as exception:
+                        error = f"{workload} fixture setup failed: {exception}"
+                run_env = dict(env)
+                if workload == "jest":
+                    run_env["npm_config_cache"] = str(cache)
+                if tier != "native":
+                    run_env["STOOP_OVERLAY_TIERS"] = tier
+                if mode == "zero":
+                    run_env["STOOP_FUSE_ZERO_CACHE"] = "1"
+                workload_command = [sys.executable, "-u", str(worker), workload]
+                if workload == "jest":
+                    workload_command.append(npm or "npm")
+                command = workload_command if tier == "native" else [
+                    str(binary), "run", "--root", str(fixture), "--store", str(store),
+                    "--observer", "overlay", "--key", workload, "--", *workload_command,
+                ]
+                for row in pair:
+                    log = output / row["log"]
+                    if error:
+                        note_unavailable(row, error, log)
+                    else:
+                        process = run_to_log(command, cwd=fixture, env=run_env, log=log, timeout=args.timeout)
+                        show_log(f"{case_id}/{workload}/{row['invocation']}", log, process)
+                        classify(row, log.read_text(encoding="utf-8", errors="replace"), process,
+                                 pair[0] if row["invocation"] == 2 else None)
+                    print("RESULT " + json.dumps(row, sort_keys=True), flush=True)
+                    save()
+    finally:
+        try:
+            results["cleanup_error"] = cleanup(scratch, os.environ.copy(), logs / "cleanup.log")
+        except OSError as error:
+            results["cleanup_error"] = f"cleanup failed: {error}; retained {scratch}"
+        save()
+        print(f"RESULTS_JSON={results_file}", flush=True)
+        print(f"LOG_DIRECTORY={logs}", flush=True)
+        if results["cleanup_error"]:
+            print(f"CLEANUP_ERROR={results['cleanup_error']}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
