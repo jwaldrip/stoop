@@ -1,6 +1,6 @@
 # stoop for agents
 
-stoop runs only what matters. It wraps a command, observes repository inputs through a filesystem overlay, and skips the command when its proof still matches.
+stoop runs only what matters. It wraps a command, observes the tracked files it reads through a filesystem overlay, and skips the command when its proof still matches.
 
 This guide is for an agent that uses stoop in someone's repository or in CI. It does not cover developing stoop itself. The human docs are at https://stoop.build.
 
@@ -68,11 +68,11 @@ Each decision is one line on stderr:
 - `stoop: skip KEY: N inputs unchanged since T ago (Xms)`. A proof matched, and the command did not run. When the proof records a duration, the line ends with `; the recorded run took D` after any restore details. The duration includes observation overhead.
 - `stoop: run KEY: REASON`. No proof matched. REASON says what differed from the newest proof: `no proof yet`, `src/main.rs changed`, ``env `NAME` changed``, `proof expired`, or `STOOP_FULL is set`. An added or removed environment variable is reported as ``env `NAME` changed (added)`` or ``env `NAME` changed (removed)``. A newly counted name that is unset is reported as ``env `NAME` changed (newly counted, unset)``. When more names differ, the reason ends with `(+N more)`. `stoop explain` lists up to 20 differing names per proof. Environment values are not printed.
 - `stoop: recorded N inputs for KEY`. The run passed and a proof was written.
-- `stoop: not recorded: REASON`. The run passed, but stoop cannot record a proof. The reason can be a `.git` read or a probe that changed.
+- `stoop: not recorded: REASON`. The run passed, but stoop cannot record a proof. The reason can be a probe that changed, or a file that changed while keeping its size and modification time.
 
 A failed run writes no new proof. Prior proofs normally remain; if a forced recording run matched a proof and then failed, stoop drops the key's local proofs. `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.
 
-Linux uses FUSE or NFS; macOS uses NFS. macOS Git checkout recording is under investigation after runs were refused as `.git` reads. Windows source builds use SMB on build 26100 or later, but there is no Windows release binary yet: https://github.com/jwaldrip/stoop/issues/320 tracks paths that can bypass the mapped drive. If the mount cannot start, stoop runs the command without a proof and returns its exit status.
+Linux uses FUSE or NFS; macOS uses NFS. Recording in a Git checkout on macOS is under investigation. Windows source builds use SMB on build 26100 or later, but there is no Windows release binary yet: https://github.com/jwaldrip/stoop/issues/320 tracks paths that can bypass the mapped drive. If the mount cannot start, stoop runs the command without a proof and returns its exit status.
 
 Use `explain` to see the decision without launching the command. It checks local proofs only; configured probes can run. It exits 0 for a skip and 1 for a run.
 
@@ -96,7 +96,7 @@ Legacy commands may still pass `'{changed}'` or `'$STOOP_CHANGED'` as a quoted a
 
 ## What a skip means
 
-A skip compares observed repository inputs, relevant environment names and probe output. Opened files count whether tracked by Git or not. Names-only listings count tracked names, except at the repository root, whose listing does not count. Attribute-bearing listings also observe the files whose attributes they return. Outside Git and inside a nested repository, names-only listings count every name.
+A skip compares the observed tracked inputs, relevant environment names and probe output. Only tracked files count in a Git repository: an opened file counts by content when Git tracks it, and an untracked file never counts. Names-only listings count tracked names, except at the repository root, whose listing does not count. Attribute-bearing listings also observe the tracked files whose attributes they return. Outside Git, and inside a nested repository or submodule, names-only listings count every name.
 
 A name is relevant if the command or a qualifying input names it, it is an implicit runtime setting, or it was forced with `--env`. A tool can read a variable without any of those signals; declare such dependencies with `--env`. `STOOP_ENV_COUNT_ALL=1` restores the earlier default for unnamed non-runner names. Effective ignore rules must also match.
 

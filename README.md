@@ -6,7 +6,7 @@
 <h3 align="center">Run only what matters.</h3>
 
 <p align="center">
-  Wrap a command. <b>stoop</b> observes its repository inputs and skips it when its proof still matches.<br>
+  Wrap a command. <b>stoop</b> observes the tracked files it reads and skips it when its proof still matches.<br>
   No input lists to write, and none to keep current.
 </p>
 
@@ -44,13 +44,13 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 ## How it works
 
 1. Watch: stoop serves the repository through a filesystem overlay and observes the command's requests through that mount.
-2. Record: A passing run can record file contents, absent names, directory listings, relevant environment, and outputs inside the repository.
+2. Record: A passing run can record the contents of tracked files, absent names, directory listings, relevant environment, and outputs inside the repository.
 3. Compare: Next time stoop checks those inputs, the effective ignore rules, outputs, and any probe results. If they match, the command is skipped.
 4. When unsure, run: A missing proof or an unavailable overlay makes the command run. Unsafe observations prevent a proof from being recorded.
 
-Opened files inside the repository count whether tracked by Git or not. A names-only directory listing counts Git-tracked names, except at the repository root, whose listing never counts. Attribute-bearing listings also observe the files whose attributes they return. Outside Git and inside a nested repository, names-only listings count every name.
+In a Git repository only tracked files count. A file Git does not track never counts, even when the command reads it, and nothing under a directory that holds no tracked file counts, such as `node_modules`, `dist` or `target`. A tracked file counts by content when the command opens it, and also when the command gets its attributes through a stat or an attribute-bearing listing. A name the command looked for and did not find counts, compared against Git, so adding the file to Git makes the command run again. A names-only directory listing counts the tracked names in that directory, except at the repository root, whose listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.
 
-The overlay does not observe files outside the repository, network activity, the clock, or randomness. A toolchain updated in place outside the repository is not detected.
+The overlay does not observe files outside the repository, network activity, the clock, or randomness. Files Git does not track are served through the mount, but they never count. A toolchain updated in place outside the repository is not detected.
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
@@ -64,7 +64,11 @@ Failed recording runs normally retain prior proofs. A failed forced run with a m
 
 ## Upgrading to the overlay
 
-This release removes ptrace and DTrace tracing. Existing proofs go cold; the next eligible passing run records them again. A network-dependent command can now be recorded and skipped, so use `--probe` when external state can change its result.
+Only files Git tracks count from this release on. In v0.7.0 a file the command opened counted whether Git tracked it or not, so a step that reads only installed dependencies or build output is no longer run again when those change. Add `--probe` for the lockfile or the output that step depends on, for example `--probe 'git hash-object package-lock.json'`.
+
+A step that reads `.git` used to be refused a proof, so it ran every time. It is now recorded and skipped, so add a `--probe` such as `--probe 'git rev-parse HEAD'` when its result depends on history. A step that depends on the network used to be refused a proof unless `--allow-network` was given. It is now recorded and skipped unless a `--probe` names the external state. `--allow-network` is accepted and has no effect.
+
+This release also removes ptrace and DTrace tracing. Existing proofs go cold; the next eligible passing run records them again.
 
 On `ubuntu-slim`, the overlay cannot start, so commands run without proofs even where the earlier tracer could skip them. To go back, pin both the binary and the Action to the previous release.
 
@@ -129,7 +133,7 @@ Set `STOOP_ALLOW_USES` in workflow or job environment to a comma- or newline-sep
 
 | Input | Plan-time handling |
 |---|---|
-| Repository inputs | Compared against the selected git tree and earlier recorded step outputs |
+| Tracked files | Compared against the selected git tree and earlier recorded step outputs |
 | State before a recorded write | Compared before applying its outputs; unknown prior state makes the job run |
 | Files outside the repository and most runner environment | Assumed under the job definition and maximum age, not checked on the plan runner |
 | GitHub event payload and known GitHub variables | Compared with the plan job's values |
@@ -151,7 +155,7 @@ The SHA-256 check detects corruption and a tampered mirror, but a compromised re
 
 Linux tries four mount tiers in order: `fuse-userns`, `fuse-sudo`, `nfs-sudo`, then `fuse-host`. The first three use private namespaces; the last is visible host-wide. `STOOP_OVERLAY_TIERS` selects or reorders tiers for diagnosis.
 
-macOS uses a loopback NFS mount. If `mount_nfs` is refused, check the Network Volumes privacy permission. Git checkout recording on macOS is under investigation after runs were refused as `.git` reads.
+macOS uses a loopback NFS mount. If `mount_nfs` is refused, check the Network Volumes privacy permission. Recording in a Git checkout on macOS is under investigation.
 
 Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when no mount starts, the command runs without a proof and returns its own exit status. Run `stoop doctor` to check the host.
 
@@ -214,9 +218,9 @@ On a miss, stoop removes the placeholder and its owning option before running th
 
 | Counts as an input | How |
 |---|---|
-| Repository files the command opens or inspects | Opened files count by content, whether tracked by Git or not. A stat or an attribute-bearing listing counts the attributes it returns |
+| Tracked files the command opens or inspects | Count by content when opened, and by attributes when a stat or an attribute-bearing listing returns them. Untracked files never count |
 | Absent names and directory listings | A missing name counts; a names-only listing counts tracked names, except at the repository root |
-| The environment | Names count when named by the command or a qualifying input, or on the implicit runtime list. Runner names use repository inputs for ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
+| The environment | Names count when named by the command or a qualifying input, or on the implicit runtime list. Runner names count from tracked input files in ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
@@ -236,6 +240,7 @@ The overlay's limits include:
 - Network activity: a network-dependent command can be recorded and skipped. Use `--probe` to check external state.
 - The clock and randomness: proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything.
 - Files outside the repository, including toolchains, and output written outside it.
+- Files Git does not track, even when the command reads them.
 - Another process changing the repository during a run, and the repository root's directory listing.
 
 [Blind spots and how to cover them](https://stoop.build/docs/blind-spots.html)
@@ -250,7 +255,7 @@ Build caches have to know what a task depends on. Most are told; stoop finds out
 | Nx | Hashes a target's configured inputs: file sets, runtime values and environment variables ([docs](https://nx.dev/docs/reference/inputs)) |
 | Turborepo | Hashes every git-tracked file in the package by default; `inputs` narrows it ([docs](https://turborepo.dev/docs/crafting-your-repository/configuring-tasks)) |
 | `actions/cache` | You compose the key, usually from `hashFiles()` over globs you choose ([docs](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)) |
-| **stoop** | Observes repository files and names the command accesses through its overlay |
+| **stoop** | Observes tracked files and names the command accesses through its overlay |
 
 Those tools also offer task graphs and, in Bazel's case, remote execution. stoop restores outputs a command names with `--restore`; it is one binary around one command and works inside any of them.
 

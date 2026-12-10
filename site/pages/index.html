@@ -1,4 +1,4 @@
-<!--meta {"title": "stoop: run only what matters", "description": "stoop wraps a command, observes its repository inputs, and skips it when its proof still matches."}-->
+<!--meta {"title": "stoop: run only what matters", "description": "stoop wraps a command, observes the tracked files it reads, and skips it when its proof still matches."}-->
 <body class="home">
 <a class="skip" href="#main">Skip to the page</a>
 <div data-chrome-progress role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100"></div>
@@ -30,7 +30,7 @@
   <div class="hero">
     <div class="pitch">
       <h1>Run only what <em>matters.</em></h1>
-      <p class="lede"><strong>stoop</strong> wraps a command and observes the repository inputs it uses. The next time, if its proof still matches, it skips the command. Otherwise it runs and records again when it can.</p>
+      <p class="lede"><strong>stoop</strong> wraps a command and observes the tracked files it uses. The next time, if its proof still matches, it skips the command. Otherwise it runs and records again when it can.</p>
       <div class="install" data-tabs>
         <div role="tablist" aria-label="Install">
           <button role="tab" id="i1" aria-controls="ip1" aria-selected="true">Linux and macOS</button>
@@ -92,7 +92,7 @@
 <section class="bench" id="numbers">
   <div>
     <h2>The same build, twice.</h2>
-    <p>The earlier observer's transcript above, timed with the shell's <code>time</code>. The overlay observes repository inputs; it does not observe the toolchain outside the repository.</p>
+    <p>The earlier observer's transcript above, timed with the shell's <code>time</code>. The overlay observes tracked files; it does not observe the toolchain outside the repository.</p>
   </div>
   <div class="runs">
     <div class="measure"><p class="t">3.64&thinsp;s</p><div class="track"><span class="fill" style="width:100%"></span></div><p>First run: cargo built the project while the earlier observer traced it, then recorded 668 inputs.</p></div>
@@ -117,13 +117,13 @@
     <img src="images/03-ledge-800.webp" srcset="images/03-ledge-800.webp 800w, images/03-ledge.webp 1536w" sizes="(max-width: 900px) 100vw, 55vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a limestone ledge, eye fixed on the valley far below." data-chrome-lightbox>
     <div>
       <h2>It watches what commands read.</h2>
-      <p>Declared inputs drift. Someone adds a config file or a script reads an environment variable, and the cache key never hears about it. stoop observes repository inputs through its mount.</p>
+      <p>Declared inputs drift. Someone adds a config file or a script reads an environment variable, and the cache key never hears about it. stoop observes the tracked files a command reads through its mount.</p>
     </div>
   </div>
   <div class="beats" data-tabs>
     <div role="tablist" aria-label="How stoop decides" aria-orientation="vertical">
       <button role="tab" id="b1" aria-controls="q1" aria-selected="true"><span class="n">01</span><span><b>Watch</b><span class="d">Repository requests through a filesystem overlay.</span></span></button>
-      <button role="tab" id="b2" aria-controls="q2" aria-selected="false" tabindex="-1"><span class="n">02</span><span><b>Record</b><span class="d">A proof of the passing run's repository inputs.</span></span></button>
+      <button role="tab" id="b2" aria-controls="q2" aria-selected="false" tabindex="-1"><span class="n">02</span><span><b>Record</b><span class="d">A proof of the passing run's tracked inputs.</span></span></button>
       <button role="tab" id="b3" aria-controls="q3" aria-selected="false" tabindex="-1"><span class="n">03</span><span><b>Compare</b><span class="d">Check recorded inputs; skip only on a match.</span></span></button>
       <button role="tab" id="b4" aria-controls="q4" aria-selected="false" tabindex="-1"><span class="n">04</span><span><b>When unsure, run</b><span class="d">A rerun is cheap. A missed failure is not.</span></span></button>
     </div>
@@ -132,8 +132,8 @@
         <h3 class="vh">Watch</h3>
         <p>stoop serves the repository through a filesystem overlay. It records requests made through the mount, including requests by child processes.</p>
         <dl class="calls">
-          <dt>opened</dt><dd>for reading</dd>
-          <dt>attributes</dt><dd>files whose attributes the command receives</dd>
+          <dt>opened</dt><dd>for reading; only tracked files count</dd>
+          <dt>attributes</dt><dd>tracked files whose attributes the command receives</dd>
           <dt>looked up</dt><dd>including lookups that found nothing</dd>
           <dt>listed</dt><dd>tracked names, except at the repository root</dd>
           <dt>followed</dt><dd>as a symlink inside the repository</dd>
@@ -143,7 +143,7 @@
       </div>
       <div class="panel" role="tabpanel" id="q2" aria-labelledby="b2">
         <h3 class="vh">Record</h3>
-        <p>When the command passes, stoop can write a proof: repository file contents, absent names, eligible directory listings, relevant environment, and what the run wrote inside the repository. A failing run records nothing.</p>
+        <p>When the command passes, stoop can write a proof: tracked file contents, absent names, eligible directory listings, relevant environment, and what the run wrote inside the repository. A failing run records nothing.</p>
         <div class="term" data-title="earlier observer, captured on Linux" role="img" aria-label="Earlier observer: stoop records inputs, then stoop ls lists the key with its proofs and inputs.">
           <div class="out">stoop: recorded 668 inputs for cargo-46fcb2881638d3cc</div>
           <div class="cmd">stoop ls</div>
@@ -154,7 +154,7 @@
       <div class="panel" role="tabpanel" id="q3" aria-labelledby="b3">
         <h3 class="vh">Compare</h3>
         <p>Next time it hashes the same paths. If inputs and environment match and outputs are in place or eligible for restore, the command is skipped. <code>stoop explain</code> says what would happen without running anything, and exits 1 when it would run.</p>
-        <div class="term" data-title="captured on Linux, exit 1" role="img" aria-label="Terminal session: after an edit to src/ignore.rs, stoop explain names the changed file and says cargo build would run.">
+        <div class="term" data-title="earlier observer, captured on Linux, exit 1" role="img" aria-label="Terminal session: after an edit to src/ignore.rs, stoop explain names the changed file and says cargo build would run.">
           <div class="cmd">echo '// tweak' &gt;&gt; src/ignore.rs</div>
           <div class="cmd">stoop explain -- cargo build</div>
           <div class="out">proof 1 (1s ago):
@@ -305,7 +305,7 @@
     <h2>Inputs and blind spots.</h2>
     <table>
       <tbody>
-        <tr><th scope="row">Repository files</th><td>Opened files count by content, whether tracked by Git or not. A stat or an attribute-bearing listing counts the attributes it returns. Names-only listings count tracked names, except at the root.</td></tr>
+        <tr><th scope="row">Tracked files</th><td>Count by content when opened, and by attributes when a stat or an attribute-bearing listing returns them. Untracked files never count. Names-only listings count tracked names, except at the root.</td></tr>
         <tr><th scope="row">A file that was absent and appears</th><td>Recorded as absent inside the repository, so a new config file that would be picked up triggers a run.</td></tr>
         <tr><th scope="row">The environment</th><td>Names count when the command or a qualifying input names them, an implicit rule applies, or <code>--env NAME</code> forces them. <code>--ignore-env NAME</code> exempts a name unless forced.</td></tr>
         <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there unchanged, unless named with <code>--restore</code> and absent. Throwaway output goes in <code>.stoopignore</code>.</td></tr>
@@ -341,7 +341,7 @@
       <tr><th scope="row">Nx</th><td>Hashes a target's inputs: file sets, runtime values and environment variables named in <code>nx.json</code> or project config. <a class="src" href="https://nx.dev/docs/reference/inputs">nx.dev</a></td><td><code>inputs</code> and <code>namedInputs</code></td></tr>
       <tr><th scope="row">Turborepo</th><td>By default hashes every git-tracked file in the package; the <code>inputs</code> key narrows it. <a class="src" href="https://turborepo.dev/docs/crafting-your-repository/configuring-tasks">turborepo.dev</a></td><td><code>inputs</code> globs</td></tr>
       <tr><th scope="row">actions/cache</th><td>You compose the key, usually from <code>hashFiles()</code> over globs you choose. <a class="src" href="https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching">docs.github.com</a></td><td>The key expression</td></tr>
-      <tr class="us"><th scope="row">stoop</th><td>Observes repository files and names accessed through its overlay.</td><td>Nothing. A <code>.stoopignore</code> for noise, if you want one.</td></tr>
+      <tr class="us"><th scope="row">stoop</th><td>Observes tracked files and names accessed through its overlay.</td><td>Nothing. A <code>.stoopignore</code> for noise, if you want one.</td></tr>
     </tbody>
   </table>
 </section>

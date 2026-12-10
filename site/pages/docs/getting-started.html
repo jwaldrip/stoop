@@ -8,7 +8,7 @@
 <pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
 <span class="p">$</span> cargo build --release      <span class="c"># binary at target/release/stoop</span></code></pre>
 <div class="note">
-  <p><strong>stoop uses a filesystem overlay.</strong> Linux uses FUSE or NFS, and macOS uses NFS. macOS Git checkout recording is under investigation after runs were refused as <code>.git</code> reads. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount cannot start, the command runs without a proof.</p>
+  <p><strong>stoop uses a filesystem overlay.</strong> Linux uses FUSE or NFS, and macOS uses NFS. Recording in a Git checkout on macOS is under investigation. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount cannot start, the command runs without a proof.</p>
 </div>
 
 <h2 id="first-run">Wrap a command</h2>
@@ -44,7 +44,7 @@ cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294
 <p>Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext, so anyone who can restore a shared cache can read them. See the <a href="cli.html#opt-restore">restore options and limits</a>.</p>
 
 <h2 id="not-recorded">When it refuses to record</h2>
-<p>When the overlay cannot start, stoop runs the command without a proof and returns its exit status. It also declines to record an unsafe observation, such as a <code>.git</code> read or a changed probe. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
+<p>When the overlay cannot start, stoop runs the command without a proof and returns its exit status. It also declines to record an unsafe observation, such as a file that changed while keeping its size and modification time, or a changed probe. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
 
 <h2 id="ci">Then put it in CI</h2>
 <p>In GitHub Actions, add the action after checkout and use <code>stoop sh</code> as the job's shell. The <code>run:</code> lines stay plain:</p>

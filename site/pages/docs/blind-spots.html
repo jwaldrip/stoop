@@ -8,7 +8,16 @@
 
 <h2 id="root-listing">Listing the repository root</h2>
 <p>A proof does not record the entry list of the repository root. A command that depends only on which top-level names exist can be skipped when a name appears or disappears.</p>
-<p>Below the root, a names-only listing counts Git-tracked names after ignore rules; untracked names do not count. Outside Git and inside a nested repository, every name counts. A listing that returns attributes also observes those files: Windows enumerations carry attributes, while on Linux and macOS this depends on the tool.</p>
+<p>Below the root, a names-only listing counts Git-tracked names after ignore rules; untracked names do not count. Outside Git and inside a nested repository, every name counts. A listing that returns attributes also observes the tracked files it returns: Windows enumerations carry attributes, while on Linux and macOS this depends on the tool.</p>
+
+<h2 id="untracked">Files Git does not track</h2>
+<p>In a Git repository only tracked files count. A file Git does not track never counts, so a change to it does not cause a run, even when the command reads it. The usual cases follow.</p>
+<ul>
+  <li><strong>Installed dependencies.</strong> A test step that reads only <code>node_modules</code> does not run again after a lockfile-only bump, because it never reads the lockfile.</li>
+  <li><strong>Build output from an earlier step.</strong> A test step that reads only <code>dist</code> is skipped when <code>dist</code> changed, because <code>dist</code> is not tracked.</li>
+  <li><strong>Generated code and new files.</strong> Uncommitted generated code does not count. A new source file does not count until it is added to Git.</li>
+</ul>
+<p>Name what the step depends on with <code>--probe</code>. For a step that depends on installed packages, <code>--probe 'git hash-object package-lock.json'</code> makes it run again when the lockfile changes. A path that was untracked when a proof was recorded counts from the next recorded run after it is added to Git.</p>
 
 <h2 id="clock">The clock and randomness</h2>
 <p>A test that depends on today's date or a random seed depends on state the overlay does not observe. Two settings bound how long that can hide:</p>
@@ -41,8 +50,8 @@
 <p>From the preflight checks until capture has finished, stoop assumes no other process changes the repository tree or the route to the store. A process outside the command that creates or fills a declared output root can have its files stored as the run's outputs.</p>
 <p>Another process can change the repository during a run without that change being observed. Do not rely on the proof to detect such edits.</p>
 
-<h2 id="git">Reading .git</h2>
-<p>A command that reads <code>.git</code> could depend on history, which a working-tree comparison can't see. Such runs aren't recorded. If the read can't change the result, add <code>.git</code> to <a href="stoopignore.html"><code>.stoopignore</code></a>. A write into <code>.git</code> also prevents recording.</p>
+<h2 id="git">Git history</h2>
+<p>A command can depend on history that the working tree does not show: a commit-message check that reads <code>.git</code>, a changed-files script, or a version stamp. The overlay does not count <code>.git</code>, so a later commit whose tracked files match the proof is skipped. Give such a step a probe that changes when the history changes, such as <code>--probe 'git rev-parse HEAD'</code>, or leave the step unwrapped.</p>
 
 <h2 id="links">Writes through links</h2>
 <p>A write through a symbolic link changes its target. The proof marks the run unplannable. A dangling link's target may not be captured as an output, so a runtime skip may not check it.</p>
@@ -56,7 +65,7 @@
 <p>A run that accesses a path whose name is not valid UTF-8 is not recorded. This prevents a later skip from relying on a path the proof cannot represent faithfully.</p>
 
 <h2 id="inherited-input">Inherited input</h2>
-<p>An inherited descriptor for a file inside the repository that is open for writing, or for a directory inside the repository, prevents recording, and the message names the descriptor. A file inside the repository that is open read-only counts as an input by content. Terminals, pipes, sockets, <code>/dev/null</code> and files outside the repository change nothing.</p>
+<p>An inherited descriptor for a regular file or a directory inside the repository makes the command run without a proof, and neither reuses nor records one. The message names the descriptor and the path. A redirect inside the wrapped command is unaffected. Terminals, pipes, sockets, <code>/dev/null</code> and files outside the repository change nothing.</p>
 
 <h2 id="actions">Actions and runner tools</h2>
 <p>Job records compare each downloaded action repository tree with the runner's action copy when the journal opens. Composite actions' nested refs are checked too. A later plan resolves the refs and downloads the trees again. Unsupported entries, missing copies, unresolved refs, and changed contents make the job run.</p>
@@ -69,7 +78,7 @@
 <p>A recorded blob id stands for the bytes the step read. The planner relies on the recorder taking the blob id and the content id from one read of the file. A recorder that broke that pairing could let a planned skip where hashing would run, and the planner would not notice on its own. <code>stoop plan --prefilter check</code> compares both ways for every record it evaluates, so a disagreement fails the job.</p>
 <p>Equal blob ids rest on git's object ids. Git's collision detection refuses objects that carry known SHA-1 collision attacks, and no second-preimage attack on SHA-1 is known. The planner does not check the runner's own configuration for conversions (for example <code>core.autocrlf</code> in the runner's global config); it relies on the runner setup, as hashing does.</p>
 <p>A symbolic link needs no blob id. Its blob is its target text, and checkout does not convert links, so the planner derives the id from the recorded target. A target the recorder decoded lossily is read from the repository instead.</p>
-<p>Recording drops a run's blob ids in the cases described in <a href="how-it-works.html">how it works</a>. The planner then hashes the affected files, so these cost skips and never correctness. Three cases matter most. An untracked input has no committed blob, so it never carries an id. A step that writes the index, such as one that runs <code>git add</code> or <code>git commit</code> before the command, drops the ids of its run. A global configuration or attributes file that is a symbolic link, as dotfile managers often make it, declines every blob id in every run. Git must also report its global and attribute sources in <code>git var -l</code>; a Git that does not declines every blob id.</p>
+<p>Recording drops a run's blob ids in the cases described in <a href="how-it-works.html">how it works</a>. The planner then hashes the affected files, so these cost skips and never correctness. Three cases matter most. A file Git does not track never counts as an input, so it never carries an id. A step that writes the index, such as one that runs <code>git add</code> or <code>git commit</code> before the command, drops the ids of its run. A global configuration or attributes file that is a symbolic link, as dotfile managers often make it, declines every blob id in every run. Git must also report its global and attribute sources in <code>git var -l</code>; a Git that does not declines every blob id.</p>
 
 <h2 id="changed-placeholder">Legacy changed placeholders</h2>
 <p>Unit mode has been removed. On a miss, stoop removes a quoted <code>'{changed}'</code> placeholder and its owning option before running the full command. See <a href="cli.html#changed-hook">the CLI reference</a>.</p>
@@ -78,11 +87,14 @@
 <p>stoop counts a name when it appears in the command or a qualifying input, is on the <a href="how-it-works.html#env">implicit runtime list</a>, or is forced with <code>--env NAME</code>. <code>--ignore-env NAME</code> exempts it unless <code>--env</code> also names it.</p>
 <p>A tool can depend on a variable without spelling its name in the command or a qualifying input. Dynamically constructed, encoded or compressed names can be missed, as can runner variables read by external tools. Use <code>--env NAME</code> to declare those dependencies, or <code>STOOP_ENV_COUNT_ALL=1</code> for unnamed non-runner names.</p>
 <p>Recognized environment dumps and changed-unit hooks retain their full-environment handling. <code>STOOP_ENV_SCAN_ALL</code> is accepted but no longer changes the policy.</p>
+<h2 id="macos-services">System services on macOS</h2>
+<p>On macOS, system services can touch files in a checkout while a command runs. The file-event daemon, <code>fseventsd</code>, walks a newly created tree, and the search indexer, <code>mds</code> and <code>mdworker_shared</code>, reads the attributes of ordinary files. The mount covers the checkout for every process, so these lookups reach stoop's server even when the command never touches those files.</p>
+<p>A tracked file that such a service touches is recorded as an input, although the command did not read it. That can only cause an extra run later, never a wrong skip. It is most likely for files created or changed just before the run.</p>
 <h2 id="platform">Platforms</h2>
 <p>Linux uses FUSE or NFS, macOS uses loopback NFS, and Windows source builds use SMB on build 26100 or later. There is no Windows release binary yet; <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks native paths that can bypass the mapped drive. If the mount cannot start, stoop runs the command without a proof.</p>
 <p>The panic recovery hook is armed for a deliberate restore-refusal diagnostic and marks the command running before spawn succeeds, so unavailable standard error can make its duplicate-launch warning refer to a command that never started.</p>
 <p>In record role, unsafe proof, ignore, or stats fallbacks run plainly and report as unrecorded, but the MCP <code>traced</code> field reports true; the command's exit status remains correct.</p>
-<p>macOS Git checkout recording is under investigation after runs were refused as <code>.git</code> reads. If <code>mount_nfs</code> is refused, <code>stoop doctor</code> points to the Network Volumes privacy permission.</p>
+<p>Recording in a Git checkout on macOS is under investigation. If <code>mount_nfs</code> is refused, <code>stoop doctor</code> points to the Network Volumes privacy permission.</p>
 <p>On Linux, the private tiers run the command in its own PID namespace. The last-resort <code>fuse-host</code> mount is visible host-wide, so another process of the same user can access it and have its reads attributed to the run.</p>
 <p>Unix sockets across the mount edge are unavailable. The NFS tier does not support <code>O_TMPFILE</code> or <code>RENAME_EXCHANGE</code>. A hard link across the repository boundary fails with a cross-device error, so tools that hard-link from a store outside the repository fall back to copying.</p>
 <p>A mount handles one request at a time. A request waiting on the host, such as an fsync or an earlier-content hash, holds later requests on that mount. macOS mounts can show <code>._</code> companion names.</p>

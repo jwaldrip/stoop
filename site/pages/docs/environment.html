@@ -3,9 +3,9 @@
 <p>A command can use a variable to select a configuration, find an executable, or change a test. A proof made with one value should not skip the command after a relevant value changes.</p>
 
 <h2 id="counted">How a name counts</h2>
-<p>After a passing command, stoop checks its command line and scans the bytes of qualifying repository inputs. On lookup, stoop checks recorded inputs for changes. A byte match is a mention; it does not prove the variable was read.</p>
+<p>After a passing command, stoop checks its command line and scans the bytes of qualifying tracked inputs. On lookup, stoop checks recorded inputs for changes. A byte match is a mention; it does not prove the variable was read.</p>
 <p>A name counts when the command or a qualifying file names it, <code>--env NAME</code> forces it, or it is on the always-count list.</p>
-<p>Runner names include <code>CI_*</code>, <code>GITHUB_*</code>, <code>ACTIONS_*</code>, <code>RUNNER_*</code>, <code>NSC_*</code>, <code>NAMESPACE_*</code> and <code>HOSTNAME</code>. In an ordinary run, only a repository file or the command line can name one. Environment dumps and changed-unit hooks retain full-environment handling.</p>
+<p>Runner names include <code>CI_*</code>, <code>GITHUB_*</code>, <code>ACTIONS_*</code>, <code>RUNNER_*</code>, <code>NSC_*</code>, <code>NAMESPACE_*</code> and <code>HOSTNAME</code>. In an ordinary run, only a tracked file or the command line can name one. Environment dumps and changed-unit hooks retain full-environment handling.</p>
 <p>When <code>GITHUB_EVENT_PATH</code> is relevant, the GitHub Actions event payload counts as an input too.</p>
 <p>Always-count names include executable and home paths, locale, shell startup settings, compiler flags, package-manager configuration, runtime settings, proxies and certificate paths. Examples include <code>PATH</code>, <code>HOME</code>, <code>LANG</code>, <code>NODE_OPTIONS</code>, <code>PYTHONPATH</code>, <code>PIP_*</code> and <code>CARGO_*</code>. They also include <code>npm_config_*</code> in any letter case and <code>HTTP_PROXY</code>. The <a href="how-it-works.html#env">full list</a> names every family.</p>
 <p>If an applicable scan cannot finish, stoop counts the affected name conservatively. An outside file cannot make an ordinary runner-name scan incomplete.</p>

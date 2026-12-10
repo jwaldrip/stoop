@@ -86,7 +86,7 @@ const DOCS = [
 // One line per page for the discovery files and the WebMCP index. These sentences are
 // metadata: they do not appear on the pages, whose own descriptions stay in <meta> tags.
 const SUMMARY = {
-  home: "Observe a command's repository inputs and skip it when its proof matches.",
+  home: "Observe a command's tracked inputs and skip it when its proof matches.",
   "getting-started": "Install stoop and wrap a first command.",
   "how-it-works": "Overlay observations, proofs, comparisons and recording refusals.",
   environment: "How environment names count and how to declare them.",

@@ -1,9 +1,9 @@
 <!--meta {"title": "FAQ", "description": "Short answers about stoop: safety, speed, caches, monorepos, Node, macOS, and where the idea comes from.", "lede": "The questions people ask first, answered short.", "image": "07-dusk", "alt": "A lone peregrine high over a limestone escarpment at dusk."}-->
 <h2 id="safe">Can a skip hide a broken build?</h2>
-<p>A skip can miss dependencies outside the repository, including toolchains, network services, the clock and randomness. A network-dependent run can be recorded and skipped. Use a probe for external state and <code>STOOP_FULL=1</code> for a full run. <a href="blind-spots.html">Blind spots</a> lists the limits.</p>
+<p>A skip can miss dependencies outside the repository, including toolchains, files Git does not track, network services, the clock and randomness. A network-dependent run can be recorded and skipped. Use a probe for external state and <code>STOOP_FULL=1</code> for a full run. <a href="blind-spots.html">Blind spots</a> lists the limits.</p>
 
 <h2 id="fast">How fast is a skip?</h2>
-<p>A skip compares the recorded inputs, including the contents of observed repository files. Its cost depends on what the command observed.</p>
+<p>A skip compares the recorded inputs, including the contents of the tracked files the command observed. Its cost depends on what the command observed.</p>
 
 <h2 id="recording-cost">Does recording slow the first run down?</h2>
 <p>Recording adds filesystem work through the overlay. Measure your own steps with <code>time</code> under <code>STOOP_OFF=1</code> and without.</p>
@@ -15,13 +15,13 @@
 <p>Because the build's earlier proof requires its outputs in place, and the build in between rewrote them. Since 0.4.0, a path named with <code>--restore</code> can instead be restored when it is absent; an existing different path makes the build run. Steps with no outputs in the repository, like tests, lint and type checks, do skip after a revert.</p>
 
 <h2 id="node">Does it work with Node, Python, Go, Java?</h2>
-<p>It works with programs rather than languages. Repository file requests that pass through the mount can count as inputs; files outside the repository do not.</p>
+<p>It works with programs rather than languages. Requests for tracked files that pass through the mount can count as inputs; untracked files and files outside the repository do not.</p>
 
 <h2 id="monorepo">Monorepos?</h2>
 <p>Yes, and that's where it shines: wrap each package's step, and each one only runs when something it actually read changed. The key includes the working directory, so <code>npm test</code> in two packages gets two keys.</p>
 
 <h2 id="macos">Does it work on macOS or Windows?</h2>
-<p>Linux uses FUSE or NFS, and macOS uses NFS. macOS Git checkout recording is under investigation after runs were refused as <code>.git</code> reads. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. If the overlay cannot start, the command runs without a proof.</p>
+<p>Linux uses FUSE or NFS, and macOS uses NFS. Recording in a Git checkout on macOS is under investigation. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. If the overlay cannot start, the command runs without a proof.</p>
 
 <h2 id="untrusted">Is it safe on pull requests from forks?</h2>
 <p>The GitHub Action runs pull requests in check mode and accepts a restored store only after verifying its attestation. The recording job needs <code>id-token: write</code>; without an attested store, check jobs run cold. A verified store may be up to seven days old, and any default-branch job with the permission on a trusted event can attest one. See <a href="ci.html#github-actions">the action's trust limits</a>.</p>
