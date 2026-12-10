@@ -1191,16 +1191,10 @@ jobs:
           python scripts/matrix/report.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee "$RUNNER_TEMP/matrix-report.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Check correctness
         shell: bash
-        env:
-          MATRIX_EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           printf '\n## Correctness findings\n\n' | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/matrix-report.md"
-          if [[ "$MATRIX_EVENT" == pull_request ]]; then
-            python scripts/matrix/gate.py --report-only "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/matrix-report.md"
-          else
-            python scripts/matrix/gate.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/matrix-report.md"
-          fi
+          python scripts/matrix/gate.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/matrix-report.md"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
