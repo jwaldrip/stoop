@@ -6479,7 +6479,7 @@ mod overlay_view_tests {
             "{stderr}"
         );
         assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "x");
-        assert!(!root.join("store/proofs").exists());
+        assert!(!root.join("store").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
