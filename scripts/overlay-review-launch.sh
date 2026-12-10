@@ -883,6 +883,8 @@ forwarded_pipe_and_append() {
     sleep .1
     waited=$((waited + 1))
   done
+  info "plain exit=$plain_rc pipe=$(cat "$D/plain.pipe" 2>/dev/null) append=$(cat "$D/plain.append" 2>/dev/null) flags=$(tr '\n' ',' < "$D/plain.flags" 2>/dev/null)"
+  info "overlay exit=$rc pipe=$(cat "$D/overlay.pipe" 2>/dev/null) append=$(cat "$D/overlay.append" 2>/dev/null) flags=$(tr '\n' ',' < "$D/overlay.flags" 2>/dev/null)"
   if [ "$plain_rc" -ne 0 ] || [ "$(cat "$D/plain.pipe" 2>/dev/null)" != pipe ] ||
      [ "$(cat "$D/plain.append" 2>/dev/null)" != append ]; then
     fail "plain-run pipe or append control failed (exit $plain_rc)"
