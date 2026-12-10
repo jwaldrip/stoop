@@ -83,6 +83,10 @@ def observe(binary, evidence, env, execute, proof_at):
         tracer = next(row for row in rows if row["case"] == case and row["observer"] == "ptrace")
         overlay = next(row for row in rows if row["case"] == case and row["observer"] == "overlay")
         if tracer.get("recorded") and overlay.get("recorded"):
-            overlay_paths = {entry["path"] for entry in overlay["inputs"]}
-            tracer["tracer_only"] = [entry for entry in tracer["inputs"] if entry["path"] not in overlay_paths]
+            def comparable(path):
+                parts = Path(path).parts
+                return tuple("moved.<pid>" if case in {"c2", "c6"} and part.startswith("moved.")
+                             and part.removeprefix("moved.").isdigit() else part for part in parts)
+            overlay_paths = {comparable(entry["path"]) for entry in overlay["inputs"]}
+            tracer["tracer_only"] = [entry for entry in tracer["inputs"] if comparable(entry["path"]) not in overlay_paths]
     return rows

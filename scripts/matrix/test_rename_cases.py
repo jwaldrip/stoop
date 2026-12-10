@@ -34,7 +34,10 @@ class RenameCasesTests(unittest.TestCase):
                 run = subprocess.run(argv[-3:], cwd=root, capture_output=True, text=True)
                 return run.returncode, run.stdout + run.stderr, .1
             def proof_at(store, _key):
-                inputs = [{"path": "dir/file", "id": "f:old"}] if store.name == "c3-ptrace" else []
+                entries = {"c3-ptrace": [{"path": "dir/file", "id": "f:old"}],
+                           "c6-ptrace": [{"path": "moved.111/file", "id": "f:old"}],
+                           "c6-overlay": [{"path": "moved.222/file", "id": "f:old"}]}
+                inputs = entries.get(store.name, [])
                 return {"inputs": inputs}, store / "proof.json"
             rows = rename_cases.observe(base / "stoop", evidence, {}, execute, proof_at)
             self.assertEqual(len(rows), 12)
@@ -42,6 +45,8 @@ class RenameCasesTests(unittest.TestCase):
             self.assertEqual(tracer["tracer_only"], [{"path": "dir/file", "id": "f:old"}])
             self.assertEqual(tracer["result1"], "old\n")
             self.assertEqual(tracer["result2"], "changed\n")
+            c6 = next(row for row in rows if row["case"] == "c6" and row["observer"] == "ptrace")
+            self.assertEqual(c6["tracer_only"], [])
 
 
 if __name__ == "__main__":
