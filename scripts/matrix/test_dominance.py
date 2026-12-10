@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import dominance
 
@@ -82,6 +83,39 @@ class DominanceTests(unittest.TestCase):
         self.assertEqual(failures[0]["tracer_id"], "f:one")
         self.assertEqual(failures[0]["overlay"]["inputs"], ["fk"])
         self.assertEqual(failures[0]["tried"], ["D1", "D2", "D3"])
+
+    def test_missing_overlay_unplannable_reason_is_expected_failure_not_allowance(self):
+        trace = proof("ptrace-seccomp", [entry("file", "f:one")])
+        overlay = proof("overlay-nfs", [entry("file", "f:one")])
+        trace["unplannable"] = ["renamed a directory"]
+        for case in ("dir-rename", "rmdir-nonempty"):
+            with self.subTest(case=case):
+                failures = dominance.compare(trace, overlay, [CHECKOUT], CHECKOUT, case=case)
+                self.assertEqual(len(failures), 1)
+                self.assertEqual(failures[0]["kind"], "unplannable-parity")
+                self.assertEqual(failures[0]["tracer_unplannable"], ["renamed a directory"])
+                self.assertEqual(failures[0]["overlay_unplannable"], [])
+                self.assertEqual(failures[0]["expected_failure"]["fix_pr"],
+                                 "https://github.com/jwaldrip/stoop/pull/309")
+        overlay["unplannable"] = ["overlay also refuses planning"]
+        self.assertEqual(dominance.compare(trace, overlay, [CHECKOUT], CHECKOUT, case="dir-rename"), [])
+
+    def test_overlay_only_unplannable_reason_is_allowed(self):
+        trace = proof("ptrace-seccomp", [entry("file", "f:one")])
+        overlay = proof("overlay-nfs", [entry("file", "f:one")])
+        overlay["unplannable"] = ["write through a symlink"]
+        self.assertEqual(dominance.compare(trace, overlay, [CHECKOUT], CHECKOUT, case="symlink"), [])
+
+    def test_unplannable_allowance_requires_exact_case_reason_and_explanation(self):
+        trace = proof("ptrace-seccomp", [entry("file", "f:one")])
+        trace["unplannable"] = ["known reason"]
+        overlay = proof("overlay-nfs", [entry("file", "f:one")])
+        with patch.object(dominance, "UNPLANNABLE_ALLOWLIST", (("case-a", "known reason", "proof preserves input"),)):
+            self.assertEqual(dominance.compare(trace, overlay, [CHECKOUT], CHECKOUT, case="case-a"), [])
+            self.assertEqual(len(dominance.compare(trace, overlay, [CHECKOUT], CHECKOUT, case="case-b")), 1)
+        with patch.object(dominance, "UNPLANNABLE_ALLOWLIST", (("case-a", "known reason", ""),)):
+            with self.assertRaisesRegex(ValueError, "explanation"):
+                dominance.compare(trace, overlay, [CHECKOUT], CHECKOUT, case="case-a")
 
     def test_d2_absent_ancestor_covers_absent_descendant(self):
         trace = proof("ptrace-seccomp", [entry("missing/child/file", "a")])
