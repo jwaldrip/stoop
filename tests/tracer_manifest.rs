@@ -2,6 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+mod support;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Token<'a> {
     Word(&'a str),
@@ -262,4 +264,23 @@ fn tracer_manifest_covers_pins_and_existing_tests() {
     let unpinned: Vec<_> = listed_names.difference(&pinned).collect();
     assert!(nonexistent.is_empty() && unlisted.is_empty() && unpinned.is_empty(),
         "tracer manifest mismatch: missing tests={nonexistent:?}; unlisted pins={unlisted:?}; listed without a pin={unpinned:?}");
+}
+
+#[test]
+fn a_macos_pin_selects_dtrace_only_where_the_job_selected_it() {
+    // An unconditional `dtrace` makes a pinned test record on a runner whose
+    // job expects the run to stay untraced.
+    assert_eq!(support::macos_pinned_observer(None, None), "auto");
+    assert_eq!(
+        support::macos_pinned_observer(Some("off"), Some("overlay")),
+        "auto"
+    );
+    assert_eq!(
+        support::macos_pinned_observer(Some("dtrace"), None),
+        "dtrace"
+    );
+    assert_eq!(
+        support::macos_pinned_observer(None, Some("dtrace")),
+        "dtrace"
+    );
 }

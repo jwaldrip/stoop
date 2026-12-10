@@ -165,12 +165,31 @@ pub fn tracer_pinned() -> bool {
     TRACER_PINNED.with(std::cell::Cell::get)
 }
 
+/// The observer a pinned test asks for on macOS.
+///
+/// DTrace is opt-in there. A job that did not select it expects the run to
+/// stay untraced, so the pin passes an explicit `auto`: that keeps the default
+/// selection and still overrides an observer exported by the job.
+pub fn macos_pinned_observer(macos_trace: Option<&str>, observer: Option<&str>) -> &'static str {
+    if macos_trace == Some("dtrace") || observer == Some("dtrace") {
+        "dtrace"
+    } else {
+        "auto"
+    }
+}
+
 pub fn add_tracer(command: &mut Command, pinned: bool) {
     if pinned {
         #[cfg(target_os = "linux")]
         command.args(["--observer", "ptrace"]);
         #[cfg(target_os = "macos")]
-        command.args(["--observer", "dtrace"]);
+        command.args([
+            "--observer",
+            macos_pinned_observer(
+                std::env::var("STOOP_MACOS_TRACE").ok().as_deref(),
+                std::env::var("STOOP_OBSERVER").ok().as_deref(),
+            ),
+        ]);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = command;
     }
