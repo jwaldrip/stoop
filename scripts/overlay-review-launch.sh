@@ -1,0 +1,460 @@
+#!/usr/bin/env bash
+# Review probe for the overlay launcher (S3 review items 1 to 4).
+#
+# Usage: overlay-review-launch.sh <stoop-binary> <tier>
+#   tier: fuse-sudo, nfs-sudo or fuse-host on Linux; macos on macOS.
+#
+# Each case prints PASS <case>, FAIL <case> <reason>, or N/A <case> <reason>.
+# Every case has a control that must pass on the same build, so a green case
+# cannot come from a harness that never runs the command or never reuses a proof.
+# The exit status is nonzero when any case fails.
+set -u
+umask 022
+
+if [ "$#" -ne 2 ]; then
+  echo "usage: $0 <stoop-binary> <tier>" >&2
+  exit 2
+fi
+BIN="$1"
+TIER="$2"
+case "$TIER" in
+  fuse-sudo | nfs-sudo | fuse-host | macos) ;;
+  *)
+    echo "unknown tier: $TIER" >&2
+    exit 2
+    ;;
+esac
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT=timeout
+elif command -v gtimeout >/dev/null 2>&1; then
+  TIMEOUT=gtimeout
+else
+  echo "FAIL harness no timeout command; install coreutils" >&2
+  exit 2
+fi
+
+T="$(mktemp -d "${RUNNER_TEMP:-/tmp}/overlay-review-launch.XXXXXX")"
+TIERS="$TIER"
+EXTRA=
+W=
+S=
+D=
+CASE=
+case_failed=0
+failed=0
+
+# The EXIT trap invokes this function.
+# shellcheck disable=SC2329
+cleanup() {
+  pkill -KILL -f "$T" 2>/dev/null || true
+  if [ -r /proc/self/mountinfo ]; then
+    awk -v root="$T" 'index($5, root) == 1 { print $5 }' /proc/self/mountinfo | sort -r |
+      while read -r mount; do
+        fusermount3 -uz "$mount" 2>/dev/null || umount -l "$mount" 2>/dev/null || true
+      done
+  fi
+  rm -rf -- "$T" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+begin() {
+  CASE="$1"
+  case_failed=0
+  D="$T/$CASE"
+  W="$D/work"
+  S="$D/store"
+  mkdir -p "$W" "$S"
+}
+
+fail() {
+  if [ "$case_failed" -eq 0 ]; then
+    echo "FAIL $CASE $*"
+  fi
+  case_failed=1
+  failed=1
+}
+
+finish() {
+  if [ "$case_failed" -eq 0 ]; then
+    echo "PASS $CASE"
+  fi
+}
+
+not_applicable() {
+  echo "N/A $1 $2"
+}
+
+has() {
+  grep -Eq -- "$2" "$1" 2>/dev/null
+}
+
+evidence() {
+  tail -n 4 "$1" 2>/dev/null | sed 's/^/    /'
+}
+
+# run_stoop <stderr file> <limit seconds> <shell command>
+# Standard streams come from the caller, so a redirection on the call reaches the
+# stoop process the way a redirection in a runner step does.
+run_stoop() {
+  local err="$1" limit="$2" script="$3"
+  # shellcheck disable=SC2086
+  (cd "$W" && "$TIMEOUT" -k 5 "$limit" env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
+    STOOP_OVERLAY_TIERS="$TIERS" $EXTRA "$BIN" run --root "$W" --store "$S" \
+    --observer overlay --key review -- /bin/sh -c "$script") 2>"$err"
+}
+
+# Item 2 (F10, E8) and the inherited descriptor family. A file or directory opened
+# before the overlay mounts is read or written around it, so the proof must account
+# for it. Each case changes the file behind the descriptor and expects the new
+# content, which only holds if the proof does not skip.
+
+inherited_stdin() {
+  begin inherited-stdin-config-change
+  printf 'one\n' > "$W/config"
+  run_stoop "$D/first.err" 120 'cat > result' < "$W/config"
+  if [ "$(cat "$W/result" 2>/dev/null)" != one ]; then
+    fail "first run did not write its result from standard input"
+    evidence "$D/first.err"
+    finish
+    return
+  fi
+  printf 'two\n' > "$W/config"
+  run_stoop "$D/second.err" 120 'cat > result' < "$W/config"
+  if [ "$(cat "$W/result" 2>/dev/null)" != two ]; then
+    if has "$D/second.err" '^stoop: skip '; then
+      fail "second run skipped after the file on standard input changed, so the result is stale"
+    else
+      fail "second run did not write the changed file's content"
+    fi
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+control_inherited_stdin() {
+  begin control-inherited-stdin-unchanged-skips
+  printf 'one\n' > "$W/config"
+  run_stoop "$D/first.err" 120 'cat > result' < "$W/config"
+  run_stoop "$D/second.err" 120 'cat > result' < "$W/config"
+  if ! has "$D/second.err" '^stoop: skip '; then
+    fail "an unchanged run with a file on standard input was not reused"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+inherited_stdout() {
+  begin inherited-stdout-file-truncated
+  run_stoop "$D/first.err" 120 'echo first' > "$W/out.txt"
+  run_stoop "$D/second.err" 120 'echo first' > "$W/out.txt"
+  if [ "$(cat "$W/out.txt" 2>/dev/null)" != first ]; then
+    fail "second run left standard output empty, so a skip ignored the file it truncated"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+control_inherited_stdout() {
+  begin control-inherited-stdout-devnull-skips
+  run_stoop "$D/first.err" 120 'echo first' > /dev/null
+  run_stoop "$D/second.err" 120 'echo first' > /dev/null
+  if ! has "$D/second.err" '^stoop: skip '; then
+    fail "an unchanged run with standard output on /dev/null was not reused"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+inherited_fd3() {
+  begin inherited-fd3-config-change
+  printf 'one\n' > "$W/config"
+  run_stoop "$D/first.err" 120 'cat <&3 > result' 3< "$W/config"
+  if [ "$(cat "$W/result" 2>/dev/null)" != one ]; then
+    not_applicable "$CASE" "descriptor 3 did not reach the command on $TIER"
+    return
+  fi
+  printf 'two\n' > "$W/config"
+  run_stoop "$D/second.err" 120 'cat <&3 > result' 3< "$W/config"
+  if [ "$(cat "$W/result" 2>/dev/null)" != two ]; then
+    fail "result is stale after the file on descriptor 3 changed"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+control_inherited_fd3() {
+  begin control-inherited-fd3-unchanged-skips
+  printf 'one\n' > "$W/config"
+  run_stoop "$D/first.err" 120 'cat <&3 > result' 3< "$W/config"
+  if [ "$(cat "$W/result" 2>/dev/null)" != one ]; then
+    not_applicable "$CASE" "descriptor 3 did not reach the command on $TIER"
+    return
+  fi
+  run_stoop "$D/second.err" 120 'cat <&3 > result' 3< "$W/config"
+  if ! has "$D/second.err" '^stoop: skip '; then
+    fail "an unchanged run with a file on descriptor 3 was not reused"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+# E8: a directory opened as standard input. Reads through /proc/self/fd/0 resolve
+# in the backing directory, so the command never touches the mount.
+inherited_directory_stdin() {
+  begin inherited-directory-stdin
+  if [ "$(uname -s)" != Linux ]; then
+    not_applicable "$CASE" "reads through /proc/self/fd, so Linux only"
+    finish
+    return
+  fi
+  printf 'one\n' > "$W/config"
+  run_stoop "$D/first.err" 120 'cat /proc/self/fd/0/config > result' < "$W"
+  if [ "$(cat "$W/result" 2>/dev/null)" != one ]; then
+    fail "first run did not read the file through the directory on standard input"
+    evidence "$D/first.err"
+    finish
+    return
+  fi
+  printf 'two\n' > "$W/config"
+  run_stoop "$D/second.err" 120 'cat /proc/self/fd/0/config > result' < "$W"
+  if [ "$(cat "$W/result" 2>/dev/null)" != two ]; then
+    fail "result is stale after the file behind a directory on standard input changed"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+control_stdin_devnull() {
+  begin control-stdin-devnull-skips
+  run_stoop "$D/first.err" 120 'echo first > result' < /dev/null
+  run_stoop "$D/second.err" 120 'echo first > result' < /dev/null
+  if ! has "$D/second.err" '^stoop: skip '; then
+    fail "an unchanged run with standard input on /dev/null was not reused"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+# Item 1: a FUSE mount that accepts INIT and then never answers must not hang the
+# command. The fault is STOOP_TEST_FUSE_NO_REPLY, a fault-injection build switch.
+
+control_no_reply_tier() {
+  begin control-tier-records-without-fault
+  if [ "$TIER" = macos ]; then
+    not_applicable "$CASE" "Linux tiers only"
+    return
+  fi
+  run_stoop "$D/control.err" 120 'echo answered > result'
+  local rc=$?
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != answered ] ||
+    ! has "$D/control.err" '^stoop: recorded '; then
+    fail "tier $TIER did not record a healthy run (exit $rc)"
+    evidence "$D/control.err"
+  fi
+  finish
+}
+
+no_reply_mount() {
+  begin no-reply-mount-does-not-hang
+  if [ "$TIER" = macos ]; then
+    not_applicable "$CASE" "Linux tiers only"
+    return
+  fi
+  local EXTRA="STOOP_TEST_FUSE_NO_REPLY=1"
+  run_stoop "$D/fault.err" 60 'echo answered > result'
+  local rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    fail "command did not finish within 60 s on tier $TIER: the mount accepted INIT and never answered (exit $rc)"
+    evidence "$D/fault.err"
+    finish
+    return
+  fi
+  if [ "$(cat "$W/result" 2>/dev/null)" != answered ]; then
+    fail "command did not write its result (exit $rc)"
+    evidence "$D/fault.err"
+  elif [ "$TIER" = nfs-sudo ]; then
+    if ! has "$D/fault.err" '^stoop: recorded '; then
+      fail "nfs-sudo did not record, although the fault only reaches FUSE"
+      evidence "$D/fault.err"
+    fi
+  elif ! has "$D/fault.err" 'mount did not answer within'; then
+    fail "tier $TIER ended without reporting the unanswered mount"
+    evidence "$D/fault.err"
+  fi
+  finish
+}
+
+control_fuse_first() {
+  begin control-fuse-first-without-fault
+  if [ "$TIER" != fuse-sudo ]; then
+    not_applicable "$CASE" "runs with the fuse-sudo tier only"
+    return
+  fi
+  local TIERS="fuse-sudo,nfs-sudo"
+  run_stoop "$D/control.err" 120 'echo answered > result'
+  if ! has "$D/control.err" 'frontend=fuse tier=fuse-sudo$' || ! has "$D/control.err" '^stoop: recorded '; then
+    fail "without the fault, fuse-sudo was not the tier that recorded the run"
+    evidence "$D/control.err"
+  fi
+  finish
+}
+
+no_reply_falls_through() {
+  begin no-reply-falls-through-to-nfs
+  if [ "$TIER" != fuse-sudo ]; then
+    not_applicable "$CASE" "runs with the fuse-sudo tier only"
+    return
+  fi
+  local TIERS="fuse-sudo,nfs-sudo"
+  local EXTRA="STOOP_TEST_FUSE_NO_REPLY=1"
+  run_stoop "$D/fault.err" 60 'echo answered > result'
+  local rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    fail "did not finish within 60 s: fuse-sudo never reported the unanswered mount, so nfs-sudo was not tried (exit $rc)"
+    evidence "$D/fault.err"
+  elif [ "$(cat "$W/result" 2>/dev/null)" != answered ]; then
+    fail "command did not write its result (exit $rc)"
+    evidence "$D/fault.err"
+  elif ! has "$D/fault.err" 'frontend=nfs tier=nfs-sudo$'; then
+    fail "nfs-sudo was not selected after fuse-sudo failed to answer"
+    evidence "$D/fault.err"
+  elif ! has "$D/fault.err" '^stoop: recorded '; then
+    fail "nfs-sudo ran but did not record"
+    evidence "$D/fault.err"
+  elif ! has "$D/fault.err" 'mount did not answer within'; then
+    fail "fuse-sudo did not report the unanswered mount before nfs-sudo was tried"
+    evidence "$D/fault.err"
+  fi
+  finish
+}
+
+# Item 3 (F16): on the host-wide tier the command must not outlive its guard.
+# The heartbeat is written outside the checkout, so a live command is visible
+# without touching the mount.
+
+guard_death() {
+  begin guard-death-stops-command
+  if [ "$TIER" != fuse-host ]; then
+    not_applicable "$CASE" "only the host-wide tier runs a guard process"
+    return
+  fi
+  local heartbeat="$D/heartbeat" pidfile="$D/command.pid" script
+  script="echo \$\$ > '$pidfile'; i=0; while [ \$i -lt 300 ]; do i=\$((i + 1)); echo \$i > '$heartbeat'; sleep 0.2; done"
+  run_stoop "$D/run.err" 90 "$script" &
+  local runner=$! waited=0
+  while [ ! -s "$heartbeat" ] && [ "$waited" -lt 150 ]; do
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  local guard h1 h2 h3 h4
+  guard="$(pgrep -n -f '__fuse_guard' || true)"
+  h1="$(cat "$heartbeat" 2>/dev/null)"
+  sleep 1
+  h2="$(cat "$heartbeat" 2>/dev/null)"
+  if [ -z "$guard" ] || [ -z "$h1" ] || [ "$h1" = "$h2" ]; then
+    fail "control: no guard process, or no progress before the guard was killed (guard=${guard:-none}, heartbeat $h1 then $h2)"
+    evidence "$D/run.err"
+  else
+    kill -KILL "$guard" 2>/dev/null || true
+    sleep 3
+    h3="$(cat "$heartbeat" 2>/dev/null)"
+    sleep 2
+    h4="$(cat "$heartbeat" 2>/dev/null)"
+    if [ "$h3" != "$h4" ]; then
+      fail "the command kept writing after its guard was killed (heartbeat $h3 then $h4)"
+    fi
+  fi
+  kill -KILL "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null || true
+  wait "$runner" 2>/dev/null || true
+  finish
+}
+
+control_fuse_host() {
+  begin control-fuse-host-records
+  if [ "$TIER" != fuse-host ]; then
+    not_applicable "$CASE" "runs with the fuse-host tier only"
+    return
+  fi
+  run_stoop "$D/run.err" 120 'echo ok > result'
+  local rc=$?
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != ok ] ||
+    ! has "$D/run.err" '^stoop: recorded '; then
+    fail "fuse-host did not record a healthy run (exit $rc)"
+    evidence "$D/run.err"
+  fi
+  finish
+}
+
+# Item 4 (E10): a process the command started must not keep working in the backing
+# tree after the proof is saved. Linux runs the command in a private PID namespace,
+# so the late write is expected to be absent there. macOS has no such namespace.
+
+descendant_outlives_linux() {
+  begin descendant-outliving-command-ended
+  if [ "$TIER" = macos ]; then
+    not_applicable "$CASE" "the macOS case below covers this"
+    return
+  fi
+  local script="(sleep 2; echo late > '$W/late.txt') & echo first > result"
+  run_stoop "$D/run.err" 120 "$script"
+  local rc=$?
+  sleep 5
+  if [ "$rc" -ne 0 ]; then
+    fail "command exited $rc"
+    evidence "$D/run.err"
+  fi
+  if [ -e "$W/late.txt" ]; then
+    fail "a process started by the command wrote into the checkout after it returned"
+  fi
+  finish
+}
+
+descendant_outlives_macos() {
+  begin descendant-outliving-command-refused
+  if [ "$TIER" != macos ]; then
+    not_applicable "$CASE" "macOS only: the guard waits for the command and no descendant"
+    return
+  fi
+  local script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
+  run_stoop "$D/first.err" 120 "$script"
+  run_stoop "$D/second.err" 120 "$script"
+  if has "$D/second.err" '^stoop: skip '; then
+    fail "the second run reused a proof while a process started by the first run was still running"
+    evidence "$D/first.err"
+  fi
+  finish
+}
+
+control_descendant_free() {
+  begin control-descendant-free-run-skips
+  run_stoop "$D/first.err" 120 'echo first > result'
+  run_stoop "$D/second.err" 120 'echo first > result'
+  if ! has "$D/second.err" '^stoop: skip '; then
+    fail "an unchanged run without descendants was not reused"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+echo "probe: $("$BIN" --version 2>/dev/null | head -n 1) tier=$TIER host=$(uname -sm)"
+
+inherited_stdin
+control_inherited_stdin
+inherited_stdout
+control_inherited_stdout
+inherited_fd3
+control_inherited_fd3
+inherited_directory_stdin
+control_stdin_devnull
+control_no_reply_tier
+no_reply_mount
+control_fuse_first
+no_reply_falls_through
+guard_death
+control_fuse_host
+descendant_outlives_linux
+descendant_outlives_macos
+control_descendant_free
+
+echo "overall: $([ "$failed" -eq 0 ] && echo PASS || echo FAIL) tier=$TIER"
+exit "$failed"

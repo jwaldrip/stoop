@@ -188,6 +188,14 @@ pub(super) fn process(state: &State, bytes: &[u8]) -> Option<Vec<u8>> {
     if unique == 0 || opcode == 2 || opcode == 42 {
         return None;
     }
+    #[cfg(feature = "fault-injection")]
+    {
+        // Fault injection for the review probe: INIT is answered, then the server never
+        // answers another request, so a mount that exists but does not serve.
+        if opcode != 26 && std::env::var_os("STOOP_TEST_FUSE_NO_REPLY").is_some() {
+            return None;
+        }
+    }
     let request = match Request::parse(bytes) {
         Ok(request) => request,
         Err(_) => return Some(wire::response(unique, -libc::EINVAL, &[])),
