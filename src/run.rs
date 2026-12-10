@@ -5845,12 +5845,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     );
                 }
             }
-            for name in relevance.hook_floor.iter().flatten() {
-                if env_is_included(o, name) && policy.reasons.contains_key(name) {
-                    env.entry(name.clone())
-                        .or_insert_with(|| ENV_UNSET.to_owned());
-                }
-            }
             let mut proof = Proof {
                 created: now(),
                 duration_ms: Some(duration_ms),
