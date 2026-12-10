@@ -26,7 +26,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for sha in 0e727fd4e1961fda63bceece940224838f402c37 39a81e4c1327fb0d7ed97374d568ced8a9e070dc 3ffb67e94e0849d6d4c4422703794e031ba4b995 40bfee29d12447dad8da1d876649d4a56d3f55d8 200677b47df51bae7bf83c9abf6dacf739c402e6; do
+          for sha in 0e727fd4e1961fda63bceece940224838f402c37 39a81e4c1327fb0d7ed97374d568ced8a9e070dc 3ffb67e94e0849d6d4c4422703794e031ba4b995 40bfee29d12447dad8da1d876649d4a56d3f55d8 200677b47df51bae7bf83c9abf6dacf739c402e6 7c6675a4c00bd89a38d7281ba806c25f3525bab2; do
             git switch --detach "$sha"
             echo "CHECKING_COMMIT $sha"
             cargo check --locked --all-targets
@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 200677b47df51bae7bf83c9abf6dacf739c402e6
+          ref: 7c6675a4c00bd89a38d7281ba806c25f3525bab2
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y fuse3 nfs-common
       - name: Run final affected integration paths
