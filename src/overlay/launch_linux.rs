@@ -48,6 +48,34 @@ fn stage_error(stage: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{stage}: {error}"))
 }
 
+fn no_new_privs() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("NoNewPrivs:")
+                    .map(|value| value.trim() == "1")
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn userns_error(stage: &str, error: io::Error) -> io::Error {
+    if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
+        let apparmor =
+            std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                .is_ok_and(|value| value.trim() == "1");
+        let detail = if apparmor {
+            "unprivileged user namespaces are restricted; kernel.apparmor_restrict_unprivileged_userns=1"
+        } else {
+            "unprivileged user namespaces are restricted"
+        };
+        io::Error::new(error.kind(), format!("{detail}: {stage}: {error}"))
+    } else {
+        stage_error(stage, error)
+    }
+}
+
 fn request(spec: &LaunchSpec, server: Option<&dyn Running>) -> io::Result<Request> {
     let (port, secret) = match server {
         Some(server) => (
@@ -186,7 +214,8 @@ fn launch_request(
         "STOOP_LINUX_HELPER_PATH={}",
         dir.0.join("control").display()
     );
-    let mut command = if uses_sudo(req.userns, unsafe { libc::geteuid() }) {
+    let use_sudo = uses_sudo(req.userns, unsafe { libc::geteuid() });
+    let mut command = if use_sudo {
         let mut c = Command::new("sudo");
         c.arg("-n");
         #[cfg(test)]
@@ -206,14 +235,33 @@ fn launch_request(
         .env("STOOP_LINUX_HELPER_PATH", dir.0.join("control"));
     #[cfg(not(test))]
     command.arg("__sandbox").arg(dir.0.join("control"));
-    let mut helper = command.spawn().map_err(|e| failure(e, false, false))?;
+    let mut helper = command.spawn().map_err(|error| {
+        let error = if use_sudo {
+            io::Error::new(error.kind(), format!("sudo cannot be used: {error}"))
+        } else {
+            error
+        };
+        failure(error, false, false)
+    })?;
+    crate::overlay::host_unix::raise_descriptor_limit();
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 if let Some(status) = helper.try_wait().map_err(|e| failure(e, false, false))? {
                     return Err(failure(
-                        io::Error::other(format!("NFS helper exited before setup: {status}")),
+                        io::Error::other(if use_sudo {
+                            let flag = if no_new_privs() {
+                                " (no_new_privs is set)"
+                            } else {
+                                ""
+                            };
+                            format!("sudo cannot be used{flag}: {status}")
+                        } else if req.fuse {
+                            format!("FUSE helper exited before setup: {status}")
+                        } else {
+                            format!("NFS helper exited before setup: {status}")
+                        }),
                         false,
                         false,
                     ));
@@ -387,13 +435,13 @@ fn identity_map(id: u32) -> String {
 
 fn setup_userns(req: &Request) -> io::Result<()> {
     if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
-        return Err(stage_error(
+        return Err(userns_error(
             "unshare user namespace",
             io::Error::last_os_error(),
         ));
     }
     std::fs::write("/proc/self/uid_map", identity_map(req.uid))
-        .map_err(|error| stage_error("uid_map", error))?;
+        .map_err(|error| userns_error("uid_map", error))?;
     std::fs::write("/proc/self/setgroups", "deny")
         .map_err(|error| stage_error("deny setgroups", error))?;
     std::fs::write("/proc/self/gid_map", identity_map(req.gid))

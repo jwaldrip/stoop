@@ -400,7 +400,7 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             created(state, req.nodeid, source, &a, false)
         }
         14 => {
-            get_u32(req.body, 0)?;
+            let flags = get_u32(req.body, 0)?;
             let node = state.node(req.nodeid)?;
             if state.flags() & wire::FUSE_NO_OPEN_SUPPORT != 0 {
                 return Err(errno(libc::ENOSYS));
@@ -412,6 +412,7 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             if a.kind == Kind::Symlink {
                 return Err(errno(libc::ELOOP));
             }
+            state.host.open(node, flags)?;
             Ok(opened(0, true))
         }
         15 => {
@@ -460,6 +461,9 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
         }
         18 => {
             get_u64(req.body, 0)?;
+            if let Ok(node) = state.node(req.nodeid) {
+                state.host.release(node);
+            }
             Ok(Vec::new())
         }
         20 | 30 => {
@@ -498,6 +502,7 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
                 NewKind::File { mode },
                 flags & libc::O_EXCL as u32 != 0,
             )?;
+            state.host.open(node, flags)?;
             if flags & libc::O_TRUNC as u32 != 0 {
                 let a = state.host.setattr(
                     node,
@@ -516,5 +521,151 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
         }
         38 => Ok(Vec::new()),
         _ => Err(errno(libc::ENOSYS)),
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::overlay::host_unix::UnixHost;
+    use crate::overlay::Host;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Tree(PathBuf);
+    impl Tree {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "stoop-review-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(std::fs::canonicalize(path).unwrap())
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn host(roots: &[PathBuf]) -> Arc<dyn Host> {
+        Arc::new(UnixHost::new(roots, []).unwrap())
+    }
+
+    fn readdir_body(handle: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        put_u64(&mut body, handle);
+        put_u64(&mut body, 0);
+        put_u32(&mut body, 4096);
+        body.resize(40, 0);
+        body
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    fn readdir_request(body: &[u8]) -> Request<'_> {
+        Request {
+            opcode: 28,
+            unique: 1,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            body,
+        }
+    }
+
+    #[test]
+    fn review_f13_first_readdir_lists_a_name_created_after_opendir() {
+        let tree = Tree::new("f13");
+        let host = host(std::slice::from_ref(&tree.0));
+        let state = State::new(host.clone(), 0);
+        let handle = state.open_directory(1).unwrap();
+        let root = state.node(1).unwrap();
+        host.create(
+            root,
+            OsStr::new("created-after-open"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        let body = readdir_body(handle);
+        let names = dispatch(&state, &readdir_request(&body)).unwrap();
+        assert!(
+            contains(&names, b"created-after-open"),
+            "the first READDIR omitted a name created after OPENDIR"
+        );
+    }
+
+    #[test]
+    fn review_f13_control_first_readdir_lists_a_name_created_before_opendir() {
+        let tree = Tree::new("f13c");
+        std::fs::write(tree.0.join("existing"), b"").unwrap();
+        let state = State::new(host(std::slice::from_ref(&tree.0)), 0);
+        let handle = state.open_directory(1).unwrap();
+        let body = readdir_body(handle);
+        let names = dispatch(&state, &readdir_request(&body)).unwrap();
+        assert!(contains(&names, b"existing"));
+    }
+
+    #[test]
+    fn review_f14r_unlinked_file_reads_and_writes_through_its_open_handle() {
+        let tree = Tree::new("f14r");
+        std::fs::write(tree.0.join("kept"), b"old").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let state = State::new(host.clone(), 0);
+        let (node, _) = host
+            .lookup(state.node(1).unwrap(), OsStr::new("kept"))
+            .unwrap();
+        let id = state.inode(node, 1).unwrap();
+        let call = |opcode: u32, body: &[u8]| {
+            dispatch(
+                &state,
+                &Request {
+                    opcode,
+                    unique: 1,
+                    nodeid: id,
+                    uid: 0,
+                    gid: 0,
+                    body,
+                },
+            )
+        };
+        let mut open = Vec::new();
+        put_u32(&mut open, libc::O_RDWR as u32);
+        call(14, &open).unwrap();
+        assert!(unix.pinned(node), "OPEN must pin the file");
+        std::fs::remove_file(tree.0.join("kept")).unwrap();
+        let mut read = Vec::new();
+        put_u64(&mut read, 0);
+        put_u64(&mut read, 0);
+        put_u32(&mut read, 16);
+        assert_eq!(call(15, &read).unwrap(), b"old");
+        let mut write = Vec::new();
+        put_u64(&mut write, 0);
+        put_u64(&mut write, 0);
+        put_u32(&mut write, 3);
+        write.resize(40, 0);
+        write.extend_from_slice(b"new");
+        call(16, &write).unwrap();
+        assert_eq!(call(15, &read).unwrap(), b"new");
+        let mut release = Vec::new();
+        put_u64(&mut release, 0);
+        release.resize(24, 0);
+        call(18, &release).unwrap();
+        assert!(!unix.pinned(node), "RELEASE must drop the descriptor");
+        assert!(
+            call(15, &read).is_err(),
+            "an unlinked file with no open must not read"
+        );
     }
 }

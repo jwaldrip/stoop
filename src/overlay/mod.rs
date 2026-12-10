@@ -143,6 +143,14 @@ pub trait Host: Send + Sync {
     fn fsync(&self, _node: Node, _data_only: bool) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
     }
+    /// A FUSE client opened or created this file with these flags. The host holds the file
+    /// open until the matching `release`, so a read or write after its name was replaced or
+    /// unlinked still reaches the file the command opened. Protocol servers keep nothing.
+    fn open(&self, _node: Node, _flags: u32) -> io::Result<()> {
+        Ok(())
+    }
+    /// A FUSE client released a file it opened. The last release drops its descriptor.
+    fn release(&self, _node: Node) {}
     fn create(
         &self,
         dir: Node,
