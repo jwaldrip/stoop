@@ -152,7 +152,10 @@ fn shell_steps_in_different_working_directories_do_not_share_proofs() {
     let first = run("a");
     assert!(first.contains("stoop: recorded "), "{first}");
     let second = run("b");
-    assert!(second.contains("stoop: recorded ") && !skipped(&second), "{second}");
+    assert!(
+        second.contains("stoop: recorded ") && !skipped(&second),
+        "{second}"
+    );
     assert!(skipped(&run("a")));
     assert!(skipped(&run("b")));
     fs::remove_dir_all(&w.root).unwrap();
@@ -1174,7 +1177,9 @@ fn env_direct(
 fn unnamed_ordinary_name_skips_and_a_repository_mention_runs() {
     let unnamed = Ws::new("unnamed-ordinary");
     let command = ["cat", "in.txt"];
-    assert!(env_direct(&unnamed, "run", &[("SHLVL", "1")], &[], &command).contains("stoop: recorded "));
+    assert!(
+        env_direct(&unnamed, "run", &[("SHLVL", "1")], &[], &command).contains("stoop: recorded ")
+    );
     let explain = env_direct(
         &unnamed,
         "explain",
@@ -1208,7 +1213,9 @@ fn unnamed_ordinary_name_skips_and_a_repository_mention_runs() {
 
     let named = Ws::new("named-ordinary");
     named.write("in.txt", "SHLVL");
-    assert!(env_direct(&named, "run", &[("SHLVL", "1")], &[], &command).contains("stoop: recorded "));
+    assert!(
+        env_direct(&named, "run", &[("SHLVL", "1")], &[], &command).contains("stoop: recorded ")
+    );
     let explain = env_direct(&named, "explain", &[("SHLVL", "2")], &[], &command);
     assert!(
         explain.contains("env `SHLVL`") && explain.contains("named in file in.txt"),
@@ -1235,7 +1242,8 @@ fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do()
         fs::write(&external, name).unwrap();
         let path = external.to_str().unwrap();
         let command = ["cat", "in.txt", path];
-        assert!(env_direct(&outside, "run", &[(name, "old")], &[], &command).contains("stoop: recorded "));
+        assert!(env_direct(&outside, "run", &[(name, "old")], &[], &command)
+            .contains("stoop: recorded "));
         let proof: serde_json::Value = serde_json::from_slice(
             &fs::read(
                 outside
@@ -1261,7 +1269,9 @@ fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do()
         let repo = Ws::new(&format!("inside-runner-{name}"));
         repo.write("in.txt", name);
         let command = ["cat", "in.txt"];
-        assert!(env_direct(&repo, "run", &[(name, "old")], &[], &command).contains("stoop: recorded "));
+        assert!(
+            env_direct(&repo, "run", &[(name, "old")], &[], &command).contains("stoop: recorded ")
+        );
         let explain = env_direct(&repo, "explain", &[(name, "new")], &[], &command);
         assert!(
             explain.contains("named in file in.txt"),
@@ -1278,7 +1288,8 @@ fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do()
         let mentioned = Ws::new(&format!("command-runner-{name}"));
         let command = ["printf", "%s", name];
         assert!(
-            env_direct(&mentioned, "run", &[(name, "old")], &[], &command).contains("stoop: recorded ")
+            env_direct(&mentioned, "run", &[(name, "old")], &[], &command)
+                .contains("stoop: recorded ")
         );
         let explain = env_direct(&mentioned, "explain", &[(name, "new")], &[], &command);
         assert!(explain.contains("named in command"), "{name}: {explain}");
@@ -1303,10 +1314,14 @@ fn restore_switch_counts_unnamed_non_runner_names_and_scan_all_is_a_noop() {
             ("CUSTOM_ENV", value),
         ]
     };
-    assert!(env_direct(&w, "run", &vars("0", "0", "one"), &[], &command).contains("stoop: recorded "));
+    assert!(
+        env_direct(&w, "run", &vars("0", "0", "one"), &[], &command).contains("stoop: recorded ")
+    );
     let no_op = env_direct(&w, "run", &vars("1", "0", "two"), &[], &command);
     assert!(skipped(&no_op), "{no_op}");
-    assert!(env_direct(&w, "run", &vars("1", "1", "two"), &[], &command).contains("stoop: recorded "));
+    assert!(
+        env_direct(&w, "run", &vars("1", "1", "two"), &[], &command).contains("stoop: recorded ")
+    );
     let restored = env_direct(&w, "run", &vars("1", "1", "three"), &[], &command);
     assert!(
         !skipped(&restored) && restored.contains("env `CUSTOM_ENV` changed"),
@@ -1319,7 +1334,8 @@ fn external_implicit_and_forced_names_keep_their_negative_controls() {
     let command = ["cat", "in.txt"];
     let implicit = Ws::new("direct-implicit-env");
     assert!(
-        env_direct(&implicit, "run", &[("NODE_ENV", "one")], &[], &command).contains("stoop: recorded ")
+        env_direct(&implicit, "run", &[("NODE_ENV", "one")], &[], &command)
+            .contains("stoop: recorded ")
     );
     assert!(!skipped(&env_direct(
         &implicit,
@@ -1331,7 +1347,10 @@ fn external_implicit_and_forced_names_keep_their_negative_controls() {
 
     let forced = Ws::new("direct-forced-env");
     let options = ["--ignore-env", "SHLVL", "--env", "SHLVL"];
-    assert!(env_direct(&forced, "run", &[("SHLVL", "1")], &options, &command).contains("stoop: recorded "));
+    assert!(
+        env_direct(&forced, "run", &[("SHLVL", "1")], &options, &command)
+            .contains("stoop: recorded ")
+    );
     let explain = env_direct(&forced, "explain", &[("SHLVL", "2")], &options, &command);
     assert!(explain.contains("forced by --env"), "{explain}");
     assert!(
@@ -1350,7 +1369,8 @@ fn external_implicit_and_forced_names_keep_their_negative_controls() {
     ignored.write("in.txt", "SHLVL");
     let options = ["--ignore-env", "SHLVL"];
     assert!(
-        env_direct(&ignored, "run", &[("SHLVL", "1")], &options, &command).contains("stoop: recorded ")
+        env_direct(&ignored, "run", &[("SHLVL", "1")], &options, &command)
+            .contains("stoop: recorded ")
     );
     let explain = env_direct(&ignored, "explain", &[("SHLVL", "2")], &options, &command);
     assert!(
@@ -1658,7 +1678,10 @@ fn runner_variable_read_by_script_invalidates_the_proof() {
     let w = Ws::new("runner-env-read");
     w.write("reader.sh", "printf '%s' \"$GITHUB_OUTPUT\" > result.txt\n");
     let script = "sh reader.sh";
-    assert!(env_case_script(&w, "GITHUB_OUTPUT", "old", &[], "run", script).contains("stoop: recorded "));
+    assert!(
+        env_case_script(&w, "GITHUB_OUTPUT", "old", &[], "run", script)
+            .contains("stoop: recorded ")
+    );
     assert_eq!(
         fs::read_to_string(w.root.join("result.txt")).unwrap(),
         "old"
@@ -1693,7 +1716,9 @@ int main(void) {
         .unwrap()
         .success());
     let script = "./reader";
-    assert!(env_case_script(&w, "NSC_VM_ID", "first", &[], "run", script).contains("stoop: recorded "));
+    assert!(
+        env_case_script(&w, "NSC_VM_ID", "first", &[], "run", script).contains("stoop: recorded ")
+    );
     assert!(skipped(&env_case_script(
         &w,
         "NSC_VM_ID",
@@ -1707,7 +1732,10 @@ int main(void) {
         "first"
     );
     let forced = ["--env", "NSC_VM_ID", "--key", "nsc-forced"];
-    assert!(env_case_script(&w, "NSC_VM_ID", "first", &forced, "run", script).contains("stoop: recorded "));
+    assert!(
+        env_case_script(&w, "NSC_VM_ID", "first", &forced, "run", script)
+            .contains("stoop: recorded ")
+    );
     let output = env_case_script(&w, "NSC_VM_ID", "second", &forced, "run", script);
     assert!(!skipped(&output), "{output}");
     assert_eq!(
@@ -1741,7 +1769,8 @@ int main(void) {
     let options = ["--env", "GITHUB_DYNAMIC"];
     let script = "./reader";
     assert!(
-        env_case_script(&w, "GITHUB_DYNAMIC", "old", &options, "run", script).contains("stoop: recorded ")
+        env_case_script(&w, "GITHUB_DYNAMIC", "old", &options, "run", script)
+            .contains("stoop: recorded ")
     );
     let result = env_case_script(&w, "GITHUB_DYNAMIC", "new", &options, "run", script);
     assert!(!skipped(&result), "{result}");
@@ -1768,7 +1797,10 @@ int main(void) {
 fn a_clean_env_wrapper_does_not_count_unread_runner_values() {
     let w = Ws::new("clean-env-wrapper");
     let script = "env -i /bin/true";
-    assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("stoop: recorded "));
+    assert!(
+        env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script)
+            .contains("stoop: recorded ")
+    );
     assert!(skipped(&env_case_script(
         &w,
         "GITHUB_UNUSED",
@@ -1787,7 +1819,10 @@ fn nested_assignment_env_wrapper_is_not_an_environment_dump() {
         "#!/usr/bin/env sh\nenv FIXED=value /bin/true\n",
     );
     let script = "sh reader.sh";
-    assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("stoop: recorded "));
+    assert!(
+        env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script)
+            .contains("stoop: recorded ")
+    );
     assert!(skipped(&env_case_script(
         &w,
         "GITHUB_UNUSED",
@@ -1803,7 +1838,10 @@ fn shell_builtin_environment_dump_ignores_unnamed_runner_values() {
     let w = Ws::new("shell-env-dump");
     w.write("reader.sh", "(export -p) > result.txt\n");
     let script = "sh reader.sh";
-    assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("stoop: recorded "));
+    assert!(
+        env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script)
+            .contains("stoop: recorded ")
+    );
     let result = env_case_script(&w, "GITHUB_UNUSED", "new", &[], "run", script);
     assert!(skipped(&result), "{result}");
     assert!(fs::read_to_string(w.root.join("result.txt"))
@@ -1816,7 +1854,10 @@ fn nested_printenv_ignores_unnamed_runner_values() {
     let w = Ws::new("nested-printenv");
     w.write("reader.sh", "printenv > result.txt\n");
     let script = "sh reader.sh";
-    assert!(env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script).contains("stoop: recorded "));
+    assert!(
+        env_case_script(&w, "GITHUB_UNUSED", "old", &[], "run", script)
+            .contains("stoop: recorded ")
+    );
     let result = env_case_script(&w, "GITHUB_UNUSED", "new", &[], "run", script);
     assert!(skipped(&result), "{result}");
 }
@@ -1956,7 +1997,9 @@ fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
 fn a_ci_variable_named_in_the_command_counts() {
     let w = Ws::new("ci-env-in-command");
     let script = "echo CI_VARIANT > /dev/null; cat in.txt > /dev/null";
-    assert!(env_case_script(&w, "CI_VARIANT", "one", &[], "run", script).contains("stoop: recorded "));
+    assert!(
+        env_case_script(&w, "CI_VARIANT", "one", &[], "run", script).contains("stoop: recorded ")
+    );
     let output = env_case_script(&w, "CI_VARIANT", "two", &[], "explain", script);
     assert!(
         output.contains("env `CI_VARIANT` changed") && output.contains("named in command"),
@@ -2140,7 +2183,10 @@ fn old_format_proof_is_cold_even_with_tracer_version_fifteen() {
         proof["proofs"][0]["provenance"]["version"] = 15.into();
         fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
         let output = env_case(&w, "UNUSED_ENV", "one", &[], "run");
-        assert!(!skipped(&output) && output.contains("stoop: recorded "), "{output}");
+        assert!(
+            !skipped(&output) && output.contains("stoop: recorded "),
+            "{output}"
+        );
     }
 }
 
@@ -2648,7 +2694,10 @@ fn sync_only_reads_unless_write_is_asked_for() {
     let remote = bare("readonly");
     let a = Ws::new("syncr-a").with_remote(&remote);
     let (_, e) = run_sync(&a, &["--sync", "git"]);
-    assert!(e.contains("stoop: recorded ") && !e.contains("published"), "{e}");
+    assert!(
+        e.contains("stoop: recorded ") && !e.contains("published"),
+        "{e}"
+    );
     assert!(
         published(&remote).is_empty(),
         "nothing may be published without --sync-write"

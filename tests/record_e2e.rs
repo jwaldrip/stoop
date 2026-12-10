@@ -3215,7 +3215,10 @@ fn pinned_concurrent_retarget_has_no_stale_output_after_changer_sleeps_or_exits(
             );
             let (status, err) = w.sh_with_affinity(&script, &w.root, true);
             assert_eq!(status, 0, "{variant} trial {trial}: {err}");
-            assert!(err.contains("stoop: recorded "), "{variant} trial {trial}: {err}");
+            assert!(
+                err.contains("stoop: recorded "),
+                "{variant} trial {trial}: {err}"
+            );
             let p = w.proof();
             assert!(
                 pairs(&p, "outputs").iter().any(|(key, _)| key == "sub/g"),

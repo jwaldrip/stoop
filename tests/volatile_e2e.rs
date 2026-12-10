@@ -269,7 +269,9 @@ fn an_unmentioned_namespace_name_can_disappear_without_a_miss() {
 #[test]
 fn explaining_an_unmentioned_namespace_name_does_not_change_decisions() {
     let w = Ws::new("explain-marker-learned");
-    assert!(w.run(&[("NSC_VM_ID", &opaque(0))]).contains("stoop: recorded "));
+    assert!(w
+        .run(&[("NSC_VM_ID", &opaque(0))])
+        .contains("stoop: recorded "));
     let (code, stderr) = w.stoop(
         &[("NSC_VM_ID", &opaque(1))],
         &[
