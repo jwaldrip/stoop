@@ -19,6 +19,8 @@ def selection(event, repeats, tiers, extra_a, extra_b):
         raise ValueError("repeats must be positive and tiers must be distinct known tiers")
     if "auto" not in values:
         values.insert(0, "auto")
+    if "nfs-sudo" not in values:
+        values.append("nfs-sudo")
     linux = [
         {"runner": "ubuntu-24.04", "artifact": "matrix-bin-linux-x86_64", "binary": "stoop"},
         {"runner": "ubuntu-24.04-arm", "artifact": "matrix-bin-linux-arm64", "binary": "stoop"},

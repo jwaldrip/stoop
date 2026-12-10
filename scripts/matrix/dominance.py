@@ -12,10 +12,6 @@ OVERLAY_TRACERS = {"overlay-nfs", "overlay-fuse", "overlay-smb"}
 
 # Each allowance is (case, ptrace reason, explanation of overlay replayability).
 UNPLANNABLE_ALLOWLIST = ()
-EXPECTED_UNPLANNABLE_FIX = {
-    "dir-rename": "https://github.com/jwaldrip/stoop/pull/309",
-    "rmdir-nonempty": "https://github.com/jwaldrip/stoop/pull/309",
-}
 
 
 def read_proof(path):
@@ -111,8 +107,6 @@ def unplannable_parity(trace, overlay, case):
         return []
     violation = {"kind": "unplannable-parity", "case": case, "tracer_unplannable": trace_reasons,
                  "overlay_unplannable": overlay_reasons, "unexplained_reasons": missing}
-    if case in EXPECTED_UNPLANNABLE_FIX:
-        violation["expected_failure"] = {"fix_pr": EXPECTED_UNPLANNABLE_FIX[case]}
     return [violation]
 
 

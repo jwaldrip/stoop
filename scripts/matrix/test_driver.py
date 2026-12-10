@@ -22,7 +22,7 @@ class SelectionTests(unittest.TestCase):
     def test_pull_request_forces_one_repeat_and_fixed_slim_runner(self):
         data = selection.selection("pull_request", "19", "fuse-sudo", "private-a", "private-b")
         self.assertEqual(data["repeats"], [1])
-        self.assertEqual(data["tiers"], "auto")
+        self.assertEqual(data["tiers"], "auto,nfs-sudo")
         self.assertIn("ubuntu-slim", data["expected"])
         self.assertNotIn("private-a", data["expected"])
         self.assertEqual(len([item for item in data["reuse"] if item["runner"] == "ubuntu-slim"]), 3)
@@ -90,6 +90,7 @@ class FixtureTests(unittest.TestCase):
             self.assertEqual(fixtures.restore(seed, target, "nested"), expected)
 
     def test_tier_is_taken_from_the_launcher_message(self):
+        self.assertEqual(linux.selected_tier("stoop: overlay frontend=fuse tier=fuse-sudo"), "fuse-sudo")
         self.assertEqual(linux.selected_tier("stoop: overlay frontend=fuse tier=fuse-host"), "fuse-host")
         self.assertEqual(linux.selected_tier("stoop: mounted NFS with mount(2)"), "nfs-sudo")
         self.assertIsNone(linux.selected_tier("stoop: recorded"))

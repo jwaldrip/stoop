@@ -84,7 +84,7 @@ class DominanceTests(unittest.TestCase):
         self.assertEqual(failures[0]["overlay"]["inputs"], ["fk"])
         self.assertEqual(failures[0]["tried"], ["D1", "D2", "D3"])
 
-    def test_missing_overlay_unplannable_reason_is_expected_failure_not_allowance(self):
+    def test_missing_overlay_unplannable_reason_is_a_failure(self):
         trace = proof("ptrace-seccomp", [entry("file", "f:one")])
         overlay = proof("overlay-nfs", [entry("file", "f:one")])
         trace["unplannable"] = ["renamed a directory"]
@@ -95,8 +95,7 @@ class DominanceTests(unittest.TestCase):
                 self.assertEqual(failures[0]["kind"], "unplannable-parity")
                 self.assertEqual(failures[0]["tracer_unplannable"], ["renamed a directory"])
                 self.assertEqual(failures[0]["overlay_unplannable"], [])
-                self.assertEqual(failures[0]["expected_failure"]["fix_pr"],
-                                 "https://github.com/jwaldrip/stoop/pull/309")
+                self.assertNotIn("expected_failure", failures[0])
         overlay["unplannable"] = ["overlay also refuses planning"]
         self.assertEqual(dominance.compare(trace, overlay, [CHECKOUT], CHECKOUT, case="dir-rename"), [])
 

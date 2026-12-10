@@ -60,11 +60,10 @@ class GateTests(unittest.TestCase):
         self.assertEqual(outcome.returncode, 1)
         self.assertIn("/work/input", outcome.stdout)
 
-    def test_expected_unplannable_failure_still_blocks_dispatch_gate(self):
+    def test_unplannable_failure_blocks_dispatch_gate(self):
         data = results()
         data["checks"]["dominance"][0]["violations"] = [{
             "kind": "unplannable-parity", "case": "dir-rename",
-            "expected_failure": {"fix_pr": "https://github.com/jwaldrip/stoop/pull/309"},
         }]
         self.assertEqual(run_gate(data).returncode, 1)
         self.assertEqual(run_gate(data, "--report-only").returncode, 0)
