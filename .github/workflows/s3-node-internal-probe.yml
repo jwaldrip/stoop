@@ -50,7 +50,12 @@ jobs:
           strace --version | head -1
       - name: Capture npm file syscalls
         shell: bash
-        run: python scripts/matrix/node_internal_probe.py
+        run: |
+          set -euo pipefail
+          original=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+          trap 'sudo -n sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$original" >/dev/null' EXIT
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          setpriv --no-new-privs python scripts/matrix/node_internal_probe.py
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

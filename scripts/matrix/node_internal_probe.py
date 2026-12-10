@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture the npm fixture's native file syscalls and ptrace proof."""
+"""Compare cold npm file lookups under native, ptrace and overlay execution."""
 
 import json
 import os
@@ -21,57 +21,69 @@ def main():
     binary = (Path(os.environ["RUNNER_TEMP"]) / "matrix-bin" / "stoop").resolve()
     binary.chmod(0o755)
     fixtures.prepare(source, seed, ("npm",))
-    fixtures.restore(seed, root, "npm")
-    env = linux.environment(binary)
-    env["MATRIX_OBSERVER"] = "ptrace"
-    env["MATRIX_INNER_STORE"] = str(base / "inner")
+    common_env = linux.environment(binary)
     workload = [sys.executable, ".matrix-workload.py", "npm"]
-    store = base / "ptrace"
-    command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "matrix",
-               "--observer", "ptrace", "--", *workload]
-    (evidence / "commands.txt").write_text(
-        "cwd=" + str(root) + "\nptrace=" + repr(command) + "\nnative=" + repr(workload) + "\n",
-        encoding="utf-8")
-    with (evidence / "ptrace.log").open("w", encoding="utf-8") as output:
-        tracer_env = {**env, "MATRIX_NODE_PROBE": "1"}
-        observed = subprocess.run(command, cwd=root, env=tracer_env, stdout=output, stderr=subprocess.STDOUT)
-    proof_path = store / "proofs" / "matrix.json"
-    if proof_path.is_file():
-        (evidence / "ptrace-proof.json").write_bytes(proof_path.read_bytes())
-    debug = [line for line in (evidence / "ptrace.log").read_text(encoding="utf-8").splitlines()
-             if "NODE_PROBE_" in line]
-    (evidence / "tracer-debug.log").write_text("\n".join(debug) + "\n", encoding="utf-8")
-    for line in debug:
-        print(line, flush=True)
-    fixtures.restore(seed, root, "npm")
-    trace = evidence / "native-strace.log"
-    args = ["strace", "-f", "-yy", "-s", "4096", "-ttt", "-e", "trace=%file,chdir,fchdir",
-            "-o", str(trace), *workload]
-    with (evidence / "native-workload.log").open("w", encoding="utf-8") as output:
-        native = subprocess.run(args, cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT)
-    matches = []
-    total_lines = 0
-    with trace.open(encoding="utf-8", errors="replace") as source_file:
-        for line in source_file:
-            total_lines += 1
-            if "node:internal/modules/" in line:
-                matches.append(line)
-    (evidence / "native-matches.log").write_text("".join(matches), encoding="utf-8")
-    proof_inputs = []
-    if proof_path.is_file():
-        data = json.loads(proof_path.read_text(encoding="utf-8"))
-        for proof in data.get("proofs", []):
-            proof_inputs.extend(entry for entry in proof.get("inputs", [])
-                                if "node:internal" in entry.get("path", ""))
-    result = {"cwd": str(root), "ptrace_exit": observed.returncode, "proof": proof_path.is_file(),
-              "ptrace_node_inputs": proof_inputs, "native_exit": native.returncode,
-              "native_trace_lines": total_lines, "native_matches": len(matches)}
-    (evidence / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result, indent=2), flush=True)
-    for line in matches[:40]:
-        print(line, end="")
-    subprocess.run(["gzip", "-1", str(trace)], check=True)
-    if observed.returncode or native.returncode:
+    results = {}
+    for name in ("native", "ptrace", "overlay", "overlay-strace"):
+        fixtures.restore(seed, root, "npm")
+        temporary = base / ("tmp-" + name)
+        temporary.mkdir()
+        env = {**common_env, "TMPDIR": str(temporary), "MATRIX_OBSERVER": name,
+               "MATRIX_INNER_STORE": str(base / ("inner-" + name))}
+        store = base / ("store-" + name)
+        trace = evidence / (name + "-strace.log")
+        strace = ["strace", "-f", "-yy", "-s", "4096", "-ttt", "-e", "trace=%file,chdir,fchdir,connect",
+                  "-o", str(trace)]
+        args = workload
+        if name in {"native", "overlay-strace"}:
+            args = strace + args
+        if name != "native":
+            observer = "ptrace" if name == "ptrace" else "overlay"
+            if observer == "overlay":
+                env["STOOP_OVERLAY_TIERS"] = "fuse-userns"
+            else:
+                env["MATRIX_NODE_PROBE"] = "1"
+            args = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "matrix",
+                    "--observer", observer, "--", *args]
+        with (evidence / (name + ".log")).open("w", encoding="utf-8") as output:
+            print("CWD", root, file=output)
+            print("TMPDIR", temporary, file=output)
+            print("COMMAND", repr(args), file=output, flush=True)
+            process = subprocess.run(args, cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT)
+        record = {"exit": process.returncode, "cwd": str(root), "tmpdir": str(temporary),
+                  "node_paths": {}, "strace_matches": None}
+        proof_path = store / "proofs" / "matrix.json"
+        if proof_path.is_file():
+            (evidence / (name + "-proof.json")).write_bytes(proof_path.read_bytes())
+            data = json.loads(proof_path.read_text(encoding="utf-8"))
+            for proof in data.get("proofs", []):
+                record["tracer"] = (proof.get("provenance") or {}).get("tracer")
+                record["contract"] = (proof.get("provenance") or {}).get("contract")
+                record["proof_cwd"] = proof.get("cwd")
+                for section in ("inputs", "outputs", "priors"):
+                    record["node_paths"][section] = [entry for entry in proof.get(section, [])
+                                                      if "node:internal" in entry.get("path", "")]
+        if trace.exists():
+            matches = []
+            total = 0
+            with trace.open(encoding="utf-8", errors="replace") as source_file:
+                for line in source_file:
+                    total += 1
+                    if "node:internal/modules/" in line:
+                        matches.append(line)
+            (evidence / (name + "-matches.log")).write_text("".join(matches), encoding="utf-8")
+            record["strace_matches"] = len(matches)
+            record["strace_lines"] = total
+            subprocess.run(["gzip", "-1", str(trace)], check=True)
+        results[name] = record
+        print(name, json.dumps(record, sort_keys=True), flush=True)
+        for line in (evidence / (name + ".log")).read_text(encoding="utf-8").splitlines():
+            if "NODE_PROBE_" in line or "not recorded" in line or "not traced" in line:
+                print(line, flush=True)
+        if trace.with_name(name + "-matches.log").exists():
+            print((evidence / (name + "-matches.log")).read_text(encoding="utf-8"), flush=True)
+    (evidence / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    if any(item["exit"] for item in results.values()):
         raise SystemExit(1)
 
 
