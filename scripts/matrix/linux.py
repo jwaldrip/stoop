@@ -35,7 +35,6 @@ def environment(binary):
     env = {name: value for name, value in os.environ.items() if not name.startswith("STOOP_")}
     home = Path(env["HOME"])
     env["PATH"] = f"{home}/.cargo/bin:{home}/.npm/bin:" + env["PATH"]
-    env["STOOP_SHIMS"] = "off"
     env["STOOP_REPORT"] = "off"
     env["STOOP_DEBUG"] = "1"
     env["CARGO_NET_OFFLINE"] = "true"

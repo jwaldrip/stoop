@@ -340,7 +340,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-cargo
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-cargo
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py cargo
@@ -354,7 +353,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-cargo
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-cargo
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py cargo
@@ -370,7 +368,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-npm
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-npm
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py npm
@@ -386,7 +383,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-npm
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-npm
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py npm
@@ -400,7 +396,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-pytest
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-pytest
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py pytest
@@ -414,7 +409,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-pytest
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-pytest
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py pytest
@@ -428,7 +422,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-make
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-make
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py make
@@ -442,7 +435,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-make
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-make
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py make
@@ -456,7 +448,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-walk
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-walk
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py walk
@@ -470,7 +461,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-walk
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-walk
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py walk
@@ -484,7 +474,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-nested
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-nested
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested
@@ -498,7 +487,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-nested
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-nested
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested
@@ -512,7 +500,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-nested_overlay
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-nested_overlay
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: |
@@ -531,7 +518,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-nested_overlay
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-nested_overlay
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: |
@@ -550,7 +536,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-dir-rename
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-dir-rename
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py dir-rename
@@ -564,7 +549,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-dir-rename
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-dir-rename
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py dir-rename
@@ -578,7 +562,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-rmdir-nonempty
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-rmdir-nonempty
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py rmdir-nonempty
@@ -592,7 +575,6 @@ jobs:
           MATRIX_OBSERVER: auto
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-rmdir-nonempty
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-rmdir-nonempty
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py rmdir-nonempty
@@ -610,7 +592,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-cargo
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-cargo
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py cargo
@@ -624,7 +605,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-cargo
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-cargo
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py cargo
@@ -640,7 +620,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-npm
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-npm
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py npm
@@ -656,7 +635,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-npm
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-npm
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py npm
@@ -670,7 +648,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-pytest
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-pytest
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py pytest
@@ -684,7 +661,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-pytest
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-pytest
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py pytest
@@ -698,7 +674,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-make
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-make
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py make
@@ -712,7 +687,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-make
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-make
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py make
@@ -726,7 +700,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-walk
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-walk
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py walk
@@ -740,7 +713,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-walk
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-walk
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py walk
@@ -754,7 +726,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-nested
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-nested
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested
@@ -768,7 +739,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-nested
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-nested
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested
@@ -782,7 +752,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-nested_overlay
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-nested_overlay
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested_overlay
@@ -796,7 +765,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-nested_overlay
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-nested_overlay
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested_overlay
@@ -810,7 +778,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-dir-rename
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-dir-rename
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py dir-rename
@@ -824,7 +791,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-dir-rename
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-dir-rename
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py dir-rename
@@ -838,7 +804,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-rmdir-nonempty
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-rmdir-nonempty
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py rmdir-nonempty
@@ -852,7 +817,6 @@ jobs:
           MATRIX_OBSERVER: overlay
           MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-rmdir-nonempty
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-rmdir-nonempty
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py rmdir-nonempty
@@ -863,7 +827,6 @@ jobs:
         working-directory: ${{ runner.temp }}/matrix-portable/file-command-root
         env:
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/file-command-store
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: |
@@ -878,7 +841,6 @@ jobs:
         working-directory: ${{ runner.temp }}/matrix-portable/file-command-root
         env:
           STOOP_STORE: ${{ runner.temp }}/matrix-portable/file-command-store
-          STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: |

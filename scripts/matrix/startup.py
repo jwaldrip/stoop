@@ -27,7 +27,7 @@ def measure(binary, runner):
     if Path.cwd().resolve() == root.resolve() or root.resolve() in Path.cwd().resolve().parents:
         raise RuntimeError("startup driver must run outside the fixture root")
     env = {key: value for key, value in os.environ.items() if not key.startswith("STOOP_")}
-    env.update({"STOOP_SHIMS": "off", "STOOP_REPORT": "off", "STOOP_DEBUG": "1"})
+    env.update({"STOOP_REPORT": "off", "STOOP_DEBUG": "1"})
     command = ([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "exit 0"]
                if os.name == "nt" else ["/usr/bin/true"])
     modes = ["native", "overlay"]

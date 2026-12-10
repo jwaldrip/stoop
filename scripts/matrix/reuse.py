@@ -32,7 +32,6 @@ def environment():
         env["PATH"] = os.pathsep.join((str(Path(system_root) / "System32"), system_root, str(Path(git).parent)))
     else:
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
-    env["STOOP_SHIMS"] = "off"
     env["STOOP_REPORT"] = "off"
     return env
 
