@@ -79,7 +79,8 @@ impl SmbServer {
         SystemRandom::new()
             .fill(&mut random)
             .map_err(|_| io::Error::other("random generator failed"))?;
-        let secret: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        let secret: String = std::env::var("STOOP_PROBE_SECRET")
+            .unwrap_or_else(|_| random.iter().map(|b| format!("{b:02x}")).collect());
         let mut guid = [0u8; 16];
         SystemRandom::new()
             .fill(&mut guid)
@@ -975,10 +976,45 @@ impl WireTrace {
                             .collect::<Vec<_>>(),
                     )
                 });
+            if le32(reply, 8) == Some(0) {
+                eprintln!(
+                    "SMB_PROBE_OPEN peer={:?} id={:?} name={:?} action={:?} ms={}",
+                    self.peer,
+                    le64(reply, 128),
+                    name,
+                    le32(reply, 68),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                );
+            }
             eprintln!(
                 "stoop: SMB create name={name:?} desired={:?} attributes={:?} share={:?} disposition={:?} options={:?} status={:?} action={:?}",
                 le32(request, 88), le32(request, 92), le32(request, 96),
                 le32(request, 100), le32(request, 104), le32(reply, 8), le32(reply, 68)
+            );
+        }
+        if command == Some(6) && le32(reply, 8) == Some(0) {
+            eprintln!(
+                "SMB_PROBE_CLOSE peer={:?} id={:?} ms={}",
+                self.peer,
+                le64(request, 72),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            );
+        }
+        if matches!(command, Some(9 | 17)) && le32(reply, 8) == Some(0) {
+            eprintln!(
+                "SMB_PROBE_MODIFY peer={:?} command={command:?} info_class={:?} ms={}",
+                self.peer,
+                request.get(67),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
             );
         }
         if command == Some(17) && request.len() >= 96 {

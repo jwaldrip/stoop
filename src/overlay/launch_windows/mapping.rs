@@ -231,6 +231,12 @@ pub(super) fn connect(drive: &OsStr, remote: &OsStr, port: u16, password: &str) 
             size_of::<TransportOption>() as u32,
         )
     };
+    if std::env::var_os("STOOP_PROBE_PRECLEAR").is_some() {
+        let ipc = wide(OsStr::new(r"\\127.0.0.1\IPC$"))?;
+        let share_status = unsafe { WNetCancelConnection2W(remote.as_ptr(), 0, 1) };
+        let ipc_status = unsafe { WNetCancelConnection2W(ipc.as_ptr(), 0, 1) };
+        eprintln!("SMB_PROBE_PRECLEAR share={share_status} ipc={ipc_status}");
+    }
     let mut status =
         unsafe { WNetAddConnection4W(0, &resource, auth.0, auth_len, 4, options, options_len) };
     if std::env::var_os("STOOP_PROBE_RETRY").is_some() {

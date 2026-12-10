@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recipe: [unit, back-to-back, held-handle, killed-stoop, candidate, pile-up]
+        recipe: [observe-ordinary, observe-file, observe-cwd, pile-up, alt-control, alt-preclear, alt-stable, alt-fixed, alt-localhost, alt-ipv6]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,6 +41,9 @@ jobs:
           $script:seq = 0
           $script:mode = 'control'
           $script:probeAddress = '127.0.0.2'
+          $script:observe = $false
+          $script:stable = $false
+          $script:fixedPort = $false
           function Start-Launch([string] $command, [string] $signal = '', [string] $release = '') {
             $script:seq++
             $start = [Diagnostics.ProcessStartInfo]::new()
@@ -58,15 +61,32 @@ jobs:
             $start.Environment['STOOP_SHIMS'] = 'off'
             $start.Environment['STOOP_REPORT'] = 'off'
             $start.Environment['STOOP_DEBUG'] = '1'
-              $start.Environment['STOOP_PROBE_ADDRESS'] = $script:probeAddress
+            $start.Environment['STOOP_SMB_TRACE'] = '1'
             if ($script:mode -eq 'address') {
-              $start.Environment['STOOP_PROBE_ADDRESS'] = '127.0.0.2'
+              $start.Environment['STOOP_PROBE_ADDRESS'] = $script:probeAddress
             }
             if ($script:mode -eq 'retry') {
               $start.Environment['STOOP_PROBE_RETRY'] = '1'
             }
             if ($script:mode -eq 'wait') {
               $start.Environment['STOOP_PROBE_WAIT_LOGOFF'] = '1'
+            }
+            if ($script:mode -eq 'preclear') {
+              $start.Environment['STOOP_PROBE_PRECLEAR'] = '1'
+            }
+            if ($script:mode -eq 'localhost') {
+              $start.Environment['STOOP_PROBE_NAME'] = 'localhost'
+              $start.Environment['STOOP_PROBE_ALLOW_ALIAS'] = '1'
+            }
+            if ($script:mode -eq 'ipv6') {
+              $start.Environment['STOOP_PROBE_ADDRESS'] = '::1'
+              $start.Environment['STOOP_PROBE_NAME'] = '--1.ipv6-literal.net'
+              $start.Environment['STOOP_PROBE_ALLOW_ALIAS'] = '1'
+            }
+            if ($script:stable) { $start.Environment['STOOP_PROBE_SECRET'] = 'probe-constant-secret' }
+            if ($script:fixedPort) { $start.Environment['STOOP_PROBE_PORT'] = '40987' }
+            if ($script:observe) {
+              $start.Environment['STOOP_PROBE_OBSERVE'] = '1'
             }
             $start.Environment['PROBE_SIGNAL'] = $signal
             $start.Environment['PROBE_RELEASE'] = $release
@@ -113,7 +133,94 @@ jobs:
             Write-Host "net use: $net"
           }
           $passes = 0; $failures = 0; $invalid = 0
-          if ($env:RECIPE -eq 'pile-up') {
+          if ($env:RECIPE -like 'alt-*') {
+            $candidateMode = $env:RECIPE.Substring(4)
+            $pass = 0; $fail = 0; $seedFail = 0
+            $script:stable = $candidateMode -in @('stable', 'fixed')
+            $script:fixedPort = $candidateMode -eq 'fixed'
+            for ($index = 1; $index -le 20; $index++) {
+              $signal = Join-Path $base "alt-signal-$index"
+              $release = Join-Path $base "alt-release-$index"
+              $script:mode = 'control'
+              $seed = Start-Launch $gated $signal $release
+              Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'alt seed'
+              if ($seed.Process.HasExited) {
+                $failed = Finish-Launch $seed
+                $seedFail++
+                Write-Host "ALT_SEED_FAIL mode=$candidateMode round=$index code=$($failed.Code) err=$($failed.Err)"
+                continue
+              }
+              $mappedFile = [IO.File]::ReadAllText($signal)
+              $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+              [IO.File]::WriteAllText($release, 'exit')
+              $seedResult = Finish-Launch $seed
+              if (-not $seedResult.Ok) {
+                $seedFail++
+                Write-Host "ALT_SEED_FAIL mode=$candidateMode round=$index code=$($seedResult.Code) err=$($seedResult.Err)"
+                $holder.Dispose()
+                continue
+              }
+              $script:mode = $candidateMode
+              $answer = Finish-Launch (Start-Launch $short)
+              if ($answer.Ok) { $pass++ } else { $fail++ }
+              Write-Host "ALT_RESULT mode=$candidateMode round=$index ok=$($answer.Ok) code=$($answer.Code) exit=$($answer.Exit)"
+              $answer.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_PRECLEAR|listening on|mapping [A-Z]:|mapped [A-Z]:|not traced' } | ForEach-Object { Write-Host "ALT_TRACE $_" }
+              try { $byte = $holder.ReadByte(); Write-Host "ALT_HOLDER_READ mode=$candidateMode round=$index result=success byte=$byte" }
+              catch { $e = $_.Exception; Write-Host "ALT_HOLDER_READ mode=$candidateMode round=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)" }
+              $holder.Dispose()
+            }
+            Write-Host "ALT_SUMMARY mode=$candidateMode passes=$pass failures=$fail seed_failures=$seedFail total=20"
+          } elseif ($env:RECIPE -like 'observe-*') {
+            $script:observe = $true
+            $cases = if ($env:RECIPE -eq 'observe-ordinary') { 40 } else { 20 }
+            $originalCheckout = $checkout
+            for ($index = 1; $index -le $cases; $index++) {
+              $script:mode = 'control'
+              $signal = Join-Path $base "observe-signal-$index"
+              $release = Join-Path $base "observe-release-$index"
+              $holder = $null
+              if ($env:RECIPE -eq 'observe-ordinary') {
+                $measured = Finish-Launch (Start-Launch $short)
+              } else {
+                $seed = Start-Launch $gated $signal $release
+                Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'observe seed'
+                if ($seed.Process.HasExited) {
+                  $failed = Finish-Launch $seed
+                  throw "OBSERVE_SEED_FAILED index=$index code=$($failed.Code) err=$($failed.Err)"
+                }
+                $mappedFile = [IO.File]::ReadAllText($signal)
+                if ($env:RECIPE -eq 'observe-file') {
+                  $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                } else {
+                  $psi = [Diagnostics.ProcessStartInfo]::new()
+                  $psi.FileName = Join-Path $PSHOME 'pwsh.exe'
+                  $psi.WorkingDirectory = Split-Path -Parent $mappedFile
+                  $psi.UseShellExecute = $false
+                  $psi.ArgumentList.Add('-NoProfile')
+                  $psi.ArgumentList.Add('-NonInteractive')
+                  $psi.ArgumentList.Add('-Command')
+                  $psi.ArgumentList.Add('Start-Sleep -Seconds 25')
+                  $holder = [Diagnostics.Process]::Start($psi)
+                  Start-Sleep -Milliseconds 200
+                }
+                [IO.File]::WriteAllText($release, 'exit')
+                $measured = Finish-Launch $seed
+              }
+              Write-Host "OBSERVE_BEGIN recipe=$env:RECIPE round=$index ok=$($measured.Ok) exit=$($measured.Exit) code=$($measured.Code)"
+              $measured.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_(OPEN|CLOSE|MODIFY|EXIT|BOUND)|stoop: recorded|not traced' } | ForEach-Object { Write-Host $_ }
+              if ($env:RECIPE -eq 'observe-file') {
+                try { $byte = $holder.ReadByte(); Write-Host "STALE_READ round=$index result=success byte=$byte" }
+                catch { $e = $_.Exception; Write-Host "STALE_READ round=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)" }
+                try { $holder.WriteByte(88); $holder.Flush($true); Write-Host "STALE_WRITE round=$index result=success" }
+                catch { $e = $_.Exception; Write-Host "STALE_WRITE round=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)" }
+                $holder.Dispose()
+              } elseif ($holder) {
+                if (-not $holder.HasExited) { $holder.Kill(); $null = $holder.WaitForExit(5000) }
+                $holder.Dispose()
+              }
+              Write-Host "OBSERVE_END recipe=$env:RECIPE round=$index"
+            }
+          } elseif ($env:RECIPE -eq 'pile-up') {
             $holders = [Collections.Generic.List[System.IO.FileStream]]::new()
             try {
               for ($index = 1; $index -le 20; $index++) {

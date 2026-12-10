@@ -1,6 +1,6 @@
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -137,7 +137,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         ));
     }
     let address = match std::env::var("STOOP_PROBE_ADDRESS") {
-        Ok(value) => value.parse::<Ipv4Addr>().map_err(|source| {
+        Ok(value) => value.parse::<IpAddr>().map_err(|source| {
             error(
                 io::Error::new(io::ErrorKind::InvalidInput, source),
                 false,
@@ -145,9 +145,13 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
                 None,
             )
         })?,
-        Err(_) => Ipv4Addr::LOCALHOST,
+        Err(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
-    let bind = SocketAddr::from((address, 0));
+    let chosen_port = std::env::var("STOOP_PROBE_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    let bind = SocketAddr::from((address, chosen_port));
     let mut server =
         SmbServer::start(host, Bind::Address(bind)).map_err(|e| error(e, false, false, None))?;
     let port = server.endpoint().port.ok_or_else(|| {
@@ -244,7 +248,8 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             if guard.try_wait()?.is_some() {
                 return Err(io::Error::other("overlay watchdog failed to start"));
             }
-            let remote = format!("\\\\{}\\{}", address, smb::share_name(index as u32));
+            let name = std::env::var("STOOP_PROBE_NAME").unwrap_or_else(|_| address.to_string());
+            let remote = format!("\\\\{}\\{}", name, smb::share_name(index as u32));
             recovery::mark(root, &drives[index], &remote)?;
             debug(format_args!("mapping {} to {remote}", drives[index]));
             mapping::connect(
@@ -291,6 +296,17 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             }
         }
     };
+    if child_started && std::env::var_os("STOOP_PROBE_OBSERVE").is_some() {
+        let now = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+        };
+        eprintln!("SMB_PROBE_EXIT ms={}", now());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        eprintln!("SMB_PROBE_BOUND ms={}", now());
+    }
     drop(guard.stdin.take());
     debug(format_args!("waiting for watchdog teardown"));
     let guard_result = guard.wait();
