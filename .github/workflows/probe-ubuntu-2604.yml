@@ -356,7 +356,9 @@ jobs:
         run: bash "$RUNNER_TEMP/probe-report.sh" kernel
 
   # Settles why fuse-host fails on 26.04 and captures boot-time apt provenance.
+  # Disabled after Run 3 (48628595882, 0540bfb5).
   cause:
+    if: github.event_name == 'workflow_dispatch'
     name: fuse-host and apt cause (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -632,6 +634,286 @@ jobs:
             fi
             sudo -n apparmor_parser -r /etc/apparmor.d/fusermount3
           fi
+      - name: Print mounts and kernel messages at the end
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" kernel
+
+  # Diagnostic push #1 after Step 2 update: exact strace on doctor and passing
+  # stoop run, fusermount3 -u -z output, auto_unmount behavior on guard death
+  # and mount without auto_unmount, plus /tmp control with profile loaded.
+  diagnose:
+    name: fuse-host trace and /tmp control (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      STOOP_OVERLAY_TIERS: fuse-host
+    steps:
+      - uses: actions/checkout@v4
+      - *write_report
+      - name: Print boot and apt sources before any install
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" boot
+      # Copied from overlay-cli.yml, job cli.
+      - name: Install overlay dependencies (as overlay-cli.yml cli does)
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      - name: Install strace for fuse-host trace
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y strace
+      - *toolchain
+      # Copied from overlay-cli.yml, job cli.
+      - name: Build stoop
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --bin stoop
+      - name: Trace stoop doctor and stoop run under strace (profile loaded)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          stoop="$GITHUB_WORKSPACE/target/debug/stoop"
+          scratch="$(mktemp -d "$RUNNER_TEMP/diag-trace.XXXXXX")"
+          mkdir "$scratch/checkout"
+          printf 'hello\n' > "$scratch/checkout/in"
+          sleep 2
+          dmesg_before="$(sudo -n dmesg | wc -l)"
+          echo "=== strace: stoop doctor"
+          sudo -n strace -f -u "$USER" -s 256 -o "$scratch/doctor.trace" \
+            -e trace=execve,kill,tgkill,umount2,mount,unshare,setuid,setreuid,setresuid,setfsuid,wait4,exit_group,pidfd_open,pidfd_send_signal,write \
+            -- env "HOME=$HOME" "PATH=$PATH" STOOP_OVERLAY_TIERS=fuse-host \
+            "$stoop" doctor 2>&1 | tee "$scratch/doctor.out"
+          echo "doctor_rc=${PIPESTATUS[0]}"
+          echo "=== strace: stoop run (cwd inside checkout)"
+          sudo -n strace -f -u "$USER" -s 256 -o "$scratch/run.trace" \
+            -e trace=execve,kill,tgkill,umount2,mount,unshare,setuid,setreuid,setresuid,setfsuid,wait4,exit_group,pidfd_open,pidfd_send_signal,write \
+            -- /bin/sh -c 'cd "$1" && shift && exec "$@"' _ "$scratch/checkout" \
+            env "HOME=$HOME" "PATH=$PATH" STOOP_OVERLAY_TIERS=fuse-host STOOP_DEBUG=1 STOOP_REPORT=off STOOP_STORE="$scratch/store" \
+            "$stoop" run --root "$scratch/checkout" --observer overlay --key trace-ok -- /bin/cat in 2>&1 \
+            | tee "$scratch/run.out"
+          echo "run_rc=${PIPESTATUS[0]}"
+          sudo -n python3 - "$scratch/doctor.trace" "$scratch/run.trace" <<'PYTRACE'
+          import re, sys
+          for label, path in [('DOCTOR TRACE', sys.argv[1]), ('RUN TRACE', sys.argv[2])]:
+              lines = open(path, encoding='utf-8', errors='replace').read().splitlines()
+              roles = {}
+              fm_pids = set()
+              for l in lines:
+                  m = re.match(r'^(\d+)\s+execve\("([^"]+)"', l)
+                  if not m: continue
+                  pid, exe = m.group(1), m.group(2)
+                  if 'stoop' in exe and '__fuse_guard' in l:
+                      roles[pid] = 'guard'
+                  elif 'stoop' in exe and 'run' in l:
+                      roles[pid] = 'owner'
+                  elif 'stoop' in exe and 'doctor' in l:
+                      roles[pid] = 'doctor'
+                  elif exe.startswith('/proc/self/fd/'):
+                      roles[pid] = 'helper(-u)' if '"-u"' in l else 'helper(mount)'
+                      fm_pids.add(pid)
+                  elif exe in ('/bin/mount', '/usr/bin/mount', '/bin/umount', '/usr/bin/umount'):
+                      roles[pid] = exe
+                      fm_pids.add(pid)
+                  elif exe == '/bin/cat':
+                      roles[pid] = 'command'
+              # also catch forked children of helper(mount) (e.g. auto_unmount check_is_mount)
+              for l in lines:
+                  m = re.match(r'^(\d+)\s+(mount|write\(2|execve|set|kill|umount2)', l)
+                  if m and ('failed to mark' in l or 'MS_PRIVATE' in l):
+                      fm_pids.add(m.group(1))
+                      roles.setdefault(m.group(1), 'helper-child')
+              print(f"\n=== {label} ({len(lines)} lines) roles={roles}")
+              kept = []
+              for idx, l in enumerate(lines, start=1):
+                  pid = l.split(None, 1)[0] if l and l[0].isdigit() else '?'
+                  is_interesting = (
+                      pid in fm_pids
+                      or 'EPERM' in l or 'EACCES' in l or 'Operation not permitted' in l
+                      or re.search(r'\b(execve|kill|tgkill|umount2|mount|unshare|setuid|setreuid|setresuid|setfsuid|pidfd_open|pidfd_send_signal)\(', l)
+                      or ('stoop:' in l and 'write(' in l)
+                  )
+                  if is_interesting:
+                      role = roles.get(pid, '?')
+                      kept.append(f"T{idx:03d} [{role}] {l}")
+              for row in kept[:240]:
+                  print(row[:320])
+              if len(kept) > 240:
+                  print(f"... ({len(kept) - 240} more lines)")
+          PYTRACE
+          echo "=== dmesg delta"
+          sudo -n dmesg | tail -n +"$((dmesg_before + 1))" | grep -i -E 'apparmor|fuse' || echo none
+          bash "$RUNNER_TEMP/probe-report.sh" leftovers
+          exit 0
+      - name: Capture fusermount3 -u -z output, guard-death auto_unmount, and mount without auto_unmount
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          stoop="$GITHUB_WORKSPACE/target/debug/stoop"
+
+          echo "=== TEST 1: direct fusermount3 -u -z output while stoop mount is live"
+          d1="$(mktemp -d "$RUNNER_TEMP/diag-fm-u.XXXXXX")"
+          mkdir "$d1/checkout"
+          printf 'x\n' > "$d1/checkout/in"
+          sleep 2
+          dm1="$(sudo -n dmesg | wc -l)"
+          (cd "$d1/checkout" && exec env -u STOOP_OVERLAY_TIERS STOOP_OVERLAY_TIERS=fuse-host \
+            STOOP_DEBUG=1 STOOP_REPORT=off STOOP_STORE="$d1/store" \
+            "$stoop" run --root "$d1/checkout" --observer overlay --key fm-u -- \
+            /bin/sh -c 'cat in >/dev/null; sleep 6') > "$d1/stoop.out" 2>&1 &
+          spid=$!
+          for _ in $(seq 1 100); do
+            grep -qF "$d1/checkout" /proc/self/mountinfo && break
+            kill -0 "$spid" 2>/dev/null || break
+            sleep 0.1
+          done
+          echo "mountinfo before direct fusermount3 -u -z:"
+          grep -F "$d1/checkout" /proc/self/mountinfo || echo none
+          timeout 10 fusermount3 -u -z -- "$d1/checkout" > "$d1/fm_unmount.out" 2>&1
+          echo "direct fusermount3 -u -z rc=$?"
+          echo "direct fusermount3 -u -z output:"
+          cat "$d1/fm_unmount.out"
+          echo "mountinfo right after direct fusermount3 -u -z:"
+          grep -F "$d1/checkout" /proc/self/mountinfo || echo none
+          wait "$spid"
+          echo "stoop exit=$?"
+          cat "$d1/stoop.out"
+          echo "dmesg delta:"
+          sudo -n dmesg | tail -n +"$((dm1 + 1))" | grep -i -E 'apparmor|fuse' || echo none
+
+          echo ""
+          echo "=== TEST 2: guard SIGKILL with auto_unmount active"
+          d2="$(mktemp -d "$RUNNER_TEMP/diag-gkill.XXXXXX")"
+          mkdir "$d2/checkout"
+          printf 'x\n' > "$d2/checkout/in"
+          sleep 2
+          dm2="$(sudo -n dmesg | wc -l)"
+          (cd "$d2/checkout" && exec env -u STOOP_OVERLAY_TIERS STOOP_OVERLAY_TIERS=fuse-host \
+            STOOP_DEBUG=1 STOOP_REPORT=off STOOP_STORE="$d2/store" \
+            "$stoop" run --root "$d2/checkout" --observer overlay --key gkill -- \
+            /bin/sh -c 'cat in >/dev/null; sleep 10') > "$d2/stoop.out" 2>&1 &
+          spid=$!
+          for _ in $(seq 1 100); do
+            grep -qF "$d2/checkout" /proc/self/mountinfo && break
+            kill -0 "$spid" 2>/dev/null || break
+            sleep 0.1
+          done
+          read -r gpid child_pids < <(python3 - "$spid" <<'PYGK'
+          import os, re, sys
+          spid = int(sys.argv[1])
+          procs = {}
+          for d in os.listdir('/proc'):
+              if not d.isdigit(): continue
+              pid = int(d)
+              try:
+                  st = open(f'/proc/{pid}/status').read()
+                  ppid = int(re.search(r'^PPid:\s+(\d+)', st, re.M).group(1))
+                  cmd = open(f'/proc/{pid}/cmdline','rb').read().replace(b'\x00',b' ').decode('utf-8','replace').strip()
+                  procs[pid] = (ppid, cmd)
+              except OSError: pass
+          gpid = next((str(p) for p,(pp,c) in procs.items() if pp == spid and '__fuse_guard' in c), '')
+          tree = {int(gpid)} if gpid else set()
+          while tree:
+              n = len(tree)
+              for p,(pp,c) in procs.items():
+                  if pp in tree and 'fusermount' not in c and '/proc/self/fd/' not in c: tree.add(p)
+              if len(tree) == n: break
+          tree.discard(int(gpid) if gpid else -1)
+          print(gpid or '-', ','.join(str(x) for x in sorted(tree)) or '-')
+          PYGK
+          )
+          echo "spid=$spid guard_pid=$gpid command_pids=$child_pids"
+          if [ "$gpid" != '-' ]; then
+            kill -KILL "$gpid"
+          fi
+          wait "$spid"
+          echo "owner stoop exit=$? after guard SIGKILL"
+          cat "$d2/stoop.out"
+          sleep 1
+          echo "mountinfo 1s after owner exit:"
+          grep -F "$d2/checkout" /proc/self/mountinfo || echo none
+          if grep -qF "$d2/checkout" /proc/self/mountinfo; then
+            echo "mount remained after guard death; cleaning with fusermount3 -u -z"
+            fusermount3 -u -z -- "$d2/checkout" 2>&1
+            echo "cleanup fusermount3 -u -z rc=$?"
+          fi
+          if [ "$child_pids" != '-' ]; then
+            IFS=',' read -ra cpids <<< "$child_pids"
+            kill -KILL "${cpids[@]}" 2>/dev/null || true
+          fi
+          echo "dmesg delta:"
+          sudo -n dmesg | tail -n +"$((dm2 + 1))" | grep -i -E 'apparmor|fuse' || echo none
+
+          echo ""
+          echo "=== TEST 3: fusermount3 mount WITHOUT auto_unmount under stock profile"
+          d3="$(mktemp -d "$RUNNER_TEMP/diag-no-auto.XXXXXX")"
+          mkdir "$d3/checkout"
+          dm3="$(sudo -n dmesg | wc -l)"
+          python3 - "$d3/checkout" <<'PYNOAUTO'
+          import array, os, socket, subprocess, sys
+          root = sys.argv[1]
+          parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+          os.set_inheritable(child_sock.fileno(), True)
+          proc = subprocess.Popen(
+              ['fusermount3', '-o', 'fsname=stoop,subtype=stoop,default_permissions', '--', root],
+              env={**os.environ, '_FUSE_COMMFD': str(child_sock.fileno())},
+              pass_fds=(child_sock.fileno(),),
+              stdin=subprocess.DEVNULL,
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+          )
+          child_sock.close()
+          msg, ancdata, flags, addr = parent_sock.recvmsg(16, socket.CMSG_SPACE(array.array('i', [0]).itemsize))
+          fds = []
+          for cmsg_level, cmsg_type, cmsg_data in ancdata:
+              if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                  arr = array.array('i')
+                  arr.frombytes(cmsg_data[:len(cmsg_data) - (len(cmsg_data) % arr.itemsize)])
+                  fds.extend(arr)
+          out, err = proc.communicate(timeout=5)
+          print('mount_helper_rc:', proc.returncode, 'fds:', len(fds), 'stdout:', out, 'stderr:', err)
+          mi = [l.strip() for l in open('/proc/self/mountinfo') if root in l]
+          print('mountinfo while open:', mi)
+          for fd in fds:
+              os.close(fd)
+          parent_sock.close()
+          um = subprocess.run(['fusermount3', '-u', '-z', '--', root], capture_output=True, text=True, timeout=5)
+          print('umount_rc:', um.returncode, 'stdout:', repr(um.stdout), 'stderr:', repr(um.stderr))
+          mi2 = [l.strip() for l in open('/proc/self/mountinfo') if root in l]
+          print('mountinfo after umount:', mi2)
+          PYNOAUTO
+          echo "dmesg delta:"
+          sudo -n dmesg | tail -n +"$((dm3 + 1))" | grep -i -E 'apparmor|fuse' || echo none
+          bash "$RUNNER_TEMP/probe-report.sh" leftovers
+          exit 0
+      - name: Run doctor and CLI proof under /tmp with profile loaded
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          tmp_root="$(mktemp -d /tmp/s3u26-tmp.XXXXXX)"
+          echo "tmp_root=$tmp_root"
+          echo "=== AppArmor status for fusermount3"
+          sudo -n aa-status 2>&1 | grep -F fusermount3 || echo "fusermount3 profile not loaded"
+          echo "=== doctor under TMPDIR=$tmp_root"
+          TMPDIR="$tmp_root" "$PWD/target/debug/stoop" doctor | tee "$tmp_root/doctor.log"
+          doc_rc=${PIPESTATUS[0]}
+          echo "tmp_doctor_rc=$doc_rc"
+          echo "=== CLI proof under RUNNER_TEMP=$tmp_root"
+          RUNNER_TEMP="$tmp_root" bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
+          cli_rc=$?
+          echo "tmp_cli_rc=$cli_rc"
+          bash "$RUNNER_TEMP/probe-report.sh" leftovers
+          rm -rf -- "$tmp_root" 2>/dev/null || true
+          test "$doc_rc" -eq 0 && test "$cli_rc" -eq 0
       - name: Print mounts and kernel messages at the end
         if: ${{ !cancelled() }}
         run: bash "$RUNNER_TEMP/probe-report.sh" kernel
