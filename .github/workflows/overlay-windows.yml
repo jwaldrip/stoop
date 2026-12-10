@@ -7,6 +7,8 @@ on:
       - 'src/**'
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
+      - 'tests/overlay_windows_isolation.ps1'
+      - 'tests/overlay_windows_retry.ps1'
       - 'tests/overlay_windows_file_commands.ps1'
       - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
@@ -26,6 +28,8 @@ on:
       - 'src/run.rs'
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
+      - 'tests/overlay_windows_isolation.ps1'
+      - 'tests/overlay_windows_retry.ps1'
       - 'tests/overlay_windows_file_commands.ps1'
       - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
@@ -58,6 +62,13 @@ jobs:
       - name: Build launcher
         # stoop: unwrapped, this builds and exercises the observer itself.
         run: cargo build --locked --bin stoop
+      - name: Probe Windows SMB loopback
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this probes the embedded server and the OS SMB client.
+        # The fixed IPv4 name runs before other SMB clients can leave stale sessions.
+        env:
+          STOOP_SMB_TRACE: '1'
+        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -101,12 +112,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Write-Host 'SMB_OPEN_LIMIT_30_OF_30_PASS'
-      - name: Probe Windows SMB loopback
+      - name: Probe Windows IPv6 SMB loopback
         if: matrix.runner == 'windows-2025'
-        # stoop: unwrapped, this probes the embedded server and the OS SMB client.
         env:
           STOOP_SMB_TRACE: '1'
-        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture'
+        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_ipv6_loopback_smb -- --exact --ignored --nocapture'
       - name: Verify unsupported Windows build
         if: matrix.runner == 'windows-2022'
         shell: pwsh
@@ -118,6 +128,18 @@ jobs:
         env:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: ./tests/overlay_windows_acceptance.ps1
+      - name: Isolate a held SMB file
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_isolation.ps1 -Case held-file
+      - name: Isolate a held SMB working directory
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_isolation.ps1 -Case held-cwd
+      - name: Isolate concurrent SMB launches
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_isolation.ps1 -Case simultaneous
       - name: Verify short-name renames
         if: always() && matrix.runner == 'windows-2025'
         shell: pwsh
@@ -217,3 +239,10 @@ jobs:
             throw "S6 outputs: first=$env:FIRST_OUTPUT second=$env:SECOND_OUTPUT"
           }
           Write-Host 'PASS S6 Actions outputs: first=seen second=seen'
+      - name: Verify SMB collision recovery
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: |
+          cargo build --locked --features fault-injection --bin stoop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/overlay_windows_retry.ps1
