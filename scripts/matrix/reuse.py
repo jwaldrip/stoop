@@ -13,7 +13,6 @@ import tarfile
 import dominance
 
 
-COMMAND = "from pathlib import Path; print('REUSE_EXECUTED ' + Path('input.txt').read_text().strip())"
 
 
 def execute(argv, cwd, env):
@@ -23,16 +22,21 @@ def execute(argv, cwd, env):
 
 
 def environment():
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("STOOP_", "GIT_", "CARGO_", "RUSTUP_"))}
+    if os.name == "nt":
+        env = {key: os.environ[key] for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE")
+               if key in os.environ}
+        system_root = env.get("SystemRoot") or env.get("SYSTEMROOT") or env.get("WINDIR", r"C:\Windows")
+        env["PATH"] = os.pathsep.join((str(Path(system_root) / "System32"), system_root))
+    else:
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
     env["STOOP_SHIMS"] = "off"
     env["STOOP_REPORT"] = "off"
     return env
 
 
-def args(binary, root, mode):
+def args(binary, root, mode, helper):
     return [str(binary), "run", "--root", str(root), "--store", str(root / ".stoop"),
-            "--key", "reuse-" + mode, "--observer", mode, "--", sys.executable, "-c", COMMAND]
+            "--key", "reuse-" + mode, "--observer", mode, "--", str(helper)]
 
 
 def read_proof(root, mode):
@@ -43,14 +47,23 @@ def read_proof(root, mode):
 def valid(proof, mode):
     if proof is None:
         return False
-    tracer = (proof.get("provenance") or {}).get("tracer", "")
-    return tracer == "ptrace-seccomp" if mode == "ptrace" else tracer.startswith("overlay-")
+    provenance = proof.get("provenance") or {}
+    tracer = provenance.get("tracer", "")
+    return tracer == "ptrace-seccomp" if mode == "ptrace" else (
+        tracer.startswith("overlay-") and provenance.get("contract") == 2)
 
 
 def seed(binary, folder, modes):
     root = folder / "checkout"
     root.mkdir(parents=True, exist_ok=False)
     (root / "input.txt").write_text("reuse input\n", encoding="utf-8")
+    compiler = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+    if not compiler:
+        raise RuntimeError("a C compiler is required for the reuse fixture")
+    helper = folder / ("reuse-command.exe" if os.name == "nt" else "reuse-command")
+    flags = ["-static"] if sys.platform.startswith("linux") else []
+    subprocess.run([compiler, *flags, "-O2", str(Path(__file__).with_name("reuse_command.c")),
+                    "-o", str(helper)], check=True)
     commands = [["git", "init", "-q"], ["git", "add", "input.txt"],
                 ["git", "-c", "user.name=Matrix", "-c", "user.email=matrix@example.invalid",
                  "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"]]
@@ -59,7 +72,7 @@ def seed(binary, folder, modes):
     env = environment()
     results = {}
     for mode in modes:
-        command = args(binary, root, mode)
+        command = args(binary, root, mode, helper)
         first_code, first = execute(command, root, env)
         original = read_proof(root, mode)
         second_code, second = execute(command, root, env)
@@ -73,6 +86,7 @@ def seed(binary, folder, modes):
     archive_path = folder.parent / "reuse-seed.tar.gz"
     with tarfile.open(archive_path, "w:gz") as archive:
         archive.add(root, arcname="checkout")
+        archive.add(helper, arcname=helper.name)
         archive.add(folder / "seed.json", arcname="seed.json")
     return archive_path
 
@@ -84,6 +98,7 @@ def replay(binary, archive_path, folder, scenario, modes):
     with tarfile.open(archive_path, "r:gz") as archive:
         archive.extractall(folder, filter="fully_trusted")
     root = folder / "checkout"
+    helper = folder / ("reuse-command.exe" if os.name == "nt" else "reuse-command")
     seed_results = json.loads((folder / "seed.json").read_text(encoding="utf-8"))
     if scenario == "moved":
         target = folder.parent / "matrix-reuse-moved" / "checkout"
@@ -104,7 +119,7 @@ def replay(binary, archive_path, folder, scenario, modes):
     checks = []
     for mode in modes:
         original = read_proof(root, mode)
-        code, output = execute(args(binary, root, mode), root, env)
+        code, output = execute(args(binary, root, mode, helper), root, env)
         passed = (seed_results.get(mode, {}).get("passed") is True and valid(original, mode)
                   and code == 0 and "stoop: skip " in output and "REUSE_EXECUTED" not in output)
         checks.append({"name": f"{scenario} / {mode}", "passed": passed,
