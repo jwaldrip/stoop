@@ -86,3 +86,29 @@ jobs:
         run: |
           cargo test --locked --bin stoop review_ -- --test-threads=1
           cargo test --locked --bin stoop start_declares_no_opens -- --test-threads=1
+
+  macos-owner-rule:
+    name: Owner rule on macOS (base, then head)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the base binary
+        # stoop: unwrapped -- the binary built from the base commit is the observer under test
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" dede8351
+          cargo build --locked --features fault-injection --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --bin stoop
+      - name: Run the owner-rule cases against the base binary
+        # stoop: unwrapped -- the cases mount the overlay under test; the base is expected to fail
+        continue-on-error: true
+        run: /bin/bash scripts/overlay-macos-proof.sh "$RUNNER_TEMP/base/target/debug/stoop"
+      - name: Build the head binary
+        # stoop: unwrapped -- the binary built from this commit is the observer under test
+        run: cargo build --locked --features fault-injection --bin stoop
+      - name: Run the owner-rule cases against the head binary
+        # stoop: unwrapped -- the cases mount the overlay under test
+        run: /bin/bash scripts/overlay-macos-proof.sh "$GITHUB_WORKSPACE/target/debug/stoop"
