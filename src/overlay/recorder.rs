@@ -17,6 +17,15 @@ pub(crate) struct Recorder {
     prior_bytes: Mutex<u64>,
 }
 
+/// Whether a prior identity names an empty regular file, executable or not.
+fn empty_file_id(prior: &str) -> bool {
+    let empty = blake3::hash(b"").to_hex().to_string();
+    prior
+        .strip_prefix("f:")
+        .or_else(|| prior.strip_prefix("x:"))
+        .is_some_and(|hash| hash == empty)
+}
+
 impl Recorder {
     /// Canonicalizes PATH directories by path, so the host must be constructed before its mount exists.
     pub(crate) fn new(root: PathBuf) -> Self {
@@ -88,9 +97,10 @@ impl Recorder {
         // Do not read the filesystem here because an observed root may already be mounted.
         let reads_environment = matches!(&seen, Seen::File(..) | Seen::Symlink(..))
             && path.file_name().is_some_and(is_environment_command)
-            && path
-                .parent()
-                .is_some_and(|parent| self.path_dirs.iter().any(|dir| dir == parent));
+            && (content
+                || path
+                    .parent()
+                    .is_some_and(|parent| self.path_dirs.iter().any(|dir| dir == parent)));
         let mut trace = self.trace.lock().unwrap();
         if !trace.touched.contains_key(path) && trace.touched.len() >= MAX_PATHS {
             if trace.unsound.is_empty() {
@@ -114,6 +124,16 @@ impl Recorder {
                 appeared: false,
             });
         trace.reads_full_environment |= reads_environment;
+    }
+
+    /// The overlay read this link with readlink, which does not follow it.
+    pub(crate) fn mark_readlinked(&self, path: &Path) {
+        let mut trace = self.trace.lock().unwrap();
+        trace
+            .touched
+            .entry(path.to_path_buf())
+            .or_default()
+            .readlinked = true;
     }
 
     /// `list` records its complete returned snapshot, even if the protocol only pages part of it.
@@ -177,9 +197,12 @@ impl Recorder {
                 let bind_enabled = std::env::var_os("STOOP_TEST_NO_BOUND_PRIORS").is_none();
                 #[cfg(not(feature = "fault-injection"))]
                 let bind_enabled = true;
+                // A kernel can answer a read of an empty file as end of file from its attributes, so the
+                // overlay sees no read to bind. An empty prior is bound whether or not a read was seen.
+                let empty = empty_file_id(&prior);
                 if bind_enabled
                     && first_change
-                    && trace.touched.get(path).is_some_and(|touch| touch.content)
+                    && (empty || trace.touched.get(path).is_some_and(|touch| touch.content))
                 {
                     trace.bound_priors.insert(key.clone());
                 }
