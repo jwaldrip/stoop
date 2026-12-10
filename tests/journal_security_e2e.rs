@@ -669,52 +669,112 @@ fn dash_prefixed_shell_script_is_a_file_and_preserves_arguments() {
 #[cfg(target_os = "linux")]
 #[test]
 fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
+    use std::os::unix::process::CommandExt;
     use std::time::Instant;
 
+    struct SignalDir(PathBuf);
+    impl Drop for SignalDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Process(std::process::Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                unsafe {
+                    libc::kill(-(self.0.id() as i32), libc::SIGKILL);
+                }
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    fn stop(child: &mut std::process::Child, log: &Path, reason: &str) -> ! {
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("{reason}: {}", fs::read_to_string(log).unwrap_or_default());
+    }
+
+    fn finish(child: &mut std::process::Child, log: &Path, name: &str) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            if Instant::now() >= deadline {
+                stop(child, log, &format!("{name} did not exit after the signal"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     let fixture = Fixture::new();
-    let script = b"if [ \"${SECOND:-}\" = 1 ]; then\n  test -f \"$RUNNER_TEMP/stoop/journal.blocked\"\n  printf ran > second-ran\nelse\n  printf ready > first-ready\n  while [ ! -f first-go ]; do sleep 0.01; done\nfi\n";
-    fs::write(&fixture.script, script).unwrap();
-    seed_journal(&fixture, script);
-    let mut first = fixture
-        .command()
-        .env_remove("STOOP_PASS_ENV")
-        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let signal_dir = SignalDir(fixture.base.with_extension("signal"));
+    fs::create_dir(&signal_dir.0).unwrap();
+    let go = signal_dir.0.join("first-go");
+    let first_log = signal_dir.0.join("first-stderr");
+    let second_log = signal_dir.0.join("second-stderr");
+    let mut script = b"if [ \"${SECOND:-}\" = 1 ]; then\n  test -f \"$RUNNER_TEMP/stoop/journal.blocked\"\n  printf ran > second-ran\nelse\n  printf ready > first-ready\n  while [ ! -f '".to_vec();
+    for &byte in go.as_os_str().as_bytes() {
+        if byte == b'\'' {
+            script.extend_from_slice(b"'\\''");
+        } else {
+            script.push(byte);
+        }
+    }
+    script.extend_from_slice(b"' ]; do sleep 0.01; done\nfi\n");
+    fs::write(&fixture.script, &script).unwrap();
+    seed_journal(&fixture, &script);
+    let mut first = Process(
+        fixture
+            .command()
+            .env_remove("STOOP_PASS_ENV")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(File::create(&first_log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     while !fixture.base.join("first-ready").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     if !fixture.base.join("first-ready").exists() {
-        let _ = first.kill();
-        let output = first.wait_with_output().unwrap();
-        panic!(
-            "first shell did not start: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        stop(&mut first.0, &first_log, "first shell did not start");
     }
-    let second = fixture
-        .command()
-        .env_remove("STOOP_PASS_ENV")
-        .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
-        .env("SECOND", "1")
-        .output()
-        .unwrap();
+    let mut second = Process(
+        fixture
+            .command()
+            .env_remove("STOOP_PASS_ENV")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .env("SECOND", "1")
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(File::create(&second_log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let second_status = finish(&mut second.0, &second_log, "second shell");
     assert!(
-        second.status.success(),
+        second_status.success(),
         "overlapping shell ran without a blocker: {}",
-        String::from_utf8_lossy(&second.stderr)
+        fs::read_to_string(&second_log).unwrap_or_default()
     );
     assert!(fixture.dir().join("journal.blocked").is_file());
     assert!(fixture.base.join("second-ran").exists());
-    fs::write(fixture.base.join("first-go"), b"go").unwrap();
-    let first = first.wait_with_output().unwrap();
+    fs::write(&go, b"go").unwrap();
+    let first_status = finish(&mut first.0, &first_log, "first shell");
     assert!(
-        first.status.success(),
+        first_status.success(),
         "{}",
-        String::from_utf8_lossy(&first.stderr)
+        fs::read_to_string(&first_log).unwrap_or_default()
     );
     let journal: serde_json::Value =
         serde_json::from_slice(&fs::read(fixture.dir().join("journal.json")).unwrap()).unwrap();
