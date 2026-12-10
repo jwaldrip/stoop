@@ -170,14 +170,13 @@ fn check_role_miss_runs_without_a_tracer() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn check_role_miss_leaves_proof_store_files_unchanged() {
     let work = Workspace::new();
     fs::create_dir_all(work.store.join("proofs")).unwrap();
     fs::write(work.store.join("proofs/other.json"), b"other proof").unwrap();
     let before = snapshot(&work.store);
-    let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "1")]);
+    let output = work.run(&[], "cat input >/dev/null", &[("STOOP_NO_RECORD", "1")]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         !work.proof_path().exists(),
@@ -487,7 +486,6 @@ fn failed_restore_usage_before_launch_never_drops_a_proof() {
     assert!(!err.contains("stoop: dropped "), "{err}");
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn unreadable_new_switches_are_on() {
     for switch in ["STOOP_NO_RECORD", "STOOP_SHADOW", "STOOP_DROP_ON_FAILURE"] {
@@ -961,7 +959,6 @@ fn refused_key_bypasses_synced_proof_and_late_refusal_stops_a_hit() {
     assert!(!fetched.exists(), "late refusal imported a remote proof");
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn default_failed_miss_keeps_proofs_and_reverting_skips() {
     let work = Workspace::new();
@@ -1179,4 +1176,58 @@ fn failed_record_without_proofs_leaves_proof_store_untouched() {
             stderr(&output)
         );
     }
+}
+
+#[test]
+fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
+    let work = Workspace::new();
+    work.record();
+    let before = fs::read(work.proof_path()).unwrap();
+    fs::write(work.root.join("input"), b"changed").unwrap();
+    for (check, fail) in [(false, false), (false, true), (true, false), (true, true)] {
+        let options: &[&str] = if check { &["--no-record"] } else { &[] };
+        let output = work
+            .command("run", options, SCRIPT)
+            .env("STOOP_SHIMS", "node")
+            .env("STOOP_SHIM_HOME", "relative")
+            .env("CONTROL", if fail { "fail" } else { "pass" })
+            .output()
+            .unwrap();
+        let err = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(if fail { 17 } else { 0 }),
+            "{err}"
+        );
+        assert!(work.root.join("marker").exists(), "{err}");
+        if !check {
+            assert!(
+                err.contains(
+                    "overlay could not start: runtime hook home must be an absolute UTF-8 path"
+                ),
+                "{err}"
+            );
+        }
+        assert_eq!(fs::read(work.proof_path()).unwrap(), before, "{err}");
+        fs::remove_file(work.root.join("marker")).unwrap();
+    }
+}
+
+#[test]
+fn unavailable_overlay_without_a_prior_proof_leaves_store_absent() {
+    let work = Workspace::new();
+    let output = work
+        .command("run", &[], SCRIPT)
+        .env("STOOP_SHIMS", "node")
+        .env("STOOP_SHIM_HOME", "relative")
+        .env("CONTROL", "fail")
+        .output()
+        .unwrap();
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(17), "{err}");
+    assert!(
+        err.contains("overlay could not start: runtime hook home must be an absolute UTF-8 path"),
+        "{err}"
+    );
+    assert!(!work.store.exists(), "store was created: {err}");
 }

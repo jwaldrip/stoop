@@ -799,11 +799,6 @@ fn reported_reason_code(reason_code: &'static str, why: &str) -> &'static str {
 }
 
 #[cfg(test)]
-fn tracer_fixture_opts() -> Opts {
-    Opts::default()
-}
-
-#[cfg(test)]
 mod env_diagnostics_tests {
     use super::*;
 
@@ -847,7 +842,7 @@ mod env_diagnostics_tests {
         }))
         .unwrap();
         let store = Store::new(root.join("store"));
-        let opts = tracer_fixture_opts();
+        let opts = Opts::default();
         let relevance = crate::env_relevance::record(
             &root,
             std::slice::from_ref(&input),
@@ -865,6 +860,7 @@ mod env_diagnostics_tests {
         proof.provenance = Some(trace::Provenance::overlay());
         proof.allow_network = Some(false);
         if crate::overlay::available() {
+            proof.view = Some(overlay_view(&root, store.path()).unwrap().hash);
             proof.ignore = Some(
                 crate::ignore::catalog_ignore(&root, &[], &[])
                     .unwrap()
@@ -9219,7 +9215,7 @@ mod lookup_seen_tests {
             oid: None,
             oid_basis: None,
         };
-        let opts = tracer_fixture_opts();
+        let opts = Opts::default();
         let mention = command_mentions(&opts);
         let relevance = crate::env_relevance::record(
             &dir,
@@ -9442,7 +9438,7 @@ mod lookup_seen_tests {
                 },
             )
             .unwrap();
-        let o = tracer_fixture_opts();
+        let o = Opts::default();
         let rel_cwd = String::new();
         let scope = None;
         let hook = None;
@@ -9751,7 +9747,7 @@ mod reason_override_tests {
             argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
             no_record: true,
             quiet: true,
-            ..tracer_fixture_opts()
+            ..Opts::default()
         };
         let slots: Vec<_> = maintenance_count()
             .map(maintenance_slot_names)
@@ -9874,202 +9870,6 @@ mod reason_override_tests {
         let report = forced_report(true);
         assert_eq!(report.reason, "STOOP_FULL is set");
         assert_eq!(report.reason_code, "forced");
-    }
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod role_fallback_tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    struct Fixture(PathBuf);
-
-    impl Fixture {
-        fn new() -> Self {
-            let root = std::env::temp_dir().join(format!(
-                "stoop-role-fallback-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&root).unwrap();
-            let proof: Proof = serde_json::from_value(serde_json::json!({
-                "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
-            }))
-            .unwrap();
-            Store::new(root.join("store")).save("k", proof).unwrap();
-            Self(root)
-        }
-
-        fn run(&self, observer: Observer, no_record: bool, code: &str) -> Outcome {
-            run_outcome(
-                Opts {
-                    key: Some("k".into()),
-                    root: Some(self.0.clone()),
-                    store: Some(self.0.join("store")),
-                    observer,
-                    no_record,
-                    quiet: true,
-                    argv: vec!["/bin/sh".into(), "-c".into(), code.into()],
-                    ..Opts::default()
-                },
-                false,
-            )
-        }
-
-        fn bytes(&self) -> Vec<u8> {
-            std::fs::read(self.0.join("store/proofs/k.json")).unwrap()
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    #[ignore = "removed in Z1"]
-    fn unreadable_role_switches_fail_safe() {
-        use std::os::unix::ffi::OsStringExt;
-        let observer = Observer::Auto;
-        if let Some(name) = std::env::var_os("STOOP_BAD_SWITCH_CHILD") {
-            let name = name.to_str().unwrap();
-            let fixture = Fixture::new();
-            let outcome = fixture.run(
-                observer,
-                false,
-                if name == "STOOP_DROP_ON_FAILURE" {
-                    "exit 7"
-                } else {
-                    "exit 0"
-                },
-            );
-            match name {
-                "STOOP_NO_RECORD" => assert!(!outcome.report.record),
-                "STOOP_SHADOW" => assert!(outcome.report.shadow),
-                "STOOP_DROP_ON_FAILURE" => assert_eq!(outcome.report.dropped, 1),
-                _ => unreachable!(),
-            }
-            return;
-        }
-        for name in ["STOOP_NO_RECORD", "STOOP_SHADOW", "STOOP_DROP_ON_FAILURE"] {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "run::role_fallback_tests::unreadable_role_switches_fail_safe",
-                    "--nocapture",
-                ])
-                .env("STOOP_BAD_SWITCH_CHILD", name)
-                .env(name, OsString::from_vec(vec![0xff]))
-                .env_remove("STOOP_OFF")
-                .output()
-                .unwrap();
-            assert!(
-                child.status.success(),
-                "{name}: {}\n{}",
-                String::from_utf8_lossy(&child.stdout),
-                String::from_utf8_lossy(&child.stderr)
-            );
-        }
-    }
-
-    #[test]
-    #[ignore = "removed in Z1"]
-    fn failed_untraced_record_keeps_prior_proofs_by_default() {
-        if super::launch_state_tests::isolated(
-            "run::role_fallback_tests::failed_untraced_record_keeps_prior_proofs_by_default",
-        ) {
-            return;
-        }
-        let f = Fixture::new();
-        let before = f.bytes();
-        let observer = Observer::Auto;
-        let outcome = f.run(observer, false, "exit 7");
-        assert_eq!(outcome.status, 7);
-        assert_eq!(f.bytes(), before);
-        assert_eq!(outcome.report.dropped, 0);
-        assert_eq!(outcome.report.decision, Some(Decision::Failed));
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Finished { status: 7 }
-        ));
-    }
-
-    #[test]
-    #[ignore = "removed in Z1"]
-    fn failed_untraced_record_with_no_proofs_leaves_the_store_absent() {
-        if super::launch_state_tests::isolated(
-            "run::role_fallback_tests::failed_untraced_record_with_no_proofs_leaves_the_store_absent",
-        ) {
-            return;
-        }
-        let f = Fixture::new();
-        std::fs::remove_dir_all(f.0.join("store")).unwrap();
-        let observer = Observer::Auto;
-        let outcome = f.run(observer, false, "exit 7");
-        assert_eq!(outcome.status, 7);
-        assert!(!f.0.join("store").exists(), "empty store was created");
-        assert_eq!(outcome.report.dropped, 0);
-    }
-
-    #[test]
-    #[ignore = "removed in Z1"]
-    fn failed_untraced_check_keeps_prior_proof_bytes() {
-        if super::launch_state_tests::isolated(
-            "run::role_fallback_tests::failed_untraced_check_keeps_prior_proof_bytes",
-        ) {
-            return;
-        }
-        let f = Fixture::new();
-        let before = f.bytes();
-        let observer = Observer::Auto;
-        let outcome = f.run(observer, true, "exit 7");
-        assert_eq!(outcome.status, 7);
-        assert_eq!(f.bytes(), before);
-        assert_eq!(outcome.report.dropped, 0);
-        assert!(!outcome.report.record);
-        assert_eq!(outcome.report.decision, Some(Decision::Ran));
-    }
-
-    #[test]
-    #[ignore = "removed in Z1"]
-    fn passing_untraced_record_run_keeps_prior_proof_bytes() {
-        if super::launch_state_tests::isolated(
-            "run::role_fallback_tests::passing_untraced_record_run_keeps_prior_proof_bytes",
-        ) {
-            return;
-        }
-        let f = Fixture::new();
-        let before = f.bytes();
-        let observer = Observer::Auto;
-        let outcome = f.run(observer, false, "exit 0");
-        assert_eq!(outcome.status, 0);
-        assert_eq!(f.bytes(), before);
-        assert_eq!(outcome.report.dropped, 0);
-        assert_eq!(outcome.report.decision, Some(Decision::Untraced));
-    }
-
-    #[test]
-    #[ignore = "removed in Z1"]
-    fn passing_untraced_check_reports_a_run() {
-        if super::launch_state_tests::isolated(
-            "run::role_fallback_tests::passing_untraced_check_reports_a_run",
-        ) {
-            return;
-        }
-        let f = Fixture::new();
-        let before = f.bytes();
-        let observer = Observer::Auto;
-        let outcome = f.run(observer, true, "exit 0");
-        assert_eq!(outcome.status, 0);
-        assert_eq!(f.bytes(), before);
-        assert_eq!(outcome.report.decision, Some(Decision::Ran));
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Finished { status: 0 }
-        ));
     }
 }
 

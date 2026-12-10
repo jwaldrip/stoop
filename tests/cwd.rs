@@ -8,9 +8,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[path = "../src/trace/version.rs"]
-mod tracer_version;
-
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 struct Workspace(PathBuf);
@@ -52,9 +49,6 @@ fn stoop(cwd: &Path, args: &[&str], store: Option<&Path>) -> Output {
         .env("PATH", "/usr/bin:/bin")
         .args(args);
     support::preserve_observer(&mut cmd);
-    if support::tracer_pinned() {
-        cmd.env("STOOP_OBSERVER", "ptrace");
-    }
     if let Some(store) = store {
         cmd.env("STOOP_STORE", store);
     }
@@ -84,82 +78,6 @@ fn key(out: &Output) -> String {
 
 fn explain(cwd: &Path, store: Option<&Path>) -> Output {
     stoop(cwd, &["explain", "--", "cat", "./data.txt"], store)
-}
-
-fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
-    let dir = store.join("proofs");
-    fs::create_dir_all(&dir).unwrap();
-    let mut proof = serde_json::json!({
-        "created": 4_000_000_000u64,
-        "argv": ["cat", "./data.txt"],
-        "provenance": {
-            "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
-            "tracer": "ptrace-seccomp",
-            "version": 15
-        },
-        "env": {"PATH": blake3::hash(b"/usr/bin:/bin").to_hex().to_string()},
-        "env_relevance": {
-            "reasons": {"PATH": "allowlisted"},
-            "ignored": [],
-            "complete": true,
-            "mention_hash": blake3::hash(b"env-relevance-v2:false:cat ./data.txt ").to_hex().to_string(),
-            "hook_floor": [],
-            "hook_enumeration_floor": false
-        },
-        "inputs": [],
-        "outputs": [],
-        "ignore": ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/run",
-                   "/etc/resolv.conf", "/etc/hosts", "/etc/hostname", "/etc/mtab", ".stoop"],
-        "allow_network": false,
-        "probes": {}
-    });
-    if let Some(cwd) = cwd {
-        proof["cwd"] = cwd.into();
-    }
-    fs::write(
-        dir.join(format!("{key}.json")),
-        serde_json::to_vec(
-            &serde_json::json!({"v": tracer_version::PROOF_VERSION, "key": key, "proofs": [proof]}),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn legacy_proof_without_option_is_a_miss() {
-    let _tracer = support::pin_tracer_for_unavailable_case();
-    let w = Workspace::new();
-    let root = w.repo("legacy-option");
-    let sub = w.dir("legacy-option/sub");
-    let store = root.join(".stoop");
-    write_proof(&store, "manual", Some("sub"));
-    let file = store.join("proofs/manual.json");
-    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    value["proofs"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("allow_network");
-    fs::write(file, serde_json::to_vec(&value).unwrap()).unwrap();
-    let out = stoop(
-        &sub,
-        &["explain", "--key", "manual", "--", "cat", "./data.txt"],
-        None,
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "legacy option proof did not miss: {}",
-        stderr(&out)
-    );
-    if cfg!(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    )) {
-        assert!(stderr(&out).contains("options changed"), "{}", stderr(&out));
-    }
 }
 
 #[test]
@@ -338,85 +256,12 @@ fn non_utf8_directories_do_not_share_keys() {
 }
 
 #[test]
-#[ignore = "removed in Z1"]
-fn explicitly_named_proofs_cannot_skip_from_another_directory() {
-    let _tracer = support::pin_tracer_for_unavailable_case();
-    let w = Workspace::new();
-    let root = w.repo("repo");
-    let a = w.dir("repo/a");
-    let b = w.dir("repo/b");
-    write_proof(&root.join(".stoop"), "manual", Some("a"));
-    let args = ["explain", "--key", "manual", "--", "cat", "./data.txt"];
-    let in_a = stoop(&a, &args, None);
-    assert_eq!(
-        in_a.status.success(),
-        cfg!(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )),
-        "{}",
-        stderr(&in_a)
-    );
-    let in_b = stoop(&b, &args, None);
-    assert_eq!(in_b.status.code(), Some(1), "{}", stderr(&in_b));
-}
-
-#[test]
 fn observer_selection_matches_the_default_and_platform() {
     use support::Observer::*;
     assert_eq!(support::observer_for("linux", false), Overlay);
     assert_eq!(support::observer_for("macos", false), Overlay);
     assert_eq!(support::observer_for("windows", false), Unavailable);
     assert_eq!(support::observer_for("windows", true), Overlay);
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn legacy_proof_without_a_directory_cannot_hide_a_command() {
-    let _tracer = support::pin_tracer_for_unavailable_case();
-    let w = Workspace::new();
-    let root = w.repo("repo");
-    let sub = w.dir("repo/sub");
-    write_proof(&root.join(".stoop"), "manual", None);
-    let out = stoop(
-        &sub,
-        &["explain", "--key", "manual", "--", "cat", "./data.txt"],
-        None,
-    );
-    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn explain_and_ls_name_the_directory() {
-    let _tracer = support::pin_tracer_for_unavailable_case();
-    let w = Workspace::new();
-    let root = w.repo("repo");
-    let sub = w.dir("repo/sub");
-    let miss = explain(&sub, None);
-    assert!(stderr(&miss).contains("dir \"sub\""), "{}", stderr(&miss));
-    write_proof(&root.join(".stoop"), "manual", Some("sub"));
-    let hit = stoop(
-        &sub,
-        &["explain", "--key", "manual", "--", "cat", "./data.txt"],
-        None,
-    );
-    assert_eq!(
-        hit.status.success(),
-        cfg!(all(
-            target_os = "linux",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )),
-        "{}",
-        stderr(&hit)
-    );
-    assert!(stderr(&hit).contains("dir \"sub\""), "{}", stderr(&hit));
-    let ls = stoop(&root, &["ls"], None);
-    let text = String::from_utf8_lossy(&ls.stdout);
-    assert!(
-        text.contains("manual") && text.contains("dir \"sub\""),
-        "{text}"
-    );
 }
 
 #[test]

@@ -2,8 +2,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-mod support;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Token<'a> {
     Word(&'a str),
@@ -99,56 +97,6 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
     tokens
 }
 
-fn has_tracer_pin(body: &[Token<'_>]) -> bool {
-    let helper = body.windows(4).any(|part| {
-        part[..3]
-            == [
-                Token::Word("support"),
-                Token::Symbol(b':'),
-                Token::Symbol(b':'),
-            ]
-            && matches!(
-                part[3],
-                Token::Word("pin_tracer" | "pin_tracer_for_unavailable_case")
-            )
-    });
-    let command = body
-        .iter()
-        .any(|t| matches!(t, Token::Word("Command" | "stoop")));
-    let string_args: Vec<_> = body
-        .iter()
-        .filter_map(|t| match t {
-            Token::String(s) => Some(*s),
-            _ => None,
-        })
-        .collect();
-    let explicit_cli = command
-        && string_args
-            .windows(2)
-            .any(|args| args[0] == "--observer" && matches!(args[1], "ptrace" | "dtrace"));
-    let explicit_in_process = body.iter().enumerate().any(|(i, token)| {
-        *token == Token::Word("observer")
-            && body
-                .get(i + 1)
-                .is_some_and(|next| matches!(next, Token::Symbol(b':' | b'=')))
-            && body[i + 2..].windows(4).take(4).any(|part| {
-                part == [
-                    Token::Word("Observer"),
-                    Token::Symbol(b':'),
-                    Token::Symbol(b':'),
-                    Token::Word("Ptrace"),
-                ] || part
-                    == [
-                        Token::Word("Observer"),
-                        Token::Symbol(b':'),
-                        Token::Symbol(b':'),
-                        Token::Word("Dtrace"),
-                    ]
-            })
-    });
-    helper || explicit_cli || explicit_in_process
-}
-
 fn tests_in_file(
     path: &str,
     source: &str,
@@ -204,11 +152,11 @@ fn tests_in_file(
                     Token::Symbol(b'['),
                     Token::Word("ignore"),
                     Token::Symbol(b'='),
-                    Token::String("removed in Z1" | "removed in Z2"),
+                    Token::String("removed in Z2"),
                 ]
             )
         });
-        if removed || has_tracer_pin(&tokens[start + 1..end - 1]) {
+        if removed {
             pinned.insert(id);
         }
         i = end;
@@ -228,7 +176,7 @@ fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
 }
 
 #[test]
-fn tracer_manifest_covers_pins_and_existing_tests() {
+fn shim_manifest_covers_ignored_tests() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
     collect_rust_files(&root.join("tests"), &mut files);
@@ -264,8 +212,7 @@ fn tracer_manifest_covers_pins_and_existing_tests() {
             .unwrap_or_else(|| panic!("missing phase on manifest line {}", index + 1));
         let qualifier = fields.next();
         assert!(
-            matches!((phase, qualifier), ("Z1", None) | ("Z2", Some("tracer")))
-                && fields.next().is_none(),
+            matches!((phase, qualifier), ("Z2", Some("tracer"))) && fields.next().is_none(),
             "invalid manifest line {}: {line}",
             index + 1
         );
@@ -279,59 +226,5 @@ fn tracer_manifest_covers_pins_and_existing_tests() {
     let unlisted: Vec<_> = pinned.difference(&listed_names).collect();
     let unpinned: Vec<_> = listed_names.difference(&pinned).collect();
     assert!(nonexistent.is_empty() && unlisted.is_empty() && unpinned.is_empty(),
-        "tracer manifest mismatch: missing tests={nonexistent:?}; unlisted pins={unlisted:?}; listed without a pin={unpinned:?}");
-}
-
-#[test]
-fn a_macos_pin_selects_dtrace_only_where_the_job_selected_it() {
-    // An unconditional `dtrace` makes a pinned test record on a runner whose
-    // job expects the run to stay untraced.
-    assert_eq!(support::macos_pinned_observer(None, None), "auto");
-    assert_eq!(
-        support::macos_pinned_observer(Some("off"), Some("overlay")),
-        "auto"
-    );
-    assert_eq!(
-        support::macos_pinned_observer(Some("dtrace"), None),
-        "dtrace"
-    );
-    assert_eq!(
-        support::macos_pinned_observer(None, Some("dtrace")),
-        "dtrace"
-    );
-}
-
-#[cfg(target_os = "macos")]
-fn exercise_unselected_macos_pin() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    panic!("an unselected DTrace pin must not enter the test body");
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn macos_pin_skips_when_dtrace_is_not_selected() {
-    const CHILD: &str = "STOOP_TEST_UNSELECTED_PIN_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        exercise_unselected_macos_pin();
-        return;
-    }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "macos_pin_skips_when_dtrace_is_not_selected",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .env_remove("STOOP_MACOS_TRACE")
-        .env_remove("STOOP_OBSERVER")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("tracer test skipped: macOS DTrace was not selected"),
-        "{stderr}"
-    );
+        "shim test manifest mismatch: missing tests={nonexistent:?}; unlisted ignores={unlisted:?}; listed without the Z2 ignore={unpinned:?}");
 }

@@ -5,6 +5,7 @@ on:
     branches: [feat/overlay-s9-windows]
     paths:
       - 'src/**'
+      - 'tests/overlay_cli.rs'
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
       - 'tests/overlay_windows_file_commands.ps1'
@@ -25,6 +26,7 @@ on:
       - 'src/overlay/**'
       - 'src/main.rs'
       - 'src/run.rs'
+      - 'tests/overlay_cli.rs'
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
       - 'tests/overlay_windows_file_commands.ps1'
@@ -132,6 +134,10 @@ jobs:
           STOOP_REQUIRE_UNSUPPORTED_WINDOWS: '1'
         # stoop: unwrapped, these tests exercise the observer itself.
         run: cargo test --locked --test windows_untraced
+      - name: Check default overlay and doctor
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this checks the observer itself.
+        run: cargo test --locked --test overlay_cli -- --nocapture
       - name: Exercise Windows launcher
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, this exercises stoop as the observer.
@@ -206,7 +212,6 @@ jobs:
         if: always() && matrix.runner == 'windows-2025'
         shell: stoop sh {0}
         env:
-          STOOP_OBSERVER: overlay
           STOOP_STORE: ${{ runner.temp }}\s3m2-shell-store
           STOOP_NO_RECORD: '0'
           STOOP_OFF: '0'
@@ -219,7 +224,6 @@ jobs:
         if: always() && matrix.runner == 'windows-2025'
         shell: stoop sh {0}
         env:
-          STOOP_OBSERVER: overlay
           STOOP_STORE: ${{ runner.temp }}\s3m2-shell-store
           STOOP_NO_RECORD: '0'
           STOOP_OFF: '0'

@@ -70000,7 +70000,6 @@ function exportEnvironment(coreApi, env, state3) {
   set("STOOP_STORE", state3.store);
   set("STOOP_SCOPE", state3.scope);
   set("STOOP_LOOKUP_TIMEOUT", `${state3.lookupTimeout}s`);
-  set("STOOP_DTRACE_DIAGNOSTIC", state3.dtrace === "off" ? "0" : state3.dtrace);
   set("STOOP_LEARN_VOLATILE", "0");
   if (state3.role === "check") set("STOOP_NO_RECORD", "1");
   if (state3.mode === "shadow") set("STOOP_SHADOW", "1");
@@ -70018,13 +70017,11 @@ async function setup(options) {
   const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
   const lookupTimeout = options.inputLookupTimeout || "300";
-  const dtrace = options.inputDtrace || "off";
+  if (options.inputDtrace && options.inputDtrace !== "off") {
+    coreApi.notice("stoop: the dtrace input is ignored");
+  }
   if (!/^\d+$/.test(lookupTimeout) || Number(lookupTimeout) < 1 || Number(lookupTimeout) > 300) {
     warn(coreApi, "invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job");
-    resolved.mode = "off";
-  }
-  if (!["off", "list", "raw"].includes(dtrace) || dtrace !== "off" && env.RUNNER_OS !== "macOS") {
-    warn(coreApi, "invalid dtrace: use off, or list or raw on macOS; stoop is off for this job");
     resolved.mode = "off";
   }
   const role = resolveRole(env, options.payload ?? await eventPayload(env));
@@ -70036,8 +70033,7 @@ async function setup(options) {
     store,
     storeState: "none",
     fingerprint: "",
-    lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : "300",
-    dtrace: env.RUNNER_OS === "macOS" && ["list", "raw"].includes(dtrace) ? dtrace : "off"
+    lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : "300"
   };
   await clearStore(store);
   let state3;

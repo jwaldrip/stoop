@@ -35,9 +35,6 @@ impl Workspace {
             .env_clear()
             .env("PATH", "/usr/bin:/bin");
         support::preserve_observer(&mut command);
-        if support::tracer_pinned() {
-            command.env("STOOP_OBSERVER", "ptrace");
-        }
         command
     }
     fn cli(&self, args: &[&str]) -> Output {
@@ -166,22 +163,6 @@ fn stoop_off_does_not_create_metrics() {
         .output()
         .unwrap();
     success(&output);
-    assert_eq!(fs::read(w.file()).unwrap(), before);
-    assert_eq!(window(&w.stats())["checks"], 0);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "removed in Z1"]
-fn untraced_macos_run_does_not_create_metrics() {
-    let _tracer = support::pin_tracer_for_unavailable_case();
-    let w = Workspace::new();
-    success(&w.cli(&["run", "--", "sh", "-c", "exit 0"]));
-    assert!(!w.file().exists());
-    fs::create_dir_all(w.file().parent().unwrap()).unwrap();
-    let before = br#"{"v":1,"days":{}}"#;
-    fs::write(w.file(), before).unwrap();
-    success(&w.cli(&["run", "--", "sh", "-c", "exit 0"]));
     assert_eq!(fs::read(w.file()).unwrap(), before);
     assert_eq!(window(&w.stats())["checks"], 0);
 }

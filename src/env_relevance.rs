@@ -495,7 +495,6 @@ pub(crate) fn requires_mention(name: &str) -> bool {
                 | "STOOP_PASS"
                 | "STOOP_PASS_MODE"
                 | "STOOP_REPORT"
-                | "STOOP_DTRACE_DIAGNOSTIC"
                 | "STOOP_LEARN_VOLATILE"
                 | "STOOP_ENV_SALT"
                 | "STOOP_REDACT_PATHS"
