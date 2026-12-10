@@ -6,6 +6,8 @@ on:
     paths:
       - '.github/workflows/overlay-windows-termination-probe.yml'
       - 'tests/overlay_windows_termination.ps1'
+      - 'tests/overlay_windows_termination_probe.ps1'
+      - 'src/overlay/smb/**'
       - 'src/overlay/launch_windows/**'
 
 permissions:
@@ -18,8 +20,9 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        shard: [1, 2, 3, 4, 5]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     runs-on: windows-2025
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,25 +47,42 @@ jobs:
           } catch {
             Write-Host "HANDLE_UNAVAILABLE $_"
           }
-      - name: Repeat termination and recovery
+      - name: Exercise Windows launcher
+        shell: pwsh
+        env:
+          RUNNER_LABEL: windows-2025
+        run: ./tests/overlay_windows_acceptance.ps1
+      - name: Build Cargo fixture through overlay
+        shell: pwsh
+        run: ./tests/overlay_windows_cargo.ps1
+      - name: Capture processes before termination
+        shell: pwsh
+        run: |
+          $logs = Join-Path $env:RUNNER_TEMP 'termination-probe-logs'
+          New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          $out = Join-Path $logs 'before-termination.txt'
+          "BEFORE_TERMINATION utc=$([DateTime]::UtcNow.ToString('o'))" | Set-Content $out
+          Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,CommandLine |
+            Format-List | Out-String -Width 4096 | Add-Content $out
+          if ($env:STOOP_TERMINATION_HANDLE -and (Test-Path -LiteralPath $env:STOOP_TERMINATION_HANDLE)) {
+            & $env:STOOP_TERMINATION_HANDLE -accepteula -a -nobanner 'Z:' 2>&1 | Out-String -Width 4096 | Add-Content $out
+          } else { 'DRIVE_HANDLES unavailable: handle.exe not installed' | Add-Content $out }
+          Get-Content $out | Write-Host
+      - name: Exercise termination and recovery
         # stoop: unwrapped, this terminates the observer under test.
+        timeout-minutes: 4
         shell: pwsh
         env:
           STOOP_TERMINATION_PROBE: '1'
           PROBE_SHARD: ${{ matrix.shard }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          for ($attempt = 1; $attempt -le 80; $attempt++) {
-            Write-Host "PROBE_ATTEMPT_START shard=$env:PROBE_SHARD attempt=$attempt utc=$([DateTime]::UtcNow.ToString('o'))"
-            try {
-              & ./tests/overlay_windows_termination.ps1
-              Write-Host "PROBE_ATTEMPT_PASS shard=$env:PROBE_SHARD attempt=$attempt"
-            } catch {
-              Write-Host "PROBE_ATTEMPT_FAILURE shard=$env:PROBE_SHARD attempt=$attempt error=$($_ | Out-String)"
-              exit 1
-            }
-          }
-          Write-Host "PROBE_SHARD_COMPLETE shard=$env:PROBE_SHARD attempts=80"
+        run: ./tests/overlay_windows_termination_probe.ps1
+      - name: Upload probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-termination-probe-${{ matrix.shard }}
+          path: ${{ runner.temp }}/termination-probe-logs
+          if-no-files-found: warn
       - name: Collect fallback failure diagnostics
         if: failure()
         shell: pwsh

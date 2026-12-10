@@ -33,7 +33,7 @@ function Wait-Until([scriptblock] $condition, [string] $description) {
     throw "Timed out waiting for $description"
 }
 
-function Start-TerminationProbe([string] $case, [string] $victim, [int] $serverPid, [int] $guardPid, [int] $commandPid) {
+function Start-TerminationProbe([string] $case, [string] $victim, [int] $serverPid, [int] $guardPid, [int] $commandPid, [string] $drive) {
     $probeDir = Join-Path $case 'probe'
     New-Item -ItemType Directory -Path $probeDir | Out-Null
     $port = 0
@@ -45,10 +45,13 @@ function Start-TerminationProbe([string] $case, [string] $victim, [int] $serverP
         Write-Host "PROBE_LISTENERS_ERROR victim=$victim $_"
     }
     $started = [DateTime]::UtcNow
-    $job = Start-Job -ArgumentList $probeDir, $victim, $serverPid, $guardPid, $commandPid, $port -ScriptBlock {
-        param($probeDir, $victim, $serverPid, $guardPid, $commandPid, $port)
+    $job = Start-Job -ArgumentList $probeDir, $victim, $serverPid, $guardPid, $commandPid, $port, $drive -ScriptBlock {
+        param($probeDir, $victim, $serverPid, $guardPid, $commandPid, $port, $drive)
         $ErrorActionPreference = 'Continue'
-        function Stamp([string] $message) { Write-Output "PROBE_SAMPLE utc=$([DateTime]::UtcNow.ToString('o')) victim=$victim $message" }
+        $sampleFile = Join-Path $probeDir 'samples.log'
+        function Stamp([string] $message) {
+            [IO.File]::AppendAllText($sampleFile, "PROBE_SAMPLE utc=$([DateTime]::UtcNow.ToString('o')) victim=$victim $message`r`n")
+        }
         function Processes {
             $filter = "ProcessId = $serverPid OR ProcessId = $guardPid OR ProcessId = $commandPid OR ParentProcessId = $serverPid OR ParentProcessId = $commandPid"
             Get-CimInstance Win32_Process -Filter $filter -ErrorAction Continue |
@@ -67,6 +70,7 @@ function Start-TerminationProbe([string] $case, [string] $victim, [int] $serverP
         Stamp "NETSTAT $(Sockets | Out-String -Width 4096)"
         if ($env:STOOP_TERMINATION_HANDLE -and (Test-Path -LiteralPath $env:STOOP_TERMINATION_HANDLE)) {
             Stamp "GUARD_HANDLES_BEFORE $(& $env:STOOP_TERMINATION_HANDLE -accepteula -a -p $guardPid 2>&1 | Out-String -Width 4096)"
+            Stamp "DRIVE_HANDLES_BEFORE $(& $env:STOOP_TERMINATION_HANDLE -accepteula -a -nobanner $drive 2>&1 | Out-String -Width 4096)"
         } else {
             Stamp 'GUARD_HANDLES_BEFORE unavailable: handle.exe not installed'
         }
@@ -77,8 +81,10 @@ function Start-TerminationProbe([string] $case, [string] $victim, [int] $serverP
             Start-Sleep -Milliseconds 50
         }
         if (-not (Test-Path -LiteralPath $trigger)) { Stamp 'KILL_TRIGGER_MISSING'; return }
-        $until = [DateTime]::UtcNow.AddSeconds(12)
+        $begin = [DateTime]::UtcNow
+        $until = $begin.AddSeconds(12)
         $first = $true
+        $afterTimeout = $false
         do {
             Stamp "NETSTAT $(Sockets | Out-String -Width 4096)"
             Stamp "PROCESSES $(Processes)"
@@ -96,6 +102,14 @@ function Start-TerminationProbe([string] $case, [string] $victim, [int] $serverP
                     Stamp "GET_NET_TCP_CONNECTION $($tcp | Select-Object LocalAddress, LocalPort, RemoteAddress, RemotePort, State, OwningProcess | Format-Table -AutoSize | Out-String -Width 4096)"
                 } catch { Stamp "GET_NET_TCP_CONNECTION_ERROR $_" }
                 $first = $false
+            }
+            if (-not $afterTimeout -and [DateTime]::UtcNow -ge $begin.AddSeconds(5)) {
+                try { Stamp "SMB_AT_5S $(Get-SmbConnection -ErrorAction Stop | Format-List * | Out-String -Width 4096)" } catch { Stamp "SMB_AT_5S_ERROR $_" }
+                Stamp "NET_USE_AT_5S $(net.exe use | Out-String -Width 4096)"
+                if ($env:STOOP_TERMINATION_HANDLE -and (Test-Path -LiteralPath $env:STOOP_TERMINATION_HANDLE)) {
+                    Stamp "DRIVE_HANDLES_AT_5S $(& $env:STOOP_TERMINATION_HANDLE -accepteula -a -nobanner $drive 2>&1 | Out-String -Width 4096)"
+                }
+                $afterTimeout = $true
             }
             Start-Sleep -Milliseconds 250
         } while ([DateTime]::UtcNow -lt $until)
@@ -120,6 +134,8 @@ function Finish-TerminationProbe($probe, [string] $victim, [bool] $failed) {
     if ($probe.Job.State -eq 'Running') { Stop-Job $probe.Job }
     Receive-Job $probe.Job -ErrorAction Continue | Write-Host
     Remove-Job $probe.Job -Force -ErrorAction SilentlyContinue
+    $sampleFile = Join-Path $probe.Dir 'samples.log'
+    if (Test-Path -LiteralPath $sampleFile) { Get-Content -LiteralPath $sampleFile | Write-Host }
     try { Write-Host "PROBE_NET_USE $(@(net.exe use) -join ' | ')" } catch { Write-Host "PROBE_NET_USE_ERROR $_" }
     $guardLog = Join-Path (Split-Path -Parent $probe.Dir) 'watchdog.log'
     if (Test-Path -LiteralPath $guardLog) { Write-Host "PROBE_GUARD_LOG $(Get-Content -LiteralPath $guardLog -Raw)" }
@@ -127,7 +143,9 @@ function Finish-TerminationProbe($probe, [string] $victim, [bool] $failed) {
     foreach ($name in @('Microsoft-Windows-SMBClient/Connectivity', 'Microsoft-Windows-SMBClient/Operational', 'Microsoft-Windows-SMBClient/Security')) {
         try {
             $events = Get-WinEvent -FilterHashtable @{ LogName = $name; StartTime = $probe.Started.ToLocalTime() } -ErrorAction Stop
-            foreach ($event in $events) {
+            $selected = @($events | Where-Object { $_.Message -match '127\.0\.0\.1' -or $_.Id -eq 30809 })
+            Write-Host "PROBE_SMB_EVENT_COUNT log=$name matched=$($selected.Count) total=$(@($events).Count)"
+            foreach ($event in $selected | Select-Object -First 80) {
                 Write-Host "PROBE_SMB_EVENT log=$name utc=$($event.TimeCreated.ToUniversalTime().ToString('o')) id=$($event.Id) message=$($event.Message)"
             }
         } catch { Write-Host "PROBE_SMB_EVENT_ERROR log=$name $_" }
@@ -168,7 +186,12 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     $target = switch ($victim) { 'stoop' { $process.Id } 'watchdog' { $guardPid } 'command' { $commandPid } }
     $probe = $null
     $probeFailed = $true
-    if ($env:STOOP_TERMINATION_PROBE) { $probe = Start-TerminationProbe $case $victim $process.Id $guardPid $commandPid }
+    if ($env:STOOP_TERMINATION_PROBE) { $probe = Start-TerminationProbe $case $victim $process.Id $guardPid $commandPid $markerLines[1] }
+    if ($probe) {
+        Write-Host "PROBE_BEFORE_KILL utc=$([DateTime]::UtcNow.ToString('o')) victim=$victim drive=$mappedDrive"
+        Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,CommandLine |
+            Format-List | Out-String -Width 4096 | Write-Host
+    }
     try {
     if ($probe) {
         $killTime = [DateTime]::UtcNow.ToString('o')
@@ -199,11 +222,27 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     if (-not $sweepProcess.WaitForExit(30000)) { $sweepProcess.Kill(); throw "sweep hung after $victim" }
     $sweepOutput = $sweepOut.GetAwaiter().GetResult()
     $sweepErrors = $sweepErr.GetAwaiter().GetResult()
+    if ($probe -and ($sweepProcess.ExitCode -ne 0 -or $sweepErrors -notmatch 'stoop: recorded')) {
+        Write-Host "PROBE_SWEEP_FAILURE_SNAPSHOT utc=$([DateTime]::UtcNow.ToString('o')) victim=$victim drive=$mappedDrive"
+        Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,CommandLine |
+            Format-List | Out-String -Width 4096 | Write-Host
+        if ($env:STOOP_TERMINATION_HANDLE -and (Test-Path -LiteralPath $env:STOOP_TERMINATION_HANDLE)) {
+            & $env:STOOP_TERMINATION_HANDLE -accepteula -a -nobanner $markerLines[1] 2>&1 | Out-String -Width 4096 | Write-Host
+        } else { Write-Host 'PROBE_DRIVE_HANDLES unavailable: handle.exe not installed' }
+    }
     Write-Host "${victim}: sweep $sweepOutput $sweepErrors"
     if ($sweepProcess.ExitCode -ne 0 -or $sweepErrors -notmatch 'stoop: recorded') { throw "Sweep failed after $victim" }
     if ([IO.File]::ReadAllText((Join-Path $checkout 'source.txt')) -ne 'unchanged') { throw "Checkout changed after $victim" }
     if (Test-Path -LiteralPath $marker) { throw "Marker survived $victim" }
     $drivesAfter = @([IO.Directory]::GetLogicalDrives())
+    if ($probe -and $drivesAfter -contains $mappedDrive) {
+        Write-Host "PROBE_SURVIVING_DRIVE_SNAPSHOT utc=$([DateTime]::UtcNow.ToString('o')) victim=$victim drive=$mappedDrive"
+        Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate,Name,CommandLine |
+            Format-List | Out-String -Width 4096 | Write-Host
+        if ($env:STOOP_TERMINATION_HANDLE -and (Test-Path -LiteralPath $env:STOOP_TERMINATION_HANDLE)) {
+            & $env:STOOP_TERMINATION_HANDLE -accepteula -a -nobanner $markerLines[1] 2>&1 | Out-String -Width 4096 | Write-Host
+        } else { Write-Host 'PROBE_DRIVE_HANDLES unavailable: handle.exe not installed' }
+    }
     if ($drivesAfter -contains $mappedDrive) { throw "Drive survived ${victim}: $mappedDrive; drives: $drivesAfter" }
     $network = @(net.exe use)
     Write-Host "${victim}: network mappings after sweep: $($network -join ' | ')"
@@ -215,4 +254,4 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
         if ($probe) { Finish-TerminationProbe $probe $victim $probeFailed }
     }
 }
-Remove-Item -LiteralPath $base -Recurse -Force
+if (-not $env:STOOP_TERMINATION_PROBE) { Remove-Item -LiteralPath $base -Recurse -Force }

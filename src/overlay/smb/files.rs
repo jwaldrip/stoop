@@ -234,6 +234,12 @@ impl Files {
             opened: HashMap::new(),
         }
     }
+    pub(super) fn probe_open_paths(&self) -> Vec<(u64, String)> {
+        self.opened
+            .iter()
+            .map(|(&id, open)| (id, open.path.clone()))
+            .collect()
+    }
     fn open(&self, b: &[u8], offset: usize) -> Result<&Open, u32> {
         let id = get64(b, offset).ok_or(INVALID)?;
         if get64(b, offset + 8) != Some(id) {

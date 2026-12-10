@@ -622,6 +622,17 @@ impl Connection {
             15 => (NOT_SUPPORTED, error_body()),
             _ => (NOT_SUPPORTED, error_body()),
         };
+        if std::env::var_os("STOOP_TERMINATION_PROBE").is_some() {
+            let trees: Vec<_> = self
+                .trees
+                .iter()
+                .map(|(&id, tree)| (id, tree.export, tree.files.probe_open_paths()))
+                .collect();
+            eprintln!(
+                "PROBE_SMB_STATE session={} command={} status={} trees={trees:?}",
+                self.session, command, status
+            );
+        }
         Ok(response(
             raw,
             status,
