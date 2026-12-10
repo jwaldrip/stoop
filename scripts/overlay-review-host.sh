@@ -2,7 +2,7 @@
 # Review cases for overlay findings F6, F12, F13, F14 and F15.
 #
 # Usage: overlay-review-host.sh <stoop-binary> <tier>
-#   <tier> is fuse-sudo or nfs-sudo and is forced with STOOP_OVERLAY_TIERS in every case.
+#   <tier> is fuse-userns, fuse-sudo, fuse-host or nfs-sudo, and is forced with STOOP_OVERLAY_TIERS in every case.
 #   f6-switch records on nfs-sudo, then reuses that proof on fuse-sudo, so it runs only
 #   in the nfs-sudo pass.
 #
@@ -32,9 +32,9 @@ cleanup() {
 trap cleanup EXIT
 
 case "$TIER" in
-  fuse-sudo | nfs-sudo) ;;
+  fuse-userns | fuse-sudo | fuse-host | nfs-sudo) ;;
   *)
-    echo "usage: overlay-review-host.sh <stoop-binary> fuse-sudo|nfs-sudo" >&2
+    echo "usage: overlay-review-host.sh <stoop-binary> fuse-userns|fuse-sudo|fuse-host|nfs-sudo" >&2
     exit 2
     ;;
 esac

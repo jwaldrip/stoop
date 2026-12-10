@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        tier: [fuse-sudo, nfs-sudo]
+        tier: [fuse-userns, fuse-sudo, fuse-host, nfs-sudo]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -26,7 +26,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install the NFS client
-        run: sudo apt-get update && sudo apt-get install -y nfs-common
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
+      - name: Allow unprivileged user namespaces for the rootless tier
+        if: matrix.tier == 'fuse-userns'
+        run: |
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 0
       - name: Build the base binary
         # stoop: unwrapped -- the binary built from the base commit is the observer under test
         run: |
@@ -42,20 +47,28 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        tier: [fuse-sudo, nfs-sudo]
+        tier: [fuse-userns, fuse-sudo, fuse-host, nfs-sudo]
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install the NFS client
-        run: sudo apt-get update && sudo apt-get install -y nfs-common
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
+      - name: Allow unprivileged user namespaces for the rootless tier
+        if: matrix.tier == 'fuse-userns'
+        run: |
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 0
       - name: Build the head binary
         # stoop: unwrapped -- the binary built from this commit is the observer under test
         run: cargo build --locked --bin stoop
       - name: Run the review cases against the head binary
         # stoop: unwrapped -- the cases exercise the observer and its descriptors
         run: bash scripts/overlay-review-host.sh "$GITHUB_WORKSPACE/target/debug/stoop" "${{ matrix.tier }}"
+      - name: Run the fork-after-replace inputs case against the head binary
+        # stoop: unwrapped -- the case exercises the observer and its descriptors
+        run: bash scripts/overlay-review-inputs.sh "$GITHUB_WORKSPACE/target/debug/stoop" "${{ matrix.tier }}"
 
   unit:
     name: Review unit tests on this branch (${{ matrix.runner }})
@@ -70,4 +83,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run the review unit tests
         # stoop: unwrapped -- the tests drive the host directly, with no observer in the loop
-        run: cargo test --locked --bin stoop review_f -- --test-threads=1
+        run: |
+          cargo test --locked --bin stoop review_ -- --test-threads=1
+          cargo test --locked --bin stoop start_declares_no_opens -- --test-threads=1
