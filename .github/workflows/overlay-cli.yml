@@ -87,6 +87,21 @@ jobs:
           STOOP_TEST_NO_BOUND_PRIORS: '1'
           STOOP_TEST_NO_FILE_COMMAND_CHECK: '1'
         run: bash scripts/overlay-semantics.sh "$PWD/target/debug/stoop"
+      - name: Check expected-fault mode rejects a normal build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          log="$RUNNER_TEMP/overlay-expected-fault-normal.log"
+          if bash scripts/overlay-semantics.sh "$PWD/target/debug/stoop" --expect-fault >"$log" 2>&1; then
+            cat "$log"
+            echo 'FAIL expected-fault accepted a normal build'
+            exit 1
+          fi
+          cat "$log"
+          for n in 1 2 3 4 5 6 7; do grep -qxF "PASS S$n" "$log"; done
+          grep -qxF 'S3 did not expose the expected fault' "$log"
+          grep -qxF 'S6 did not expose the expected fault' "$log"
+          grep -qxF 'overall: FAIL' "$log"
+          echo 'PASS expected-fault rejected a normal build'
       - name: Build fault-injection stoop
         id: fault-build
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
