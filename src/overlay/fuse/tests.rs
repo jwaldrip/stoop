@@ -370,6 +370,37 @@ fn separate_devices_serve_their_own_exports() {
 }
 
 #[test]
+fn host_requests_keep_using_the_preexisting_root_descriptor() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("export");
+    let original = fixture.0.join("original");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input"), b"original").unwrap();
+    let host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
+
+    // Simulate a covering mount without mounting anything on the test host.
+    fs::rename(&root, &original).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("input"), b"covered").unwrap();
+
+    let mut kernel = Kernel::new(host);
+    kernel.init();
+    let node = kernel.lookup(1, "input");
+    assert_eq!(kernel.call(15, node, &read_body(0, 0, 32)), b"original");
+    let created = kernel.call(35, 1, &create_body("created", 0o600));
+    let created_node = wire::get_u64(&created, 0).unwrap();
+    kernel.call(16, created_node, &write_body(0, 0, b"written"));
+    let mut rename = words64(&[1]);
+    rename.extend_from_slice(b"created\0renamed\0");
+    kernel.call(12, 1, &rename);
+    kernel.server.shutdown().unwrap();
+
+    assert_eq!(fs::read(original.join("renamed")).unwrap(), b"written");
+    assert_eq!(fs::read(root.join("input")).unwrap(), b"covered");
+    assert!(!root.join("renamed").exists());
+}
+
+#[test]
 fn rename2_preserves_atomic_flags_and_updates_exchanged_parents() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.0.join("left/source")).unwrap();
@@ -614,7 +645,9 @@ fn a_blocked_export_does_not_stop_another_export() {
     let (client_one, device_one) = UnixDatagram::pair().unwrap();
     let (mut client_two, device_two) = UnixDatagram::pair().unwrap();
     for client in [&client_one, &client_two] {
-        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
     }
     let server = FuseServer::start(
         host,
@@ -652,7 +685,9 @@ fn failed_reply_is_reported_by_shutdown_after_later_requests() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("data"), vec![0; wire::MAX_IO]).unwrap();
     let (client, device) = UnixDatagram::pair().unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let send_buffer: libc::c_int = 4096;
     assert_eq!(
         unsafe {
