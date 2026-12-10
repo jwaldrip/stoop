@@ -135,6 +135,7 @@ fn old_tracer_proof_is_replaced_by_reusable_overlay_proof() {
 
     let first = w.stoop(&args);
     let first_error = stderr(&first);
+    print!("{first_error}");
     assert!(first.status.success(), "{first_error}");
     assert!(
         first_error.contains("stoop: run spike: provenance changed"),

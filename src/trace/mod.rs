@@ -1,6 +1,7 @@
 //! Observing what a command reads and writes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
