@@ -161,7 +161,16 @@ def probe_git():
     manual = '''import os,subprocess,sys\nargs=sys.argv[1:]\nprint('S3PROBE manual_cwd',os.getcwd(),'PATH',os.environ.get('PATH'),flush=True)\ntry:\n p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)\n print('S3PROBE manual_exit',p.returncode,'stderr',p.stderr.decode(errors='replace'),'stdout',repr(p.stdout),flush=True)\nexcept OSError as e: print('S3PROBE manual_spawn_error',repr(e),flush=True)\n'''
     options = ['--no-pager', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
                '-c', 'maintenance.auto=false', '-c', 'protocol.allow=never']
-    for name, env in [('full', os.environ.copy()), ('minimal', minimal_environment())]:
+    git_exe = shutil.which('git')
+    print('S3PROBE B resolved_git', git_exe, flush=True)
+    if git_exe:
+        print('S3PROBE B manual minimal absolute_git', flush=True)
+        command([sys.executable, '-c', manual, git_exe, '-C', root, *options, 'ls-files', '--stage', '-z'],
+                cwd=root, env=minimal_environment())
+    with_git = minimal_environment()
+    if git_exe:
+        with_git['PATH'] = str(Path(git_exe).parent) + os.pathsep + with_git['PATH']
+    for name, env in [('full', os.environ.copy()), ('minimal', minimal_environment()), ('minimal-with-git', with_git)]:
         for safe in (False, True):
             args = ['git', '-C', str(root), *options]
             if safe:
