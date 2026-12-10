@@ -1,0 +1,53 @@
+name: S3 native npm file probe
+on:
+  push:
+    branches:
+      - 'probe/s3-node-internal-*'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  trace:
+    name: Native npm file trace (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            artifact: matrix-bin-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            artifact: matrix-bin-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/matrix-bin
+          run-id: 48521366422
+          github-token: ${{ github.token }}
+      - name: Install strace if needed
+        shell: bash
+        run: |
+          if ! command -v strace; then
+            sudo apt-get update
+            sudo apt-get install -y strace
+          fi
+          strace --version | head -1
+      - name: Capture npm file syscalls
+        shell: bash
+        run: python scripts/matrix/node_internal_probe.py
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: node-internal-${{ matrix.runner }}
+          path: ${{ runner.temp }}/node-internal-probe/evidence/
+          if-no-files-found: error
