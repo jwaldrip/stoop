@@ -91,6 +91,7 @@ jobs:
           - {runner: ubuntu-24.04-arm, artifact: matrix-bin-linux-arm64, binary: stoop}
     steps: *matrix_build_steps
   build_mac_arm:
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     name: Release binary (macos-latest)
     runs-on: ${{ matrix.target.runner }}
     strategy:
@@ -99,6 +100,7 @@ jobs:
           - {runner: macos-latest, artifact: matrix-bin-macos-arm64, binary: stoop}
     steps: *matrix_build_steps
   build_mac_x86:
+    if: ${{ (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     name: Release binary (macos-15-intel)
     runs-on: ${{ matrix.target.runner }}
     strategy:
@@ -232,7 +234,7 @@ jobs:
   portable_mac_arm:
     name: Portable ${{ matrix.target.runner }} ${{ matrix.repeat }}
     needs: [select, build_mac_arm]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_arm.result == 'success' }}
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_arm.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 180
     strategy:
@@ -1142,7 +1144,7 @@ jobs:
   portable_mac_x86:
     name: Portable ${{ matrix.target.runner }} ${{ matrix.repeat }}
     needs: [select, build_mac_x86]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_x86.result == 'success' }}
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_x86.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 180
     strategy:
@@ -1174,7 +1176,7 @@ jobs:
   startup_mac_arm:
     name: Startup ${{ matrix.target.runner }}
     needs: [select, build_mac_arm]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_arm.result == 'success' }}
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_arm.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1209,7 +1211,7 @@ jobs:
   startup_mac_x86:
     name: Startup ${{ matrix.target.runner }}
     needs: [select, build_mac_x86]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_x86.result == 'success' }}
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_x86.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1281,7 +1283,7 @@ jobs:
   reuse_seed_mac_arm:
     name: Reuse seed (${{ matrix.target.runner }})
     needs: [select, build_mac_arm]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_arm.result == 'success' }}
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_arm.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1355,7 +1357,7 @@ jobs:
   reuse_read_mac_arm:
     name: Reuse ${{ matrix.target.runner }} ${{ matrix.target.scenario }}
     needs: [select, build_mac_arm, reuse_seed_mac_arm]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_arm.result == 'success' && needs.reuse_seed_mac_arm.result == 'success' }}
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_mac_arm.result == 'success' && needs.reuse_seed_mac_arm.result == 'success' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
