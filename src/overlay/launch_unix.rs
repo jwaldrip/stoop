@@ -70,7 +70,47 @@ use super::launch::{
 };
 use super::{Bind, Running};
 
-pub(crate) struct MacLauncher;
+#[derive(Default)]
+pub(crate) struct MacLauncher {
+    ended: std::sync::atomic::AtomicU64,
+    retried: AtomicBool,
+}
+
+impl MacLauncher {
+    pub(crate) fn settle(
+        &self,
+        result: Result<ExitStatus, LaunchError>,
+        late: &super::nfs::LateWrites,
+    ) -> Result<ExitStatus, LaunchError> {
+        let ended = self.ended.load(Ordering::SeqCst);
+        let retried = self.retried.load(Ordering::SeqCst);
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            eprintln!(
+                "stoop: overlay modifying requests after command exit: {} retried={retried}",
+                late.count_after(ended)
+            );
+        }
+        #[cfg(feature = "fault-injection")]
+        let ignore_late = std::env::var_os("STOOP_TEST_IGNORE_LATE_WRITES").is_some();
+        #[cfg(not(feature = "fault-injection"))]
+        let ignore_late = false;
+        if retried && !ignore_late && (ended == 0 || late.latest() > ended) {
+            let (status, teardown_failed) = match result {
+                Ok(status) => (Some(status), false),
+                Err(error) => (error.status, error.teardown_failed),
+            };
+            return Err(LaunchError {
+                source: io::Error::other(format!(
+                    "{NOT_RECORDED}the checkout was written to after the command ended while another process still held it open"
+                )),
+                child_started: true,
+                teardown_failed,
+                status,
+            });
+        }
+        result
+    }
+}
 
 // Lock files must remain in place: unlinking a locked inode lets another process
 // create and lock a different inode for the same root.
@@ -237,6 +277,7 @@ impl Launcher for MacLauncher {
         let mut line = String::new();
         let mut started = false;
         let mut status = None;
+        let mut detail = None;
         loop {
             line.clear();
             match reader.read_line(&mut line) {
@@ -278,7 +319,27 @@ impl Launcher for MacLauncher {
                 continue;
             }
             if let Some(raw) = line.strip_prefix("status ") {
-                status = raw.trim().parse::<i32>().ok().map(ExitStatus::from_raw);
+                let mut fields = raw.split_whitespace();
+                status = fields
+                    .next()
+                    .and_then(|raw| raw.parse::<i32>().ok())
+                    .map(ExitStatus::from_raw);
+                let ended = fields
+                    .next()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .unwrap_or(0);
+                self.ended.store(ended, Ordering::SeqCst);
+                continue;
+            }
+            if line.starts_with("retried ") {
+                self.retried.store(true, Ordering::SeqCst);
+                if std::env::var_os("STOOP_DEBUG").is_some() {
+                    eprintln!("stoop: overlay {}", line.trim_end());
+                }
+                continue;
+            }
+            if let Some(note) = line.strip_prefix("detail ") {
+                detail = Some(note.trim_end().to_owned());
                 continue;
             }
             if line == "done\n" {
@@ -295,12 +356,12 @@ impl Launcher for MacLauncher {
                 });
             }
             if let Some(reason) = line.strip_prefix("error ") {
-                return Err(fail(
-                    io::Error::other(reason.trim().to_owned()),
-                    started,
-                    false,
-                    status,
-                ));
+                let mut reason = reason.trim().to_owned();
+                if let Some(detail) = detail.take() {
+                    reason.push('\n');
+                    reason.push_str(&detail);
+                }
+                return Err(fail(io::Error::other(reason), started, false, status));
             }
             if let Some(reason) = line.strip_prefix("teardown ") {
                 return Err(fail(
@@ -612,7 +673,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                     match wait_child(&mut child, &control, Duration::MAX, true) {
                         Ok(Some(status)) => {
                             command_status = Some(status);
-                            let _ = writeln!(control, "status {}", status.into_raw());
+                            let ended = super::nfs::monotonic_nanos().unwrap_or(0);
+                            let _ = writeln!(control, "status {} {ended}", status.into_raw());
                             // The unmount would leave a process the command started working in the
                             // backing tree, so the proof is refused while one of them still runs.
                             match live_descendants(child.id() as i32) {
@@ -661,28 +723,108 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             match try_unmount_clean(root, &socket, &control) {
                 Ok(()) => continue,
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-                    if debug {
-                        match Command::new("/usr/sbin/lsof")
-                            .args(["-n", "-P"])
+                    // In 27 observed Spotlight holds the longest clear time was 869 ms.
+                    // Two seconds is 2.30 times that maximum; scans took 32 to 145 ms.
+                    let started = Instant::now();
+                    let deadline = started + Duration::from_secs(2);
+                    let scan_root = root.clone();
+                    let scan = run_watched(&control, Some(Duration::from_secs(3)), move |_| {
+                        Command::new("/usr/sbin/lsof")
+                            .args(["-n", "-P", "-w", "+c", "0", "-Fpc", "+f", "--"])
                             .current_dir("/")
-                            .arg(root)
+                            .arg(scan_root)
                             .output()
-                        {
-                            Ok(output) => {
-                                for line in String::from_utf8_lossy(&output.stdout).lines() {
-                                    eprintln!("stoop: busy holder: {line}");
-                                }
-                                for line in String::from_utf8_lossy(&output.stderr).lines() {
-                                    eprintln!("stoop: busy holder: {line}");
-                                }
-                                eprintln!("stoop: busy holder: lsof exit {}", output.status);
+                    });
+                    let mut holders = Vec::new();
+                    let mut scan_ok = false;
+                    if let Ok(Watched::Done(Ok(output))) = scan {
+                        if debug {
+                            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                eprintln!("stoop: busy holder: {line}");
                             }
-                            Err(error) => eprintln!("stoop: busy holder: cannot run lsof: {error}"),
+                            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                eprintln!("stoop: busy holder: {line}");
+                            }
+                            eprintln!("stoop: busy holder: lsof exit {}", output.status);
+                        }
+                        scan_ok = output.status.success()
+                            || (output.status.code() == Some(1)
+                                && output.stdout.is_empty()
+                                && output.stderr.is_empty());
+                        let mut pid = None;
+                        for line in String::from_utf8_lossy(&output.stdout).lines() {
+                            if let Some(raw) = line.strip_prefix('p') {
+                                pid = raw.parse::<i32>().ok();
+                            } else if let (Some(name), Some(pid)) = (line.strip_prefix('c'), pid) {
+                                if !ours.contains(&pid) && !holders.iter().any(|(_, p)| *p == pid) {
+                                    let name: String =
+                                        name.chars().filter(|c| !c.is_control()).collect();
+                                    let name = Path::new(&name)
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned();
+                                    holders.push((name, pid));
+                                }
+                            }
                         }
                     }
-                    failure.get_or_insert_with(|| {
-                        format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY)
-                    });
+                    if !holders.is_empty() {
+                        let names = holders
+                            .iter()
+                            .take(3)
+                            .map(|(name, pid)| format!("{name} (pid {pid})"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let more = if holders.len() > 3 {
+                            format!(" and {} more", holders.len() - 3)
+                        } else {
+                            String::new()
+                        };
+                        let _ = writeln!(control, "detail held open by: {names}{more}");
+                    }
+                    if !holders.is_empty() || !scan_ok || failure.is_some() {
+                        failure.get_or_insert_with(|| {
+                            format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY)
+                        });
+                    } else {
+                        let _ = writeln!(control, "retried elapsed_ms=0");
+                        let mut unmounted = false;
+                        loop {
+                            if Instant::now() >= deadline {
+                                let _ = writeln!(
+                                    control,
+                                    "detail held open by a process this user cannot see"
+                                );
+                                failure =
+                                    Some(format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY));
+                                break;
+                            }
+                            std::thread::sleep(
+                                Duration::from_millis(50)
+                                    .min(deadline.saturating_duration_since(Instant::now())),
+                            );
+                            match try_unmount_clean(root, &socket, &control) {
+                                Ok(()) => {
+                                    let _ = writeln!(
+                                        control,
+                                        "retried elapsed_ms={}",
+                                        started.elapsed().as_millis()
+                                    );
+                                    unmounted = true;
+                                    break;
+                                }
+                                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {}
+                                Err(error) => {
+                                    failure = Some(format!("{NOT_RECORDED}cannot determine whether the overlay mount is busy: {error}"));
+                                    break;
+                                }
+                            }
+                        }
+                        if unmounted {
+                            continue;
+                        }
+                    }
                 }
                 Err(error) => {
                     failure.get_or_insert_with(|| {

@@ -6818,10 +6818,18 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         Err(why) => {
             if !o.quiet {
                 let reason = why.to_string();
+                #[cfg(target_os = "macos")]
+                let (reason_line, detail) = reason.split_once('\n').unwrap_or((&reason, ""));
+                #[cfg(not(target_os = "macos"))]
+                let reason_line = reason.as_str();
                 eprintln!(
                     "stoop: not recorded: {}",
-                    crate::shim::events::refusal_for_display(&reason, redact_paths())
+                    crate::shim::events::refusal_for_display(reason_line, redact_paths())
                 );
+                #[cfg(target_os = "macos")]
+                if !detail.is_empty() {
+                    eprintln!("stoop: {}", safe(detail));
+                }
                 if reason == crate::overlay::launch::CHECKOUT_BUSY
                     && std::env::var_os("STOOP_DEBUG").is_none()
                 {
@@ -7616,12 +7624,17 @@ fn launch_overlay(
     };
     #[cfg(target_os = "macos")]
     let (result, shutdown) = {
-        let mut server =
-            crate::overlay::nfs::NfsServer::start(host_for_server, Bind::UnixSocket(socket))?;
-        let result = crate::overlay::launch_unix::MacLauncher.launch(&spec, server.as_mut());
+        let late = Arc::new(crate::overlay::nfs::LateWrites::default());
+        let mut server = crate::overlay::nfs::NfsServer::start_counting(
+            host_for_server,
+            Bind::UnixSocket(socket),
+            Arc::clone(&late),
+        )?;
+        let launcher = crate::overlay::launch_unix::MacLauncher::default();
+        let result = launcher.launch(&spec, server.as_mut());
         let shutdown = server.shutdown();
         drop(server);
-        (result, shutdown)
+        (launcher.settle(result, &late), shutdown)
     };
     #[cfg(target_os = "linux")]
     let (result, shutdown, overlay_frontend) = launch_linux_overlay(&spec, host_for_server);
