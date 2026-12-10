@@ -114,6 +114,76 @@ class WindowsRefusalTests(unittest.TestCase):
         self.assertFalse(portable.windows_refusal_matches("pre-flip", "overlay", 7, new, False, False))
         self.assertTrue(portable.windows_refusal_matches("pre-flip", "default", 7, "REFUSAL_COMMAND_RAN", False, False))
 
+    def test_collector_exercises_each_unsupported_row(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            evidence = base / "evidence"
+            (evidence / "pairs").mkdir(parents=True)
+            (base / "markers").mkdir()
+            (base / "mounts-before.json").write_text("[]")
+            (base / "markers/native-make").write_text("run\nrun\n")
+            old = "stoop: unsupported Windows build 20348; overlay requires build 26100 or later"
+            controls = {"default": {"exit": 7, "output": "REFUSAL_COMMAND_RAN", "proof": False, "job": False},
+                        "auto": {"exit": 7, "output": "REFUSAL_COMMAND_RAN", "proof": False, "job": False},
+                        "overlay": {"exit": 2, "output": old, "proof": False, "job": False}}
+            (evidence / "refusal.json").write_text(json.dumps(controls))
+            pair = {stage: {"exit": 2, "output": old} for stage in ("record", "skip")}
+            (evidence / "pairs/overlay-make.json").write_text(json.dumps(pair))
+            steps = {"native_make_record": {"outcome": "success"}, "native_make_skip": {"outcome": "success"}}
+            with patch.object(portable, "BASE", base), patch.object(fixtures, "WORKLOADS", ("make",)), \
+                 patch.object(portable.sys, "platform", "win32"), patch.object(portable, "mount_snapshot", return_value=[]), \
+                 patch.dict(os.environ, {"MATRIX_EXPECTED_PHASE": "pre-flip"}):
+                result = portable.collect("windows-2022", steps)
+                self.assertEqual(result["failures"], [])
+                self.assertTrue(result["measurements"]["make"]["smb"]["unsupported_control"]["passed"])
+                pair["skip"]["exit"] = 7
+                (evidence / "pairs/overlay-make.json").write_text(json.dumps(pair))
+                broken = portable.collect("windows-2022", steps)
+                self.assertTrue(any("unsupported-build control failed" in failure for failure in broken["failures"]))
+                (evidence / "pairs/overlay-make.json").unlink()
+                supported = portable.collect("windows-2025", steps)
+                self.assertEqual(supported["measurements"]["make"]["native"]["execution_count"], 2)
+                self.assertTrue(any("same-step pair was not measured" in failure for failure in supported["failures"]))
+
+    def test_nested_unsupported_control_distinguishes_code_from_execution(self):
+        old = "stoop: unsupported Windows build 20348; overlay requires build 26100 or later"
+        new = ("stoop: not traced (overlay could not start: unsupported Windows build 20348; "
+               "the overlay needs build 26100 or later); running without a proof")
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            evidence = base / "evidence"
+            (evidence / "pairs").mkdir(parents=True)
+            (evidence / "nested-unsupported").mkdir()
+            (base / "mounts-before.json").write_text("[]")
+            with patch.object(portable, "BASE", base), patch.object(fixtures, "WORKLOADS", ("nested_overlay",)), \
+                 patch.object(portable.sys, "platform", "win32"), patch.object(portable, "mount_snapshot", return_value=[]):
+                for phase in ("pre-flip", "flip"):
+                    with self.subTest(phase=phase), patch.dict(os.environ, {"MATRIX_EXPECTED_PHASE": phase}):
+                        if phase == "pre-flip":
+                            refusal = {"default": (7, "REFUSAL_COMMAND_RAN"), "auto": (7, "REFUSAL_COMMAND_RAN"),
+                                       "overlay": (2, old)}
+                            pair_output, pair_exit = old, 2
+                            nested_output = old + "\nCommand [\"print('INNER_EXECUTED ')\"] returned non-zero exit status 2"
+                            nested_exit = 1
+                        else:
+                            refusal = {mode: (7, new + "\nREFUSAL_COMMAND_RAN") for mode in ("default", "auto", "overlay")}
+                            pair_output, pair_exit = new + "\nMATRIX_WORKLOAD_START nested_overlay", 0
+                            nested_output, nested_exit = new + "\nINNER_EXECUTED input", 0
+                        controls = {mode: {"exit": status, "output": output, "proof": False, "job": False}
+                                    for mode, (status, output) in refusal.items()}
+                        (evidence / "refusal.json").write_text(json.dumps(controls))
+                        pair = {stage: {"exit": pair_exit, "output": pair_output} for stage in ("record", "skip")}
+                        (evidence / "pairs/overlay-nested_overlay.json").write_text(json.dumps(pair))
+                        capture = {"exit": nested_exit, "output": nested_output, "proof": False, "job": False}
+                        for stage in ("record", "skip"):
+                            (evidence / "nested-unsupported" / f"native_nested_overlay_{stage}.json").write_text(json.dumps(capture))
+                        result = portable.collect("windows-2022", {})
+                        self.assertEqual(result["failures"], [])
+                        capture["proof"] = True
+                        (evidence / "nested-unsupported/native_nested_overlay_record.json").write_text(json.dumps(capture))
+                        broken = portable.collect("windows-2022", {})
+                        self.assertIn("native nested_overlay: unsupported-build inner control failed", broken["failures"])
+
 class FixtureTests(unittest.TestCase):
     def test_nested_overlay_forces_the_inner_observer(self):
         env = {"MATRIX_BINARY": "/fake/stoop", "MATRIX_INNER_STORE": "/tmp/fake-store"}
