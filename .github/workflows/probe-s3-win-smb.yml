@@ -1,521 +1,139 @@
-name: Probe Windows SMB sessions
+name: Probe Windows SMB disconnects
 on:
   push:
     branches: [probe/s3-win-smb]
 
 jobs:
-  reproduce:
+  unforced-disconnect:
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        recipe: [alias-live]
+        case: [root, subdirectory, writes, children, held-file, held-root, held-subdirectory, released-holder]
+    env:
+      STOOP_SMB_TRACE: '1'
+      STOOP_DEBUG: '1'
+      STOOP_PROBE_UNFORCED: '1'
+      TEST_CASE: ${{ matrix.case }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build launcher and ignored unit test
+      - name: Build probe
         shell: pwsh
-        run: |
-          cargo build --locked --bin stoop
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb --no-run
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Measure SMB launch recipe
+        run: cargo build --locked --bin stoop
+      - name: Measure unforced disconnect
         shell: pwsh
-        env:
-          RECIPE: ${{ matrix.recipe }}
-          PROBE_MODE: ${{ matrix.recipe }}
-          STOOP_DEBUG: '1'
-          STOOP_SMB_TRACE: '1'
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
           $binary = Join-Path $env:GITHUB_WORKSPACE 'target\debug\stoop.exe'
-          $base = Join-Path $env:RUNNER_TEMP ('smb-probe-' + [guid]::NewGuid().ToString('N'))
+          $base = Join-Path $env:RUNNER_TEMP ('unforced-' + [guid]::NewGuid().ToString('N'))
           $checkout = Join-Path $base 'checkout'
           $store = Join-Path $base 'store'
-          $marker = Join-Path $base '.checkout.stoop-overlay-marker'
-          New-Item -ItemType Directory -Path $checkout -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $checkout 'nested') -Force | Out-Null
           [IO.File]::WriteAllText((Join-Path $checkout 'source.txt'), 'source')
-          $script:seq = 0
-          $script:mode = 'control'
-          $script:probeAddress = '127.0.0.2'
-          $script:observe = $false
-          $script:stable = $false
-          $script:fixedPort = $false
-          $script:probeName = '--1.ipv6-literal.net'
-          function Start-Launch([string] $command, [string] $signal = '', [string] $release = '') {
-            $script:seq++
-            $start = [Diagnostics.ProcessStartInfo]::new()
-            $start.FileName = $binary
-            $start.WorkingDirectory = $checkout
-            $start.UseShellExecute = $false
-            $start.RedirectStandardOutput = $true
-            $start.RedirectStandardError = $true
-            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
-            foreach ($arg in @('run', '--observer', 'overlay', '--root', $checkout, '--store', $store,
-                '--key', "probe-$($script:seq)", '--allow-network', '--', (Join-Path $PSHOME 'pwsh.exe'),
-                '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)) {
-              $start.ArgumentList.Add($arg)
-            }
-            $start.Environment['STOOP_SHIMS'] = 'off'
-            $start.Environment['STOOP_REPORT'] = 'off'
-            $start.Environment['STOOP_DEBUG'] = '1'
-            $start.Environment['STOOP_SMB_TRACE'] = '1'
-            if ($script:mode -eq 'address') {
-              $start.Environment['STOOP_PROBE_ADDRESS'] = $script:probeAddress
-            }
-            if ($script:mode -eq 'retry') {
-              $start.Environment['STOOP_PROBE_RETRY'] = '1'
-            }
-            if ($script:mode -eq 'wait') {
-              $start.Environment['STOOP_PROBE_WAIT_LOGOFF'] = '1'
-            }
-            if ($script:mode -eq 'preclear') {
-              $start.Environment['STOOP_PROBE_PRECLEAR'] = '1'
-            }
-            if ($script:mode -eq 'localhost') {
-              $start.Environment['STOOP_PROBE_NAME'] = 'localhost'
-              $start.Environment['STOOP_PROBE_ALLOW_ALIAS'] = '1'
-            }
-            if ($script:mode -eq 'ipv6') {
-              $start.Environment['STOOP_PROBE_ADDRESS'] = '::1'
-              $start.Environment['STOOP_PROBE_NAME'] = '--1.ipv6-literal.net'
-              $start.Environment['STOOP_PROBE_ALLOW_ALIAS'] = '1'
-            }
-            if ($script:mode -eq 'named6') {
-              $start.Environment['STOOP_PROBE_ADDRESS'] = '::1'
-              $start.Environment['STOOP_PROBE_NAME'] = $script:probeName
-            }
-            if ($script:mode -eq 'nameddot') {
-              $start.Environment['STOOP_PROBE_NAME'] = $script:probeName
-            }
-            if ($script:stable) { $start.Environment['STOOP_PROBE_SECRET'] = 'probe-constant-secret' }
-            if ($script:fixedPort) { $start.Environment['STOOP_PROBE_PORT'] = '40987' }
-            if ($script:observe) {
-              $start.Environment['STOOP_PROBE_OBSERVE'] = '1'
-            }
-            $start.Environment['PROBE_SIGNAL'] = $signal
-            $start.Environment['PROBE_RELEASE'] = $release
-            $p = [Diagnostics.Process]::Start($start)
-            return @{ Process = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
-          }
-          function Finish-Launch($run) {
-            if (-not $run.Process.WaitForExit(30000)) {
-              $run.Process.Kill()
-              throw "stoop process $($run.Process.Id) timed out"
-            }
-            $out = $run.Out.GetAwaiter().GetResult()
-            $err = $run.Err.GetAwaiter().GetResult()
-            $mapped = [regex]::Match($err, 'mapped ([A-Z]:)')
-            $cwd = [regex]::Match($out, '(?m)^PROBE_COMMAND_MAPPED=([A-Z]:)\\')
-            $ok = $run.Process.ExitCode -eq 0 -and $mapped.Success -and $cwd.Success -and $mapped.Groups[1].Value -eq $cwd.Groups[1].Value -and $err -match 'stoop: recorded'
-            $code = [regex]::Match($err, 'os error (\d+)')
-            return @{ Ok = $ok; Exit = $run.Process.ExitCode; Out = $out; Err = $err; Code = $(if ($code.Success) { $code.Groups[1].Value } else { 'none' }) }
-          }
-          $short = '[IO.File]::ReadAllText("source.txt") | Out-Null; Write-Output ("PROBE_COMMAND_MAPPED=" + (Get-Location).Path)'
-          $gated = @'
-          [IO.File]::ReadAllText("source.txt") | Out-Null
-          Write-Output ("PROBE_COMMAND_MAPPED=" + (Get-Location).Path)
-          [IO.File]::WriteAllText($env:PROBE_SIGNAL, [IO.Path]::GetFullPath('source.txt'))
-          $deadline = [DateTime]::UtcNow.AddSeconds(25)
-          while (-not (Test-Path -LiteralPath $env:PROBE_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
-          if (-not (Test-Path -LiteralPath $env:PROBE_RELEASE)) { exit 3 }
-          '@
-          function Wait-Condition([scriptblock] $condition, [int] $seconds, [string] $label) {
-            $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+          [IO.File]::WriteAllText((Join-Path $checkout 'nested\source.txt'), 'source')
+          function Wait-Until([scriptblock] $condition, [string] $label) {
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
             while ([DateTime]::UtcNow -lt $deadline) {
               if (& $condition) { return }
               Start-Sleep -Milliseconds 50
             }
-            throw "Timeout waiting for $label"
+            throw "Timed out waiting for $label"
           }
-          function Show-Trace([string] $text) {
-            $text -split "`n" | Where-Object { $_ -match 'SMB .*command=Some\((2|4|5|6)\)|SMB .* closed|windows overlay: (listening|mapped |watchdog|waiting)' } | ForEach-Object { Write-Host "TRACE $_" }
+          $gated = @'
+          $ErrorActionPreference = 'Stop'
+          [IO.File]::ReadAllText('source.txt') | Out-Null
+          if ($env:TEST_CASE -eq 'writes') {
+            1..200 | ForEach-Object { [IO.File]::WriteAllText("file-$_.txt", 'content') }
           }
-          function Show-State([string] $label) {
-            Write-Host "STATE $label utc=$([DateTime]::UtcNow.ToString('o'))"
-            try { Get-SmbConnection -ErrorAction Stop | Format-List * | Out-String -Width 4096 | Write-Host } catch { Write-Host "Get-SmbConnection: $_" }
-            $net = & net.exe use 2>&1 | Out-String
-            Write-Host "net use: $net"
+          if ($env:TEST_CASE -eq 'children') {
+            $child = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-NonInteractive','-Command','[IO.File]::ReadAllText("source.txt") | Out-Null') -PassThru -NoNewWindow
+            $child.WaitForExit()
+            if ($child.ExitCode -ne 0) { throw 'child failed' }
           }
-          $passes = 0; $failures = 0; $invalid = 0
-          if ($env:RECIPE -eq 'simultaneous') {
-            $signal = Join-Path $base 'sim-signal'
-            $release = Join-Path $base 'sim-release'
-            $first = Start-Launch $gated $signal $release
-            Wait-Condition { (Test-Path -LiteralPath $signal) -or $first.Process.HasExited } 30 'simultaneous first launch'
-            if ($first.Process.HasExited) { $failed = Finish-Launch $first; throw "SIM_FIRST_FAILED $($failed.Err)" }
-            $secondCheckout = Join-Path $base 'second-checkout'
-            New-Item -ItemType Directory -Path $secondCheckout -Force | Out-Null
-            [IO.File]::WriteAllText((Join-Path $secondCheckout 'source.txt'), 'second')
-            $savedCheckout = $checkout
-            $checkout = $secondCheckout
-            $second = Finish-Launch (Start-Launch $short)
-            Write-Host "SIM_SECOND ok=$($second.Ok) code=$($second.Code) out=$($second.Out) err=$($second.Err)"
-            $checkout = $savedCheckout
-            [IO.File]::WriteAllText($release, 'exit')
-            $firstResult = Finish-Launch $first
-            Write-Host "SIM_FIRST ok=$($firstResult.Ok) out=$($firstResult.Out) err=$($firstResult.Err)"
-          } elseif ($env:RECIPE -eq 'nested') {
-            $nested = @'
-          $args = @('run', '--observer', 'overlay', '--root', (Get-Location).Path, '--store', $env:PROBE_NESTED_STORE, '--key', 'inner', '--allow-network', '--', 'cmd.exe', '/c', 'cd')
-          & $env:PROBE_NESTED_BIN @args
-          Write-Output ("INNER_EXIT=" + $LASTEXITCODE)
-          Write-Output ("PROBE_COMMAND_MAPPED=" + (Get-Location).Path)
+          [IO.File]::WriteAllText($env:PROBE_SIGNAL, [IO.Path]::GetFullPath('source.txt'))
+          $deadline = [DateTime]::UtcNow.AddSeconds(30)
+          while (-not (Test-Path -LiteralPath $env:PROBE_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
+          if (-not (Test-Path -LiteralPath $env:PROBE_RELEASE)) { throw 'release timed out' }
           '@
-            $env:PROBE_NESTED_BIN = $binary
-            $env:PROBE_NESTED_STORE = Join-Path $base 'nested-store'
-            $nestedResult = Finish-Launch (Start-Launch $nested)
-            Write-Host "NESTED_RESULT ok=$($nestedResult.Ok) out=$($nestedResult.Out) err=$($nestedResult.Err)"
-          } elseif ($env:RECIPE -like 'alias-*') {
-            $names = @('--1.ipv6-literal.net', '0--1.ipv6-literal.net', '--0001.ipv6-literal.net', '0-0-0-0-0-0-0-1.ipv6-literal.net', '0000-0000-0000-0000-0000-0000-0000-0001.ipv6-literal.net')
-            $target = switch ($env:RECIPE) {
-              'alias-second' { $names[1] }
-              'alias-live' { $names[1] }
-              'alias-pile' { $names[4] }
-              'alias-case' { '--1.IPV6-LITERAL.NET' }
-              'alias-dot' { 'localhost.' }
-            }
-            $passes = 0; $failures = 0
-            for ($round = 1; $round -le 20; $round++) {
-              $holders = [Collections.Generic.List[System.IO.FileStream]]::new()
-              $count = if ($env:RECIPE -eq 'alias-pile') { 4 } else { 1 }
-              for ($i = 0; $i -lt $count; $i++) {
-                $script:mode = if ($env:RECIPE -eq 'alias-dot') { 'localhost' } else { 'named6' }
-                $script:probeName = $names[$i]
-                $signal = Join-Path $base "alias-signal-$round-$i"
-                $release = Join-Path $base "alias-release-$round-$i"
-                $seed = Start-Launch $gated $signal $release
-                Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'alias seed'
-                if ($seed.Process.HasExited) { $failed = Finish-Launch $seed; throw "ALIAS_SEED_FAIL round=$round i=$i code=$($failed.Code) err=$($failed.Err)" }
-                $holder = [IO.File]::Open([IO.File]::ReadAllText($signal), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-                $holders.Add($holder)
-                [IO.File]::WriteAllText($release, 'exit')
-                $seedResult = Finish-Launch $seed
-                if (-not $seedResult.Ok) { throw "ALIAS_SEED_FAIL round=$round i=$i code=$($seedResult.Code) err=$($seedResult.Err)" }
-              }
-              $script:mode = if ($env:RECIPE -eq 'alias-dot') { 'nameddot' } else { 'named6' }
-              $script:probeName = $target
-              $newSignal = Join-Path $base "new-signal-$round"
-              $newRelease = Join-Path $base "new-release-$round"
-              $newRun = Start-Launch $gated $newSignal $newRelease
-              Wait-Condition { (Test-Path -LiteralPath $newSignal) -or $newRun.Process.HasExited } 30 'new mapped launch'
-              if ($newRun.Process.HasExited) { $failed = Finish-Launch $newRun; throw "ALIAS_NEW_FAILED round=$round err=$($failed.Err)" }
-              $newFile = [IO.File]::ReadAllText($newSignal)
-              try { $value = $holders[0].ReadByte(); Write-Host "ALIAS_OLD_READ_LIVE round=$round new_file=$newFile byte=$value" }
-              catch { Write-Host "ALIAS_OLD_READ_LIVE round=$round new_file=$newFile error=$($_.Exception.InnerException.Message)" }
-              [IO.File]::WriteAllText($newRelease, 'exit')
-              $answer = Finish-Launch $newRun
-              if ($answer.Ok) { $passes++ } else { $failures++ }
-              Write-Host "ALIAS_RESULT recipe=$env:RECIPE round=$round held=$count target=$target ok=$($answer.Ok) code=$($answer.Code) err=$($answer.Err)"
-              foreach ($holder in $holders) { try { $holder.Dispose() } catch { Write-Host "ALIAS_DISPOSE $($_.Exception.Message)" } }
-            }
-            Write-Host "ALIAS_SUMMARY recipe=$env:RECIPE passes=$passes failures=$failures total=20"
-          } elseif ($env:RECIPE -like 'unit-*') {
-            $candidateMode = $env:RECIPE.Substring(5)
-            $pass = 0; $fail = 0; $seedFail = 0
-            $script:stable = $candidateMode -in @('stable', 'fixed')
-            $script:fixedPort = $candidateMode -eq 'fixed'
-            if ($script:stable) { $env:STOOP_PROBE_SECRET = 'probe-constant-secret' }
-            if ($script:fixedPort) { $env:STOOP_PROBE_PORT = '40987' }
-            for ($index = 1; $index -le 20; $index++) {
-              $unitOutput = & cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture 2>&1 | Out-String -Width 4096
-              if ($LASTEXITCODE -ne 0) {
-                $seedFail++
-                Write-Host "UNIT_ALT_SEED_FAIL mode=$candidateMode round=$index output=$unitOutput"
-                Start-Sleep -Seconds 35
-                continue
-              }
-              $script:mode = $candidateMode
-              $answer = Finish-Launch (Start-Launch $short)
-              if ($answer.Ok) { $pass++ } else { $fail++ }
-              Write-Host "UNIT_ALT_RESULT mode=$candidateMode round=$index ok=$($answer.Ok) code=$($answer.Code) exit=$($answer.Exit)"
-              $answer.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_PRECLEAR|listening on|mapping [A-Z]:|mapped [A-Z]:|not traced' } | ForEach-Object { Write-Host "UNIT_ALT_TRACE $_" }
-              if (-not $answer.Ok) { Start-Sleep -Seconds 35 }
-            }
-            Write-Host "UNIT_ALT_SUMMARY mode=$candidateMode passes=$pass failures=$fail seed_failures=$seedFail total=20"
-          } elseif ($env:RECIPE -like 'alt-*') {
-            $candidateMode = $env:RECIPE.Substring(4)
-            $pass = 0; $fail = 0; $seedFail = 0
-            $script:stable = $candidateMode -in @('stable', 'fixed')
-            $script:fixedPort = $candidateMode -eq 'fixed'
-            for ($index = 1; $index -le 20; $index++) {
-              $signal = Join-Path $base "alt-signal-$index"
-              $release = Join-Path $base "alt-release-$index"
-              $script:mode = 'control'
-              $seed = Start-Launch $gated $signal $release
-              Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'alt seed'
-              if ($seed.Process.HasExited) {
-                $failed = Finish-Launch $seed
-                $seedFail++
-                Write-Host "ALT_SEED_FAIL mode=$candidateMode round=$index code=$($failed.Code) err=$($failed.Err)"
-                continue
-              }
+          $success = 0; $failed = 0
+          for ($round = 1; $round -le 20; $round++) {
+            $signal = Join-Path $base "signal-$round"
+            $release = Join-Path $base "release-$round"
+            $holderSignal = Join-Path $base "holder-signal-$round"
+            $holderRelease = Join-Path $base "holder-release-$round"
+            $working = if ($env:TEST_CASE -in @('subdirectory', 'held-subdirectory')) { Join-Path $checkout 'nested' } else { $checkout }
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $binary
+            $start.WorkingDirectory = $working
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($gated))
+            foreach ($arg in @('run','--observer','overlay','--root',$checkout,'--store',$store,'--key',"unforced-$round",'--allow-network','--',(Join-Path $PSHOME 'pwsh.exe'),'-NoProfile','-NonInteractive','-EncodedCommand',$encoded)) { $start.ArgumentList.Add($arg) }
+            $start.Environment['PROBE_SIGNAL'] = $signal
+            $start.Environment['PROBE_RELEASE'] = $release
+            $start.Environment['STOOP_SHIMS'] = 'off'
+            $start.Environment['STOOP_REPORT'] = 'off'
+            $process = [Diagnostics.Process]::Start($start)
+            $out = $process.StandardOutput.ReadToEndAsync()
+            $err = $process.StandardError.ReadToEndAsync()
+            $holder = $null
+            try {
+              Wait-Until { (Test-Path -LiteralPath $signal) -or $process.HasExited } 'mapped seed'
+              if ($process.HasExited) { throw "Seed exited early: $($err.GetAwaiter().GetResult())" }
               $mappedFile = [IO.File]::ReadAllText($signal)
-              $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-              [IO.File]::WriteAllText($release, 'exit')
-              $seedResult = Finish-Launch $seed
-              if (-not $seedResult.Ok) {
-                $seedFail++
-                Write-Host "ALT_SEED_FAIL mode=$candidateMode round=$index code=$($seedResult.Code) err=$($seedResult.Err)"
-                $holder.Dispose()
-                continue
+              if ($env:TEST_CASE -eq 'held-file') {
+                $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+              } elseif ($env:TEST_CASE -in @('held-root','held-subdirectory','released-holder')) {
+                $holderCommand = @'
+          [IO.File]::WriteAllText($env:HOLDER_SIGNAL, 'ready')
+          $deadline = [DateTime]::UtcNow.AddSeconds(20)
+          while (-not (Test-Path -LiteralPath $env:HOLDER_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
+          if ($env:TEST_CASE -eq 'released-holder') { Start-Sleep -Seconds 1 }
+          '@
+                $holderStart = [Diagnostics.ProcessStartInfo]::new()
+                $holderStart.FileName = Join-Path $PSHOME 'pwsh.exe'
+                $holderStart.WorkingDirectory = Split-Path -Parent $mappedFile
+                $holderStart.UseShellExecute = $false
+                foreach ($arg in @('-NoProfile','-NonInteractive','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($holderCommand)))) { $holderStart.ArgumentList.Add($arg) }
+                $holderStart.Environment['HOLDER_SIGNAL'] = $holderSignal
+                $holderStart.Environment['HOLDER_RELEASE'] = $holderRelease
+                $holder = [Diagnostics.Process]::Start($holderStart)
+                Wait-Until { (Test-Path -LiteralPath $holderSignal) -or $holder.HasExited } 'holder start'
+                if ($holder.HasExited) { throw 'holder exited early' }
               }
-              $script:mode = $candidateMode
-              $answer = Finish-Launch (Start-Launch $short)
-              if ($answer.Ok) { $pass++ } else { $fail++ }
-              Write-Host "ALT_RESULT mode=$candidateMode round=$index ok=$($answer.Ok) code=$($answer.Code) exit=$($answer.Exit)"
-              $answer.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_PRECLEAR|listening on|mapping [A-Z]:|mapped [A-Z]:|not traced' } | ForEach-Object { Write-Host "ALT_TRACE $_" }
-              try { $byte = $holder.ReadByte(); Write-Host "ALT_HOLDER_READ mode=$candidateMode round=$index result=success byte=$byte" }
-              catch { $e = $_.Exception; Write-Host "ALT_HOLDER_READ mode=$candidateMode round=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)" }
-              $holder.Dispose()
-            }
-            Write-Host "ALT_SUMMARY mode=$candidateMode passes=$pass failures=$fail seed_failures=$seedFail total=20"
-          } elseif ($env:RECIPE -like 'observe-*') {
-            $script:observe = $true
-            $cases = if ($env:RECIPE -eq 'observe-ordinary') { 40 } else { 20 }
-            $originalCheckout = $checkout
-            for ($index = 1; $index -le $cases; $index++) {
-              $script:mode = 'control'
-              $signal = Join-Path $base "observe-signal-$index"
-              $release = Join-Path $base "observe-release-$index"
-              $holder = $null
-              if ($env:RECIPE -eq 'observe-ordinary') {
-                $measured = Finish-Launch (Start-Launch $short)
-              } else {
-                $seed = Start-Launch $gated $signal $release
-                Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'observe seed'
-                if ($seed.Process.HasExited) {
-                  $failed = Finish-Launch $seed
-                  throw "OBSERVE_SEED_FAILED index=$index code=$($failed.Code) err=$($failed.Err)"
-                }
-                $mappedFile = [IO.File]::ReadAllText($signal)
-                if ($env:RECIPE -eq 'observe-file') {
-                  $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-                } else {
-                  $psi = [Diagnostics.ProcessStartInfo]::new()
-                  $psi.FileName = Join-Path $PSHOME 'pwsh.exe'
-                  $psi.WorkingDirectory = Split-Path -Parent $mappedFile
-                  $psi.UseShellExecute = $false
-                  $psi.ArgumentList.Add('-NoProfile')
-                  $psi.ArgumentList.Add('-NonInteractive')
-                  $psi.ArgumentList.Add('-Command')
-                  $psi.ArgumentList.Add('Start-Sleep -Seconds 25')
-                  $holder = [Diagnostics.Process]::Start($psi)
-                  Start-Sleep -Milliseconds 200
-                }
-                [IO.File]::WriteAllText($release, 'exit')
-                $measured = Finish-Launch $seed
-              }
-              Write-Host "OBSERVE_BEGIN recipe=$env:RECIPE round=$index ok=$($measured.Ok) exit=$($measured.Exit) code=$($measured.Code)"
-              $measured.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_(OPEN|CLOSE|MODIFY|EXIT|BOUND)|stoop: recorded|not traced' } | ForEach-Object { Write-Host $_ }
-              if ($env:RECIPE -eq 'observe-file') {
-                try { $byte = $holder.ReadByte(); Write-Host "STALE_READ round=$index result=success byte=$byte" }
-                catch { $e = $_.Exception; Write-Host "STALE_READ round=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)" }
-                try { $holder.WriteByte(88); $holder.Flush($true); Write-Host "STALE_WRITE round=$index result=success" }
-                catch { $e = $_.Exception; Write-Host "STALE_WRITE round=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)" }
-                try { $holder.Dispose() } catch { Write-Host "STALE_DISPOSE round=$index error=$($_.Exception.Message)" }
-              } elseif ($holder) {
+              if ($env:TEST_CASE -eq 'released-holder') { [IO.File]::WriteAllText($holderRelease, 'release') }
+              [IO.File]::WriteAllText($release, 'release')
+              if (-not $process.WaitForExit(30000)) { $process.Kill(); throw 'seed timed out' }
+              $output = $out.GetAwaiter().GetResult()
+              $errors = $err.GetAwaiter().GetResult()
+              Write-Host "UNFORCED_BEGIN case=$env:TEST_CASE round=$round exit=$($process.ExitCode)"
+              $errors -split "`n" | Where-Object { $_ -match 'SMB_UNFORCED|SMB_PROBE_(OPEN|CLOSE)|stoop: recorded|not traced' } | ForEach-Object { Write-Host $_ }
+              $status = [regex]::Match($errors, 'SMB_UNFORCED attempt=0 status=(\d+)')
+              if ($status.Success) { $success++ } else { $failed++; Write-Host "UNFORCED_MISSING case=$env:TEST_CASE round=$round errors=$errors" }
+              Write-Host "UNFORCED_END case=$env:TEST_CASE round=$round"
+            } finally {
+              if ($holder -is [Diagnostics.Process]) {
                 if (-not $holder.HasExited) { $holder.Kill(); $null = $holder.WaitForExit(5000) }
                 $holder.Dispose()
-              }
-              Write-Host "OBSERVE_END recipe=$env:RECIPE round=$index"
-            }
-          } elseif ($env:RECIPE -eq 'pile-up') {
-            $holders = [Collections.Generic.List[System.IO.FileStream]]::new()
-            try {
-              for ($index = 1; $index -le 20; $index++) {
-                $script:mode = 'address'
-                $script:probeAddress = "127.0.1.$index"
-                $signal = Join-Path $base "pile-signal-$index"
-                $release = Join-Path $base "pile-release-$index"
-                $seed = Start-Launch $gated $signal $release
-                Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'pile seed signal'
-                if ($seed.Process.HasExited) {
-                  $failed = Finish-Launch $seed
-                  throw "PILE_SEED_FAILED index=$index code=$($failed.Code) err=$($failed.Err)"
-                }
-                $mappedFile = [IO.File]::ReadAllText($signal)
-                $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-                $holders.Add($holder)
-                [IO.File]::WriteAllText($release, 'exit')
-                $seedResult = Finish-Launch $seed
-                if (-not $seedResult.Ok) {
-                  throw "PILE_SEED_FAILED index=$index code=$($seedResult.Code) err=$($seedResult.Err)"
-                }
-                Write-Host "PILE_SEED index=$index address=$script:probeAddress recorded=$($seedResult.Err -match 'stoop: recorded')"
-                try {
-                  $byte = $holder.ReadByte()
-                  Write-Host "STALE_READ index=$index result=success byte=$byte"
-                } catch {
-                  $e = $_.Exception
-                  Write-Host "STALE_READ index=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)"
-                }
-                try {
-                  $holder.WriteByte(88)
-                  $holder.Flush($true)
-                  Write-Host "STALE_WRITE index=$index result=success"
-                } catch {
-                  $e = $_.Exception
-                  Write-Host "STALE_WRITE index=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)"
-                }
-                if ($index -in @(1, 5, 20)) {
-                  $script:probeAddress = "127.0.2.$index"
-                  $probe = Finish-Launch (Start-Launch $short)
-                  Write-Host "PILE_RESULT held=$index address=$script:probeAddress ok=$($probe.Ok) code=$($probe.Code) exit=$($probe.Exit)"
-                  $probe.Err -split "`n" | Where-Object { $_ -match 'listening on|mapped [A-Z]:|not traced' } | ForEach-Object { Write-Host "PILE_TRACE $_" }
-                }
-              }
-            } finally {
-              foreach ($holder in $holders) { $holder.Dispose() }
-            }
-          } elseif ($env:RECIPE -eq 'candidate') {
-            $sums = @{}
-            foreach ($candidateMode in @('control', 'address', 'retry', 'control-wait', 'wait')) {
-              $sums[$candidateMode] = @{ ok = 0; failed = 0; seed_failed = 0 }
-              for ($case = 1; $case -le 20; $case++) {
-                if ($candidateMode -eq 'wait' -or $candidateMode -eq 'control-wait') {
-                  $script:mode = $(if ($candidateMode -eq 'wait') { 'wait' } else { 'control' })
-                  $seedResult = Finish-Launch (Start-Launch $short)
-                  if (-not $seedResult.Ok) {
-                    $sums[$candidateMode].seed_failed++
-                    Write-Host "CANDIDATE_SEED_FAILED mode=$candidateMode round=$case code=$($seedResult.Code) err=$($seedResult.Err)"
-                    continue
-                  }
-                  $seedResult.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_WAIT_LOGOFF|command=Some\((2|4)\)' } | ForEach-Object { Write-Host "CANDIDATE_TRACE $_" }
-                } else {
-                  $signal = Join-Path $base "candidate-held-$candidateMode-$case"
-                  $release = Join-Path $base "candidate-release-$candidateMode-$case"
-                  $script:mode = 'control'
-                  $seed = Start-Launch $gated $signal $release
-                  Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'candidate held signal'
-                  if ($seed.Process.HasExited) {
-                    $seedResult = Finish-Launch $seed
-                    $sums[$candidateMode].seed_failed++
-                    Write-Host "CANDIDATE_SEED_FAILED mode=$candidateMode round=$case code=$($seedResult.Code) err=$($seedResult.Err)"
-                    continue
-                  }
-                  $mappedFile = [IO.File]::ReadAllText($signal)
-                  $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-                  [IO.File]::WriteAllText($release, 'exit')
-                  $seedResult = Finish-Launch $seed
-                  if (-not $seedResult.Ok) {
-                    $holder.Dispose()
-                    $sums[$candidateMode].seed_failed++
-                    Write-Host "CANDIDATE_SEED_FAILED mode=$candidateMode round=$case code=$($seedResult.Code) err=$($seedResult.Err)"
-                    continue
-                  }
-                }
-                $script:mode = $candidateMode
-                $answer = Finish-Launch (Start-Launch $short)
-                if ($answer.Ok) { $sums[$candidateMode].ok++ } else { $sums[$candidateMode].failed++ }
-                Write-Host "CANDIDATE_RESULT mode=$candidateMode round=$case ok=$($answer.Ok) code=$($answer.Code) exit=$($answer.Exit)"
-                $answer.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_|listening on|mapped [A-Z]:|command=Some\((2|4)\)' } | ForEach-Object { Write-Host "CANDIDATE_TRACE $_" }
-                if ($holder) { $holder.Dispose(); $holder = $null }
-                if (-not $answer.Ok) {
-                  Show-State "candidate mode=$candidateMode round=$case"
-                  & net.exe use '\\127.0.0.1\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
-                  & net.exe use '\\127.0.0.2\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
-                  Start-Sleep -Milliseconds 100
-                }
-              }
-              Write-Host "CANDIDATE_SUMMARY mode=$candidateMode ok=$($sums[$candidateMode].ok) failed=$($sums[$candidateMode].failed) seed_failed=$($sums[$candidateMode].seed_failed) total=20"
-            }
-          } else {
-          for ($round = 1; $round -le 20; $round++) {
-            Write-Host "ROUND recipe=$env:RECIPE round=$round"
-            $holder = $null
-            $seedOk = $true
-            if ($env:RECIPE -eq 'unit') {
-              $unit = & cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture 2>&1 | Out-String -Width 4096
-              $seedOk = $LASTEXITCODE -eq 0
-              if ($round -eq 1 -or -not $seedOk) { Write-Host "UNIT $unit" }
-            } elseif ($env:RECIPE -eq 'back-to-back') {
-              $seed = Finish-Launch (Start-Launch $short)
-              $seedOk = $seed.Ok
-              if ($round -eq 1 -or -not $seedOk) { Show-Trace $seed.Err; Write-Host "SEED exit=$($seed.Exit) code=$($seed.Code) out=$($seed.Out) err=$($seed.Err)" }
-            } else {
-              $signal = Join-Path $base "signal-$round"
-              $release = Join-Path $base "release-$round"
-              $seed = Start-Launch $gated $signal $release
-              Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'seed command signal'
-              if ($seed.Process.HasExited) {
-                $seedResult = Finish-Launch $seed
-                $seedOk = $false
-                Write-Host "SEED_FAILED exit=$($seedResult.Exit) code=$($seedResult.Code) out=$($seedResult.Out) err=$($seedResult.Err)"
-              } elseif ($env:RECIPE -eq 'held-handle') {
-                $mappedFile = [IO.File]::ReadAllText($signal)
-                $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
-                [IO.File]::WriteAllText($release, 'exit')
-                $seedResult = Finish-Launch $seed
-                $seedOk = $seedResult.Ok
-                if ($round -eq 1 -or -not $seedOk) { Show-Trace $seedResult.Err; Write-Host "SEED exit=$($seedResult.Exit) code=$($seedResult.Code) out=$($seedResult.Out) err=$($seedResult.Err)" }
-              } else {
-                $seed.Process.Kill()
-                $null = $seed.Process.WaitForExit(30000)
-                Wait-Condition { -not (Test-Path -LiteralPath $marker) } 30 'watchdog recovery marker removal'
-                $seedResult = Finish-Launch $seed
-                if ($round -eq 1) { Show-Trace $seedResult.Err; Write-Host "KILLED_SEED out=$($seedResult.Out) err=$($seedResult.Err)" }
-              }
-            }
-            if (-not $seedOk) {
-              $invalid++
-              Write-Host "ROUND_INVALID recipe=$env:RECIPE round=$round reason=seed"
-              if ($holder) { $holder.Dispose() }
-              & net.exe use '\\127.0.0.1\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
-              continue
-            }
-            $started = [DateTime]::UtcNow
-            $result = Finish-Launch (Start-Launch $short)
-            if ($round -eq 1 -or -not $result.Ok) { Show-Trace $result.Err }
-            if ($result.Ok) {
-              $passes++
-              Write-Host "ROUND_PASS recipe=$env:RECIPE round=$round"
-            } else {
-              $failures++
-              Write-Host "ROUND_FAIL recipe=$env:RECIPE round=$round code=$($result.Code) exit=$($result.Exit) out=$($result.Out) err=$($result.Err)"
-              Show-State "initial-failure recipe=$env:RECIPE round=$round"
-              $recovered = $false
-              for ($attempt = 1; $attempt -le 6; $attempt++) {
-                Start-Sleep -Seconds 5
-                Show-State "before-retry recipe=$env:RECIPE round=$round attempt=$attempt"
-                $retry = Finish-Launch (Start-Launch $short)
-                $elapsed = [math]::Round(([DateTime]::UtcNow - $started).TotalSeconds, 3)
-                Write-Host "DURATION recipe=$env:RECIPE round=$round attempt=$attempt elapsed=$elapsed ok=$($retry.Ok) code=$($retry.Code)"
-                if ($retry.Ok) { $recovered = $true; break }
-              }
-              if (-not $recovered) { Write-Host "DURATION_CAPPED recipe=$env:RECIPE round=$round" }
-            }
-            if ($holder) { $holder.Dispose() }
-            if (-not $result.Ok) {
-              & net.exe use '\\127.0.0.1\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
+              } elseif ($holder) { try { $holder.Dispose() } catch { Write-Host "holder close: $_" } }
+              if (-not $process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
             }
           }
-          }
-          Write-Host "SUMMARY recipe=$env:RECIPE passes=$passes failures=$failures invalid=$invalid total=20"
+          Write-Host "UNFORCED_SUMMARY case=$env:TEST_CASE sampled=$success invalid=$failed total=20"
       - name: Report Windows SMB client diagnostics
         if: always()
         shell: pwsh
         run: |
-          foreach ($name in @(
-              'Microsoft-Windows-SMBClient/Connectivity',
-              'Microsoft-Windows-SMBClient/Operational',
-              'Microsoft-Windows-SMBClient/Security')) {
+          foreach ($name in @('Microsoft-Windows-SMBClient/Connectivity','Microsoft-Windows-SMBClient/Operational','Microsoft-Windows-SMBClient/Security')) {
             Write-Host "SMB event log: $name"
-            try {
-              Get-WinEvent -LogName $name -MaxEvents 50 -ErrorAction Stop |
-                Format-List TimeCreated,Id,LevelDisplayName,Message | Out-String -Width 4096 | Write-Host
-            } catch {
-              Write-Host "Cannot read ${name}: $_"
-            }
+            try { Get-WinEvent -LogName $name -MaxEvents 50 -ErrorAction Stop | Format-List TimeCreated,Id,LevelDisplayName,Message | Out-String -Width 4096 | Write-Host }
+            catch { Write-Host "Cannot read ${name}: $_" }
           }
-          foreach ($command in @('Get-SmbConnection', 'Get-SmbClientConfiguration', 'Get-SmbClientNetworkInterface')) {
+          foreach ($command in @('Get-SmbConnection','Get-SmbClientConfiguration','Get-SmbClientNetworkInterface')) {
             Write-Host "SMB client: $command"
-            try {
-              & $command -ErrorAction Stop | Format-List * | Out-String -Width 4096 | Write-Host
-            } catch {
-              Write-Host "Cannot run ${command}: $_"
-            }
+            try { & $command -ErrorAction Stop | Format-List * | Out-String -Width 4096 | Write-Host }
+            catch { Write-Host "Cannot run ${command}: $_" }
           }

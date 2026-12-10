@@ -294,6 +294,23 @@ pub(super) fn disconnect(drive: &OsStr, expected_remote: &OsStr) -> io::Result<(
             "drive belongs to another mapping",
         ));
     }
+    if std::env::var_os("STOOP_PROBE_UNFORCED").is_some() {
+        let started = std::time::Instant::now();
+        for attempt in 0..=100 {
+            let code = unsafe { WNetCancelConnection2W(name.as_ptr(), 0, 0) };
+            eprintln!(
+                "SMB_UNFORCED attempt={attempt} status={code} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
+            if code == 0 {
+                return Ok(());
+            }
+            if attempt == 100 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
     let status = unsafe { WNetCancelConnection2W(name.as_ptr(), 0, 1) };
     debug_mapping(drive, &name, "WNetCancelConnection", status);
     result(status)
