@@ -96,7 +96,11 @@ fn refusal(work: &Workspace, script: &str, expected: &str) {
         "{}",
         stderr(&output)
     );
-    assert!(stderr(&output).contains("recorded"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("stoop: recorded "),
+        "{}",
+        stderr(&output)
+    );
     assert!(work.proof().get("restore").is_none());
 }
 

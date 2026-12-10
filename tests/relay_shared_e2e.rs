@@ -641,7 +641,7 @@ fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
         String::from_utf8_lossy(&first.stderr)
     );
     assert_eq!(first.stdout, b"ran");
-    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    assert!(String::from_utf8_lossy(&first.stderr).contains("stoop: recorded "));
     let flushed = fixture
         .cli()
         .args(["relay", "flush", "--deadline-ms", "10000"])

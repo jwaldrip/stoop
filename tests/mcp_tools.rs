@@ -425,7 +425,7 @@ mod recorded {
             ],
         );
         assert_eq!(code, 0, "{err}");
-        assert!(err.contains("recorded"), "{err}");
+        assert!(err.contains("stoop: recorded "), "{err}");
     }
 
     #[test]

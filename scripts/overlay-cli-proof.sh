@@ -68,11 +68,11 @@ run_command() { # run_command <label> <expected> <root> <store> <key> <command>.
   if [ "$(mounts_left)" -ne 0 ]; then echo "FAIL $label: 127.0.0.1 mount left"; fail=1; fi
 }
 
-run record "recorded" 
+run record "stoop: recorded "
 if [ "$fail" -ne 0 ]; then exit "$fail"; fi
 run skip "skip ci"
 printf 'input-version-two-is-longer\n' > "$W/in"; sleep 2
-run rerun-and-record "recorded"
+run rerun-and-record "stoop: recorded "
 run skip-after-rerun "skip ci"
 printf 'unused-version-two-is-longer\n' > "$W/unused"; sleep 2
 run unread-change-still-skips "skip ci"

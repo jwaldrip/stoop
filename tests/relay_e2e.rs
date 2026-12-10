@@ -370,7 +370,7 @@ fn traced_child_does_not_inherit_relay_credentials_or_url() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("recorded"),
+        String::from_utf8_lossy(&output.stderr).contains("stoop: recorded "),
         "the child was not proven traced and recorded"
     );
     for secret in [TOKEN, REQUEST_URL, SERVICE_URL] {
