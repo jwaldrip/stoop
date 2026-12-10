@@ -30,7 +30,7 @@ jobs:
       - name: Build the base binary
         # stoop: unwrapped -- the binary built from the base commit is the observer under test
         run: |
-          git worktree add --detach "$RUNNER_TEMP/base" ffc88025
+          git worktree add --detach "$RUNNER_TEMP/base" dede8351
           cargo build --locked --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --bin stoop
       - name: Run the review cases against the base binary
         # stoop: unwrapped -- the cases exercise the observer and its descriptors
