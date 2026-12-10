@@ -2,6 +2,7 @@
 
 use std::ffi::{CString, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -33,6 +34,7 @@ struct Request {
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
+    forward_fds: Vec<i32>,
     stdin_null: bool,
     stdout_null: bool,
     stderr_null: bool,
@@ -103,6 +105,7 @@ fn request(spec: &LaunchSpec, server: Option<&dyn Running>) -> io::Result<Reques
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         groups,
+        forward_fds: Vec::new(),
         stdin_null: matches!(spec.stdin, StdioMode::Null),
         stdout_null: matches!(spec.stdout, StdioMode::Null),
         stderr_null: matches!(spec.stderr, StdioMode::Null),
@@ -165,21 +168,23 @@ fn uses_sudo(userns: bool, euid: u32) -> bool {
 }
 
 fn launch_request(
-    req: Request,
+    mut req: Request,
     host: Option<Arc<dyn super::Host>>,
 ) -> Result<ExitStatus, LaunchError> {
     if uses_sudo(req.userns, unsafe { libc::geteuid() }) {
-        let descriptors =
-            super::launch::inherited_descriptors().map_err(|error| failure(error, false, false))?;
-        if let Some(fd) = descriptors.into_iter().find(|&fd| fd > 2) {
+        let snapshot =
+            super::launch::startup_descriptors().map_err(|error| failure(error, false, false))?;
+        if snapshot.count > 1024 {
             return Err(failure(
                 io::Error::other(format!(
-                    "descriptor {fd} would not reach the command through sudo"
+                    "{} inherited descriptors exceed the sudo forwarding limit of 1024",
+                    snapshot.count
                 )),
                 false,
                 false,
             ));
         }
+        req.forward_fds = snapshot.entries.iter().map(|entry| entry.target).collect();
     }
     let mut random = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
@@ -257,6 +262,21 @@ fn launch_request(
         .write_all(&(bytes.len() as u64).to_be_bytes())
         .and_then(|()| stream.write_all(&bytes))
         .map_err(|e| failure(e, false, false))?;
+    if !req.forward_fds.is_empty() {
+        let snapshot =
+            super::launch::startup_descriptors().map_err(|error| failure(error, false, false))?;
+        for chunk in snapshot.entries.chunks(super::fdpass::FD_CHUNK_MAX) {
+            let descriptors: Vec<_> = chunk
+                .iter()
+                .map(|entry| (entry.target, entry.source.as_raw_fd()))
+                .collect();
+            if let Err(error) = super::fdpass::send_fd_chunk(&stream, &descriptors) {
+                drop(stream);
+                let _ = helper.wait();
+                return Err(failure(error, false, false));
+            }
+        }
+    }
     let mut fuse_server = if let Some(host) = host {
         use super::{Bind, Server};
         use std::os::fd::AsRawFd;
@@ -584,8 +604,15 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
     let gid = req.gid;
     let groups = req.groups.clone();
     let userns = req.userns;
+    let forwarded = req.forward_fds.clone();
     unsafe {
         child.pre_exec(move || {
+            for fd in &forwarded {
+                let flags = libc::fcntl(*fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             if !userns && libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -627,6 +654,80 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
     Ok(())
 }
 
+/// Duplicate into a slot which will not be overwritten when targets are installed.
+fn duplicate_away(fd: i32, targets: &std::collections::HashSet<i32>) -> io::Result<OwnedFd> {
+    let mut reserved = Vec::new();
+    loop {
+        let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if duplicated < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let duplicated = unsafe { OwnedFd::from_raw_fd(duplicated) };
+        if !targets.contains(&duplicated.as_raw_fd()) {
+            return Ok(duplicated);
+        }
+        reserved.push(duplicated);
+    }
+}
+
+/// Receive the whole descriptor set before installing any target or mounting.
+fn install_forwarded_descriptors(control: &mut UnixStream, numbers: &[i32]) -> io::Result<()> {
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    let targets: std::collections::HashSet<i32> = numbers.iter().copied().collect();
+    if numbers.len() > 1024 || targets.len() != numbers.len() || numbers.iter().any(|fd| *fd < 3) {
+        return Err(io::Error::other(format!(
+            "invalid inherited descriptor count {}",
+            numbers.len()
+        )));
+    }
+    // Before setup, this process owns only the control socket above the standard
+    // streams. Refuse rather than overwrite an unknown descriptor.
+    let open: Vec<i32> = std::fs::read_dir("/proc/self/fd")?
+        .map(|entry| {
+            let name = entry?.file_name();
+            name.to_str()
+                .and_then(|name| name.parse().ok())
+                .ok_or_else(|| io::Error::other("invalid helper descriptor entry"))
+        })
+        .collect::<io::Result<_>>()?;
+    for fd in open {
+        if fd > 2 && fd != control.as_raw_fd() && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+            return Err(io::Error::other(format!(
+                "unexpected helper descriptor {fd}"
+            )));
+        }
+    }
+    let relocated_control = duplicate_away(control.as_raw_fd(), &targets)?;
+    *control = UnixStream::from(relocated_control);
+    let mut received = Vec::with_capacity(numbers.len());
+    while received.len() < numbers.len() {
+        let chunk = super::fdpass::receive_fd_chunk(control)?;
+        if chunk.len() > numbers.len() - received.len() {
+            return Err(io::Error::other("too many forwarded descriptors"));
+        }
+        for (target, fd) in chunk {
+            if numbers[received.len()] != target {
+                return Err(io::Error::other(format!(
+                    "unexpected forwarded descriptor {target}"
+                )));
+            }
+            let safe = duplicate_away(fd.as_raw_fd(), &targets)?;
+            received.push((target, safe));
+        }
+    }
+    for (target, fd) in received {
+        if unsafe { libc::dup3(fd.as_raw_fd(), target, libc::O_CLOEXEC) } < 0 {
+            return Err(io::Error::other(format!(
+                "cannot install descriptor {target}: {}",
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn helper(control: &mut UnixStream) -> io::Result<()> {
     let mut length = [0u8; 8];
     control.read_exact(&mut length)?;
@@ -640,6 +741,18 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
     let mut bytes = vec![0; size as usize];
     control.read_exact(&mut bytes)?;
     let req: Request = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    #[cfg(feature = "fault-injection")]
+    if !req.forward_fds.is_empty()
+        && req
+            .env
+            .iter()
+            .any(|(key, _)| key == b"STOOP_TEST_FD_RECEIVE_FAIL")
+    {
+        return Err(io::Error::other(
+            "injected inherited descriptor receive failure",
+        ));
+    }
+    install_forwarded_descriptors(control, &req.forward_fds)?;
     let devices = setup(&req)?;
     if req.fuse {
         use std::os::fd::AsRawFd;

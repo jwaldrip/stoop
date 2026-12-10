@@ -1351,6 +1351,18 @@ mod tests {
     }
 
     #[test]
+    fn silent_mount_check_times_out_with_a_live_owner() {
+        let (control, _owner) = UnixStream::pair().unwrap();
+        let (release, blocked) = mpsc::channel::<()>();
+        let outcome = run_watched(&control, Some(Duration::from_millis(25)), move |_| {
+            let _ = blocked.recv();
+        })
+        .unwrap();
+        assert!(matches!(outcome, Watched::TimedOut));
+        release.send(()).unwrap();
+    }
+
+    #[test]
     fn a_root_that_cannot_be_opened_stops_the_launch() {
         let missing = PathBuf::from(format!("/stoop-probe-test-{}", std::process::id()));
         let error = probe(std::slice::from_ref(&missing)).unwrap_err();

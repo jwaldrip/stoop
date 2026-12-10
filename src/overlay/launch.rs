@@ -200,6 +200,55 @@ pub(crate) fn inherited_descriptors() -> io::Result<Vec<i32>> {
     Ok(inherited)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct StartupDescriptor {
+    pub(crate) target: i32,
+    pub(crate) source: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct StartupDescriptors {
+    pub(crate) count: usize,
+    pub(crate) entries: Vec<StartupDescriptor>,
+}
+
+/// Snapshot caller-owned descriptors before stoop opens any of its own. The
+/// duplicates preserve the open file descriptions and remain close-on-exec.
+#[cfg(target_os = "linux")]
+pub(crate) fn startup_descriptors() -> io::Result<&'static StartupDescriptors> {
+    use std::os::fd::FromRawFd;
+    static SNAPSHOT: std::sync::LazyLock<Result<StartupDescriptors, String>> =
+        std::sync::LazyLock::new(|| {
+            let fds = inherited_descriptors()
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .filter(|fd| *fd > 2)
+                .collect::<Vec<_>>();
+            let count = fds.len();
+            let mut entries = Vec::new();
+            if count <= 1024 {
+                for target in fds {
+                    let source = unsafe { libc::fcntl(target, libc::F_DUPFD_CLOEXEC, 3) };
+                    if source < 0 {
+                        return Err(format!(
+                            "cannot snapshot descriptor {target}: {}",
+                            io::Error::last_os_error()
+                        ));
+                    }
+                    entries.push(StartupDescriptor {
+                        target,
+                        source: unsafe { std::os::fd::OwnedFd::from_raw_fd(source) },
+                    });
+                }
+            }
+            Ok(StartupDescriptors { count, entries })
+        });
+    match &*SNAPSHOT {
+        Ok(snapshot) => Ok(snapshot),
+        Err(message) => Err(io::Error::other(message.clone())),
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::inherited_descriptors;
