@@ -27,22 +27,21 @@ if (-not (Test-Path -LiteralPath $env:STOOP_ACCEPTANCE_ROOT -PathType Container)
 
 $uses = @(net.exe use)
 if ($LASTEXITCODE -ne 0) { throw 'net use failed inside the view' }
+$remotePattern = '\\\\((?:127\.0\.0\.1|(?:0{1,4}-){7}0{0,3}1\.ipv6-literal\.net))\\ovnfs(?:\s|$)'
 $mapping = @($uses | Where-Object {
-    $_ -match [regex]::Escape($driveRoot.Substring(0, 2)) -and
-    $_ -match '\\\\(127\.[0-9]+\.[0-9]+\.[0-9]+)\\ovnfs(?:\s|$)'
+    $_ -match [regex]::Escape($driveRoot.Substring(0, 2)) -and $_ -match $remotePattern
 })
 if ($mapping.Count -ne 1) { throw "Expected one mapped checkout share, got: $($uses -join ' | ')" }
-$mapping[0] -match '\\\\(127\.[0-9]+\.[0-9]+\.[0-9]+)\\ovnfs' | Out-Null
-$address = $Matches[1]
-$listeners = @([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners() |
-    Where-Object { $_.Address.ToString() -eq $address })
-if ($listeners.Count -ne 1) { throw "Expected one listener on $address, got $($listeners.Count)" }
-if ($env:STOOP_ACCEPTANCE_LEGACY -eq '1') {
-    if ($address -ne '127.0.0.1' -or $listeners[0].Port -ne 445) { throw "Wrong legacy SMB endpoint: $($listeners[0])" }
-} elseif ($address -ne '127.0.0.1' -or $listeners[0].Port -eq 445) {
-    throw "Wrong per-run SMB endpoint: $($listeners[0])"
+$mapping[0] -match $remotePattern | Out-Null
+$server = $Matches[1]
+$address = if ($server -eq '127.0.0.1') { '127.0.0.1' } else { '::1' }
+$launcher = (Get-CimInstance Win32_Process -Filter "ProcessId = $PID").ParentProcessId
+$listeners = @(Get-NetTCPConnection -OwningProcess $launcher -State Listen -ErrorAction SilentlyContinue |
+    Where-Object { $_.LocalAddress -eq $address })
+if ($listeners.Count -ne 1 -or $listeners[0].LocalPort -eq 445) {
+    throw "Wrong per-run SMB endpoint for $server, launcher ${launcher}: $listeners"
 }
-Write-Output "Observed SMB endpoint $($listeners[0])"
+Write-Output "Observed SMB server $server on $($listeners[0].LocalAddress):$($listeners[0].LocalPort)"
 
 if ([IO.File]::ReadAllText('..\first.txt') -ne 'first source') { throw 'First source mismatch' }
 if ([IO.File]::ReadAllText('second.txt') -ne 'second source') { throw 'Second source mismatch' }
@@ -69,7 +68,6 @@ foreach ($arg in @('run', '--observer', 'overlay', '--root', $checkout, '--store
     $start.ArgumentList.Add($arg)
 }
 $start.Environment['STOOP_ACCEPTANCE_ROOT'] = $checkout
-$start.Environment['STOOP_ACCEPTANCE_LEGACY'] = if ($env:RUNNER_LABEL -eq 'windows-2022') { '1' } else { '0' }
 $start.Environment['STOOP_SHIMS'] = 'off'
 $start.Environment['STOOP_DEBUG'] = '1'
 $start.Environment['STOOP_SMB_TRACE'] = '1'
@@ -117,7 +115,7 @@ foreach ($suffix in @('.stoop-overlay-marker', '.stoop-overlay-backup')) {
 }
 $netAfter = @(net.exe use)
 if ($LASTEXITCODE -ne 0) { throw 'net use failed after launch' }
-$remaining = @($netAfter | Where-Object { $_ -match '\\\\127\.[0-9]+\.[0-9]+\.[0-9]+\\ovnfs(?:\s|$)' })
+$remaining = @($netAfter | Where-Object { $_ -match '\\\\(?:127\.0\.0\.1|(?:0{1,4}-){7}0{0,3}1\.ipv6-literal\.net)\\ovnfs(?:\s|$)' })
 if ($remaining.Count -ne 0) { throw "Overlay drive mapping survived: $remaining" }
 Write-Host "Original checkout intact: $checkout"
 Write-Host "Recorded source inputs: $($inputs -join ', ')"

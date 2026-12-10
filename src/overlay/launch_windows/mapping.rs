@@ -234,6 +234,36 @@ pub(super) fn connect(drive: &OsStr, remote: &OsStr, port: u16, password: &str) 
     result(unsafe { WNetAddConnection4W(0, &resource, auth.0, auth_len, 4, options, options_len) })
 }
 
+/// Attempt a clean disconnect only when the drive still names this launch's share.
+pub(super) fn disconnect_clean(drive: &OsStr, expected_remote: &OsStr) -> io::Result<()> {
+    let name = wide(drive)?;
+    let mut size = 512;
+    let mut remote = vec![0u16; size as usize];
+    let mut status = unsafe { WNetGetConnectionW(name.as_ptr(), remote.as_mut_ptr(), &mut size) };
+    if status == 234 {
+        remote.resize(size as usize, 0);
+        status = unsafe { WNetGetConnectionW(name.as_ptr(), remote.as_mut_ptr(), &mut size) };
+    }
+    result(status)?;
+    let end = remote
+        .iter()
+        .position(|&ch| ch == 0)
+        .unwrap_or(remote.len());
+    let found = std::ffi::OsString::from_wide(&remote[..end]);
+    if !found
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&expected_remote.to_string_lossy())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "drive belongs to another mapping",
+        ));
+    }
+    let status = unsafe { WNetCancelConnection2W(name.as_ptr(), 0, 0) };
+    debug_mapping(drive, &name, "WNetCancelConnection clean", status);
+    result(status)
+}
+
 /// Disconnect only if the drive still points to this run's share.
 pub(super) fn disconnect(drive: &OsStr, expected_remote: &OsStr) -> io::Result<()> {
     let name = wide(drive)?;
