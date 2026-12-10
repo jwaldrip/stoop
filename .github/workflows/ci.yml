@@ -222,3 +222,31 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  s3t_diagnose:
+    name: S3-T diagnostic
+    if: github.event_name == 'pull_request' && github.head_ref == 'feat/s3t-tests-under-overlay'
+    runs-on: ubuntu-24.04
+    env:
+      STOOP_OBSERVER: overlay
+      STOOP_OVERLAY_TIERS: nfs-sudo
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y nfs-common
+      - name: Run stale warning alone
+        run: cargo test --locked --test ledger_e2e stale_stat_warning_neutralizes_workflow_commands_in_the_path -- --test-threads=1 --nocapture
+      - name: Identify the Git source case
+        run: |
+          perl -0pi -e 's@(let \(changed, oid\) = seeded_run\(name, entries, \|_\| \{\}, &changed_script\);)@$1\n        eprintln!("S3T_CASE={name} WRITE={script} INPUTS={}", changed["inputs"]);@ or die "case marker not inserted"' tests/record_e2e.rs
+          set +e
+          cargo test --locked --test record_e2e changes_to_git_sources_drop_every_blob_id_in_the_run -- --nocapture 2>&1 | tee "$RUNNER_TEMP/s3t-git-source.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          test "$status" -ne 0
+          grep -F 'S3T_CASE=' "$RUNNER_TEMP/s3t-git-source.log"
+      - name: Isolate runner file commands and run ledger target
+        run: |
+          perl -0pi -e 's/result\.env\("STOOP_REPORT", "off"\);/result.env("STOOP_REPORT", "off").env_remove("GITHUB_OUTPUT").env_remove("GITHUB_ENV").env_remove("GITHUB_PATH").env_remove("GITHUB_STATE").env_remove("GITHUB_STEP_SUMMARY");/ or die "fixture isolation not inserted"' tests/support/mod.rs
+          cargo test --locked --test ledger_e2e -- --nocapture
