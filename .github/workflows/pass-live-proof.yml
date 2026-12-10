@@ -7,6 +7,10 @@ on:
     workflows: [Collector]
     types: [completed]
 
+concurrency:
+  group: stoop-pass-live-proof
+  cancel-in-progress: false
+
 permissions: {}
 
 env:
@@ -26,10 +30,10 @@ jobs:
       sha: ${{ steps.admit.outputs.sha }}
       mode: ${{ steps.admit.outputs.mode }}
     steps:
-      # A static main ref is trusted; no triggering ref is checked out here.
+      # The workflow's own trusted revision supplies the admission script.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Verify the upstream deployment

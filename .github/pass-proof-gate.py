@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Admit only a completed main-branch Collector deployment for the pass proof."""
+"""Admit only a complete, current main-branch Collector deployment."""
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 REPOSITORY = "jwaldrip/stoop"
 REPOSITORY_ID = "1461965814"
@@ -14,61 +15,128 @@ SHA = re.compile(r"^[0-9a-f]{40}$")
 MODE = re.compile(r"^\S+Z Passes unauthenticated route: HTTP (410|401) \(enabled=(false|true)\)\r?$", re.MULTILINE)
 
 
+class EvidenceError(Exception):
+    pass
+
+
 def candidate(event, repository, repository_id, owner_id):
+    if not isinstance(event, dict) or not isinstance(event.get("workflow_run"), dict):
+        raise EvidenceError("malformed workflow event")
     if repository != REPOSITORY or repository_id != REPOSITORY_ID or owner_id != OWNER_ID:
         return None, "unexpected repository identity"
-    run = event.get("workflow_run") if isinstance(event, dict) else None
-    if not isinstance(run, dict):
-        return None, "missing upstream workflow run"
+    run = event["workflow_run"]
+    if run.get("event") != "push" or run.get("head_branch") != "main" or run.get("conclusion") != "success":
+        return None, "upstream is not a successful push to this repository's main branch"
     head_repo = run.get("head_repository")
-    if (run.get("event") != "push" or run.get("head_branch") != "main"
-            or not isinstance(head_repo, dict) or head_repo.get("full_name") != repository
-            or run.get("conclusion") != "success"):
+    if not isinstance(head_repo, dict) or not isinstance(head_repo.get("full_name"), str):
+        raise EvidenceError("malformed upstream repository")
+    if head_repo["full_name"] != repository:
         return None, "upstream is not a successful push to this repository's main branch"
     run_id, attempt, sha = run.get("id"), run.get("run_attempt"), run.get("head_sha")
     if (type(run_id) is not int or run_id <= 0 or type(attempt) is not int or attempt <= 0
             or not isinstance(sha, str) or not SHA.fullmatch(sha)):
-        return None, "invalid upstream run identity"
+        raise EvidenceError("malformed upstream run identity")
     return (run_id, attempt, sha), None
 
 
 def deployment(jobs):
     selected = {}
     for name in ("release / deploy", "release / proof"):
-        matching = [job for job in jobs if job.get("name") == name]
-        if len(matching) != 1 or matching[0].get("status") != "completed" or matching[0].get("conclusion") != "success":
+        matching = [job for job in jobs if isinstance(job, dict) and job.get("name") == name]
+        if len(matching) > 1:
+            raise EvidenceError("ambiguous upstream deploy jobs")
+        if not matching or matching[0].get("status") != "completed" or matching[0].get("conclusion") != "success":
             return None, "upstream deploy and proof jobs did not both succeed"
         selected[name] = matching[0]
     job_id = selected["release / deploy"].get("id")
     if type(job_id) is not int or job_id <= 0:
-        return None, "invalid deploy job identity"
+        raise EvidenceError("malformed deploy job identity")
     return job_id, None
 
 
 def mode_from_log(log):
-    matches = MODE.findall(log)
+    # Job logs can contain terminal escapes. They stay in memory and are never printed.
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", log.decode("utf-8"))
+    matches = MODE.findall(text)
     if len(matches) != 1:
-        return None
-    return {("410", "false"): "off", ("401", "true"): "on"}.get(matches[0])
+        raise EvidenceError("deploy log did not contain exactly one pass-service mode")
+    mode = {("410", "false"): "off", ("401", "true"): "on"}.get(matches[0])
+    if mode is None:
+        raise EvidenceError("deploy log contained an inconsistent pass-service mode")
+    return mode
 
 
-def api(path):
-    result = subprocess.run(["gh", "api", path], check=True, capture_output=True, text=True)
-    return result.stdout
+def api(path, *, paginate=False, log=False):
+    args = ["gh", "api"]
+    if paginate:
+        args += ["--paginate", "--slurp"]
+    if log:
+        args.append("--allow-escape-sequences")
+    args.append(path)
+    for attempt in range(3):
+        try:
+            return subprocess.run(args, check=True, capture_output=True, timeout=20).stdout
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if attempt == 2:
+                raise EvidenceError("cannot read upstream Actions evidence") from error
+            time.sleep(0.25 * (attempt + 1))
+    raise EvidenceError("cannot read upstream Actions evidence")
 
 
 def jobs_for_attempt(run_id, attempt):
+    pages = json.loads(api(f"repos/{REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100", paginate=True))
+    if not isinstance(pages, list) or not pages:
+        raise EvidenceError("malformed upstream jobs pages")
+    total = None
     jobs = []
-    page = 1
-    while True:
-        result = json.loads(api(f"repos/{REPOSITORY}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page={page}"))
-        batch = result.get("jobs")
-        if not isinstance(batch, list):
-            raise ValueError("invalid upstream job response")
-        jobs.extend(batch)
-        if len(batch) < 100:
-            return jobs
-        page += 1
+    for page in pages:
+        if not isinstance(page, dict) or type(page.get("total_count")) is not int or not isinstance(page.get("jobs"), list):
+            raise EvidenceError("malformed upstream jobs page")
+        if total is None:
+            total = page["total_count"]
+        if page["total_count"] != total:
+            raise EvidenceError("inconsistent upstream jobs count")
+        jobs.extend(page["jobs"])
+    if (len(jobs) != total or any(not isinstance(job, dict) or type(job.get("id")) is not int for job in jobs)
+            or len({job["id"] for job in jobs}) != len(jobs)):
+        raise EvidenceError("incomplete upstream jobs list")
+    return jobs
+
+
+def current_attempt(run_id):
+    run = json.loads(api(f"repos/{REPOSITORY}/actions/runs/{run_id}"))
+    attempt = run.get("run_attempt") if isinstance(run, dict) else None
+    if type(attempt) is not int or attempt <= 0:
+        raise EvidenceError("malformed current Collector attempt")
+    return attempt
+
+
+def on_main(sha):
+    remote = subprocess.run(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"], capture_output=True, timeout=20)
+    if remote.returncode == 2:
+        return False
+    if remote.returncode != 0:
+        raise EvidenceError("cannot read the main branch")
+    fetched = subprocess.run(["git", "fetch", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/pass-proof-main"], capture_output=True, timeout=20)
+    if fetched.returncode != 0:
+        raise EvidenceError("cannot fetch the main branch")
+    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", sha, "refs/remotes/origin/pass-proof-main"], capture_output=True, timeout=20)
+    if ancestry.returncode not in (0, 1):
+        raise EvidenceError("cannot verify main ancestry")
+    return ancestry.returncode == 0
+
+
+def evidence(read):
+    for attempt in range(3):
+        try:
+            return read()
+        except (EvidenceError, OSError, ValueError, UnicodeError, subprocess.TimeoutExpired) as error:
+            if attempt == 2:
+                if isinstance(error, EvidenceError):
+                    raise
+                raise EvidenceError("cannot read or parse deployment evidence") from error
+            time.sleep(0.25 * (attempt + 1))
+    raise EvidenceError("cannot read deployment evidence")
 
 
 def output(deploy, reason, sha=None, mode=None):
@@ -81,33 +149,38 @@ def output(deploy, reason, sha=None, mode=None):
 
 
 def main():
-    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    identity, reason = candidate(event, os.environ.get("GITHUB_REPOSITORY"),
-                                 os.environ.get("GITHUB_REPOSITORY_ID"), os.environ.get("GITHUB_REPOSITORY_OWNER_ID"))
-    if reason:
-        output(False, reason)
-        return
-    run_id, attempt, sha = identity
-    job_id, reason = deployment(jobs_for_attempt(run_id, attempt))
-    if reason:
-        output(False, reason)
-        return
-    ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", sha, "HEAD"], check=False)
-    if ancestry.returncode == 1:
-        output(False, "upstream commit is not an ancestor of main")
-        return
-    if ancestry.returncode != 0:
-        raise RuntimeError("could not verify main ancestry")
-    mode = mode_from_log(api(f"repos/{REPOSITORY}/actions/jobs/{job_id}/logs"))
-    if mode is None:
-        output(False, "deploy did not record a pass-service mode")
-        return
-    output(True, "successful Collector deploy and proof on main", sha, mode)
+    try:
+        event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+        identity, reason = candidate(event, os.environ.get("GITHUB_REPOSITORY"),
+                                     os.environ.get("GITHUB_REPOSITORY_ID"), os.environ.get("GITHUB_REPOSITORY_OWNER_ID"))
+        if reason:
+            output(False, reason)
+            return 0
+        run_id, attempt, sha = identity
+        source = f"Collector run {run_id}, attempt {attempt}, commit {sha}"
+        latest = evidence(lambda: current_attempt(run_id))
+        if attempt < latest:
+            output(False, f"{source} superseded by attempt {latest}")
+            return 0
+        if attempt != latest:
+            raise EvidenceError("event attempt exceeds the current Collector attempt")
+        job_id, reason = evidence(lambda: deployment(jobs_for_attempt(run_id, attempt)))
+        if reason:
+            output(False, f"{source}: {reason}")
+            return 0
+        if not evidence(lambda: on_main(sha)):
+            output(False, f"{source}: commit is not on refs/heads/main")
+            return 0
+        mode = evidence(lambda: mode_from_log(api(f"repos/{REPOSITORY}/actions/jobs/{job_id}/logs", log=True)))
+        output(True, source, sha, mode)
+        return 0
+    except Exception as error:
+        reason = str(error) if isinstance(error, EvidenceError) else "cannot read or parse deployment evidence"
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+            print(f"Proof blocked: {reason}", file=summary)
+        print(f"Proof blocked: {reason}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
-        print(f"Cannot verify the upstream deployment: {type(error).__name__}", file=sys.stderr)
-        sys.exit(1)
+    sys.exit(main())
