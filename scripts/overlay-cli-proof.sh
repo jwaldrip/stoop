@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# CLI proof for `stoop run --observer overlay` on Linux (CI). Usage: overlay-cli-proof.sh <stoop-binary>
+# CLI proof on Linux (CI). Usage: overlay-cli-proof.sh <stoop-binary> <tier>
 # Asserts: record, skip, a changed recorded input reruns and records, an unread change still skips,
 # SIGKILL of stoop leaves no mount and no helper behind, and no 127.0.0.1 NFS mount is left in mountinfo.
 set -u
+if [ "$#" -ne 2 ]; then
+  echo "usage: $0 <stoop-binary> <tier>" >&2
+  exit 2
+fi
 BIN="$1"
+TIER="$2"
+export STOOP_OVERLAY_TIERS="$TIER" STOOP_DEBUG=1
 T="$(mktemp -d "${RUNNER_TEMP:-/tmp}/overlay-cli.XXXXXX")"
 W="$T/work"
 mkdir -p "$W"
@@ -15,6 +21,17 @@ fail=0
 check() { # check <label> <command output file> <expected substring>
   if grep -qF "$3" "$2"; then echo "PASS $1"; else echo "FAIL $1 (expected: $3)"; cat "$2"; fail=1; fi
 }
+check_tier() { # check_tier <label> <command output file>
+  local label="$1" out="$2" frontend=fuse
+  if [ "$STOOP_OVERLAY_TIERS" = nfs-sudo ]; then frontend=nfs; fi
+  if grep -qxF "stoop: overlay frontend=$frontend tier=$STOOP_OVERLAY_TIERS" "$out"; then
+    echo "PASS $label started $STOOP_OVERLAY_TIERS"
+  else
+    echo "FAIL requested tier $STOOP_OVERLAY_TIERS did not start ($label)"
+    cat "$out"
+    fail=1
+  fi
+}
 mounts_left() { grep -c "127.0.0.1" /proc/self/mountinfo || true; }
 run() { # run <label> <expected> -- stoop args...
   local label="$1" expect="$2"; shift 2
@@ -24,6 +41,7 @@ run() { # run <label> <expected> -- stoop args...
   echo "--- $label exit=$rc"
   if [ "$rc" -ne 0 ]; then echo "FAIL $label exit $rc"; cat "$out"; fail=1; fi
   check "$label" "$out" "$expect"
+  if ! grep -qF "stoop: skip " "$out"; then check_tier "$label" "$out"; fi
   if [ "$(mounts_left)" -ne 0 ]; then echo "FAIL $label: 127.0.0.1 mount left"; fail=1; fi
 }
 
@@ -32,15 +50,18 @@ run_command() { # run_command <label> <expected> <root> <store> <key> <command>.
   local out="$T/$label.out"
   (cd "$root" && env -i PATH="$PATH" HOME="$T/home" XDG_CONFIG_HOME="$T/config" \
     GITHUB_OUTPUT="$GITHUB_OUTPUT" STOOP_STORE="$store" STOOP_DEBUG=1 \
+    STOOP_OVERLAY_TIERS="$STOOP_OVERLAY_TIERS" \
     "$BIN" run --root "$root" --observer overlay --key "$key" -- "$@") > "$out" 2>&1
   local rc=$?
   echo "--- $label exit=$rc"
   if [ "$rc" -ne 0 ]; then echo "FAIL $label exit $rc"; cat "$out"; fail=1; fi
   check "$label" "$out" "$expect"
+  if ! grep -qF "stoop: skip " "$out"; then check_tier "$label" "$out"; fi
   if [ "$(mounts_left)" -ne 0 ]; then echo "FAIL $label: 127.0.0.1 mount left"; fail=1; fi
 }
 
 run record "recorded" 
+if [ "$fail" -ne 0 ]; then exit "$fail"; fi
 run skip "skip ci"
 printf 'input-version-two-is-longer\n' > "$W/in"; sleep 2
 run rerun-and-record "recorded"

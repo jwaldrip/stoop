@@ -62,7 +62,7 @@ jobs:
           printf '#!/usr/bin/env bash\nexport STOOP_OVERLAY_TIERS=%q STOOP_DEBUG=1\nexec %q "$@"\n' \
             "$STOOP_OVERLAY_TIERS" "$PWD/target/debug/stoop" > "$wrapper"
           chmod +x "$wrapper"
-          RUNNER_TEMP="$probe_dir" bash scripts/overlay-cli-proof.sh "$wrapper"
+          RUNNER_TEMP="$probe_dir" bash scripts/overlay-cli-proof.sh "$wrapper" "$STOOP_OVERLAY_TIERS"
       - name: Print observed tier and stored provenance
         if: ${{ !cancelled() }}
         shell: bash
