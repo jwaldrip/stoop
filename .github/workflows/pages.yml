@@ -47,6 +47,46 @@ jobs:
         with:
           path: site/_site
 
+  capture-docs:
+    name: capture overlay documentation examples
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f693a77c5b2bc4c4520ffb1932c488b89ed220b7
+      - name: Install FUSE
+        run: sudo apt-get update && sudo apt-get install -y fuse3
+      - name: Build the integration binary
+        run: cargo build --locked --bin stoop
+      - name: Capture real overlay output
+        shell: bash
+        env:
+          STOOP_OVERLAY_TIERS: fuse-sudo
+          STOOP_REPORT: 'off'
+        run: |
+          set -euo pipefail
+          bin="$GITHUB_WORKSPACE/target/debug/stoop"
+          mkdir "$RUNNER_TEMP/stoop-doc-capture"
+          cd "$RUNNER_TEMP/stoop-doc-capture"
+          git init -q
+          printf 'hello overlay\n' > sample.txt
+          git add sample.txt
+          echo 'CAPTURE-BEGIN'
+          echo '$ stoop run --key demo -- cat sample.txt'
+          "$bin" run --key demo -- cat sample.txt
+          echo '$ stoop run --key demo -- cat sample.txt'
+          "$bin" run --key demo -- cat sample.txt
+          echo '$ stoop ls'
+          "$bin" ls
+          echo '$ printf "changed\n" > sample.txt'
+          printf 'changed\n' > sample.txt
+          echo '$ stoop explain --key demo -- cat sample.txt'
+          rc=0
+          "$bin" explain --key demo -- cat sample.txt || rc=$?
+          test "$rc" -eq 1
+          echo 'CAPTURE-END'
+
   deploy:
     name: deploy
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
