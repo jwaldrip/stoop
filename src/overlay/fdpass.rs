@@ -10,6 +10,8 @@ pub(crate) fn send_fd(socket: &UnixStream, fd: RawFd) -> io::Result<()> {
     send_fd_with_marker(socket, fd, b'F')
 }
 
+// glibc and musl expose different integer types for ancillary lengths.
+#[allow(clippy::unnecessary_cast)]
 fn send_fd_with_marker(socket: &UnixStream, fd: RawFd, marker: u8) -> io::Result<()> {
     let mut byte = [marker];
     let mut iov = libc::iovec {
@@ -22,12 +24,12 @@ fn send_fd_with_marker(socket: &UnixStream, fd: RawFd, marker: u8) -> io::Result
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) } as usize;
+    msg.msg_controllen = unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) } as _;
     unsafe {
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
         (*cmsg).cmsg_level = libc::SOL_SOCKET;
         (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as usize;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as _;
         std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), fd);
     }
     loop {
@@ -58,6 +60,7 @@ pub(crate) fn receive_fusermount_fd(socket: &UnixStream) -> io::Result<OwnedFd> 
     receive_fd_with_marker(socket, 0)
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn receive_fd_with_marker(socket: &UnixStream, marker: u8) -> io::Result<OwnedFd> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
@@ -69,7 +72,7 @@ fn receive_fd_with_marker(socket: &UnixStream, marker: u8) -> io::Result<OwnedFd
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = mem::size_of_val(&control);
+    msg.msg_controllen = mem::size_of_val(&control) as _;
     let received = loop {
         let result = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
         if result >= 0 {
@@ -87,7 +90,7 @@ fn receive_fd_with_marker(socket: &UnixStream, marker: u8) -> io::Result<OwnedFd
         while !cmsg.is_null() {
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
                 let header = libc::CMSG_LEN(0) as usize;
-                let length = (*cmsg).cmsg_len.saturating_sub(header);
+                let length = ((*cmsg).cmsg_len as usize).saturating_sub(header);
                 valid &= length.is_multiple_of(mem::size_of::<RawFd>());
                 for index in 0..length / mem::size_of::<RawFd>() {
                     let raw =
