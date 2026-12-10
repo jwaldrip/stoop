@@ -39,6 +39,7 @@ impl Work {
             .env("STOOP_LEARN_VOLATILE", "0")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        support::preserve_observer(&mut command);
         command
     }
 
@@ -97,7 +98,7 @@ fn assert_options_miss(output: &Output) {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn network_option_changes_in_both_directions() {
+fn network_option_follows_observer_in_both_directions() {
     for (first, second) in [
         (&["--allow-network"][..], &[][..]),
         (&[][..], &["--allow-network"][..]),
@@ -105,7 +106,11 @@ fn network_option_changes_in_both_directions() {
         let work = Work::new("network");
         assert_recorded(&work.run(first));
         assert_skip(&work.run(first));
-        assert_options_miss(&work.run(second));
+        if support::observer() == support::Observer::Overlay {
+            assert_skip(&work.run(second));
+        } else {
+            assert_options_miss(&work.run(second));
+        }
         assert_skip(&work.run(second));
     }
 }
@@ -139,7 +144,7 @@ fn ignore_option_changes_and_equivalent_sets_match() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn legacy_options_missing_in_proof_always_miss() {
+fn legacy_options_missing_follow_observer_contract() {
     for field in ["allow_network", "ignore"] {
         let work = Work::new("old");
         assert_recorded(&work.run(&[]));
@@ -148,7 +153,11 @@ fn legacy_options_missing_in_proof_always_miss() {
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         proof["proofs"][0].as_object_mut().unwrap().remove(field);
         fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
-        assert_options_miss(&work.run(&[]));
+        if field == "allow_network" && support::observer() == support::Observer::Overlay {
+            assert_skip(&work.run(&[]));
+        } else {
+            assert_options_miss(&work.run(&[]));
+        }
         assert_skip(&work.run(&[]));
     }
 }

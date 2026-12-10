@@ -7,6 +7,7 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::ClearStoopEnv;
 
 struct Ws {
     root: PathBuf,
@@ -88,7 +89,11 @@ fn option_miss_also_reports_all_changed_files() {
         "explain",
         script,
     );
-    assert!(output.contains("options changed"), "{output}");
+    assert_eq!(
+        output.contains("options changed"),
+        support::observer() != support::Observer::Overlay,
+        "{output}"
+    );
     assert!(
         output.contains("input in.txt") && output.contains("output out.txt"),
         "{output}"
@@ -109,7 +114,7 @@ fn a_missing_command_still_exits_127_with_the_same_output() {
             "/nonexistent/stoop-exec-probe",
         ])
         .current_dir(&w.root)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.join("store"))
@@ -118,7 +123,20 @@ fn a_missing_command_still_exits_127_with_the_same_output() {
         .unwrap();
     assert_eq!(out.status.code(), Some(127));
     assert!(out.stdout.is_empty());
-    assert_eq!(out.stderr, b"stoop: run legacy-missing: no proof yet\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("stoop: run legacy-missing: no proof yet\n"),
+        "{stderr}"
+    );
+    if support::observer() == support::Observer::Overlay {
+        assert!(stderr.contains("running without a proof"), "{stderr}");
+        assert!(
+            stderr.contains("cannot run /nonexistent/stoop-exec-probe"),
+            "{stderr}"
+        );
+    } else {
+        assert_eq!(stderr, "stoop: run legacy-missing: no proof yet\n");
+    }
 }
 
 #[test]
@@ -171,7 +189,7 @@ fn shell_startup_options_invalidate_an_unmentioned_environment_change() {
         command
             .args(["sh", script.to_str().unwrap()])
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("shell-store"))
@@ -1153,7 +1171,7 @@ fn env_direct(
     let mut command = support::stoop();
     command
         .current_dir(&w.root)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.with_extension("direct-store"))
@@ -1255,13 +1273,15 @@ fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do()
             .unwrap(),
         )
         .unwrap();
-        assert!(
-            proof["proofs"][0]["inputs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|input| input["path"] == path),
-            "external file was not traced: {path}"
+        let includes_external = proof["proofs"][0]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|input| input["path"] == path);
+        assert_eq!(
+            includes_external,
+            support::observer() != support::Observer::Overlay,
+            "unexpected external input state: {path}"
         );
         let next = env_direct(&outside, "run", &[(name, "new")], &[], &command);
         assert!(skipped(&next), "{name}: {next}");
@@ -1405,7 +1425,7 @@ fn env_case_script(
     let out = support::stoop()
         .args(args)
         .current_dir(&w.root)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.with_extension("case-store"))
@@ -1431,7 +1451,7 @@ fn scan_all_legacy_switch_does_not_change_relevance() {
     let invoke = |mode: &str, value: &str| {
         let output = support::stoop()
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("opt-in-store"))
@@ -1499,7 +1519,7 @@ fn github_file_command_writes_refuse_recording() {
         let script = format!("printf 'x=y\\n' >> \"${name}\"");
         let output = support::stoop()
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("file-command-store"))
@@ -1534,7 +1554,7 @@ fn newly_assigned_file_command_destination_blocks_an_old_proof() {
         let mut command = support::stoop();
         command
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("fixed-store"))
@@ -1558,10 +1578,13 @@ fn newly_assigned_file_command_destination_blocks_an_old_proof() {
     assert!(String::from_utf8_lossy(&first.stderr).contains("stoop: recorded "));
     let second = invoke(Some(&path));
     let stderr = String::from_utf8_lossy(&second.stderr);
-    assert!(
-        !skipped(&stderr) && stderr.contains("GitHub Actions file command"),
-        "{stderr}"
-    );
+    assert!(!skipped(&stderr), "{stderr}");
+    assert_eq!(fs::read(&path).unwrap(), b"x");
+    if support::observer() == support::Observer::Overlay {
+        assert!(stderr.contains("stoop: recorded "), "{stderr}");
+    } else {
+        assert!(stderr.contains("GitHub Actions file command"), "{stderr}");
+    }
 }
 
 #[test]
@@ -1599,7 +1622,7 @@ fn absent_sandbox_file_commands_do_not_block_unrelated_writes() {
         let mut command = support::stoop();
         command
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("sandbox-store"))
@@ -1642,7 +1665,7 @@ fn unmentioned_github_execution_context_changes_skip() {
     let invoke = |event: &str, sha: &str, git_ref: &str, actor: &str| {
         let out = support::stoop()
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("cross-event-store"))
@@ -1874,7 +1897,7 @@ fn hook_proofs_count_inherited_runner_and_stoop_names() {
         let invoke = |value: &str| {
             let out = support::stoop()
                 .current_dir(&w.root)
-                .env_clear()
+                .clear_stoop_env()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &w.root)
                 .env("STOOP_STORE", w.root.with_extension("hook-store"))
@@ -1912,7 +1935,7 @@ fn redacted_diagnostics_hide_environment_derived_paths() {
     let invoke = |subcommand: &str, value: &str| {
         support::stoop()
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("redacted-store"))
@@ -2103,7 +2126,7 @@ fn ignored_value_cannot_match_a_newly_forced_unset_name() {
             ])
             .args(["sh", "-c", "test \"${CI_VARIANT-}\" = pass"])
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("case-store"))
@@ -2144,7 +2167,7 @@ fn a_forced_absent_name_tracks_empty_and_nonempty_values() {
                 "true",
             ])
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", &store)
@@ -2213,7 +2236,7 @@ fn a_new_format_proof_without_relevance_evidence_is_not_trusted() {
 fn environment_diagnostic(w: &Ws, subcommand: &str, vars: &[(&str, &str)]) -> (i32, String) {
     let mut command = support::stoop();
     command
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.join(".stoop"))

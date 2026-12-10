@@ -135,9 +135,7 @@ impl ShimFixture {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &self.root);
-            if let Some(observer) = std::env::var_os("STOOP_OBSERVER") {
-                command.env("STOOP_OBSERVER", observer);
-            }
+            crate::support::preserve_observer(&mut command);
             #[cfg(target_os = "macos")]
             command.env("STOOP_MACOS_TRACE", "dtrace");
         }

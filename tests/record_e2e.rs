@@ -3,6 +3,7 @@
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::ClearStoopEnv;
 
 use serde_json::Value;
 use std::fs;
@@ -517,7 +518,7 @@ fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
     let out = support::stoop()
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", path)
         .env("HOME", store.join("home"))
         .env("XDG_CONFIG_HOME", store.join("xdg"))
@@ -605,7 +606,7 @@ fn inherited_git_environment_declines_unless_it_is_harmless() {
         let store = w.store();
         let mut command = support::stoop();
         command
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", store.join("home"))
             .env("XDG_CONFIG_HOME", store.join("xdg"))

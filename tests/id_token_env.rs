@@ -1,5 +1,6 @@
 #![cfg(unix)]
 mod support;
+use support::ClearStoopEnv;
 
 use std::ffi::OsString;
 use std::fs;
@@ -30,7 +31,7 @@ impl Fixture {
         let mut cmd = support::stoop();
         cmd.args(args)
             .current_dir(&self.0)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", &self.0)
             .env("TMPDIR", &self.0)

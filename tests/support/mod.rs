@@ -67,6 +67,27 @@ pub fn stoop() -> Command {
     result
 }
 
+/// Preserve the selected observer when a fixture clears unrelated environment.
+pub fn preserve_observer(command: &mut Command) {
+    for name in ["STOOP_OBSERVER", "STOOP_OVERLAY_TIERS"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+}
+
+pub trait ClearStoopEnv {
+    fn clear_stoop_env(&mut self) -> &mut Self;
+}
+
+impl ClearStoopEnv for Command {
+    fn clear_stoop_env(&mut self) -> &mut Self {
+        self.env_clear();
+        preserve_observer(self);
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Observer {
     Overlay,

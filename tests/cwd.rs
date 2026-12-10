@@ -51,6 +51,7 @@ fn stoop(cwd: &Path, args: &[&str], store: Option<&Path>) -> Output {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .args(args);
+    support::preserve_observer(&mut cmd);
     if support::tracer_pinned() {
         cmd.env("STOOP_OBSERVER", "ptrace");
     }

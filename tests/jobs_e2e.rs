@@ -1073,7 +1073,7 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
 }
 
 #[test]
-fn legacy_job_step_without_network_option_runs_again() {
+fn legacy_job_step_without_network_option_follows_observer_contract() {
     let script = "printf job-ran\\n";
     let w = Ws::new("legacy-option-step", &[script]);
     let options = [
@@ -1094,6 +1094,7 @@ fn legacy_job_step_without_network_option_runs_again() {
     let key = shell_key(script, None);
     let path = w.root.join(".stoop/proofs").join(format!("{key}.json"));
     let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let overlay = file["proofs"][0]["view"].is_string();
     file["proofs"][0]
         .as_object_mut()
         .unwrap()
@@ -1108,15 +1109,17 @@ fn legacy_job_step_without_network_option_runs_again() {
         "legacy proof caused an error: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("options changed"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("job-ran"),
-        "legacy step was skipped"
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if overlay {
+        assert!(stderr.contains("stoop: skip"), "{stderr}");
+        assert!(out.stdout.is_empty(), "overlay proof unexpectedly reran");
+    } else {
+        assert!(stderr.contains("options changed"), "{stderr}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("job-ran"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]

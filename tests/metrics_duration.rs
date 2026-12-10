@@ -34,13 +34,16 @@ impl Workspace {
     }
 
     fn cli(&self, args: &[&str]) -> Output {
-        support::stoop()
+        let mut command = support::stoop();
+        command
             .current_dir(&self.0)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .args(args)
-            .output()
-            .unwrap()
+            .env("PATH", "/usr/bin:/bin");
+        support::preserve_observer(&mut command);
+        if support::tracer_pinned() {
+            command.env("STOOP_OBSERVER", "ptrace");
+        }
+        command.args(args).output().unwrap()
     }
 
     fn proof_file(&self, key: &str) -> PathBuf {
@@ -143,6 +146,7 @@ fn traced_recording_is_timed_and_the_skip_and_listing_show_it() {
 ))]
 #[test]
 fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
+    let _tracer = support::pin_tracer();
     let workspace = Workspace::new();
     let path = workspace.proof_file("manual");
     fs::create_dir_all(path.parent().unwrap()).unwrap();

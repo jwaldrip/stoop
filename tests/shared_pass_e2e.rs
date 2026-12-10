@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::ClearStoopEnv;
 #[allow(dead_code)]
 #[path = "../src/pass.rs"]
 mod wire;
@@ -480,6 +481,10 @@ fn command(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
         ])
         .args(opts)
         .args(["--", "sh", "-c", script]);
+    support::preserve_observer(&mut command);
+    if support::tracer_pinned() {
+        command.env("STOOP_OBSERVER", "ptrace");
+    }
     command
 }
 
@@ -499,6 +504,10 @@ fn shell_command(root: &Path, relay: &Path, script: &Path, job: &str, matrix: &s
         .current_dir(root)
         .arg("sh")
         .arg(script);
+    support::preserve_observer(&mut command);
+    if support::tracer_pinned() {
+        command.env("STOOP_OBSERVER", "ptrace");
+    }
     command
 }
 fn output(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Output {
@@ -852,7 +861,7 @@ fn unauthenticated_preflight_prepares_argv_and_reports_untraced() {
         let status = root.join("status.jsonl");
         let mut launcher = support::command("/bin/sh");
         launcher
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/tmp")
             .env("STOOP_REPORT", "off")
@@ -1255,6 +1264,7 @@ fn local_only_and_failed_upload_have_distinct_queue_counts() {
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn socket_absence_stays_local_but_retains_local_skip() {
+    let _tracer = support::pin_tracer();
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
     let root = workspace(&temp.0, "socket-absence");

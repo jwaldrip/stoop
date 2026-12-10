@@ -3,6 +3,7 @@
 
 mod common;
 mod support;
+use support::ClearStoopEnv;
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -44,7 +45,7 @@ impl Workspace {
 
     fn command(&self, action: &str, opts: &[&str], script: &str) -> Command {
         let mut command = support::stoop();
-        command.env_clear();
+        command.clear_stoop_env();
         common::clear_env(&mut command);
         command
             .env("PATH", "/usr/bin:/bin")

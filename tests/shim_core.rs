@@ -105,6 +105,7 @@ fn enabling_runtime_hooks_requires_a_hooked_proof() {
 #[cfg(unix)]
 #[test]
 fn enabling_a_hook_preserves_changed_input_witnesses() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("runtime-enable-stale-input");
     fixture.write(
@@ -238,6 +239,7 @@ fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
 #[cfg(unix)]
 #[test]
 fn hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let emitter = emitter();
     let fixture = ShimFixture::new("hook-generated-git");

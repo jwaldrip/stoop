@@ -1,4 +1,6 @@
 mod support;
+#[cfg(target_os = "linux")]
+use support::ClearStoopEnv;
 
 #[cfg(unix)]
 use serde_json::{json, Value};
@@ -258,7 +260,7 @@ fn ledger_records_real_record_skip_shadow_and_shadow_failure() {
     fs::write(root.join("input"), "first").unwrap();
     let command = |shadow: bool, check: bool, control: &str| {
         let mut cmd = support::stoop();
-        cmd.env_clear()
+        cmd.clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
             .env("GITHUB_ACTIONS", "true")
@@ -322,7 +324,7 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
     fs::write(root.join(".stoopignore"), ".git\n").unwrap();
     let command = |stale: &str, caller_value: &str, check: bool| {
         let mut cmd = support::stoop();
-        cmd.env_clear()
+        cmd.clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
             .env("GITHUB_ACTIONS", "true")
@@ -494,7 +496,7 @@ fn appended_git_slot_tracks_supplied_value(case: SlotCase) {
     };
     let command = |with_count: bool, check: bool| {
         let mut cmd = support::stoop();
-        cmd.env_clear()
+        cmd.clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
             .env("GITHUB_ACTIONS", "true")
@@ -647,7 +649,7 @@ fn a_changed_package_filename_produces_input_reason_code() {
     fs::write(root.join("package.json"), "first").unwrap();
     let command = |check: bool| {
         let mut cmd = support::stoop();
-        cmd.env_clear()
+        cmd.clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
             .env("GITHUB_ACTIONS", "true")

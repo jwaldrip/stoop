@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod support;
+use support::ClearStoopEnv;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -52,7 +55,7 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
         command
-            .env_clear()
+            .clear_stoop_env()
             .env(
                 "PATH",
                 std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),

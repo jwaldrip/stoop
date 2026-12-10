@@ -24,6 +24,17 @@ tests/e2e.rs::userfaultfd_device_open_is_not_recorded  Z1
 tests/e2e.rs::userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor  Z1
 tests/e2e.rs::userfaultfd_syscall_is_denied  Z1
 tests/e2e.rs::using_the_network_is_never_recorded  Z1
+tests/metrics_duration.rs::handwritten_legacy_proof_skips_without_a_duration_suffix  Z1
+tests/provenance.rs::a_different_architecture_cannot_use_the_proof  Z1
+tests/provenance.rs::a_different_os_cannot_use_the_proof  Z1
+tests/provenance.rs::a_different_tracer_or_version_cannot_use_the_proof  Z1
+tests/provenance.rs::legacy_proof_without_network_option_is_cold  Z1
+tests/provenance.rs::legacy_proofs_without_provenance_are_cold  Z1
+tests/provenance.rs::matching_platform_still_uses_a_proof  Z1
+tests/provenance.rs::no_tracer_explains_that_it_would_run  Z1
+tests/provenance.rs::no_tracer_runs_once_even_with_a_matching_proof  Z1
+tests/provenance.rs::version_14_unix_peer_proofs_are_cold  Z1
+tests/provenance.rs::version_eight_store_is_cold_to_a_version_nine_reader  Z1
 tests/record_e2e.rs::accesses_through_deleted_directory_fd_refuse_recording  Z1
 tests/record_e2e.rs::anonymous_tmpfile_linked_through_proc_fd_refuses_recording  Z1
 tests/record_e2e.rs::connect_allow_network_still_records_a_live_connection  Z1
@@ -48,6 +59,8 @@ tests/record_e2e.rs::socket_proof_carries_option_identity_and_a_pre_option_copy_
 tests/record_e2e.rs::socket_proof_from_another_checkout_cannot_skip  Z1
 tests/record_e2e.rs::tracer_conservatively_invalidates_oid_for_directory_and_link_attempts  Z1
 tests/record_e2e.rs::unresolved_numeric_process_alias_refuses_recording  Z1
+tests/shared_pass_e2e.rs::socket_absence_stays_local_but_retains_local_skip  Z1
+tests/shim_core.rs::enabling_a_hook_preserves_changed_input_witnesses  Z2  tracer
 tests/shim_core.rs::enabling_runtime_hooks_requires_a_hooked_proof  Z2  tracer
 tests/shim_core.rs::enumeration_respects_ignored_and_included_names  Z2  tracer
 tests/shim_core.rs::explicitly_mentioned_stoop_shim_controls_count  Z2  tracer
@@ -62,6 +75,7 @@ tests/shim_core.rs::fake_selected_without_runtime_records_and_skips  Z2  tracer
 tests/shim_core.rs::fake_start_beacon_precedes_unwritable_events_refusal  Z2  tracer
 tests/shim_core.rs::forced_fake_recordings_keep_their_identity_and_refuse_scratch_destruction  Z2  tracer
 tests/shim_core.rs::hook_enumeration_blocks_older_unhooked_proofs_and_binds_runner_names  Z2  tracer
+tests/shim_core.rs::hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it  Z2  tracer
 tests/shim_core.rs::ignored_hook_name_must_be_bound_when_it_becomes_included  Z2  tracer
 tests/shim_core.rs::in_flight_writable_hook_descriptor_refuses_recording  Z2  tracer
 tests/shim_core.rs::linux_anonymous_file_linked_into_the_hook_install_refuses_recording  Z2  tracer
@@ -84,3 +98,4 @@ tests/shim_node.rs::node_read_recorded_and_esm_exports  Z2  tracer
 tests/shim_node.rs::node_spec_end_to_end_steps_one_to_three  Z2  tracer
 tests/shim_python.rs::python_ctypes_bypass_is_covered_by_the_tracer  Z2  tracer
 tests/shim_python.rs::python_read_recorded_and_dynamic_environment_is_additive  Z2  tracer
+tests/tracer_errors.rs::wait_failure_after_exec_never_runs_the_command_twice  Z1

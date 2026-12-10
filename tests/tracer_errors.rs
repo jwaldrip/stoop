@@ -8,6 +8,7 @@ use std::process::Command;
 
 #[test]
 fn wait_failure_after_exec_never_runs_the_command_twice() {
+    let _tracer = support::pin_tracer();
     let root = std::env::temp_dir().join(format!("stoop-wait-failure-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
@@ -79,7 +80,9 @@ pid_t waitpid(pid_t pid, int *status, int options) {
             .env("LD_PRELOAD", &library)
             .env("STOOP_TEST_WAIT_MARKER", &marker)
             .env("STOOP_TEST_INJECTION_LOG", &injected)
-            .args(["run", "--root", ".", "--", "sh", "-c", script]);
+            .arg("run");
+        support::add_tracer(&mut command, support::tracer_pinned());
+        command.args(["--root", ".", "--", "sh", "-c", script]);
         if persistent {
             command.env("STOOP_TEST_WAIT_PERSIST", "1");
         }
