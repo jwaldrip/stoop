@@ -210,6 +210,19 @@ def render(result):
             cells = [workload, f"{mode} / {run.get('tier') or '-'}", proof, inner.get("tier") or "none",
                      inner.get("untraced", "not measured"), "; ".join(inner.get("reasons", [])) or "-", access, changed]
             lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+    renames = result.get("observations", {}).get("rename-cases", [])
+    if renames:
+        lines.extend(["", "### Rename observations (not a gate)", "",
+                      "| Case | Observer | Recorded | Input paths and ids | Result 1 | Run 2 | Result 2 | Tracer-only paths | Reason |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"])
+        for item in renames:
+            inputs = "; ".join(f"{entry['path']} = {entry['id']}" for entry in item.get("inputs", [])) or "-"
+            only = "; ".join(f"{entry['path']} = {entry['id']}" for entry in item.get("tracer_only", [])) or "-"
+            reason = item.get("error") or item.get("proof_error") or "; ".join(item.get("reason", [])) or "-"
+            cells = [item.get("case"), item.get("observer"), item.get("recorded", "not measured"), inputs,
+                     json.dumps(item.get("result1")), item.get("run2", "not measured"),
+                     json.dumps(item.get("result2")), only, reason]
+            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     boundary = result.get("observations", {}).get("tool-boundary", [])
     if boundary:
         lines.extend(["", "### Tool directory changes", "",

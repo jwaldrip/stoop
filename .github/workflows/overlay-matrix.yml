@@ -63,7 +63,7 @@ jobs:
           MATRIX_EXTRA_B: ${{ inputs.linux_extra_b }}
         run: python3 scripts/matrix/selection.py
   matrix_hang_tests:
-    name: Matrix hang capture tests
+    name: Matrix driver tests
     runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@v4
@@ -72,7 +72,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/matrix -p 'test_hang.py'
+      - run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts/matrix python3 -m unittest test_hang test_rename_cases
   build_linux_x86:
     name: Release binary (ubuntu-24.04)
     runs-on: ${{ matrix.target.runner }}

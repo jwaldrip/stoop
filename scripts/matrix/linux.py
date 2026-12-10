@@ -20,6 +20,7 @@ import time
 
 import dominance
 import fixtures
+import rename_cases
 from gate import TIER_TRACERS
 
 
@@ -584,6 +585,7 @@ def main():
         run_corpus(binary, seed, evidence, results, env, args.repeats, tiers, workloads)
         if args.runner in {"ubuntu-24.04", "ubuntu-24.04-arm"} and not args.no_supplemental:
             tool_boundary(binary, evidence, results, env)
+            results["observations"]["rename-cases"] = rename_cases.observe(binary, evidence, env, execute, proof_at)
         if not args.no_supplemental:
             startup(binary, evidence, results, env, tiers)
             network_observation(binary, evidence, results, env)
