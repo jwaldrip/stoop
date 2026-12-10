@@ -103,6 +103,26 @@ def render(result):
         lines.extend(["", "### Startup measurement notes", ""])
         for mode, reason in startup_failures:
             lines.append(f"- {_cell(mode)}: not measured: {_cell(reason)}")
+    sandbox = result.get("observations", {}).get("ci-sandbox", [])
+    if sandbox:
+        lines.extend(["", "### CI sandbox", "",
+                      "| Phase | Workload | Ptrace | Overlay | Tier | Overlay reason | Dominance violations |",
+                      "| --- | --- | --- | --- | --- | --- | --- |"])
+        for phase in sandbox:
+            for row in phase.get("rows", []):
+                def state(item):
+                    if item.get("error"):
+                        return "not measured: " + item["error"]
+                    return (f"proof={bool(item.get('proof'))}; ran={item.get('command_ran')}; "
+                            f"exit={item.get('record_exit')}; skipped={item.get('skipped')}")
+                trace, overlay = row.get("ptrace", {}), row.get("overlay", {})
+                cells = [phase.get("phase", "unknown"), row.get("workload", "unknown"),
+                         state(trace), state(overlay), overlay.get("tier") or "not measured",
+                         "; ".join(overlay.get("reason", [])) or "-",
+                         row.get("dominance_violations", "not measured")]
+                lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+            for failure in phase.get("failures", []):
+                lines.append(f"- {_cell(phase.get('phase', 'unknown'))}: {_cell(failure)}")
     observations = result.get("observations", {}).get("net-loopback", [])
     if observations:
         lines.extend(["", "### Net loopback", "",

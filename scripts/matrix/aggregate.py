@@ -60,7 +60,7 @@ def _load(path):
 
 
 def combine(artifacts, expected, jobs):
-    groups, startups, reuses = {}, {}, {}
+    groups, startups, reuses, sandboxes = {}, {}, {}, {}
     for path in sorted(artifacts.glob("*/results.json")):
         data = _load(path)
         runner = data.get("runner")
@@ -78,6 +78,12 @@ def combine(artifacts, expected, jobs):
         data = _load(path)
         runner = data.get("runner")
         reuses.setdefault(runner, []).extend(data.get("checks", {}).get("reuse", []))
+    for path in sorted(artifacts.glob("*/sandbox.json")):
+        data = _load(path)
+        runner = data.get("runner")
+        if runner in sandboxes:
+            raise ValueError(f"duplicate sandbox result for {runner}")
+        sandboxes[runner] = (path, data)
     combined = []
     for runner in expected:
         if runner not in groups:
@@ -157,6 +163,20 @@ def combine(artifacts, expected, jobs):
                 item = copy.deepcopy(data)
                 item["proof_artifact"] = artifact.parent.name
                 result["startup"][mode] = item
+        if runner in sandboxes:
+            artifact, sandbox = sandboxes[runner]
+            result["observations"]["ci-sandbox"] = sandbox.get("phases", [])
+            for phase in sandbox.get("phases", []):
+                result["failures"].extend(phase.get("failures", []))
+                for check in phase.get("dominance", []):
+                    item = copy.deepcopy(check)
+                    item["proof_artifact"] = artifact.parent.name
+                    for key in ("trace_proof", "overlay_proof"):
+                        if item.get(key):
+                            item[key] = f"{phase['phase']}/evidence/{item[key]}"
+                    result["checks"]["dominance"].append(item)
+        elif runner in {"ubuntu-24.04", "ubuntu-24.04-arm"}:
+            result["failures"].append("CI sandbox: not run, no result artifact")
         result["not_measured_workloads"] = sorted(set(fixtures.WORKLOADS) - result["measurements"].keys())
         combined.append(result)
     return combined

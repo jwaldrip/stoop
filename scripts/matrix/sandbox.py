@@ -25,7 +25,7 @@ def phase(binary, seed, work, runner, name):
     env = linux.environment(binary)
     env["CARGO_TARGET_DIR"] = os.environ["MATRIX_CARGO_TARGET"]
     for workload in fixtures.WORKLOADS:
-        root = work / "work" / workload
+        root = (work / "work" / workload).resolve()
         row = {"phase": name, "workload": workload}
         results["rows"].append(row)
         proofs = {}

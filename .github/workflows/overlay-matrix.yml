@@ -1374,9 +1374,66 @@ jobs:
       matrix:
         target: ${{ fromJSON(needs.select.outputs.reuse_windows) }}
     steps: *matrix_reuse_read_steps
+  sandbox_linux_x86:
+    name: CI sandbox (${{ matrix.target.runner }})
+    needs: [select, build_linux_x86]
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_x86.result == 'success' }}
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      matrix:
+        target:
+          - {runner: ubuntu-24.04, artifact: matrix-bin-linux-x86_64, binary: stoop}
+    steps: &matrix_sandbox_steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.target.artifact }}
+          path: ${{ runner.temp }}/matrix-bin
+      - name: Prepare corpus dependencies
+        shell: bash
+        run: |
+          chmod +x "$RUNNER_TEMP/matrix-bin/stoop"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/matrix-sandbox-target" >> "$GITHUB_ENV"
+          python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt
+      - name: Warm Cargo dependencies
+        run: cargo build --locked --release --bin stoop
+      - name: Measure stock and lifted sandbox
+        shell: bash
+        env:
+          MATRIX_RUNNER: ${{ matrix.target.runner }}
+        run: bash scripts/matrix/sandbox.sh "$RUNNER_TEMP/matrix-bin/stoop" "$MATRIX_RUNNER"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: matrix-sandbox-${{ matrix.target.runner }}
+          path: |
+            ${{ runner.temp }}/matrix-sandbox/sandbox.json
+            ${{ runner.temp }}/matrix-sandbox/stock/evidence/
+            ${{ runner.temp }}/matrix-sandbox/lifted/evidence/
+          if-no-files-found: error
+          overwrite: true
+  sandbox_linux_arm:
+    name: CI sandbox (${{ matrix.target.runner }})
+    needs: [select, build_linux_arm]
+    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_arm.result == 'success' }}
+    runs-on: ${{ matrix.target.runner }}
+    strategy:
+      matrix:
+        target:
+          - {runner: ubuntu-24.04-arm, artifact: matrix-bin-linux-arm64, binary: stoop}
+    steps: *matrix_sandbox_steps
   summary:
     name: Matrix report and correctness gate
-    needs: [select, linux_x86, linux_arm, slim, portable_mac_arm, portable_mac_x86, portable_windows, startup_mac_arm, startup_mac_x86, startup_windows, reuse_read_linux_x86, reuse_read_linux_arm, reuse_read_mac_arm, reuse_read_windows]
+    needs: [select, linux_x86, linux_arm, slim, portable_mac_arm, portable_mac_x86, portable_windows, startup_mac_arm, startup_mac_x86, startup_windows, reuse_read_linux_x86, reuse_read_linux_arm, reuse_read_mac_arm, reuse_read_windows, sandbox_linux_x86, sandbox_linux_arm]
     if: ${{ !cancelled() && needs.select.result == 'success' }}
     runs-on: ubuntu-24.04
     steps:
