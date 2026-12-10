@@ -33,8 +33,6 @@ mod proof;
 #[cfg(unix)]
 mod relay;
 mod run;
-#[allow(dead_code)]
-mod shim;
 mod stepkey;
 mod summary;
 mod sync;
@@ -101,7 +99,6 @@ USAGE
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
   stoop relay start|flush|stop                  share passes within this job
   stoop prune --outputs [--grace DUR]            remove unused local outputs
-  stoop prune --shims                           remove installs unused by live runs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
                           keeps unrecognized files and locked keys if still over size
                           uses pinned no-follow directories. A same-user rename of a
@@ -502,7 +499,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         return gha::lint::command(&args);
     }
     if cmd == "prune" && prune_flag_requested(&args, "--shims") {
-        return shim_prune(&args);
+        eprintln!("stoop: prune --shims has been removed");
+        return 2;
     }
     if cmd == "prune" && local_prune_requested(&args) {
         return local_prune(&args);
@@ -1141,33 +1139,6 @@ fn prune_flag_requested(args: &[OsString], requested: &str) -> bool {
         }
     }
     false
-}
-
-fn shim_prune(args: &[OsString]) -> i32 {
-    let mut seen = false;
-    let mut quiet = false;
-    for arg in args {
-        if arg == "--shims" && !seen {
-            seen = true;
-        } else if arg == "--quiet" && !quiet {
-            quiet = true;
-        } else {
-            eprintln!("stoop: prune --shims accepts only --quiet");
-            return 2;
-        }
-    }
-    match shim::session::prune() {
-        Ok(removed) => {
-            if !quiet {
-                println!("stoop: pruned {removed} runtime hook installs");
-            }
-            0
-        }
-        Err(reason) => {
-            eprintln!("stoop: cannot prune runtime hooks: {}", run::safe(&reason));
-            1
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -2012,6 +1983,39 @@ mod workflow_reason_tests {
 #[cfg(test)]
 mod prune_option_tests {
     use super::*;
+
+    #[test]
+    fn removed_shim_prune_exits_two_with_a_notice() {
+        const CHILD: &str = "STOOP_TEST_REMOVED_SHIM_PRUNE";
+        const NOTICE: &str = "stoop: prune --shims has been removed";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let mut args = vec!["prune".into(), "--shims".into()];
+            if mode == "quiet" {
+                args.push("--quiet".into());
+            }
+            assert_eq!(real_main(args, std::time::Instant::now()), 2);
+            return;
+        }
+        let home =
+            std::env::temp_dir().join(format!("stoop-removed-shim-prune-{}", std::process::id()));
+        for mode in ["normal", "quiet"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "prune_option_tests::removed_shim_prune_exits_two_with_a_notice",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("STOOP_SHIM_HOME", &home)
+                .env_remove("STOOP_SHIMS")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{mode}: {stderr}");
+            assert_eq!(stderr.matches(NOTICE).count(), 1, "{mode}: {stderr}");
+        }
+        assert!(!home.exists());
+    }
 
     #[test]
     fn local_is_a_flag_not_an_option_operand() {

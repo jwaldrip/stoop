@@ -1,7 +1,6 @@
 //! Observing what a command reads and writes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,17 +64,6 @@ impl Provenance {
     }
 }
 
-/// Evidence captured while a Unix runtime-hook session is active.
-#[cfg(unix)]
-#[derive(Default)]
-pub(crate) struct ShimActivity {
-    pub destructive_paths: HashSet<PathBuf>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub destructive_inodes: HashSet<(u64, u64)>,
-    pub event_writes: HashMap<OsString, HashSet<(u64, u64)>>,
-    pub uncertain: bool,
-}
-
 /// How a traced command's root process finished.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExitKind {
@@ -95,15 +83,6 @@ pub struct Trace {
     pub touched: HashMap<PathBuf, Touch>,
     /// The process tree opened procfs environ or executed an environment-dump utility.
     pub reads_full_environment: bool,
-    /// Runtime hook evidence for this launch, absent when no hook ran.
-    pub(crate) shim: Option<crate::shim::Evidence>,
-    /// Hooks actually injected into the traced launch, whether or not they emitted events.
-    pub(crate) shim_runtimes: Vec<&'static str>,
-    /// Kernel evidence about changes to the active runtime-hook scratch tree.
-    #[cfg(unix)]
-    pub(crate) shim_activity: Option<ShimActivity>,
-    /// Scratch tree proven safe to omit from persistent write targets.
-    pub(crate) shim_verified_root: Option<PathBuf>,
     /// All named write targets, including ignored and outside paths.
     pub file_command_writes: HashSet<PathBuf>,
     /// First observations are present only for Linux runs with a recording scope.
@@ -118,8 +97,6 @@ pub struct Trace {
     pub(crate) overlay_view: Option<String>,
     /// Overlay frontend used for provenance, or the platform default when absent.
     pub(crate) overlay_frontend: Option<&'static str>,
-    /// Canonical export roots used to scope runtime-hook evidence.
-    pub(crate) overlay_roots: Vec<PathBuf>,
     /// Paths and inodes that the run may have modified.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub footprint: identity::Footprint,

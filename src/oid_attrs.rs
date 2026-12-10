@@ -1859,7 +1859,7 @@ mod tests {
             }
             _ => {}
         }
-        let _guard = crate::run::LaunchEnvGuard::apply(&[]);
+        let _guard = crate::run::LaunchEnvGuard::apply();
         match case.as_str() {
             "changed-value" => std::env::set_var("GIT_CONFIG_VALUE_0", "true"),
             "changed-position" => std::env::set_var("GIT_CONFIG_KEY_0", "gc.auto"),
@@ -1875,7 +1875,7 @@ mod tests {
             "nested" => {
                 assert!(capture(Path::new(&root)).is_some());
                 {
-                    let _inner = crate::run::LaunchEnvGuard::apply(&[]);
+                    let _inner = crate::run::LaunchEnvGuard::apply();
                     assert!(capture(Path::new(&root)).is_none());
                 }
                 assert!(capture(Path::new(&root)).is_some());

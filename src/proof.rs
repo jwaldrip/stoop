@@ -3,7 +3,7 @@
 use crate::input::Input;
 use crate::trace::Provenance;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -116,7 +116,29 @@ impl Proof {
             encoded_argv: Option<Vec<String>>,
         }
         let shared: SharedProof = serde_json::from_slice(bytes).ok()?;
-        (shared.v == PROOF_VERSION).then_some((shared.proof, shared.encoded_argv))
+        (shared.v == PROOF_VERSION && !shared.proof.has_legacy_runtime_evidence())
+            .then_some((shared.proof, shared.encoded_argv))
+    }
+
+    /// Old runtime-hook observations cannot establish an overlay-only proof.
+    fn has_legacy_runtime_evidence(&self) -> bool {
+        self.env_relevance.as_ref().is_some_and(|relevance| {
+            relevance.runtime_hooks.is_some()
+                || relevance.active_runtime_hooks.is_some()
+                || relevance.hook_floor.is_none()
+                || relevance.hook_enumeration_floor.is_none()
+                || relevance
+                    .hook_floor
+                    .as_ref()
+                    .is_some_and(|names| !names.is_empty())
+                || relevance.hook_enumeration_floor == Some(true)
+                || relevance.hook_floor_legacy
+                || relevance.reasons.values().any(|reason| {
+                    (reason.starts_with("read through the ") && reason.ends_with(" hook"))
+                        || reason == "counted by an earlier runtime hook"
+                        || reason == "enumerated through a runtime hook"
+                })
+        })
     }
 
     /// C1 signature: proof format version, key, and the recorded code path.
@@ -311,7 +333,9 @@ struct ProofFile {
 
 impl ProofFile {
     fn decode(bytes: &[u8]) -> Option<Self> {
-        let file: Self = serde_json::from_slice(bytes).ok()?;
+        let mut file: Self = serde_json::from_slice(bytes).ok()?;
+        file.proofs
+            .retain(|proof| !proof.has_legacy_runtime_evidence());
         (file.v == PROOF_VERSION).then_some(file)
     }
 }
@@ -323,81 +347,18 @@ pub(crate) fn readable_proof_key(bytes: &[u8]) -> Option<String> {
 /// Validate a remote snapshot before either lookup or import uses it.
 fn import_file(key: &str, bytes: &[u8]) -> io::Result<Option<ProofFile>> {
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "not a proof file for this key");
-    let file: ProofFile = serde_json::from_slice(bytes).map_err(|_| bad())?;
+    let mut file: ProofFile = serde_json::from_slice(bytes).map_err(|_| bad())?;
     if file.key != key || file.v > PROOF_VERSION {
         return Err(bad());
     }
+    file.proofs
+        .retain(|proof| !proof.has_legacy_runtime_evidence());
     Ok((file.v == PROOF_VERSION).then_some(file))
-}
-
-/// A legacy proof did not separate hook observations from other reasons.
-/// Carry all its relevant names forward rather than forgetting a dependency.
-pub(crate) fn environment_floor(proofs: &[Proof]) -> BTreeSet<String> {
-    let mut floor = BTreeSet::new();
-    for proof in proofs {
-        if let Some(relevance) = &proof.env_relevance {
-            if let Some(names) = &relevance.hook_floor {
-                floor.extend(names.iter().cloned());
-            } else {
-                floor.extend(relevance.reasons.keys().cloned());
-            }
-        }
-    }
-    floor
-}
-
-/// Whether any candidate for this key carries hook-enumeration evidence.
-pub(crate) fn hook_enumeration_floor(proofs: &[Proof]) -> bool {
-    proofs.iter().any(|proof| {
-        proof.env_relevance.as_ref().is_some_and(|relevance| {
-            relevance.hook_enumeration_floor == Some(true)
-                || (relevance.hook_enumeration_floor.is_none() && relevance.runtime_hooks.is_some())
-        })
-    })
-}
-
-/// Return the first hook required now which was not injected when recording.
-pub(crate) fn missing_hook(
-    recorded: Option<&BTreeSet<String>>,
-    active: &[&'static str],
-) -> Option<&'static str> {
-    active
-        .iter()
-        .copied()
-        .find(|id| recorded.is_none_or(|hooks| !hooks.contains(*id)))
-}
-
-pub(crate) fn missing_runtime_hook(proof: &Proof, active: &[&'static str]) -> Option<&'static str> {
-    missing_hook(
-        proof
-            .env_relevance
-            .as_ref()
-            .and_then(|relevance| relevance.active_runtime_hooks.as_ref()),
-        active,
-    )
-}
-
-pub(crate) fn satisfies_environment_floor<'a>(
-    proof: &Proof,
-    floor: impl IntoIterator<Item = &'a String>,
-    enumeration_floor: bool,
-) -> bool {
-    proof.env_relevance.as_ref().is_some_and(|relevance| {
-        relevance.hook_floor.is_some()
-            && !relevance.hook_floor_legacy
-            && relevance.hook_enumeration_floor.is_some()
-            && (!enumeration_floor
-                || (relevance.hook_enumeration_floor == Some(true) && relevance.full_environment))
-            && floor
-                .into_iter()
-                .all(|name| relevance.reasons.contains_key(name))
-    })
 }
 
 fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
     let mut added = 0;
     let mut enriched = false;
-    let imported_enumeration_floor = hook_enumeration_floor(&file.proofs);
     for proof in file.proofs {
         if let Some(old) = proofs.iter_mut().find(|old| same_proof(old, &proof)) {
             if old.duration_ms.is_none() && proof.duration_ms.is_some() {
@@ -407,28 +368,6 @@ fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
         } else {
             proofs.push(proof);
             added += 1;
-        }
-    }
-    let floor = environment_floor(proofs);
-    let enumeration_floor = hook_enumeration_floor(proofs) || imported_enumeration_floor;
-    if !floor.is_empty() || enumeration_floor {
-        // Keep both floors even if trimming evicts the proof that first supplied them.
-        for proof in proofs.iter_mut() {
-            let relevance = proof.env_relevance.get_or_insert_with(Default::default);
-            if !floor.is_empty() {
-                if relevance.hook_floor.is_none() {
-                    relevance.hook_floor_legacy = true;
-                }
-                if relevance.hook_floor.as_ref() != Some(&floor) {
-                    relevance.hook_floor = Some(floor.clone());
-                    enriched = true;
-                }
-            }
-            if enumeration_floor && relevance.hook_enumeration_floor != Some(true) {
-                relevance.hook_floor_legacy = true;
-                relevance.hook_enumeration_floor = Some(true);
-                enriched = true;
-            }
         }
     }
     if added > 0 {
@@ -828,34 +767,6 @@ impl Store {
         let marks = self.refusal_marks(key)?;
         after_snapshot();
         let mut proofs = self.load_checked(key)?;
-        let floor = environment_floor(&proofs);
-        let enumeration_floor = hook_enumeration_floor(&proofs);
-        if enumeration_floor
-            && !proof.env_relevance.as_ref().is_some_and(|relevance| {
-                relevance.hook_enumeration_floor == Some(true)
-                    && !relevance.hook_floor_legacy
-                    && relevance.full_environment
-            })
-        {
-            return Err(io::Error::other(
-                "a concurrent proof added hook enumeration; run again to bind it",
-            ));
-        }
-        if !floor.is_empty()
-            && !proof.env_relevance.as_ref().is_some_and(|relevance| {
-                relevance
-                    .hook_floor
-                    .as_ref()
-                    .is_some_and(|names| floor.is_subset(names))
-                    && floor
-                        .iter()
-                        .all(|name| relevance.reasons.contains_key(name))
-            })
-        {
-            return Err(io::Error::other(
-                "a concurrent proof added environment dependencies; run again to bind them",
-            ));
-        }
         proofs.retain(|p| !same_proof(p, &proof));
         proofs.insert(0, proof);
         self.write_proofs(key, proofs)?;
@@ -1155,7 +1066,83 @@ mod tests {
             oid_basis: None,
         }]);
         assert!(ambiguous.shared_index().is_none());
+
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn legacy_runtime_evidence_misses_and_a_fresh_proof_is_stored() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/overlay/legacy-shim-proof.json"
+        ))
+        .unwrap();
+        for evidence in [
+            "runtime_hooks",
+            "active_runtime_hooks",
+            "hook_floor",
+            "hook_enumeration_floor",
+            "hook_floor_legacy",
+            "reason",
+            "missing_floor",
+            "missing_enumeration",
+        ] {
+            let mut file = fixture.clone();
+            let relevance = file["proofs"][0]["env_relevance"].as_object_mut().unwrap();
+            relevance.insert("reasons".into(), serde_json::json!({}));
+            relevance.remove("runtime_hooks");
+            relevance.remove("active_runtime_hooks");
+            relevance.insert("hook_floor".into(), serde_json::json!([]));
+            relevance.insert("hook_enumeration_floor".into(), serde_json::json!(false));
+            match evidence {
+                "runtime_hooks" => {
+                    relevance.insert(evidence.into(), serde_json::json!({"node": 1}));
+                }
+                "active_runtime_hooks" => {
+                    relevance.insert(evidence.into(), serde_json::json!(["node"]));
+                }
+                "hook_floor" => {
+                    relevance.insert(evidence.into(), serde_json::json!(["NODE_OPTIONS"]));
+                }
+                "hook_enumeration_floor" | "hook_floor_legacy" => {
+                    relevance.insert(evidence.into(), serde_json::json!(true));
+                }
+                "reason" => {
+                    relevance.insert(
+                        "reasons".into(),
+                        serde_json::json!({"NODE_OPTIONS": "read through the node hook"}),
+                    );
+                }
+                "missing_floor" => {
+                    relevance.remove("hook_floor");
+                }
+                "missing_enumeration" => {
+                    relevance.remove("hook_enumeration_floor");
+                }
+                _ => unreachable!(),
+            }
+            let bytes = serde_json::to_vec(&file).unwrap();
+            let store = store(&format!("legacy-{evidence}"));
+            let path = store.file("legacy");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            assert!(
+                store.load_checked("legacy").unwrap().is_empty(),
+                "{evidence}: a legacy proof was treated as a candidate"
+            );
+            let mut imported = Vec::new();
+            assert!(!merge_import("legacy", &bytes, &mut imported).unwrap());
+            assert!(imported.is_empty());
+            let shared = serde_json::json!({"v": PROOF_VERSION, "proof": file["proofs"][0]});
+            assert!(Proof::from_shared(&serde_json::to_vec(&shared).unwrap()).is_none());
+
+            let fresh: Proof =
+                serde_json::from_str(include_str!("../tests/fixtures/overlay/golden-proof.json"))
+                    .unwrap();
+            store.save("legacy", fresh.clone()).unwrap();
+            let saved = store.load_checked("legacy").unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].digest(), fresh.digest());
+            fs::remove_dir_all(store.path()).unwrap();
+        }
     }
 
     #[test]
@@ -1179,205 +1166,6 @@ mod tests {
             original.signature("key"),
             original.signature_with_version("key", PROOF_VERSION)
         );
-    }
-
-    fn proof_with_floor(name: &str) -> Proof {
-        let mut proof = proof(name);
-        proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
-            reasons: BTreeMap::from([(name.to_owned(), "read through a hook".into())]),
-            hook_floor: Some(BTreeSet::from([name.to_owned()])),
-            hook_enumeration_floor: Some(false),
-            ..Default::default()
-        });
-        proof
-    }
-    #[test]
-    fn active_hooks_are_proof_specific_and_part_of_identity() {
-        let plain = proof_with_floor("GITHUB_A");
-        let mut hooked = plain.clone();
-        hooked.env_relevance.as_mut().unwrap().active_runtime_hooks =
-            Some(BTreeSet::from(["fake".to_owned()]));
-
-        assert_eq!(missing_runtime_hook(&plain, &[]), None);
-        assert_eq!(missing_runtime_hook(&plain, &["fake"]), Some("fake"));
-        assert_eq!(missing_runtime_hook(&hooked, &[]), None);
-        assert_eq!(missing_runtime_hook(&hooked, &["fake"]), None);
-        assert_eq!(
-            missing_runtime_hook(&hooked, &["fake", "node"]),
-            Some("node")
-        );
-        assert_ne!(plain.digest(), hooked.digest());
-        assert_ne!(plain.core(), hooked.core());
-        assert!(!same_proof(&plain, &hooked));
-
-        let store = store("active-runtime-identity");
-        store.save("k", plain.clone()).unwrap();
-        store.save("k", hooked.clone()).unwrap();
-        store.save("k", hooked.clone()).unwrap();
-        assert_eq!(store.load("k").len(), 2);
-        let mut imported = vec![plain];
-        merge_imported(
-            &mut imported,
-            ProofFile {
-                v: PROOF_VERSION,
-                key: "k".into(),
-                proofs: vec![hooked],
-            },
-        );
-        assert_eq!(imported.len(), 2);
-        assert_eq!(
-            imported
-                .iter()
-                .filter(|proof| missing_runtime_hook(proof, &["fake"]).is_none())
-                .count(),
-            1
-        );
-    }
-
-    #[test]
-    fn runtime_hook_counts_do_not_change_proof_identity() {
-        let mut first = proof_with_floor("GITHUB_A");
-        first.env_relevance.as_mut().unwrap().runtime_hooks =
-            Some(BTreeMap::from([("fake".into(), 1)]));
-        let mut second = first.clone();
-        second.env_relevance.as_mut().unwrap().runtime_hooks =
-            Some(BTreeMap::from([("fake".into(), 42)]));
-        assert_eq!(first.digest(), second.digest());
-        assert!(same_proof(&first, &second));
-        let store = store("hook-count-identity");
-        store.save("k", first).unwrap();
-        store.save("k", second).unwrap();
-        assert_eq!(store.load("k").len(), 1);
-    }
-
-    #[test]
-    fn imported_floor_union_survives_reordering_and_truncation() {
-        let mut proofs = vec![proof_with_floor("GITHUB_A")];
-        let mut remote = Vec::new();
-        for index in 0..MAX_PROOFS {
-            let mut proof = proof_with_floor("GITHUB_B");
-            proof.created = 100 + index as u64;
-            proof.inputs[0].id = format!("f:{index}");
-            remote.push(proof);
-        }
-        merge_imported(
-            &mut proofs,
-            ProofFile {
-                v: PROOF_VERSION,
-                key: "k".into(),
-                proofs: remote,
-            },
-        );
-        let floor = BTreeSet::from(["GITHUB_A".into(), "GITHUB_B".into()]);
-        assert_eq!(proofs.len(), MAX_PROOFS);
-        assert_eq!(environment_floor(&proofs), floor);
-        assert!(proofs
-            .iter()
-            .all(|proof| !satisfies_environment_floor(proof, &floor, false)));
-    }
-
-    #[test]
-    fn concurrent_new_floor_rejects_weaker_save() {
-        let store = store("floor-concurrent");
-        store.save("k", proof_with_floor("GITHUB_A")).unwrap();
-        assert!(store.save("k", proof("weaker")).is_err());
-        assert_eq!(
-            environment_floor(&store.load("k")),
-            BTreeSet::from(["GITHUB_A".into()])
-        );
-    }
-
-    #[test]
-    fn legacy_relevance_requires_refresh_before_it_can_match() {
-        let mut old = proof("legacy");
-        old.env_relevance = Some(crate::env_relevance::EnvRelevance {
-            reasons: BTreeMap::from([("GITHUB_OLD".into(), "read through a hook".into())]),
-            ..Default::default()
-        });
-        let floor = environment_floor(std::slice::from_ref(&old));
-        assert!(floor.contains("GITHUB_OLD"));
-        assert!(!satisfies_environment_floor(&old, &floor, false));
-    }
-
-    #[test]
-    fn imported_enumeration_floor_survives_trimming_without_warming_weaker_proofs() {
-        let mut enumerated = proof_with_floor("GITHUB_A");
-        let relevance = enumerated.env_relevance.as_mut().unwrap();
-        relevance.hook_enumeration_floor = Some(true);
-        relevance.full_environment = true;
-        let mut proofs = vec![enumerated];
-        let mut remote = Vec::new();
-        for index in 0..MAX_PROOFS {
-            let mut weaker = proof_with_floor("GITHUB_A");
-            weaker.created = 100 + index as u64;
-            weaker.inputs[0].id = format!("f:{index}");
-            remote.push(weaker);
-        }
-        merge_imported(
-            &mut proofs,
-            ProofFile {
-                v: PROOF_VERSION,
-                key: "k".into(),
-                proofs: remote,
-            },
-        );
-        assert!(hook_enumeration_floor(&proofs));
-        assert!(proofs.iter().all(|proof| !satisfies_environment_floor(
-            proof,
-            &BTreeSet::from(["GITHUB_A".into()]),
-            true,
-        )));
-    }
-
-    #[test]
-    fn missing_enumeration_marker_is_legacy() {
-        let mut old = proof_with_floor("GITHUB_A");
-        old.env_relevance.as_mut().unwrap().hook_enumeration_floor = None;
-        assert!(!satisfies_environment_floor(
-            &old,
-            &BTreeSet::from(["GITHUB_A".into()]),
-            false,
-        ));
-    }
-
-    #[test]
-    fn enumeration_floor_rejects_weaker_concurrent_save() {
-        let store = store("enumeration-concurrent");
-        let mut enumerated = proof_with_floor("GITHUB_A");
-        let relevance = enumerated.env_relevance.as_mut().unwrap();
-        relevance.hook_enumeration_floor = Some(true);
-        relevance.full_environment = true;
-        store.save("k", enumerated).unwrap();
-        assert!(store.save("k", proof_with_floor("GITHUB_A")).is_err());
-        assert!(hook_enumeration_floor(&store.load("k")));
-    }
-
-    #[test]
-    fn imported_duplicate_legacy_hook_metadata_keeps_enumeration_floor() {
-        let mut original = proof_with_floor("GITHUB_A");
-        original
-            .env_relevance
-            .as_mut()
-            .unwrap()
-            .hook_enumeration_floor = None;
-        let mut legacy_hook = original.clone();
-        legacy_hook.env_relevance.as_mut().unwrap().runtime_hooks =
-            Some(BTreeMap::from([("fake".into(), 1)]));
-        let mut proofs = vec![original];
-        merge_imported(
-            &mut proofs,
-            ProofFile {
-                v: PROOF_VERSION,
-                key: "k".into(),
-                proofs: vec![legacy_hook],
-            },
-        );
-        assert!(hook_enumeration_floor(&proofs));
-        assert!(!satisfies_environment_floor(
-            &proofs[0],
-            &BTreeSet::from(["GITHUB_A".into()]),
-            true,
-        ));
     }
 
     fn legacy_proof() -> Proof {
@@ -2272,7 +2060,11 @@ mod tests {
     fn relevance_evidence_is_part_of_the_proof_identity() {
         let store = store("environment-relevance-identity");
         let mut first = proof("f:1");
-        first.env_relevance = Some(crate::env_relevance::EnvRelevance::default());
+        first.env_relevance = Some(crate::env_relevance::EnvRelevance {
+            hook_floor: Some(Default::default()),
+            hook_enumeration_floor: Some(false),
+            ..Default::default()
+        });
         let mut second = first.clone();
         second
             .env_relevance

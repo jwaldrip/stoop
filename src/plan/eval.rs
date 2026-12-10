@@ -3193,7 +3193,6 @@ mod tests {
             &[],
             "",
             &[],
-            &BTreeMap::new(),
         ));
         f.install(vec![p]);
         let decision = f.decide(BTreeMap::new());

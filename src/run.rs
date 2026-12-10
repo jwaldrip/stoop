@@ -854,7 +854,6 @@ mod env_diagnostics_tests {
             &[],
             &command_mentions(&opts),
             &[],
-            &BTreeMap::new(),
         );
         assert_eq!(relevance.hook_floor, Some(BTreeSet::new()));
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
@@ -872,18 +871,16 @@ mod env_diagnostics_tests {
                     .patterns(),
             );
         }
+        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+        {
+            proof.view = Some(overlay_view(&root, store.path()).unwrap().hash);
+        }
         store.save("k", proof).unwrap();
         let saved = store.load_checked("k").unwrap();
         assert_eq!(
             saved[0].env_relevance.as_ref().unwrap().hook_floor,
             Some(BTreeSet::new())
         );
-        assert!(has_environment_floor(
-            &saved[0],
-            &crate::proof::environment_floor(&saved),
-            false,
-            &opts,
-        ));
         let rel = String::new();
         let scope = None;
         let full_reason = None;
@@ -944,7 +941,6 @@ mod env_diagnostics_tests {
             &["GITHUB_MODE".into()],
             &command_mentions(&opts),
             &[],
-            &BTreeMap::new(),
         );
         let proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": {}, "inputs": [input],
@@ -1150,177 +1146,6 @@ mod env_diagnostics_tests {
             diffs,
             vec![("env `GITHUB_NOISE`".to_owned(), "changed (added)")]
         );
-    }
-
-    #[test]
-    fn newer_hook_dependency_blocks_weaker_proof_in_same_store() {
-        let root = std::env::temp_dir().join(format!("stoop-proof-floor-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let store = Store::new(root.join("store"));
-        let opts = tracer_fixture_opts();
-        let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&opts));
-        let mut old: Proof = serde_json::from_value(serde_json::json!({
-            "created": 1, "argv": [], "env": {}, "inputs": [],
-            "env_relevance": {
-                "reasons": {}, "ignored": ["GITHUB_DYNAMIC"], "complete": true,
-                "mention_hash": mention_hash, "write_targets": [], "hook_floor": [],
-                "hook_enumeration_floor": false
-            }
-        }))
-        .unwrap();
-        let mut newer: Proof = serde_json::from_value(serde_json::json!({
-            "created": 2, "argv": [], "env": {"GITHUB_DYNAMIC": "old"}, "inputs": [],
-            "env_relevance": {
-                "reasons": {"GITHUB_DYNAMIC": "read through a hook"}, "ignored": [],
-                "complete": true, "mention_hash": mention_hash, "write_targets": [],
-                "hook_floor": ["GITHUB_DYNAMIC"], "hook_enumeration_floor": false
-            }
-        }))
-        .unwrap();
-        for proof in [&mut old, &mut newer] {
-            proof.cwd = Some(String::new());
-            proof.provenance = Some(trace::Provenance::overlay());
-            proof.allow_network = Some(false);
-            if crate::overlay::available() {
-                proof.ignore = Some(
-                    crate::ignore::catalog_ignore(&root, &[], &[])
-                        .unwrap()
-                        .patterns(),
-                );
-            }
-        }
-        store.save("k", old).unwrap();
-        store.save("k", newer).unwrap();
-        let proofs = store.load_checked("k").unwrap();
-        assert_eq!(proofs.len(), 2);
-        let rel = String::new();
-        let scope = None;
-        let full_reason = None;
-        let hook = None;
-        let salt = None;
-        let mut cx = RunCx {
-            o: &opts,
-            cwd: &root,
-            root: &root,
-            rel_cwd: &rel,
-            scope: &scope,
-            store: &store,
-            hook: &hook,
-            full_reason: &full_reason,
-            max_age: 0,
-            bypass: false,
-            explain: false,
-            env_now: env(&[("GITHUB_DYNAMIC", "old")]),
-            env_excluded: vec![],
-            env_learned: vec![],
-            salt: &salt,
-            remote: None,
-        };
-        let floor = crate::proof::environment_floor(&proofs);
-        let hit = |cx: &RunCx<'_>| {
-            proofs.iter().find(|proof| {
-                has_environment_floor(proof, &floor, false, cx.o)
-                    && relevant_environment(cx, proof).is_some_and(|env| env.saved == env.current)
-            })
-        };
-        assert_eq!(hit(&cx).unwrap().created, 2);
-        if crate::overlay::available() {
-            assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, Some(0));
-        }
-        cx.env_now = env(&[("GITHUB_DYNAMIC", "changed")]);
-        assert!(
-            hit(&cx).is_none(),
-            "a weaker earlier proof supplied a stale hit"
-        );
-        if crate::overlay::available() {
-            assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, None);
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn hook_enumeration_blocks_fallback_to_a_weaker_full_environment_proof() {
-        let root =
-            std::env::temp_dir().join(format!("stoop-enumeration-floor-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let store = Store::new(root.join("store"));
-        let opts = tracer_fixture_opts();
-        let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&opts));
-        let mut older: Proof = serde_json::from_value(serde_json::json!({
-            "created": now(), "argv": [], "env": {}, "inputs": [],
-            "env_relevance": {
-                "reasons": {}, "ignored": [], "complete": false,
-                "mention_hash": mention_hash, "full_environment": true,
-                "write_targets": [], "hook_floor": [], "hook_enumeration_floor": false
-            }
-        }))
-        .unwrap();
-        let slots: Vec<_> = maintenance_count()
-            .map(maintenance_slot_names)
-            .into_iter()
-            .flatten()
-            .collect();
-        older.env = env_hashes(&slots, None);
-        older.env_relevance = Some(crate::env_relevance::record_all(
-            &slots,
-            &command_mentions(&opts),
-        ));
-        older.cwd = Some(String::new());
-        older.provenance = Some(trace::Provenance::overlay());
-        older.allow_network = Some(false);
-        if crate::overlay::available() {
-            older.ignore = Some(
-                crate::ignore::catalog_ignore(&root, &[], &[])
-                    .unwrap()
-                    .patterns(),
-            );
-        }
-        let mut enumerated = older.clone();
-        enumerated
-            .env_relevance
-            .as_mut()
-            .unwrap()
-            .hook_enumeration_floor = Some(true);
-        store.save("k", older.clone()).unwrap();
-        store.save("k", enumerated.clone()).unwrap();
-        let proofs = store.load_checked("k").unwrap();
-        let rel = String::new();
-        let scope = None;
-        let full_reason = None;
-        let hook = None;
-        let salt = None;
-        let cx = RunCx {
-            o: &opts,
-            cwd: &root,
-            root: &root,
-            rel_cwd: &rel,
-            scope: &scope,
-            store: &store,
-            hook: &hook,
-            full_reason: &full_reason,
-            max_age: 0,
-            bypass: false,
-            explain: false,
-            env_now: env(&[("GITHUB_NEW", "value")]),
-            env_excluded: vec![],
-            env_learned: vec![],
-            salt: &salt,
-            remote: None,
-        };
-        let old_env = relevant_environment(&cx, &older).unwrap();
-        assert_eq!(
-            old_env.saved, old_env.current,
-            "main's no-hook decision changes"
-        );
-        let enum_env = relevant_environment(&cx, &enumerated).unwrap();
-        assert!(enum_env.current.contains_key("GITHUB_NEW"));
-        let floor = crate::proof::environment_floor(&proofs);
-        assert!(crate::proof::hook_enumeration_floor(&proofs));
-        assert!(!has_environment_floor(&older, &floor, true, &opts));
-        if crate::overlay::available() {
-            assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, None);
-        }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1673,74 +1498,21 @@ mod env_diagnostics_tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    fn only_verified_scratch_write_targets_are_omitted() {
-        let root =
-            std::env::temp_dir().join(format!("stoop-scratch-witness-{}", std::process::id()));
-        let scratch = root.join("shim/run");
-        let event = scratch.join("l1/1.ndjson");
-        let sibling = root.join("shim/run-other/file");
-        let escaped = scratch.join("../outside");
-        let ordinary = root.join("output");
-        let missing = scratch.join("missing");
-        std::fs::create_dir_all(event.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(sibling.parent().unwrap()).unwrap();
-        for path in [&event, &sibling, &escaped, &ordinary] {
-            std::fs::write(path, b"data").unwrap();
-        }
-        let targets = HashSet::from([
-            event.clone(),
-            sibling.clone(),
-            escaped.clone(),
-            ordinary.clone(),
-            missing.clone(),
-        ]);
-        let all = persistent_write_targets(&root, &targets, None);
-        assert_eq!(all.len(), targets.len());
-        let filtered = persistent_write_targets(&root, &targets, Some(&scratch));
-        assert_eq!(filtered.len(), targets.len() - 1);
-        assert!(!filtered.contains(&to_key(&root, &event)));
-        for path in [&sibling, &escaped, &ordinary, &missing] {
-            assert!(filtered.contains(&to_key(&root, path)));
-        }
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn verified_scratch_witness_never_hides_a_symlink_escape() {
-        let root = std::env::temp_dir().join(format!("stoop-scratch-route-{}", std::process::id()));
-        let scratch = root.join("run");
-        let outside = root.join("outside");
-        std::fs::create_dir_all(&scratch).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("output"), b"ordinary").unwrap();
-        std::os::unix::fs::symlink(&outside, scratch.join("escape")).unwrap();
-        let escaped = scratch.join("escape/output");
-        let targets = HashSet::from([escaped.clone()]);
-        let filtered = persistent_write_targets(&root, &targets, Some(&scratch));
-        assert_eq!(
-            filtered,
-            vec![to_key(&root, &escaped)],
-            "a verified scratch root must not hide writes through a symlink to an ordinary path"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn verified_scratch_witness_preserves_external_hardlinks() {
-        let root = std::env::temp_dir().join(format!("stoop-scratch-link-{}", std::process::id()));
-        let scratch = root.join("run");
-        std::fs::create_dir_all(&scratch).unwrap();
-        let outside = root.join("ordinary");
-        let alias = scratch.join("event");
-        std::fs::write(&outside, b"ordinary").unwrap();
-        std::fs::hard_link(&outside, &alias).unwrap();
-        let targets = HashSet::from([alias.clone()]);
-        let filtered = persistent_write_targets(&root, &targets, Some(&scratch));
-        assert_eq!(filtered, vec![to_key(&root, &alias)]);
-        std::fs::remove_dir_all(root).unwrap();
+    fn all_named_write_targets_are_retained() {
+        let root = std::env::temp_dir().join("stoop-write-targets");
+        let paths = [
+            root.join("ordinary"),
+            root.join("scratch/event"),
+            root.join("scratch/../outside"),
+            root.join("missing"),
+        ];
+        let targets = paths.iter().cloned().collect();
+        let expected = {
+            let mut names: Vec<_> = paths.iter().map(|path| to_key(&root, path)).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(persistent_write_targets(&root, &targets), expected);
     }
 
     #[test]
@@ -2042,7 +1814,7 @@ pub(crate) fn guarded_maintenance_env_is_clean() -> bool {
 pub(crate) struct LaunchEnvGuard(Vec<(OsString, Option<OsString>)>, bool);
 
 impl LaunchEnvGuard {
-    pub(crate) fn apply(_edits: &[()]) -> Self {
+    pub(crate) fn apply() -> Self {
         let fresh =
             !std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_CONFIG_"));
         let mut previous = Vec::new();
@@ -3951,49 +3723,8 @@ fn file_command_targets_match_with(
     }
 }
 
-fn persistent_write_targets(
-    root: &Path,
-    targets: &HashSet<PathBuf>,
-    scratch: Option<&Path>,
-) -> Vec<String> {
-    let scratch = scratch
-        .filter(|path| {
-            path.is_absolute()
-                && !path
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
-        })
-        .and_then(|path| {
-            std::fs::canonicalize(path)
-                .ok()
-                .map(|physical| (path, physical))
-        });
-    #[cfg(unix)]
-    let single_link_file = |path: &Path| {
-        use std::os::unix::fs::MetadataExt;
-        std::fs::symlink_metadata(path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
-    };
-    #[cfg(not(unix))]
-    let single_link_file = |_: &Path| false;
-    let mut keys: Vec<_> = targets
-        .iter()
-        .filter(|path| {
-            !scratch.as_ref().is_some_and(|(root, physical)| {
-                path.strip_prefix(root).ok().is_some_and(|relative| {
-                    !relative.as_os_str().is_empty()
-                        && relative
-                            .components()
-                            .all(|part| matches!(part, std::path::Component::Normal(_)))
-                        && single_link_file(path)
-                        && std::fs::canonicalize(path).is_ok_and(|resolved| {
-                            resolved != *physical && resolved.starts_with(physical)
-                        })
-                })
-            })
-        })
-        .map(|path| to_key(root, path))
-        .collect();
+fn persistent_write_targets(root: &Path, targets: &HashSet<PathBuf>) -> Vec<String> {
+    let mut keys: Vec<_> = targets.iter().map(|path| to_key(root, path)).collect();
     keys.sort();
     keys
 }
@@ -4223,19 +3954,6 @@ fn env_is_included(opts: &Opts, name: &str) -> bool {
         || opts.env.iter().any(|forced| forced == name)
 }
 
-fn has_environment_floor(
-    proof: &Proof,
-    floor: &BTreeSet<String>,
-    enumeration_floor: bool,
-    opts: &Opts,
-) -> bool {
-    crate::proof::satisfies_environment_floor(
-        proof,
-        floor.iter().filter(|name| env_is_included(opts, name)),
-        enumeration_floor,
-    )
-}
-
 fn exclusions_match(
     proof: &Proof,
     excluded_now: &BTreeSet<&String>,
@@ -4437,7 +4155,6 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
 /// Runs only the deadline-bound part on a worker. Output restore plans stay on
 /// this thread, so an abandoned worker never holds the outputs-store lock.
 fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
-    let runtime_hooks: Vec<&'static str> = Vec::new();
     #[cfg(unix)]
     let (preflight, preflight_started) = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
@@ -4487,7 +4204,6 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
         let key_owned = key.to_string();
         let ignored = rejected.clone();
         let prior_vetoes = vetoed.clone();
-        let runtime_hooks = runtime_hooks.clone();
         if std::thread::Builder::new()
             .spawn(move || {
                 let remote =
@@ -4519,7 +4235,6 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
                         restore: &ignored,
                         vetoes: &prior_vetoes,
                     },
-                    &runtime_hooks,
                 );
                 let _ = send.send(result);
             })
@@ -4989,7 +4704,6 @@ fn lookup_worker(
     deadline: Option<Instant>,
     control: &LookupControl,
     rejections: LookupRejections<'_>,
-    runtime_hooks: &[&'static str],
 ) -> LookupResult {
     let rejected = rejections.restore;
     let prior_vetoes = rejections.vetoes;
@@ -5124,8 +4838,6 @@ fn lookup_worker(
         reason_code = if refused { "other" } else { "no-proof" };
         hit_idx = None;
         pending_restore = None;
-        let floor = crate::proof::environment_floor(&proofs);
-        let enumeration_floor = crate::proof::hook_enumeration_floor(&proofs);
         for (i, p) in proofs.iter().enumerate() {
             if !vetoes.is_empty() && vetoes.contains_key(&p.signature(key)) {
                 continue;
@@ -5134,7 +4846,6 @@ fn lookup_worker(
             let mut candidate = None;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let environment = relevant_environment(cx, p);
-            let missing_runtime_hook = crate::proof::missing_runtime_hook(p, runtime_hooks);
             let observer_match = p
                 .provenance
                 .as_ref()
@@ -5152,19 +4863,6 @@ fn lookup_worker(
             } else if expired {
                 candidate_reason = "expired";
                 vec![("proof".to_string(), "expired")]
-            } else if !has_environment_floor(p, &floor, enumeration_floor, o)
-                || environment.as_ref().is_some_and(|env| {
-                    floor
-                        .iter()
-                        .filter(|name| env_is_included(o, name))
-                        .any(|name| !env.reasons.contains_key(name) || !p.env.contains_key(name))
-                })
-            {
-                candidate_reason = "environment";
-                vec![(
-                    "proof environment relevance".to_string(),
-                    "runtime hook dependency missing",
-                )]
             } else if environment.is_none() {
                 candidate_reason = "environment";
                 vec![(
@@ -5250,7 +4948,6 @@ fn lookup_worker(
                     .map(|m| (format!("input {}", m.path), m.why))
                     .collect();
                 if d.is_empty()
-                    && missing_runtime_hook.is_none()
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
@@ -5279,7 +4976,6 @@ fn lookup_worker(
                     }
                 }
                 if d.is_empty()
-                    && missing_runtime_hook.is_none()
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
@@ -5366,9 +5062,6 @@ fn lookup_worker(
                     }),
                 );
             }
-            if let Some(id) = missing_runtime_hook {
-                diffs.push((format!("runtime hook {id}"), "off when recorded"));
-            }
             if diffs.is_empty() && (!p.probes.is_empty() || !o.probes.is_empty()) {
                 let fresh = probe_now.get_or_insert_with(|| {
                     run_probes_until(&o.probes, cwd, o.quiet, deadline, Some(control))
@@ -5392,15 +5085,6 @@ fn lookup_worker(
                 }
             }
             if explain && !o.quiet {
-                if i == 0 {
-                    if let Some(hooks) = p
-                        .env_relevance
-                        .as_ref()
-                        .and_then(|relevance| relevance.runtime_hooks.as_ref())
-                    {
-                        print_shim_summary(hooks);
-                    }
-                }
                 let different = p.restore.as_ref().filter(|r| r.roots != o.restore);
                 if !diffs.is_empty() || different.is_some() {
                     eprintln!("proof {} ({}):", i + 1, ago(p.created));
@@ -6141,22 +5825,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             let maintenance = maintenance_count();
             let generated = maintenance.map(maintenance_slot_names);
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
-            let mut observed = trace
-                .shim
-                .as_ref()
-                .map_or_else(BTreeMap::new, |evidence| evidence.env.clone());
-            let mut inherited_floor = crate::proof::environment_floor(proofs);
-            let mut inherited_enumeration = crate::proof::hook_enumeration_floor(proofs);
-            if let Ok(latest) = store.load_checked(&key) {
-                inherited_floor.extend(crate::proof::environment_floor(&latest));
-                inherited_enumeration |= crate::proof::hook_enumeration_floor(&latest);
-            }
-            for name in inherited_floor {
-                observed
-                    .entry(name)
-                    .or_insert("counted by an earlier runtime hook");
-            }
-            env_candidates.extend(observed.keys().cloned());
             env_candidates.extend(o.env.iter().cloned());
             env_candidates.extend(
                 generated
@@ -6168,65 +5836,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             env_candidates.sort();
             env_candidates.dedup();
             let mention = command_mentions(o);
-            let enumerated = inherited_enumeration
-                || trace
-                    .shim
-                    .as_ref()
-                    .is_some_and(|evidence| evidence.enumerated.is_some());
-            let mut relevance = if hook.is_some() || trace.reads_full_environment || enumerated {
-                crate::env_relevance::record_full(
-                    root,
-                    &inputs,
-                    &env_candidates,
-                    &mention,
-                    &o.env,
-                    &observed,
-                )
+            let mut relevance = if hook.is_some() || trace.reads_full_environment {
+                crate::env_relevance::record_full(root, &inputs, &env_candidates, &mention, &o.env)
             } else {
-                crate::env_relevance::record(
-                    root,
-                    &inputs,
-                    &env_candidates,
-                    &mention,
-                    &o.env,
-                    &observed,
-                )
+                crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)
             };
-            if enumerated {
-                for name in &env_candidates {
-                    if env_is_included(o, name) {
-                        relevance
-                            .reasons
-                            .entry(name.clone())
-                            .or_insert_with(|| "enumerated through a runtime hook".into());
-                    }
-                }
-                relevance
-                    .ignored
-                    .retain(|name| !relevance.reasons.contains_key(name));
-            }
-            relevance.hook_enumeration_floor = Some(enumerated);
-            relevance.runtime_hooks = trace.shim.as_ref().and_then(|evidence| {
-                (!evidence.hellos.is_empty()).then(|| {
-                    evidence
-                        .hellos
-                        .iter()
-                        .map(|(name, count)| ((*name).to_owned(), *count))
-                        .collect()
-                })
-            });
-            relevance.active_runtime_hooks = (!trace.shim_runtimes.is_empty()).then(|| {
-                trace
-                    .shim_runtimes
-                    .iter()
-                    .map(|id| (*id).to_owned())
-                    .collect()
-            });
-            relevance.write_targets = Some(persistent_write_targets(
-                root,
-                &trace.file_command_writes,
-                trace.shim_verified_root.as_deref(),
-            ));
+            relevance.write_targets =
+                Some(persistent_write_targets(root, &trace.file_command_writes));
             // The Actions event payload is a proof input when the command can read it: env-relevance
             // names GITHUB_EVENT_PATH. The payload is outside the observed roots, so only this input lets
             // the planner compare the payload it finds at the next run with the one this run saw.
@@ -6567,10 +6183,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         Err(why) => {
             if !o.quiet {
                 let reason = why.to_string();
-                eprintln!(
-                    "stoop: not recorded: {}",
-                    crate::shim::events::refusal_for_display(&reason, redact_paths())
-                );
+                eprintln!("stoop: not recorded: {}", safe(&reason));
                 if reason == crate::overlay::launch::CHECKOUT_BUSY
                     && std::env::var_os("STOOP_DEBUG").is_none()
                 {
@@ -6908,17 +6521,21 @@ mod overlay_view_tests {
             .env("HOME", &root)
             .env("TMPDIR", root.join("missing-temp"))
             .env(CHILD, &root)
-            .env("STOOP_SHIMS", "node")
-            .env("STOOP_SHIM_HOME", "relative")
             .env("STOOP_REPORT", "off")
             .output()
             .unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}");
-        assert!(
-            stderr.contains("stoop: not traced (overlay could not start:"),
-            "{stderr}"
+        let refusal = stderr
+            .lines()
+            .find(|line| line.starts_with("stoop: not traced (overlay could not start:"))
+            .expect("fallback must report why the overlay could not start");
+        assert_eq!(
+            refusal,
+            "stoop: not traced (overlay could not start: No such file or directory (os error 2)); running without a proof"
         );
+        std::io::Write::write_all(&mut std::io::stderr(), format!("{refusal}\n").as_bytes())
+            .unwrap();
         assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "x");
         assert!(!root.join("store/proofs").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -6947,14 +6564,8 @@ mod overlay_view_tests {
         let root = std::fs::canonicalize(root).unwrap();
         let store = Store::new(root.join("store"));
         let options = Opts::default();
-        let relevance = crate::env_relevance::record(
-            &root,
-            &[],
-            &[],
-            &command_mentions(&options),
-            &[],
-            &BTreeMap::new(),
-        );
+        let relevance =
+            crate::env_relevance::record(&root, &[], &[], &command_mentions(&options), &[]);
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": [],
             "env_relevance": relevance
@@ -7558,7 +7169,6 @@ fn launch_overlay(
         }
     };
     trace.overlay_hidden = hidden;
-    trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
     #[cfg(target_os = "linux")]
     {
@@ -7641,7 +7251,6 @@ fn launch_overlay(
         trace::ExitKind::Unknown
     };
     trace.overlay_hidden = hidden;
-    trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
     if let Some(reason) = refusal {
         trace
@@ -7662,7 +7271,7 @@ fn launch_traced(
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
     let mut result = {
-        let _environment = LaunchEnvGuard::apply(&[]);
+        let _environment = LaunchEnvGuard::apply();
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             launch_overlay(cx, argv, real_root, ignore)
@@ -9618,7 +9227,6 @@ mod lookup_seen_tests {
             &["GITHUB_NOISE".into()],
             &mention,
             &[],
-            &BTreeMap::new(),
         );
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": {}, "inputs": [input.clone()],
@@ -9630,6 +9238,7 @@ mod lookup_seen_tests {
         proof.allow_network = Some(false);
         proof.ignore = Some(Ignore::new(&[], Some(&dir.join(".stoopignore")), &[]).patterns());
         let store = Store::new(dir.join("store"));
+        proof.view = Some(overlay_view(&dir, store.path()).unwrap().hash);
         store.save("changed", proof.clone()).unwrap();
         std::fs::write(&path, b"after!").unwrap();
         let rel = String::new();
@@ -9689,14 +9298,12 @@ mod lookup_seen_tests {
         );
 
         std::fs::write(&path, b"before").unwrap();
-        let observed = BTreeMap::from([("NODE_ENV".into(), "read by runtime hook")]);
         let full_relevance = crate::env_relevance::record_full(
             &dir,
             std::slice::from_ref(&input),
             &["NODE_ENV".into()],
             &mention,
             &[],
-            &observed,
         );
         let mut excluded_proof = proof.clone();
         excluded_proof.env = BTreeMap::from([("NODE_ENV".into(), "same".into())]);
@@ -9718,8 +9325,7 @@ mod lookup_seen_tests {
         );
 
         std::fs::write(&path, b"before").unwrap();
-        let mut relevance =
-            crate::env_relevance::record(&dir, &[input], &[], &mention, &[], &BTreeMap::new());
+        let mut relevance = crate::env_relevance::record(&dir, &[input], &[], &mention, &[]);
         relevance.complete = false;
         proof.env_relevance = Some(relevance);
         store.save("incomplete", proof).unwrap();
@@ -9812,7 +9418,7 @@ mod lookup_seen_tests {
             removed: vec![],
             ignore: Some(Ignore::new(&[], Some(&dir.join(".stoopignore")), &[]).patterns()),
             allow_network: Some(false),
-            view: None,
+            view: Some(overlay_view(&dir, store.path()).unwrap().hash),
             priors: None,
             unplannable: vec![],
             probes: BTreeMap::new(),
@@ -10170,6 +9776,10 @@ mod reason_override_tests {
                     .unwrap()
                     .patterns(),
             );
+            #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+            {
+                proof.view = Some(overlay_view(&root, store.path()).unwrap().hash);
+            }
             store.save("k", proof).unwrap();
         }
         let hook = hooked_miss.then(|| hook::Hook {
@@ -10758,20 +10368,12 @@ mod maintenance_guard_tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut candidates = maintenance_slot_names(0).to_vec();
         candidates.push("GIT_CONFIG_GLOBAL".into());
-        let observed = BTreeMap::new();
-        let ordinary =
-            crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &observed);
+        let ordinary = crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[]);
         assert!(!ordinary.reasons.contains_key("GIT_CONFIG_KEY_0"));
         assert!(!ordinary.reasons.contains_key("GIT_CONFIG_KEY_1"));
         assert!(ordinary.reasons.contains_key("GIT_CONFIG_GLOBAL"));
-        let command = crate::env_relevance::record(
-            &root,
-            &[],
-            &candidates,
-            "echo $GIT_CONFIG_KEY_1",
-            &[],
-            &observed,
-        );
+        let command =
+            crate::env_relevance::record(&root, &[], &candidates, "echo $GIT_CONFIG_KEY_1", &[]);
         assert_eq!(command.reasons["GIT_CONFIG_KEY_1"], "named in command");
         let bytes = b"GIT_CONFIG_KEY_0";
         std::fs::write(root.join("script"), bytes).unwrap();
@@ -10781,17 +10383,14 @@ mod maintenance_guard_tests {
             oid: None,
             oid_basis: None,
         };
-        let file =
-            crate::env_relevance::record(&root, &[input], &candidates, "sh script", &[], &observed);
+        let file = crate::env_relevance::record(&root, &[input], &candidates, "sh script", &[]);
         assert_eq!(file.reasons["GIT_CONFIG_KEY_0"], "named in file script");
-        let full =
-            crate::env_relevance::record_full(&root, &[], &candidates, "env", &[], &observed);
+        let full = crate::env_relevance::record_full(&root, &[], &candidates, "env", &[]);
         for name in maintenance_slot_names(0) {
             assert!(full.reasons.contains_key(&name), "{name}");
         }
         std::env::set_var("STOOP_ENV_COUNT_ALL", "1");
-        let count_all =
-            crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &observed);
+        let count_all = crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[]);
         for name in maintenance_slot_names(0) {
             assert!(count_all.reasons.contains_key(&name), "{name}");
         }
@@ -10830,8 +10429,7 @@ mod maintenance_guard_tests {
             .into_iter()
             .filter(|name| env_is_included(&opts, name))
             .collect();
-        let mut relevance = crate::env_relevance::record_all(&names, &mention);
-        relevance.hook_enumeration_floor = Some(true);
+        let relevance = crate::env_relevance::record_all(&names, &mention);
         let saved = env_hashes(&names, None);
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": saved, "inputs": [input.clone()],
@@ -10886,7 +10484,6 @@ mod maintenance_guard_tests {
             &old_names,
             &mention,
             &[],
-            &BTreeMap::new(),
         ));
         let included = relevant_environment(&cx, &proof).unwrap();
         assert!(!included.saved.contains_key("GIT_CONFIG_KEY_1"));
@@ -10910,14 +10507,14 @@ mod maintenance_guard_tests {
         std::env::set_var("GIT_CONFIG_KEY_1", "original-key");
         std::env::set_var("GIT_CONFIG_VALUE_1", "original-value");
         {
-            let _first = LaunchEnvGuard::apply(&[]);
+            let _first = LaunchEnvGuard::apply();
             assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), "3");
             assert_eq!(
                 std::env::var("GIT_CONFIG_KEY_1").unwrap(),
                 "maintenance.auto"
             );
             {
-                let _second = LaunchEnvGuard::apply(&[]);
+                let _second = LaunchEnvGuard::apply();
                 assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), "5");
                 assert_eq!(
                     std::env::var("GIT_CONFIG_KEY_3").unwrap(),
@@ -10949,7 +10546,7 @@ mod maintenance_guard_tests {
                 maintenance_env().is_empty(),
                 "accepted invalid GIT_CONFIG_COUNT={value}"
             );
-            let guard = LaunchEnvGuard::apply(&[]);
+            let guard = LaunchEnvGuard::apply();
             assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), value);
             drop(guard);
             assert_eq!(std::env::var("GIT_CONFIG_COUNT").unwrap(), value);
@@ -11354,17 +10951,6 @@ mod plain_guard_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!ran, "plain command ran despite a failed guard");
-    }
-}
-
-fn print_shim_summary<K: AsRef<str> + Ord>(hellos: &BTreeMap<K, u32>) {
-    if !hellos.is_empty() {
-        let runtimes = hellos
-            .iter()
-            .map(|(id, count)| format!("{} ({count})", id.as_ref()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        eprintln!("stoop: runtime hooks: {runtimes}");
     }
 }
 
