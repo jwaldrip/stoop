@@ -25,7 +25,7 @@ A coarse tracer read that could match multiple hook operation or Python outcome 
 <!-- coverage:node:x86_64:start -->
 ### node 26.7.0 on x86_64
 
-Source fingerprint: `55872a95c2078756ed3d76640e1d742d5f8bfbdc16f02a68ec5fe4765bb4de47`. Standalone: **no**. Basis: 151 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 34. Unexplained rows: 77.
+Source fingerprint: `636c0633d97371097a0f4b53f6df9ed91cec9c3222a090e146cc0b6944639b76`. Standalone: **no**. Basis: 151 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 34. Unexplained rows: 77.
 Artifact: `coverage-node-x86_64`. Forced: absl::base_internal::NominalCPUFrequency (V8 reads tsc_freq_khz once, on whichever thread first needs it, so an ordinary x86-64 run makes this read in some processes and not others. The fixture calls the pinned initializer in each process before its first marker and checks the return value. Arm64 ordinary runs make no such read, so it is not forced there.).
 
 matched: 21. repeat: 9. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24. unexplained: 77. 
@@ -234,7 +234,7 @@ Unhooked or unproven process images:
 <!-- coverage:node:aarch64:start -->
 ### node 26.7.0 on aarch64
 
-Source fingerprint: `55872a95c2078756ed3d76640e1d742d5f8bfbdc16f02a68ec5fe4765bb4de47`. Standalone: **no**. Basis: 145 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 34. Unexplained rows: 71.
+Source fingerprint: `636c0633d97371097a0f4b53f6df9ed91cec9c3222a090e146cc0b6944639b76`. Standalone: **no**. Basis: 145 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 34. Unexplained rows: 71.
 Artifact: `coverage-node-aarch64`. Forced: none.
 
 matched: 21. repeat: 9. auxiliary: 0. hook-owned: 15. pre-hook: 36. bypass: 5. unhooked: 24. unexplained: 71. 
@@ -437,7 +437,7 @@ Unhooked or unproven process images:
 <!-- coverage:python:x86_64:start -->
 ### python 3.14.6 on x86_64
 
-Source fingerprint: `1fb2ef66fc5dce3992ae166afa590e5c04dc7943788cc9f483a9c1a779aba0f4`. Standalone: **no**. Basis: 451 missed rows plus the conditional group of 6, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 213 plus the conditional group of 6. Unexplained rows: 201.
+Source fingerprint: `1543df634a5a1ee86ca34d6ec709a62ed48bccf7197feda8f826a7f231e050da`. Standalone: **no**. Basis: 451 missed rows plus the conditional group of 6, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 213 plus the conditional group of 6. Unexplained rows: 201.
 Artifact: `coverage-python-x86_64`. Forced: none.
 
 matched: 117. repeat: 6. auxiliary: 0. hook-owned: 9. pre-hook: 215 plus the conditional group of 6. bypass: 5. unhooked: 24. unexplained: 201. 
@@ -1037,7 +1037,7 @@ Unhooked or unproven process images:
 <!-- coverage:python:aarch64:start -->
 ### python 3.14.6 on aarch64
 
-Source fingerprint: `1fb2ef66fc5dce3992ae166afa590e5c04dc7943788cc9f483a9c1a779aba0f4`. Standalone: **no**. Basis: 439 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 201. Unexplained rows: 201.
+Source fingerprint: `1543df634a5a1ee86ca34d6ec709a62ed48bccf7197feda8f826a7f231e050da`. Standalone: **no**. Basis: 439 missed rows, 7 unhooked or unproven images, 0 faults. Pre-hook rows in hooked images: 201. Unexplained rows: 201.
 Artifact: `coverage-python-aarch64`. Forced: none.
 
 matched: 117. repeat: 6. auxiliary: 0. hook-owned: 9. pre-hook: 203. bypass: 5. unhooked: 24. unexplained: 201. 
