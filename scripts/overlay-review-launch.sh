@@ -356,6 +356,44 @@ control_stdin_devnull() {
   finish
 }
 
+control_nfs_setup() {
+  begin control-nfs-setup-records
+  if [ "$TIER" != nfs-sudo ]; then
+    not_applicable "$CASE" "nfs-sudo tier only"
+    return
+  fi
+  run_stoop "$D/control.err" 120 'echo RAN > ran'
+  local rc=$?
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/ran" 2>/dev/null)" != RAN ] ||
+     ! has "$D/control.err" 'frontend=nfs tier=nfs-sudo$' ||
+     ! has "$D/control.err" '^stoop: recorded '; then
+    fail "nfs-sudo did not record a healthy run (exit $rc)"
+    evidence "$D/control.err"
+  fi
+  finish
+}
+
+nfs_setup_failure() {
+  begin nfs-setup-failure-falls-through
+  if [ "$TIER" != nfs-sudo ]; then
+    not_applicable "$CASE" "nfs-sudo tier only"
+    return
+  fi
+  local EXTRA="STOOP_TEST_NFS_SETUP_FAIL=1"
+  run_stoop "$D/fault.err" 120 'echo RAN > ran; exit 7'
+  local rc=$? ran
+  ran="$(cat "$W/ran" 2>/dev/null || echo missing)"
+  if [ "$rc" -ne 7 ] || [ "$ran" != RAN ] ||
+     ! has "$D/fault.err" 'not traced \(overlay could not start: nfs-sudo:' ||
+     ! has "$D/fault.err" 'injected NFS setup failure' ||
+     ! has "$D/fault.err" 'running without a proof' ||
+     has "$D/fault.err" '^stoop: recorded '; then
+    fail "setup failure did not run without a proof (exit $rc, ran $ran)"
+    evidence "$D/fault.err"
+  fi
+  finish
+}
+
 # Item 1: a FUSE mount that accepts INIT and then never answers must not hang the
 # command. The fault is STOOP_TEST_FUSE_NO_REPLY, a fault-injection build switch.
 
@@ -1124,6 +1162,8 @@ cloexec_descriptor_absent
 receive_failure_runs_once
 inherited_directory_stdin
 control_stdin_devnull
+control_nfs_setup
+nfs_setup_failure
 control_no_reply_tier
 no_reply_mount
 control_fuse_first

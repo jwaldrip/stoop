@@ -243,10 +243,17 @@ fn launch_request(
         c.arg("env").arg(helper_env);
         #[cfg(all(feature = "fault-injection", not(test)))]
         {
-            // sudo resets the environment, so the test switch that the root helper's first
-            // process reads is passed on as an argument of env.
-            if std::env::var_os("STOOP_TEST_INIT_FAIL_BEFORE_START").is_some() {
-                c.arg("env").arg("STOOP_TEST_INIT_FAIL_BEFORE_START=1");
+            // sudo resets the environment, so pass fault switches through env to the helper.
+            let init_fault = std::env::var_os("STOOP_TEST_INIT_FAIL_BEFORE_START").is_some();
+            let nfs_setup_fault = std::env::var_os("STOOP_TEST_NFS_SETUP_FAIL").is_some();
+            if init_fault || nfs_setup_fault {
+                c.arg("env");
+            }
+            if init_fault {
+                c.arg("STOOP_TEST_INIT_FAIL_BEFORE_START=1");
+            }
+            if nfs_setup_fault {
+                c.arg("STOOP_TEST_NFS_SETUP_FAIL=1");
             }
         }
         c.arg(&exe);
@@ -529,6 +536,10 @@ fn fuse_mount_options(device: i32, uid: u32, gid: u32, userns: bool) -> String {
 }
 
 fn setup(req: &Request) -> io::Result<Vec<std::fs::File>> {
+    #[cfg(feature = "fault-injection")]
+    if !req.fuse && std::env::var_os("STOOP_TEST_NFS_SETUP_FAIL").is_some() {
+        return Err(io::Error::other("injected NFS setup failure"));
+    }
     if req.userns {
         setup_userns(req)?;
     }
@@ -830,7 +841,15 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
         writeln!(control, "no_mount {error}")?;
         return Ok(());
     }
-    let devices = setup(&req)?;
+    let devices = match setup(&req) {
+        Ok(devices) => devices,
+        Err(error) => {
+            // A failed unshare creates no mount. Any later mounts exist only in the
+            // helper's private namespace and disappear when the helper exits.
+            writeln!(control, "no_mount {error}")?;
+            return Ok(());
+        }
+    };
     if req.fuse {
         use std::os::fd::AsRawFd;
         writeln!(control, "fds {}", devices.len())?;
