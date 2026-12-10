@@ -16,7 +16,6 @@ umask 022
 BIN="$1"
 TIER="$2"
 T="$(mktemp -d "${RUNNER_TEMP:-/tmp}/overlay-review-host.XXXXXX")"
-OLD_PATH="$PATH"
 TC=
 fail=0
 case_name=
@@ -116,9 +115,11 @@ stoop_run() {
   if [ -f "$W/result" ]; then cp -f -- "$W/result" "$out.result"; fi
 }
 
-# expect_tier <iteration> <tier>: the run started the named tier, as its log says.
+# expect_tier <iteration> <tier>: the run started the named tier, as its log says. A run that
+# skipped mounts nothing, so its log names no tier; expect_skip checks the skip instead.
 expect_tier() {
   local log="$T/$case_name/$1.err"
+  if grep -q '^stoop: skip ' "$log"; then return 0; fi
   if ! grep -Eq "^stoop: overlay frontend=[a-z]+ tier=$2\$" "$log"; then
     bad "run $1 did not start the $2 tier"
     show "$log"
@@ -270,11 +271,12 @@ case_f13_control() {
   finish
 }
 
-# F14: a names-only listing must not exhaust descriptors, so a late entry still reads.
+# F14: a names-only listing must not exhaust descriptors, so a late entry still reads. The
+# result descriptor opens before the listing, so the command records its own failure after it.
 case_f14() {
   begin f14-names-only-descriptors
   make_big
-  local command='ls big > listing; if cat big/e300 > result 2>/dev/null; then :; else echo failed > result; fi'
+  local command='exec 3> result; ls big > listing; if cat big/e300 >&3 2>/dev/null; then :; else echo failed >&3; fi; exec 3>&-'
   native before "$command"
   clean listing result
   stoop_run 1 "$TIER" "$command" 128
@@ -290,7 +292,7 @@ case_f14() {
 case_f14_control() {
   begin f14-control
   make_big
-  local command='ls big > listing; if cat big/e300 > result 2>/dev/null; then :; else echo failed > result; fi'
+  local command='exec 3> result; ls big > listing; if cat big/e300 >&3 2>/dev/null; then :; else echo failed >&3; fi; exec 3>&-'
   native before "$command"
   clean listing result
   stoop_run 1 "$TIER" "$command"
