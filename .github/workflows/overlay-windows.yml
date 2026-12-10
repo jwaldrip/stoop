@@ -8,6 +8,7 @@ on:
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
       - 'tests/overlay_windows_isolation.ps1'
+      - 'tests/overlay_windows_retry.ps1'
       - 'tests/overlay_windows_file_commands.ps1'
       - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
@@ -28,6 +29,7 @@ on:
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
       - 'tests/overlay_windows_isolation.ps1'
+      - 'tests/overlay_windows_retry.ps1'
       - 'tests/overlay_windows_file_commands.ps1'
       - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
@@ -236,3 +238,10 @@ jobs:
             throw "S6 outputs: first=$env:FIRST_OUTPUT second=$env:SECOND_OUTPUT"
           }
           Write-Host 'PASS S6 Actions outputs: first=seen second=seen'
+      - name: Verify SMB collision recovery
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: |
+          cargo build --locked --features fault-injection --bin stoop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/overlay_windows_retry.ps1

@@ -104,6 +104,8 @@ fn loopback_listener(
     }
 }
 
+// 1219: conflicting credentials; 67: network name not found (job 149219393464).
+// 0xC05D000B (-1067646965): conflicting transport ports (job 149230888901).
 fn name_conflict(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(1219 | 67 | -1067646965))
 }
@@ -113,13 +115,14 @@ fn clean_refusal(result: io::Result<()>, paths: impl FnOnce() -> Vec<String>) ->
         Ok(()) => None,
         Err(error) if matches!(error.raw_os_error(), Some(2401 | 2404)) => {
             let paths = paths();
+            let count = paths.len();
             let paths = if paths.is_empty() {
                 "no paths observed".to_owned()
             } else {
                 paths.join(", ")
             };
             Some(format!(
-                "{}\0{paths}",
+                "{}\0{count}\0{paths}",
                 crate::overlay::launch::CHECKOUT_BUSY
             ))
         }
@@ -320,6 +323,14 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
                     recovery::mark(root, &drives[index], &remote)?;
                     marked += 1;
                     debug(format_args!("mapping {} to {remote}", drives[index]));
+                    #[cfg(feature = "fault-injection")]
+                    if attempt == 1
+                        && index == 1
+                        && std::env::var_os("STOOP_TEST_SMB_SECOND_ROOT_CONFLICT").is_some()
+                    {
+                        debug(format_args!("injecting second-root SMB name conflict"));
+                        return Err(io::Error::from_raw_os_error(1219));
+                    }
                     mapping::connect(
                         OsStr::new(&drives[index]),
                         OsStr::new(&remote),
@@ -537,7 +548,11 @@ mod tests {
             .unwrap();
             assert_eq!(
                 reason,
-                format!("{}\0source.txt", crate::overlay::launch::CHECKOUT_BUSY)
+                format!(
+                    "{}\0{}\0source.txt",
+                    crate::overlay::launch::CHECKOUT_BUSY,
+                    1
+                )
             );
         }
         let reason = clean_refusal(Err(io::Error::from_raw_os_error(5)), || {

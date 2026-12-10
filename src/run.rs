@@ -18,6 +18,31 @@ pub(crate) fn safe(text: &str) -> String {
     crate::plan::output::escape(&shown)
 }
 
+fn still_open_paths_line(count: usize, paths: &str, redact: bool) -> String {
+    if redact {
+        format!("stoop: still-open paths: {count} (paths redacted)")
+    } else {
+        format!("stoop: still-open paths: {}", safe(paths))
+    }
+}
+
+#[cfg(test)]
+mod still_open_paths_tests {
+    use super::still_open_paths_line;
+
+    #[test]
+    fn respects_path_redaction() {
+        assert_eq!(
+            still_open_paths_line(2, "private/a, private/b", false),
+            "stoop: still-open paths: private/a, private/b"
+        );
+        assert_eq!(
+            still_open_paths_line(2, "private/a, private/b", true),
+            "stoop: still-open paths: 2 (paths redacted)"
+        );
+    }
+}
+
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify_seen_with, verify_with, Input, Seen};
 use crate::metrics::measure::Measure;
@@ -6829,7 +6854,9 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     crate::shim::events::refusal_for_display(display, redact_paths())
                 );
                 if let Some(paths) = paths {
-                    eprintln!("stoop: still-open paths: {}", safe(paths));
+                    let (count, paths) = paths.split_once('\0').unwrap_or(("0", ""));
+                    let count = count.parse::<usize>().unwrap_or(0);
+                    eprintln!("{}", still_open_paths_line(count, paths, redact_paths()));
                 } else if display == crate::overlay::launch::CHECKOUT_BUSY
                     && std::env::var_os("STOOP_DEBUG").is_none()
                 {

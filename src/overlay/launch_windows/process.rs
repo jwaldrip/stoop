@@ -133,6 +133,8 @@ impl Job {
         if unsafe { TerminateJobObject(self.0, 1) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        // Forty terminated-child samples rounded to 0 ms (job 149296919508).
+        // The 5-second bound refuses the proof if our own processes do not stop.
         while self.active_processes()? != 0 {
             if started.elapsed() >= Duration::from_secs(5) {
                 return Err(io::Error::new(
