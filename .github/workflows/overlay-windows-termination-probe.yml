@@ -18,14 +18,26 @@ concurrency:
 
 jobs:
   termination:
-    name: Termination probe ${{ matrix.shard }}
+    name: Termination probe ${{ matrix.shard }} (snapshot ${{ matrix.snapshot }})
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 6
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        include:
+          - shard: 1
+            snapshot: '0'
+          - shard: 2
+            snapshot: '0'
+          - shard: 3
+            snapshot: '0'
+          - shard: 4
+            snapshot: '1'
+          - shard: 5
+            snapshot: '1'
+          - shard: 6
+            snapshot: '1'
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -50,6 +62,9 @@ jobs:
           } catch {
             Write-Host "HANDLE_UNAVAILABLE $_"
           }
+      - name: Inheritance control (std accept and the fix helper)
+        # stoop: unwrapped, this tests the observer's own socket setup.
+        run: 'cargo test --locked --bin stoop overlay::smb::server::inheritance_tests -- --nocapture'
       - name: Exercise Windows launcher
         shell: pwsh
         env:
@@ -61,6 +76,8 @@ jobs:
       - name: Exercise termination and recovery
         # stoop: unwrapped, this terminates the observer under test.
         shell: pwsh
+        env:
+          STOOP_TERMINATION_PRE_KILL_HANDLES: ${{ matrix.snapshot }}
         run: ./tests/overlay_windows_termination.ps1
       - name: Compare local and overlay file walks
         if: always()

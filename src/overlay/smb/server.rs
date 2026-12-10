@@ -109,18 +109,12 @@ impl SmbServer {
                 }
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        if make_non_inheritable(&stream).is_err() {
-                            continue;
-                        }
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
                         let Ok(handle) = stream.try_clone() else {
                             continue;
                         };
-                        if make_non_inheritable(&handle).is_err() {
-                            continue;
-                        }
                         let mut clients = state.clients.lock().unwrap();
                         if state.stop.load(Ordering::Acquire) {
                             let _ = handle.shutdown(Shutdown::Both);
@@ -1114,6 +1108,7 @@ mod smb1_bootstrap_tests {
 /// Clear inheritance on a socket. Accepted sockets can be inherited by child processes,
 /// and an inherited copy keeps the TCP connection open after the launcher exits.
 #[cfg(windows)]
+#[allow(dead_code)]
 pub(crate) fn make_non_inheritable(socket: &TcpStream) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     #[link(name = "kernel32")]
@@ -1129,6 +1124,7 @@ pub(crate) fn make_non_inheritable(socket: &TcpStream) -> io::Result<()> {
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub(crate) fn make_non_inheritable(_socket: &TcpStream) -> io::Result<()> {
     Ok(())
 }
@@ -1141,15 +1137,9 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
     let Ok(shutdown_stream) = stream.try_clone() else {
         return;
     };
-    if make_non_inheritable(&shutdown_stream).is_err() {
-        return;
-    }
     let Ok(output_stream) = stream.try_clone() else {
         return;
     };
-    if make_non_inheritable(&output_stream).is_err() {
-        return;
-    }
     if output_stream
         .set_write_timeout(Some(Duration::from_millis(100)))
         .is_err()
