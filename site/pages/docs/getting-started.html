@@ -8,7 +8,7 @@
 <pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
 <span class="p">$</span> cargo build --release      <span class="c"># binary at target/release/stoop</span></code></pre>
 <div class="note">
-  <p><strong>Tracing needs Linux on x86-64 or arm64, or macOS with DTrace turned on.</strong> Since 0.6.1, macOS records only when <code>STOOP_MACOS_TRACE=dtrace</code> is set and <code>stoop doctor</code> says DTrace works there. Otherwise, and on Windows, stoop runs the wrapped command untraced, so it never skips and never records. Windows has no installer yet, so build it with <code>cargo build --release</code>.</p>
+  <p><strong>stoop uses a filesystem overlay.</strong> Linux uses FUSE or NFS, and macOS uses NFS. macOS Git checkout recording is under investigation after runs were refused as <code>.git</code> reads. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount cannot start, the command runs without a proof.</p>
 </div>
 
 <h2 id="first-run">Wrap a command</h2>
@@ -44,12 +44,7 @@ cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294
 <p>Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext, so anyone who can restore a shared cache can read them. See the <a href="cli.html#opt-restore">restore options and limits</a>.</p>
 
 <h2 id="not-recorded">When it refuses to record</h2>
-<p>stoop would rather run a command again than skip one it can't vouch for. When a run can't be trusted it says so, runs normally, and writes nothing:</p>
-<pre><code><span class="p">$</span> stoop run -- sh -c "curl -sI https://example.com | head -1"
-stoop: run sh-5347c74b88ffd993: no proof yet
-HTTP/2 200
-stoop: not recorded: it used the network (connect to 192.168.64.1:53), whose results a file trace cannot see; cover it with --probe, or pass --allow-network to record it anyway</code></pre>
-<p>That address is the container's DNS resolver: the first thing curl talked to. <a href="blind-spots.html">Blind spots</a> covers what to do about it.</p>
+<p>When the overlay cannot start, stoop runs the command without a proof and returns its exit status. It also declines to record an unsafe observation, such as a <code>.git</code> read or a changed probe. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
 
 <h2 id="ci">Then put it in CI</h2>
 <p>In GitHub Actions, add the action after checkout and use <code>stoop sh</code> as the job's shell. The <code>run:</code> lines stay plain:</p>

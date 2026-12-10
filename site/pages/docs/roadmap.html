@@ -20,27 +20,26 @@
 
 <h2 id="shipped">Released in 0.7.0</h2>
 <ul>
-  <li>Environment names count when commands or qualifying inputs name them, runtime hooks observe them, or the names are implicit runtime settings. Incomplete scans count conservatively. Set <code>STOOP_ENV_COUNT_ALL=1</code> to restore the previous default for unnamed non-runner names.</li>
-  <li>Opt-in Node.js and CPython hooks add runtime observations to the file tracer. See their <a href="https://github.com/jwaldrip/stoop/blob/main/shims/README.md">controls and limits</a>.</li>
+  <li>Environment names count when commands or qualifying inputs name them or the names are implicit runtime settings. Incomplete scans count conservatively. Set <code>STOOP_ENV_COUNT_ALL=1</code> to restore the previous default for unnamed non-runner names.</li>
   <li>Proof format 9 makes existing proofs go cold once. Versions 0.6.x and 0.7.0 replace one another's proofs when they share a store.</li>
 </ul>
 
 <h2 id="release-0-6-1">Released in 0.6.1</h2>
 <ul>
-  <li>On supported macOS hosts, set <code>STOOP_MACOS_TRACE=dtrace</code> to record and skip with DTrace. Without it, commands run untraced.</li>
+  <li>Recording support arrived on supported macOS hosts.</li>
   <li>Proof reuse handles missing GitHub file-command destinations in sandboxes when they do not alias recorded writes.</li>
 </ul>
 
 <h2 id="release-0-6-0">Released in 0.6.0</h2>
 <ul>
   <li>Proofs count environment names by default, except selected runner variables absent from the command and traced input bytes.</li>
-  <li>Linux traces relative <code>openat2</code> paths with supported resolution flags.</li>
+  <li>The Linux observer added support for relative <code>openat2</code> paths with supported resolution flags.</li>
   <li>CI summaries show lookup, command and saved time. Wrappers can read a JSON status stream with <code>--status-fd</code> and identify refusals safe to retry before launch.</li>
 </ul>
 
 <h2 id="release-0-5-1">Released in 0.5.1</h2>
 <ul>
-  <li>Linux refuses to record when a Unix socket peer cannot be observed inside the traced process tree.</li>
+  <li>The Linux observer refused to record when a Unix socket peer could not be observed inside the process tree.</li>
   <li>Whole-command proofs gained environment-name matching based on the command, traced text and runtime variables. The stricter default arrived in 0.6.0.</li>
   <li>Optional metrics reports are authenticated, with public totals reads controlled separately.</li>
 </ul>
@@ -50,7 +49,7 @@
   <li>Environment misses name the changed variable, for example <code>env `NAME` changed</code>, with <code>(added)</code> or <code>(removed)</code> and <code>(+N more)</code> when applicable. Values remain private.</li>
   <li>Proofs record command durations; local statistics and badges show checks and savings. Optional reporting sends job metrics to a collector.</li>
   <li>GitHub Actions caches support scopes and pruning, and <code>stoop gha lint</code> checks workflow policies.</li>
-  <li>Linux tracing supports ordinary <code>openat2</code> reads and guards against x32 and userfaultfd bypasses.</li>
+  <li>The Linux observer added ordinary <code>openat2</code> reads and guards against x32 and userfaultfd bypasses.</li>
 </ul>
 
 <h2 id="release-0-4-0">Released in 0.4.0</h2>
@@ -65,8 +64,8 @@
 <ul>
   <li>Probes for external state (<code>--probe</code>).</li>
   <li>Hashing every byte of every input, with no sampling.</li>
-  <li>Naming the destination when a run is refused for using the network.</li>
+  <li>The earlier observer named the destination when a run was refused for using the network.</li>
   <li>Sharing proofs through the git remote (<code>--sync git</code>, <code>stoop pull</code>, <code>stoop prune</code>).</li>
-  <li>Tracing Node, by refusing <code>io_uring</code>.</li>
+  <li>The earlier observer supported Node by refusing <code>io_uring</code>.</li>
 </ul>
 <p>Ideas and objections are welcome in <a href="https://github.com/jwaldrip/stoop/issues">the issue tracker</a>.</p>

@@ -1,6 +1,6 @@
 # stoop for agents
 
-stoop runs only what matters. It wraps a command. If everything the command read the last time it passed is unchanged, it skips the command; otherwise it runs the command and records what it read.
+stoop runs only what matters. It wraps a command, observes repository inputs through a filesystem overlay, and skips the command when its proof still matches.
 
 This guide is for an agent that uses stoop in someone's repository or in CI. It does not cover developing stoop itself. The human docs are at https://stoop.build.
 
@@ -16,7 +16,7 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 
 | Command | What it does |
 | --- | --- |
-| `stoop run [options] -- CMD [ARGS]` | Skip CMD if its proof matches. Otherwise run it traced, and record a proof if it passes. This is the default, so `stoop -- CMD` works too. |
+| `stoop run [options] -- CMD [ARGS]` | Skip CMD if its proof matches. Otherwise run it through the overlay and record an eligible passing run. This is the default, so `stoop -- CMD` works too. |
 | `stoop explain [options] -- CMD [ARGS]` | Say whether CMD would skip, and why. Does not launch CMD; configured probes can run. |
 | `stoop sh SCRIPT [ARGS]` | Shell mode for CI: run a workflow's `run:` step through stoop. |
 | `stoop ls` | List recorded proofs and stores. The newest proof's recorded run time appears as `took D`, or `took ?` when unknown. |
@@ -36,7 +36,8 @@ Options go before `--`. Everything after `--` is the command. Useful options:
 - `--key NAME` names the proof. By default it is derived from the command, the arguments and the directory.
 - `--root DIR` sets the repository root. By default it is the nearest directory with `.git`.
 - `--probe CMD` checks external state. Its output must match for a skip.
-- `--allow-network` records a run that used the network. You are vouching that the network cannot change the result.
+- `--allow-network` is accepted for compatibility and has no effect. Use a probe for external state.
+- `--observer auto` and `--observer overlay` both use the overlay.
 - `--max-age DUR` makes a proof stop counting after DUR. The default is `7d`.
 - `--ignore PATTERN` and `.stoopignore` list paths whose reads do not count.
 - `--no-record` checks and runs as usual, but never writes a proof.
@@ -64,14 +65,14 @@ For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, under
 
 Each decision is one line on stderr:
 
-- `stoop: skip KEY: N inputs unchanged since T ago (Xms)`. A proof matched, and the command did not run. When the proof records a duration, the line ends with `; the recorded run took D` after any restore details. The duration includes tracing overhead.
+- `stoop: skip KEY: N inputs unchanged since T ago (Xms)`. A proof matched, and the command did not run. When the proof records a duration, the line ends with `; the recorded run took D` after any restore details. The duration includes observation overhead.
 - `stoop: run KEY: REASON`. No proof matched. REASON says what differed from the newest proof: `no proof yet`, `src/main.rs changed`, ``env `NAME` changed``, `proof expired`, or `STOOP_FULL is set`. An added or removed environment variable is reported as ``env `NAME` changed (added)`` or ``env `NAME` changed (removed)``. A newly counted name that is unset is reported as ``env `NAME` changed (newly counted, unset)``. When more names differ, the reason ends with `(+N more)`. `stoop explain` lists up to 20 differing names per proof. Environment values are not printed.
 - `stoop: recorded N inputs for KEY`. The run passed and a proof was written.
-- `stoop: not recorded: REASON`. The run passed, but stoop cannot vouch for it. The reason is usually the network or a probe that changed.
+- `stoop: not recorded: REASON`. The run passed, but stoop cannot record a proof. The reason can be a `.git` read or a probe that changed.
 
 A failed run writes no new proof. Prior proofs normally remain; if a forced recording run matched a proof and then failed, stoop drops the key's local proofs. `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.
 
-On macOS and Windows stoop does not trace, so it never skips and never records. It prints `stoop: not traced` and runs the command. Tracing needs Linux on x86-64 or arm64.
+Linux uses FUSE or NFS; macOS uses NFS. macOS Git checkout recording is under investigation after runs were refused as `.git` reads. Windows source builds use SMB on build 26100 or later, but there is no Windows release binary yet: https://github.com/jwaldrip/stoop/issues/320 tracks paths that can bypass the mapped drive. If the mount cannot start, stoop runs the command without a proof and returns its exit status.
 
 Use `explain` to see the decision without launching the command. It checks local proofs only; configured probes can run. It exits 0 for a skip and 1 for a run.
 
@@ -83,6 +84,8 @@ The first attempt of a default-branch push, schedule or workflow dispatch uses t
 
 The action's setup and post need host network access, but the wrapped commands do not need network for stoop's integration. A sandbox must retain `STOOP_*`, `RUNNER_TEMP`, `GITHUB_*` and the installed binary on `PATH`. Use separate `STOOP_MATRIX` values for matrix legs with separate stores. The action is not compatible with experimental job planning.
 
+On GitHub-hosted Ubuntu 24.04, a sandbox without sudo needs `sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` before entering the sandbox. This changes the restriction for the whole runner VM. One npm recording in that sandbox hung on both architectures; its cause is under investigation. `ubuntu-slim` cannot start the overlay, so commands run without proofs there.
+
 Manual cache restores can trust entries a pull request's own runs saved. Git sync trusts anyone who can push `refs/stoop/*`; `STOOP_SYNC_WRITE` does not enforce server permissions. Restrict writers and read https://stoop.build/docs/ci.html#sync before enabling it.
 
 CI ledger rows are advisory and can be changed by a same-user process. On Windows the ledger is a no-op, `summary` and `prune --local` exit 2, and `stoop sh` publishes no job journal. See https://stoop.build/docs/cli.html#ci-ledger.
@@ -93,16 +96,19 @@ Legacy commands may still pass `'{changed}'` or `'$STOOP_CHANGED'` as a quoted a
 
 ## What a skip means
 
-A skip compares the files the command read last time it passed, its relevant environment names and any probe output. A name is relevant if the command or a qualifying input names it, a runtime hook observed it, it is an implicit runtime setting, or it was forced with `--env`. For runner names in ordinary runs only repository inputs qualify; full-environment runs retain their outside-file scan. A tool may read a variable without any of these signals, so declare such dependencies with `--env`; see the blind spots page. `STOOP_ENV_COUNT_ALL=1` restores the earlier default for unnamed non-runner names. Network permission and effective ignore rules must also match.
+A skip compares observed repository inputs, relevant environment names and probe output. Opened files count whether tracked by Git or not. Names-only listings count tracked names, except at the repository root, whose listing does not count. Attribute-bearing listings also observe the files whose attributes they return. Outside Git and inside a nested repository, names-only listings count every name.
+
+A name is relevant if the command or a qualifying input names it, it is an implicit runtime setting, or it was forced with `--env`. A tool can read a variable without any of those signals; declare such dependencies with `--env`. `STOOP_ENV_COUNT_ALL=1` restores the earlier default for unnamed non-runner names. Effective ignore rules must also match.
 
 `STOOP_LOOKUP_TIMEOUT` defaults to 300 seconds; 0 disables it. A timed-out lookup or pre-run probe runs the command plainly without recording, and a timed-out post-run probe keeps the command's status without recording. Some locks, restore planning, ordinary file reads and the post-run sync fetch are outside the deadline. See https://stoop.build/docs/cli.html#environment for the limits.
 
-stoop sees files and environment, not behavior. It cannot see:
+The overlay's limits include:
 
-- The network. A run that connects out is not recorded unless a `--probe` covers it or `--allow-network` vouches for it.
+- The network. A network-dependent run can be recorded and skipped; use a probe when external state can change the result.
 - The clock and randomness. A proof expires after 7 days by default. `STOOP_FULL=1` re-runs everything without skipping.
-- Services outside the process tree, such as a daemon that reads files for the command.
-- Output the command writes into the repository. It must still be in place for a skip, so list throwaway output in `.stoopignore`.
+- Files outside the repository, including toolchains, and changes made by another process during the run.
+- The repository root's directory listing, permission bits other than the execute bit, owners, timestamps, free space, filesystem type, the checkout's absolute path and hard-link relationships.
+- Output the command writes outside the repository. Repository outputs must still be in place for a skip unless captured with `--restore`.
 
 Read https://stoop.build/docs/blind-spots.html before you tell someone that a skip is safe.
 

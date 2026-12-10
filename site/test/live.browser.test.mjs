@@ -129,7 +129,7 @@ test("the totals are read once with a plain GET, and every number shown comes fr
     rows: [
       ["Net time saved", `219${T}h`, `224${T}h saved by skips, less 4.3${T}h of stoop's own time.`],
       ["Repositories", "5", "That reported on two or more of these days."],
-      ["Inputs hashed", "1,763,820", "Every skip hashes its inputs first, byte for byte."],
+      ["Inputs checked", "1,763,820", "A skip compares its recorded inputs before the command runs."],
       ["Largest single skip", `3${T}min`, "The most time one skipped command saved."],
       ["Longest unchanged", `22.0${T}h`, "The age of the oldest proof a skip used."],
     ],

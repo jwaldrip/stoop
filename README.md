@@ -6,7 +6,7 @@
 <h3 align="center">Run only what matters.</h3>
 
 <p align="center">
-  Wrap a command. <b>stoop</b> traces every file it reads, and skips it when none of them changed since it last passed.<br>
+  Wrap a command. <b>stoop</b> observes its repository inputs and skips it when its proof still matches.<br>
   No input lists to write, and none to keep current.
 </p>
 
@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="https://github.com/jwaldrip/stoop/actions/workflows/ci.yml"><img src="https://github.com/jwaldrip/stoop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/tracing-Linux%20%7C%20macOS%20opt--in-4b5868" alt="Tracing: Linux and macOS with DTrace opt-in">
+  <img src="https://img.shields.io/badge/overlay-Linux%20%7C%20macOS%20%7C%20Windows%20source-4b5868" alt="Overlay: Linux, macOS and Windows source builds">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4b5868" alt="MIT license"></a>
 </p>
 
@@ -39,26 +39,36 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
   <img src="assets/demo-terminal-dark.png#gh-dark-mode-only" alt="Terminal: stoop runs cargo build and records 668 inputs, skips the same build in 289 ms, then explains that an edit to src/ignore.rs means the build would run." width="760">
 </p>
 
-<p align="center"><sub>Captured, not typed: a fresh clone of stoop building itself, Linux arm64 in a throwaway container, stoop at <code>c9082e1</code>. Only cargo's progress lines are cut.</sub></p>
+<p align="center"><sub>Captured from the earlier observer, not the overlay: a fresh clone of stoop building itself, Linux arm64 in a throwaway container, stoop at <code>c9082e1</code>. Only cargo's progress lines are cut.</sub></p>
 
 ## How it works
 
-1. Watch: By default, the command runs under a system-call tracer (ptrace and seccomp on Linux, opt-in DTrace on macOS). With `--observer overlay`, it runs through an overlay filesystem that records reads through its observed roots.
-   The observed view includes the checkout and selected tool-cache roots; reads outside those roots, network traffic, time, and randomness are not tracked. Unit-mode proofs are disabled for overlay runs.
-   Overlapping roots are dropped in selection order, with the checkout kept first. Any portion of a dropped ancestor outside the checkout remains untracked. Set `STOOP_DEBUG=1` to see dropped roots.
-2. Record: When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
-3. Compare: Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
-4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network makes the command run without recording a proof under the syscall tracer. The overlay does not track network use.
+1. Watch: stoop serves the repository through a filesystem overlay and observes the command's requests through that mount.
+2. Record: A passing run can record file contents, absent names, directory listings, relevant environment, and outputs inside the repository.
+3. Compare: Next time stoop checks those inputs, the effective ignore rules, outputs, and any probe results. If they match, the command is skipped.
+4. When unsure, run: A missing proof or an unavailable overlay makes the command run. Unsafe observations prevent a proof from being recorded.
+
+Opened files inside the repository count whether tracked by Git or not. A names-only directory listing counts Git-tracked names, except at the repository root, whose listing never counts. Attribute-bearing listings also observe the files whose attributes they return. Outside Git and inside a nested repository, names-only listings count every name.
+
+The overlay does not observe files outside the repository, network activity, the clock, or randomness. A toolchain updated in place outside the repository is not detected.
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
 Proofs live in `<root>/.stoop` unless `--store DIR` or `STOOP_STORE` chooses another store. An external store includes the Git origin URL in automatic keys, keeping different repositories apart while allowing checkouts of the same origin to share proofs. Without an origin, stoop uses the root's absolute path, so moving that root gives it a cold cache in an external store. Explicit `--key` names remain unchanged, but a proof still has to match the working directory and repository scope.
 
-Proofs are specific to their operating system, architecture, observer and observer version. Overlay proofs also include the observed roots and policy; they cannot be reused by ptrace or DTrace. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. Tracer version 15 and the planner treat version 14 and older proofs as cold because earlier Unix socket peer checks could miss an outside holder. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown.
+Proofs are specific to their operating system, architecture, overlay version and observed view. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown.
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
 Failed recording runs normally retain prior proofs. A failed forced run with a matching proof drops the key's local proofs; `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated. The action sets the switch for record-role jobs using the binary in on or shadow mode.
+
+## Upgrading to the overlay
+
+This release removes ptrace and DTrace tracing. Existing proofs go cold; the next eligible passing run records them again. A network-dependent command can now be recorded and skipped, so use `--probe` when external state can change its result.
+
+On `ubuntu-slim`, the overlay cannot start, so commands run without proofs even where the earlier tracer could skip them. To go back, pin both the binary and the Action to the previous release.
+
+Runtime shims are removed. Setting `STOOP_SHIMS` prints a removal notice, and `stoop prune --shims` exits 2 with a removal message. `STOOP_MACOS_TRACE` and the Action's `dtrace` input are ignored with a notice.
 
 ## One step in GitHub Actions
 
@@ -139,9 +149,11 @@ Without a pinned version, the installer finds the latest GitHub release. It plac
 
 The SHA-256 check detects corruption and a tampered mirror, but a compromised release could replace both the archive and its checksum. When `gh` is installed, the installer verifies GitHub build provenance; otherwise it reports that the check was skipped. Provenance identifies the build, not whether its source is safe. `curl | sh` trusts the domain and TLS to deliver the installer.
 
-`--observer auto` (the default) uses the existing tracer: ptrace and seccomp on Linux, or DTrace on macOS when `STOOP_MACOS_TRACE=dtrace` is set. `--observer overlay` explicitly selects the overlay filesystem on Linux, macOS, or Windows; it is never selected automatically. `--observer ptrace` selects Linux ptrace, and `--observer dtrace` selects macOS DTrace. Linux overlay mounting needs a working passwordless sudo helper; the Windows overlay requires Windows build 26100 or later. An unavailable explicit overlay fails with a reason instead of running unobserved.
+Linux tries four mount tiers in order: `fuse-userns`, `fuse-sudo`, `nfs-sudo`, then `fuse-host`. The first three use private namespaces; the last is visible host-wide. `STOOP_OVERLAY_TIERS` selects or reorders tiers for diagnosis.
 
-DTrace needs passwordless `sudo` and a system where DTrace may trace the command (a CI runner, or a Mac whose SIP was changed with `csrutil enable --without dtrace` from recovery mode). Run `stoop doctor` to check the host. When the default tracer is unavailable, stoop runs commands untraced without recording or skipping. `STOOP_DTRACE_DIAGNOSTIC=1` on macOS runs the command once under DTrace and prints what it did without recording a proof. macOS tracing cannot see Mach IPC, so a read that a system service performs for the command is not in the proof; see the blind spots section for other limits.
+macOS uses a loopback NFS mount. If `mount_nfs` is refused, check the Network Volumes privacy permission. Git checkout recording on macOS is under investigation after runs were refused as `.git` reads.
+
+Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when no mount starts, the command runs without a proof and returns its own exit status. Run `stoop doctor` to check the host.
 
 There is no Windows installer yet: build it with `cargo build --release`. On Windows, `stoop mcp`, `stoop plan` and `--status-fd` are not available, and `stoop sh` needs Git for Windows' `bash` on `PATH`: it skips the WSL launcher in System32 when it finds another `bash.exe` on an absolute `PATH` entry, and uses the bare name otherwise, which Windows can resolve to that launcher.
 
@@ -166,7 +178,6 @@ After stoop exits and the complete, intact stream has been read, a wrapper may r
 
 Probes and other helpers can run before the command and may have side effects. Hook transformations can change the correct plain argv and environment. No `--status-file` option is provided: a caller-visible file is not a trustworthy retry channel.
 
-Linux traces `openat2` with `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, and `RESOLVE_NO_MAGICLINKS` for relative paths without `..` or followed symlinks. It refuses other resolution flags, paths beneath `/proc`, shared argument memory, shared descriptor tables or filesystem contexts, and detected resolution races. Creating a missing final component without `O_EXCL` is also refused.
 
 The CI ledger, `stoop summary`, and `stoop prune --local` are not available on Windows. A Windows shell runs normally without publishing job records. Ledger rows are advisory because any process running as the same user can edit them. On macOS, extended ACLs inherited from the parent directory can widen read access despite private mode bits. Local pruning keeps locked keys and unrecognized files; the store can remain above its size limit when those files cannot be safely removed.
 
@@ -188,15 +199,6 @@ stoop explain -- cargo test    # say what would run and why (exit 1 if it would 
 stoop ls                       # list proofs
 ```
 
-On a traced `stoop run`, a recognized test, lint or build runner may produce a
-line such as `stoop: observed jest via npm (diagnostic only)`. This names
-successful launches seen through wrappers. It does not change the command or
-split its tests, and the observation is not saved in the proof. Warm skips,
-`--quiet`, `--no-record`, `stoop sh`, and `stoop explain` omit the line.
-Observation stops after 1,024 captured execs, 1,024 tracked tasks or 1,024
-pending child stops, or when an exec has more than 128 arguments or 16 KiB of
-argument bytes. Runners observed before a limit can still be reported; the
-command continues unchanged.
 
 ## Legacy changed placeholders
 
@@ -212,29 +214,29 @@ On a miss, stoop removes the placeholder and its owning option before running th
 
 | Counts as an input | How |
 |---|---|
-| Files read, executed, looked up or listed | Traced; every byte hashed, inside the repository and out |
-| A file that was absent and appears | Recorded as absent inside the repository |
-| The environment | Names count when named by the command or a traced input, observed by a runtime hook, or on the implicit runtime list. Runner names use repository inputs for ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
+| Repository files opened or given attributes | Their contents count, whether tracked by Git or not |
+| Absent names and directory listings | A missing name counts; a names-only listing counts tracked names, except at the repository root |
+| The environment | Names count when named by the command or a qualifying input, or on the implicit runtime list. Runner names use repository inputs for ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
-Before saving a proof, stoop also checks eligible inputs for changes during the run. Paths that overlap the command's own writes or lack a reliable physical route keep the earlier behavior. A timestamp, xattr or bind-alias change made by the command can make stoop refuse to record. Threads that share a working directory or descriptor table can redirect a path during a call. A raced call can be attributed to a file it did not affect, so an outside edit to that file can be recorded even if its earlier read route was observed correctly. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
+Another process can change the repository during a run without that change being observed. A file whose contents changed while its size and whole-second modification time stayed equal can prevent a proof from being recorded. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
 
 Environment relevance is a heuristic, not complete observation of `getenv`. Unnamed variables can be ignored, including runner variables named only by tools outside the repository. Dynamically assembled, encoded or compressed names can be missed, leaving stale output on a skip. Use `--env NAME` for such dependencies or `STOOP_ENV_COUNT_ALL=1` to restore the earlier default for unnamed non-runner names. `STOOP_ENV_SCAN_ALL` is accepted but does nothing. An incomplete applicable input scan counts conservatively. Recognized environment dumps keep their earlier full-environment handling. Writes to inherited GitHub Actions file-command paths refuse recording.
 
 Changed-unit hooks conservatively count their inherited environment, including runner variables. An explicit `--ignore-env` remains an exemption chosen by the caller.
 
-Since 0.7.0, stoop has opt-in Node.js and CPython runtime hooks. Set `STOOP_SHIMS=node,python` to select both, or name just one. The hooks add observations to the file tracer and do not replace it. They do not yet implement the beacon and write-ahead contract for incomplete observations. On Linux, after a `recvmsg` or `recvmmsg` call, stoop records a hooked run only if every installed hook file has an intact read lease and every install path is on ext4. Other or unidentified filesystems refuse the proof for that case. [Runtime hook controls and limits](shims/README.md).
 
 Decision diagnostics print changed paths by default. Paths can contain sensitive data. Set `STOOP_REDACT_PATHS=1` to show input and output categories without their paths. Environment values are never printed in environment-change diagnostics.
 
 The script can change after the post-admission witness and before Bash opens it, including while lookup and probes run. Ledger and summary trust the configured `RUNNER_TEMP` route supplied by the runner. If `stoop/` already existed, marker survival across a machine crash is not guaranteed; a crashed runner ends the job. A test-only injected panic can occur before the restore veto; no stock-release trigger for that interval is known. Fault-injection exclusion applies to the stock release profile and published binaries; a custom release build with debug assertions can enable it.
 
-stoop sees files. It can't see:
+The overlay's limits include:
 
-- The network: Overlay observations do not track network activity. A syscall-traced run that connects out isn't recorded, and stoop names where it connected. Cover it with `--probe`, or pass `--allow-network`.
-- The clock and randomness: Proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything. Run that nightly.
-- Services outside the process tree, and output written outside the repository.
+- Network activity: a network-dependent command can be recorded and skipped. Use `--probe` to check external state.
+- The clock and randomness: proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything.
+- Files outside the repository, including toolchains, and output written outside it.
+- Another process changing the repository during a run, and the repository root's directory listing.
 
 [Blind spots and how to cover them](https://stoop.build/docs/blind-spots.html)
 
@@ -248,7 +250,7 @@ Build caches have to know what a task depends on. Most are told; stoop finds out
 | Nx | Hashes a target's configured inputs: file sets, runtime values and environment variables ([docs](https://nx.dev/docs/reference/inputs)) |
 | Turborepo | Hashes every git-tracked file in the package by default; `inputs` narrows it ([docs](https://turborepo.dev/docs/crafting-your-repository/configuring-tasks)) |
 | `actions/cache` | You compose the key, usually from `hashFiles()` over globs you choose ([docs](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)) |
-| **stoop** | Traces the files the command actually opened, executed, looked up or listed |
+| **stoop** | Observes repository files and names the command accesses through its overlay |
 
 Those tools also offer task graphs and, in Bazel's case, remote execution. stoop restores outputs a command names with `--restore`; it is one binary around one command and works inside any of them.
 

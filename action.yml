@@ -13,7 +13,7 @@ inputs:
     required: false
     default: '300'
   dtrace:
-    description: macOS diagnostic level, off, list, or raw
+    description: Ignored for compatibility; prints a notice
     required: false
     default: 'off'
   binary:

@@ -40,7 +40,7 @@
   <dt><code>changed</code></dt>
   <dd>The inputs of the newest proof that differ, as <code>{"proof", "why", "path"}</code> entries.</dd>
   <dt><code>traced</code></dt>
-  <dd>False where tracing is unavailable: macOS without <code>STOOP_MACOS_TRACE=dtrace</code>, and Windows. There stoop never skips and records no proof, so explain always says run.</dd>
+  <dd>Reports whether the observer is available on the platform. The field alone does not prove that a mount started or that a run recorded a proof. Windows source builds need build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive.</dd>
 </dl>
 
 <h2 id="allow-run">Running commands</h2>
