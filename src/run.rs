@@ -2919,6 +2919,10 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
+    #[cfg(target_os = "macos")]
+    if overlay_requested(&o) && std::env::var_os("STOOP_MACOS_TRACE").is_some() {
+        eprintln!("stoop: STOOP_MACOS_TRACE is ignored by the overlay observer");
+    }
     let initial_key = o.key.clone().unwrap_or_default();
     if o.argv.is_empty() {
         eprintln!("stoop: no command given");
@@ -2929,19 +2933,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             report: Report::default(),
             how: How::Untraced,
         };
-    }
-    #[cfg(windows)]
-    if o.observer == Observer::Overlay {
-        if let Err(error) = crate::overlay::launch_windows::require_supported_build() {
-            eprintln!("stoop: {error}");
-            return Outcome {
-                status: 2,
-                key: initial_key,
-                measure: Default::default(),
-                report: Report::default(),
-                how: How::Untraced,
-            };
-        }
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = root_for(&o, &cwd);
@@ -3429,16 +3420,27 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     }
     #[cfg(target_os = "macos")]
-    if diagnostic_requested(
-        explain,
-        o.no_record,
-        env_switch("STOOP_DTRACE_DIAGNOSTIC", false),
-    ) {
+    if o.observer == Observer::Dtrace
+        && diagnostic_requested(
+            explain,
+            o.no_record,
+            env_switch("STOOP_DTRACE_DIAGNOSTIC", false),
+        )
+    {
         if let Some(outcome) = dtrace_diagnostic(&o, &cwd, &key) {
             return outcome;
         }
     }
     if !observer_available(&o) {
+        let reason = if overlay_requested(&o) {
+            observer_launch_error(
+                &o,
+                &crate::overlay::unavailable_reason()
+                    .unwrap_or_else(|| trace::UNAVAILABLE.to_owned()),
+            )
+        } else {
+            trace::UNAVAILABLE.to_owned()
+        };
         if !explain && !o.no_record && env_switch("STOOP_SHIM_DIAGNOSTIC", false) {
             if let Some(outcome) = shim_diagnostic(&o, &cwd, &key) {
                 return outcome;
@@ -3448,13 +3450,13 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             match &hook {
                 Some(h) => eprintln!(
                     "stoop: would run full {key} (not traced: {}): removed {}, argv {}",
-                    trace::UNAVAILABLE,
+                    reason,
                     hook::show(&h.removed),
                     hook::render(&h.argv)
                 ),
                 None => eprintln!(
                     "stoop: would run {key}: not traced ({}); no proof can be used",
-                    trace::UNAVAILABLE
+                    reason
                 ),
             }
             return Outcome {
@@ -3473,10 +3475,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
                 ),
                 None => eprintln!("stoop: run {key}: no compatible tracer"),
             }
-            eprintln!(
-                "stoop: not traced ({}); running without a proof",
-                trace::UNAVAILABLE
-            );
+            eprintln!("stoop: not traced ({}); running without a proof", reason);
         }
         return Outcome {
             status: plain(&o.argv, &[]),
@@ -5122,7 +5121,7 @@ fn lookup_worker(
                 );
                 let (mut diffs, first, environment_changed) =
                     environment_input_differences(env, input_diffs);
-                let options_changed = p.allow_network != Some(o.allow_network)
+                let options_changed = network_option_changed(p, o)
                     || p.ignore
                         .as_ref()
                         .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns_set);
@@ -5173,7 +5172,7 @@ fn lookup_worker(
             {
                 candidate_reason = "output";
                 vec![("removed output".to_string(), "present or unreadable")]
-            } else if p.allow_network != Some(o.allow_network)
+            } else if network_option_changed(p, o)
                 || p.ignore
                     .as_ref()
                     .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns_set)
@@ -6021,7 +6020,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         Ok(t) => t,
         Err(e) => {
             if !o.quiet {
-                eprintln!("stoop: not traced ({e}); running without a proof");
+                eprintln!(
+                    "stoop: not traced ({}); running without a proof",
+                    observer_launch_error(o, &e.to_string())
+                );
             }
             return Outcome {
                 status: plain(&o.argv, &[]),
@@ -6307,7 +6309,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 probes,
                 removed,
                 ignore: Some(ignore.patterns()),
-                allow_network: Some(o.allow_network),
+                allow_network: Some(recorded_allow_network(o, &trace)),
                 view: trace.overlay_view.clone(),
                 priors: Some(priors),
                 unplannable: merge_reasons(
@@ -6632,7 +6634,23 @@ fn resolve_observer(options: &Opts, value: Option<&OsStr>) -> (Observer, Option<
 }
 
 fn overlay_requested(options: &Opts) -> bool {
-    options.observer == Observer::Overlay
+    matches!(options.observer, Observer::Auto | Observer::Overlay)
+}
+
+fn network_option_changed(proof: &Proof, options: &Opts) -> bool {
+    proof.view.is_none() && proof.allow_network != Some(options.allow_network)
+}
+
+fn recorded_allow_network(options: &Opts, trace: &Trace) -> bool {
+    options.allow_network || trace.overlay_view.is_some()
+}
+
+fn observer_launch_error(options: &Opts, reason: &str) -> String {
+    if overlay_requested(options) {
+        format!("overlay could not start: {reason}")
+    } else {
+        reason.to_owned()
+    }
 }
 
 fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
@@ -6652,8 +6670,7 @@ fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
 }
 fn observer_available(options: &Opts) -> bool {
     match options.observer {
-        Observer::Auto => trace::supported(),
-        Observer::Overlay => cfg!(any(target_os = "macos", target_os = "linux", windows)),
+        Observer::Auto | Observer::Overlay => crate::overlay::available(),
         Observer::Ptrace => cfg!(target_os = "linux") && trace::supported(),
         Observer::Dtrace => {
             #[cfg(target_os = "macos")]
@@ -6938,6 +6955,94 @@ mod overlay_view_tests {
         assert_eq!(
             compute_view(&view),
             "2f03b2bd4f2982c54d4f63b6997e10604f8604cc981d5d075a9c679c994c73ed"
+        );
+    }
+
+    #[test]
+    fn flip_auto_uses_the_overlay_and_explicit_tracers_remain_selectable() {
+        let automatic = Opts::default();
+        assert!(overlay_requested(&automatic));
+        for observer in [Observer::Auto, Observer::Overlay] {
+            assert!(overlay_requested(&Opts {
+                observer,
+                ..Opts::default()
+            }));
+        }
+        for observer in [Observer::Ptrace, Observer::Dtrace] {
+            let selected = Opts {
+                observer,
+                ..Opts::default()
+            };
+            assert!(!overlay_requested(&selected));
+            assert_eq!(
+                resolve_observer(
+                    &automatic,
+                    Some(OsStr::new(match observer {
+                        Observer::Ptrace => "ptrace",
+                        Observer::Dtrace => "dtrace",
+                        _ => unreachable!(),
+                    }))
+                ),
+                (observer, None)
+            );
+        }
+    }
+
+    #[test]
+    fn flip_overlay_v1_proofs_are_cold() {
+        assert_eq!(trace::version::OVERLAY_VERSION, 2);
+        let mut old = trace::Provenance::overlay();
+        old.version = 1;
+        assert!(!old.is_overlay_match());
+        assert!(trace::Provenance::overlay().is_overlay_match());
+    }
+
+    #[test]
+    fn flip_overlay_network_option_does_not_invalidate_a_proof() {
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {}, "inputs": [],
+            "allow_network": true, "view": "view"
+        }))
+        .unwrap();
+        let mut options = Opts::default();
+        assert!(!network_option_changed(&proof, &options));
+        options.allow_network = true;
+        assert!(!network_option_changed(&proof, &options));
+        proof.view = None;
+        options.allow_network = false;
+        assert!(network_option_changed(&proof, &options));
+        options.allow_network = true;
+        assert!(!network_option_changed(&proof, &options));
+    }
+
+    #[test]
+    fn flip_overlay_records_network_as_allowed() {
+        let trace = Trace {
+            overlay_view: Some("view".into()),
+            ..Trace::default()
+        };
+        let options = Opts::default();
+        assert!(recorded_allow_network(&options, &trace));
+        assert!(!recorded_allow_network(&options, &Trace::default()));
+    }
+
+    #[test]
+    fn flip_overlay_failure_reports_its_reason() {
+        let options = Opts {
+            observer: Observer::Overlay,
+            ..Opts::default()
+        };
+        assert_eq!(
+            observer_launch_error(&options, "another process is in the root"),
+            "overlay could not start: another process is in the root"
+        );
+        let tracer = Opts {
+            observer: Observer::Ptrace,
+            ..Opts::default()
+        };
+        assert_eq!(
+            observer_launch_error(&tracer, "tracer error"),
+            "tracer error"
         );
     }
 
@@ -7260,10 +7365,7 @@ fn launch_linux_overlay(
     }
     (
         Err(LaunchError {
-            source: std::io::Error::other(format!(
-                "overlay could not start: {}",
-                reasons.join("; ")
-            )),
+            source: std::io::Error::other(reasons.join("; ")),
             child_started: false,
             teardown_failed: false,
             status: None,
@@ -7475,7 +7577,7 @@ fn launch_traced(
     if let Some(shims) = &launch {
         shims.exclude(&mut launch_ignore, cx.root);
     }
-    let trace_scope = (!cx.o.no_record)
+    let trace_scope = (!cx.o.no_record && !overlay_requested(cx.o))
         .then(|| trace_scope(cx.root, real_root, &launch_ignore, consumption_candidates));
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();

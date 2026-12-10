@@ -22,6 +22,29 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+/// Whether this platform can run the overlay. Mount availability is checked at launch.
+pub fn available() -> bool {
+    unavailable_reason().is_none()
+}
+
+/// A platform-level reason the overlay cannot start, if one is known before mounting.
+pub fn unavailable_reason() -> Option<String> {
+    #[cfg(windows)]
+    {
+        return launch_windows::require_supported_build()
+            .err()
+            .map(|error| error.to_string());
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        Some(crate::trace::UNAVAILABLE.to_owned())
+    }
+}
+
 /// A host object, stable for one run and never reused within it. On Unix it stands for a
 /// (device, inode) pair, on Windows for a (volume serial, 128-bit file id) pair; the `Host`
 /// implementation keeps the table that maps it to a directory-relative handle.

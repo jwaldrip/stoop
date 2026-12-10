@@ -45,7 +45,7 @@ pub(crate) fn require_supported_build() -> io::Result<()> {
     if build < 26100 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("unsupported Windows build {build}; overlay requires build 26100 or later"),
+            format!("unsupported Windows build {build}; the overlay needs build 26100 or later"),
         ));
     }
     Ok(())

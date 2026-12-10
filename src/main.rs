@@ -123,7 +123,7 @@ OPTIONS
   --env NAME        count this variable, even if it is not mentioned
   --ignore-env NAME exempt a variable (unless also named by --env)
   --no-learn-volatile  do not update the local volatility history
-  --allow-network   record runs that used the network (see BLIND SPOTS)
+  --allow-network   accepted for compatibility; the overlay never tracks network access
   --observer KIND   select auto, overlay, ptrace, or dtrace
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
@@ -162,9 +162,8 @@ ENVIRONMENT
   STOOP_SHIMS       default, off, or a comma-separated list of opt-in runtime hooks
   STOOP_SHIM_HOME   per-user runtime hook installation and event directory
   STOOP_SHIM_DIAGNOSTIC=1  report hook evidence without recording on untraced hosts
-  STOOP_DTRACE_DIAGNOSTIC=1  macOS with passwordless sudo: run the command under DTrace and print
-                    what it saw. Records nothing (see BLIND SPOTS). `list` adds the paths and
-                    the process tree, `raw` also prints every tracer line
+  STOOP_DTRACE_DIAGNOSTIC=1  with --observer dtrace on macOS, print what DTrace saw.
+                    Records nothing. `list` adds paths and processes; `raw` prints tracer lines
   STOOP_PASS_ENV    comma- or space-separated OIDC request variable names to pass;
                     requires --allow-id-token and disables proof use for the run
   STOOP_RESTORE     output paths to capture and restore, one per line
@@ -198,10 +197,10 @@ SHARING PROOFS
   Without push access, cache the `.stoop/` directory with the CI's own cache.
 
 BLIND SPOTS
-  stoop sees files, not behavior. It cannot see the network, the clock, or
-  randomness. Runs that use the network are not recorded (--allow-network
-  overrides). Proofs expire (--max-age) and STOOP_FULL=1 re-proves everything,
-  which bounds what the clock can hide. Output the command writes inside the
+  The overlay observes the repository, not network traffic, the clock, or
+  randomness. A networked step can be skipped unless a --probe names the
+  external state it depends on. Proofs expire (--max-age) and STOOP_FULL=1
+  re-proves everything, which bounds what the clock can hide. Output the command writes inside the
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
   Environment names count when the command or its inputs name them, a runtime
@@ -1418,7 +1417,7 @@ fn shell_publishing(
         }
         let reason = if !o.pass_env.is_empty() {
             Some("OIDC request credentials passed")
-        } else if !trace::supported() {
+        } else if !crate::overlay::available() {
             Some("tracing is unavailable")
         } else {
             None

@@ -115,11 +115,11 @@ function Invoke-Case($case, [bool] $overlay) {
         Write-Host "CASE ERROR $name missing output: $($case.Expected)"
         $passed = $false
     }
-    if ($overlay -and $case.RequireRecord -and $errors -notmatch 'stoop: recorded') {
+    if ($overlay -and $case.RequireRecord -and -not $unsupported -and $errors -notmatch 'stoop: recorded') {
         Write-Host "CASE ERROR $name missing stoop: recorded"
         $passed = $false
     }
-    $isUnsupported = $overlay -and $unsupported -and $errors -match 'unsupported Windows build .*overlay requires build 26100 or later'
+    $isUnsupported = $overlay -and $unsupported -and $errors -match 'unsupported Windows build .*the overlay needs build 26100 or later'
     $verdict = if ($passed) { 'PASS' } else { 'FAIL' }
     $detail = if ($isUnsupported) { ' (unsupported Windows build)' } elseif ($overlay -and $case.RequireRecord -and $passed) { ' recorded=1' } else { '' }
     Write-Host "CASE $verdict $name exit=$code$detail"
@@ -163,7 +163,7 @@ try {
         if (-not $remote) { $remote = $results["overlay-$name"].ErrorText }
         Write-Host "SHARE COMPARISON $name LOCAL=[$local] OVERLAY=[$remote]"
     }
-    $failed = @($results.Values | Where-Object { -not $_.Passed -and -not $_.Unsupported })
+    $failed = @($results.Values | Where-Object { -not $_.Passed })
     $unsupportedCases = @($results.Values | Where-Object { $_.Unsupported })
     if ($unsupportedCases.Count) { Write-Host "Overlay unsupported on Windows build $([Environment]::OSVersion.Version.Build): $($unsupportedCases.Name -join ', ')" }
     if ($failed.Count) { throw "Failed cases: $($failed.Name -join ', ')" }

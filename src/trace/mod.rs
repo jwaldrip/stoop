@@ -41,7 +41,8 @@ pub struct Touch {
 }
 use serde::{Deserialize, Serialize};
 
-pub const UNAVAILABLE: &str = "tracing needs Linux x86-64 or arm64 (ptrace and seccomp), or macOS with DTrace and STOOP_MACOS_TRACE=dtrace";
+pub const UNAVAILABLE: &str =
+    "the overlay observer needs Linux, macOS, or Windows build 26100 or later";
 const TRACER: &str = "ptrace-seccomp";
 pub(crate) mod identity;
 pub(crate) mod version;

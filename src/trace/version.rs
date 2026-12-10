@@ -6,7 +6,7 @@
 pub const TRACER_VERSION: u32 = 15;
 /// Version of the overlay observer's recording semantics.
 #[allow(dead_code)] // Integration tests include this module without every recorder.
-pub const OVERLAY_VERSION: u32 = 1;
+pub const OVERLAY_VERSION: u32 = 2;
 /// Overlay semantics older than this floor cannot be planned.
 #[allow(dead_code)]
 pub const MIN_PLANNABLE_OVERLAY_VERSION: u32 = 2;
