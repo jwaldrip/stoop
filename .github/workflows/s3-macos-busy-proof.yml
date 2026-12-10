@@ -19,13 +19,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f8f9d73e0ea7ddac5154a3cb5a2c0940e8328133
+          ref: 37594ecaae86a5c555dbf8ca766974a40e8e4cdf
       - name: Verify checked-out source
         shell: bash
         run: |
           actual="$(git rev-parse HEAD)"
           echo "PROOF_SOURCE_SHA=$actual"
-          test "$actual" = f8f9d73e0ea7ddac5154a3cb5a2c0940e8328133
+          test "$actual" = 37594ecaae86a5c555dbf8ca766974a40e8e4cdf
       - uses: dtolnay/rust-toolchain@stable
       - name: Build fixed and no-comparison binaries
         shell: bash
@@ -100,19 +100,29 @@ jobs:
               esac
               if [ "$kind" = root-write-negative ]; then BIN="$NEGATIVE_BIN"; else BIN="$FIXED_BIN"; fi
               unset STOOP_TEST_IGNORE_LATE_WRITES
+              start="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
               (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
                 STOOP_OVERLAY_TIERS=macos /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
                 "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$D/run.err"
               rc=$?
+              end="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
+              elapsed="$(awk -v a="$start" -v b="$end" 'BEGIN {printf "%.0f",(b-a)*1000}')"
               if [ -s "$D/ready" ]; then sudo -n kill "$(cat "$D/ready")" 2>/dev/null || true; fi
               outcome=FAIL
               case "$kind" in
                 descendant)
                   if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: a process started by the command is still running' "$D/run.err" && grep -Eq '^stoop: still running: .+ \(pid [0-9]+\)' "$D/run.err"; then outcome=PASS; fi ;;
                 detached-3|detached-30)
-                  if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by: .+ \(pid [0-9]+\)' "$D/run.err"; then outcome=PASS; fi ;;
+                  if [ "$rc" -eq 0 ] && [ "$elapsed" -ge 2000 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by: .*perl \(pid [0-9]+\)' "$D/run.err" && grep -q 'stoop: overlay retried elapsed_ms=0' "$D/run.err"; then outcome=PASS; fi ;;
                 root-30)
-                  if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -q '^stoop: held open by a process this user cannot see' "$D/run.err"; then outcome=PASS; fi ;;
+                  if [ "$rc" -eq 0 ] && [ "$elapsed" -ge 2000 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by(: .+| a process this user cannot see)' "$D/run.err" && grep -q 'stoop: overlay retried elapsed_ms=0' "$D/run.err"; then outcome=PASS; fi
+                  if grep -q '^stoop: held open by a process this user cannot see' "$D/run.err"; then
+                    echo "PROOF_ROOT_DETAIL runner=$PLATFORM sample=$i kind=not-visible"
+                  elif grep -q '^stoop: held open by:' "$D/run.err"; then
+                    echo "PROOF_ROOT_DETAIL runner=$PLATFORM sample=$i kind=visible"
+                  else
+                    echo "PROOF_ROOT_DETAIL runner=$PLATFORM sample=$i kind=missing"
+                  fi ;;
                 root-write)
                   if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: a request to change the checkout arrived after the command ended while another process still held it open' "$D/run.err"; then outcome=PASS; fi ;;
                 root-write-negative|root-read)
