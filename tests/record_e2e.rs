@@ -1928,6 +1928,7 @@ fn the_run_budget_for_prior_content_is_enforced() {
             "{stderr}"
         );
         assert!(!large.store().join("proofs/t.json").exists(), "{stderr}");
+        large.clean();
     } else {
         assert!(has_reason(&p, "too large"), "{:?}", reasons(&p));
     }
