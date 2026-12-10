@@ -490,6 +490,17 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         Ok(_) => return Err(io::Error::other("unexpected helper lifetime data")),
     }
     drop(parent_life);
+    #[cfg(feature = "fault-injection")]
+    {
+        // Fault injection for the review probe: the first process of the namespace fails
+        // before it reports started, as a refused proc mount does.
+        if std::env::var_os("STOOP_TEST_INIT_FAIL_BEFORE_START").is_some() {
+            return Err(stage_error(
+                "mount proc",
+                io::Error::from_raw_os_error(libc::EPERM),
+            ));
+        }
+    }
     mount_fs(
         "proc",
         b"/proc",
