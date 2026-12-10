@@ -17,6 +17,15 @@ pub(crate) struct Recorder {
     prior_bytes: Mutex<u64>,
 }
 
+/// Whether a prior identity names an empty regular file, executable or not.
+fn empty_file_id(prior: &str) -> bool {
+    let empty = blake3::hash(b"").to_hex().to_string();
+    prior
+        .strip_prefix("f:")
+        .or_else(|| prior.strip_prefix("x:"))
+        .is_some_and(|hash| hash == empty)
+}
+
 impl Recorder {
     /// Canonicalizes PATH directories by path, so the host must be constructed before its mount exists.
     pub(crate) fn new(root: PathBuf) -> Self {
@@ -177,9 +186,12 @@ impl Recorder {
                 let bind_enabled = std::env::var_os("STOOP_TEST_NO_BOUND_PRIORS").is_none();
                 #[cfg(not(feature = "fault-injection"))]
                 let bind_enabled = true;
+                // A kernel can answer a read of an empty file as end of file from its attributes, so the
+                // overlay sees no read to bind. An empty prior is bound whether or not a read was seen.
+                let empty = empty_file_id(&prior);
                 if bind_enabled
                     && first_change
-                    && trace.touched.get(path).is_some_and(|touch| touch.content)
+                    && (empty || trace.touched.get(path).is_some_and(|touch| touch.content))
                 {
                     trace.bound_priors.insert(key.clone());
                 }
