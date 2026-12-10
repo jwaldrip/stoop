@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -168,6 +169,7 @@ jobs:
       - run: cargo test
 
   macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: build and unit tests (macOS, untraced)
     runs-on: macos-latest
     steps:
@@ -180,6 +182,7 @@ jobs:
       - run: cargo test
 
   macos-dtrace:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: DTrace tracing (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
