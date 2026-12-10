@@ -106,6 +106,17 @@ mod tests {
     }
 
     #[test]
+    fn drive_and_share_roots_report_why_overlay_cannot_start() {
+        for root in [r"C:\", r"\\server\share\"] {
+            let error = super::runner::sweep(&[root.into()]).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "checkout is a drive or share root, which the overlay cannot map yet"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires the Windows SMB redirector"]
     fn maps_windows_loopback_smb() {
         use crate::overlay::smb::server::SmbServer;
