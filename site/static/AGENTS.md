@@ -96,7 +96,7 @@ Legacy commands may still pass `'{changed}'` or `'$STOOP_CHANGED'` as a quoted a
 
 ## What a skip means
 
-A skip compares the observed tracked inputs, relevant environment names and probe output. Only tracked files count in a Git repository: an opened file counts by content when Git tracks it, and an untracked file never counts. Names-only listings count tracked names, except at the repository root, whose listing does not count. Attribute-bearing listings also observe the tracked files whose attributes they return. Outside Git, and inside a nested repository or submodule, names-only listings count every name.
+A skip compares the observed tracked inputs, relevant environment names and probe output. Only tracked files count by content in a Git repository. An observed untracked path outside `.git` and the ignore rules can be held as absent from Git at its topmost untracked prefix. Adding that prefix or a path under it makes a matching proof run again; the prior state of an untracked path binds no file content. Names-only listings count tracked names, except at the repository root, whose listing does not count. Attribute-bearing listings also observe the tracked files whose attributes they return. Outside Git, and inside a nested repository or submodule, names-only listings count every name.
 
 A name is relevant if the command or a qualifying input names it, it is an implicit runtime setting, or it was forced with `--env`. A tool can read a variable without any of those signals; declare such dependencies with `--env`. `STOOP_ENV_COUNT_ALL=1` restores the earlier default for unnamed non-runner names. Effective ignore rules must also match.
 

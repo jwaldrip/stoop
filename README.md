@@ -48,9 +48,9 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 3. Compare: Next time stoop checks those inputs, the effective ignore rules, outputs, and any probe results. If they match, the command is skipped.
 4. When unsure, run: A missing proof or an unavailable overlay makes the command run. Unsafe observations prevent a proof from being recorded.
 
-In a Git repository only tracked files count. A file Git does not track never counts, even when the command reads it, and nothing under a directory that holds no tracked file counts, such as `node_modules`, `dist` or `target`. A tracked file counts by content when the command opens it, and also when the command gets its attributes through a stat or an attribute-bearing listing. A name the command looked for and did not find counts, compared against Git, so adding the file to Git makes the command run again. A names-only directory listing counts the tracked names in that directory, except at the repository root, whose listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.
+In a Git repository only tracked files count by content. A file Git does not track never counts by content, even when the command reads it, and nothing under a directory that holds no tracked file counts by content, such as `node_modules`, `dist` or `target`. An observed untracked path outside `.git` and the ignore rules can be held as absent from Git at its topmost untracked prefix. Adding that prefix or a path below it makes a matching proof run again. A tracked file counts by content when the command opens it, and also when the command gets its attributes through a stat or an attribute-bearing listing. A names-only directory listing counts the tracked names in that directory, except at the repository root, whose listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.
 
-The overlay does not observe files outside the repository, network activity, the clock, or randomness. Files Git does not track are served through the mount, but they never count. A toolchain updated in place outside the repository is not detected.
+The overlay does not observe files outside the repository, network activity, the clock, or randomness. Files Git does not track are served through the mount, but their content never counts. A toolchain updated in place outside the repository is not detected.
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
@@ -213,8 +213,8 @@ On a miss, stoop removes the placeholder and its owning option before running th
 
 | Counts as an input | How |
 |---|---|
-| Tracked files the command opens or inspects | Count by content when opened, and by attributes when a stat or an attribute-bearing listing returns them. Untracked files never count |
-| Absent names and directory listings | A missing name counts; a names-only listing counts tracked names, except at the repository root |
+| Tracked files the command opens or inspects | Count by content when opened, and by attributes when a stat or an attribute-bearing listing returns them. Untracked content never counts |
+| Absent names and directory listings | Eligible missing or untracked names are held absent from Git; a names-only listing counts tracked names, except at the repository root |
 | The environment | Names count when named by the command or a qualifying input, or on the implicit runtime list. Runner names count from tracked input files in ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
