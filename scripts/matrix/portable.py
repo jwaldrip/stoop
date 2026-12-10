@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 
-import dominance
+import proofs
 import fixtures
 import linux
 
@@ -19,7 +19,7 @@ BASE = Path(os.environ.get("RUNNER_TEMP", ".")) / "matrix-portable"
 
 def _results(runner):
     return {"runner": runner, "sha": os.environ.get("GITHUB_SHA"), "measurements": {},
-            "startup": {}, "checks": {name: [] for name in ("dominance", "reuse", "file_command", "teardown")},
+            "startup": {}, "checks": {name: [] for name in ("reuse", "file_command", "teardown")},
             "observations": {}, "failures": [], "repeat": os.environ.get("MATRIX_REPEAT", "1"),
             "job_name": os.environ.get("MATRIX_JOB_NAME", "")}
 
@@ -50,7 +50,7 @@ def prepare(runner):
                 raise RuntimeError(f"recording store already exists: {BASE / name}")
         seed = BASE / "seed"
         fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), seed)
-        modes = ("native", "dtrace", "overlay") if sys.platform == "darwin" else ("native", "overlay")
+        modes = ("native", "overlay")
         for mode in modes:
             shutil.copytree(seed / ".matrix-cache-seeds" / "npm", BASE / "caches" / mode / "npm")
             (BASE / "caches" / mode / "tmp").mkdir()
@@ -95,7 +95,7 @@ def _proofs(store, destination):
     destination.mkdir(parents=True, exist_ok=True)
     copy = destination / paths[0].name
     shutil.copy2(paths[0], copy)
-    return dominance.read_proof(copy), copy
+    return proofs.read_proof(copy), copy
 
 
 def collect(runner, steps):
@@ -106,8 +106,7 @@ def collect(runner, steps):
         if earlier.get("infrastructure_error"):
             return earlier
     evidence = BASE / "evidence"
-    modes = ("native", "dtrace", "overlay") if sys.platform == "darwin" else ("native", "overlay")
-    dtrace = steps.get("dtrace_probe", {}).get("outputs", {}).get("available") == "true"
+    modes = ("native", "overlay")
     refusal_path = evidence / "refusal.json"
     unsupported = runner == "windows-2022"
     refused = False
@@ -124,8 +123,6 @@ def collect(runner, steps):
         row = {}
         result["measurements"][workload] = row
         for mode in modes:
-            if mode == "dtrace" and not dtrace:
-                continue
             label = "nfs" if mode == "overlay" and sys.platform == "darwin" else "smb" if mode == "overlay" else mode
             store = BASE / "stores" / (mode + "-" + workload)
             marker = BASE / "markers" / (mode + "-" + workload)
@@ -164,7 +161,7 @@ def collect(runner, steps):
                     continue
                 provenance = proof.get("provenance") or {}
                 tracer = provenance.get("tracer")
-                expected = "dtrace" if mode == "dtrace" else "overlay-nfs" if label == "nfs" else "overlay-smb"
+                expected = "overlay-nfs" if label == "nfs" else "overlay-smb"
                 if tracer != expected:
                     result["failures"].append(f"{workload} {label}: tracer {tracer!r}, expected {expected}")
                 root = BASE / "cases" / mode / workload
@@ -231,7 +228,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("operation", choices=("prepare", "execute", "collect", "refusal"))
     parser.add_argument("--runner", default=os.environ.get("MATRIX_RUNNER", "unknown"))
-    parser.add_argument("--observer", choices=("native", "dtrace", "overlay"))
+    parser.add_argument("--observer", choices=("native", "overlay"))
     parser.add_argument("--workload", choices=fixtures.WORKLOADS)
     parser.add_argument("--phase", choices=("record", "skip"))
     parser.add_argument("--binary", type=Path)

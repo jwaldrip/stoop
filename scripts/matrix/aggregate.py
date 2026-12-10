@@ -98,7 +98,7 @@ def combine(artifacts, expected, jobs):
             result["measurements"] = {}
             result["startup"] = {}
             result["failures"] = []
-            result["checks"] = {name: [] for name in ("dominance", "reuse", "file_command", "teardown")}
+            result["checks"] = {name: [] for name in ("reuse", "file_command", "teardown")}
             result["observations"] = {}
             for artifact, sample in entries:
                 for workload, modes in sample.get("measurements", {}).items():
@@ -124,7 +124,7 @@ def combine(artifacts, expected, jobs):
             result = copy.deepcopy(first)
             result["measurements"] = {}
             result["failures"] = []
-            result["checks"] = {name: [] for name in ("dominance", "reuse", "file_command", "teardown")}
+            result["checks"] = {name: [] for name in ("reuse", "file_command", "teardown")}
             result["observations"] = {}
             for artifact, sample in entries:
                 job_name = sample.get("job_name")
@@ -179,13 +179,6 @@ def combine(artifacts, expected, jobs):
             result["observations"]["ci-sandbox"] = sandbox.get("phases", [])
             for phase in sandbox.get("phases", []):
                 result["failures"].extend(phase.get("failures", []))
-                for check in phase.get("dominance", []):
-                    item = copy.deepcopy(check)
-                    item["proof_artifact"] = artifact.parent.name
-                    for key in ("trace_proof", "overlay_proof"):
-                        if item.get(key):
-                            item[key] = f"{phase['phase']}/evidence/{item[key]}"
-                    result["checks"]["dominance"].append(item)
         elif runner in {"ubuntu-24.04", "ubuntu-24.04-arm"}:
             result["failures"].append("CI sandbox: not run, no result artifact")
         expected_workloads = fixtures.LINUX_WORKLOADS if runner in {"ubuntu-24.04", "ubuntu-24.04-arm"} else fixtures.WORKLOADS

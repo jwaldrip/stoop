@@ -13,8 +13,6 @@ class StartupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.object(startup, "BASE", Path(temp) / "matrix"), \
              patch.object(startup.sys, "platform", "darwin"):
             def run(argv, **kwargs):
-                if argv[0] == "sudo":
-                    return subprocess.CompletedProcess(argv, 1, stdout="dtrace unavailable")
                 if "--observer" in argv:
                     store = Path(argv[argv.index("--store") + 1]) / "proofs"
                     store.mkdir(parents=True)
@@ -32,8 +30,6 @@ class StartupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.object(startup, "BASE", Path(temp) / "matrix"), \
              patch.object(startup.sys, "platform", "darwin"):
             def run(argv, **kwargs):
-                if argv[0] == "sudo":
-                    return subprocess.CompletedProcess(argv, 1, stdout="dtrace unavailable")
                 if "--observer" in argv:
                     return subprocess.CompletedProcess(argv, 0, stdout="stoop: not traced (mount refused); running without a proof\n")
                 return subprocess.CompletedProcess(argv, 0, stdout="")
@@ -48,8 +44,6 @@ class StartupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, patch.object(startup, "BASE", Path(temp) / "matrix"), \
              patch.object(startup.sys, "platform", "darwin"):
             def run(argv, **kwargs):
-                if argv[0] == "sudo":
-                    return subprocess.CompletedProcess(argv, 1, stdout="dtrace unavailable")
                 if "--observer" in argv:
                     store = Path(argv[argv.index("--store") + 1]) / "proofs"
                     store.mkdir(parents=True)

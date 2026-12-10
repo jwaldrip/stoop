@@ -19,9 +19,8 @@ import threading
 import time
 
 import cache
-import dominance
 import fixtures
-import rename_cases
+import proofs
 from gate import TIER_TRACERS
 
 
@@ -74,11 +73,11 @@ def proof_at(store, key, latest=False):
         return None, None
     if latest:
         collection = json.loads(path.read_text(encoding="utf-8"))
-        proofs = collection.get("proofs") if isinstance(collection, dict) else None
-        if not isinstance(proofs, list) or not proofs or not isinstance(proofs[0], dict):
+        items = collection.get("proofs") if isinstance(collection, dict) else None
+        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
             raise ValueError(f"{path}: expected a nonempty proof collection")
-        return proofs[0], path
-    return dominance.read_proof(path), path
+        return items[0], path
+    return proofs.read_proof(path), path
 
 
 def root_count(proof, root, roots):
@@ -145,9 +144,8 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
         run_env["STOOP_OVERLAY_TIERS"] = tier
     else:
         run_env.pop("STOOP_OVERLAY_TIERS", None)
-    allow_network = mode == "ptrace" and run_env.get("MATRIX_ALLOW_NETWORK") == "1"
     command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", key,
-               "--observer", mode, *(["--allow-network"] if allow_network else []), "--", *argv]
+               "--observer", mode, "--", *argv]
     tracked = fixtures.tracked_snapshot(root)
     cache_states = workload_cache.snapshot() if workload_cache else None
     first = run(command, root, run_env, log.with_name(log.name + "-record.log"))
@@ -178,7 +176,6 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
               "record_seconds": first[2], "skip_seconds": second[2], "tracked_snapshot": tracked}
     result["replay_command_ran"] = "MATRIX_WORKLOAD_OK" in second[1]
     result["replay_reason"] = [line for line in replay_outer.splitlines() if "not traced" in line or "not recorded" in line]
-    result["tracer_allow_network"] = allow_network
     if cache_states is not None:
         result["cache_state"] = cache_states
     if inner is not None:
@@ -197,18 +194,6 @@ def _failed(results, message):
     print("FINDING " + message, flush=True)
     results["failures"].append(message)
 
-
-def nested_refusal(workload, observer, reasons):
-    if observer != "ptrace" or not reasons:
-        return None
-    allowed = ()
-    if workload in {"nested", "nested_overlay"}:
-        allowed = ("it traced another process", "it connected to a local service")
-    elif workload == "git-head":
-        allowed = ("it reads .git",)
-    if allowed and all(any(text in line for text in allowed) for line in reasons):
-        return "tracer refused, not compared"
-    return None
 
 
 def nested_outer_control(binary, root, env, store, log, tier, proof, workload, run=None):
@@ -267,10 +252,6 @@ def git_case_problems(workload, observer, proof, root):
     }
     path, prefixes = expected[workload]
     ids = inputs.get(Path(os.path.normpath(root / path)), set())
-    if observer == "ptrace" and workload in {"git-untracked-file", "git-untracked-dir"}:
-        raw = "src/scratch.txt" if workload == "git-untracked-file" else "build/out/data.txt"
-        ids |= inputs.get(Path(os.path.normpath(root / raw)), set())
-        prefixes = ("a", "f:", "x:")
     if not any(any(identity == prefix if prefix == "a" else identity.startswith(prefix) for prefix in prefixes)
                for identity in ids):
         problems.append(f"expected {path} {prefixes}, got {sorted(ids)}")
@@ -280,15 +261,12 @@ def git_case_problems(workload, observer, proof, root):
 def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
     work = evidence.parent / "matrix-work"
     work.mkdir(parents=True, exist_ok=True)
-    modes = [("native", None), ("ptrace", None)] + [("overlay", tier) for tier in tiers]
+    modes = [("native", None)] + [("overlay", tier) for tier in tiers]
     for workload in workloads:
         results["measurements"][workload] = {}
         for repeat in range(1, repeats + 1):
-            trace_proof = None
-            tracer_refused = False
-            pending = []
             for observer, tier in modes:
-                label = observer if observer != "overlay" else tier
+                label = observer if observer == "native" else tier
                 mode_data = results["measurements"][workload].setdefault(label, {
                     "requested_observer": observer, "requested_tier": tier,
                     "records": [], "record_samples": [], "skip_samples": [], "runs": [],
@@ -326,79 +304,46 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                         _failed(results, f"{workload} {label} repeat {repeat}: record failed; see {log.name}-record.log")
                     if run["skip_exit"] != 0:
                         _failed(results, f"{workload} {label} repeat {repeat}: second run failed; see {log.name}-skip.log")
-                    if observer != "native":
-                        if proof is None:
-                            if results.get("runner") == "ubuntu-slim" and observer == "overlay":
-                                if slim_fallback(run, tier):
-                                    run["classification"] = "ran without a proof on this runner"
-                                    results["observations"].setdefault("untraced-fallback", []).append(
-                                        {"workload": workload, "tier": label, "repeat": repeat,
-                                         "record_exit": run["record_exit"], "replay_exit": run["skip_exit"],
-                                         "reason": run["reason"], "replay_reason": run["replay_reason"]})
-                                else:
-                                    _failed(results, f"{workload} {label} repeat {repeat}: invalid untraced fallback; reason {run['reason']}")
-                                continue
-                            classification = nested_refusal(workload, observer, run["reason"])
-                            if classification:
-                                run["classification"] = classification
-                                tracer_refused |= classification == "tracer refused, not compared"
-                            else:
-                                _failed(results, f"{workload} {label} repeat {repeat}: no proof; reason {run['reason']}")
-                            continue
-                        provenance = proof.get("provenance") or {}
-                        for problem in git_case_problems(workload, observer, proof, root):
-                            _failed(results, f"{workload} {label} repeat {repeat}: {problem}")
-                        tracer = provenance.get("tracer")
-                        actual_tier = run["tier"] if observer == "overlay" else None
-                        expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(actual_tier)
-                        if expected is None or tracer != expected:
-                            _failed(results, f"{workload} {label} repeat {repeat}: tracer {tracer!r}, selected tier {actual_tier!r}, expected {expected!r}")
-                        if observer == "overlay" and tier != "auto" and actual_tier != tier:
-                            _failed(results, f"{workload} {label} repeat {repeat}: requested tier {tier}, selected {actual_tier!r}")
-                        roots = roots_for(root)
-                        record = {"tracer": tracer, "tier": actual_tier, "contract": provenance.get("contract"),
-                                  "input_count": root_count(proof, root, roots),
-                                  "unplannable": proof.get("unplannable", []),
-                                  "proof": str(path.relative_to(evidence)), "duration_ms": proof.get("duration_ms")}
-                        mode_data["records"].append(record)
-                        if not run["skipped"]:
-                            _failed(results, f"{workload} {label} repeat {repeat}: second run did not skip; see {log.name}-skip.log")
-                        if observer == "overlay" and workload in {"nested", "nested_overlay"}:
-                            control = nested_outer_control(binary, root, run_env, store, log, tier, proof, workload)
-                            run["outer_control"] = control
-                            if not all(control[key] for key in ("read_recorded", "write_recorded",
-                                                                "input_change_reran", "output_reflects_change")):
-                                _failed(results, f"{workload} {label} repeat {repeat}: nested outer proof/control failed: {control}")
-                        if observer == "ptrace":
-                            trace_proof = (proof, path, roots, run.get("tracked_snapshot"), run.get("cache_state"))
+                    if observer == "native":
+                        continue
+                    if proof is None:
+                        if results.get("runner") == "ubuntu-slim" and slim_fallback(run, tier):
+                            run["classification"] = "ran without a proof on this runner"
+                            results["observations"].setdefault("untraced-fallback", []).append(
+                                {"workload": workload, "tier": label, "repeat": repeat,
+                                 "record_exit": run["record_exit"], "replay_exit": run["skip_exit"],
+                                 "reason": run["reason"], "replay_reason": run["replay_reason"]})
                         else:
-                            pending.append((label, proof, path, roots, run.get("tracked_snapshot"), run.get("cache_state")))
+                            _failed(results, f"{workload} {label} repeat {repeat}: no proof; reason {run['reason']}")
+                        continue
+                    provenance = proof.get("provenance") or {}
+                    for problem in git_case_problems(workload, observer, proof, root):
+                        _failed(results, f"{workload} {label} repeat {repeat}: {problem}")
+                    tracer = provenance.get("tracer")
+                    actual_tier = run["tier"]
+                    expected = TIERS.get(actual_tier)
+                    if expected is None or tracer != expected or provenance.get("contract") != 2:
+                        _failed(results, f"{workload} {label} repeat {repeat}: tracer {tracer!r}, tier {actual_tier!r}, contract {provenance.get('contract')!r}")
+                    if tier != "auto" and actual_tier != tier:
+                        _failed(results, f"{workload} {label} repeat {repeat}: requested tier {tier}, selected {actual_tier!r}")
+                    record = {"tracer": tracer, "tier": actual_tier, "contract": provenance.get("contract"),
+                              "input_count": root_count(proof, root, roots_for(root)),
+                              "unplannable": proof.get("unplannable", []),
+                              "proof": str(path.relative_to(evidence)), "duration_ms": proof.get("duration_ms")}
+                    mode_data["records"].append(record)
+                    if not run["skipped"]:
+                        _failed(results, f"{workload} {label} repeat {repeat}: second run did not skip; see {log.name}-skip.log")
+                    if workload in {"nested", "nested_overlay"}:
+                        control = nested_outer_control(binary, root, run_env, store, log, tier, proof, workload)
+                        run["outer_control"] = control
+                        if not all(control[key] for key in ("read_recorded", "write_recorded",
+                                                            "input_change_reran", "output_reflects_change")):
+                            _failed(results, f"{workload} {label} repeat {repeat}: nested outer proof/control failed: {control}")
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     _failed(results, f"{workload} {label} repeat {repeat}: {error}")
                 finally:
                     if workload_cache is not None:
                         workload_cache.close()
-            for label, proof, path, roots, overlay_tracked, overlay_cache in pending:
-                if trace_proof is None:
-                    if tracer_refused:
-                        results["observations"].setdefault("not-compared", []).append(
-                            {"workload": workload, "mode": label, "reason": "tracer refused, not compared"})
-                    else:
-                        _failed(results, f"{workload} {label} repeat {repeat}: ptrace proof missing, dominance not measured")
-                    continue
-                original, original_path, _, trace_tracked, trace_cache = trace_proof
-                try:
-                    comparison = dominance.assess(original, proof, roots, root, case=workload,
-                                                  trace_tracked=trace_tracked, overlay_tracked=overlay_tracked)
-                    results["checks"]["dominance"].append({
-                        "name": f"{workload} / {label} / {repeat}", **comparison,
-                        "cache_state": cache.comparison(trace_cache, overlay_cache),
-                        "tracer_allow_network": workload in {"npm", "npm-cache-in-checkout"},
-                        "trace_proof": str(original_path.relative_to(evidence)),
-                        "overlay_proof": str(path.relative_to(evidence)),
-                    })
-                except (TypeError, ValueError) as error:
-                    _failed(results, f"{workload} {label} repeat {repeat}: cannot compare: {error}")
         for data in results["measurements"][workload].values():
             data["record"] = summary(data.pop("record_samples"))
             data["skip"] = summary(data.pop("skip_samples"))
@@ -407,7 +352,7 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
 def startup(binary, evidence, results, env, tiers):
     root = evidence.parent / "matrix-startup-root"
     root.mkdir(parents=True, exist_ok=True)
-    for observer, tier in [("native", None), ("ptrace", None)] + [("overlay", tier) for tier in tiers]:
+    for observer, tier in [("native", None)] + [("overlay", tier) for tier in tiers]:
         label = observer if observer != "overlay" else tier
         item = {"instrument": "driver time.perf_counter", "samples_ms": []}
         results["startup"][label] = item
@@ -432,7 +377,7 @@ def startup(binary, evidence, results, env, tiers):
                 provenance = (proof or {}).get("provenance") or {}
                 tracer = provenance.get("tracer")
                 actual_tier = selected_tier(output) if observer == "overlay" else None
-                expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(actual_tier)
+                expected = TIERS.get(actual_tier)
                 if (proof is None or expected is None or tracer != expected
                         or (observer == "overlay" and (provenance.get("contract") != 2
                                                        or (tier != "auto" and tier != actual_tier)))):
@@ -465,7 +410,7 @@ def network_observation(binary, evidence, results, env):
     thread.start()
     observations = []
     try:
-        for observer, allowed in (("ptrace", False), ("ptrace", True), ("overlay", False), ("overlay", True)):
+        for observer, allowed in (("overlay", False), ("overlay", True)):
             name = observer + ("-allow-network" if allowed else "-default")
             output = root / "received.txt"
             output.unlink(missing_ok=True)
@@ -496,8 +441,8 @@ def network_observation(binary, evidence, results, env):
 def fallback_control(binary, evidence, results, env, tiers):
     root = evidence.parent / "matrix-exit-root"
     root.mkdir(parents=True, exist_ok=True)
-    for observer, tier in [("ptrace", None)] + [("overlay", tier) for tier in tiers]:
-        label = observer if observer == "ptrace" else tier
+    for observer, tier in [("overlay", tier) for tier in tiers]:
+        label = tier
         run_env = env.copy()
         if observer == "overlay" and tier != "auto":
             run_env["STOOP_OVERLAY_TIERS"] = tier
@@ -554,7 +499,7 @@ def tool_boundary(binary, evidence, results, env):
         paths = [Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="stoop-matrix-", dir=parent))) / "input"
                  for parent in tool_roots]
         script = "import pathlib,sys; [pathlib.Path(p).read_bytes() for p in sys.argv[1:]]; print('MATRIX_TOOL_READ_OK')"
-        for observer in ("ptrace", "overlay"):
+        for observer in ("overlay",):
             for path in paths:
                 path.write_text("before\n", encoding="utf-8")
             store = evidence / "tool-boundary-stores" / observer
@@ -610,7 +555,7 @@ def main():
     evidence = Path(os.environ["RUNNER_TEMP"]) / "matrix-evidence"
     evidence.mkdir(parents=True, exist_ok=True)
     results = {"runner": args.runner, "sha": os.environ.get("GITHUB_SHA"), "measurements": {},
-               "startup": {}, "checks": {name: [] for name in ("dominance", "reuse", "file_command", "teardown")},
+               "startup": {}, "checks": {name: [] for name in ("reuse", "file_command", "teardown")},
                "failures": [], "observations": {}}
     if "MATRIX_SHELL_SOFT" in os.environ and "MATRIX_SHELL_HARD" in os.environ:
         results["observations"]["step-shell-limits"] = {
@@ -623,7 +568,6 @@ def main():
         run_corpus(binary, seed, evidence, results, env, args.repeats, tiers, workloads)
         if args.runner in {"ubuntu-24.04", "ubuntu-24.04-arm"} and not args.no_supplemental:
             tool_boundary(binary, evidence, results, env)
-            results["observations"]["rename-cases"] = rename_cases.observe(binary, evidence, env, execute, proof_at)
         if not args.no_supplemental:
             startup(binary, evidence, results, env, tiers)
             network_observation(binary, evidence, results, env)

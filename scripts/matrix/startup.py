@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-import dominance
+import proofs
 
 
 BASE = Path(os.environ.get("RUNNER_TEMP", ".")) / "matrix-startup"
@@ -31,11 +31,6 @@ def measure(binary, runner):
     command = ([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "exit 0"]
                if os.name == "nt" else ["/usr/bin/true"])
     modes = ["native", "overlay"]
-    if sys.platform == "darwin":
-        capability = subprocess.run(["sudo", "-n", "dtrace", "-V"], stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, errors="replace")
-        if capability.returncode == 0:
-            modes.insert(1, "dtrace")
     results = {"runner": runner, "instrument": INSTRUMENT, "modes": {}}
     for mode in modes:
         label = ("nfs" if sys.platform == "darwin" else "smb") if mode == "overlay" else mode
@@ -52,8 +47,6 @@ def measure(binary, runner):
             argv = command if mode == "native" else [str(binary), "run", "--root", str(root),
                     "--store", str(store), "--key", "startup", "--observer", mode, "--", *command]
             run_env = env.copy()
-            if mode == "dtrace":
-                run_env["STOOP_MACOS_TRACE"] = "dtrace"
             started = time.perf_counter()
             try:
                 process = subprocess.run(argv, cwd=root, env=run_env, stdout=subprocess.PIPE,
@@ -73,10 +66,10 @@ def measure(binary, runner):
                 if len(paths) != 1:
                     item["reason"] = f"no unique proof; exit {process.returncode}: {process.stdout.strip()}"
                     break
-                proof = dominance.read_proof(paths[0])
+                proof = proofs.read_proof(paths[0])
                 provenance = proof.get("provenance") or {}
                 tracer = provenance.get("tracer")
-                expected = "dtrace" if mode == "dtrace" else "overlay-nfs" if label == "nfs" else "overlay-smb"
+                expected = "overlay-nfs" if label == "nfs" else "overlay-smb"
                 if tracer != expected or (mode == "overlay" and provenance.get("contract") != 2):
                     item["reason"] = (f"tracer {tracer!r}, contract {provenance.get('contract')!r}; "
                                       f"expected {expected}, overlay contract 2; exit {process.returncode}: {process.stdout.strip()}")

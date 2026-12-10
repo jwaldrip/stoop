@@ -61,16 +61,16 @@ class ReuseFixtureTests(unittest.TestCase):
                 if path.exists() and not force_run:
                     return 0, "stoop: skip reuse-" + mode
                 path.parent.mkdir(parents=True, exist_ok=True)
-                tracer = "ptrace-seccomp" if mode == "ptrace" else "overlay-nfs"
+                tracer = "overlay-nfs"
                 path.write_text(json.dumps({"proofs": [{"provenance": {"tracer": tracer, "contract": 2}}]}))
                 return 0, "REUSE_EXECUTED"
             with patch.object(reuse, "execute", side_effect=execute):
-                archive = reuse.seed(Path("/fake/stoop"), folder, ["ptrace", "overlay"])
+                archive = reuse.seed(Path("/fake/stoop"), folder, ["overlay"])
                 for scenario in ("fresh", "moved", "recloned"):
-                    checks = reuse.replay(Path("/fake/stoop"), archive, folder, scenario, ["ptrace", "overlay"])
+                    checks = reuse.replay(Path("/fake/stoop"), archive, folder, scenario, ["overlay"])
                     self.assertTrue(all(item["passed"] for item in checks), checks)
                 force_run = True
-                checks = reuse.replay(Path("/fake/stoop"), archive, folder, "fresh", ["ptrace"])
+                checks = reuse.replay(Path("/fake/stoop"), archive, folder, "fresh", ["overlay"])
                 self.assertFalse(checks[0]["passed"])
 
 

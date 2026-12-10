@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 
-CHECKS = ("dominance", "reuse", "file_command", "teardown")
+CHECKS = ("reuse", "file_command", "teardown")
 FUSE_TRACER = "overlay-fuse"
 TIER_TRACERS = {
     "fuse-userns": FUSE_TRACER,
@@ -20,8 +20,6 @@ TIER_TRACERS = {
 
 
 def _requested_mode(mode):
-    if mode in {"ptrace", "dtrace"}:
-        return mode, None
     if mode in {"overlay", "overlay-fuse", "overlay-nfs", "overlay-smb"}:
         return "overlay", None
     tier = mode.removeprefix("overlay-")
@@ -82,11 +80,6 @@ def _tracer_findings(result):
                 prefix = f"{label} record {index}"
                 if not isinstance(record, dict):
                     message = f"{prefix}: invalid record"
-                elif observer in {"ptrace", "dtrace"}:
-                    expected = {"ptrace": "ptrace-seccomp", "dtrace": "dtrace"}[observer]
-                    actual = record.get("tracer")
-                    message = (f"{prefix}: requested {observer}, tracer {actual!r}, expected {expected}"
-                               if actual != expected else None)
                 elif observer == "overlay":
                     actual_tier = record.get("tier")
                     selected = actual_tier if tier == "auto" else tier
@@ -121,9 +114,7 @@ def _tracer_findings(result):
 def inspect(result):
     """Return all findings, failures, and whether a check was not measured.
 
-    Each correctness check is a list of named results. Dominance results carry
-    a violations list; the others carry a boolean passed. Each non-native mode
-    records requested_observer, requested_tier for overlays, and its proof records.
+    Checks carry a boolean passed; measurements record their requested overlay tier and proof.
     """
     if not isinstance(result, dict):
         return ["invalid results: expected an object"], ["invalid results: expected an object"], False
@@ -165,15 +156,6 @@ def inspect(result):
             label = f"{check} / {item.get('name', index)}" if isinstance(item, dict) else f"{check} / {index}"
             if not isinstance(item, dict):
                 messages = [f"{label}: invalid result"]
-            elif check == "dominance":
-                violations = item.get("violations")
-                if not isinstance(violations, list):
-                    messages = [f"{label}: invalid violations list"]
-                else:
-                    evidence = (f" artifact={item.get('proof_artifact', 'unknown')}"
-                                f" trace={item.get('trace_proof', 'unknown')}"
-                                f" overlay={item.get('overlay_proof', 'unknown')}")
-                    messages = [f"{label}: violation {violation}{evidence}" for violation in violations]
             elif item.get("passed") is True:
                 messages = []
             elif item.get("passed") is False:
@@ -189,7 +171,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path)
     parser.add_argument("--require-all", action="store_true", help="fail if a correctness check was not measured")
-    parser.add_argument("--report-only", action="store_true", help="report findings without gating")
     args = parser.parse_args(argv)
     failed = False
     unreadable = False
@@ -207,7 +188,7 @@ def main(argv=None):
         if not findings:
             print(f"{path}: correctness checks passed")
         failed |= bool(failures) or (args.require_all and missing)
-    return int(unreadable or (failed and not args.report_only))
+    return int(unreadable or failed)
 
 
 if __name__ == "__main__":

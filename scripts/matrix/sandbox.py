@@ -10,7 +10,6 @@ import sys
 
 import cache
 import hang
-import dominance
 import fixtures
 import linux
 
@@ -38,7 +37,7 @@ def phase(binary, seed, work, runner, name, watch=None):
     evidence.mkdir(parents=True, exist_ok=False)
     restriction = userns_restriction()
     results = {"runner": runner, "phase": name, "apparmor_userns": restriction,
-               "rows": [], "dominance": [], "failures": []}
+               "rows": [], "failures": []}
     if name == "lifted" and restriction != "0":
         results["failures"].append(f"lifted: unprivileged-userns restriction is {restriction!r}, expected 0")
     env = linux.environment(binary)
@@ -74,8 +73,7 @@ def phase(binary, seed, work, runner, name, watch=None):
         root = (work / "work" / workload).resolve()
         row = {"phase": name, "workload": workload}
         results["rows"].append(row)
-        proofs = {}
-        for observer in ("ptrace", "overlay"):
+        for observer in ("overlay",):
             workload_cache = None
             try:
                 fingerprint = fixtures.restore(seed, root, workload)
@@ -106,19 +104,10 @@ def phase(binary, seed, work, runner, name, watch=None):
                 if run.get("hang"):
                     detail = run["hang"]
                     results["failures"].append(f"{name} {workload} {observer}: HANG {detail['stage']}; capture {detail['capture_dir']}")
-                    if proof is not None:
-                        proofs[observer] = (proof, path, linux.roots_for(root), run.get("tracked_snapshot"))
                     continue
                 if run["record_exit"] != 0 or run["skip_exit"] != 0 or not run["command_ran"]:
                     results["failures"].append(f"{name} {workload} {observer}: command failed; see {log.name} logs")
-                classification = linux.nested_refusal(workload, observer, run["reason"]) if proof is None else None
-                if classification:
-                    item["classification"] = classification
-                    continue
-                if observer == "ptrace":
-                    if proof is None or tracer != "ptrace-seccomp" or not run["skipped"]:
-                        results["failures"].append(f"{name} {workload} ptrace: no valid record and skip; {run['reason']}")
-                elif name == "stock":
+                if name == "stock":
                     if proof is None and not any("not traced" in reason for reason in run["reason"]):
                         results["failures"].append(f"{name} {workload} overlay: no proof or visible fallback reason")
                     elif proof is not None and (linux.TIERS.get(run["tier"]) is None
@@ -139,29 +128,12 @@ def phase(binary, seed, work, runner, name, watch=None):
                     if not all(control[key] for key in ("read_recorded", "write_recorded",
                                                         "input_change_reran", "output_reflects_change")):
                         results["failures"].append(f"{name} {workload} overlay: nested outer control failed: {control}")
-                if proof is not None:
-                    proofs[observer] = (proof, path, linux.roots_for(root), run.get("tracked_snapshot"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 row[observer] = {"error": str(error)}
                 results["failures"].append(f"{name} {workload} {observer}: {error}")
             finally:
                 if workload_cache is not None:
                     workload_cache.close()
-        if name == "lifted" and "ptrace" in proofs and "overlay" in proofs:
-            tracer, tracer_path, _, trace_tracked = proofs["ptrace"]
-            overlay, overlay_path, roots, overlay_tracked = proofs["overlay"]
-            try:
-                comparison = dominance.assess(tracer, overlay, roots, root, case=workload,
-                                              trace_tracked=trace_tracked, overlay_tracked=overlay_tracked)
-                results["dominance"].append({"name": f"sandbox {name} / {workload}", **comparison,
-                                             "cache_state": cache.comparison(row["ptrace"].get("cache_state"),
-                                                                             row["overlay"].get("cache_state")),
-                                             "tracer_allow_network": row["ptrace"].get("tracer_allow_network", False),
-                                             "trace_proof": str(tracer_path.relative_to(evidence)),
-                                             "overlay_proof": str(overlay_path.relative_to(evidence))})
-                row["dominance_violations"] = len(comparison["violations"])
-            except (ValueError, TypeError) as error:
-                results["failures"].append(f"{name} {workload}: cannot compare proofs: {error}")
     _write(work / "sandbox-" / f"{name}.json", results)
     return results
 
@@ -196,7 +168,7 @@ def main():
             if args.phase is None or not args.reason:
                 raise ValueError("failure needs phase and reason")
             _write(args.work / "sandbox-" / f"{args.phase}.json", {"runner": args.runner, "phase": args.phase,
-                   "rows": [], "dominance": [], "failures": [f"{args.phase}: not run: {args.reason}"]})
+                   "rows": [], "failures": [f"{args.phase}: not run: {args.reason}"]})
         else:
             phases = []
             for name in ("stock", "lifted"):
@@ -204,7 +176,7 @@ def main():
                 if path.is_file():
                     phases.append(json.loads(path.read_text(encoding="utf-8")))
                 else:
-                    phases.append({"runner": args.runner, "phase": name, "rows": [], "dominance": [],
+                    phases.append({"runner": args.runner, "phase": name, "rows": [],
                                    "failures": [f"{name}: not run: missing phase result"]})
             _write(args.work / "sandbox.json", {"runner": args.runner, "phases": phases})
     except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

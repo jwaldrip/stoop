@@ -21,12 +21,6 @@ def _number(value):
         return None
     return f"{value:.6f}"
 
-def _cache_state(value):
-    if not isinstance(value, dict) or value.get("equal") is None:
-        return "not measured"
-    if value["equal"]:
-        return "equal " + json.dumps(value.get("ptrace"), sort_keys=True)
-    return "different " + json.dumps({"ptrace": value.get("ptrace"), "overlay": value.get("overlay")}, sort_keys=True)
 
 
 
@@ -40,7 +34,7 @@ def _pair(values, first, second):
 
 
 def _mode_order(mode):
-    preferred = {"native": 0, "ptrace": 1, "dtrace": 2}
+    preferred = {"native": 0}
     return preferred.get(mode, 3), mode
 
 
@@ -113,30 +107,6 @@ def render(result):
     limits = result.get("observations", {}).get("step-shell-limits")
     if limits is not None:
         lines.extend(["", f"Step shell descriptor limit: soft {_cell(limits.get('soft'))}, hard {_cell(limits.get('hard'))}."])
-    checks = result.get("checks", {}).get("dominance", [])
-    not_compared = result.get("observations", {}).get("not-compared", [])
-    if checks or not_compared:
-        lines.extend(["", "### Dominance", "",
-                      "| Check | Violations | Compared | Untracked tracer paths (overlay) | Listing ids not compared | Cache state |",
-                      "| --- | --- | --- | --- | --- | --- |"])
-        for check in checks:
-            untracked = check.get("untracked")
-            if isinstance(untracked, list):
-                details = [f"{item['key']} [{item.get('tracer_id', 'unknown')}] (held: {item.get('held') or 'not held'})" for item in untracked]
-                untracked_text = "; ".join(details[:8]) + (f"; +{len(details) - 8} more" if len(details) > 8 else "")
-            else:
-                untracked_text = "not measured"
-            listings = check.get("listings")
-            listing_text = ("; ".join(item["key"] for item in listings) + " (listing on both sides; ids not comparable)"
-                            if listings else "-" if isinstance(listings, list) else "not measured")
-            name = str(check.get("name")) + (" (tracer ran with --allow-network)" if check.get("tracer_allow_network") else "")
-            cells = [name, len(check.get("violations", [])), check.get("compared", "not measured"),
-                     untracked_text or "-", listing_text, _cache_state(check.get("cache_state"))]
-            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
-        for item in not_compared:
-            cells = [f"{item.get('workload')} / {item.get('mode')}", "not compared", "not measured",
-                     item.get("reason"), "not measured", "not measured"]
-            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     startup_failures = [(mode, data["reason"]) for mode, data in startup.items()
                         if isinstance(data, dict) and data.get("reason")]
     if startup_failures:
@@ -170,8 +140,8 @@ def render(result):
                      "; ".join(tiers) or "not measured", "; ".join(reasons) or "-"]
             lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
         lines.extend(["", "### CI sandbox", "",
-                      "| Phase | Workload | Ptrace | Overlay | Tier | Overlay reason | Dominance violations |",
-                      "| --- | --- | --- | --- | --- | --- | --- |"])
+                      "| Phase | Workload | Overlay | Tier | Overlay reason |",
+                      "| --- | --- | --- | --- | --- |"])
         sandbox_notes = []
         for phase in sandbox:
             for row in phase.get("rows", []):
@@ -183,16 +153,12 @@ def render(result):
                         return "not measured: " + item["error"]
                     return (f"proof={bool(item.get('proof'))}; ran={item.get('command_ran')}; "
                             f"exit={item.get('record_exit')}; skipped={item.get('skipped')}")
-                trace, overlay = row.get("ptrace", {}), row.get("overlay", {})
+                overlay = row.get("overlay", {})
                 phase_label = f"{phase.get('phase', 'unknown')} (apparmor_userns={phase.get('apparmor_userns')})"
                 cells = [phase_label, row.get("workload", "unknown"),
-                         state(trace), state(overlay), overlay.get("tier") or "not measured",
-                         "; ".join(overlay.get("reason", [])) or "-",
-                         row.get("dominance_violations", "not measured")]
+                         state(overlay), overlay.get("tier") or "not measured",
+                         "; ".join(overlay.get("reason", [])) or "-"]
                 lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
-                if row.get("workload", "").startswith("npm") and not trace.get("proof_recorded"):
-                    why = "; ".join(trace.get("reason", [])) or "no ptrace proof"
-                    sandbox_notes.append(f"- {_cell(phase.get('phase'))} / {_cell(row['workload'])}: no ptrace comparison: {_cell(why)}")
             for failure in phase.get("failures", []):
                 sandbox_notes.append(f"- {_cell(phase.get('phase', 'unknown'))}: {_cell(failure)}")
         if sandbox_notes:
@@ -203,7 +169,7 @@ def render(result):
     for phase in sandbox:
         for row in phase.get("rows", []):
             if row.get("workload") in {"nested", "nested_overlay"}:
-                for mode in ("ptrace", "overlay"):
+                for mode in ("overlay",):
                     if mode in row:
                         nested.append((f"sandbox {phase.get('phase')} / {row['workload']}", mode, row[mode]))
     if nested:
@@ -219,19 +185,6 @@ def render(result):
                        if control else "not measured")
             cells = [workload, f"{mode} / {run.get('tier') or '-'}", proof, inner.get("tier") or "none",
                      inner.get("untraced", "not measured"), "; ".join(inner.get("reasons", [])) or "-", access, changed]
-            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
-    renames = result.get("observations", {}).get("rename-cases", [])
-    if renames:
-        lines.extend(["", "### Rename observations (not a gate)", "",
-                      "| Case | Observer | Recorded | Input paths and ids | Result 1 | Run 2 | Result 2 | Tracer-only paths | Reason |",
-                      "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"])
-        for item in renames:
-            inputs = "; ".join(f"{entry['path']} = {entry['id']}" for entry in item.get("inputs", [])) or "-"
-            only = "; ".join(f"{entry['path']} = {entry['id']}" for entry in item.get("tracer_only", [])) or "-"
-            reason = item.get("error") or item.get("proof_error") or "; ".join(item.get("reason", [])) or "-"
-            cells = [item.get("case"), item.get("observer"), item.get("recorded", "not measured"), inputs,
-                     json.dumps(item.get("result1")), item.get("run2", "not measured"),
-                     json.dumps(item.get("result2")), only, reason]
             lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     boundary = result.get("observations", {}).get("tool-boundary", [])
     if boundary:
@@ -254,7 +207,7 @@ def render(result):
                 cells = [item["workload"], item["tier"], item["record_exit"], item["replay_exit"],
                          "; ".join(item["reason"])]
                 lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
-        exits = [item for item in result.get("observations", {}).get("exit-seven", []) if item.get("mode") != "ptrace"]
+        exits = result.get("observations", {}).get("exit-seven", [])
         if exits:
             lines.extend(["", "### Slim overlay availability", "",
                           "| Mode | Tier started | Command ran | Exit | Proof recorded | Reason |",

@@ -30,7 +30,6 @@ class WorkloadCache:
             self.paths["npm"] = npm
             self.env["npm_config_cache"] = str(npm)
             self.env["npm_config_offline"] = "true"
-            self.env["MATRIX_ALLOW_NETWORK"] = "1"
         except BaseException:
             shutil.rmtree(self.base)
             raise
@@ -43,6 +42,3 @@ class WorkloadCache:
             shutil.rmtree(self.base)
 
 
-def comparison(trace, overlay):
-    return {"equal": trace == overlay if trace is not None and overlay is not None else None,
-            "ptrace": trace, "overlay": overlay}

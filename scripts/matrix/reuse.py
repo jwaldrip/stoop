@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tarfile
 
-import dominance
+import proofs
 
 
 
@@ -44,7 +44,7 @@ def args(binary, root, mode, helper):
 
 def read_proof(root, mode):
     path = root / ".stoop" / "proofs" / ("reuse-" + mode + ".json")
-    return dominance.read_proof(path) if path.is_file() else None
+    return proofs.read_proof(path) if path.is_file() else None
 
 
 def valid(proof, mode):
@@ -52,8 +52,7 @@ def valid(proof, mode):
         return False
     provenance = proof.get("provenance") or {}
     tracer = provenance.get("tracer", "")
-    return tracer == "ptrace-seccomp" if mode == "ptrace" else (
-        tracer.startswith("overlay-") and provenance.get("contract") == 2)
+    return tracer.startswith("overlay-") and provenance.get("contract") == 2
 
 def fallback_reason(code, output):
     if code != 0 or "REUSE_EXECUTED" not in output:
@@ -158,8 +157,8 @@ def main():
     parser.add_argument("--output", type=Path)
     options = parser.parse_args()
     modes = options.modes.split(",")
-    if any(mode not in {"ptrace", "overlay"} for mode in modes):
-        raise SystemExit("reuse modes must be ptrace or overlay")
+    if any(mode != "overlay" for mode in modes):
+        raise SystemExit("reuse mode must be overlay")
     try:
         if options.operation == "seed":
             print(seed(options.binary.resolve(), options.folder, modes))
