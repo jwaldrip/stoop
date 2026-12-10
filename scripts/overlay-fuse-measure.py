@@ -26,6 +26,12 @@ CASES = [("native", "native", "native-direct", None)] + [
 ] + [
     (f"{tier}-instrumented-release-{mode}", tier, "instrumented-release", mode)
     for tier in FUSE_TIERS for mode in ("cached", "zero")
+] + [
+    (f"{tier}-{profile}-make-sample-{sample}", tier, profile,
+     "cached" if tier in FUSE_TIERS else None)
+    for tier in ("nfs-sudo", *FUSE_TIERS)
+    for sample in range(1, 6)
+    for profile in ("before-release", "standard-release")
 ]
 WORKLOADS = ("walk", "jest", "phases", "make")
 PHASES = ("walk-cold", "stat-after-walk", "read-cold", "stat-warm-1",
@@ -33,8 +39,14 @@ PHASES = ("walk-cold", "stat-after-walk", "read-cold", "stat-warm-1",
           "stat-one-file", "read-one-file", "missing-one-name")
 
 
-def workloads(profile):
-    return ("walk", "jest") if profile == "instrumented-release" else WORKLOADS
+def workloads(case_id, profile):
+    if "-make-sample-" in case_id:
+        return ("make",)
+    if profile == "native-direct":
+        return WORKLOADS
+    if profile == "instrumented-release":
+        return ("walk", "jest")
+    return ("walk", "jest", "phases")
 PAYLOAD = b"abcdefgh"
 
 # Outside each observed root, so the workload implementation is not one of the
@@ -516,12 +528,13 @@ def main():
     results_file = output / "results.json"
     rows = [{"case_id": case_id, "tier_requested": tier, "build_profile": profile,
              "requested_validity": mode, "actual_validity": None, "actual_validity_source": None,
+             "sample": int(case_id.rsplit("-", 1)[-1]) if "-make-sample-" in case_id else 1,
              "workload": workload, "invocation": invocation, "status": "pending",
              "state": "unknown", "actual_tier": None, "actual_tier_source": None,
              "exit_code": None, "elapsed_seconds": None,
              "log": f"logs/{case_id}-{workload}-{invocation}.log", "error": None}
             for case_id, tier, profile, mode in CASES
-            for workload in workloads(profile) for invocation in (1, 2)]
+            for workload in workloads(case_id, profile) for invocation in (1, 2)]
     results = {"architecture": platform.machine(), "system": platform.system(),
                "timeout_seconds": args.timeout,
                "build_labels_source": "caller-supplied paths; optimization, libc and assertion settings are not inspected",
@@ -590,7 +603,7 @@ def main():
         for case_id, tier, profile, mode in CASES:
             binary = None if tier == "native" else Path(binaries[profile]["path"])
             binary_error = None if tier == "native" else binaries[profile]["error"]
-            for workload in workloads(profile):
+            for workload in workloads(case_id, profile):
                 pair = [row for row in rows if row["case_id"] == case_id and row["workload"] == workload]
                 fixture = scratch / case_id / workload
                 store = scratch / "stores" / case_id / workload
