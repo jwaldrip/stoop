@@ -13,7 +13,7 @@ inputs:
     required: false
     default: '300'
   dtrace:
-    description: Ignored for compatibility; non-off values print a notice
+    description: Ignored; nonempty values other than off print a notice
     required: false
     default: 'off'
   binary:

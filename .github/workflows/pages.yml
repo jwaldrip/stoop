@@ -85,6 +85,12 @@ jobs:
           rc=0
           "$bin" explain --key demo -- cat sample.txt || rc=$?
           test "$rc" -eq 1
+          echo 'CAPTURE-ENV-RECORD'
+          APP_MODE=pass "$bin" run --key env-demo --env APP_MODE -- sh -c 'test "$APP_MODE" = pass'
+          echo 'CAPTURE-ENV-EXPLAIN'
+          rc=0
+          APP_MODE=fail "$bin" explain --key env-demo --env APP_MODE -- sh -c 'test "$APP_MODE" = pass' || rc=$?
+          test "$rc" -eq 1
           echo 'CAPTURE-END'
 
   deploy:
