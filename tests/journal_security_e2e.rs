@@ -61,6 +61,9 @@ impl Fixture {
             .current_dir(&self.base)
             .args(["sh", "--allow-id-token"])
             .arg(&self.script);
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            command.env("STOOP_DEBUG", "1");
+        }
         command
     }
 
@@ -672,6 +675,7 @@ fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
     use std::time::Instant;
 
     let fixture = Fixture::new();
+    eprintln!("overlap probe fixture: {}", fixture.base.display());
     let script = b"if [ \"${SECOND:-}\" = 1 ]; then\n  test -f \"$RUNNER_TEMP/stoop/journal.blocked\"\n  printf ran > second-ran\nelse\n  printf ready > first-ready\n  while [ ! -f first-go ]; do sleep 0.01; done\nfi\n";
     fs::write(&fixture.script, script).unwrap();
     seed_journal(&fixture, script);
@@ -680,9 +684,10 @@ fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
         .env_remove("STOOP_PASS_ENV")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
+    eprintln!("overlap probe first pid: {}", first.id());
     let deadline = Instant::now() + Duration::from_secs(5);
     while !fixture.base.join("first-ready").exists() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
@@ -700,8 +705,12 @@ fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
         .env_remove("STOOP_PASS_ENV")
         .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
         .env("SECOND", "1")
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
         .unwrap();
+    eprintln!("overlap probe second pid: {}", second.id());
+    let second = second.wait_with_output().unwrap();
     assert!(
         second.status.success(),
         "overlapping shell ran without a blocker: {}",

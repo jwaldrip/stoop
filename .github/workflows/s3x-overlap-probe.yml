@@ -1,0 +1,37 @@
+name: S3X overlapping shell tier probe
+on:
+  push:
+    branches: [probe/s3x-fuse-overlap]
+permissions:
+  contents: read
+jobs:
+  overlap:
+    name: Overlapping shell on NFS and FUSE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install overlay tools
+        run: sudo apt-get update && sudo apt-get install -y nfs-common make zsh fish dash jq
+      - name: Build isolated test
+        run: |
+          cargo test --locked --no-run --message-format=json --test journal_security_e2e > "$RUNNER_TEMP/build.json"
+          jq -r 'select(.reason == "compiler-artifact" and .target.name == "journal_security_e2e" and .profile.test == true and .executable != null) | .executable' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/test-exe"
+          test -s "$RUNNER_TEMP/test-exe"
+      - name: Diagnose overlap on both tiers
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          export CARGO_MANIFEST_DIR="$PWD"
+          export CARGO="$(rustup which cargo)"
+          bash scripts/s3x-overlap-probe.sh "$(cat "$RUNNER_TEMP/test-exe")"
+      - name: Save overlap output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s3x-overlap-output
+          path: ${{ runner.temp }}/overlap-*.log
+          if-no-files-found: ignore
+          retention-days: 3
