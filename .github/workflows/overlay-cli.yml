@@ -9,6 +9,7 @@ on:
       - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
+      - 'scripts/overlay-semantics.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -20,6 +21,7 @@ on:
       - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
+      - 'scripts/overlay-semantics.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -38,6 +40,8 @@ jobs:
       - name: Build stoop
         id: build
         run: cargo build --bin stoop
+      - name: Run overlay semantics
+        run: bash scripts/overlay-semantics.sh "$PWD/target/debug/stoop"
       - name: Run the CLI proof through sudo helper
         run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop"
       - name: Run overlay parity proof
