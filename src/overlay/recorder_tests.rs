@@ -576,3 +576,61 @@ fn cross_export_directory_rename_is_refused_and_unplannable() {
         trace.unplannable
     );
 }
+
+#[test]
+fn listing_verification_detects_external_entries_with_unchanged_stat() {
+    let root = PathBuf::from("/checkout");
+    let path = root.join("dir");
+    let stat = identity::DirSeen {
+        dev: 1,
+        ino: 2,
+        mtime_ns: 3,
+        ctime_ns: 4,
+    };
+    let seen = Seen::Dir(stat);
+    let recorder = Recorder::new(root);
+    recorder.touch(&path, seen.clone(), false);
+    let mut original = identity::Names::new();
+    original.insert(b"existing".as_slice().into());
+    recorder.listing(&path, stat, original);
+    assert!(recorder.needs_listing_verification(&path, &seen));
+    recorder.verify_listing_before_change(
+        &path,
+        &seen,
+        &[
+            OsStr::new("existing").to_owned(),
+            OsStr::new("outside").to_owned(),
+        ],
+    );
+    assert!(recorder
+        .finish()
+        .unsound
+        .iter()
+        .any(|reason| reason.starts_with("overlay input changed before write:")));
+}
+
+#[test]
+fn listing_verification_exempts_the_runs_own_entry_changes() {
+    let root = PathBuf::from("/checkout");
+    let path = root.join("dir");
+    let stat = identity::DirSeen {
+        dev: 1,
+        ino: 2,
+        mtime_ns: 3,
+        ctime_ns: 4,
+    };
+    let seen = Seen::Dir(stat);
+    let recorder = Recorder::new(root);
+    recorder.touch(&path, seen.clone(), false);
+    recorder.listing(&path, stat, identity::Names::new());
+    recorder.change(
+        &path.join("own"),
+        Some("a".into()),
+        None,
+        Some((1, 2)),
+        false,
+    );
+    assert!(!recorder.needs_listing_verification(&path, &seen));
+    recorder.verify_listing_before_change(&path, &seen, &[OsStr::new("own").to_owned()]);
+    assert!(recorder.finish().unsound.is_empty());
+}

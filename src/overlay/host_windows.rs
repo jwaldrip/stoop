@@ -1047,7 +1047,32 @@ impl WindowsHost {
                 }),
             };
             match current_seen {
-                Ok(current) => self.recorder.verify_before_change(&alias.path, &current),
+                Ok(current) => {
+                    if self
+                        .recorder
+                        .needs_listing_verification(&alias.path, &current)
+                    {
+                        if let Some(file) = file {
+                            match directory_names(file) {
+                                Ok(mut names) => {
+                                    if !self.hidden.is_empty() {
+                                        names
+                                            .retain(|name| !self.is_hidden(&alias.path.join(name)));
+                                    }
+                                    self.recorder.verify_listing_before_change(
+                                        &alias.path,
+                                        &current,
+                                        &names,
+                                    );
+                                }
+                                Err(_) => self.recorder.veto(
+                                    "overlay cannot verify a directory listing before changing it",
+                                ),
+                            }
+                        }
+                    }
+                    self.recorder.verify_before_change(&alias.path, &current);
+                }
                 Err(_) => self
                     .recorder
                     .veto("overlay cannot verify the prior identity"),
