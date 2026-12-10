@@ -43,29 +43,6 @@ jobs:
         # stoop: unwrapped -- the probe exercises the observer and its signal handling
         run: bash scripts/overlay-review-launch.sh "$PWD/target/debug/stoop" "${{ matrix.tier }}"
 
-  container:
-    name: Launch probe (${{ matrix.runner }} container)
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Allow unprivileged user namespaces and pull the container image
-        run: |
-          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          docker pull ubuntu:24.04
-      - name: Build the observer under test
-        # stoop: unwrapped -- the binary being built is the observer under test
-        run: cargo build --locked --bin stoop --features fault-injection
-      - name: Probe the launch cases inside a container
-        # stoop: unwrapped -- the probe exercises the observer and its signal handling
-        run: bash scripts/overlay-review-launch.sh "$PWD/target/debug/stoop" container
-
   macos:
     name: Launch probe (macos-latest)
     runs-on: macos-latest

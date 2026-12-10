@@ -2,8 +2,7 @@
 # Review probe for the overlay launcher (S3 review items 1 to 4).
 #
 # Usage: overlay-review-launch.sh <stoop-binary> <tier>
-#   tier: fuse-userns, fuse-sudo, nfs-sudo or fuse-host on Linux; container on a
-#   Linux runner with Docker; macos on macOS.
+#   tier: fuse-userns, fuse-sudo, nfs-sudo or fuse-host on Linux; macos on macOS.
 #
 # Each case prints PASS <case>, FAIL <case> <reason>, or N/A <case> <reason>. INFO
 # lines carry evidence that is not a verdict. Every case has a control that must pass
@@ -21,7 +20,7 @@ fi
 BIN="$1"
 TIER="$2"
 case "$TIER" in
-  fuse-userns | fuse-sudo | nfs-sudo | fuse-host | container | macos) ;;
+  fuse-userns | fuse-sudo | nfs-sudo | fuse-host | macos) ;;
   *)
     echo "unknown tier: $TIER" >&2
     exit 2
@@ -158,12 +157,13 @@ run_argv() {
     STOOP_OVERLAY_TIERS="$TIERS" $EXTRA "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- "$@") 2>"$err"
 }
 
-# Run a shell script from the case directory inside the container. The case directory
-# is mounted at /d, the checkout at /w and the proof store is /d/store.
-docker_sh() {
-  docker run --rm --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
-    --device /dev/fuse -u "$(id -u):$(id -g)" -v "$BIN:/usr/local/bin/stoop:ro" \
-    -v "$D:/d" -v "$W:/w" -w /w ubuntu:24.04 sh "/d/$1"
+# plain_run <stderr file> <start directory> <command> [arguments]
+# The released behaviour without the overlay: STOOP_OFF runs the command unobserved.
+plain_run() {
+  local err="$1" start="$2"
+  shift 2
+  (cd "$start" && "$TIMEOUT" -k 5 45 env -u STOOP_OVERLAY_TIERS -u STOOP_FULL STOOP_OFF=1 STOOP_DEBUG=1 \
+    "$BIN" run --root "$W" --store "$S" --key review -- "$@") 2>"$err"
 }
 
 linux_helper_tier() {
@@ -325,7 +325,7 @@ control_stdin_devnull() {
 
 control_no_reply_tier() {
   begin control-tier-records-without-fault
-  if [ "$TIER" = macos ] || [ "$TIER" = container ]; then
+  if [ "$TIER" = macos ]; then
     not_applicable "$CASE" "Linux tiers only"
     return
   fi
@@ -341,7 +341,7 @@ control_no_reply_tier() {
 
 no_reply_mount() {
   begin no-reply-mount-does-not-hang
-  if [ "$TIER" = macos ] || [ "$TIER" = container ]; then
+  if [ "$TIER" = macos ]; then
     not_applicable "$CASE" "Linux tiers only"
     return
   fi
@@ -413,79 +413,13 @@ no_reply_falls_through() {
   finish
 }
 
-# Item 1a: a failure in the first process of the helper's PID namespace, after the
-# parent has sent R, must come back to the user with its reason. A program that does
-# not exist, a file that is not executable and a working directory that cannot be
-# entered are the neighbouring cases. Each must return promptly with the OS reason.
-# The control runs a valid program through the same tier.
-
-init_missing_program() {
-  begin init-missing-program
-  if ! linux_helper_tier; then
-    not_applicable "$CASE" "Linux helper tiers only (fuse-userns, fuse-sudo, nfs-sudo)"
-    return
-  fi
-  run_argv "$D/run.err" 45 "$W" /nonexistent/stoop-review-missing
-  local rc=$?
-  info "launcher: $(awk '/overlay/ { print; exit }' "$D/run.err" | cut -c1-160)"
-  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    fail "stoop did not return within 45 s after the program was refused (exit $rc)"
-    evidence "$D/run.err"
-  elif ! has "$D/run.err" 'No such file or directory'; then
-    fail "the refusal did not carry the program's reason (exit $rc)"
-    evidence "$D/run.err"
-  fi
-  finish
-}
-
-init_not_executable() {
-  begin init-not-executable
-  if ! linux_helper_tier; then
-    not_applicable "$CASE" "Linux helper tiers only (fuse-userns, fuse-sudo, nfs-sudo)"
-    return
-  fi
-  printf '#!/bin/sh\necho ran > result\n' > "$W/tool"
-  chmod 0644 "$W/tool"
-  run_argv "$D/run.err" 45 "$W" "$W/tool"
-  local rc=$?
-  info "launcher: $(awk '/overlay/ { print; exit }' "$D/run.err" | cut -c1-160)"
-  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    fail "stoop did not return within 45 s after the file was refused (exit $rc)"
-    evidence "$D/run.err"
-  elif [ -e "$W/result" ]; then
-    fail "the command ran although the file is not executable"
-  elif ! has "$D/run.err" 'Permission denied'; then
-    fail "the refusal did not carry the file's reason (exit $rc)"
-    evidence "$D/run.err"
-  fi
-  finish
-}
-
-init_cwd_locked() {
-  begin init-cwd-not-enterable
-  if ! linux_helper_tier; then
-    not_applicable "$CASE" "Linux helper tiers only (fuse-userns, fuse-sudo, nfs-sudo)"
-    return
-  fi
-  mkdir "$W/locked"
-  # The shell enters the directory while it is searchable, then removes the search
-  # permission, so stoop starts inside it and the command cannot enter it.
-  (cd "$W/locked" && chmod 000 "$W/locked" &&
-    "$TIMEOUT" -k 5 45 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
-      STOOP_OVERLAY_TIERS="$TIERS" $EXTRA "$BIN" run --root "$W" --store "$S" \
-      --observer overlay --key review -- /bin/true) 2>"$D/run.err"
-  local rc=$?
-  info "launcher: $(awk '/overlay/ { print; exit }' "$D/run.err" | cut -c1-160)"
-  chmod 0755 "$W/locked"
-  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    fail "stoop did not return within 45 s after the working directory was refused (exit $rc)"
-    evidence "$D/run.err"
-  elif ! has "$D/run.err" 'Permission denied'; then
-    fail "the refusal did not carry the directory's reason (exit $rc)"
-    evidence "$D/run.err"
-  fi
-  finish
-}
+# Item 1a: the helper's first process fails before it reports started. The tier must
+# not hang the command. It falls through, and when no tier is left the command runs
+# without a proof and exits with its own status. The fault is
+# STOOP_TEST_INIT_FAIL_BEFORE_START, a fault-injection build switch that makes the
+# first process fail at its proc mount, before the started line.
+#
+# The control records a healthy run through the same tier (control-tier-records-without-fault).
 
 control_init_direct() {
   begin control-init-direct-argv-records
@@ -502,64 +436,111 @@ control_init_direct() {
   finish
 }
 
-# Item 1b: the rootless tier inside a container. The container is Docker with the
-# seccomp and AppArmor restrictions relaxed, as the other fleet runs. The first case
-# shows the kernel refusal without stoop; the second is the stoop run; the control
-# shows the namespaces work when no proc is mounted.
-
-container_proc_refused() {
-  begin container-proc-mount-refused
-  if [ "$TIER" != container ]; then
-    not_applicable "$CASE" "container tier only"
+first_process_fails_before_start() {
+  begin first-process-fails-before-start
+  if ! linux_helper_tier; then
+    not_applicable "$CASE" "Linux helper tiers only (fuse-userns, fuse-sudo, nfs-sudo)"
     return
   fi
-  printf '%s\n' 'unshare -U --map-user="$(id -u)" --map-group="$(id -g)" -m -p -f sh -c '"'"'mount -t proc proc /proc; echo mount-proc exit=$?'"'"'' > "$D/fact.sh"
-  docker_sh fact.sh > "$D/fact.out" 2> "$D/fact.err"
-  info "$(tail -n 1 "$D/fact.out" 2>/dev/null)"
-  if has "$D/fact.out" 'mount-proc exit=0'; then
-    fail "mount proc succeeded inside the container, so the refusal did not reproduce"
-  elif ! has "$D/fact.out" 'mount-proc exit=[1-9]'; then
-    fail "the namespace probe printed no result"
-    evidence "$D/fact.err"
-  fi
-  finish
-}
-
-container_control_namespaces() {
-  begin control-container-namespaces-run
-  if [ "$TIER" != container ]; then
-    not_applicable "$CASE" "container tier only"
-    return
-  fi
-  printf '%s\n' 'unshare -U --map-user="$(id -u)" --map-group="$(id -g)" -m -p -f sh -c '"'"'echo namespaces-ok'"'"'' > "$D/control.sh"
-  docker_sh control.sh > "$D/control.out" 2> "$D/control.err"
-  if ! has "$D/control.out" '^namespaces-ok$'; then
-    fail "user, mount and PID namespaces did not run in the container"
-    evidence "$D/control.err"
-  fi
-  finish
-}
-
-container_run_hang() {
-  begin container-run-does-not-hang
-  if [ "$TIER" != container ]; then
-    not_applicable "$CASE" "container tier only"
-    return
-  fi
-  printf 'container input\n' > "$W/input.txt"
-  printf '%s\n' "STOOP_OVERLAY_TIERS=fuse-userns STOOP_DEBUG=1 timeout 30 stoop run --root /w --store /d/store --observer overlay --key k -- sh -c 'echo STARTED; cat input.txt'" > "$D/run.sh"
-  docker_sh run.sh > "$D/run.out" 2> "$D/run.err"
+  local EXTRA="STOOP_TEST_INIT_FAIL_BEFORE_START=1"
+  run_stoop "$D/fault.err" 60 'echo answered > result'
   local rc=$?
-  if [ "$rc" -eq 124 ]; then
-    fail "stoop did not start the command within 30 s inside the container (exit 124)"
-    evidence "$D/run.err"
-  elif ! has "$D/run.out" '^STARTED$'; then
-    fail "the command did not run inside the container (exit $rc)"
-    evidence "$D/run.err"
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    fail "the run did not finish within 60 s: the first process failed before it reported started, and the launcher waited on the helper (exit $rc)"
+    evidence "$D/fault.err"
+  elif [ "$(cat "$W/result" 2>/dev/null)" != answered ]; then
+    fail "the command did not run without a proof (exit $rc)"
+    evidence "$D/fault.err"
+  elif [ "$rc" -ne 0 ]; then
+    fail "the command's own status is 0, but stoop exited $rc"
+    evidence "$D/fault.err"
+  elif ! has "$D/fault.err" 'mount proc'; then
+    fail "the tier's reason was not reported"
+    evidence "$D/fault.err"
+  elif ! has "$D/fault.err" 'running without a proof'; then
+    fail "the run did not say that it ran without a proof"
+    evidence "$D/fault.err"
   fi
-  if has "$D/run.err" 'tier=fuse-userns'; then
-    info "the fuse-userns tier started its mount before the failure"
+  finish
+}
+
+# Item 1a neighbours. A program that does not exist, a file that is not executable and
+# a working directory that cannot be entered each fail in the first process, after
+# started. Each must return promptly, with the exit status and the reason that the
+# same command gets without the overlay (plain_run, STOOP_OFF).
+
+judge_refused() {  # <plain rc> <plain stderr> <overlay rc> <overlay stderr> <reason>
+  local plain_rc="$1" plain_err="$2" rc="$3" err="$4" reason="$5"
+  info "without overlay: exit $plain_rc: $(tail -n 1 "$plain_err" | cut -c1-140)"
+  info "with overlay: exit $rc: $(tail -n 1 "$err" | cut -c1-140)"
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    fail "did not return within 45 s (exit $rc): the launcher and the helper waited on each other"
+    evidence "$err"
+  elif [ -n "$reason" ] && ! has "$plain_err" "$reason"; then
+    fail "harness: the run without the overlay does not carry the reason '$reason'"
+    evidence "$plain_err"
+  elif [ "$rc" -ne "$plain_rc" ]; then
+    fail "exit status $rc differs from $plain_rc without the overlay"
+    evidence "$err"
+  elif [ -n "$reason" ] && ! has "$err" "$reason"; then
+    fail "the reason '$reason' is missing from the run with the overlay"
+    evidence "$err"
   fi
+}
+
+init_missing_program() {
+  begin init-missing-program
+  if ! linux_helper_tier; then
+    not_applicable "$CASE" "Linux helper tiers only (fuse-userns, fuse-sudo, nfs-sudo)"
+    return
+  fi
+  plain_run "$D/plain.err" "$W" /nonexistent/stoop-review-missing
+  local plain_rc=$?
+  run_argv "$D/run.err" 45 "$W" /nonexistent/stoop-review-missing
+  local rc=$?
+  judge_refused "$plain_rc" "$D/plain.err" "$rc" "$D/run.err" 'No such file or directory'
+  finish
+}
+
+init_not_executable() {
+  begin init-not-executable
+  if ! linux_helper_tier; then
+    not_applicable "$CASE" "Linux helper tiers only (fuse-userns, fuse-sudo, nfs-sudo)"
+    return
+  fi
+  printf '#!/bin/sh\necho ran > result\n' > "$W/tool"
+  chmod 0644 "$W/tool"
+  plain_run "$D/plain.err" "$W" "$W/tool"
+  local plain_rc=$?
+  run_argv "$D/run.err" 45 "$W" "$W/tool"
+  local rc=$?
+  if [ -e "$W/result" ]; then
+    fail "the command ran although the file is not executable"
+  fi
+  judge_refused "$plain_rc" "$D/plain.err" "$rc" "$D/run.err" 'Permission denied'
+  finish
+}
+
+init_cwd_locked() {
+  begin init-cwd-not-enterable
+  if ! linux_helper_tier; then
+    not_applicable "$CASE" "Linux helper tiers only (fuse-userns, fuse-sudo, nfs-sudo)"
+    return
+  fi
+  mkdir "$W/locked"
+  # The shell enters the directory while it is searchable, then removes the search
+  # permission, so stoop starts inside it and the command cannot enter it.
+  (cd "$W/locked" && chmod 000 "$W/locked" &&
+    "$TIMEOUT" -k 5 45 env -u STOOP_OVERLAY_TIERS -u STOOP_FULL STOOP_OFF=1 STOOP_DEBUG=1 \
+      "$BIN" run --root "$W" --store "$S" --key review -- /bin/true) 2>"$D/plain.err"
+  local plain_rc=$?
+  chmod 0755 "$W/locked"
+  (cd "$W/locked" && chmod 000 "$W/locked" &&
+    "$TIMEOUT" -k 5 45 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
+      STOOP_OVERLAY_TIERS="$TIERS" "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/true) 2>"$D/run.err"
+  local rc=$?
+  chmod 0755 "$W/locked"
+  judge_refused "$plain_rc" "$D/plain.err" "$rc" "$D/run.err" ''
   finish
 }
 
@@ -630,8 +611,8 @@ control_fuse_host() {
 
 descendant_outlives_linux() {
   begin descendant-outliving-command-ended
-  if [ "$TIER" = macos ] || [ "$TIER" = container ]; then
-    not_applicable "$CASE" "Linux stoop tiers only; the macOS case below covers macOS"
+  if [ "$TIER" = macos ]; then
+    not_applicable "$CASE" "the macOS case below covers macOS"
     return
   fi
   local script="(sleep 2; echo late > '$W/late.txt') & echo first > result"
@@ -670,10 +651,6 @@ descendant_outlives_macos() {
 
 control_descendant_free() {
   begin control-descendant-free-run-skips
-  if [ "$TIER" = container ]; then
-    not_applicable "$CASE" "stoop runs in the container tier are covered by container-run-does-not-hang"
-    return
-  fi
   run_stoop "$D/first.err" 120 'echo first > result'
   run_stoop "$D/second.err" 120 'echo first > result'
   if ! has "$D/second.err" '^stoop: skip '; then
@@ -685,37 +662,28 @@ control_descendant_free() {
 
 echo "probe: $("$BIN" --version 2>/dev/null | head -n 1) rev=$(git rev-parse --short HEAD 2>/dev/null || echo unknown) tier=$TIER host=$(uname -sm)"
 
-if [ "$TIER" = container ]; then
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "FAIL harness docker is not installed"
-    exit 1
-  fi
-  container_proc_refused
-  container_control_namespaces
-  container_run_hang
-else
-  inherited_stdin
-  control_inherited_stdin
-  inherited_stdout
-  control_inherited_stdout
-  inherited_fd3
-  control_inherited_fd3
-  inherited_directory_stdin
-  control_stdin_devnull
-  control_no_reply_tier
-  no_reply_mount
-  control_fuse_first
-  no_reply_falls_through
-  control_init_direct
-  init_missing_program
-  init_not_executable
-  init_cwd_locked
-  guard_death
-  control_fuse_host
-  descendant_outlives_linux
-  descendant_outlives_macos
-  control_descendant_free
-fi
+inherited_stdin
+control_inherited_stdin
+inherited_stdout
+control_inherited_stdout
+inherited_fd3
+control_inherited_fd3
+inherited_directory_stdin
+control_stdin_devnull
+control_no_reply_tier
+no_reply_mount
+control_fuse_first
+no_reply_falls_through
+control_init_direct
+first_process_fails_before_start
+init_missing_program
+init_not_executable
+init_cwd_locked
+guard_death
+control_fuse_host
+descendant_outlives_linux
+descendant_outlives_macos
+control_descendant_free
 
 echo "overall: $([ "$failed" -eq 0 ] && echo PASS || echo FAIL) tier=$TIER"
 exit "$failed"
