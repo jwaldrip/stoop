@@ -1,5 +1,7 @@
 name: Overlay comparison matrix
 on:
+  push:
+    branches: ['probe/s3-macos-bc3-*']
   workflow_dispatch:
     inputs:
       repeats:
@@ -57,12 +59,13 @@ jobs:
           persist-credentials: false
       - id: matrix
         env:
-          MATRIX_REPEATS: ${{ github.event_name == 'pull_request' && '1' || inputs.repeats }}
+          MATRIX_REPEATS: '1'
           MATRIX_TIERS: ${{ github.event_name == 'pull_request' && 'auto' || inputs.tiers }}
           MATRIX_EXTRA_A: ${{ inputs.linux_extra_a }}
           MATRIX_EXTRA_B: ${{ inputs.linux_extra_b }}
         run: python3 scripts/matrix/selection.py
   matrix_hang_tests:
+    if: ${{ false }}
     name: Matrix driver tests
     runs-on: ubuntu-slim
     steps:
@@ -74,6 +77,7 @@ jobs:
           python-version: '3.12'
       - run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts/matrix python3 -m unittest test_hang test_rename_cases
   build_linux_x86:
+    if: ${{ false }}
     name: Release binary (ubuntu-24.04)
     runs-on: ${{ matrix.target.runner }}
     strategy:
@@ -94,6 +98,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
   build_linux_arm:
+    if: ${{ false }}
     name: Release binary (ubuntu-24.04-arm)
     runs-on: ${{ matrix.target.runner }}
     strategy:
@@ -120,6 +125,7 @@ jobs:
           - {runner: macos-15-intel, artifact: matrix-bin-macos-x86_64, binary: stoop}
     steps: *matrix_build_steps
   build_windows:
+    if: ${{ false }}
     name: Release binary (windows-2025)
     runs-on: ${{ matrix.target.runner }}
     strategy:
@@ -130,7 +136,7 @@ jobs:
   linux_x86:
     name: Linux corpus (${{ matrix.target.runner }})
     needs: [select, build_linux_x86]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_x86.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 180
     strategy:
@@ -187,7 +193,7 @@ jobs:
   linux_arm:
     name: Linux corpus (${{ matrix.target.runner }})
     needs: [select, build_linux_arm]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_arm.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 180
     strategy:
@@ -198,7 +204,7 @@ jobs:
   slim:
     name: Slim corpus (${{ matrix.workload }})
     needs: [select, build_linux_x86]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_x86.result == 'success' }}
+    if: ${{ false }}
     runs-on: ubuntu-slim
     strategy:
       fail-fast: false
@@ -914,7 +920,7 @@ jobs:
   portable_windows:
     name: Portable ${{ matrix.target.runner }} ${{ matrix.repeat }}
     needs: [select, build_windows]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_windows.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 180
     strategy:
@@ -977,7 +983,7 @@ jobs:
   startup_windows:
     name: Startup ${{ matrix.target.runner }}
     needs: [select, build_windows]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_windows.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -989,7 +995,7 @@ jobs:
   reuse_seed_linux_x86:
     name: Reuse seed (${{ matrix.target.runner }})
     needs: [select, build_linux_x86]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_x86.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1027,7 +1033,7 @@ jobs:
   reuse_seed_linux_arm:
     name: Reuse seed (${{ matrix.target.runner }})
     needs: [select, build_linux_arm]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_arm.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1047,7 +1053,7 @@ jobs:
   reuse_seed_windows:
     name: Reuse seed (${{ matrix.target.runner }})
     needs: [select, build_windows]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_windows.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1057,7 +1063,7 @@ jobs:
   reuse_read_linux_x86:
     name: Reuse ${{ matrix.target.runner }} ${{ matrix.target.scenario }}
     needs: [select, build_linux_x86, reuse_seed_linux_x86]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_x86.result == 'success' && needs.reuse_seed_linux_x86.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1101,7 +1107,7 @@ jobs:
   reuse_read_linux_arm:
     name: Reuse ${{ matrix.target.runner }} ${{ matrix.target.scenario }}
     needs: [select, build_linux_arm, reuse_seed_linux_arm]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_arm.result == 'success' && needs.reuse_seed_linux_arm.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1121,7 +1127,7 @@ jobs:
   reuse_read_windows:
     name: Reuse ${{ matrix.target.runner }} ${{ matrix.target.scenario }}
     needs: [select, build_windows, reuse_seed_windows]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_windows.result == 'success' && needs.reuse_seed_windows.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       fail-fast: false
@@ -1131,7 +1137,7 @@ jobs:
   sandbox_linux_x86:
     name: CI sandbox (${{ matrix.target.runner }})
     needs: [select, build_linux_x86]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_x86.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       matrix:
@@ -1178,7 +1184,7 @@ jobs:
   sandbox_linux_arm:
     name: CI sandbox (${{ matrix.target.runner }})
     needs: [select, build_linux_arm]
-    if: ${{ !cancelled() && needs.select.result == 'success' && needs.build_linux_arm.result == 'success' }}
+    if: ${{ false }}
     runs-on: ${{ matrix.target.runner }}
     strategy:
       matrix:
@@ -1205,11 +1211,13 @@ jobs:
       - name: Join results and render report
         shell: bash
         env:
-          MATRIX_EXPECTED: ${{ needs.select.outputs.expected }}
+          MATRIX_EXPECTED: '["macos-latest","macos-15-intel"]'
         run: |
           set -euo pipefail
           python scripts/matrix/aggregate.py --artifacts "$RUNNER_TEMP/matrix-artifacts" --output "$RUNNER_TEMP/matrix-final" --expected "$MATRIX_EXPECTED" --repository "$GITHUB_REPOSITORY" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
           python scripts/matrix/report.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee "$RUNNER_TEMP/matrix-report.md" >> "$GITHUB_STEP_SUMMARY"
+      - name: Inject wrong overlay provenance
+        run: python scripts/matrix/probe_wrong_overlay.py "$RUNNER_TEMP/matrix-final"
       - name: Check correctness
         shell: bash
         run: |
