@@ -241,6 +241,274 @@ pub(crate) fn list_hash_of_names(names: &mut [Vec<u8>]) -> String {
     h.finalize().to_hex().to_string()
 }
 
+/// Whether a listed directory's identity is its tracked names: it lies inside this checkout's own Git
+/// repository (`root` holds a `.git`, and no nested repository sits between the directory and `root`).
+/// Every other listed directory keeps every name on disk.
+pub(crate) fn tracked_listing_applies(root: &Path, dir: &Path) -> bool {
+    dir.strip_prefix(root).is_ok()
+        && root.join(".git").exists()
+        && dir
+            .ancestors()
+            .take_while(|ancestor| *ancestor != root)
+            .all(|ancestor| !ancestor.join(".git").exists())
+}
+
+/// The git-tracked names of a checkout, from one reading of its index. A listed directory is
+/// identified by its tracked names (see `listing_id`), and every decision whether a path counts as
+/// tracked comes from this reading too.
+pub(crate) struct TrackedNames {
+    root: PathBuf,
+    /// Each directory, with the names the index tracks directly under it.
+    dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>,
+    /// Every tracked path, relative to the root.
+    files: std::collections::BTreeSet<Vec<u8>>,
+    /// Whether the volume folds names (APFS and NTFS by default). A tracked path can then be reached
+    /// under another spelling, so an exact miss is decided by file identity.
+    folds: bool,
+    #[cfg(unix)]
+    file_ids: std::sync::OnceLock<std::collections::HashSet<(u64, u64)>>,
+    #[cfg(unix)]
+    dir_ids: std::sync::OnceLock<std::collections::HashSet<(u64, u64)>>,
+    #[cfg(not(unix))]
+    lowered_files: std::sync::OnceLock<std::collections::HashSet<String>>,
+    #[cfg(not(unix))]
+    lowered_dirs: std::sync::OnceLock<std::collections::HashSet<String>>,
+}
+
+/// The largest `ls-files` listing one reading of the index may return.
+const INDEX_LISTING_BYTES: usize = 512 << 20;
+
+/// The device and inode of a path, without following a final link.
+#[cfg(unix)]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// A path from its bytes, as git records it.
+#[cfg(unix)]
+fn bytes_path(bytes: &[u8]) -> &Path {
+    Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes))
+}
+
+impl TrackedNames {
+    /// Reads the index once, through the bounded probe. An unreadable index is an error, and the
+    /// caller neither records nor reuses a decision made from it.
+    pub(crate) fn read(root: &Path) -> Result<Self, String> {
+        let listing = crate::gitprobe::output(
+            root,
+            &["ls-files", "--stage", "-z"],
+            &[],
+            INDEX_LISTING_BYTES,
+        )
+        .ok_or("cannot list the Git index")?;
+        let mut dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        let mut files = std::collections::BTreeSet::new();
+        for record in listing.split(|byte| *byte == 0) {
+            // Each record is `<mode> <object> <stage>`, a tab, then the path.
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let path = &record[tab + 1..];
+            files.insert(path.to_vec());
+            let mut parent: Vec<u8> = Vec::new();
+            for component in path.split(|byte| *byte == b'/') {
+                dirs.entry(parent.clone())
+                    .or_default()
+                    .insert(component.to_vec());
+                if !parent.is_empty() {
+                    parent.push(b'/');
+                }
+                parent.extend_from_slice(component);
+            }
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            dirs,
+            files,
+            folds: root.join(".GIT").symlink_metadata().is_ok(),
+            #[cfg(unix)]
+            file_ids: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            dir_ids: std::sync::OnceLock::new(),
+            #[cfg(not(unix))]
+            lowered_files: std::sync::OnceLock::new(),
+            #[cfg(not(unix))]
+            lowered_dirs: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The names directly under `rel` (empty for the root), in byte order.
+    pub(crate) fn names(&self, rel: &str) -> impl Iterator<Item = &Vec<u8>> {
+        self.dirs.get(rel.as_bytes()).into_iter().flatten()
+    }
+
+    /// Whether the index tracks the file at `rel`, which sits at `abs` on disk.
+    pub(crate) fn tracks_file(&self, rel: &str, abs: &Path) -> bool {
+        self.files.contains(rel.as_bytes()) || (self.folds && self.folded_file(rel, abs))
+    }
+
+    /// Whether the index tracks a file beneath the directory `rel`, which sits at `abs` on disk.
+    pub(crate) fn tracks_dir(&self, rel: &str, abs: &Path) -> bool {
+        self.dirs
+            .get(rel.as_bytes())
+            .is_some_and(|names| !names.is_empty())
+            || (self.folds && self.folded_dir(rel, abs))
+    }
+
+    /// On a folding volume, a tracked file is the same file as a tracked name under another spelling.
+    #[cfg(unix)]
+    fn folded_file(&self, _rel: &str, abs: &Path) -> bool {
+        let Some(id) = identity(abs) else {
+            return false;
+        };
+        self.file_ids
+            .get_or_init(|| {
+                self.files
+                    .iter()
+                    .filter_map(|file| identity(&self.root.join(bytes_path(file))))
+                    .collect()
+            })
+            .contains(&id)
+    }
+
+    /// On a folding volume, a tracked directory is the same directory as a tracked one's parent.
+    #[cfg(unix)]
+    fn folded_dir(&self, _rel: &str, abs: &Path) -> bool {
+        let Some(id) = identity(abs) else {
+            return false;
+        };
+        self.dir_ids
+            .get_or_init(|| {
+                self.dirs
+                    .iter()
+                    .filter(|(_, names)| !names.is_empty())
+                    .filter_map(|(dir, _)| identity(&self.root.join(bytes_path(dir))))
+                    .collect()
+            })
+            .contains(&id)
+    }
+
+    /// Without device and inode numbers, a folding volume is compared by lowercase names.
+    #[cfg(not(unix))]
+    fn folded_file(&self, rel: &str, _abs: &Path) -> bool {
+        self.lowered_files
+            .get_or_init(|| {
+                self.files
+                    .iter()
+                    .map(|file| String::from_utf8_lossy(file).to_lowercase())
+                    .collect()
+            })
+            .contains(&rel.to_lowercase())
+    }
+
+    #[cfg(not(unix))]
+    fn folded_dir(&self, rel: &str, _abs: &Path) -> bool {
+        self.lowered_dirs
+            .get_or_init(|| {
+                self.dirs
+                    .iter()
+                    .filter(|(_, names)| !names.is_empty())
+                    .map(|(dir, _)| String::from_utf8_lossy(dir).to_lowercase())
+                    .collect()
+            })
+            .contains(&rel.to_lowercase())
+    }
+
+    /// The `dl:` identity of a listed directory inside this checkout's repository.
+    pub(crate) fn listing_id(
+        &self,
+        root: &Path,
+        dir: &Path,
+        ignore: &crate::ignore::Ignore,
+    ) -> Result<String, String> {
+        let rel = dir
+            .strip_prefix(root)
+            .map_err(|_| "a listed directory is outside the checkout".to_owned())?
+            .to_str()
+            .ok_or("a listed directory path is not valid UTF-8")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for name in self.names(&rel) {
+            let text = std::str::from_utf8(name)
+                .map_err(|_| format!("a tracked name under {rel} is not valid UTF-8"))?;
+            let key = if rel.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{rel}/{text}")
+            };
+            // A tracked name the working tree no longer holds is gone from the listing.
+            if fs::symlink_metadata(dir.join(text)).is_ok() && !ignore.is_ignored(&key) {
+                names.push(name.clone());
+            }
+        }
+        Ok(format!("dl:{}", list_hash_of_names(&mut names)))
+    }
+}
+
+/// Whether a candidate input `rel` counts under the tracked rule, `abs` being its path on disk. A
+/// directory counts when git tracks a file beneath it, and a listing counts only then (T2). A file
+/// counts when git tracks it (T1). A name that is absent counts when its directory holds tracked
+/// files, and is then compared with git (T3).
+pub(crate) fn counts_as_tracked(names: &TrackedNames, rel: &str, abs: &Path, listed: bool) -> bool {
+    match fs::symlink_metadata(abs) {
+        Ok(metadata) if metadata.is_dir() => names.tracks_dir(rel, abs),
+        Ok(_) => names.tracks_file(rel, abs),
+        Err(_) if listed => names.tracks_dir(rel, abs),
+        Err(_) => {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            names.tracks_dir(parent, abs.parent().unwrap_or(abs))
+        }
+    }
+}
+
+/// The identity an input recorded as absent has now. A name that exists but git does not track is
+/// still absent for the proof (T1 and T3). A name git tracks is present. Outside the tracked rule
+/// (T5) the identity is unchanged.
+fn absent_adjust(
+    root: &Path,
+    rel: &str,
+    now: Option<String>,
+    index: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    let id = now.as_deref()?;
+    if id == "a" {
+        return now;
+    }
+    let path = from_key(root, rel);
+    if !tracked_listing_applies(root, &path) {
+        return now;
+    }
+    let Ok(names) = index.get_or_init(|| TrackedNames::read(root)).as_ref() else {
+        return None;
+    };
+    if counts_as_tracked(names, rel, &path, false) {
+        now
+    } else {
+        Some("a".to_owned())
+    }
+}
+
+/// The identity a listed directory has now. A directory inside this checkout's own repository is
+/// identified by the tracked names in `index`, which an operation reads at most once; any other
+/// directory, and any path that is not a directory, by the identity `identify` reads.
+fn listed_id_now(
+    root: &Path,
+    path: &Path,
+    inside: bool,
+    ignore: &crate::ignore::Ignore,
+    index: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    if inside
+        && tracked_listing_applies(root, path)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+    {
+        let tracked = index.get_or_init(|| TrackedNames::read(root));
+        return tracked.as_ref().ok()?.listing_id(root, path, ignore).ok();
+    }
+    identify(path, inside, true)
+}
+
 /// Every byte counts, whatever the file is: source, binary, archive, model weights.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn hash_file(path: &Path) -> io::Result<String> {
@@ -447,12 +715,41 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
     out.into_iter().map(|o| o.unwrap()).collect()
 }
 
+/// Compare recorded inputs under the default ignore rules. Production code passes a proof's own rules
+/// to `verify_with`.
+#[cfg(test)]
+pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
+    verify_with(
+        root,
+        inputs,
+        all,
+        &crate::ignore::Ignore::new(&[], None, &[]),
+    )
+}
+
+#[cfg(test)]
+pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) -> Vec<Mismatch> {
+    verify_seen_with(
+        root,
+        inputs,
+        all,
+        seen,
+        &crate::ignore::Ignore::new(&[], None, &[]),
+    )
+}
+
 /// Compare recorded inputs with the tree as it is now.
 /// With `all == false` the scan stops at the first difference.
-pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
+pub fn verify_with(
+    root: &Path,
+    inputs: &[Input],
+    all: bool,
+    ignore: &crate::ignore::Ignore,
+) -> Vec<Mismatch> {
     if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
         return vec![mismatch];
     }
+    let names = std::sync::OnceLock::new();
     let stop = AtomicBool::new(false);
     let results = par_map(inputs, |inp| {
         if !all && stop.load(Ordering::Relaxed) {
@@ -470,7 +767,14 @@ pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
         }
         let inside = !inp.path.starts_with('/');
         let listed = inp.id.starts_with("dl:");
-        let now = identify(&from_key(root, &inp.path), inside, listed);
+        let path = from_key(root, &inp.path);
+        let now = if listed {
+            listed_id_now(root, &path, inside, ignore, &names)
+        } else if inp.id == "a" {
+            absent_adjust(root, &inp.path, identify(&path, inside, false), &names)
+        } else {
+            identify(&path, inside, false)
+        };
         let diff = mismatch(inp, now.as_deref());
         if diff.is_some() {
             stop.store(true, Ordering::Relaxed);
@@ -524,10 +828,17 @@ impl Seen {
 }
 
 /// Reuse identities from earlier misses, recording only reads made by this miss.
-pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) -> Vec<Mismatch> {
+pub fn verify_seen_with(
+    root: &Path,
+    inputs: &[Input],
+    all: bool,
+    seen: &mut Seen,
+    ignore: &crate::ignore::Ignore,
+) -> Vec<Mismatch> {
     if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
         return vec![mismatch];
     }
+    let names = std::sync::OnceLock::new();
     let stop = AtomicBool::new(false);
     let known = &*seen;
     let results = par_map(inputs, |inp| {
@@ -546,15 +857,27 @@ pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) ->
         }
         let listed = inp.id.starts_with("dl:");
         let mut read = None;
-        let now = match known.get(&inp.path, listed) {
-            Some(now) => now,
+        let raw = match known.get(&inp.path, listed) {
+            Some(now) => now.map(str::to_owned),
             None => {
                 let inside = !inp.path.starts_with('/');
-                read = Some(identify(&from_key(root, &inp.path), inside, listed));
-                read.as_ref().and_then(|id| id.as_deref())
+                let path = from_key(root, &inp.path);
+                let id = if listed {
+                    listed_id_now(root, &path, inside, ignore, &names)
+                } else {
+                    identify(&path, inside, false)
+                };
+                read = Some(id.clone());
+                id
             }
         };
-        let diff = mismatch(inp, now);
+        // The cache holds raw identities. An absent input is judged against git here, uncached.
+        let now = if !listed && inp.id == "a" {
+            absent_adjust(root, &inp.path, raw, &names)
+        } else {
+            raw
+        };
+        let diff = mismatch(inp, now.as_deref());
         if diff.is_some() {
             stop.store(true, Ordering::Relaxed);
         }
@@ -1368,5 +1691,39 @@ mod post_hash_tests {
         };
         assert!(!identity::matches(&observation, &post, None));
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tracked_names_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_index_refuses_to_verify_a_tracked_listing() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "stoop-tracked-names-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/a"), b"a").unwrap();
+        let listing = format!("dl:{}", list_hash_of_names(&mut [b"a".to_vec()]));
+        let input = Input {
+            path: "dir".to_owned(),
+            id: listing,
+            oid: None,
+            oid_basis: None,
+        };
+
+        assert!(TrackedNames::read(&root).is_err());
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let mismatches = verify_with(&root, std::slice::from_ref(&input), true, &ignore);
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].why, "unreadable");
+        fs::remove_dir_all(root).unwrap();
     }
 }
