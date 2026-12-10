@@ -1352,16 +1352,14 @@ impl Host for UnixHost {
     fn setattr(&self, node: Node, set: &SetAttr) -> io::Result<Attr> {
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;
-        // The pin is the file the command opened. A truncate or a mode change goes through it, so
-        // an unlinked or replaced name does not stop either. Name-based changes still need a name.
+        // The pin is the file the command opened. Mode, size, owner, group and times go through it
+        // whether or not the name still exists, as the native calls do on an open file. A file with
+        // no pin is reached by its name alone.
         let pinned = entry.handle.clone();
         let named = self.current(entry);
-        if named.is_err()
-            && (set.uid.is_some()
-                || set.gid.is_some()
-                || set.atime.is_some()
-                || set.mtime.is_some())
-        {
+        let owner_or_times =
+            set.uid.is_some() || set.gid.is_some() || set.atime.is_some() || set.mtime.is_some();
+        if pinned.is_none() && named.is_err() && owner_or_times {
             return Err(errno(libc::ESTALE));
         }
         let mut changes = match &named {
@@ -1389,62 +1387,70 @@ impl Host for UnixHost {
         }
         if let Some(size) = set.size {
             let size = libc::off_t::try_from(size).map_err(|_| errno(libc::EOVERFLOW))?;
-            let fd = match &pinned {
-                Some(fd) => Arc::clone(fd),
-                None => {
-                    let (_, alias) = named
-                        .as_ref()
-                        .map_err(|err| errno(err.raw_os_error().unwrap_or(libc::ESTALE)))?;
+            let fd = match (&pinned, &named) {
+                // A pin open for writing takes the truncate as the command's own descriptor.
+                (Some(fd), _) if access_of(fd).is_some_and(|held| held != libc::O_RDONLY) => {
+                    Arc::clone(fd)
+                }
+                // Otherwise the name serves the truncate: identity-checked, and the owner rule applies.
+                (_, Ok((_, alias))) => {
                     Arc::new(self.open_for_data(entry, alias, libc::O_WRONLY)?)
                 }
+                // A read-only pin whose name is gone: the pinned inode is reopened for writing.
+                (Some(_), Err(_)) => Arc::new(self.upgrade_pin(entry, libc::O_RDWR)?),
+                (None, Err(err)) => return Err(errno(err.raw_os_error().unwrap_or(libc::ESTALE))),
             };
             if unsafe { libc::ftruncate(fd.as_raw_fd(), size) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             self.commit_once(&mut changes);
         }
-        let (stat, alias) = match named {
-            Ok(found) => found,
-            // Only the pin can answer for a file whose name is gone. Mode and size already reached
-            // it above; the name-based changes were refused before anything ran.
-            Err(err) => {
-                let pin = pinned.ok_or(err)?;
-                return attrs(&stat_fd(&pin)?);
-            }
-        };
-        if (set.uid.is_some() || set.gid.is_some())
-            && unsafe {
-                libc::fchownat(
-                    alias.parent.as_raw_fd(),
-                    alias.name.as_ptr(),
-                    set.uid.unwrap_or(u32::MAX),
-                    set.gid.unwrap_or(u32::MAX),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
         if set.uid.is_some() || set.gid.is_some() {
-            self.commit_once(&mut changes);
-        }
-        if set.atime.is_some() || set.mtime.is_some() {
-            let times = [to_timespec(set.atime), to_timespec(set.mtime)];
-            if unsafe {
-                libc::utimensat(
-                    alias.parent.as_raw_fd(),
-                    alias.name.as_ptr(),
-                    times.as_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
+            let (uid, gid) = (set.uid.unwrap_or(u32::MAX), set.gid.unwrap_or(u32::MAX));
+            let done = match (&pinned, &named) {
+                (Some(fd), _) => unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) },
+                (None, Ok((_, alias))) => unsafe {
+                    libc::fchownat(
+                        alias.parent.as_raw_fd(),
+                        alias.name.as_ptr(),
+                        uid,
+                        gid,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                },
+                (None, Err(_)) => return Err(errno(libc::ESTALE)),
+            };
+            if done != 0 {
                 return Err(io::Error::last_os_error());
             }
             self.commit_once(&mut changes);
         }
-        let _ = stat;
-        attrs(&stat_at(&alias.parent, &alias.name)?)
+        if set.atime.is_some() || set.mtime.is_some() {
+            let times = [to_timespec(set.atime), to_timespec(set.mtime)];
+            let done = match (&pinned, &named) {
+                (Some(fd), _) => unsafe { libc::futimens(fd.as_raw_fd(), times.as_ptr()) },
+                (None, Ok((_, alias))) => unsafe {
+                    libc::utimensat(
+                        alias.parent.as_raw_fd(),
+                        alias.name.as_ptr(),
+                        times.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                },
+                (None, Err(_)) => return Err(errno(libc::ESTALE)),
+            };
+            if done != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.commit_once(&mut changes);
+        }
+        // The pin answers for the command's file when there is one. A file with no pin answers by
+        // its name, and a file with neither was refused before anything changed.
+        match (pinned, named) {
+            (Some(fd), _) => attrs(&stat_fd(&fd)?),
+            (None, Ok((_, alias))) => attrs(&stat_at(&alias.parent, &alias.name)?),
+            (None, Err(err)) => Err(err),
+        }
     }
 
     fn create(
