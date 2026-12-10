@@ -4,7 +4,7 @@ param(
     [string] $Case,
     [ValidateRange(1, 100)]
     [int] $Rounds = 1,
-    [ValidateSet('idle', 'read', 'open')]
+    [ValidateSet('idle', 'read', 'open', 'delayed-release')]
     [string] $HolderState = 'read'
 )
 
@@ -124,6 +124,11 @@ try {
 [IO.File]::WriteAllText($env:STOOP_HOLDER_SIGNAL, $PID)
 $deadline = [DateTime]::UtcNow.AddSeconds(30)
 while (-not (Test-Path -LiteralPath $env:STOOP_HOLDER_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
+if ($env:STOOP_HOLDER_STATE -eq 'delayed-release') {
+    Start-Sleep -Seconds 1
+    [IO.File]::WriteAllText($env:STOOP_HOLDER_RESULT, 'released')
+    exit 0
+}
 $held = $null
 try {
     if ($env:STOOP_HOLDER_STATE -eq 'open') {
@@ -157,8 +162,19 @@ if ($held) { try { $held.Dispose() } catch {} }
                 if ($holder.HasExited) { throw 'Current-directory holder exited early' }
             }
             if ($Case -ne 'simultaneous') {
+                if ($Case -eq 'held-cwd' -and $HolderState -eq 'delayed-release') {
+                    $holderClock = [Diagnostics.Stopwatch]::StartNew()
+                    [IO.File]::WriteAllText($holderRelease, 'release')
+                }
                 [IO.File]::WriteAllText($firstRelease, 'exit')
                 Finish-Run $first 'first' 'busy'
+                if ($Case -eq 'held-cwd' -and $HolderState -eq 'delayed-release') {
+                    if ($holder.HasExited) { throw 'Holder exited before the busy refusal' }
+                    Wait-Until { $holder.HasExited } 'delayed holder exit'
+                    $holderClock.Stop()
+                    Write-Host "DELAYED_HOLDER_OK round=$round elapsed_ms=$($holderClock.ElapsedMilliseconds)"
+                    continue
+                }
             }
             $second = Start-Run $secondRoot $store "second-$round" $secondSignal $secondRelease
             Wait-Until { (Test-Path -LiteralPath $secondSignal) -or $second.Process.HasExited } 'second mapped command'

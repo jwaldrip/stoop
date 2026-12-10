@@ -447,6 +447,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         }
     };
     let mut refusal = process_refusal;
+    let mut busy_started = None;
     if child_started && result.is_ok() {
         for (drive, remote) in drives.iter().zip(&mapped_remotes).rev() {
             let started = std::time::Instant::now();
@@ -460,6 +461,13 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
                     "SMB clean disconnect settled in {} ms",
                     duration.as_millis()
                 ));
+            }
+            if clean
+                .as_ref()
+                .err()
+                .is_some_and(|error| matches!(error.raw_os_error(), Some(2401 | 2404)))
+            {
+                busy_started.get_or_insert(started);
             }
             let current = clean_refusal(clean, || server.open_paths());
             if refusal.is_none() {
@@ -487,6 +495,12 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         return Err(error(teardown_error, child_started, true, result.ok()));
     }
     if let Some(reason) = refusal {
+        if let Some(started) = busy_started {
+            debug(format_args!(
+                "SMB busy refusal after {} ms",
+                started.elapsed().as_millis()
+            ));
+        }
         return Err(error(
             io::Error::other(format!("{}{reason}", crate::overlay::launch::NOT_RECORDED)),
             child_started,
