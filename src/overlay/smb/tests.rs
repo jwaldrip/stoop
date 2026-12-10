@@ -1839,8 +1839,10 @@ fn smb_directory_wildcard_budget_in_process() {
             let next = u32at(reply, pos) as usize;
             let len = u32at(reply, pos + 8) as usize;
             let name = reply[pos + 12..pos + 12 + len]
-                .chunks_exact(2)
-                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| u16::from_le_bytes(*bytes))
                 .collect::<Vec<_>>();
             names.push(String::from_utf16(&name).unwrap());
             if next == 0 {
