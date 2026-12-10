@@ -41,8 +41,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Named image, not ubuntu-latest: since 2026-12-10 that label can give an
-        # ubuntu-26.04 runner, where the apt install below finds no zsh package.
+        # A named image, not ubuntu-latest: that label gives ubuntu-26.04 runners, and
+        # on image 20261207.23.1 the apt install below found no zsh package.
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     env:
