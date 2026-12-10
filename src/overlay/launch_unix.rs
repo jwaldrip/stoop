@@ -843,45 +843,34 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                     // Two seconds is 2.30 times that maximum; scans took 32 to 145 ms.
                     let started = Instant::now();
                     let limit = Duration::from_secs(2);
-                    let first = scan_holders(root, &control, &ours, debug);
                     if failure.is_none() {
-                        match first {
-                            Ok(holders) if !holders.is_empty() => {
-                                let _ = writeln!(control, "detail {}", holder_detail(&holders));
+                        let _ = writeln!(control, "retried elapsed_ms=0");
+                        match retry_clean_unmount(
+                            limit,
+                            || started.elapsed(),
+                            std::thread::sleep,
+                            |remaining| try_unmount_clean(root, &socket, &control, remaining),
+                        ) {
+                            Ok(true) => {
+                                let _ = writeln!(
+                                    control,
+                                    "retried elapsed_ms={}",
+                                    started.elapsed().as_millis()
+                                );
+                                continue;
                             }
-                            Ok(_) => {
-                                let _ = writeln!(control, "retried elapsed_ms=0");
-                                match retry_clean_unmount(
-                                    limit,
-                                    || started.elapsed(),
-                                    std::thread::sleep,
-                                    |remaining| {
-                                        try_unmount_clean(root, &socket, &control, remaining)
-                                    },
-                                ) {
-                                    Ok(true) => {
-                                        let _ = writeln!(
-                                            control,
-                                            "retried elapsed_ms={}",
-                                            started.elapsed().as_millis()
-                                        );
-                                        continue;
-                                    }
-                                    Ok(false) => {
-                                        if let Some(detail) = bounded_holder_detail(scan_holders(
-                                            root, &control, &ours, debug,
-                                        )) {
-                                            let _ = writeln!(control, "detail {detail}");
-                                        }
-                                    }
-                                    Err(error) => {
-                                        failure = Some(format!(
-                                            "{NOT_RECORDED}cannot determine whether the overlay mount is busy: {error}"
-                                        ));
-                                    }
+                            Ok(false) => {
+                                if let Some(detail) = bounded_holder_detail(scan_holders(
+                                    root, &control, &ours, debug,
+                                )) {
+                                    let _ = writeln!(control, "detail {detail}");
                                 }
                             }
-                            Err(_) => {}
+                            Err(error) => {
+                                failure = Some(format!(
+                                    "{NOT_RECORDED}cannot determine whether the overlay mount is busy: {error}"
+                                ));
+                            }
                         }
                     }
                     failure.get_or_insert_with(|| {
