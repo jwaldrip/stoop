@@ -19,7 +19,6 @@ tests/e2e.rs::userfaultfd_device_open_is_not_recorded  Z1
 tests/e2e.rs::userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor  Z1
 tests/e2e.rs::userfaultfd_syscall_is_denied  Z1
 tests/e2e.rs::using_the_network_is_never_recorded  Z1
-tests/record_e2e.rs::a_link_made_from_a_descriptor_for_the_worktree_attributes_drops_blob_ids  Z1
 tests/record_e2e.rs::accesses_through_deleted_directory_fd_refuse_recording  Z1
 tests/record_e2e.rs::anonymous_tmpfile_linked_through_proc_fd_refuses_recording  Z1
 tests/record_e2e.rs::connect_allow_network_still_records_a_live_connection  Z1
@@ -36,7 +35,6 @@ tests/record_e2e.rs::connect_threads_missing_and_live_are_refused  Z1
 tests/record_e2e.rs::executing_an_unkeyable_memfd_refuses_recording  Z1
 tests/record_e2e.rs::execve_deleted_script_through_proc_fd_is_not_recorded  Z1
 tests/record_e2e.rs::execve_memfd_script_through_proc_fd_is_not_recorded  Z1
-tests/record_e2e.rs::inherited_descriptors_follow_the_watched_file_rule  Z1
 tests/record_e2e.rs::mount_api_and_namespace_clone_attempts_are_not_recorded  Z1
 tests/record_e2e.rs::namespace_change_attempt_is_not_recorded  Z1
 tests/record_e2e.rs::open_by_handle_attempt_is_not_recorded  Z1

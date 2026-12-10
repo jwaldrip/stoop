@@ -1275,7 +1275,6 @@ fn a_hard_link_to_the_worktree_attributes_file_drops_blob_ids() {
 /// kernel lets the link succeed.
 #[test]
 fn a_link_made_from_a_descriptor_for_the_worktree_attributes_drops_blob_ids() {
-    let _tracer = support::pin_tracer();
     let attributes = [("R:.gitattributes", Some("*.bin -text\n"))];
     let (changed, _) = seeded_run(
         "oid-link-fd-attributes",
@@ -1297,7 +1296,6 @@ fn a_link_made_from_a_descriptor_for_the_worktree_attributes_drops_blob_ids() {
 /// run. The same descriptor on an ordinary file outside the repository keeps them.
 #[test]
 fn inherited_descriptors_follow_the_watched_file_rule() {
-    let _tracer = support::pin_tracer();
     for (watched, expect_oid) in [(true, false), (false, true)] {
         let name = if watched {
             "oid-inherited-watched"
@@ -1321,8 +1319,6 @@ fn inherited_descriptors_follow_the_watched_file_rule() {
         let output = command
             .args([
                 "run",
-                "--observer",
-                "ptrace",
                 "--root",
                 w.root.to_str().unwrap(),
                 "--key",
