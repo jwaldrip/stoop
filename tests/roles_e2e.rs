@@ -159,7 +159,6 @@ fn check_role_without_record_reports_run_decision() {
     assert!(err.contains("stoop: run role:"), "{err}");
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn check_role_miss_runs_without_overlay_launch() {
     let work = Workspace::new();
@@ -203,7 +202,6 @@ fn check_role_miss_leaves_proof_store_files_unchanged() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn false_no_record_switch_launches_overlay_and_records() {
     let work = Workspace::new();
@@ -227,7 +225,6 @@ fn false_no_record_switch_launches_overlay_and_records() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn no_record_hit_skips_and_restores_outputs() {
     let work = Workspace::new();
@@ -251,7 +248,6 @@ fn no_record_hit_skips_and_restores_outputs() {
     assert_eq!(snapshot(&work.store), before);
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn shadow_hit_runs_and_prints_would_skip() {
     let work = Workspace::new();
@@ -276,7 +272,6 @@ fn shadow_hit_runs_and_prints_would_skip() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn shadow_failure_warns_only_in_github_actions() {
     for github in [false, true] {
@@ -298,7 +293,6 @@ fn shadow_failure_warns_only_in_github_actions() {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn shadow_zero_skips_without_running_the_command() {
     let work = Workspace::new();
@@ -316,7 +310,6 @@ fn shadow_zero_skips_without_running_the_command() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn shadow_miss_has_no_would_skip_line() {
     let work = Workspace::new();
@@ -330,7 +323,6 @@ fn shadow_miss_has_no_would_skip_line() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn opted_in_failure_with_changed_inputs_drops_proofs() {
     let work = Workspace::new();
@@ -353,7 +345,6 @@ fn opted_in_failure_with_changed_inputs_drops_proofs() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn a_whole_command_recorded_under_shadow_skips_without_it() {
     let work = Workspace::new();
@@ -373,7 +364,6 @@ fn a_whole_command_recorded_under_shadow_skips_without_it() {
     assert!(!work.root.join("marker").exists());
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn failed_forced_matching_runs_drop_refuted_proofs() {
     for switch in ["STOOP_FULL", "STOOP_SHADOW"] {
@@ -401,7 +391,6 @@ fn failed_forced_matching_runs_drop_refuted_proofs() {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn forced_restore_hits_run_without_restoring_and_drop_on_failure() {
     let script = "cat input >/dev/null; if [ \"$CONTROL\" = fail ]; then [ ! -e out/file ] || exit 99; exit 17; fi; mkdir -p out; printf result > out/file";
@@ -434,7 +423,6 @@ fn forced_restore_hits_run_without_restoring_and_drop_on_failure() {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn matching_failure_prefers_c3a_when_both_drop_rules_apply() {
     let work = Workspace::new();
@@ -456,7 +444,6 @@ fn matching_failure_prefers_c3a_when_both_drop_rules_apply() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn explain_under_shadow_still_explains_the_skip() {
     let work = Workspace::new();
@@ -476,7 +463,6 @@ fn explain_under_shadow_still_explains_the_skip() {
     assert!(!work.root.join("marker").exists(), "{err}");
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn failed_restore_usage_before_launch_never_drops_a_proof() {
     let work = Workspace::new();
@@ -544,7 +530,6 @@ fn unreadable_new_switches_are_on() {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn hook_forced_failure_does_not_drop_a_matching_proof() {
     let work = Workspace::new();
@@ -591,7 +576,6 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
     assert_eq!(snapshot(&work.store.join("proofs")), proofs, "{err}");
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn hook_shadow_reuses_the_old_full_environment_guard() {
     let work = Workspace::new();
@@ -641,7 +625,6 @@ fn hook_shadow_reuses_the_old_full_environment_guard() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn hook_force_includes_a_noisy_environment_name() {
     let work = Workspace::new();
@@ -680,7 +663,6 @@ fn hook_force_includes_a_noisy_environment_name() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn local_drop_warns_that_sync_copies_may_be_used_again() {
     for write in [false, true] {
@@ -731,7 +713,6 @@ fn local_drop_warns_that_sync_copies_may_be_used_again() {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn drop_warning_requires_sync_and_does_not_contact_a_remote() {
     for sync in [false, true] {
@@ -839,7 +820,6 @@ fn explicit_forget_clears_a_refusal_only_key() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn refused_key_bypasses_synced_proof_and_late_refusal_stops_a_hit() {
     let work = Workspace::new();
@@ -1004,7 +984,6 @@ fn default_failed_miss_keeps_proofs_and_reverting_skips() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn off_run_does_not_drop_proofs_even_when_opted_in() {
     let work = Workspace::new();
@@ -1031,7 +1010,6 @@ fn off_run_does_not_drop_proofs_even_when_opted_in() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn failed_no_record_run_keeps_proof_bytes() {
     let work = Workspace::new();
@@ -1059,7 +1037,6 @@ fn failed_no_record_run_keeps_proof_bytes() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn passing_record_run_keeps_the_previous_seven_proofs() {
     let work = Workspace::new();
@@ -1092,7 +1069,6 @@ fn passing_record_run_keeps_the_previous_seven_proofs() {
     }
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn shadow_check_hit_runs_without_overlay_and_keeps_proof_bytes() {
     let work = Workspace::new();
@@ -1119,7 +1095,6 @@ fn shadow_check_hit_runs_without_overlay_and_keeps_proof_bytes() {
     assert_eq!(fs::read(work.proof_path()).unwrap(), before);
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn check_role_can_use_a_remote_proof_without_writing_its_store() {
     let work = Workspace::new();
@@ -1164,7 +1139,6 @@ fn check_role_can_use_a_remote_proof_without_writing_its_store() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn failed_record_without_proofs_leaves_proof_store_untouched() {
     for existing_store in [false, true] {

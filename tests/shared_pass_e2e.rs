@@ -526,7 +526,6 @@ fn skipped(result: &Output) {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn pass_reused_across_workspaces_and_byte_change_runs() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -549,7 +548,6 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shell_steps_share_only_the_same_body_job_and_matrix() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -591,7 +589,6 @@ fn shell_steps_share_only_the_same_body_job_and_matrix() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn modified_shell_script_is_neither_recorded_nor_shared() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -620,7 +617,6 @@ fn modified_shell_script_is_neither_recorded_nor_shared() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shell_rewrite_during_lookup_runs_the_new_script_without_recording() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -649,7 +645,6 @@ fn shell_rewrite_during_lookup_runs_the_new_script_without_recording() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shared_rejects_wrong_argv() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -669,7 +664,6 @@ fn shared_rejects_wrong_argv() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shared_rechecks_inputs_after_index_match() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -690,7 +684,6 @@ fn shared_rechecks_inputs_after_index_match() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn input_changed_during_revocation_query_cannot_skip() {
     for local in [true, false] {
         let temp = Temp::new();
@@ -716,7 +709,6 @@ fn input_changed_during_revocation_query_cannot_skip() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn misindexed_proof_with_different_write_prior_cannot_skip() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -736,7 +728,6 @@ fn misindexed_proof_with_different_write_prior_cannot_skip() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shared_proof_cannot_skip_a_recorded_deletion() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -766,7 +757,6 @@ fn shared_proof_cannot_skip_a_recorded_deletion() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn shared_proof_without_manifest_cannot_satisfy_restore() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -801,7 +791,6 @@ fn shared_proof_without_manifest_cannot_satisfy_restore() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn explicit_key_cannot_discover_a_matching_automatic_pass() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -905,7 +894,6 @@ fn unauthenticated_preflight_prepares_argv_and_reports_untraced() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn failed_full_run_contests_signature_and_next_reader_runs() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -940,7 +928,6 @@ fn failed_full_run_contests_signature_and_next_reader_runs() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn contradiction_follows_how_the_command_ended_not_its_number() {
     // A normal exit keeps its own code however high, so 128, 143 and 255 contest the pass.
     // Death by a signal reports the same kind of number and must not.
@@ -987,7 +974,6 @@ fn contradiction_follows_how_the_command_ended_not_its_number() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn contest_from_clean_consumer_vetoes_warm_local_restore() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1026,7 +1012,6 @@ fn contest_from_clean_consumer_vetoes_warm_local_restore() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn contested_duplicate_vetoes_the_local_proof_in_either_order() {
     for contested_first in [false, true] {
         let temp = Temp::new();
@@ -1045,7 +1030,6 @@ fn contested_duplicate_vetoes_the_local_proof_in_either_order() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn unauthenticated_fork_runs_with_populated_local_store_and_writes_nothing() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1068,7 +1052,6 @@ fn unauthenticated_fork_runs_with_populated_local_store_and_writes_nothing() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn future_and_expired_proofs_run_instead() {
     for future in [true, false] {
         let temp = Temp::new();
@@ -1090,7 +1073,6 @@ fn future_and_expired_proofs_run_instead() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1119,7 +1101,6 @@ fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn contest_during_blob_fetch_vetoes_the_restore() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1152,7 +1133,6 @@ fn contest_during_blob_fetch_vetoes_the_restore() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn changed_input_during_blob_fetch_runs_without_stale_restore() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1180,7 +1160,6 @@ fn changed_input_during_blob_fetch_runs_without_stale_restore() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn changed_probe_during_blob_fetch_runs_without_stale_restore() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1207,7 +1186,6 @@ fn changed_probe_during_blob_fetch_runs_without_stale_restore() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn custom_key_stays_local_but_retains_local_skip() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1224,7 +1202,6 @@ fn custom_key_stays_local_but_retains_local_skip() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn local_only_and_failed_upload_have_distinct_queue_counts() {
     for fail in [false, true] {
         let temp = Temp::new();
@@ -1256,7 +1233,6 @@ fn local_only_and_failed_upload_have_distinct_queue_counts() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn oversized_output_stays_local_but_retains_local_skip() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1282,7 +1258,6 @@ fn oversized_output_stays_local_but_retains_local_skip() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn concurrent_recorders_publish_one_signature() {
     use std::process::Stdio;
     let temp = Temp::new();
@@ -1305,7 +1280,6 @@ fn concurrent_recorders_publish_one_signature() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn relay_disappearance_runs_despite_a_local_proof() {
     let temp = Temp::new();
     let mut relay = Relay::new(temp.0.join("relay.sock"));
@@ -1340,7 +1314,6 @@ fn relay_disappearance_runs_despite_a_local_proof() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn unavailable_relay_without_oidc_does_not_touch_existing_store() {
     let temp = Temp::new();
     let mut relay = Relay::new(temp.0.join("relay.sock"));
@@ -1361,7 +1334,6 @@ fn unavailable_relay_without_oidc_does_not_touch_existing_store() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn local_refusal_wins_over_a_matching_shared_pass() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
@@ -1392,7 +1364,6 @@ fn local_refusal_wins_over_a_matching_shared_pass() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn failed_and_cancelled_leaders_publish_nothing() {
     for cancelled in [false, true] {
         let temp = Temp::new();
