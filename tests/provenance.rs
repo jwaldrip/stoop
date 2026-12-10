@@ -11,7 +11,7 @@ mod tracer_version;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
-const SCRIPT: &str = "printf x >> marker; exit 7";
+const SCRIPT: &str = "printf x > marker";
 
 struct Workspace(PathBuf);
 
@@ -125,6 +125,40 @@ fn overlay_rejects_a_tracer_proof_as_changed_provenance() {
     assert!(!w.0.join("marker").exists());
 }
 
+#[test]
+fn old_tracer_proof_is_replaced_by_reusable_overlay_proof() {
+    let w = Workspace::new();
+    let proof_path = w.proof("spike", Some(current()));
+    let old_proof = fs::read(&proof_path).unwrap();
+    let args = ["run", "--key", "spike", "--", "sh", "-c", SCRIPT];
+
+    let first = w.stoop(&args);
+    let first_error = stderr(&first);
+    assert!(first.status.success(), "{first_error}");
+    assert!(
+        first_error.contains("stoop: run spike: provenance changed"),
+        "{first_error}"
+    );
+    assert!(first_error.contains("stoop: recorded "), "{first_error}");
+    assert_eq!(fs::read(w.0.join("marker")).unwrap(), b"x");
+
+    let new_proof = fs::read(&proof_path).unwrap();
+    assert_ne!(new_proof, old_proof);
+    let document: serde_json::Value = serde_json::from_slice(&new_proof).unwrap();
+    let provenance = &document["proofs"][0]["provenance"];
+    assert_eq!(provenance["tracer"], "overlay-nfs");
+    assert_eq!(provenance["version"], tracer_version::OVERLAY_VERSION);
+    assert_eq!(provenance["contract"], 2);
+
+    let second = w.stoop(&args);
+    let second_error = stderr(&second);
+    assert!(second.status.success(), "{second_error}");
+    assert!(
+        second_error.contains("stoop: skip spike:"),
+        "{second_error}"
+    );
+    assert_eq!(fs::read(&proof_path).unwrap(), new_proof);
+}
 #[test]
 fn ls_identifies_platforms_and_old_proofs() {
     let w = Workspace::new();
