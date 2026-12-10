@@ -155,16 +155,39 @@ def render(result):
                 lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
             for failure in phase.get("failures", []):
                 lines.append(f"- {_cell(phase.get('phase', 'unknown'))}: {_cell(failure)}")
+    nested = [(workload, mode, run) for workload in ("nested", "nested_overlay")
+              for mode, data in measurements.get(workload, {}).items() if mode != "native"
+              for run in data.get("runs", [])]
+    for phase in sandbox:
+        for row in phase.get("rows", []):
+            if row.get("workload") in {"nested", "nested_overlay"}:
+                for mode in ("ptrace", "overlay"):
+                    if mode in row:
+                        nested.append((f"sandbox {phase.get('phase')} / {row['workload']}", mode, row[mode]))
+    if nested:
+        lines.extend(["", "### Nested execution", "",
+                      "| Workload | Outer mode / tier | Outer proof | Inner tier | Inner untraced | Inner reasons | Read / write recorded | Changed input reran |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- |"])
+        for workload, mode, run in nested:
+            inner, control = run.get("inner", {}), run.get("outer_control")
+            proof = run.get("classification") or ("recorded" if run.get("proof_recorded") else "not recorded")
+            access = (f"read={control['read_recorded']}; write={control['write_recorded']}"
+                      if control else "not measured")
+            changed = (f"reran={control['input_change_reran']}; output changed={control['output_reflects_change']}"
+                       if control else "not measured")
+            cells = [workload, f"{mode} / {run.get('tier') or '-'}", proof, inner.get("tier") or "none",
+                     inner.get("untraced", "not measured"), "; ".join(inner.get("reasons", [])) or "-", access, changed]
+            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     boundary = result.get("observations", {}).get("tool-boundary", [])
     if boundary:
         lines.extend(["", "### Tool directory changes", "",
-                      "| Observer | Changed directories | Tier / tracer | Command ran | Proof recorded | Replay skipped | View unchanged |",
-                      "| --- | --- | --- | --- | --- | --- | --- |"])
+                      "| Observer | Changed directories | Tier / tracer | Command ran | Proof recorded | Replay outcome | Expected | View unchanged |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- |"])
         for item in boundary:
             cells = [item.get("observer"), ", ".join(item.get("tool_directories", [])),
                      f"{item.get('tier') or '-'} / {item.get('tracer') or '-'}",
-                     item.get("command_ran"), item.get("proof_recorded"), item.get("skipped"),
-                     item.get("view_unchanged")]
+                     item.get("command_ran"), item.get("proof_recorded"), item.get("replay_outcome"),
+                     item.get("expected"), item.get("view_unchanged")]
             lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     if result["runner"] == "ubuntu-slim":
         exits = [item for item in result.get("observations", {}).get("exit-seven", []) if item.get("mode") != "ptrace"]

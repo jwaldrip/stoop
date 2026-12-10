@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import threading
@@ -43,6 +44,39 @@ class WatchdogTests(unittest.TestCase):
             result = json.loads((work / "watch/001-case.captured.json").read_text())
             self.assertEqual(result["status"], "identity-mismatch")
             self.assertFalse((work / "evidence/hangs/001-case/ps.txt").exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process semantics")
+    def test_host_capture_includes_process_limits_and_descriptor_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "watch").mkdir()
+            (work / "evidence/logs").mkdir(parents=True)
+            log = work / "evidence/logs/fd.log"
+            log.write_text("STOOP_DEBUG=1\n")
+            code = ("import ctypes,time; ctypes.CDLL(None).prctl(15,b'stoop-fd-test',0,0,0); "
+                    "print('ready',flush=True); time.sleep(120)")
+            proc = subprocess.Popen([sys.executable, "-u", "-c", code], stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "ready")
+                request = {"id": "001-fd", "pid": proc.pid, "starttime": hang._starttime(proc.pid),
+                           "driver_pid": os.getpid(), "driver_starttime": hang._starttime(os.getpid()),
+                           "log": str(log), "observer": "overlay"}
+                hang.capture(work, request)
+                entries = json.loads((work / "evidence/hangs/001-fd/fd-limits.json").read_text())
+                recorded = next(entry for entry in entries if entry["pid"] == proc.pid)
+                self.assertEqual(recorded["role"], "overlay-host")
+                self.assertEqual(len(recorded["samples"]), 2)
+                self.assertGreaterEqual(recorded["samples"][1]["at"] - recorded["samples"][0]["at"], 9)
+                for sample in recorded["samples"]:
+                    self.assertEqual(sample["exit"], 0)
+                    self.assertRegex(sample["output"], r"soft=\S+ hard=\S+")
+                    self.assertRegex(sample["output"], r"ls_exit=0 open_fds=[1-9][0-9]*")
+                unavailable = hang.descriptor_sample(99999999)
+                self.assertIn("ls_exit=", unavailable["output"])
+                self.assertIn("open_fds=not measured", unavailable["output"])
+            finally:
+                proc.kill()
+                proc.wait()
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux process semantics")
     def test_timeout_requests_host_capture_before_killing_case(self):

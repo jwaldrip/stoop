@@ -50,6 +50,15 @@ def _run(argv, timeout=CAPTURE_COMMAND_LIMIT):
         return {"argv": argv, "exit": None, "output": str(error)}
 
 
+def descriptor_sample(pid):
+    command = ("awk '/Max open files/ {print \"soft=\" $4, \"hard=\" $5}' /proc/\"$1\"/limits "
+               "|| printf 'limits=not measured\\n'; "
+               "files=$(ls -U /proc/\"$1\"/fd 2>&1); status=$?; "
+               "if [ \"$status\" -eq 0 ]; then count=$(printf '%s\\n' \"$files\" | awk 'NF {n++} END {print n+0}'); "
+               "else count='not measured'; fi; printf 'ls_exit=%s open_fds=%s\\n' \"$status\" \"$count\"")
+    return _run(["sudo", "-n", "bash", "-c", command, "fd-limits", str(pid)])
+
+
 def _write_capture(path, value):
     # The watcher is root; never follow a path placed by the sandbox process.
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -102,6 +111,22 @@ def capture(work, request):
     selected = [processes[p] for p in sorted(tree) if p in processes and
                 processes[p]["comm"].lower().startswith(("stoop", "node", "npm"))]
     _write_capture(destination / "tree.json", json.dumps([processes[p] for p in sorted(tree) if p in processes], indent=2) + "\n")
+    descriptors = [{"pid": process["pid"], "comm": process["comm"],
+                    "role": ("overlay-host" if request.get("observer") == "overlay" and process["pid"] == pid
+                             else "stoop-helper" if process["comm"].lower().startswith("stoop") else "workload"),
+                    "samples": []} for process in selected]
+    first_sample = time.monotonic()
+    for sample in range(2):
+        if sample:
+            time.sleep(max(0, 10 - (time.monotonic() - first_sample)))
+        for entry in descriptors:
+            result = descriptor_sample(entry["pid"])
+            entry["samples"].append({"at": time.monotonic(), **result})
+            if result["exit"] != 0 or "ls_exit=0 " not in result["output"] or "limits=not measured" in result["output"]:
+                missing.append(f"{entry['pid']}/fd-limits/sample-{sample + 1}")
+    if request.get("observer") == "overlay" and not any(entry["role"] == "overlay-host" for entry in descriptors):
+        missing.append("overlay-host fd-limits")
+    _write_capture(destination / "fd-limits.json", json.dumps(descriptors, indent=2) + "\n")
     tasks = []
     for process in selected:
         for task in sorted(Path(f"/proc/{process['pid']}/task").glob("[0-9]*")):
@@ -232,6 +257,7 @@ class Watched:
                 request = {"id": case, "pid": proc.pid, "starttime": _starttime(proc.pid),
                            "driver_pid": os.getpid(), "driver_starttime": _starttime(os.getpid()),
                            "log": str(log.resolve()), "root": str(root), "limit_s": limit,
+                           "observer": argv[argv.index("--observer") + 1] if "--observer" in argv else None,
                            "stoop_debug": env.get("STOOP_DEBUG")}
                 _atomic(self.watch / f"{case}.request.json", request)
                 acknowledgement = self.watch / f"{case}.captured.json"

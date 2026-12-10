@@ -129,7 +129,92 @@ class FixtureTests(unittest.TestCase):
                 workload.main()
                 command = run.call_args.args[0]
                 self.assertEqual(command[command.index("--observer") + 1], "overlay")
+                self.assertIn("inner-output.txt", command[-1])
 
+
+    def test_nested_refusals_are_narrowly_classified(self):
+        self.assertEqual(linux.nested_refusal("nested", "ptrace", ["stoop: not recorded: it traced another process"]),
+                         "tracer refused, not compared")
+        self.assertEqual(linux.nested_refusal("nested_overlay", "ptrace",
+                                             ["stoop: not recorded: it connected to a local service"]),
+                         "tracer refused, not compared")
+        self.assertEqual(linux.nested_refusal("nested_overlay", "overlay", ["stoop: not recorded: it reads .git"]),
+                         "expected to change with #323")
+        self.assertIsNone(linux.nested_refusal("nested", "ptrace", ["stoop: not recorded: unknown failure"]))
+        self.assertIsNone(linux.nested_refusal("nested", "overlay", ["it reads .git", "another failure"]))
+
+    def test_nested_messages_distinguish_inner_from_outer(self):
+        output = ("stoop: overlay frontend=fuse tier=fuse-sudo\n"
+                  "MATRIX_WORKLOAD_START nested_overlay\n"
+                  "stoop: overlay tier=fuse-userns unavailable: denied\n"
+                  "stoop: not traced (no tier); running without a proof\n"
+                  "INNER_EXECUTED nested input\nMATRIX_WORKLOAD_OK nested_overlay\n"
+                  "stoop: not recorded: it reads .git\n")
+        outer, inner = linux.nested_parts(output)
+        self.assertIn("it reads .git", outer)
+        self.assertNotIn("not traced", outer)
+        self.assertIn("fuse-userns unavailable: denied", inner)
+        self.assertIn("not traced", inner)
+        self.assertIsNone(linux.nested_parts("ordinary command output")[1])
+
+    def test_nested_outer_proof_and_changed_input_control(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "input.txt").write_text("nested input\n")
+            (root / "inner-output.txt").write_text("nested input\n")
+            proof = {"inputs": [{"path": "input.txt", "id": "f:original"}],
+                     "outputs": [{"path": "inner-output.txt", "id": "f:output"}]}
+            def execute(_argv, cwd, _env, _log):
+                (cwd / "inner-output.txt").write_text((cwd / "input.txt").read_text())
+                return 0, "INNER_EXECUTED nested input after mutation\nMATRIX_WORKLOAD_OK nested_overlay", 0.1
+            with patch.object(linux, "execute", side_effect=execute):
+                result = linux.nested_outer_control(root / "stoop", root, {}, root / "store", root / "case",
+                                                    "auto", proof, "nested_overlay")
+            self.assertTrue(all(result[name] for name in ("read_recorded", "write_recorded",
+                                                         "input_change_reran", "output_reflects_change")))
+            proof["inputs"] = []
+            with patch.object(linux, "execute", return_value=(0, "stoop: skip matrix", 0.1)):
+                broken = linux.nested_outer_control(root / "stoop", root, {}, root / "store", root / "case",
+                                                    "auto", proof, "nested_overlay")
+            self.assertFalse(broken["read_recorded"])
+            self.assertFalse(broken["input_change_reran"])
+
+    def test_nested_tracer_refusal_does_not_hide_overlay_control(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            evidence = base / "evidence"
+            evidence.mkdir()
+            proof = {"provenance": {"tracer": "overlay-nfs", "contract": 2}, "inputs": []}
+            control = {"read_recorded": True, "write_recorded": True, "input_change_reran": True,
+                       "output_reflects_change": True}
+            def observed(_binary, label, _argv, _root, _env, _store, _log, observer, _tier):
+                run = {"record_exit": 0, "skip_exit": 0, "command_ran": True, "skipped": observer == "overlay",
+                       "record_seconds": 0.1, "skip_seconds": 0.1,
+                       "tier": "fuse-sudo" if observer == "overlay" else None,
+                       "reason": ["stoop: not recorded: it traced another process"] if observer == "ptrace" else []}
+                return run, proof if observer == "overlay" else None, evidence / "overlay.json"
+            def execute(*_args):
+                return 0, "MATRIX_WORKLOAD_OK nested", 0.1
+            result = {"measurements": {}, "observations": {}, "failures": [], "checks": {"dominance": []}}
+            with patch.object(fixtures, "restore", return_value="fixture"), \
+                 patch.object(linux, "execute", side_effect=execute), patch.object(linux, "observed", side_effect=observed), \
+                 patch.object(linux, "nested_outer_control", return_value=control):
+                linux.run_corpus(base / "stoop", base / "seed", evidence, result, {}, 1, ["auto"], ["nested"])
+            self.assertEqual(result["failures"], [])
+            self.assertEqual(result["measurements"]["nested"]["ptrace"]["runs"][0]["classification"],
+                             "tracer refused, not compared")
+            self.assertTrue(result["measurements"]["nested"]["auto"]["runs"][0]["outer_control"]["input_change_reran"])
+            self.assertEqual(result["observations"]["not-compared"][0]["reason"], "tracer refused, not compared")
+
+    def test_latest_proof_accepts_a_tracer_rerun(self):
+        with tempfile.TemporaryDirectory() as temp:
+            store = Path(temp)
+            (store / "proofs").mkdir()
+            path = store / "proofs/example.json"
+            path.write_text(json.dumps({"proofs": [{"created": 2}, {"created": 1}]}))
+            self.assertEqual(linux.proof_at(store, "example", latest=True)[0]["created"], 2)
+            with self.assertRaisesRegex(ValueError, "exactly one proof"):
+                linux.proof_at(store, "example")
 
     def test_only_checkout_is_a_comparison_root(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -168,9 +253,10 @@ class FixtureTests(unittest.TestCase):
                     if observer == "overlay":
                         line += "stoop: overlay frontend=fuse tier=fuse-sudo\n"
                 else:
-                    line = "stoop: recorded\n" if observer == "overlay" and bad[0] else "stoop: skip tool-boundary\n"
+                    line = ("MATRIX_TOOL_READ_OK\nstoop: recorded\n" if observer == "ptrace" or bad[0]
+                            else "stoop: skip tool-boundary\n")
                 return 0, line, 0.1
-            def proof_at(store, _key):
+            def proof_at(store, _key, latest=False):
                 mode = store.name
                 tracer = "overlay-nfs" if mode == "overlay" else "ptrace-seccomp"
                 return {"view": "stable", "provenance": {"tracer": tracer, "contract": 2}}, store / "proof.json"
@@ -178,6 +264,8 @@ class FixtureTests(unittest.TestCase):
                 result = {"observations": {}, "failures": []}
                 linux.tool_boundary(base / "stoop", base / "good", result, env)
                 self.assertEqual(result["failures"], [])
+                self.assertEqual(result["observations"]["tool-boundary"][0]["replay_outcome"], "ran again")
+                self.assertEqual(result["observations"]["tool-boundary"][1]["expected"], "skip with unchanged view")
                 self.assertTrue(result["observations"]["tool-boundary"][1]["view_unchanged"])
                 self.assertEqual(seen[0][2], ["before\n", "before\n"])
                 self.assertEqual(seen[1][2], ["after\n", "after\n"])

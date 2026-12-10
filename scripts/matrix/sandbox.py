@@ -106,6 +106,10 @@ def phase(binary, seed, work, runner, name, watch=None):
                     continue
                 if run["record_exit"] != 0 or run["skip_exit"] != 0 or not run["command_ran"]:
                     results["failures"].append(f"{name} {workload} {observer}: command failed; see {log.name} logs")
+                classification = linux.nested_refusal(workload, observer, run["reason"]) if proof is None else None
+                if classification:
+                    item["classification"] = classification
+                    continue
                 if observer == "ptrace":
                     if proof is None or tracer != "ptrace-seccomp" or not run["skipped"]:
                         results["failures"].append(f"{name} {workload} ptrace: no valid record and skip; {run['reason']}")
@@ -119,6 +123,17 @@ def phase(binary, seed, work, runner, name, watch=None):
                 elif (proof is None or tracer != linux.TIERS["fuse-userns"] or provenance.get("contract") != 2
                       or run["tier"] != "fuse-userns" or not run["skipped"]):
                     results["failures"].append(f"{name} {workload} overlay: expected fuse-userns record and skip; {run['reason']}")
+                if observer == "overlay" and proof is not None and workload in {"nested", "nested_overlay"}:
+                    control = linux.nested_outer_control(binary, root, env, store, log, "auto", proof, workload,
+                                                         run=executor)
+                    item["outer_control"] = control
+                    if control.get("hang"):
+                        detail = control["hang"]
+                        results["failures"].append(f"{name} {workload} overlay: HANG {detail['stage']}; capture {detail['capture_dir']}")
+                        continue
+                    if not all(control[key] for key in ("read_recorded", "write_recorded",
+                                                        "input_change_reran", "output_reflects_change")):
+                        results["failures"].append(f"{name} {workload} overlay: nested outer control failed: {control}")
                 if proof is not None:
                     proofs[observer] = (proof, path, linux.roots_for(root))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

@@ -66,10 +66,16 @@ def execute(argv, root, env, log, timeout=5400):
     return status, output, seconds
 
 
-def proof_at(store, key):
+def proof_at(store, key, latest=False):
     path = store / "proofs" / f"{key}.json"
     if not path.is_file():
         return None, None
+    if latest:
+        collection = json.loads(path.read_text(encoding="utf-8"))
+        proofs = collection.get("proofs") if isinstance(collection, dict) else None
+        if not isinstance(proofs, list) or not proofs or not isinstance(proofs[0], dict):
+            raise ValueError(f"{path}: expected a nonempty proof collection")
+        return proofs[0], path
     return dominance.read_proof(path), path
 
 
@@ -104,6 +110,17 @@ def selected_tier(output):
     return None
 
 
+def nested_parts(output):
+    match = re.search(r"(?m)^MATRIX_WORKLOAD_START (nested(?:_overlay)?)[ \t]*$", output)
+    if not match:
+        return output, None
+    end = re.search(rf"(?m)^MATRIX_WORKLOAD_OK {re.escape(match.group(1))}[ \t]*$", output[match.end():])
+    if not end:
+        return output, None
+    end_pos = match.end() + end.start()
+    return output[:match.start()] + output[match.end() + end.end():], output[match.end():end_pos]
+
+
 def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=None):
     run = run or execute
     store.mkdir(parents=True, exist_ok=False)
@@ -127,15 +144,24 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
         path = snapshot
     second = (None, "", 0.0) if hang else run(command, root, run_env, log.with_name(log.name + "-skip.log"))
     hang = hang or getattr(second, "hang", None)
-    reason = [line for line in first[1].splitlines() if "not traced" in line or "not recorded" in line]
+    outer, inner = nested_parts(first[1])
+    replay_outer, _ = nested_parts(second[1])
+    reason = [line for line in outer.splitlines() if "not traced" in line or "not recorded" in line]
     actual_tier = selected_tier(first[1]) if mode == "overlay" else None
     started = (actual_tier is not None and not any("not traced" in line for line in reason)
                if mode == "overlay" else proof is not None)
     result = {"label": label, "record_exit": first[0], "skip_exit": second[0],
               "started": started, "proof_recorded": proof is not None, "reason": reason, "tier": actual_tier,
               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
-              "skipped": "stoop: skip " in second[1],
+              "skipped": "stoop: skip " in replay_outer,
               "record_seconds": first[2], "skip_seconds": second[2]}
+    if inner is not None:
+        result["inner"] = {
+            "tier": selected_tier(inner),
+            "untraced": "stoop: not traced" in inner,
+            "reasons": [line for line in inner.splitlines()
+                        if "not traced" in line or ("overlay tier=" in line and "unavailable" in line)],
+        }
     if hang:
         result["hang"] = hang
     return result, proof, path
@@ -146,6 +172,52 @@ def _failed(results, message):
     results["failures"].append(message)
 
 
+def nested_refusal(workload, observer, reasons):
+    if workload not in {"nested", "nested_overlay"} or not reasons:
+        return None
+    if observer == "ptrace":
+        allowed = ("it traced another process", "it connected to a local service")
+        if all(any(text in line for text in allowed) for line in reasons):
+            return "tracer refused, not compared"
+    if observer == "overlay" and all("it reads .git" in line for line in reasons):
+        return "expected to change with #323"
+    return None
+
+
+def nested_outer_control(binary, root, env, store, log, tier, proof, workload, run=None):
+    def has_content(field, name):
+        expected = Path(os.path.normpath(root / name))
+        for entry in proof.get(field) or []:
+            path = Path(entry["path"])
+            path = path if path.is_absolute() else root / path
+            if Path(os.path.normpath(path)) == expected and entry["id"].startswith(("f:", "x:")):
+                return True
+        return False
+
+    read_recorded = has_content("inputs", "input.txt") or has_content("priors", "input.txt")
+    write_recorded = has_content("outputs", "inner-output.txt")
+    changed = "nested input after mutation\n"
+    (root / "input.txt").write_text(changed, encoding="utf-8")
+    run_env = env.copy()
+    run_env["MATRIX_OBSERVER"] = "overlay"
+    run_env["MATRIX_INNER_STORE"] = str(store.parent / (store.name + "-inner"))
+    if tier != "auto":
+        run_env["STOOP_OVERLAY_TIERS"] = tier
+    else:
+        run_env.pop("STOOP_OVERLAY_TIERS", None)
+    argv = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "matrix",
+            "--observer", "overlay", "--", sys.executable, ".matrix-workload.py", workload]
+    replay = (run or execute)(argv, root, run_env, log.with_name(log.name + "-changed.log"))
+    output = root / "inner-output.txt"
+    result = {"read_recorded": read_recorded, "write_recorded": write_recorded,
+              "input_change_reran": replay[0] == 0 and "MATRIX_WORKLOAD_OK" in replay[1],
+              "output_reflects_change": output.is_file() and output.read_text(encoding="utf-8") == changed,
+              "changed_log": str(log.with_name(log.name + "-changed.log"))}
+    if getattr(replay, "hang", None):
+        result["hang"] = replay.hang
+    return result
+
+
 def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
     work = evidence.parent / "matrix-work"
     work.mkdir(parents=True, exist_ok=True)
@@ -154,6 +226,7 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
         results["measurements"][workload] = {}
         for repeat in range(1, repeats + 1):
             trace_proof = None
+            tracer_refused = False
             pending = []
             for observer, tier in modes:
                 label = observer if observer != "overlay" else tier
@@ -192,7 +265,12 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                         _failed(results, f"{workload} {label} repeat {repeat}: second run failed; see {log.name}-skip.log")
                     if observer != "native":
                         if proof is None:
-                            _failed(results, f"{workload} {label} repeat {repeat}: no proof; reason {run['reason']}")
+                            classification = nested_refusal(workload, observer, run["reason"])
+                            if classification:
+                                run["classification"] = classification
+                                tracer_refused |= classification == "tracer refused, not compared"
+                            else:
+                                _failed(results, f"{workload} {label} repeat {repeat}: no proof; reason {run['reason']}")
                             continue
                         provenance = proof.get("provenance") or {}
                         tracer = provenance.get("tracer")
@@ -210,6 +288,12 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                         mode_data["records"].append(record)
                         if not run["skipped"]:
                             _failed(results, f"{workload} {label} repeat {repeat}: second run did not skip; see {log.name}-skip.log")
+                        if observer == "overlay" and workload in {"nested", "nested_overlay"}:
+                            control = nested_outer_control(binary, root, run_env, store, log, tier, proof, workload)
+                            run["outer_control"] = control
+                            if not all(control[key] for key in ("read_recorded", "write_recorded",
+                                                                "input_change_reran", "output_reflects_change")):
+                                _failed(results, f"{workload} {label} repeat {repeat}: nested outer proof/control failed: {control}")
                         if observer == "ptrace":
                             trace_proof = (proof, path, roots)
                         else:
@@ -218,7 +302,11 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                     _failed(results, f"{workload} {label} repeat {repeat}: {error}")
             for label, proof, path, roots in pending:
                 if trace_proof is None:
-                    _failed(results, f"{workload} {label} repeat {repeat}: ptrace proof missing, dominance not measured")
+                    if tracer_refused:
+                        results["observations"].setdefault("not-compared", []).append(
+                            {"workload": workload, "mode": label, "reason": "tracer refused, not compared"})
+                    else:
+                        _failed(results, f"{workload} {label} repeat {repeat}: ptrace proof missing, dominance not measured")
                     continue
                 original, original_path, _ = trace_proof
                 try:
@@ -399,15 +487,19 @@ def tool_boundary(binary, evidence, results, env):
             for path in paths:
                 path.write_text("after\n", encoding="utf-8")
             second = execute(argv, root, env, evidence / "logs" / f"tool-boundary-{observer}-replay.log")
-            replay_proof, _ = proof_at(store, "tool-boundary")
+            replay_proof, _ = proof_at(store, "tool-boundary", latest=True)
             skipped = "stoop: skip " in second[1]
-            view_unchanged = bool(original_view) and (replay_proof or {}).get("view") == original_view and skipped
-            provenance = (proof or {}).get("provenance") or {}
+            ran_again = "MATRIX_TOOL_READ_OK" in second[1]
+            view_unchanged = (bool(original_view) and (replay_proof or {}).get("view") == original_view and skipped
+                              if observer == "overlay" else None)
+            provenance = ((replay_proof or proof or {}).get("provenance") or {})
             tier = selected_tier(first[1]) if observer == "overlay" else None
             row = {"observer": observer, "tool_directories": ["HOME/.cargo", "RUNNER_TOOL_CACHE"],
                    "record_exit": first[0], "replay_exit": second[0],
                    "command_ran": "MATRIX_TOOL_READ_OK" in first[1], "proof_recorded": proof is not None,
                    "skipped": skipped, "view_unchanged": view_unchanged,
+                   "replay_outcome": "skipped" if skipped else "ran again" if ran_again else "not observed",
+                   "expected": "skip with unchanged view" if observer == "overlay" else "observation only",
                    "tier": tier, "tracer": provenance.get("tracer"),
                    "reason": [line for line in (first[1] + "\n" + second[1]).splitlines()
                               if "not traced" in line or "view" in line.lower() and "changed" in line.lower()]}

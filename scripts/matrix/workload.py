@@ -73,7 +73,7 @@ def main():
         store = Path(os.environ["MATRIX_INNER_STORE"])
         run([os.environ["MATRIX_BINARY"], "run", "--root", ".", "--store", str(store),
              "--key", "nested", "--observer", observer, "--", sys.executable, "-c",
-             "from pathlib import Path; print('INNER_EXECUTED ' + Path('input.txt').read_text().strip())"])
+             "from pathlib import Path; text=Path('input.txt').read_text(); Path('inner-output.txt').write_text(text); print('INNER_EXECUTED ' + text.strip())"])
     else:
         raise ValueError(f"unknown workload: {name}")
     if marker := os.environ.get("MATRIX_MARKER"):
