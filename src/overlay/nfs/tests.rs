@@ -877,3 +877,21 @@ fn linux_mount_conformance() {
         println!("PASS {tier} {name}: native={native_expected} overlay={overlay_expected}");
     }
 }
+
+#[test]
+fn start_declares_no_opens_until_shutdown() {
+    let root = std::env::temp_dir().join(format!("stoop-nfs-declare-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let host = Arc::new(
+        crate::overlay::host_unix::UnixHost::new(std::slice::from_ref(&root), []).unwrap(),
+    );
+    assert!(!host.no_opens(), "a host starts without the declaration");
+    let mut server = NfsServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    assert!(
+        host.no_opens(),
+        "NFS declares that it sends no opens while it serves"
+    );
+    server.shutdown().unwrap();
+    assert!(!host.no_opens(), "the declaration ends with the server");
+    fs::remove_dir_all(&root).unwrap();
+}
