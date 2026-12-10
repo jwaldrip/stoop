@@ -58,6 +58,14 @@ run_once() {
   check_noise "$output.stderr"
 }
 
+# Temporary before/after regression probe for the directory exchange fix.
+if STOOP_OBSERVER=overlay STOOP_OVERLAY_TIERS=fuse-sudo \
+  cargo test --locked --test record_e2e exchanging_a_file_with_a_directory_is_unplannable -- --exact --nocapture; then
+  echo 'PASS record_e2e::exchanging_a_file_with_a_directory_is_unplannable'
+else
+  bad 'record_e2e::exchanging_a_file_with_a_directory_is_unplannable'
+fi
+
 for name in symlink executable tar child-chmod remove ignored chmod external; do
   mkdir -p "$T/$name/work" "$T/$name/store"
 done
