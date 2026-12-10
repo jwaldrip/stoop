@@ -7221,6 +7221,19 @@ fn launch_linux_overlay(
                 continue;
             }
         };
+        if let Err(error) = &result {
+            if !error.child_started
+                && !error.teardown_failed
+                && error.status.is_none()
+                && shutdown.is_ok()
+                && error
+                    .source
+                    .to_string()
+                    .starts_with(crate::overlay::launch::COMMAND_START_FAILED)
+            {
+                return (result, shutdown);
+            }
+        }
         match &result {
             Err(error)
                 if !error.child_started

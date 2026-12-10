@@ -977,6 +977,19 @@ fn run_command(
         }
     }
     drop(write_end);
+    #[cfg(feature = "fault-injection")]
+    if let Some((_, path)) = req
+        .env
+        .iter()
+        .find(|(key, _)| key == b"STOOP_TEST_KILL_HELPER_AFTER_SPAWN")
+    {
+        let path = PathBuf::from(OsString::from_vec(path.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
     let mut status = None;
     let mut error = None;
     let mut abandoned = false;
@@ -990,7 +1003,11 @@ fn run_command(
             )
         };
         if n == exec_error.len() as isize {
-            error = Some(io::Error::from_raw_os_error(i32::from_ne_bytes(exec_error)).to_string());
+            error = Some(format!(
+                "{}{}",
+                crate::overlay::launch::COMMAND_START_FAILED,
+                io::Error::from_raw_os_error(i32::from_ne_bytes(exec_error))
+            ));
         }
         if owner_state(control, false).is_err() {
             abandoned = true;

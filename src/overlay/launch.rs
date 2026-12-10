@@ -64,13 +64,17 @@ pub struct LaunchError {
     pub status: Option<ExitStatus>,
 }
 
-/// How long a mounted root may take to answer the mount check before its tier is reported
-/// unavailable. The value comes from the healthy checks logged under STOOP_DEBUG.
+/// A command's own spawn failure must go directly to the plain execution path,
+/// without trying other overlay tiers.
+pub(crate) const COMMAND_START_FAILED: &str = "command failed to start: ";
+
+/// Temporary limit for answering a mounted-root check. The probe records healthy
+/// timings on each tier before the final bound is selected.
 pub(crate) const MOUNT_CHECK_LIMIT: Duration = Duration::from_millis(10_000);
 
 /// The name looked up under each root by the mount check. Any answer proves the server is
 /// there, so the name is not expected to exist.
-pub(crate) const MOUNT_CHECK_NAME: &str = ".stoop-mount-check";
+pub(crate) const MOUNT_CHECK_NAME: &str = ".stoop/.mount-check";
 
 /// The outcome of the mount check.
 pub(crate) enum MountCheck {

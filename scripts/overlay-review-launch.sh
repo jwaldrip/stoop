@@ -336,6 +336,9 @@ control_no_reply_tier() {
     fail "tier $TIER did not record a healthy run (exit $rc)"
     evidence "$D/control.err"
   fi
+  if has "$D/control.err" 'mount check answered in '; then
+    grep 'mount check answered in ' "$D/control.err" | sed 's/^/INFO healthy /'
+  fi
   finish
 }
 
@@ -365,6 +368,13 @@ no_reply_mount() {
   elif ! has "$D/fault.err" 'mount did not answer within'; then
     fail "tier $TIER ended without reporting the unanswered mount"
     evidence "$D/fault.err"
+  elif ! has "$D/fault.err" "tier=$TIER unavailable: mount did not answer within"; then
+    fail "the unavailable tier was not reported"
+    evidence "$D/fault.err"
+  elif ! has "$D/fault.err" 'running without a proof' ||
+       has "$D/fault.err" '^stoop: recorded '; then
+    fail "the single silent tier did not fall back without a proof"
+    evidence "$D/fault.err"
   fi
   finish
 }
@@ -386,28 +396,28 @@ control_fuse_first() {
 
 no_reply_falls_through() {
   begin no-reply-falls-through-to-nfs
-  if [ "$TIER" != fuse-sudo ]; then
-    not_applicable "$CASE" "runs with the fuse-sudo tier only"
-    return
-  fi
-  local TIERS="fuse-sudo,nfs-sudo"
+  case "$TIER" in
+    fuse-userns | fuse-sudo | fuse-host) ;;
+    *) not_applicable "$CASE" "FUSE tiers only"; return ;;
+  esac
+  local TIERS="$TIER,nfs-sudo"
   local EXTRA="STOOP_TEST_FUSE_NO_REPLY=1"
   run_stoop "$D/fault.err" 60 'echo answered > result'
   local rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    fail "did not finish within 60 s: fuse-sudo never reported the unanswered mount, so nfs-sudo was not tried (exit $rc)"
+    fail "did not finish within 60 s: $TIER never reported the unanswered mount (exit $rc)"
     evidence "$D/fault.err"
   elif [ "$(cat "$W/result" 2>/dev/null)" != answered ]; then
     fail "command did not write its result (exit $rc)"
     evidence "$D/fault.err"
   elif ! has "$D/fault.err" 'frontend=nfs tier=nfs-sudo$'; then
-    fail "nfs-sudo was not selected after fuse-sudo failed to answer"
+    fail "nfs-sudo was not selected after $TIER failed to answer"
     evidence "$D/fault.err"
   elif ! has "$D/fault.err" '^stoop: recorded '; then
     fail "nfs-sudo ran but did not record"
     evidence "$D/fault.err"
-  elif ! has "$D/fault.err" 'mount did not answer within'; then
-    fail "fuse-sudo did not report the unanswered mount before nfs-sudo was tried"
+  elif ! has "$D/fault.err" "tier=$TIER unavailable: mount did not answer within"; then
+    fail "$TIER did not report the unanswered mount before nfs-sudo was tried"
     evidence "$D/fault.err"
   fi
   finish
@@ -660,7 +670,87 @@ control_descendant_free() {
   finish
 }
 
+no_reply_automatic_order() {
+  begin no-reply-automatic-order
+  if [ "$TIER" != fuse-userns ]; then
+    not_applicable "$CASE" "exercised once per architecture in the userns job"
+    return
+  fi
+  local TIERS="fuse-userns,fuse-sudo,nfs-sudo,fuse-host"
+  local EXTRA="STOOP_TEST_FUSE_NO_REPLY=1"
+  run_stoop "$D/fault.err" 60 'echo answered > result'
+  local rc=$?
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != answered ] ||
+     ! has "$D/fault.err" 'tier=fuse-userns unavailable: mount did not answer within' ||
+     ! has "$D/fault.err" 'tier=fuse-sudo unavailable: mount did not answer within' ||
+     ! has "$D/fault.err" 'frontend=nfs tier=nfs-sudo$' ||
+     ! has "$D/fault.err" '^stoop: recorded '; then
+    fail "automatic order did not skip both silent FUSE tiers and record with NFS (exit $rc)"
+    evidence "$D/fault.err"
+  fi
+  finish
+}
+
+# Detect a duplicate when the supervising helper dies after the command starts.
+# The command writes outside the checkout, so another launch cannot hide the write.
+helper_death_after_spawn() {
+  begin helper-death-after-spawn
+  if [ "$TIER" = macos ]; then
+    not_applicable "$CASE" "Linux helper and host guard only"
+    return
+  fi
+  local target="$D/executions" EXTRA="STOOP_TEST_KILL_HELPER_AFTER_SPAWN=$D/executions"
+  run_stoop "$D/fault.err" 45 "echo execution >> '$target'; sleep 1"
+  local rc=$? lines
+  sleep 2
+  lines="$(wc -l < "$target" 2>/dev/null || echo 0)"
+  if [ "$lines" -ne 1 ]; then
+    fail "expected exactly one command execution after helper death, got $lines"
+    evidence "$D/fault.err"
+  elif [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    fail "helper death must be reported without another command run (exit $rc)"
+    evidence "$D/fault.err"
+  elif has "$D/fault.err" '^stoop: recorded '; then
+    fail "a proof was recorded after the helper died"
+  fi
+  finish
+}
+
+control_helper_alive() {
+  begin control-helper-alive
+  local target="$D/executions"
+  run_stoop "$D/control.err" 45 "echo execution >> '$target'"
+  local rc=$? lines
+  lines="$(wc -l < "$target" 2>/dev/null || echo 0)"
+  if [ "$rc" -ne 0 ] || [ "$lines" -ne 1 ] || ! has "$D/control.err" '^stoop: recorded '; then
+    fail "healthy helper did not record exactly one command (exit $rc, lines $lines)"
+    evidence "$D/control.err"
+  fi
+  finish
+}
+
+# Run the same command at base and head to compare the proof's input count.
+mount_check_input_count() {
+  begin mount-check-input-count
+  printf 'input\n' > "$W/input"
+  run_stoop "$D/first.err" 120 'cat input > result'
+  run_stoop "$D/second.err" 120 'cat input > result'
+  local count
+  count="$(sed -nE 's/^stoop: skip review: ([0-9]+) inputs unchanged.*/\1/p' "$D/second.err")"
+  if [ -z "$count" ]; then
+    fail "unchanged command did not skip, so its input count cannot be compared"
+    evidence "$D/second.err"
+  else
+    info "recorded-input-count=$count"
+  fi
+  finish
+}
+
 echo "probe: $("$BIN" --version 2>/dev/null | head -n 1) rev=$(git rev-parse --short HEAD 2>/dev/null || echo unknown) tier=$TIER host=$(uname -sm)"
+if [ "${STOOP_REVIEW_INPUT_ONLY:-0}" = 1 ]; then
+  mount_check_input_count
+  exit "$failed"
+fi
 
 inherited_stdin
 control_inherited_stdin
@@ -674,10 +764,14 @@ control_no_reply_tier
 no_reply_mount
 control_fuse_first
 no_reply_falls_through
+no_reply_automatic_order
 control_init_direct
 first_process_fails_before_start
 init_missing_program
 init_not_executable
+helper_death_after_spawn
+control_helper_alive
+mount_check_input_count
 init_cwd_locked
 guard_death
 control_fuse_host

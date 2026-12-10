@@ -513,6 +513,9 @@ fn launch_with_signals(
         return Err(failure(error, true, true, finished.status));
     }
     if let Some(error) = finished.error {
+        if error.starts_with(crate::overlay::launch::COMMAND_START_FAILED) {
+            return Err(failure(io::Error::other(error), false, false, None));
+        }
         return Err(failure(
             io::Error::other(error),
             true,

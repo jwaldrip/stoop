@@ -293,9 +293,8 @@ fn launch_request(
     } else {
         None
     };
-    // `started` is set only by the line the first process writes once its command has spawned.
-    // Anything earlier is a start failure, which the launcher reports so the caller can try
-    // another tier or run the command without an overlay.
+    // After `starting`, the command may run even if the helper dies before it can
+    // report `started`. Only an explicit `not_started` permits a plain retry.
     let mut started = false;
     let mut server_error = None;
     let mut reader = BufReader::new(stream);
@@ -313,8 +312,11 @@ fn launch_request(
             break;
         }
         let line = line.trim_end();
-        if line == "started" {
+        if line == "starting" || line == "started" {
             started = true;
+        } else if let Some(message) = line.strip_prefix("not_started ") {
+            started = false;
+            first_error = Some(format!("{}{message}", super::launch::COMMAND_START_FAILED));
         } else if let Some(raw) = line.strip_prefix("status ") {
             status = raw.parse::<i32>().ok();
         } else if line == "finished" && req.fuse {
@@ -345,9 +347,7 @@ fn launch_request(
     })?;
     let confirmed = clean && helper_status.success();
     if let Some(message) = first_error {
-        // The mounts live in the helper's own namespace, which is gone once the helper has
-        // exited. Before the command started, that is teardown enough, so the tier falls through.
-        let teardown_failed = (started && !confirmed) || server_error.is_some();
+        let teardown_failed = !confirmed || server_error.is_some();
         let mut error = failure(io::Error::other(message), started, teardown_failed);
         error.status = status.map(ExitStatus::from_raw);
         return Err(error);
@@ -356,7 +356,7 @@ fn launch_request(
         let mut error = failure(
             io::Error::other("helper did not confirm teardown"),
             started,
-            started,
+            true,
         );
         error.status = status.map(ExitStatus::from_raw);
         return Err(error);
@@ -368,9 +368,9 @@ fn launch_request(
     }
     status.map(ExitStatus::from_raw).ok_or_else(|| {
         failure(
-            io::Error::other("helper did not report command status"),
+            io::Error::other("helper died while starting or running the command"),
             started,
-            started,
+            true,
         )
     })
 }
@@ -586,9 +586,27 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
             Ok(())
         });
     }
-    let mut child = child.spawn()?;
-    // Written only once the command exists. A spawn or pre-exec failure is a start failure,
-    // so the launcher reports it as one and the caller runs the command without the overlay.
+    writeln!(control, "starting")?;
+    let mut child = match child.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            writeln!(control, "not_started {error}")?;
+            return Ok(());
+        }
+    };
+    #[cfg(feature = "fault-injection")]
+    if let Some((_, path)) = req
+        .env
+        .iter()
+        .find(|(key, _)| key == b"STOOP_TEST_KILL_HELPER_AFTER_SPAWN")
+    {
+        let path = PathBuf::from(OsString::from_vec(path.clone()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
     writeln!(control, "started")?;
     let status = child.wait()?;
     writeln!(control, "status {}", status.into_raw())?;
