@@ -10,6 +10,8 @@ case_fail=0
 noise=0
 race_pid=
 
+# The EXIT trap invokes this function.
+# shellcheck disable=SC2329
 cleanup() {
   if [ -n "$race_pid" ] && kill -0 "$race_pid" 2>/dev/null; then
     kill "$race_pid" 2>/dev/null || true
@@ -117,6 +119,8 @@ for iteration in 1 2; do
   done_file="$base/done-$iteration"
   output="$base/$iteration"
   printf 'initial\n' > "$base/work/input"
+  # The observed shell expands the barrier variables.
+  # shellcheck disable=SC2016
   (cd "$base/work" && exec env -u STOOP_DEBUG -u STOOP_OFF -u STOOP_FULL \
     STOOP_PARITY_READY="$ready" STOOP_PARITY_DONE="$done_file" \
     "$BIN" run --root "$base/work" --store "$base/store" --observer overlay \
