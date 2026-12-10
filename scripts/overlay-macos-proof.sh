@@ -336,6 +336,8 @@ if sudo -n true 2>/dev/null; then
     esac
     assert_clean "$kind"
   done
+elif [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+  die 'macOS holder controls require passwordless sudo in GitHub Actions'
 else
   echo 'N/A macOS holder controls: passwordless sudo unavailable'
 fi

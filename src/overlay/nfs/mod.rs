@@ -37,7 +37,7 @@ pub(crate) fn monotonic_nanos() -> std::io::Result<u64> {
 #[derive(Default)]
 pub(crate) struct LateWrites {
     latest: std::sync::atomic::AtomicU64,
-    samples: std::sync::Mutex<Vec<(u64, bool)>>,
+    samples: std::sync::Mutex<std::collections::VecDeque<(u64, bool)>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -47,10 +47,12 @@ impl LateWrites {
         self.latest
             .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
         if std::env::var_os("STOOP_DEBUG").is_some() {
-            self.samples
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((now, failed));
+            let mut samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+            // Keep the newest 4,096 debug samples.
+            if samples.len() == 4096 {
+                samples.pop_front();
+            }
+            samples.push_back((now, failed));
         }
     }
 
