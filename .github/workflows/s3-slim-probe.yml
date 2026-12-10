@@ -1,6 +1,7 @@
 # Probe only: reproduces the reported failure on the runner where it was seen.
 # On ubuntu-slim no overlay tier can start. The command must still run, without a
-# proof, and stoop must return the command's exit code.
+# proof, and stoop must return the command's exit code. The base binary (the
+# integration head before the fix) must show the failure, or this probe proves nothing.
 name: S3 slim probe
 on:
   push:
@@ -9,16 +10,26 @@ permissions:
   contents: read
 jobs:
   build:
-    name: Build the Linux binary
+    name: Build ${{ matrix.side.name }}
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        side:
+          - {name: head, ref: ''}
+          - {name: base, ref: 00a1b2eb7d3ae4fc80343039bc69bd7d4ee211ff}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.side.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: slim-probe-${{ matrix.side.name }}
       - run: cargo build --locked --release --bin stoop
       - uses: actions/upload-artifact@v4
         with:
-          name: slim-probe-bin
+          name: slim-probe-bin-${{ matrix.side.name }}
           path: target/release/stoop
           if-no-files-found: error
   slim:
@@ -28,7 +39,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: slim-probe-bin
+          pattern: slim-probe-bin-*
           path: ${{ runner.temp }}/bin
       - name: What this runner offers
         run: |
@@ -37,27 +48,44 @@ jobs:
           cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true
       - name: Explicit overlay, automatic tiers, then each tier alone
         run: |
-          chmod +x "$RUNNER_TEMP/bin/stoop"
-          stoop="$RUNNER_TEMP/bin/stoop"
           failed=0
-          for tiers in auto fuse-userns fuse-sudo nfs-sudo fuse-host; do
-            work="$RUNNER_TEMP/work-$tiers"
-            mkdir -p "$work"
-            cd "$work"
-            git init -q .
-            git -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m fixture
-            export STOOP_STORE="$RUNNER_TEMP/store-$tiers"
-            if [ "$tiers" = auto ]; then unset STOOP_OVERLAY_TIERS; else export STOOP_OVERLAY_TIERS="$tiers"; fi
-            set +e
-            "$stoop" run --observer overlay --root . --key probe -- sh -c 'echo RAN > ran; exit 7' > out.txt 2> err.txt
-            rc=$?
-            set -e
-            echo "== tiers=$tiers exit=$rc ran=$(cat ran 2>/dev/null || echo missing)"
-            sed 's/^/   /' err.txt
-            if [ "$rc" -ne 7 ] || [ "$(cat ran 2>/dev/null)" != RAN ] ||
-               ! grep -q 'running without a proof' err.txt; then
-              echo "::error::tiers=$tiers: the command did not run without a proof (exit $rc)"
-              failed=1
-            fi
+          for side in base head; do
+            stoop="$RUNNER_TEMP/bin/slim-probe-bin-$side/stoop"
+            chmod +x "$stoop"
+            for tiers in auto fuse-userns fuse-sudo nfs-sudo fuse-host; do
+              work="$RUNNER_TEMP/work-$side-$tiers"
+              logs="$RUNNER_TEMP/logs-$side-$tiers"
+              mkdir -p "$work" "$logs"
+              cd "$work"
+              git init -q .
+              git -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m fixture
+              export STOOP_STORE="$RUNNER_TEMP/store-$side-$tiers"
+              if [ "$tiers" = auto ]; then unset STOOP_OVERLAY_TIERS; else export STOOP_OVERLAY_TIERS="$tiers"; fi
+              set +e
+              # Output goes outside the checkout: a descriptor on a file inside it
+              # makes stoop stand down before it tries any tier.
+              "$stoop" run --observer overlay --root . --key probe -- sh -c 'echo RAN > ran; exit 7' \
+                < /dev/null > "$logs/out.txt" 2> "$logs/err.txt"
+              rc=$?
+              set -e
+              ran="$(cat ran 2>/dev/null || echo missing)"
+              echo "== side=$side tiers=$tiers exit=$rc ran=$ran"
+              sed 's/^/   | /' "$logs/err.txt"
+              ok=1
+              if [ "$rc" -ne 7 ] || [ "$ran" != RAN ] ||
+                 ! grep -q 'overlay could not start' "$logs/err.txt" ||
+                 ! grep -q 'running without a proof' "$logs/err.txt"; then
+                ok=0
+              fi
+              echo "RESULT side=$side tiers=$tiers ok=$ok"
+              if [ "$side" = head ] && [ "$ok" -ne 1 ]; then
+                echo "::error::head tiers=$tiers: the command did not run without a proof (exit $rc, ran $ran)"
+                failed=1
+              fi
+              if [ "$side" = base ] && [ "$tiers" = auto ] && [ "$ok" -eq 1 ]; then
+                echo "::error::base tiers=auto passed: the reported failure is not reproduced, so this probe proves nothing"
+                failed=1
+              fi
+            done
           done
           exit "$failed"
