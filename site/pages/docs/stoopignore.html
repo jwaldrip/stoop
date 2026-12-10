@@ -30,7 +30,8 @@ docs/**/generated
   <tbody>
     <tr><td><code>reports/junit.xml</code></td><td>A test report the run writes. Without it, the report would be an output that must still exist for a skip.</td></tr>
     <tr><td><code>coverage</code></td><td>Coverage output, for the same reason.</td></tr>
-    <tr><td><code>.git</code></td><td>Only if a command reads <code>.git</code> and the read can't change its result. A read normally prevents recording; a write into <code>.git</code> prevents recording even when it is ignored.</td></tr>
+    <tr><td><code>.git</code></td><td>Only if a command reads <code>.git</code> and the read can't change its result. A read normally prevents recording; a write into <code>.git</code> also prevents recording.</td></tr>
   </tbody>
 </table>
 <p>Don't ignore a dependency directory like <code>node_modules</code> just because it is big. If the command reads it, a change there can change the result.</p>
+<p>Paths outside the repository are not observed, so they need no ignore rule.</p>

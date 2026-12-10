@@ -5,7 +5,7 @@
 <h2 id="fast">How fast is a skip?</h2>
 <p>A skip compares the recorded inputs, including the contents of observed repository files. Its cost depends on what the command observed.</p>
 
-<h2 id="tracing-cost">Does tracing slow the first run down?</h2>
+<h2 id="recording-cost">Does recording slow the first run down?</h2>
 <p>Recording adds filesystem work through the overlay. Measure your own steps with <code>time</code> under <code>STOOP_OFF=1</code> and without.</p>
 
 <h2 id="vs-cache">How is this different from a build cache?</h2>
@@ -27,7 +27,7 @@
 <p>The GitHub Action runs pull requests in check mode and accepts a restored store only after verifying its attestation. The recording job needs <code>id-token: write</code>; without an attested store, check jobs run cold. A verified store may be up to seven days old, and any default-branch job with the permission on a trusted event can attest one. See <a href="ci.html#github-actions">the action's trust limits</a>.</p>
 <p>Manual cache restores have a different trust boundary: a pull request can save entries that its own later runs restore, even when your recipe saves only from main. Git sync trusts anyone able to push <code>refs/stoop/*</code>. See <a href="ci.html#github-cache">the manual cache warning</a> and <a href="ci.html#sync">git sync</a>.</p>
 
-<h2 id="prior-art">Is tracing new?</h2>
+<h2 id="prior-art">Is watching file access new?</h2>
 <p>No. Build tools have watched file access before, among them <a href="https://github.com/kgaughan/memoize.py">memoize.py</a> with strace and <a href="https://gittup.org/tup/">tup</a>. stoop applies the idea to CI steps: any command, no build file, proofs shared between runs.</p>
 
 <h2 id="name">Why "stoop"?</h2>

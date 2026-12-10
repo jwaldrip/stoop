@@ -8,7 +8,7 @@
 
 <h2 id="proof">The proof</h2>
 <p>Another process can change the repository during a run without the overlay observing that change. Some conditions prevent recording; they are listed below.</p>
-<p>When the command exits 0 and the observation is eligible, stoop writes a proof: a JSON file under <code>.stoop/proofs/</code> holding</p>
+<p>When the command exits 0 and the observation is eligible, stoop writes a proof: a JSON file in the store's proofs directory (<code>.stoop/proofs/</code> by default), holding</p>
 <table>
   <thead><tr><th>Part</th><th>What is stored</th></tr></thead>
   <tbody>
@@ -68,11 +68,11 @@
     <tr><td>No matching proof, an expired proof, or <code>STOOP_FULL=1</code></td><td>Runs; an eligible passing run records a proof.</td></tr>
     <tr><td>The command fails</td><td>Returns its code; not recorded.</td></tr>
     <tr><td>The overlay cannot start</td><td>Runs without a proof and returns the command's code. The message gives the reason.</td></tr>
-    <tr><td>A path cannot be represented as UTF-8</td><td>Not recorded: the proof must name the exact path.</td></tr>
+    <tr><td>A path the command accesses, or a symbolic link target, is not valid UTF-8</td><td>Not recorded.</td></tr>
     <tr><td>A file changed while its size and whole-second modification time stayed equal</td><td>Not recorded. See <a href="blind-spots.html#metadata">the limits</a>.</td></tr>
-    <tr><td>The command reads <code>.git</code> or writes into it</td><td>Not recorded. Add <code>.git</code> to <code>.stoopignore</code> only if the read cannot change the result; writes still prevent recording.</td></tr>
+    <tr><td>The command reads <code>.git</code> or writes into it</td><td>Not recorded. Add <code>.git</code> to <code>.stoopignore</code> only if the read cannot change the result. A write into <code>.git</code> also prevents recording.</td></tr>
     <tr><td>The command writes a GitHub Actions file command</td><td>Not recorded.</td></tr>
-    <tr><td>A file is replaced while open and then read, or the command inherits a writable or directory descriptor</td><td>Not recorded.</td></tr>
+    <tr><td>A file is replaced while open and then read, or the command inherits a writable descriptor for a file in the repository or a descriptor for a directory in the repository</td><td>Not recorded.</td></tr>
     <tr><td>A macOS child remains running after the command exits, or a path or listing limit is exceeded</td><td>Not recorded, with the reason.</td></tr>
     <tr><td>A probe fails or changes during the run</td><td>Not recorded.</td></tr>
     <tr><td>Declared output roots partly present or changed</td><td>Runs without overwriting the roots.</td></tr>

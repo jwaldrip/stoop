@@ -100,7 +100,7 @@ See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode
 
 ## Restore selected outputs
 
-Since 0.4.0, `--restore PATH` captures a declared output created by a successful traced run. The path must be inside the repository and absent before the run. A matching skip restores it when all declared roots are absent; a partly present or different root makes the command run.
+Since 0.4.0, `--restore PATH` captures a declared output created by a successful observed run. The path must be inside the repository and absent before the run. A matching skip restores it when all declared roots are absent; a partly present or different root makes the command run.
 
 ```sh
 stoop run --restore dist -- npm run build
@@ -172,7 +172,7 @@ After stoop exits and the complete, intact stream has been read, a wrapper may r
 | Other hook refusal, invalid restore or store route | Error result; no automatic retry |
 | Unusable proof store | May run without recording; launch event before command |
 | Expanded or ambiguous hook shapes | Runs the recovered full form or the typed argv; launch event before command |
-| `STOOP_OFF` or untraced platform | Launch event before command, then result |
+| `STOOP_OFF`, or an overlay that cannot start | Launch event before command, then result |
 | Stoop killed or crashes after launch | Launch event remains; result may be absent, so outcome is unknown |
 | Valid proof skip | Skipped result, no launch event; do not rerun |
 
@@ -214,13 +214,13 @@ On a miss, stoop removes the placeholder and its owning option before running th
 
 | Counts as an input | How |
 |---|---|
-| Repository files opened or given attributes | Their contents count, whether tracked by Git or not |
+| Repository files the command opens or inspects | Opened files count by content, whether tracked by Git or not. A stat or an attribute-bearing listing counts the attributes it returns |
 | Absent names and directory listings | A missing name counts; a names-only listing counts tracked names, except at the repository root |
 | The environment | Names count when named by the command or a qualifying input, or on the implicit runtime list. Runner names use repository inputs for ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
-Another process can change the repository during a run without that change being observed. A file whose contents changed while its size and whole-second modification time stayed equal can prevent a proof from being recorded. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
+Another process can change the repository during a run without that change being observed. If a file's contents change while its size and whole-second modification time stay the same, stoop refuses to record the run. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
 
 Environment relevance is a heuristic, not complete observation of `getenv`. Unnamed variables can be ignored, including runner variables named only by tools outside the repository. Dynamically assembled, encoded or compressed names can be missed, leaving stale output on a skip. Use `--env NAME` for such dependencies or `STOOP_ENV_COUNT_ALL=1` to restore the earlier default for unnamed non-runner names. `STOOP_ENV_SCAN_ALL` is accepted but does nothing. An incomplete applicable input scan counts conservatively. Recognized environment dumps keep their earlier full-environment handling. Writes to inherited GitHub Actions file-command paths refuse recording.
 

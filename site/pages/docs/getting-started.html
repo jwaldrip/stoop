@@ -29,7 +29,7 @@ stoop: skip cargo-46fcb2881638d3cc: 668 inputs unchanged since 1s ago (289ms)</c
 proof 1 (1s ago):
   changed: src/ignore.rs
 stoop: would run cargo-46fcb2881638d3cc: src/ignore.rs changed</code></pre>
-<p>Every line above is real output, captured from a fresh clone of stoop building itself on Linux.</p>
+<p>Every line above is real output from the earlier observer, captured from a fresh clone of stoop building itself on Linux.</p>
 
 <h2 id="manage">Look at what it kept</h2>
 <pre><code><span class="p">$</span> stoop ls
@@ -38,7 +38,7 @@ cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294
 <p>Each key keeps up to 8 proofs. <code>forget</code> drops all of them for that key.</p>
 
 <h2 id="restore">Restore selected outputs</h2>
-<p>Since 0.4.0, <code>--restore</code> can capture an output created by a successful traced run. The path must be inside the repository and absent before the run. On a matching skip, stoop restores it only when all declared roots are absent; an existing or partly present root makes the command run.</p>
+<p>Since 0.4.0, <code>--restore</code> can capture an output created by a successful observed run. The path must be inside the repository and absent before the run. On a matching skip, stoop restores it only when all declared roots are absent; an existing or partly present root makes the command run.</p>
 <pre><code><span class="p">$</span> stoop run --restore dist -- npm run build
 <span class="p">$</span> stoop prune --outputs</code></pre>
 <p>Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext, so anyone who can restore a shared cache can read them. See the <a href="cli.html#opt-restore">restore options and limits</a>.</p>
@@ -65,3 +65,4 @@ cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294
       - <span class="k">run</span>: cargo test</code></pre>
 <p>The action hashes and attests the recording job's scoped store, then verifies it before check jobs use it. Without a trusted attestation, check jobs run cold. The recipe covers the trust limits and other providers.</p>
 <p><a href="ci.html">CI recipes</a> has the full workflow, plus GitLab CI, CircleCI and Buildkite.</p>
+<p>Runner limits, including the sandbox step, are in <a href="ci.html#runner-mounts">the runner notes</a>.</p>

@@ -95,7 +95,7 @@
     <p>The earlier observer's transcript above, timed with the shell's <code>time</code>. The overlay observes repository inputs; it does not observe the toolchain outside the repository.</p>
   </div>
   <div class="runs">
-    <div class="measure"><p class="t">3.64&thinsp;s</p><div class="track"><span class="fill" style="width:100%"></span></div><p>First run: cargo built the project while stoop traced it, then recorded 668 inputs.</p></div>
+    <div class="measure"><p class="t">3.64&thinsp;s</p><div class="track"><span class="fill" style="width:100%"></span></div><p>First run: cargo built the project while the earlier observer traced it, then recorded 668 inputs.</p></div>
     <div class="measure"><p class="t">0.29&thinsp;s</p><div class="track"><span class="fill skip" style="width:7.97%"></span></div><p>Second run: all 668 inputs unchanged, so the build was skipped.</p></div>
     <div class="measure"><p class="t">1 line</p><p>A comment appended to <code>src/ignore.rs</code>. <code>stoop explain</code> named the file and exited 1: this would run.</p></div>
   </div>
@@ -239,7 +239,7 @@
           <span class="k">scope</span>: test
       - <span class="k">run</span>: cargo fmt --check
       - <span class="k">run</span>: cargo test</code></pre>
-        <p class="aside">The action installs stoop and manages its job cache. The recording job needs <code>id-token: write</code> to attest the store that pull requests can use. See the recipe for the trust limits.</p>
+        <p class="aside">The action installs stoop and manages its job cache. The recording job needs <code>id-token: write</code> to attest the store that pull requests can use. See the recipe for the trust limits and <a href="docs/ci.html#runner-mounts">the runner notes</a>.</p>
       </div>
       <div class="panel" role="tabpanel" id="s2" aria-labelledby="r2">
         <h3 class="vh">GitLab CI</h3>
@@ -305,7 +305,7 @@
     <h2>Inputs and blind spots.</h2>
     <table>
       <tbody>
-        <tr><th scope="row">Repository files</th><td>Opened files and files whose attributes are returned count by content, whether tracked by Git or not. Names-only listings count tracked names, except at the root.</td></tr>
+        <tr><th scope="row">Repository files</th><td>Opened files count by content, whether tracked by Git or not. A stat or an attribute-bearing listing counts the attributes it returns. Names-only listings count tracked names, except at the root.</td></tr>
         <tr><th scope="row">A file that was absent and appears</th><td>Recorded as absent inside the repository, so a new config file that would be picked up triggers a run.</td></tr>
         <tr><th scope="row">The environment</th><td>Names count when the command or a qualifying input names them, an implicit rule applies, or <code>--env NAME</code> forces them. <code>--ignore-env NAME</code> exempts a name unless forced.</td></tr>
         <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there unchanged, unless named with <code>--restore</code> and absent. Throwaway output goes in <code>.stoopignore</code>.</td></tr>

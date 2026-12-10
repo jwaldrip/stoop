@@ -80,7 +80,7 @@ Use `explain` to see the decision without launching the command. It checks local
 
 After checkout, add `uses: jwaldrip/stoop@v0.5.1` once. Wrap each selected command with `stoop run --`, or set `defaults.run.shell: stoop sh {0}` to wrap whole `run:` steps. The action installs the binary, restores the job's cache, and summarizes the job. To test a custom or locally built binary, pass its path with the action's `binary` input.
 
-The first attempt of a default-branch push, schedule or workflow dispatch uses the record role; other runs and re-runs check proofs and run misses without tracing or recording. `mode: shadow` runs even on a match; `mode: off` runs plainly. Give the recording job `id-token: write` to attest stores that pull requests can verify. Without an attestation, check jobs run cold. Default-branch jobs with that permission can attest stores, and a verified store can be up to seven days old. See https://stoop.build/docs/ci.html#github-actions for the full trust limits and examples.
+The first attempt of a default-branch push, schedule or workflow dispatch uses the record role; other runs and re-runs check proofs and run misses without recording. `mode: shadow` runs even on a match; `mode: off` runs plainly. Give the recording job `id-token: write` to attest stores that pull requests can verify. Without an attestation, check jobs run cold. Default-branch jobs with that permission can attest stores, and a verified store can be up to seven days old. See https://stoop.build/docs/ci.html#github-actions for the full trust limits and examples.
 
 The action's setup and post need host network access, but the wrapped commands do not need network for stoop's integration. A sandbox must retain `STOOP_*`, `RUNNER_TEMP`, `GITHUB_*` and the installed binary on `PATH`. Use separate `STOOP_MATRIX` values for matrix legs with separate stores. The action is not compatible with experimental job planning.
 
@@ -117,7 +117,7 @@ Read https://stoop.build/docs/blind-spots.html before you tell someone that a sk
 - Do not edit files in `.stoop/` by hand. Use `stoop forget KEY`.
 - Do not put secrets in argv. Proofs store the argument list, and proofs can be published to a git remote. Pass secrets through environment variables the command reads.
 - Do not use `--no-record` to make a result look clean. It only stops stoop from writing a proof.
-- Do not set `STOOP_OFF=1` to get a green build. It turns stoop off: nothing is traced and nothing is skipped.
+- Do not set `STOOP_OFF=1` to get a green build. It turns stoop off: nothing is observed and nothing is skipped.
 - Do not let untrusted branches write proofs. Only the default branch should.
 - Do not run `stoop mcp --allow-run` on untrusted input. The `run` tool executes commands with your permissions.
 

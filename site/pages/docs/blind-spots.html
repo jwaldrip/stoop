@@ -42,7 +42,7 @@
 <p>Another process can change the repository during a run without that change being observed. Do not rely on the proof to detect such edits.</p>
 
 <h2 id="git">Reading .git</h2>
-<p>A command that reads <code>.git</code> could depend on history, which a working-tree comparison can't see. Such runs aren't recorded. If the read can't change the result, add <code>.git</code> to <a href="stoopignore.html"><code>.stoopignore</code></a>. A write into <code>.git</code> prevents recording even when it is ignored.</p>
+<p>A command that reads <code>.git</code> could depend on history, which a working-tree comparison can't see. Such runs aren't recorded. If the read can't change the result, add <code>.git</code> to <a href="stoopignore.html"><code>.stoopignore</code></a>. A write into <code>.git</code> also prevents recording.</p>
 
 <h2 id="links">Writes through links</h2>
 <p>A write through a symbolic link changes its target. The proof marks the run unplannable. A dangling link's target may not be captured as an output, so a runtime skip may not check it.</p>
@@ -50,13 +50,13 @@
 
 <h2 id="metadata">Metadata</h2>
 <p>File identity includes its bytes and whether any Unix execute bit is set. Permission bits other than the execute bit, owners and timestamps are not tracked as inputs. Free space, filesystem type, the absolute checkout path and relationships between hard links are not tracked either.</p>
-<p>If a file's contents changed while its size and whole-second modification time stayed equal, stoop refuses to record the run. The command keeps its exit status.</p>
+<p>If a file's contents change while its size and whole-second modification time stay the same, stoop refuses to record the run. The command keeps its exit status.</p>
 
 <h2 id="names">Names that are not UTF-8</h2>
 <p>A run that accesses a path whose name is not valid UTF-8 is not recorded. This prevents a later skip from relying on a path the proof cannot represent faithfully.</p>
 
 <h2 id="inherited-input">Inherited input</h2>
-<p>An inherited writable descriptor or directory descriptor prevents recording. A file already open before the command starts can lie outside the mount's observation, so do not rely on the proof to detect its changes.</p>
+<p>An inherited descriptor for a file inside the repository that is open for writing, or for a directory inside the repository, prevents recording, and the message names the descriptor. A file inside the repository that is open read-only counts as an input by content. Terminals, pipes, sockets, <code>/dev/null</code> and files outside the repository change nothing.</p>
 
 <h2 id="actions">Actions and runner tools</h2>
 <p>Job records compare each downloaded action repository tree with the runner's action copy when the journal opens. Composite actions' nested refs are checked too. A later plan resolves the refs and downloads the trees again. Unsupported entries, missing copies, unresolved refs, and changed contents make the job run.</p>
@@ -84,5 +84,5 @@
 <p>In record role, unsafe proof, ignore, or stats fallbacks run plainly and report as unrecorded, but the MCP <code>traced</code> field reports true; the command's exit status remains correct.</p>
 <p>macOS Git checkout recording is under investigation after runs were refused as <code>.git</code> reads. If <code>mount_nfs</code> is refused, <code>stoop doctor</code> points to the Network Volumes privacy permission.</p>
 <p>On Linux, the private tiers run the command in its own PID namespace. The last-resort <code>fuse-host</code> mount is visible host-wide, so another process of the same user can access it and have its reads attributed to the run.</p>
-<p>Unix sockets across the mount edge are unavailable. The NFS tier does not support <code>O_TMPFILE</code> or <code>RENAME_EXCHANGE</code>. A hard link across the repository boundary fails with a cross-device error, so tools that link from an external store must copy instead.</p>
+<p>Unix sockets across the mount edge are unavailable. The NFS tier does not support <code>O_TMPFILE</code> or <code>RENAME_EXCHANGE</code>. A hard link across the repository boundary fails with a cross-device error, so tools that hard-link from a store outside the repository fall back to copying.</p>
 <p>A mount handles one request at a time. A request waiting on the host, such as an fsync or an earlier-content hash, holds later requests on that mount. macOS mounts can show <code>._</code> companion names.</p>

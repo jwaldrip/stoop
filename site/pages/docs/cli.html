@@ -7,7 +7,7 @@
     <tr><td><code>stoop run [options] -- &lt;command&gt; [args...]</code></td><td>Skip the command if a proof matches; otherwise run it through the overlay and record an eligible passing run. The default, so <code>stoop -- make test</code> works too.</td></tr>
     <tr><td><code>stoop explain [options] -- &lt;command&gt; [args...]</code></td><td>Say what would happen and why, without launching the command. Checks local proofs only and prints what differed; configured probes can run.</td></tr>
     <tr><td><code>stoop sh &lt;script&gt; [args...]</code></td><td>Shell mode for CI. Runs the script with <code>bash --noprofile --norc -eo pipefail</code>, keyed by the script's contents and arguments, <code>GITHUB_WORKFLOW</code>, <code>GITHUB_JOB</code> and the working directory. Made for <code>shell: stoop sh {0}</code>.</td></tr>
-    <tr><td><code>stoop doctor</code></td><td>Test the overlay on this host. Linux reports each mount tier; macOS gives a Network Volumes permission hint when its mount is refused; Windows reports its build number. It exits 0 when a tier or self-test passes.</td></tr>
+    <tr><td><code>stoop doctor</code></td><td>Test the overlay on this host. Linux reports each mount tier; macOS gives a Network Volumes permission hint when its mount is refused; Windows reports its build number.</td></tr>
     <tr><td><code>stoop stats [--json] [--store DIR]</code></td><td>Show local checks, skips, saved time and overhead for the last 1, 7 and 30 UTC days and all retained days. Use <code>--json</code> for versioned machine-readable output.</td></tr>
     <tr><td><code>stoop ls [--store DIR] [--outputs-store DIR]</code></td><td>List keys, working directories, recorded platforms, proof count, inputs in the newest proof, when it was created (Unix seconds), and its recorded run time as <code>took D</code>. Older proofs without a duration show <code>took ?</code>; those without platform information are shown as unknown. A newest proof with captured outputs adds <code>restore N outputs B bytes</code>. One outputs store line shows its directory, manifest count, object count, and the total bytes in objects.</td></tr>
     <tr><td><code>stoop forget [--store DIR] &lt;key&gt;</code></td><td>Drop the key's local proofs and clear its refusal state.</td></tr>
@@ -17,6 +17,7 @@
     <tr><td><code>stoop mcp [--allow-run] [--root DIR]</code></td><td>Serve the MCP tools to an agent. See <a href="mcp.html">the MCP reference</a>.</td></tr>
     <tr><td><code>stoop prune [--sync git[:remote]] [--max-age DUR]</code></td><td>Delete published proofs older than <code>--max-age</code> (default 7d). Needs write access.</td></tr>
     <tr><td><code>stoop prune --local [--store DIR] [--root DIR] [--max-age DUR] [--max-size SIZE]</code></td><td>Prune expired proofs and then whole keys until the local store fits, oldest newest-proof first. Defaults are <code>7d</code> and <code>256M</code>. Locked keys and unrecognized data stay; the store may remain above its limit. No remote is needed. On Windows, deletes nothing and exits 2.</td></tr>
+    <tr><td><code>stoop prune --shims</code></td><td>Removed with the runtime shims. Exits 2 with a removal message.</td></tr>
     <tr><td><code>stoop summary</code></td><td>Print <code>stoop: totals</code> as JSON and append a job summary when <code>GITHUB_STEP_SUMMARY</code> is set. Reads the local CI ledger. Unavailable on Windows.</td></tr>
     <tr><td><code>stoop store attest [--store DIR] --scope SCOPE</code></td><td>Hash the selected local store and scope, then request a GitHub OIDC attestation. It prints whether attestation succeeded. The scope is required.</td></tr>
     <tr><td><code>stoop store verify [--store DIR] --scope SCOPE</code></td><td>Verify the store digest, scope and GitHub attestation against the current repository and default branch. It exits 0 on a trusted store, 1 on refusal. The scope is required.</td></tr>
@@ -85,7 +86,7 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dt id="opt-store">--store DIR</dt>
   <dd>Where proofs live. Defaults to <code>&lt;root&gt;/.stoop</code>, or <code>$STOOP_STORE</code>. An external store scopes automatic keys by Git origin, or by the physical root path if there is no origin. See <a href="how-it-works.html#keys">keys</a>. Proof and stats files must be regular files. On Unix, the final file is opened nonblocking and without following a link. Links at the internal <code>proofs/</code> or <code>stats/</code> directories are followed, so those directories remain part of the trusted store. A refused file read cannot authorize a skip, recording, or proof deletion; a restore usage error still refuses the command. A same-user process that ignores the key lock can replace a file between validation and removal.</dd>
   <dt id="opt-restore">--restore PATH</dt>
-  <dd>Capture a declared output root from a successful traced run, and restore it when a matching skip finds all declared roots absent. Repeat to declare more roots. A root must be inside the repository, absent before the run, and created by that run. A declared path may be at most 4,096 UTF-8 bytes and 255 components deep. Capture stores regular file bytes, executable status, directories, and links whose relative targets stay inside the root. It does not preserve owners, other mode bits, timestamps, ACLs, extended attributes, or hard-link identity. Capture is limited to 262,144 entries, 4 GiB of file bytes, and a 64 MiB manifest. Captured files are stored in plaintext; a shared CI cache exposes them to jobs allowed to restore it. A different or partly present root makes the command run.</dd>
+  <dd>Capture a declared output root from a successful observed run, and restore it when a matching skip finds all declared roots absent. Repeat to declare more roots. A root must be inside the repository, absent before the run, and created by that run. A declared path may be at most 4,096 UTF-8 bytes and 255 components deep. Capture stores regular file bytes, executable status, directories, and links whose relative targets stay inside the root. It does not preserve owners, other mode bits, timestamps, ACLs, extended attributes, or hard-link identity. Capture is limited to 262,144 entries, 4 GiB of file bytes, and a 64 MiB manifest. Captured files are stored in plaintext; a shared CI cache exposes them to jobs allowed to restore it. A different or partly present root makes the command run.</dd>
   <dt id="opt-outputs-store">--outputs-store DIR</dt>
   <dd>Where captured output bytes and manifests live. Defaults to <code>&lt;store&gt;/outputs</code> or <code>STOOP_OUTPUTS_STORE</code>. The implicit store inside the repository is opened without resolving links; other outputs-store routes resolve existing links. Declared roots are checked for store overlap before launch and again at capture. Use a private store: output bytes can contain secrets. Owner and write-permission checks cover the outputs store and its contents, plus an implicit proof store inside the repository, not the directories above those stores.</dd>
   <dt id="opt-grace">--grace DUR</dt>
@@ -113,11 +114,11 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dt id="opt-ignore">--ignore PATTERN</dt>
   <dd>Paths whose reads don't count. Same syntax as <a href="stoopignore.html"><code>.stoopignore</code></a>. Repeatable. The effective ignore rules, including defaults, <code>.stoopignore</code> and these options, must match the saved proof.</dd>
   <dt id="opt-no-record">--no-record</dt>
-  <dd>Check and skip as usual, but run a miss without tracing or writing a proof. For jobs you don't trust.</dd>
+  <dd>Check and skip as usual, but run a miss without recording a proof. For jobs you don't trust.</dd>
   <dt id="opt-caller-skips">--caller-skips</dt>
   <dd>For <code>stoop explain</code> only. Count the decision as a check when the caller will skip the command if explain exits 0. Without this flag, explain adds its own overhead but does not count a check.</dd>
   <dt id="opt-allow-id-token">--allow-id-token</dt>
-  <dd>Permit the OIDC request variable names listed in <code>STOOP_PASS_ENV</code> to reach this command. Such a command runs untraced, without running probes or using or writing proofs; in shell mode it blocks job attestation.</dd>
+  <dd>Permit the OIDC request variable names listed in <code>STOOP_PASS_ENV</code> to reach this command. Such a command runs without observation, without running probes or using or writing proofs; in shell mode it blocks job attestation.</dd>
   <dt id="opt-status-fd">--status-fd N</dt>
   <dd>For <code>stoop run</code> on Unix, write launch and result JSON lines to an inherited descriptor. See <a href="#wrapper-status">the wrapper status protocol</a>.</dd>
   <dt id="opt-literal">--literal</dt>
@@ -140,7 +141,7 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
 <tr><td>Other hook refusal, invalid restore or store route</td><td>Error result; no automatic retry</td></tr>
 <tr><td>Unusable proof store</td><td>May run without recording; launch event before command</td></tr>
 <tr><td>Expanded or ambiguous hook shapes</td><td>Runs the recovered full form or typed argv; launch event before command</td></tr>
-<tr><td>STOOP_OFF or untraced platform</td><td>Launch event before command, then result</td></tr>
+<tr><td>STOOP_OFF, or an overlay that cannot start</td><td>Launch event before command, then result</td></tr>
 <tr><td>Stoop killed or crashes after launch</td><td>Launch event remains; a missing result means unknown outcome</td></tr>
 <tr><td>Valid proof skip</td><td>Skipped result, no launch event; do not rerun</td></tr>
 </tbody></table>
@@ -161,6 +162,8 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
     <tr><td><code>STOOP_OVERLAY_TIERS</code></td><td>On Linux, restrict or reorder the comma-separated mount tiers for diagnosis: <code>fuse-userns</code>, <code>fuse-sudo</code>, <code>nfs-sudo</code> and <code>fuse-host</code>.</td></tr>
     <tr><td><code>STOOP_ENV_COUNT_ALL=1</code></td><td>Since 0.7.0. Restore the earlier default for unnamed non-runner environment names. Runner names still require a qualifying mention or <code>--env</code>. Only <code>1</code> enables this setting.</td></tr>
     <tr><td><code>STOOP_ENV_SCAN_ALL</code></td><td>Since 0.7.0. Accepted for compatibility but has no effect.</td></tr>
+    <tr><td><code>STOOP_SHIMS</code></td><td>Removed. If set, stoop prints one removal notice; the runtime shims are gone.</td></tr>
+    <tr><td><code>STOOP_MACOS_TRACE</code></td><td>Ignored. If set, stoop prints one notice; DTrace tracing is gone.</td></tr>
     <tr><td><code>STOOP_STORE=DIR</code></td><td>Default for <code>--store</code>.</td></tr>
     <tr><td><code>STOOP_RESTORE</code></td><td>Output roots to capture and restore, one path per line. Combined with <code>--restore</code>.</td></tr>
     <tr><td><code>STOOP_OUTPUTS_STORE=DIR</code></td><td>Default for <code>--outputs-store</code>.</td></tr>
@@ -215,6 +218,6 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dd>The run passed but couldn't be vouched for. See <a href="how-it-works.html#fails-wide">when it runs anyway</a>.</dd>
   <dt>stoop: not traced (overlay could not start: &lt;reasons&gt;); running without a proof</dt>
   <dd>The mount could not start. The command runs and its exit status is returned. On Linux, the reasons name each attempted tier.</dd>
-  <dt>stoop: not recorded: KEY changed but kept its size and modification time</dt>
-  <dd>A changed file kept its size and whole-second modification time. The command keeps its exit status and no proof is saved. See <a href="blind-spots.html#metadata">the limits</a>.</dd>
+  <dt>stoop: not recorded: PATH changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record</dt>
+  <dd>A file's contents changed while its size and whole-second modification time stayed the same. No proof is saved, and the command keeps its exit status. See <a href="blind-spots.html#metadata">the limits</a>.</dd>
 </dl>
