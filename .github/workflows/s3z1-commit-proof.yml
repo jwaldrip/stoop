@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   compile:
-    name: Compile step-two commits (${{ matrix.runner }})
+    name: Compile tracer-removal commits (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -24,7 +24,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for sha in a613b79d5e7e47560e6dba32d2477fe19fd61570 08ae0d1d09e02438bcddf23a1d1aa01505e5ddd5; do
+          for sha in a5d889da01432fecc1d732ab19e7b830fbe5f57c 8bf4a67aa7dcace8d4c89e7354f8698de303802b 1f5b5b73e30c6e7bc2b72ded0fe03c4cda672f09; do
             git switch --detach "$sha"
             echo "CHECKING_COMMIT $sha"
             cargo check --locked --all-targets
@@ -37,13 +37,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 08ae0d1d09e02438bcddf23a1d1aa01505e5ddd5
+          ref: 1f5b5b73e30c6e7bc2b72ded0fe03c4cda672f09
       - uses: dtolnay/rust-toolchain@stable
       - name: Require guard to fail on supported Windows
         shell: pwsh
         env:
           STOOP_REQUIRE_UNSUPPORTED_WINDOWS: '1'
         run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
           $output = cargo test --locked --test windows_untraced the_exit_code_comes_through_and_the_run_says_it_was_not_traced -- --exact --nocapture 2>&1 | Out-String
           $code = $LASTEXITCODE
           Write-Host $output
