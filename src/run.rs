@@ -7558,7 +7558,7 @@ fn launch_overlay(
     use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
     use crate::overlay::Host;
     #[cfg(target_os = "macos")]
-    use crate::overlay::{launch::Launcher, Bind, Server};
+    use crate::overlay::{launch::Launcher, Bind};
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::process::ExitStatusExt;
 
