@@ -132,10 +132,10 @@ owner_rule_case() {
 owner_rule_case owner-0444-truncating-redirect '(umask 222; printf abc > obj) && git add obj && git -c commit.gpgsign=false commit -q -m proof && git log --format=%s -1 > result && cat obj > content'
 owner_rule_case owner-0444-exclusive-create '(umask 222; set -C; printf abc > obj) && git add obj && git -c commit.gpgsign=false commit -q -m proof && git log --format=%s -1 > result && cat obj > content'
 
-run_expected record recorded "$W1" "$T/store-one" ordinary /usr/bin/make
+run_expected record 'stoop: recorded ' "$W1" "$T/store-one" ordinary /usr/bin/make
 run_expected skip 'skip ordinary' "$W1" "$T/store-one" ordinary /usr/bin/make
 printf 'input-one-changed\n' > "$W1/in"
-run_expected changed-input recorded "$W1" "$T/store-one" ordinary /usr/bin/make
+run_expected changed-input 'stoop: recorded ' "$W1" "$T/store-one" ordinary /usr/bin/make
 run_expected changed-input-skip 'skip ordinary' "$W1" "$T/store-one" ordinary /usr/bin/make
 printf 'unused-content-changed\n' > "$W1/unused"
 run_expected unread-change 'skip ordinary' "$W1" "$T/store-one" ordinary /usr/bin/make
@@ -200,13 +200,13 @@ rc=0
 wait "$OWNER" || rc=$?
 OWNER=""
 [[ $rc -ne 0 ]] || { cat "$T/guard.out" >&2; die "owner reported success after its guard died"; }
-if grep -Fq recorded "$T/guard.out"; then cat "$T/guard.out" >&2; die "a proof was recorded without a guard"; fi
+if grep -Eq '^stoop: recorded ' "$T/guard.out"; then cat "$T/guard.out" >&2; die "a proof was recorded without a guard"; fi
 wait_clean guard-killed
 if kill -0 "$CHILD" 2>/dev/null; then die "command survived the death of its guard"; fi
 CHILD=""
 
 # When the direct unmount is refused, Disk Arbitration removes the mounts.
-STOOP_TEST_OVERLAY_UMOUNT_REFUSED=1 run_expected refused-unmount recorded "$W1" "$T/store-refused" refused /usr/bin/make
+STOOP_TEST_OVERLAY_UMOUNT_REFUSED=1 run_expected refused-unmount 'stoop: recorded ' "$W1" "$T/store-refused" refused /usr/bin/make
 
 # A shell waiting in the checkout would lose its working folder to the mount, so the
 # overlay stands down, the command still runs, and the shell carries on afterwards.
@@ -262,7 +262,7 @@ for variant in same-root other-checkout; do
     contains "$out" 'running without a proof' "$variant"
     contains "$out" 'cannot lock overlay root' "$variant"
   else
-    contains "$out" recorded "$variant"
+    contains "$out" 'stoop: recorded ' "$variant"
     if grep -Fq 'cannot lock overlay root' "$out"; then
       cat "$out" >&2; die "$variant shared a lock with another checkout"
     fi
@@ -276,9 +276,9 @@ done
 : > "$T/active-release"
 wait "$OWNER" || { cat "$T/active.out" >&2; die "active run failed"; }
 OWNER="" CHILD=""
-contains "$T/active.out" recorded 'active run'
+contains "$T/active.out" 'stoop: recorded ' 'active run'
 assert_clean active-run
-run_expected same-root-after recorded "$W1" "$T/store-same-root" same-root \
+run_expected same-root-after 'stoop: recorded ' "$W1" "$T/store-same-root" same-root \
   /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/same-root-runs"
 [[ $(wc -l < "$T/same-root-runs" | tr -d ' ') == 2 ]] || die "same-root did not run once after the lock was released"
 # The proof recorded beside the active run is reused, and a change in a tool folder is not an input.
@@ -286,5 +286,79 @@ printf 'new-tool\n' > "$HOME/.cargo/bin/unused-tool"
 run_expected other-checkout-after 'skip other-checkout' "$W2" "$T/store-other-checkout" other-checkout \
   /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/other-checkout-runs"
 [[ $(wc -l < "$T/other-checkout-runs" | tr -d ' ') == 1 ]] || die "other-checkout ran again although its proof was recorded"
+
+cat > "$T/held.pl" <<'PERL'
+use strict;
+use warnings;
+use POSIX qw(setsid);
+setsid() >= 0 or die "setsid: $!";
+open(my $held, '<', $ARGV[0]) or die "open: $!";
+chdir('/') or die "chdir: $!";
+open(my $ready, '>', $ARGV[1]) or die "ready: $!";
+print $ready "$$\n";
+close($ready);
+if ($ARGV[3] eq 'write') {
+  my $deadline = time() + 60;
+  while (!-s $ARGV[5] && time() < $deadline) {
+    select(undef, undef, undef, 0.005);
+  }
+  die "timed out waiting for guard end timestamp" unless -s $ARGV[5];
+  open(my $out, '>', $ARGV[4]) or die "write: $!";
+  print $out "late\n";
+  close($out);
+  select(undef, undef, undef, 0.3);
+} else {
+  select(undef, undef, undef, $ARGV[2]);
+}
+PERL
+
+if sudo -n true 2>/dev/null; then
+  for kind in detached root-30 root-write root-read; do
+    root="$T/holder-$kind"
+    store="$T/holder-store-$kind"
+    ready="$T/holder-$kind.ready"
+    ended="$T/holder-$kind.ended"
+    out="$T/holder-$kind.out"
+    mkdir -p "$root" "$store"
+    printf 'input\n' > "$root/config"
+    prefix=""
+    duration=0.3
+    action=read
+    ended_env=""
+    [[ "$kind" == detached ]] && duration=30
+    [[ "$kind" == root-30 ]] && duration=30
+    [[ "$kind" == root-* ]] && prefix='sudo -n'
+    if [[ "$kind" == root-write ]]; then
+      action=write
+      ended_env="STOOP_TEST_OVERLAY_ENDED_PATH=$ended"
+    fi
+    script="$prefix perl '$T/held.pl' '$root/config' '$ready' '$duration' '$action' '$root/late.txt' '$ended' & i=0; while [ ! -s '$ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$ready' && echo first > result"
+    (cd "$root" && exec env STOOP_STORE="$store" ${ended_env:+"$ended_env"} "$BIN" run --root "$root" --observer overlay --key "$kind" -- /bin/sh -c "$script") >"$out" 2>&1 || {
+      cat "$out" >&2; die "$kind command failed";
+    }
+    [[ ! -s "$ready" ]] || sudo -n kill "$(cat "$ready")" 2>/dev/null || true
+    case "$kind" in
+      detached)
+        contains "$out" 'stoop: not recorded: the checkout is still in use after the command ended' "$kind"
+        if ! grep -Eq '^stoop: held open by: (.+, )?perl \(pid [0-9]+\)' "$out"; then
+          cat "$out" >&2; die "$kind: expected the perl holder";
+        fi
+        ;;
+      root-30)
+        contains "$out" 'stoop: not recorded: the checkout is still in use after the command ended' "$kind"
+        if ! grep -Eq '^stoop: held open by(: .+| a process this user cannot see)$' "$out"; then
+          cat "$out" >&2; die "$kind: expected a holder description";
+        fi
+        ;;
+      root-write) contains "$out" 'stoop: not recorded: a request to change the checkout finished after the command ended' "$kind" ;;
+      root-read) contains "$out" 'stoop: recorded ' "$kind" ;;
+    esac
+    assert_clean "$kind"
+  done
+elif [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+  die 'macOS holder controls require passwordless sudo in GitHub Actions'
+else
+  echo 'N/A macOS holder controls: passwordless sudo unavailable'
+fi
 
 echo 'PASS macOS overlay proof'
