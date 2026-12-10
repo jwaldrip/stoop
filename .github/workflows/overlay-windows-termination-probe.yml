@@ -16,8 +16,9 @@ jobs:
     name: Termination probe ${{ matrix.shard }}
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5]
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
@@ -51,7 +52,7 @@ jobs:
           PROBE_SHARD: ${{ matrix.shard }}
         run: |
           $ErrorActionPreference = 'Stop'
-          for ($attempt = 1; $attempt -le 30; $attempt++) {
+          for ($attempt = 1; $attempt -le 80; $attempt++) {
             Write-Host "PROBE_ATTEMPT_START shard=$env:PROBE_SHARD attempt=$attempt utc=$([DateTime]::UtcNow.ToString('o'))"
             try {
               & ./tests/overlay_windows_termination.ps1
@@ -61,7 +62,7 @@ jobs:
               exit 1
             }
           }
-          Write-Host "PROBE_SHARD_COMPLETE shard=$env:PROBE_SHARD attempts=30"
+          Write-Host "PROBE_SHARD_COMPLETE shard=$env:PROBE_SHARD attempts=80"
       - name: Collect fallback failure diagnostics
         if: failure()
         shell: pwsh
