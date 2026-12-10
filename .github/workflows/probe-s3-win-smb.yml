@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [held-file, cwd-idle, cwd-read, cwd-open, simultaneous, ordinary, unit, pile, own-child]
+        case: [held-file, cwd-idle, cwd-read, cwd-open, simultaneous, ordinary, unit, pile, own-child, diag-ordinary, diag-unit, diag-own-child, diag-cwd]
     env:
       PROOF_CASE: ${{ matrix.case }}
       STOOP_DEBUG: '1'
@@ -23,24 +23,94 @@ jobs:
           ref: 0e28ebceca7deb1526286a6a46b15adfa43a883c
           path: fix
       - name: Checkout timing control
-        if: matrix.case == 'ordinary'
+        if: matrix.case == 'ordinary' || matrix.case == 'diag-ordinary'
         uses: actions/checkout@v4
         with:
           ref: cfb84b1c2689af47a4043ebc923ac0edcd84eeaf
           path: control
       - uses: dtolnay/rust-toolchain@stable
+      - name: Instrument diagnostic checkout
+        if: startsWith(matrix.case, 'diag-')
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'fix'
+          function Insert-Before([string] $relative, [string] $anchor, [string] $addition) {
+            $path = Join-Path $root $relative
+            $text = [IO.File]::ReadAllText($path)
+            if (($text.Split(@($anchor), [StringSplitOptions]::None).Count - 1) -ne 1) { throw "Expected one anchor in $relative" }
+            [IO.File]::WriteAllText($path, $text.Replace($anchor, ($addition + "`n" + $anchor)))
+          }
+          $locks = @'
+              #[cfg(windows)]
+              pub(super) fn probe_details(&self) -> Vec<String> {
+                  let opens = self.opens.lock().unwrap();
+                  opens.entries.iter().filter_map(|open| opens.links.get(&open.link).map(|link| {
+                      format!("id={} path={:?} access={:#x} share={:#x}", open.owner, link.location.path, open.access, open.share)
+                  })).collect()
+              }
+          '@
+          Insert-Before 'src\overlay\smb\locks.rs' '    pub(super) fn location(&self, link: u64) -> Option<Location> {' $locks
+          $server = @'
+              pub(crate) fn probe_details(&self) -> Vec<String> {
+                  self.shared.locks.probe_details()
+              }
+          '@
+          Insert-Before 'src\overlay\smb\server.rs' '    pub(crate) fn open_paths(&self) -> Vec<String> {' $server
+          $trace = @'
+                  if command == Some(5) && le32(reply, 8) == Some(0) {
+                      let path = le16(request, 108).zip(le16(request, 110))
+                          .and_then(|(offset, length)| request.get(offset as usize..offset as usize + length as usize))
+                          .map(|bytes| String::from_utf16_lossy(&bytes.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect::<Vec<_>>()));
+                      eprintln!("SMB_DIAG_CREATE id={:?} peer={:?} session={:?} tree={:?} path={path:?} access={:?} share={:?} disposition={:?}",
+                          le64(reply, 128), self.peer, le64(request, 40), le32(reply, 36),
+                          le32(request, 88), le32(request, 96), le32(request, 100));
+                  }
+          '@
+          Insert-Before 'src\overlay\smb\server.rs' '        if command == Some(17) && request.len() >= 96 {' $trace
+          $mappingTimer = @'
+              let diagnostic_mapped = std::time::Instant::now();
+          '@
+          Insert-Before 'src\overlay\launch_windows\runner.rs' '    let mut child_started = false;' $mappingTimer
+          $poll = @'
+                      if std::env::var_os("STOOP_PROBE_DIAGNOSTIC").is_some() {
+                          let code = clean.as_ref().err().and_then(|error| error.raw_os_error()).unwrap_or(0);
+                          eprintln!("SMB_DIAG_FIRST status={code} mapped_ms={}", diagnostic_mapped.elapsed().as_millis());
+                          if code == 2401 {
+                              for entry in server.probe_details() { eprintln!("SMB_DIAG_TABLE phase=first {entry}"); }
+                              let started = std::time::Instant::now();
+                              let mut previous = code;
+                              loop {
+                                  if started.elapsed() >= std::time::Duration::from_secs(5) {
+                                      eprintln!("SMB_DIAG_CAPPED elapsed_ms={}", started.elapsed().as_millis());
+                                      break;
+                                  }
+                                  std::thread::sleep(std::time::Duration::from_millis(10));
+                                  let retry = mapping::disconnect_clean(OsStr::new(drive), OsStr::new(remote));
+                                  let next = retry.as_ref().err().and_then(|error| error.raw_os_error()).unwrap_or(0);
+                                  if next != previous {
+                                      eprintln!("SMB_DIAG_CHANGE status={next} elapsed_ms={}", started.elapsed().as_millis());
+                                      for entry in server.probe_details() { eprintln!("SMB_DIAG_TABLE phase=change {entry}"); }
+                                      previous = next;
+                                  }
+                                  if next == 0 { break; }
+                              }
+                          }
+                      }
+          '@
+          Insert-Before 'src\overlay\launch_windows\runner.rs' '            let current = clean_refusal(clean, || server.open_paths());' $poll
       - name: Build fix
         shell: pwsh
         run: |
           Set-Location (Join-Path $env:GITHUB_WORKSPACE 'fix')
           cargo build --locked --bin stoop
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($env:PROOF_CASE -eq 'unit') {
+          if ($env:PROOF_CASE -in @('unit', 'diag-unit')) {
             cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb --no-run
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
       - name: Build timing control
-        if: matrix.case == 'ordinary'
+        if: matrix.case == 'ordinary' || matrix.case == 'diag-ordinary'
         shell: pwsh
         run: |
           Set-Location (Join-Path $env:GITHUB_WORKSPACE 'control')
@@ -51,6 +121,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:PROOF_CASE -like 'diag-*') {
+            $env:STOOP_PROBE_DIAGNOSTIC = '1'
+            $env:STOOP_SMB_TRACE = '1'
+            $env:PROOF_CASE = $env:PROOF_CASE.Substring(5)
+            if ($env:PROOF_CASE -eq 'cwd') { $env:PROOF_CASE = 'cwd-idle' }
+          }
           $workspace = $env:GITHUB_WORKSPACE
           $fix = Join-Path $workspace 'fix'
           $binary = Join-Path $fix 'target\debug\stoop.exe'
@@ -85,6 +161,10 @@ jobs:
             $watch.Stop()
             $output = $out.GetAwaiter().GetResult()
             $errors = $err.GetAwaiter().GetResult()
+            if ($env:STOOP_PROBE_DIAGNOSTIC) {
+              $pattern = if ($errors -match 'SMB_DIAG_FIRST status=2401') { 'SMB_DIAG_(FIRST|TABLE|CREATE|CHANGE|CAPPED)' } else { 'SMB_DIAG_FIRST' }
+              $errors -split "`n" | Where-Object { $_ -match $pattern } | ForEach-Object { Write-Host "DIAGNOSTIC key=$key $_" }
+            }
             $ok = $p.ExitCode -eq 0 -and $output -match 'MAPPED_CWD=[A-Z]:\\' -and $errors -match 'stoop: recorded'
             return @{ Ok = $ok; Exit = $p.ExitCode; Out = $output; Err = $errors; Elapsed = $watch.ElapsedMilliseconds }
           }
@@ -98,27 +178,31 @@ jobs:
             }
           } elseif ($env:PROOF_CASE -eq 'ordinary') {
             $control = Join-Path $workspace 'control\target\debug\stoop.exe'
+            $ordinaryFailures = 0
             for ($i = 1; $i -le 40; $i++) {
               foreach ($variant in @('before','after')) {
                 $exe = if ($variant -eq 'before') { $control } else { $binary }
                 $r = Run-Short $exe "ordinary-$variant-$i"
                 Write-Host "ORDINARY variant=$variant round=$i ms=$($r.Elapsed) ok=$($r.Ok)"
-                if (-not $r.Ok) { throw "ORDINARY_FAILED variant=$variant round=$i out=$($r.Out) err=$($r.Err)" }
+                if (-not $r.Ok) { $ordinaryFailures++; Write-Host "ORDINARY_FAILED variant=$variant round=$i out=$($r.Out) err=$($r.Err)" }
               }
             }
-            Write-Host 'ORDINARY_SUMMARY before=40 after=40'
+            Write-Host "ORDINARY_SUMMARY before=40 after=40 failures=$ordinaryFailures"
+            if ($ordinaryFailures) { throw "Ordinary launches failed: $ordinaryFailures" }
           } elseif ($env:PROOF_CASE -eq 'unit') {
+            $unitFailures = 0; $unitSeedFailures = 0
             for ($i = 1; $i -le 40; $i++) {
               Push-Location $fix
               try {
                 $unit = & cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture 2>&1 | Out-String
-                if ($LASTEXITCODE -ne 0) { throw "UNIT_SEED_FAILED round=$i output=$unit" }
+                if ($LASTEXITCODE -ne 0) { $unitSeedFailures++; Write-Host "UNIT_SEED_FAILED round=$i output=$unit"; Start-Sleep -Seconds 35; continue }
               } finally { Pop-Location }
               $r = Run-Short $binary "unit-$i"
               Write-Host "UNIT_AFTER round=$i ok=$($r.Ok) ms=$($r.Elapsed)"
-              if (-not $r.Ok) { throw "UNIT_AFTER_FAILED round=$i out=$($r.Out) err=$($r.Err)" }
+              if (-not $r.Ok) { $unitFailures++; Write-Host "UNIT_AFTER_FAILED round=$i out=$($r.Out) err=$($r.Err)" }
             }
-            Write-Host 'UNIT_AFTER_SUMMARY pass=40 total=40'
+            Write-Host "UNIT_AFTER_SUMMARY failures=$unitFailures seed_failures=$unitSeedFailures total=40"
+            if ($unitFailures -or $unitSeedFailures) { throw 'Unit sequence failed' }
           } elseif ($env:PROOF_CASE -eq 'pile') {
             $holders = [Collections.Generic.List[System.IO.FileStream]]::new()
             $gated = @'
@@ -155,6 +239,7 @@ jobs:
               if (-not $r.Ok) { throw 'Final launch failed with twenty stale sessions' }
             } finally { foreach ($holder in $holders) { try { $holder.Dispose() } catch { Write-Host "holder close: $_" } } }
           } elseif ($env:PROOF_CASE -eq 'own-child') {
+            $childFailures = 0
             for ($i = 1; $i -le 40; $i++) {
               $pidFile = Join-Path $base "child-$i"
               $child = '[IO.File]::WriteAllText($env:PROBE_CHILD_PID, $PID); Start-Sleep -Seconds 120'
@@ -173,11 +258,12 @@ jobs:
               $childPid = [int][IO.File]::ReadAllText($pidFile)
               $alive = $null -ne (Get-Process -Id $childPid -ErrorAction SilentlyContinue)
               $ok = $p.ExitCode -eq 0 -and $output -match 'MAPPED_CWD=[A-Z]:\\' -and $errors -match 'stoop: recorded' -and -not $alive
-              $errors -split "`n" | Where-Object { $_ -match 'job processes stopped in|WNetCancelConnection clean' } | ForEach-Object { Write-Host "OWN_CHILD_TRACE round=$i $_" }
+              $errors -split "`n" | Where-Object { $_ -match 'job processes stopped in|WNetCancelConnection clean|SMB_DIAG_(FIRST|TABLE|CREATE|CHANGE|CAPPED)' } | ForEach-Object { Write-Host "OWN_CHILD_TRACE round=$i $_" }
               Write-Host "OWN_CHILD round=$i alive=$alive ok=$ok"
-              if (-not $ok) { throw "OWN_CHILD_FAILED round=$i out=$output err=$errors" }
+              if (-not $ok) { $childFailures++; Write-Host "OWN_CHILD_FAILED round=$i out=$output err=$errors" }
             }
-            Write-Host 'OWN_CHILD_SUMMARY dead_and_recorded=40 total=40'
+            Write-Host "OWN_CHILD_SUMMARY failures=$childFailures total=40"
+            if ($childFailures) { throw "Own-child launches failed: $childFailures" }
           }
       - name: Report SMB diagnostics
         if: always()
