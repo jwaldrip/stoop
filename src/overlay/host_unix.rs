@@ -725,7 +725,15 @@ impl UnixHost {
         };
         let holder = self
             .checked(open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
-            .or_else(|_| self.checked(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)))?;
+            .or_else(|_| self.checked(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)));
+        let holder = match holder {
+            Ok(holder) => holder,
+            // The owner may open the file neither for read nor for write, so no descriptor can change its mode.
+            Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+                return self.open_as_owner_by_name(entry, alias, flags, needed);
+            }
+            Err(err) => return Err(err),
+        };
         let held = stat_fd(&holder)?;
         if (held.st_dev as u64, held.st_ino) != entry.identity {
             return Err(errno(libc::ESTALE));
@@ -744,6 +752,54 @@ impl UnixHost {
             return Err(errno(libc::ESTALE));
         }
         Ok(file)
+    }
+
+    /// Whether a stat is the inode a node holds.
+    #[allow(clippy::unnecessary_cast)]
+    fn holds(stat: &libc::stat, identity: (u64, u64)) -> bool {
+        (stat.st_dev as u64, stat.st_ino) == identity
+    }
+
+    /// The route for a file its owner may open neither for read nor for write, such as a mode of 0000. No
+    /// descriptor can change its mode, so the file is identified by name, its mode is changed by name, the request
+    /// is opened, and the old mode goes back through the opened descriptor. A process outside the run that renames
+    /// the file between the identity check and the open is outside what the proof tracks.
+    #[allow(clippy::unnecessary_cast)]
+    fn open_as_owner_by_name(
+        &self,
+        entry: &Entry,
+        alias: &Alias,
+        flags: i32,
+        needed: u32,
+    ) -> io::Result<File> {
+        let before = stat_at(&alias.parent, &alias.name)?;
+        if !Self::holds(&before, entry.identity) {
+            return Err(errno(libc::ESTALE));
+        }
+        if before.st_uid != unsafe { libc::geteuid() } {
+            return Err(errno(libc::EACCES));
+        }
+        let old = (before.st_mode & 0o7777) as u32;
+        set_mode_at(&alias.parent, &alias.name, old | needed)?;
+        match self.checked(open_at(&alias.parent, &alias.name, flags, 0)) {
+            Ok(file) => {
+                let restored = set_fd_mode(&file, old);
+                let now = stat_fd(&file);
+                restored?;
+                if !Self::holds(&now?, entry.identity) {
+                    return Err(errno(libc::ESTALE));
+                }
+                Ok(file)
+            }
+            Err(err) => {
+                // Nothing was opened to restore through, so the mode goes back by name while the name still holds this inode.
+                let still = stat_at(&alias.parent, &alias.name);
+                if still.is_ok_and(|now| Self::holds(&now, entry.identity)) {
+                    set_mode_at(&alias.parent, &alias.name, old)?;
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Opens the file for an access request when the node holds no pin. A write-only request may fall
@@ -1427,12 +1483,24 @@ impl Host for UnixHost {
             if entry.kind == Kind::Symlink {
                 return Err(errno(libc::EOPNOTSUPP));
             }
-            let fd = match &pinned {
-                Some(fd) => Arc::clone(fd),
-                None => Arc::new(self.open_current(entry, libc::O_RDONLY)?),
-            };
-            if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
-                return Err(io::Error::last_os_error());
+            match &pinned {
+                Some(fd) => {
+                    if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                // chmod needs ownership of the file, not access to it, so a file its owner may not read is
+                // changed by name, after checking that the name still holds this node's inode.
+                None => {
+                    let (stat, alias) = match &named {
+                        Ok(found) => found,
+                        Err(err) => return Err(errno(err.raw_os_error().unwrap_or(libc::ESTALE))),
+                    };
+                    if !Self::holds(stat, entry.identity) {
+                        return Err(errno(libc::ESTALE));
+                    }
+                    set_mode_at(&alias.parent, &alias.name, mode)?;
+                }
             }
             self.commit_once(&mut changes);
         }
@@ -2398,13 +2466,107 @@ mod host_tests {
         assert!(!trace.touched.contains_key(&tools.join("state")));
     }
 
-    fn review_open_descriptors() -> usize {
+    /// Descriptors this process holds for files under `root`. Other tests run in this process and hold their own
+    /// descriptors, so a count of every descriptor moves with them. The host's own are the ones under its fixture.
+    fn review_open_descriptors(root: &Path) -> usize {
+        let root = std::fs::canonicalize(root).unwrap();
         let dir = if cfg!(target_os = "linux") {
             "/proc/self/fd"
         } else {
             "/dev/fd"
         };
-        std::fs::read_dir(dir).unwrap().count()
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&fd| review_fd_path(fd).is_some_and(|path| path.starts_with(&root)))
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn review_fd_path(fd: i32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn review_fd_path(fd: i32) -> Option<PathBuf> {
+        let mut buf = [0 as libc::c_char; libc::PATH_MAX as usize];
+        if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let path = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+        path.to_str().ok().map(PathBuf::from)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn review_fd_path(_fd: i32) -> Option<PathBuf> {
+        None
+    }
+
+    /// R1: a file its owner may open neither for read nor for write is written and read as its owner, and its mode
+    /// is restored to 0000 afterwards.
+    #[test]
+    fn review_r1_owner_writes_and_reads_a_created_0000_file() {
+        let f = Fixture::new();
+        let host = f.host().with_owner_override();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(
+                root,
+                OsStr::new("locked"),
+                NewKind::File { mode: 0o000 },
+                true,
+            )
+            .unwrap();
+        host.write(node, 0, b"abc").unwrap();
+        let mut bytes = [0u8; 3];
+        assert_eq!(host.read(node, 0, &mut bytes).unwrap().0, 3);
+        assert_eq!(&bytes, b"abc");
+        let mode = std::fs::metadata(f.0.join("locked"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o000, "the owner's mode is restored");
+    }
+
+    /// R3: chmod needs ownership, not access. A file its owner may not read takes a mode change without a pin.
+    #[test]
+    fn review_r3_chmod_of_a_created_0200_file_without_a_pin() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(root, OsStr::new("wo"), NewKind::File { mode: 0o200 }, true)
+            .unwrap();
+        host.setattr(
+            node,
+            &SetAttr {
+                mode: Some(0o644),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        let mode = std::fs::metadata(f.0.join("wo"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o644);
+    }
+
+    /// The count moves with the descriptors a test holds under its own root and with nothing else, so the bound
+    /// the lookup test asserts is measured against real descriptors and not a counter that always reads zero.
+    #[test]
+    fn review_open_descriptors_counts_this_roots_descriptors() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"x").unwrap();
+        let before = review_open_descriptors(&f.0);
+        let held: Vec<std::fs::File> = (0..5)
+            .map(|_| std::fs::File::open(f.0.join("file")).unwrap())
+            .collect();
+        assert_eq!(review_open_descriptors(&f.0), before + 5);
+        drop(held);
+        assert_eq!(review_open_descriptors(&f.0), before);
     }
 
     /// Restores a directory's permission bits when the test ends, so the fixture can be removed.
@@ -2464,9 +2626,9 @@ mod host_tests {
         }
         let host = f.host();
         let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
-        let before = review_open_descriptors();
+        let before = review_open_descriptors(&f.0);
         let listing = host.list(dir, false).unwrap();
-        let after = review_open_descriptors();
+        let after = review_open_descriptors(&f.0);
         assert_eq!(listing.entries.len(), 300);
         assert!(
             after < before + 50,
@@ -2731,14 +2893,14 @@ mod host_tests {
         }
         let host = f.host();
         let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
-        let before = review_open_descriptors();
+        let before = review_open_descriptors(&f.0);
         for i in 0..3000 {
             let name = format!("e{i:04}");
             let (file, _) = host.lookup(dir, OsStr::new(&name)).unwrap();
             let mut byte = [0u8; 1];
             assert_eq!(host.read(file, 0, &mut byte).unwrap().0, 1);
         }
-        let after = review_open_descriptors();
+        let after = review_open_descriptors(&f.0);
         assert!(
             after <= before + 64,
             "3,000 lookups and reads kept {} descriptors",
