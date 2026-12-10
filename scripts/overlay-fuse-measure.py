@@ -19,19 +19,34 @@ import time
 
 
 FUSE_TIERS = ("fuse-userns", "fuse-sudo", "fuse-host")
-CASES = [
-    ("native", "native", "native-direct", None),
-    ("nfs-sudo-standard-release", "nfs-sudo", "standard-release", None),
+CASES = [("native", "native", "native-direct", None)] + [
+    (f"{tier}-{profile}", tier, profile, "cached" if tier in FUSE_TIERS else None)
+    for tier in ("nfs-sudo", *FUSE_TIERS)
+    for profile in ("before-release", "standard-release")
 ] + [
-    (f"{tier}-{profile}-{mode}", tier, profile, mode)
-    for tier in FUSE_TIERS
-    for profile, mode in (
-        ("standard-release", "cached"),
-        ("instrumented-release", "cached"),
-        ("instrumented-release", "zero"),
-    )
+    (f"{tier}-instrumented-release-{mode}", tier, "instrumented-release", mode)
+    for tier in FUSE_TIERS for mode in ("cached", "zero")
+] + [
+    (f"{tier}-{profile}-make-sample-{sample}", tier, profile,
+     "cached" if tier in FUSE_TIERS else None)
+    for tier in ("nfs-sudo", *FUSE_TIERS)
+    for sample in range(1, 6)
+    for profile in ("before-release", "standard-release")
 ]
-WORKLOADS = ("walk", "jest")
+WORKLOADS = ("walk", "jest", "phases", "make")
+PHASES = ("walk-cold", "stat-after-walk", "read-cold", "stat-warm-1",
+          "stat-warm-2", "read-warm", "negative-cold", "negative-warm",
+          "stat-one-file", "read-one-file", "missing-one-name")
+
+
+def workloads(case_id, profile):
+    if "-make-sample-" in case_id:
+        return ("make",)
+    if profile == "native-direct":
+        return WORKLOADS
+    if profile == "instrumented-release":
+        return ("walk", "jest")
+    return ("walk", "jest", "phases")
 PAYLOAD = b"abcdefgh"
 
 # Outside each observed root, so the workload implementation is not one of the
@@ -40,6 +55,7 @@ WORKER = r'''import json
 import os
 from pathlib import Path
 import stat
+import time
 import subprocess
 import sys
 
@@ -62,6 +78,56 @@ if mode == "walk":
     if (directories, files, size) != (200, 20000, 160000):
         raise RuntimeError("unexpected walk counts: " + repr((directories, files, size)))
     print("WALK_OK directories=200 files=20000 bytes=160000", flush=True)
+elif mode == "phases":
+    paths = []
+
+    def phase(name, action):
+        start = time.perf_counter()
+        count = action()
+        print(f"BENCH {name} {int((time.perf_counter() - start) * 1000)} ms {count} ops", flush=True)
+
+    def walk():
+        for directory, _, names in os.walk("."):
+            paths.extend(os.path.join(directory, name) for name in names)
+        return len(paths)
+
+    def stats(items):
+        for path in items:
+            os.stat(path)
+        return len(items)
+
+    def reads(items):
+        for path in items:
+            with open(path, "rb") as stream:
+                stream.read()
+        return len(items)
+
+    def missing(items):
+        for path in items:
+            os.path.exists(path + ".missing")
+        return len(items)
+
+    phase("walk-cold", walk)
+    phase("stat-after-walk", lambda: stats(paths))
+    phase("read-cold", lambda: reads(paths))
+    phase("stat-warm-1", lambda: stats(paths))
+    phase("stat-warm-2", lambda: stats(paths))
+    phase("read-warm", lambda: reads(paths))
+    phase("negative-cold", lambda: missing(paths))
+    phase("negative-warm", lambda: missing(paths))
+    repeated = [paths[0]] * 20000
+    phase("stat-one-file", lambda: stats(repeated))
+    phase("read-one-file", lambda: reads(repeated))
+    phase("missing-one-name", lambda: missing(repeated))
+    if len(paths) != 20000:
+        raise RuntimeError(f"expected 20000 files, got {len(paths)}")
+    print("PHASES_OK files=20000", flush=True)
+elif mode == "make":
+    subprocess.run(["make", "-j4"], check=True)
+    result = subprocess.run(["./app"], check=True, text=True, capture_output=True)
+    if result.stdout.strip() != "sum=120":
+        raise RuntimeError(f"unexpected parallel build result: {result.stdout!r}")
+    print("MAKE_OK jobs=4 sources=16 sum=120", flush=True)
 elif mode == "jest":
     install = subprocess.run([sys.argv[2], "ci", "--offline", "--ignore-scripts",
                               "--no-audit", "--no-fund", "--progress=false"])
@@ -267,6 +333,23 @@ def make_jest(root, seed, cache, warmed_cache):
         shutil.copy2(seed / name, root / name)
     shutil.copytree(warmed_cache, cache)
 
+def make_c_build(root):
+    root.mkdir(parents=True)
+    (root / "Makefile").write_text(
+        "OBJ = main.o " + " ".join(f"part{i}.o" for i in range(16)) + "\n"
+        "app: $(OBJ)\n\t$(CC) $(OBJ) -o $@\n",
+        encoding="utf-8",
+    )
+    for i in range(16):
+        (root / f"part{i}.c").write_text(f"int part{i}(void) {{ return {i}; }}\n", encoding="utf-8")
+    declarations = "".join(f"int part{i}(void);\n" for i in range(16))
+    expression = " + ".join(f"part{i}()" for i in range(16))
+    (root / "main.c").write_text(
+        f'#include <stdio.h>\n{declarations}int main(void) {{ printf("sum=%d\\n", {expression}); return 0; }}\n',
+        encoding="utf-8",
+    )
+
+
 
 def classify(row, text, process, first):
     tier, workload, invocation = row["tier_requested"], row["workload"], row["invocation"]
@@ -277,17 +360,28 @@ def classify(row, text, process, first):
                 if frontend == ("nfs" if name == "nfs-sudo" else "fuse")}
     if len(selected) == 1:
         row.update(actual_tier=next(iter(selected)), actual_tier_source="log")
-    key = "walk" if workload == "walk" else "jest"
+    key = workload
     recorded = bool(re.search(rf"^stoop: recorded [0-9]+ inputs for {key}$", text, re.MULTILINE))
     skipped = bool(re.search(rf"^stoop: skip {key}:", text, re.MULTILINE))
     if tier == "native":
         row.update(state="native", actual_tier="native", actual_tier_source="direct")
     elif recorded != skipped:
         row["state"] = "record" if recorded else "skip"
-    expected_marker = ("WALK_OK directories=200 files=20000 bytes=160000" if workload == "walk"
-                       else "JEST_OK total=1 passed=1 failed=0")
+    expected_marker = {
+        "walk": "WALK_OK directories=200 files=20000 bytes=160000",
+        "jest": "JEST_OK total=1 passed=1 failed=0",
+        "phases": "PHASES_OK files=20000",
+        "make": "MAKE_OK jobs=4 sources=16 sum=120",
+    }[workload]
     marker_ok = expected_marker in text.splitlines()
+    phase_rows = re.findall(r"^BENCH ([a-z0-9-]+) ([0-9]+) ms ([0-9]+) ops$", text, re.MULTILINE)
+    if workload == "phases" and phase_rows:
+        row["phases_ms"] = {name: int(ms) for name, ms, _ in phase_rows}
     reasons = []
+    if workload == "phases" and marker_ok:
+        if [name for name, _, _ in phase_rows] != list(PHASES) or any(
+                int(count) != 20000 for _, _, count in phase_rows):
+            reasons.append("benchmark phases or operation counts are incomplete")
     if process["error"]:
         reasons.append("command could not start: " + process["error"])
     if process["timed_out"]:
@@ -336,6 +430,8 @@ def classify(row, text, process, first):
                            f"observed {row['actual_validity'] or 'no validity marker'}")
     row["expected_state"] = "native" if tier == "native" else ("record" if invocation == 1 else "skip")
     row["expected_state_matched"] = row["state"] == row["expected_state"]
+    if not row["expected_state_matched"]:
+        reasons.append(f"expected {row['expected_state']}, observed {row['state']}")
     if reasons:
         row["status"] = ("unavailable" if process["error"] or process["timed_out"]
                          or "overlay could not start:" in text else "failed")
@@ -412,6 +508,8 @@ def cleanup(scratch, env, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stoop", help="path to the release musl stoop binary")
+    parser.add_argument("--before-stoop", required=True,
+                        help="release binary built from baseline commit 45032cc8")
     parser.add_argument("--instrumented-stoop", required=True,
                         help="optimized musl release binary built with fault-injection and debug assertions")
     parser.add_argument("--output-dir", required=True, help="new directory under RUNNER_TEMP or the system temp directory")
@@ -430,12 +528,13 @@ def main():
     results_file = output / "results.json"
     rows = [{"case_id": case_id, "tier_requested": tier, "build_profile": profile,
              "requested_validity": mode, "actual_validity": None, "actual_validity_source": None,
+             "sample": int(case_id.rsplit("-", 1)[-1]) if "-make-sample-" in case_id else 1,
              "workload": workload, "invocation": invocation, "status": "pending",
              "state": "unknown", "actual_tier": None, "actual_tier_source": None,
              "exit_code": None, "elapsed_seconds": None,
              "log": f"logs/{case_id}-{workload}-{invocation}.log", "error": None}
             for case_id, tier, profile, mode in CASES
-            for workload in WORKLOADS for invocation in (1, 2)]
+            for workload in workloads(case_id, profile) for invocation in (1, 2)]
     results = {"architecture": platform.machine(), "system": platform.system(),
                "timeout_seconds": args.timeout,
                "build_labels_source": "caller-supplied paths; optimization, libc and assertion settings are not inspected",
@@ -477,11 +576,12 @@ def main():
                                           "error": jest_error, "log": "logs/npm-warm.log"}
         binaries = {}
         for profile, supplied in (("standard-release", args.stoop),
-                                  ("instrumented-release", args.instrumented_stoop)):
+                                  ("instrumented-release", args.instrumented_stoop),
+                                  ("before-release", args.before_stoop)):
             path = Path(supplied).resolve()
             entry = {"path": str(path), "sha256": None, "error": None,
-                     "supplied_profile": ("release musl" if profile == "standard-release" else
-                                          "optimized release musl, fault-injection, debug assertions")}
+                     "supplied_profile": ("optimized release musl, fault-injection, debug assertions"
+                                          if profile == "instrumented-release" else "release musl")}
             if not path.is_file() or not os.access(path, os.X_OK):
                 entry["error"] = f"stoop binary is not executable: {path}"
             else:
@@ -503,7 +603,7 @@ def main():
         for case_id, tier, profile, mode in CASES:
             binary = None if tier == "native" else Path(binaries[profile]["path"])
             binary_error = None if tier == "native" else binaries[profile]["error"]
-            for workload in WORKLOADS:
+            for workload in workloads(case_id, profile):
                 pair = [row for row in rows if row["case_id"] == case_id and row["workload"] == workload]
                 fixture = scratch / case_id / workload
                 store = scratch / "stores" / case_id / workload
@@ -515,8 +615,10 @@ def main():
                     error = "overlay tiers require Linux"
                 if not error:
                     try:
-                        if workload == "walk":
+                        if workload in ("walk", "phases"):
                             make_walk(fixture)
+                        elif workload == "make":
+                            make_c_build(fixture)
                         else:
                             make_jest(fixture, seed, cache, warmed_cache)
                     except OSError as exception:
@@ -556,6 +658,10 @@ def main():
         print(f"LOG_DIRECTORY={logs}", flush=True)
         if results["cleanup_error"]:
             print(f"CLEANUP_ERROR={results['cleanup_error']}", flush=True)
+    required = [row for row in rows if row["build_profile"] != "instrumented-release"]
+    missing = [row for row in required if row["status"] != "ok"]
+    if missing or results["cleanup_error"]:
+        raise SystemExit(f"measurement incomplete: {len(missing)} required rows failed")
 
 
 if __name__ == "__main__":
