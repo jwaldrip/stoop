@@ -1,0 +1,54 @@
+name: S3 Z2 commit and macOS proof
+
+on:
+  push:
+    branches: [probe/s3z2-commits]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  STOOP_REPORT: 'off'
+
+jobs:
+  compile:
+    name: check ${{ matrix.revision }} on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-latest, windows-2025]
+        revision: [98b886eb470bc7360b254f802bdfa01b40c7b02d, 3c9ea1818d9e818c3a6944710ff40dd9bc361aef, a5c0b0d0cf51a88f542a4d52c27ce2fcad83e0d3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked --all-targets
+
+  macos-full:
+    name: full macOS suite at Z2 head
+    runs-on: macos-latest
+    timeout-minutes: 120
+    env:
+      STOOP_OVERLAY_TESTS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 17c3aacf8fb660e8c49a49add449bf5179e546ea
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the full suite
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast -- --nocapture 2>&1 | tee "$RUNNER_TEMP/s3z2-macos.log"
+      - name: Upload suite output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s3z2-macos-suite
+          path: ${{ runner.temp }}/s3z2-macos.log
+          if-no-files-found: error
