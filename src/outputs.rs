@@ -4194,13 +4194,18 @@ mod unix {
             ]);
             let socket = consumer.0.join("pass.sock");
             let listener = UnixListener::bind(&socket).unwrap();
-            listener.set_nonblocking(true).unwrap();
+            if std::env::var_os("STOOP_RELAY_DELAY_PROBE").is_none() {
+                listener.set_nonblocking(true).unwrap();
+            }
             let server = std::thread::spawn(move || {
                 let until = Instant::now() + Duration::from_secs(3);
                 let mut served = 0;
                 while served < 2 && Instant::now() < until {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            if let Ok(mode) = std::env::var("STOOP_RELAY_DELAY_PROBE") {
+                                stream.set_nonblocking(mode == "red").unwrap();
+                            }
                             stream
                                 .set_read_timeout(Some(Duration::from_secs(1)))
                                 .unwrap();

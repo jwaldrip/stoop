@@ -1,0 +1,55 @@
+name: Probe nonblocking test relay
+
+on:
+  push:
+    branches: [probe/test-relay-nonblocking]
+
+permissions:
+  contents: read
+
+jobs:
+  red-green:
+    name: Delayed relay request red and green
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the targeted test
+        run: cargo test --locked --bin stoop --no-run
+      - name: Prove delayed request fails then succeeds
+        shell: bash
+        run: |
+          set -uo pipefail
+          test_name=outputs::unix::tests::shared_restore_downloads_and_installs_on_a_clean_consumer
+          red="$RUNNER_TEMP/relay-red.log"
+          green="$RUNNER_TEMP/relay-green.log"
+          set +e
+          STOOP_RELAY_DELAY_PROBE=red cargo test --locked --bin stoop "$test_name" -- --exact --nocapture > "$red" 2>&1
+          red_status=$?
+          set -e
+          cat "$red"
+          if [ "$red_status" -eq 0 ] || ! grep -q 'kind: WouldBlock' "$red" || ! grep -q "test $test_name ... FAILED" "$red"; then
+            echo 'FAIL: unfixed delayed client did not fail with WouldBlock'
+            exit 1
+          fi
+          echo 'PASS red: unfixed accepted stream failed with WouldBlock'
+          if ! STOOP_RELAY_DELAY_PROBE=green cargo test --locked --bin stoop "$test_name" -- --exact --nocapture > "$green" 2>&1; then
+            cat "$green"
+            echo 'FAIL: fixed delayed client did not pass'
+            exit 1
+          fi
+          cat "$green"
+          grep -q "test $test_name ... ok" "$green"
+          grep -q 'test result: ok. 1 passed; 0 failed;' "$green"
+          echo 'PASS green: blocking accepted stream handled the delayed client'
+      - name: Upload proof logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-red-green
+          path: |
+            ${{ runner.temp }}/relay-red.log
+            ${{ runner.temp }}/relay-green.log
+          if-no-files-found: warn

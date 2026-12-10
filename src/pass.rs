@@ -746,6 +746,9 @@ pub(crate) fn exchange<T: Serialize>(
     deadline: std::time::Instant,
 ) -> io::Result<Response> {
     let mut stream = connect_until(socket, deadline)?;
+    if std::env::var_os("STOOP_RELAY_DELAY_PROBE").is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     write_frame_until(&mut stream, request, deadline)?;
     read_frame_until(&mut stream, deadline)
 }
