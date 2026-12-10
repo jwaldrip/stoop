@@ -175,6 +175,12 @@ case_s5() {
   grep -qxF beta "$T/s5-added.stdout" || return 1
   printf 'untracked\n' >"$W/files/gamma" || return 1
   run_step s5-untracked skip "$cmd" || return 1
+  # Use a fresh store: a proof from before beta existed could otherwise match again.
+  prepare s5-remove || return 1
+  mkdir -p "$W/files" || return 1
+  printf 'first\n' >"$W/files/alpha" && printf 'second\n' >"$W/files/beta" || return 1
+  git -C "$W" add -- files/alpha files/beta || return 1
+  run_step s5-remove-first recorded "$cmd" || return 1
   rm "$W/files/beta" || return 1
   run_step s5-removed recorded "$cmd" || return 1
   if grep -qxF beta "$T/s5-removed.stdout"; then echo 'removed name remained in listing'; return 1; fi
@@ -325,7 +331,7 @@ case_g1() {
   run_step g1-new-commit skip "$cmd" || return 1
 }
 
-case_g2() {
+case_g1_write() {
   prepare g2 || return 1
   local cmd='printf "written\n" > .git/semantics-test; echo COMMAND_EXECUTED'
   run_step g2-first recorded "$cmd" || return 1
@@ -334,6 +340,39 @@ case_g2() {
     "$STORE/proofs/semantics.json" >/dev/null || return 1
   rm "$W/.git/semantics-test" || return 1
   run_step g2-git-write skip "$cmd" || return 1
+}
+
+case_g2() {
+  prepare g2-epoch || return 1
+  printf 'tracked\n' >"$W/data" || return 1
+  git -C "$W" add -- data || return 1
+  git -C "$W" -c user.name='Stoop Test' -c user.email=stoop@example.org \
+    -c commit.gpgsign=false commit -qm first || return 1
+  local oid cmd='cat data >/dev/null; echo COMMAND_EXECUTED'
+  oid="sha1:$(git -C "$W" rev-parse HEAD:data)" || return 1
+  run_step g2-epoch-base recorded "$cmd" || return 1
+  if [ "$(uname -s)" = Linux ]; then
+    jq -e --arg oid "$oid" '[.proofs[0].inputs[] | select(.path == "data" and .oid == $oid)] | length == 1' \
+      "$STORE/proofs/semantics.json" >/dev/null || { echo 'tracked baseline lacked its Git blob id'; return 1; }
+  fi
+  STORE="$T/g2-epoch/changed-store"
+  mkdir -p "$STORE" || return 1
+  cmd='cat data >/dev/null; git config --local stoop.probe changed; echo COMMAND_EXECUTED'
+  run_step g2-epoch-changed recorded "$cmd" || return 1
+  if [ "$(uname -s)" = Linux ]; then
+    jq -e '[.proofs[0].inputs[] | select(.path == "data" and .oid == null)] | length == 1' \
+      "$STORE/proofs/semantics.json" >/dev/null || { echo 'Git config change did not clear the blob id'; return 1; }
+  fi
+}
+
+case_g3() {
+  prepare g3 || return 1
+  printf '.git\n' >"$W/.stoopignore" || return 1
+  git -C "$W" add -- .stoopignore || return 1
+  local cmd='cat .git/HEAD >/dev/null; echo COMMAND_EXECUTED'
+  run_step g3-first recorded "$cmd" || return 1
+  git -C "$W" config --local stoop.probe changed || return 1
+  run_step g3-ignored skip "$cmd" || return 1
 }
 
 case_root_listing() {
@@ -347,7 +386,7 @@ case_root_listing() {
   run_step root-listing-added skip "$cmd" || return 1
 }
 
-for case_name in s1 s2 s3 s4 s5 s6 s7 t7_file t7_dir t8_control t8 t5 g1 g2 root_listing; do
+for case_name in s1 s2 s3 s4 s5 s6 s7 t7_file t7_dir t8_control t8 t5 g1 g1_write g2 g3 root_listing; do
   case "$case_name" in
     t8_control) label='T8-control' ;;
     *) label=$(printf '%s' "$case_name" | tr '[:lower:]_' '[:upper:]-') ;;

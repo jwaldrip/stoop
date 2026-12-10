@@ -155,7 +155,7 @@ jobs:
           fi
           cat "$log"
           for n in 1 2 3 4 5 6 7; do grep -qxF "PASS S$n" "$log"; done
-          for row in T7-FILE T7-DIR T8-control T8 T5 G1 G2 ROOT-LISTING; do grep -qxF "PASS $row" "$log"; done
+          for row in T7-FILE T7-DIR T8-control T8 T5 G1 G1-WRITE G2 G3 ROOT-LISTING; do grep -qxF "PASS $row" "$log"; done
           grep -qxF 'S3 did not expose the expected fault' "$log"
           grep -qxF 'S6 did not expose the expected fault' "$log"
           grep -qxF 'T8-control did not expose the expected fault' "$log"

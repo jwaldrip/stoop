@@ -189,6 +189,15 @@ try {
         if ($added.Out -notmatch '(?m)^beta\r?$') { throw 'beta missing from listing' }
         [IO.File]::WriteAllText((Join-Path $dir 'gamma'), "untracked`n")
         $null = Invoke-Step 's5-untracked' 'skip' $cmd
+        # An older proof from before beta existed could otherwise match again.
+        New-Fixture 's5-remove'
+        $dir = Join-Path $script:work 'files'
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $dir 'alpha'), "first`n")
+        [IO.File]::WriteAllText((Join-Path $dir 'beta'), "second`n")
+        & git -C $script:work add -- files/alpha files/beta
+        if ($LASTEXITCODE -ne 0) { throw 'could not stage listing names' }
+        $null = Invoke-Step 's5-remove-first' 'recorded' $cmd
         [IO.File]::Delete((Join-Path $dir 'beta'))
         $removed = Invoke-Step 's5-removed' 'recorded' $cmd
         if ($removed.Out -match '(?m)^beta\r?$') { throw 'removed name remained in listing' }
@@ -330,7 +339,7 @@ try {
         $null = Invoke-Step 'g1-new-commit' 'skip' $cmd
     }
 
-    Run-Case 'G2' {
+    Run-Case 'G1-WRITE' {
         New-Fixture 'g2'
         $path = Join-Path $script:work '.git\semantics-test'
         $cmd = '[IO.File]::WriteAllText(".git/semantics-test", "written"); "COMMAND_EXECUTED"'
@@ -341,6 +350,36 @@ try {
         if ($gitPaths.Count -ne 0) { throw '.git appeared in the proof' }
         [IO.File]::Delete($path)
         $null = Invoke-Step 'g2-git-write' 'skip' $cmd
+    }
+
+    Run-Case 'G2' {
+        New-Fixture 'g2-epoch'
+        [IO.File]::WriteAllText((Join-Path $script:work 'data'), "tracked`n")
+        & git -C $script:work add -- data
+        if ($LASTEXITCODE -ne 0) { throw 'could not stage data' }
+        & git -C $script:work -c 'user.name=Stoop Test' -c 'user.email=stoop@example.org' -c 'commit.gpgsign=false' commit -qm first
+        if ($LASTEXITCODE -ne 0) { throw 'could not create commit' }
+        $cmd = '[void][IO.File]::ReadAllText("data"); "COMMAND_EXECUTED"'
+        $null = Invoke-Step 'g2-epoch-base' 'recorded' $cmd
+        $script:store = Join-Path (Join-Path $base 'g2-epoch') 'changed-store'
+        New-Item -ItemType Directory -Path $script:store -Force | Out-Null
+        $cmd = '[void][IO.File]::ReadAllText("data"); & git config --local stoop.probe changed; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "COMMAND_EXECUTED"'
+        $null = Invoke-Step 'g2-epoch-changed' 'recorded' $cmd
+        $proof = (Get-Content -LiteralPath (Join-Path $script:store 'proofs\semantics.json') -Raw | ConvertFrom-Json).proofs[0]
+        $input = @($proof.inputs | Where-Object { $_.path -eq 'data' })
+        if ($input.Count -ne 1 -or $null -ne $input[0].oid) { throw 'Windows emitted a Git blob id' }
+    }
+
+    Run-Case 'G3' {
+        New-Fixture 'g3'
+        [IO.File]::WriteAllText((Join-Path $script:work '.stoopignore'), ".git`n")
+        & git -C $script:work add -- .stoopignore
+        if ($LASTEXITCODE -ne 0) { throw 'could not stage .stoopignore' }
+        $cmd = '[void][IO.File]::ReadAllText(".git/HEAD"); "COMMAND_EXECUTED"'
+        $null = Invoke-Step 'g3-first' 'recorded' $cmd
+        & git -C $script:work config --local stoop.probe changed
+        if ($LASTEXITCODE -ne 0) { throw 'could not change Git config' }
+        $null = Invoke-Step 'g3-ignored' 'skip' $cmd
     }
 
     Run-Case 'ROOT-LISTING' {
