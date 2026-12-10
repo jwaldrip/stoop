@@ -1,6 +1,7 @@
 name: Release
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
     paths: [Cargo.toml]
@@ -59,15 +60,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-latest
-            target: aarch64-apple-darwin
+        include: >-
+          ${{ fromJSON(format('[{0}{1}]',
+              '{"runner":"ubuntu-24.04","target":"x86_64-unknown-linux-musl"},{"runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-musl"}',
+              (github.event_name != 'pull_request' || github.event.pull_request.draft == false) &&
+              ',{"runner":"macos-15-intel","target":"x86_64-apple-darwin"},{"runner":"macos-latest","target":"aarch64-apple-darwin"}' || ''
+            )) }}
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -165,7 +163,11 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Print release metadata
+        if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
         run: python3 .github/release-commit.py "$VERSION" dist
+      - name: Explain metadata preview on drafts
+        if: github.event_name == 'pull_request' && github.event.pull_request.draft == true
+        run: echo 'Release metadata is printed when the pull request is ready; macOS archives are not built on a draft.' | tee -a "$GITHUB_STEP_SUMMARY"
   publish:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jwaldrip/stoop' && github.event.repository.fork == false && needs.plan.outputs.build == 'true'
     needs: [plan, build, installer]
