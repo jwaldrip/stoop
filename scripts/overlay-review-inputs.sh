@@ -161,22 +161,47 @@ case_f2n_renamed_aside_then_read() {
   end_case "$n"
 }
 
-# F2N defect: a file read through a folder the command renamed. The rename makes the run unplannable, so run 2
-# must execute rather than skip, and it must read the bytes the file held.
-case_f2n_folder_renamed_then_read() {
-  local n=f2n-folder-renamed-then-read
+# F2N defect, refused: a file held open, its folder moved away, the name created again with other bytes, then read
+# through the held descriptor. The creation changed a name the run had observed, so the existing changed-input check
+# refuses the proof: run 1 is not recorded and its reason names dir/file. Run 2 must execute, not skip.
+case_f2n_folder_recreated_then_read() {
+  local n=f2n-folder-recreated-then-read
   new_case "$n"
   reset_env "$n"
   mkdir "$T/$n/work/dir"
   printf 'old\n' > "$T/$n/work/dir/file"
-  local cmd='d=moved.$$; mv dir "$d"; mkdir dir; printf "new\n" > dir/file; cat "$d/file" > result'
+  local cmd='exec 3< dir/file; d=moved.$$; mv dir "$d"; mkdir dir; printf "new\n" > dir/file; cat <&3 > result'
   run_once "$n" 1 "$cmd"
+  if ! grep -Eq '^stoop: not recorded: .*input changed before write.*dir/file' "$T/$n/1.stderr"; then
+    bad "run 1 was not refused on the changed input dir/file" "$T/$n/1.stderr"
+  fi
   expect_file "$n" result old
   run_once "$n" 2 "$cmd"
   if grep -Eq '^stoop: skip ' "$T/$n/2.stderr"; then
-    bad "run 2 skipped although the command read through a renamed folder" "$T/$n/2.stderr"
+    bad "run 2 skipped although the command read through a recreated folder" "$T/$n/2.stderr"
   fi
   expect_file "$n" result new
+  end_case "$n"
+}
+
+# F2N positive: a file held open, its folder moved away and back, then read through the held descriptor. The lookup
+# observation records dir/file as an input, so run 1 is recorded with it, and run 2 skips.
+case_f2n_folder_moved_back_then_read() {
+  local n=f2n-folder-moved-back-then-read
+  new_case "$n"
+  reset_env "$n"
+  mkdir "$T/$n/work/dir"
+  printf 'old\n' > "$T/$n/work/dir/file"
+  local cmd='exec 3< dir/file; mv dir moved; cat <&3 > result; mv moved dir'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  expect_file "$n" result old
+  if ! proof_paths "$n" | grep -qx 'dir/file'; then
+    bad "run 1 did not record dir/file as an input" "$T/$n/1.stderr"
+  fi
+  run_once "$n" 2 "$cmd"
+  skipped "$n" 2
+  expect_file "$n" result old
   end_case "$n"
 }
 
@@ -500,7 +525,8 @@ case_item1_plain_directory_unchanged_skips() {
 case_f2_replaced_then_read_old_descriptor
 case_f2_control_open_read
 case_f2n_renamed_aside_then_read
-case_f2n_folder_renamed_then_read
+case_f2n_folder_recreated_then_read
+case_f2n_folder_moved_back_then_read
 case_f2n_control_created_renamed_then_read
 case_f2n_control_renamed_aside_and_back
 case_f3_empty_read_then_append

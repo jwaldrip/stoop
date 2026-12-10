@@ -3318,7 +3318,6 @@ impl UnixHost {
         Ok(vec![alias.path.clone()])
     }
 
-
     /// The original names of a node, for tests that check which names an inode had before the run.
     #[cfg(test)]
     pub(crate) fn original_names_of(&self, node: Node) -> Vec<PathBuf> {
