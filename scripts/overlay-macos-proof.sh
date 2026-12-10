@@ -331,7 +331,7 @@ if sudo -n true 2>/dev/null; then
     case "$kind" in
       detached) contains "$out" 'stoop: held open by: perl (pid ' "$kind" ;;
       root-30) contains "$out" 'stoop: held open by a process this user cannot see' "$kind" ;;
-      root-write) contains "$out" 'stoop: not recorded: the checkout was written to after the command ended while another process still held it open' "$kind" ;;
+      root-write) contains "$out" 'stoop: not recorded: a request to change the checkout arrived after the command ended while another process still held it open' "$kind" ;;
       root-read) contains "$out" 'stoop: recorded ' "$kind" ;;
     esac
     assert_clean "$kind"

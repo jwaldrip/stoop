@@ -85,9 +85,9 @@ impl MacLauncher {
         let ended = self.ended.load(Ordering::SeqCst);
         let retried = self.retried.load(Ordering::SeqCst);
         if std::env::var_os("STOOP_DEBUG").is_some() {
+            let (total, failed) = late.counts_after(ended);
             eprintln!(
-                "stoop: overlay modifying requests after command exit: {} retried={retried}",
-                late.count_after(ended)
+                "stoop: overlay modifying requests after command exit: {total} failed={failed} retried={retried}"
             );
         }
         #[cfg(feature = "fault-injection")]
@@ -101,7 +101,7 @@ impl MacLauncher {
             };
             return Err(LaunchError {
                 source: io::Error::other(format!(
-                    "{NOT_RECORDED}the checkout was written to after the command ended while another process still held it open"
+                    "{NOT_RECORDED}a request to change the checkout arrived after the command ended while another process still held it open"
                 )),
                 child_started: true,
                 teardown_failed,
