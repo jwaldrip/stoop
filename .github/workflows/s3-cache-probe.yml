@@ -61,5 +61,7 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: targeted-npm-${{ matrix.runner }}
-          path: ${{ runner.temp }}/targeted-npm/lifted/
+          path: |
+            ${{ runner.temp }}/targeted-npm/lifted/
+            ${{ runner.temp }}/targeted-npm/network-strace.log
           if-no-files-found: error
