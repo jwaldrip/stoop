@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recipe: [unit-control, unit-preclear, unit-stable, unit-fixed, unit-localhost, unit-ipv6]
+        recipe: [observe-file]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -236,7 +236,7 @@ jobs:
                 catch { $e = $_.Exception; Write-Host "STALE_READ round=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)" }
                 try { $holder.WriteByte(88); $holder.Flush($true); Write-Host "STALE_WRITE round=$index result=success" }
                 catch { $e = $_.Exception; Write-Host "STALE_WRITE round=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)" }
-                $holder.Dispose()
+                try { $holder.Dispose() } catch { Write-Host "STALE_DISPOSE round=$index error=$($_.Exception.Message)" }
               } elseif ($holder) {
                 if (-not $holder.HasExited) { $holder.Kill(); $null = $holder.WaitForExit(5000) }
                 $holder.Dispose()
