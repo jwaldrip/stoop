@@ -90,6 +90,8 @@ run_once child-chmod 1 'echo x > out/f && chmod 750 out'
 check_log 'child-chmod first run recorded' "$T/child-chmod/1.stderr" '^stoop: recorded '
 run_once child-chmod 2 'echo x > out/f && chmod 750 out'
 check_log 'child-chmod second run recorded or skipped' "$T/child-chmod/2.stderr" '^stoop: (recorded |skip parity:)'
+if [ "$(cat "$T/child-chmod/work/out/f" 2>/dev/null)" != x ]; then bad 'created child content'; fi
+if [ "$(stat -c %a "$T/child-chmod/work/out" 2>/dev/null)" != 750 ]; then bad 'created child directory mode'; fi
 end_case 'create child then chmod directory'
 
 run_once remove 1 'rm -rf existing_tree'
@@ -101,6 +103,7 @@ end_case 'remove existing tree'
 
 run_once ignored 1 'echo ignored > report.xml'
 check_log 'ignored first run recorded' "$T/ignored/1.stderr" '^stoop: recorded '
+if [ "$(cat "$T/ignored/work/report.xml" 2>/dev/null)" != ignored ]; then bad 'ignored output content'; fi
 rm -f "$T/ignored/work/report.xml"
 run_once ignored 2 'echo ignored > report.xml'
 check_log 'ignored second run skipped' "$T/ignored/2.stderr" '^stoop: skip parity:'
@@ -111,6 +114,7 @@ run_once chmod 1 'chmod 750 out'
 check_log 'chmod first run recorded' "$T/chmod/1.stderr" '^stoop: recorded '
 run_once chmod 2 'chmod 750 out'
 check_log 'chmod second run skipped' "$T/chmod/2.stderr" '^stoop: skip parity:'
+if [ "$(stat -c %a "$T/chmod/work/out" 2>/dev/null)" != 750 ]; then bad 'chmod-only directory mode'; fi
 end_case 'chmod-only control'
 
 for iteration in 1 2; do
