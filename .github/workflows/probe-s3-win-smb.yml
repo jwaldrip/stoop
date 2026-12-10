@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [children]
+        case: [children, own-child]
     env:
       STOOP_SMB_TRACE: '1'
       STOOP_DEBUG: '1'
@@ -53,15 +53,24 @@ jobs:
             $child.WaitForExit()
             if ($child.ExitCode -ne 0) { throw 'child failed' }
           }
+          if ($env:TEST_CASE -eq 'own-child') {
+            $childCode = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('[IO.File]::WriteAllText($env:PROBE_CHILD_PID, $PID); Start-Sleep -Seconds 120'))
+            $child = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$childCode) -PassThru -NoNewWindow
+            $childDeadline = [DateTime]::UtcNow.AddSeconds(15)
+            while (-not (Test-Path -LiteralPath $env:PROBE_CHILD_PID) -and [DateTime]::UtcNow -lt $childDeadline) { Start-Sleep -Milliseconds 25 }
+            if (-not (Test-Path -LiteralPath $env:PROBE_CHILD_PID)) { throw 'child did not start' }
+          }
           [IO.File]::WriteAllText($env:PROBE_SIGNAL, [IO.Path]::GetFullPath('source.txt'))
           $deadline = [DateTime]::UtcNow.AddSeconds(30)
           while (-not (Test-Path -LiteralPath $env:PROBE_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
           if (-not (Test-Path -LiteralPath $env:PROBE_RELEASE)) { throw 'release timed out' }
           '@
           $success = 0; $failed = 0
-          for ($round = 1; $round -le 20; $round++) {
+          $rounds = if ($env:TEST_CASE -eq 'children') { 40 } else { 20 }
+          for ($round = 1; $round -le $rounds; $round++) {
             $signal = Join-Path $base "signal-$round"
             $release = Join-Path $base "release-$round"
+            $childPidFile = Join-Path $base "child-pid-$round"
             $holderSignal = Join-Path $base "holder-signal-$round"
             $holderRelease = Join-Path $base "holder-release-$round"
             $working = if ($env:TEST_CASE -in @('subdirectory', 'held-subdirectory')) { Join-Path $checkout 'nested' } else { $checkout }
@@ -74,6 +83,7 @@ jobs:
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($gated))
             foreach ($arg in @('run','--observer','overlay','--root',$checkout,'--store',$store,'--key',"unforced-$round",'--allow-network','--',(Join-Path $PSHOME 'pwsh.exe'),'-NoProfile','-NonInteractive','-EncodedCommand',$encoded)) { $start.ArgumentList.Add($arg) }
             $start.Environment['PROBE_SIGNAL'] = $signal
+            $start.Environment['PROBE_CHILD_PID'] = $childPidFile
             $start.Environment['PROBE_RELEASE'] = $release
             $start.Environment['STOOP_SHIMS'] = 'off'
             $start.Environment['STOOP_REPORT'] = 'off'
@@ -112,6 +122,12 @@ jobs:
               $errors = $err.GetAwaiter().GetResult()
               Write-Host "UNFORCED_BEGIN case=$env:TEST_CASE round=$round exit=$($process.ExitCode)"
               $errors -split "`n" | Where-Object { $_ -match 'SMB_UNFORCED|SMB_PROBE_(OPEN|CLOSE)|stoop: recorded|not traced' } | ForEach-Object { Write-Host $_ }
+              if ($env:TEST_CASE -eq 'own-child') {
+                $childPid = [int][IO.File]::ReadAllText($childPidFile)
+                $alive = $null -ne (Get-Process -Id $childPid -ErrorAction SilentlyContinue)
+                Write-Host "OWN_CHILD_AFTER round=$round alive=$alive pid=$childPid"
+                if ($alive) { throw 'Command descendant survived stoop' }
+              }
               $status = [regex]::Match($errors, 'SMB_UNFORCED attempt=0 status=(\d+)')
               if ($status.Success) { $success++ } else { $failed++; Write-Host "UNFORCED_MISSING case=$env:TEST_CASE round=$round errors=$errors" }
               Write-Host "UNFORCED_END case=$env:TEST_CASE round=$round"
@@ -123,7 +139,7 @@ jobs:
               if (-not $process.HasExited) { $process.Kill(); $null = $process.WaitForExit(5000) }
             }
           }
-          Write-Host "UNFORCED_SUMMARY case=$env:TEST_CASE sampled=$success invalid=$failed total=20"
+          Write-Host "UNFORCED_SUMMARY case=$env:TEST_CASE sampled=$success invalid=$failed total=$rounds"
       - name: Report Windows SMB client diagnostics
         if: always()
         shell: pwsh
