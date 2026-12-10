@@ -1,11 +1,11 @@
 name: Shared pass live proof
 
-# This runs only after the proof itself is merged to main. It writes one unique
-# pass to this repository's namespace and never runs on a pull request.
+# Collector is the caller of collector-deploy.yml. Non-deploy completions are
+# admitted only to the read-only gate, which records why the proof was skipped.
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/pass-live-proof.yml']
+  workflow_run:
+    workflows: [Collector]
+    types: [completed]
 
 permissions: {}
 
@@ -15,8 +15,32 @@ env:
 
 # stoop: exempt -- the workflow proves stoop's own shared-pass behavior
 jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      deploy: ${{ steps.admit.outputs.deploy }}
+      sha: ${{ steps.admit.outputs.sha }}
+      mode: ${{ steps.admit.outputs.mode }}
+    steps:
+      # A static main ref is trusted; no triggering ref is checked out here.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the upstream deployment
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/pass-proof-gate.py
+
   build:
-    if: github.repository_id == '1461965814' && github.repository_owner_id == '43164'
+    needs: gate
+    if: needs.gate.outputs.deploy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -27,6 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
       - name: Build the client under test
         run: cargo build --release --locked
@@ -43,7 +68,8 @@ jobs:
           retention-days: 1
 
   publish:
-    needs: build
+    needs: [gate, build]
+    if: needs.gate.outputs.mode == 'on'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -61,6 +87,7 @@ jobs:
       - &checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
       - &download
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -79,6 +106,15 @@ jobs:
           test -n "$PROOF_NONCE"
           test ! -e .stoop
           test -z "${STOOP_STORE-}${STOOP_SYNC-}${STOOP_FULL-}${STOOP_SHADOW-}${STOOP_OFF-}${STOOP_NO_RECORD-}${STOOP_PASS_ENV-}"
+      - &enabled
+        name: Verify sharing is enabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          health="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$PROOF_ORIGIN/healthz")"
+          route="$(curl -sS --max-time 20 -X POST -o /dev/null -w '%{http_code}' "$PROOF_ORIGIN/v1/pathsets")"
+          printf 'Health: HTTP %s; unauthenticated route: HTTP %s\n' "$health" "$route"
+          [[ "$health" == 200 && "$route" == 401 ]]
       - &start
         name: Start the relay
         id: start
@@ -87,8 +123,7 @@ jobs:
           set -euo pipefail
           "$RUNNER_TEMP/pass-proof-bin/stoop" relay start --url "$PROOF_ORIGIN"
           test -S "$RUNNER_TEMP/stoop/relay.sock"
-      - &command
-        name: Run the shared command
+      - name: Record the shared command
         shell: bash
         run: |
           set -euo pipefail
@@ -141,7 +176,8 @@ jobs:
         run: '"$RUNNER_TEMP/pass-proof-bin/stoop" relay stop'
 
   reuse:
-    needs: [build, publish]
+    needs: [gate, build, publish]
+    if: needs.gate.outputs.mode == 'on'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -151,18 +187,36 @@ jobs:
       PROOF_NONCE: ${{ needs.publish.outputs.nonce }}
       PROOF_ORIGIN: https://stoop-passes-${{ vars.METRICS_GCP_PROJECT_NUMBER }}.us-central1.run.app
       PROOF_SHA256: ${{ needs.build.outputs.sha256 }}
+      WRITER_KEY: ${{ needs.publish.outputs.key }}
+      WRITER_ATTEMPT: ${{ needs.publish.outputs.attempt }}
     steps:
       - *checkout
       - *download
       - *prepare
+      - *enabled
+      - name: Require a writer from this attempt
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$WRITER_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
+          [[ "$PROOF_NONCE" == "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" ]]
       - *start
-      - *command
+      - &lookup
+        name: Look up the shared command without recording
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          STOOP_PASS="$RUNNER_TEMP/stoop/relay.sock" STOOP_PASS_MODE=on \
+            "$RUNNER_TEMP/pass-proof-bin/stoop" run --no-record -- \
+            sh -c 'IFS= read -r line < Cargo.toml && printf "%s %s\n" "$1" "$line"' pass-proof "$PROOF_NONCE" \
+            > "$RUNNER_TEMP/pass-proof.out" 2> "$RUNNER_TEMP/pass-proof.err" || status=$?
+          cat "$RUNNER_TEMP/pass-proof.err" >&2
+          cat "$RUNNER_TEMP/pass-proof.out"
+          exit "$status"
       - *flush
       - name: Verify the later job used the published pass
         shell: bash
-        env:
-          WRITER_KEY: ${{ needs.publish.outputs.key }}
-          WRITER_ATTEMPT: ${{ needs.publish.outputs.attempt }}
         run: |
           python3 - <<'PY'
           import json
@@ -179,13 +233,123 @@ jobs:
           command, flush = commands[0], flushes[0]
           assert command['decision'] == 'skipped' and command['status'] == 0
           assert command['key'] == os.environ['WRITER_KEY']
-          assert command['origin'] == {
-              'run_id': os.environ['GITHUB_RUN_ID'],
-              'run_attempt': int(os.environ['WRITER_ATTEMPT']),
-          }
+          assert command['origin'] == {'run_id': os.environ['GITHUB_RUN_ID'], 'run_attempt': int(os.environ['WRITER_ATTEMPT'])}
           assert flush['publish_queued'] == flush['published'] == 0
           assert flush['publish_failed'] == flush['failed'] == flush['pending'] == 0
           assert (temp / 'pass-proof.out').read_text() == ''
           assert f"pass from run {os.environ['GITHUB_RUN_ID']} attempt {os.environ['WRITER_ATTEMPT']}" in (temp / 'pass-proof.err').read_text()
+          PY
+      - name: Change an input and clear the local proof store
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -L .stoop
+          rm -rf -- .stoop
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('Cargo.toml')
+          lines = path.read_text().splitlines(keepends=True)
+          assert lines[0] == '[package]\n'
+          lines[0] = '# shared-pass-negative-control\n'
+          path.write_text(''.join(lines))
+          PY
+      - *lookup
+      - *flush
+      - name: Verify the changed input missed without publication
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          rows = [json.loads(line) for line in (temp / 'stoop/ledger-v1.jsonl').read_text().splitlines()]
+          commands = [row for row in rows if 'decision' in row]
+          flushes = [row for row in rows if row.get('kind') == 'pass-flush']
+          assert len(commands) == 2 and len(flushes) == 2
+          command, flush = commands[-1], flushes[-1]
+          print(json.dumps(command, sort_keys=True))
+          print(json.dumps(flush, sort_keys=True))
+          assert command['decision'] not in ('skipped', 'would-skip', 'would-skip-failed') and command['status'] == 0
+          assert command['key'] == os.environ['WRITER_KEY'] and command['origin'] is None
+          assert command['reason_code'] != 'pass-store-unavailable' and command['queued_instance'] is None
+          assert not command['queue_failed']
+          assert flush['publish_queued'] == flush['published'] == flush['publish_failed'] == flush['failed'] == flush['pending'] == 0
+          assert (temp / 'pass-proof.out').read_text() == f"{os.environ['PROOF_NONCE']} # shared-pass-negative-control\n"
+          PY
+      - *stop
+
+  sharing_off:
+    needs: [gate, build]
+    if: needs.gate.outputs.mode == 'off'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PROOF_NONCE: ${{ github.run_id }}.${{ github.run_attempt }}
+      PROOF_ORIGIN: https://stoop-passes-${{ vars.METRICS_GCP_PROJECT_NUMBER }}.us-central1.run.app
+      PROOF_SHA256: ${{ needs.build.outputs.sha256 }}
+    steps:
+      - *checkout
+      - *download
+      - *prepare
+      - name: Verify anonymous and authenticated requests are disabled
+        shell: bash
+        run: |
+          set -euo pipefail
+          health="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$PROOF_ORIGIN/healthz")"
+          route="$(curl -sS --max-time 20 -X POST -o /dev/null -w '%{http_code}' "$PROOF_ORIGIN/v1/pathsets")"
+          printf 'Health: HTTP %s; unauthenticated route: HTTP %s\n' "$health" "$route"
+          [[ "$health" == 200 && "$route" == 410 ]]
+          python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          origin = os.environ['PROOF_ORIGIN']
+          url = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
+          url += ('&' if '?' in url else '?') + urllib.parse.urlencode({'audience': origin})
+          req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+          with urllib.request.urlopen(req, timeout=20) as response:
+              token = json.load(response)['value']
+          req = urllib.request.Request(origin + '/v1/pathsets', data=b'{}', method='POST',
+                                       headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+          try:
+              urllib.request.urlopen(req, timeout=20)
+          except urllib.error.HTTPError as error:
+              if error.code != 410:
+                  raise
+              print('Authenticated lookup: HTTP 410')
+          else:
+              raise SystemExit('Authenticated lookup unexpectedly succeeded')
+          PY
+      - *start
+      - *lookup
+      - *flush
+      - name: Verify disabled sharing produced no hit or publication
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          temp = Path(os.environ['RUNNER_TEMP'])
+          rows = [json.loads(line) for line in (temp / 'stoop/ledger-v1.jsonl').read_text().splitlines()]
+          for row in rows:
+              print(json.dumps(row, sort_keys=True))
+          commands = [row for row in rows if 'decision' in row]
+          flushes = [row for row in rows if row.get('kind') == 'pass-flush']
+          assert len(commands) == 1 and len(flushes) == 1
+          command, flush = commands[0], flushes[0]
+          assert command['decision'] not in ('skipped', 'would-skip', 'would-skip-failed') and command['status'] == 0
+          assert command['origin'] is None and command['queued_instance'] is None and not command['queue_failed']
+          assert flush['publish_queued'] == flush['published'] == flush['publish_failed'] == flush['failed'] == flush['pending'] == 0
+          assert (temp / 'pass-proof.out').read_text() == f"{os.environ['PROOF_NONCE']} [package]\n"
           PY
       - *stop
