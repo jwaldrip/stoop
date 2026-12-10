@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4b64c577a4d6bf259f15f3ad31e5c6a2c115e421
+          ref: 6f1f3f6d72407ea6b17974549dd9f7e82d50f3f1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run the full suite
@@ -63,7 +63,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4b64c577a4d6bf259f15f3ad31e5c6a2c115e421
+          ref: 6f1f3f6d72407ea6b17974549dd9f7e82d50f3f1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked --bin stoop failed_forced_run_invalidates_prior_proof -- --nocapture
+      - name: Check prelaunch failure leaves no store
+        if: runner.os == 'Linux'
+        run: cargo test --locked --bin stoop flip_prelaunch_failure_runs_the_command_once_without_a_proof -- --nocapture
