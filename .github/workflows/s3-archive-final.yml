@@ -1,0 +1,52 @@
+name: Archive final overlay comparison
+on:
+  push:
+    branches:
+      - 'probe/s3-archive-*'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  archive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 48557061470
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/overlay-archive/run-48557061470
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 48542624125
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/overlay-archive/run-48542624125
+      - name: Capture historical job logs and verdict
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/overlay-archive"
+          mkdir -p "$base/job-logs"
+          for id in 149190744614 149190680635 149190744707 149190680668 149189227892 149189226825 149198704746 149138392985 149138392470; do
+            gh api --allow-escape-sequences "repos/jwaldrip/stoop/actions/jobs/$id/logs" > "$base/job-logs/$id.log"
+          done
+          status=0
+          python scripts/matrix/gate.py "$base"/run-48557061470/matrix-report/matrix-final/runner-*/results.json > "$base/historical-gate-verdict.txt" 2>&1 || status=$?
+          printf 'gate.py exit=%s\n' "$status" >> "$base/historical-gate-verdict.txt"
+      - name: Create comparison archive
+        shell: bash
+        run: python scripts/matrix/archive_comparison.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: overlay-dominance-final
+          path: ${{ runner.temp }}/overlay-dominance-final.tar.gz
+          retention-days: 90
+          if-no-files-found: error
