@@ -90,7 +90,7 @@ def phase(binary, seed, work, runner, name, watch=None):
                 log = evidence / "logs" / f"{workload}-{observer}"
                 run, proof, path = linux.observed(binary, observer, [sys.executable, ".matrix-workload.py", workload],
                                                    root, env, store, log, observer,
-                                                   "auto" if observer == "overlay" else None, run=executor)
+                                                   "fuse-userns" if observer == "overlay" else None, run=executor)
                 provenance = (proof or {}).get("provenance") or {}
                 tracer = provenance.get("tracer")
                 item = {**run, "fixture_sha256": fingerprint, "tracer": tracer,

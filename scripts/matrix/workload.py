@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 
 SEMANTIC_FIXTURES_S1_TO_S7 = ()  # M2 supplies the permanent semantics suite.
@@ -53,6 +54,9 @@ def main():
         npm = program("npm")
         run([npm, "--logs-max=0", "ci", "--offline", "--no-audit", "--no-fund"])
         run([npm, "--logs-max=0", "test", "--", "--runInBand"])
+        if os.environ.get("MATRIX_RESOURCE_HOLD") == "1" and os.environ.get("MATRIX_OBSERVER") == "overlay":
+            print("MATRIX_NPM_FINISHED; keeping the mount open for descriptor samples", flush=True)
+            time.sleep(45)
     elif name == "pytest":
         run([sys.executable, "-m", "pytest", "-q", "-s", "tests"])
     elif name == "make":

@@ -170,6 +170,33 @@ def capture(work, request):
     _atomic(watch / f"{case}.captured.json", result)
 
 
+def sample_live(work, request):
+    case = request["id"]
+    if not _ID.fullmatch(case):
+        raise ValueError("invalid sample identifier")
+    pid = int(request["pid"])
+    if not request.get("starttime") or _starttime(pid) != request["starttime"]:
+        return
+    samples = []
+    log = Path(request["log"])
+    for number in (1, 2):
+        if number == 2:
+            time.sleep(10)
+        if _starttime(pid) != request["starttime"]:
+            samples.append({"elapsed_s": time.monotonic() - request["started"],
+                            "exit": None, "output": "not measured: process exited"})
+            break
+        result = descriptor_sample(pid)
+        text = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+        samples.append({"elapsed_s": time.monotonic() - request["started"],
+                        "npm_finished": "MATRIX_NPM_FINISHED" in text, **result})
+    result = {"id": case, "pid": pid, "role": "overlay-host", "samples": samples}
+    destination = work / "evidence" / "samples"
+    destination.mkdir(parents=True, exist_ok=True)
+    _write_capture(destination / f"{case}.json", json.dumps(result, indent=2) + "\n")
+    print(f"probe sample {case}: {json.dumps(result)}", flush=True)
+
+
 def serve(work, parent):
     work = Path(work)
     watch = work / "watch"
@@ -187,6 +214,12 @@ def serve(work, parent):
                 case = path.name.removesuffix(".request.json")
                 if _ID.fullmatch(case):
                     _atomic(watch / f"{case}.captured.json", {"id": case, "status": "error", "missing": [str(error)]})
+            path.unlink(missing_ok=True)
+        for path in sorted(watch.glob("*.sample.json")):
+            try:
+                sample_live(work, json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                print(f"probe sample failed: {error}", flush=True)
             path.unlink(missing_ok=True)
         time.sleep(0.5)
 
@@ -240,6 +273,17 @@ class Watched:
             output.flush()
             proc = subprocess.Popen(argv, cwd=root, env=env, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, start_new_session=True)
+            if (env.get("MATRIX_RESOURCE_HOLD") == "1" and log.stem.startswith("npm")
+                    and log.stem.endswith("-overlay-record")):
+                sample_starttime = _starttime(proc.pid)
+                def request_sample():
+                    if sample_starttime and _starttime(proc.pid) == sample_starttime:
+                        _atomic(self.watch / f"{case}.sample.json", {
+                            "id": case, "pid": proc.pid, "starttime": sample_starttime,
+                            "started": started, "log": str(log.resolve())})
+                timer = threading.Timer(30, request_sample)
+                timer.daemon = True
+                timer.start()
             def read_output():
                 try:
                     while chunk := os.read(proc.stdout.fileno(), 65536):

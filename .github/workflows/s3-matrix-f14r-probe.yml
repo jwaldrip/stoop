@@ -1,0 +1,43 @@
+name: F14R rootless sandbox probe
+on:
+  push:
+    branches: [probe/s3-matrix-f14r]
+permissions:
+  contents: read
+concurrency:
+  group: f14r-sandbox-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  sandbox:
+    name: F14R sandbox (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build probe binary
+        run: cargo build --locked --release --bin stoop
+      - name: Probe lifted sandbox
+        shell: bash
+        env:
+          MATRIX_RUNNER: ${{ matrix.runner }}
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/f14r-cargo-target"
+          bash scripts/matrix/f14r-probe.sh "$GITHUB_WORKSPACE/target/release/stoop" "$MATRIX_RUNNER"
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: f14r-sandbox-${{ matrix.runner }}
+          path: ${{ runner.temp }}/f14r-probe/lifted/
+          if-no-files-found: error
