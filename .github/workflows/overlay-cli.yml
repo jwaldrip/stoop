@@ -11,6 +11,7 @@ on:
       - 'scripts/overlay-parity-proof.sh'
       - 'scripts/overlay-semantics.sh'
       - 'scripts/overlay-review-inputs.sh'
+      - 'scripts/overlay-review-launch.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -24,6 +25,7 @@ on:
       - 'scripts/overlay-parity-proof.sh'
       - 'scripts/overlay-semantics.sh'
       - 'scripts/overlay-review-inputs.sh'
+      - 'scripts/overlay-review-launch.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -181,3 +183,30 @@ jobs:
       - name: Run expected overlay faults
         if: ${{ !cancelled() && steps.fault-build.outcome == 'success' }}
         run: bash scripts/overlay-semantics.sh "$PWD/target/debug/stoop" --expect-fault
+
+  launch-review:
+    name: Launch review (${{ matrix.runner }} ${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tier: [fuse-userns, fuse-sudo, nfs-sudo, fuse-host]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      - name: Allow unprivileged user namespaces for the rootless tier
+        if: matrix.tier == 'fuse-userns'
+        run: |
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 0
+      - name: Build fault-injection stoop
+        # stoop: unwrapped, the job needs the binary this build produces and a skipped build leaves none.
+        run: cargo build --locked --features fault-injection --bin stoop
+      - name: Run the launch review cases
+        # stoop: unwrapped, the script mounts and kills the observer under test.
+        run: bash scripts/overlay-review-launch.sh "$PWD/target/debug/stoop" "${{ matrix.tier }}"

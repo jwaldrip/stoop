@@ -794,6 +794,23 @@ fn install_forwarded_descriptors(control: &mut UnixStream, numbers: &[i32]) -> i
     Ok(())
 }
 
+/// Installs the descriptors the launcher forwarded. A fault build fails it when the request asks.
+fn receive_forwarded_descriptors(control: &mut UnixStream, req: &Request) -> io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    if !req.forward_fds.is_empty()
+        && req
+            .env
+            .iter()
+            .any(|(key, _)| key == b"STOOP_TEST_FD_RECEIVE_FAIL")
+    {
+        eprintln!("stoop: test fault injected inherited descriptor receive failure");
+        return Err(io::Error::other(
+            "injected inherited descriptor receive failure",
+        ));
+    }
+    install_forwarded_descriptors(control, &req.forward_fds)
+}
+
 fn helper(control: &mut UnixStream) -> io::Result<()> {
     let mut length = [0u8; 8];
     control.read_exact(&mut length)?;
@@ -807,22 +824,7 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
     let mut bytes = vec![0; size as usize];
     control.read_exact(&mut bytes)?;
     let req: Request = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    let installed = (|| -> io::Result<()> {
-        #[cfg(feature = "fault-injection")]
-        if !req.forward_fds.is_empty()
-            && req
-                .env
-                .iter()
-                .any(|(key, _)| key == b"STOOP_TEST_FD_RECEIVE_FAIL")
-        {
-            eprintln!("stoop: test fault injected inherited descriptor receive failure");
-            return Err(io::Error::other(
-                "injected inherited descriptor receive failure",
-            ));
-        }
-        install_forwarded_descriptors(control, &req.forward_fds)
-    })();
-    if let Err(error) = installed {
+    if let Err(error) = receive_forwarded_descriptors(control, &req) {
         // No mounts or command have been created at this point.
         writeln!(control, "no_mount {error}")?;
         return Ok(());
