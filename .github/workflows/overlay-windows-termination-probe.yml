@@ -1,0 +1,81 @@
+name: Windows termination probe
+
+on:
+  push:
+    branches: [fix/s3-windows-termination]
+    paths:
+      - '.github/workflows/overlay-windows-termination-probe.yml'
+      - 'tests/overlay_windows_termination.ps1'
+      - 'src/overlay/launch_windows/**'
+
+permissions:
+  contents: read
+
+jobs:
+  termination:
+    name: Termination probe ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build launcher
+        # stoop: unwrapped, this builds and exercises the observer itself.
+        run: cargo build --locked --bin stoop
+      - name: Install optional handle inspector
+        shell: pwsh
+        run: |
+          try {
+            $zip = Join-Path $env:RUNNER_TEMP 'sysinternals-handle.zip'
+            $dir = Join-Path $env:RUNNER_TEMP 'sysinternals-handle'
+            Invoke-WebRequest 'https://download.sysinternals.com/files/Handle.zip' -OutFile $zip -TimeoutSec 30
+            Expand-Archive -LiteralPath $zip -DestinationPath $dir
+            $handle = Join-Path $dir 'handle64.exe'
+            $signature = Get-AuthenticodeSignature -LiteralPath $handle
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+              throw "Handle signature rejected: $($signature.Status), $($signature.SignerCertificate.Subject)"
+            }
+            "STOOP_TERMINATION_HANDLE=$handle" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "HANDLE_READY $handle"
+          } catch {
+            Write-Host "HANDLE_UNAVAILABLE $_"
+          }
+      - name: Repeat termination and recovery
+        # stoop: unwrapped, this terminates the observer under test.
+        shell: pwsh
+        env:
+          STOOP_TERMINATION_PROBE: '1'
+          PROBE_SHARD: ${{ matrix.shard }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          for ($attempt = 1; $attempt -le 30; $attempt++) {
+            Write-Host "PROBE_ATTEMPT_START shard=$env:PROBE_SHARD attempt=$attempt utc=$([DateTime]::UtcNow.ToString('o'))"
+            try {
+              & ./tests/overlay_windows_termination.ps1
+              Write-Host "PROBE_ATTEMPT_PASS shard=$env:PROBE_SHARD attempt=$attempt"
+            } catch {
+              Write-Host "PROBE_ATTEMPT_FAILURE shard=$env:PROBE_SHARD attempt=$attempt error=$($_ | Out-String)"
+              exit 1
+            }
+          }
+          Write-Host "PROBE_SHARD_COMPLETE shard=$env:PROBE_SHARD attempts=30"
+      - name: Collect fallback failure diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          Write-Host "FALLBACK_UTC $([DateTime]::UtcNow.ToString('o'))"
+          Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('stoop.exe', 'pwsh.exe') } |
+            Select-Object ProcessId, ParentProcessId, Name, CommandLine, HandleCount | Format-List | Out-String -Width 4096 | Write-Host
+          netstat.exe -ano -p TCP | Out-String -Width 4096 | Write-Host
+          Get-NetTCPConnection -ErrorAction Continue | Format-Table LocalAddress,LocalPort,RemoteAddress,RemotePort,State,OwningProcess -AutoSize | Out-String -Width 4096 | Write-Host
+          Get-SmbConnection -ErrorAction Continue | Format-List * | Out-String -Width 4096 | Write-Host
+          net.exe use | Out-String -Width 4096 | Write-Host
+          foreach ($name in @('Microsoft-Windows-SMBClient/Connectivity', 'Microsoft-Windows-SMBClient/Operational', 'Microsoft-Windows-SMBClient/Security')) {
+            try {
+              Get-WinEvent -LogName $name -MaxEvents 40 -ErrorAction Stop |
+                Select-Object @{n='Utc';e={$_.TimeCreated.ToUniversalTime().ToString('o')}},Id,Message | Format-List | Out-String -Width 4096 | Write-Host
+            } catch { Write-Host "FALLBACK_EVENT_ERROR log=$name $_" }
+          }

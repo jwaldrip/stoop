@@ -33,7 +33,110 @@ function Wait-Until([scriptblock] $condition, [string] $description) {
     throw "Timed out waiting for $description"
 }
 
+function Start-TerminationProbe([string] $case, [string] $victim, [int] $serverPid, [int] $guardPid, [int] $commandPid) {
+    $probeDir = Join-Path $case 'probe'
+    New-Item -ItemType Directory -Path $probeDir | Out-Null
+    $port = 0
+    try {
+        $listener = @(Get-NetTCPConnection -State Listen -OwningProcess $serverPid -ErrorAction Stop | Where-Object { $_.LocalAddress -eq '127.0.0.1' })
+        if ($listener.Count -eq 1) { $port = [int]$listener[0].LocalPort }
+        Write-Host "PROBE_LISTENERS victim=$victim server=$serverPid listeners=$($listener | Format-Table -AutoSize | Out-String)"
+    } catch {
+        Write-Host "PROBE_LISTENERS_ERROR victim=$victim $_"
+    }
+    $started = [DateTime]::UtcNow
+    $job = Start-Job -ArgumentList $probeDir, $victim, $serverPid, $guardPid, $commandPid, $port -ScriptBlock {
+        param($probeDir, $victim, $serverPid, $guardPid, $commandPid, $port)
+        $ErrorActionPreference = 'Continue'
+        function Stamp([string] $message) { Write-Output "PROBE_SAMPLE utc=$([DateTime]::UtcNow.ToString('o')) victim=$victim $message" }
+        function Processes {
+            $filter = "ProcessId = $serverPid OR ProcessId = $guardPid OR ProcessId = $commandPid OR ParentProcessId = $serverPid OR ParentProcessId = $commandPid"
+            Get-CimInstance Win32_Process -Filter $filter -ErrorAction Continue |
+                Select-Object ProcessId, ParentProcessId, Name, CommandLine, HandleCount | Format-List | Out-String -Width 4096
+        }
+        function Sockets {
+            $lines = @(netstat.exe -ano -p TCP)
+            if ($port -gt 0) {
+                $lines | Where-Object { $_ -match (':{0}\s' -f $port) }
+            } else {
+                $lines | Where-Object { $_ -match '\s(LISTENING|ESTABLISHED)\s' -and $_ -match '127\.0\.0\.1' }
+            }
+        }
+        Stamp "BEFORE_KILL server=$serverPid guard=$guardPid command=$commandPid port=$port"
+        Stamp "PROCESSES $(Processes)"
+        Stamp "NETSTAT $(Sockets | Out-String -Width 4096)"
+        if ($env:STOOP_TERMINATION_HANDLE -and (Test-Path -LiteralPath $env:STOOP_TERMINATION_HANDLE)) {
+            Stamp "GUARD_HANDLES_BEFORE $(& $env:STOOP_TERMINATION_HANDLE -accepteula -a -p $guardPid 2>&1 | Out-String -Width 4096)"
+        } else {
+            Stamp 'GUARD_HANDLES_BEFORE unavailable: handle.exe not installed'
+        }
+        [IO.File]::WriteAllText((Join-Path $probeDir 'ready'), 'ready')
+        $trigger = Join-Path $probeDir 'kill'
+        $waitUntil = [DateTime]::UtcNow.AddSeconds(30)
+        while (-not (Test-Path -LiteralPath $trigger) -and [DateTime]::UtcNow -lt $waitUntil) {
+            Start-Sleep -Milliseconds 50
+        }
+        if (-not (Test-Path -LiteralPath $trigger)) { Stamp 'KILL_TRIGGER_MISSING'; return }
+        $until = [DateTime]::UtcNow.AddSeconds(12)
+        $first = $true
+        do {
+            Stamp "NETSTAT $(Sockets | Out-String -Width 4096)"
+            Stamp "PROCESSES $(Processes)"
+            if ($first) {
+                if ($env:STOOP_TERMINATION_HANDLE -and (Test-Path -LiteralPath $env:STOOP_TERMINATION_HANDLE)) {
+                    Stamp "GUARD_HANDLES_AFTER $(& $env:STOOP_TERMINATION_HANDLE -accepteula -a -p $guardPid 2>&1 | Out-String -Width 4096)"
+                }
+                try {
+                    if ($port -gt 0) {
+                        $tcp = @(Get-NetTCPConnection -LocalPort $port -ErrorAction SilentlyContinue) +
+                            @(Get-NetTCPConnection -RemotePort $port -ErrorAction SilentlyContinue)
+                    } else {
+                        $tcp = @(Get-NetTCPConnection -ErrorAction Stop | Where-Object { $_.LocalAddress -eq '127.0.0.1' -or $_.RemoteAddress -eq '127.0.0.1' })
+                    }
+                    Stamp "GET_NET_TCP_CONNECTION $($tcp | Select-Object LocalAddress, LocalPort, RemoteAddress, RemotePort, State, OwningProcess | Format-Table -AutoSize | Out-String -Width 4096)"
+                } catch { Stamp "GET_NET_TCP_CONNECTION_ERROR $_" }
+                $first = $false
+            }
+            Start-Sleep -Milliseconds 250
+        } while ([DateTime]::UtcNow -lt $until)
+        Stamp 'SAMPLING_FINISHED'
+    }
+    Wait-Until { (Test-Path -LiteralPath (Join-Path $probeDir 'ready')) -or $job.State -ne 'Running' } 'termination probe startup'
+    if ($job.State -ne 'Running') {
+        Receive-Job $job
+        throw "Termination probe exited before $victim"
+    }
+    [pscustomobject]@{ Job = $job; Dir = $probeDir; Started = $started; Port = $port }
+}
+
+function Finish-TerminationProbe($probe, [string] $victim, [bool] $failed) {
+    if (-not $failed) {
+        Stop-Job $probe.Job -ErrorAction SilentlyContinue
+        Remove-Job $probe.Job -Force -ErrorAction SilentlyContinue
+        return
+    }
+    Write-Host "PROBE_FAILURE_DIAGNOSTICS victim=$victim port=$($probe.Port) started=$($probe.Started.ToString('o'))"
+    Wait-Job $probe.Job -Timeout 25 | Out-Null
+    if ($probe.Job.State -eq 'Running') { Stop-Job $probe.Job }
+    Receive-Job $probe.Job -ErrorAction Continue | Write-Host
+    Remove-Job $probe.Job -Force -ErrorAction SilentlyContinue
+    try { Write-Host "PROBE_NET_USE $(@(net.exe use) -join ' | ')" } catch { Write-Host "PROBE_NET_USE_ERROR $_" }
+    $guardLog = Join-Path (Split-Path -Parent $probe.Dir) 'watchdog.log'
+    if (Test-Path -LiteralPath $guardLog) { Write-Host "PROBE_GUARD_LOG $(Get-Content -LiteralPath $guardLog -Raw)" }
+    try { Write-Host "PROBE_SMB_CONNECTION $(Get-SmbConnection -ErrorAction Stop | Format-List * | Out-String -Width 4096)" } catch { Write-Host "PROBE_SMB_CONNECTION_ERROR $_" }
+    foreach ($name in @('Microsoft-Windows-SMBClient/Connectivity', 'Microsoft-Windows-SMBClient/Operational', 'Microsoft-Windows-SMBClient/Security')) {
+        try {
+            $events = Get-WinEvent -FilterHashtable @{ LogName = $name; StartTime = $probe.Started.ToLocalTime() } -ErrorAction Stop
+            foreach ($event in $events) {
+                Write-Host "PROBE_SMB_EVENT log=$name utc=$($event.TimeCreated.ToUniversalTime().ToString('o')) id=$($event.Id) message=$($event.Message)"
+            }
+        } catch { Write-Host "PROBE_SMB_EVENT_ERROR log=$name $_" }
+    }
+}
+
+
 foreach ($victim in @('stoop', 'watchdog', 'command')) {
+    if ($env:STOOP_TERMINATION_PROBE) { Write-Host "PROBE_CASE_START victim=$victim utc=$([DateTime]::UtcNow.ToString('o'))" }
     $case = Join-Path $base $victim
     $checkout = Join-Path $case 'checkout'
     $store = Join-Path $case 'store'
@@ -63,6 +166,15 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     if ($guards.Count -ne 1) { throw "Expected one watchdog for $victim, found $($guards.Count)" }
     $guardPid = [int]$guards[0].ProcessId
     $target = switch ($victim) { 'stoop' { $process.Id } 'watchdog' { $guardPid } 'command' { $commandPid } }
+    $probe = $null
+    $probeFailed = $true
+    if ($env:STOOP_TERMINATION_PROBE) { $probe = Start-TerminationProbe $case $victim $process.Id $guardPid $commandPid }
+    try {
+    if ($probe) {
+        $killTime = [DateTime]::UtcNow.ToString('o')
+        Write-Host "PROBE_KILL utc=$killTime victim=$victim target=$target server=$($process.Id) guard=$guardPid command=$commandPid port=$($probe.Port)"
+        [IO.File]::WriteAllText((Join-Path $probe.Dir 'kill'), $killTime)
+    }
     & taskkill.exe /PID $target /F
     if ($LASTEXITCODE -ne 0) { throw "taskkill failed for $victim" }
     if (-not $process.WaitForExit(30000)) { $process.Kill(); throw "stoop did not exit after killing $victim" }
@@ -80,6 +192,7 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     Write-Host "${victim}: stoop stderr $($err.GetAwaiter().GetResult())"
 
     $sweep = New-Start $checkout $store "sweep-$victim" '[IO.File]::ReadAllText("source.txt") | Out-Null'
+    if ($probe) { $sweep.Environment['STOOP_GUARD_DEBUG_FILE'] = $guardLog }
     $sweepProcess = [Diagnostics.Process]::Start($sweep)
     $sweepOut = $sweepProcess.StandardOutput.ReadToEndAsync()
     $sweepErr = $sweepProcess.StandardError.ReadToEndAsync()
@@ -97,5 +210,9 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     $mapping = @($network | Where-Object { $_ -match '\\\\127\.0\.0\.1\\ovnfs(?:\s|$)' })
     if ($mapping.Count) { throw "Mapping survived ${victim}: $mapping" }
     Write-Host "TERMINATION_OK $victim"
+    $probeFailed = $false
+    } finally {
+        if ($probe) { Finish-TerminationProbe $probe $victim $probeFailed }
+    }
 }
 Remove-Item -LiteralPath $base -Recurse -Force

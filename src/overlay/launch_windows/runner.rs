@@ -71,7 +71,15 @@ pub(super) fn guard_debug(message: std::fmt::Arguments<'_>) {
             .append(true)
             .open(path)
         {
-            let _ = writeln!(file, "{message}");
+            if std::env::var_os("STOOP_TERMINATION_PROBE").is_some() {
+                let millis = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let _ = writeln!(file, "unix_ms={millis} {message}");
+            } else {
+                let _ = writeln!(file, "{message}");
+            }
         }
     }
 }
