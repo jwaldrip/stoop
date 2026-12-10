@@ -3941,7 +3941,77 @@ fn file_command_targets_match_with(
         }
         true
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        #[derive(PartialEq, Eq)]
+        struct FileId {
+            volume: u64,
+            id: [u8; 16],
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: *mut c_void,
+                class: i32,
+                info: *mut c_void,
+                size: u32,
+            ) -> i32;
+        }
+
+        fn identity(path: &Path) -> Option<FileId> {
+            let parent = std::fs::OpenOptions::new()
+                .access_mode(0x0010_0081)
+                .share_mode(7)
+                .custom_flags(0x0200_0000)
+                .open(path.parent()?)
+                .ok()?;
+            if !parent.metadata().ok()?.is_dir() {
+                return None;
+            }
+            let file = std::fs::OpenOptions::new()
+                .access_mode(0x0010_0080)
+                .share_mode(7)
+                .custom_flags(0x0200_0000)
+                .open(path)
+                .ok()?;
+            let mut info = FileId {
+                volume: 0,
+                id: [0; 16],
+            };
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    18,
+                    (&mut info as *mut FileId).cast(),
+                    std::mem::size_of::<FileId>() as u32,
+                )
+            };
+            (ok != 0).then_some(info)
+        }
+
+        for destination in destinations {
+            let Some(destination_id) = identity(destination) else {
+                return false;
+            };
+            for target in targets {
+                let path = crate::pathutil::from_key(root, target);
+                let Some(target_id) = identity(&path) else {
+                    return false;
+                };
+                if target_id == destination_id {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (root, targets);
         false
