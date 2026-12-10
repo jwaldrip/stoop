@@ -7080,6 +7080,7 @@ fn launch_linux_overlay(
 ) -> (
     Result<std::process::ExitStatus, crate::overlay::launch::LaunchError>,
     std::io::Result<()>,
+    Option<&'static str>,
 ) {
     use crate::overlay::launch::{LaunchError, Launcher};
     use crate::overlay::{Bind, Server};
@@ -7142,7 +7143,14 @@ fn launch_linux_overlay(
                 }
                 reasons.push(format!("{tier}: {}", error.source));
             }
-            _ => return (result, shutdown),
+            _ => {
+                let frontend = if tier == "nfs-sudo" {
+                    "overlay-nfs"
+                } else {
+                    "overlay-fuse"
+                };
+                return (result, shutdown, Some(frontend));
+            }
         }
     }
     (
@@ -7156,6 +7164,7 @@ fn launch_linux_overlay(
             status: None,
         }),
         Ok(()),
+        None,
     )
 }
 
@@ -7228,7 +7237,7 @@ fn launch_overlay(
         (result, shutdown)
     };
     #[cfg(target_os = "linux")]
-    let (result, shutdown) = launch_linux_overlay(&spec, host_for_server);
+    let (result, shutdown, overlay_frontend) = launch_linux_overlay(&spec, host_for_server);
     let hidden = host.hidden().clone();
     let (status, mut refusal) = overlay_result(result, shutdown)?;
     let (code, kind) = match status {
@@ -7255,6 +7264,10 @@ fn launch_overlay(
     trace.overlay_hidden = hidden;
     trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
+    #[cfg(target_os = "linux")]
+    {
+        trace.overlay_frontend = overlay_frontend;
+    }
     if let Some(reason) = refusal {
         trace
             .unsound

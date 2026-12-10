@@ -50,6 +50,10 @@ impl Snapshot {
     }
 
     pub fn changed(&self) -> Vec<String> {
+        #[cfg(feature = "fault-injection")]
+        if std::env::var_os("STOOP_TEST_NO_FILE_COMMAND_CHECK").is_some() {
+            return Vec::new();
+        }
         let mut findings = Vec::new();
         let mut wrote = false;
         for entry in &self.entries {
@@ -298,5 +302,48 @@ mod tests {
         File::create(&path).unwrap().set_len(MAX_FILE_SIZE).unwrap();
         let snapshot = snapshot(path);
         assert!(snapshot.changed().is_empty());
+    }
+
+    #[test]
+    fn file_command_fault_switch_is_feature_gated() {
+        const CHILD: &str = "STOOP_FILE_COMMAND_FAULT_TEST_CHILD";
+        const FAULT: &str = "STOOP_TEST_NO_FILE_COMMAND_CHECK";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = TempDir::new();
+            let path = dir.file();
+            fs::write(&path, b"before").unwrap();
+            let snapshot = snapshot(path.clone());
+            fs::write(path, b"after").unwrap();
+            let findings = snapshot.changed();
+            if cfg!(feature = "fault-injection") && std::env::var_os(FAULT).is_some() {
+                assert!(findings.is_empty(), "{findings:?}");
+            } else {
+                assert_eq!(findings, [WROTE]);
+            }
+            return;
+        }
+
+        for enabled in [false, true] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "gha::file_commands::tests::file_command_fault_switch_is_feature_gated",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1");
+            if enabled {
+                command.env(FAULT, "1");
+            } else {
+                command.env_remove(FAULT);
+            }
+            let output = command.output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "fault={enabled}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
