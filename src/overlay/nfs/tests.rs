@@ -221,6 +221,7 @@ mod create_tests {
 
     struct RpcFixture {
         root: PathBuf,
+        host: Arc<UnixHost>,
         server: Box<dyn Running>,
         socket: TcpStream,
         handle: Vec<u8>,
@@ -244,7 +245,7 @@ mod create_tests {
             assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
 
             let host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
-            let server = NfsServer::start(host, Bind::Loopback { port: None }).unwrap();
+            let server = NfsServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
             let mut socket =
                 TcpStream::connect((Ipv4Addr::LOCALHOST, server.endpoint().port.unwrap())).unwrap();
             socket
@@ -259,6 +260,7 @@ mod create_tests {
             let handle = decoded.opaque(64).unwrap().to_vec();
             Self {
                 root,
+                host,
                 server,
                 socket,
                 handle,
@@ -407,6 +409,7 @@ mod create_tests {
         let path = fixture.root.join("file");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(unchecked_with_mode(&mut fixture, Some(0), false), 0);
+        assert_eq!(fixture.host.prior_bytes_used(), 8);
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o755
@@ -422,6 +425,7 @@ mod create_tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
         assert_eq!(unchecked_with_mode(&mut fixture, None, true), 0);
+        assert_eq!(fixture.host.prior_bytes_used(), 0);
         let metadata = fs::metadata(&path).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
         assert_eq!(metadata.modified().unwrap(), modified);
