@@ -1,10 +1,11 @@
 name: Probe overlay tests (never merge)
 
-# One-off discovery for slice S3-T: which tests fail when STOOP_OBSERVER=overlay.
+# Discovery for slice S3-T on a preview of wave 2: main + wave 1 + the draft gate + #307 + #309 + #292.
+# Which tests fail when STOOP_OBSERVER=overlay, per forced Linux tier.
 # Runs only on its own probe branch. The branch is deleted after the result is read.
 on:
   push:
-    branches: [probe/s3-overlay-tests]
+    branches: [probe/s3-preview-tests]
 
 permissions:
   contents: read
@@ -14,10 +15,11 @@ env:
 
 jobs:
   overlay-tests:
-    name: overlay tests shard ${{ matrix.shard }}
+    name: overlay tests ${{ matrix.tier }} shard ${{ matrix.shard }}
     strategy:
       fail-fast: false
       matrix:
+        tier: [nfs-sudo, fuse-sudo]
         shard: [0, 1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -37,6 +39,7 @@ jobs:
       - name: Run this shard under the overlay
         env:
           STOOP_OBSERVER: overlay
+          STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
           SHARD: ${{ matrix.shard }}
         run: |
           # Actions runs this with `bash -e`. A failing test target must be reported, not abort the loop.
@@ -46,6 +49,9 @@ jobs:
           CARGO="$(rustup which cargo)"
           export CARGO
           mkdir -p "$RUNNER_TEMP/logs"
+          mkdir -p "$RUNNER_TEMP/tier/w" && ( cd "$RUNNER_TEMP/tier/w" && git init -q . && echo x > f \
+            && STOOP_STORE="$RUNNER_TEMP/tier/store" "$GITHUB_WORKSPACE/target/debug/stoop" run --root . --key t -- \
+               sh -c 'awk -v r="$PWD" "\$5==r {print \"TIER MOUNT\", \$(NF-2), \$(NF-1)}" /proc/self/mountinfo; cat f' 2>&1 | head -8 )
           index=0
           while IFS=$'\t' read -r name exe; do
             mine=$(( index % 4 ))
@@ -68,6 +74,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: overlay-test-logs-${{ matrix.shard }}
+          name: overlay-test-logs-${{ matrix.tier }}-${{ matrix.shard }}
           path: ${{ runner.temp }}/logs
           retention-days: 3
