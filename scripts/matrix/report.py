@@ -139,6 +139,9 @@ def render(result):
         for phase in sandbox:
             for row in phase.get("rows", []):
                 def state(item):
+                    if item.get("hang"):
+                        detail = item["hang"]
+                        return f"HANG {detail.get('stage')} after {detail.get('limit_s')}s; {detail.get('capture_dir')}"
                     if item.get("error"):
                         return "not measured: " + item["error"]
                     return (f"proof={bool(item.get('proof'))}; ran={item.get('command_ran')}; "

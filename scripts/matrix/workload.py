@@ -47,7 +47,9 @@ def main():
     print(f"MATRIX_WORKLOAD_START {name}", flush=True)
     if name == "cargo":
         run([program("cargo"), "build", "--release", "--locked", "--offline", "--bin", "stoop"])
-    elif name == "npm":
+    elif name in {"npm", "npm-cache-in-checkout"}:
+        if name == "npm-cache-in-checkout":
+            os.environ["npm_config_cache"] = str(Path(".npm-cache").resolve())
         npm = program("npm")
         run([npm, "--logs-max=0", "ci", "--offline", "--no-audit", "--no-fund"])
         run([npm, "--logs-max=0", "test", "--", "--runInBand"])

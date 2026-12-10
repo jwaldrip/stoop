@@ -104,7 +104,8 @@ def selected_tier(output):
     return None
 
 
-def observed(binary, label, argv, root, env, store, log, mode, tier=None):
+def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=None):
+    run = run or execute
     store.mkdir(parents=True, exist_ok=False)
     key = "matrix"
     run_env = env.copy()
@@ -116,14 +117,16 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None):
         run_env.pop("STOOP_OVERLAY_TIERS", None)
     command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", key,
                "--observer", mode, "--", *argv]
-    first = execute(command, root, run_env, log.with_name(log.name + "-record.log"))
-    proof, path = proof_at(store, key)
+    first = run(command, root, run_env, log.with_name(log.name + "-record.log"))
+    hang = getattr(first, "hang", None)
+    proof, path = (None, None) if hang else proof_at(store, key)
     if path is not None:
         snapshot = log.parent.parent / "proofs" / f"{log.name}.json"
         snapshot.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, snapshot)
         path = snapshot
-    second = execute(command, root, run_env, log.with_name(log.name + "-skip.log"))
+    second = (None, "", 0.0) if hang else run(command, root, run_env, log.with_name(log.name + "-skip.log"))
+    hang = hang or getattr(second, "hang", None)
     reason = [line for line in first[1].splitlines() if "not traced" in line or "not recorded" in line]
     actual_tier = selected_tier(first[1]) if mode == "overlay" else None
     started = (actual_tier is not None and not any("not traced" in line for line in reason)
@@ -133,6 +136,8 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None):
               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
               "skipped": "stoop: skip " in second[1],
               "record_seconds": first[2], "skip_seconds": second[2]}
+    if hang:
+        result["hang"] = hang
     return result, proof, path
 
 

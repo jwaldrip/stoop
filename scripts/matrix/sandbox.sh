@@ -30,8 +30,10 @@ failure() {
 }
 
 in_sandbox() {
-  local phase=$1
-  mkdir -p "$base/$phase/tmp"
+  local phase=$1 watcher status=0
+  mkdir -p "$base/$phase/tmp" "$base/$phase/watch"
+  sudo -n "$python_bin" -B "$script" watch --work "$base/$phase" --runner "$runner" --parent "$$" &
+  watcher=$!
   sudo -n unshare --mount --propagation private -- \
     nsenter --net=/run/netns/ci-sandbox -- \
     setpriv --reuid="$uid" --regid=nogroup --clear-groups \
@@ -40,7 +42,10 @@ in_sandbox() {
       TMPDIR="$base/$phase/tmp" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
       MATRIX_CARGO_TARGET="$CARGO_TARGET_DIR" PYTHONDONTWRITEBYTECODE=1 \
       "$python_bin" "$script" phase --binary "$binary" --seed "$base/seed" \
-      --work "$base/$phase" --runner "$runner" --phase "$phase"
+      --work "$base/$phase" --runner "$runner" --phase "$phase" --watch "$base/$phase/watch" || status=$?
+  : > "$base/$phase/watch/stop"
+  wait "$watcher" || true
+  return "$status"
 }
 
 if ! sudo -n ip netns add ci-sandbox; then

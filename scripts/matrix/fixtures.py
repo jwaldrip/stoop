@@ -85,6 +85,15 @@ def prepare(source, seed, workloads=WORKLOADS):
         run([npm_command, "--logs-max=0", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], npm)
         run([npm_command, "--logs-max=0", "ci", "--no-audit", "--no-fund"], npm)
         shutil.rmtree(npm / "node_modules")
+    if "npm-cache-in-checkout" in workloads:
+        if "npm" not in workloads:
+            raise ValueError("npm-cache-in-checkout needs the npm fixture")
+        cached = seed / "npm-cache-in-checkout"
+        shutil.copytree(seed / "npm", cached)
+        env = os.environ.copy()
+        env["npm_config_cache"] = str(cached / ".npm-cache")
+        run([npm_command, "--logs-max=0", "ci", "--no-audit", "--no-fund"], cached, env)
+        shutil.rmtree(cached / "node_modules")
     if "pytest" in workloads:
         trial_file = source / ".github/pytest-trial/driver.py"
         tree = ast.parse(trial_file.read_text(encoding="utf-8"), filename=str(trial_file))

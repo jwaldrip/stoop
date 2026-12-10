@@ -8,9 +8,16 @@ from pathlib import Path
 import subprocess
 import sys
 
+import hang
 import dominance
 import fixtures
 import linux
+
+EXTRA_WORKLOADS = ("npm-cache-in-checkout",)
+
+
+def workloads():
+    return fixtures.WORKLOADS + EXTRA_WORKLOADS
 
 
 def _write(path, value):
@@ -25,7 +32,7 @@ def userns_restriction():
         return None
 
 
-def phase(binary, seed, work, runner, name):
+def phase(binary, seed, work, runner, name, watch=None):
     evidence = work / "evidence"
     evidence.mkdir(parents=True, exist_ok=False)
     restriction = userns_restriction()
@@ -35,7 +42,34 @@ def phase(binary, seed, work, runner, name):
         results["failures"].append(f"lifted: unprivileged-userns restriction is {restriction!r}, expected 0")
     env = linux.environment(binary)
     env["CARGO_TARGET_DIR"] = os.environ["MATRIX_CARGO_TARGET"]
-    for workload in fixtures.WORKLOADS:
+    executor = watch or linux.execute
+    if watch is not None:
+        control_root = (work / "work" / "hang-control").resolve()
+        control_root.mkdir(parents=True, exist_ok=True)
+        (control_root / "input.txt").write_text("control\n", encoding="utf-8")
+        control = watch([str(binary), "run", "--root", str(control_root), "--store", str(evidence / "stores" / "hang-control"),
+                         "--key", "control", "--observer", "overlay", "--", "sleep", "3600"],
+                        control_root, env, evidence / "logs" / "hang-control", timeout=30)
+        problems = []
+        detail = getattr(control, "hang", None)
+        if detail is None:
+            problems.append("the control command was not held by the limit")
+        else:
+            capture = detail.get("capture", {})
+            capture_dir = evidence / detail["capture_dir"]
+            tree = json.loads((capture_dir / "tree.json").read_text(encoding="utf-8")) if (capture_dir / "tree.json").exists() else []
+            tasks = json.loads((capture_dir / "tasks.json").read_text(encoding="utf-8")) if (capture_dir / "tasks.json").exists() else []
+            if capture.get("status") != "complete":
+                problems.append(f"capture {capture.get('status')}: {capture.get('missing')}")
+            if not any(str(item.get("comm", "")).startswith("stoop") for item in tree):
+                problems.append("no stoop process in the captured tree")
+            if not any(item.get("kind") == "stack" and item.get("exit") == 0 and str(item.get("output", "")).strip() for item in tasks):
+                problems.append("no readable stoop task stack")
+            if detail.get("remaining"):
+                problems.append(f"processes left after kill: {detail['remaining']}")
+        results["hang_control"] = {"hang": detail is not None, "problems": problems}
+        results["failures"].extend(f"hang-control {name}: {problem}" for problem in problems)
+    for workload in workloads():
         root = (work / "work" / workload).resolve()
         row = {"phase": name, "workload": workload}
         results["rows"].append(row)
@@ -44,15 +78,19 @@ def phase(binary, seed, work, runner, name):
             try:
                 fingerprint = fixtures.restore(seed, root, workload)
                 if workload == "cargo":
-                    status, output, _ = linux.execute(["cargo", "clean", "--release", "-p", "stoop"], root, env,
-                                                       evidence / "logs" / f"{workload}-{observer}-clean.log")
-                    if status:
-                        raise RuntimeError(f"cargo clean failed: {output}")
+                    clean = executor(["cargo", "clean", "--release", "-p", "stoop"], root, env,
+                                     evidence / "logs" / f"{workload}-{observer}-clean.log")
+                    if getattr(clean, "hang", None):
+                        row[observer] = {"hang": clean.hang}
+                        results["failures"].append(f"{name} {workload} {observer}: HANG clean; capture {clean.hang['capture_dir']}")
+                        continue
+                    if clean[0]:
+                        raise RuntimeError(f"cargo clean failed: {clean[1]}")
                 store = evidence / "stores" / f"{workload}-{observer}"
                 log = evidence / "logs" / f"{workload}-{observer}"
                 run, proof, path = linux.observed(binary, observer, [sys.executable, ".matrix-workload.py", workload],
                                                    root, env, store, log, observer,
-                                                   "auto" if observer == "overlay" else None)
+                                                   "auto" if observer == "overlay" else None, run=executor)
                 provenance = (proof or {}).get("provenance") or {}
                 tracer = provenance.get("tracer")
                 item = {**run, "fixture_sha256": fingerprint, "tracer": tracer,
@@ -60,6 +98,12 @@ def phase(binary, seed, work, runner, name):
                         "unplannable": (proof or {}).get("unplannable"),
                         "proof": str(path.relative_to(evidence)) if path else None}
                 row[observer] = item
+                if run.get("hang"):
+                    detail = run["hang"]
+                    results["failures"].append(f"{name} {workload} {observer}: HANG {detail['stage']}; capture {detail['capture_dir']}")
+                    if proof is not None:
+                        proofs[observer] = (proof, path, linux.roots_for(root))
+                    continue
                 if run["record_exit"] != 0 or run["skip_exit"] != 0 or not run["command_ran"]:
                     results["failures"].append(f"{name} {workload} {observer}: command failed; see {log.name} logs")
                 if observer == "ptrace":
@@ -97,23 +141,30 @@ def phase(binary, seed, work, runner, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "phase", "merge", "failure"))
+    parser.add_argument("operation", choices=("prepare", "phase", "merge", "failure", "watch"))
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--seed", type=Path)
     parser.add_argument("--work", type=Path, required=True)
     parser.add_argument("--runner", required=True)
     parser.add_argument("--phase", choices=("stock", "lifted"))
     parser.add_argument("--reason")
+    parser.add_argument("--watch", type=Path)
+    parser.add_argument("--parent", type=int)
     args = parser.parse_args()
     try:
         if args.operation == "prepare":
             if args.seed is None:
                 raise ValueError("prepare needs a seed path")
-            fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), args.seed)
+            fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), args.seed, workloads())
         elif args.operation == "phase":
-            if args.binary is None or args.seed is None or args.phase is None:
-                raise ValueError("phase needs binary, seed and phase")
-            phase(args.binary.resolve(), args.seed, args.work, args.runner, args.phase)
+            if args.binary is None or args.seed is None or args.phase is None or args.watch is None:
+                raise ValueError("phase needs binary, seed, phase and host watcher")
+            watch = hang.Watched(args.watch, args.work / "evidence")
+            phase(args.binary.resolve(), args.seed, args.work, args.runner, args.phase, watch)
+        elif args.operation == "watch":
+            if args.parent is None:
+                raise ValueError("watch needs parent pid")
+            hang.serve(args.work, args.parent)
         elif args.operation == "failure":
             if args.phase is None or not args.reason:
                 raise ValueError("failure needs phase and reason")

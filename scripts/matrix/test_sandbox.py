@@ -51,21 +51,21 @@ class SandboxTests(unittest.TestCase):
             binary.write_text(FAKE.format(python=os.sys.executable), encoding="utf-8")
             binary.chmod(0o755)
             env = {"RUNNER_TEMP": str(base), "MATRIX_CARGO_TARGET": str(base / "target"), "FAKE_STOCK": "1"}
-            with patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, env):
+            with patch.object(sandbox, "EXTRA_WORKLOADS", ()), patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, env):
                 stock = sandbox.phase(binary, seed, base / "stock", "ubuntu-24.04", "stock")
                 self.assertEqual(stock["failures"], [])
                 self.assertEqual(stock["apparmor_userns"], "1")
                 self.assertFalse(stock["rows"][0]["overlay"]["proof_recorded"])
                 self.assertTrue(stock["rows"][0]["overlay"]["command_ran"])
                 self.assertIn("sandbox blocked", stock["rows"][0]["overlay"]["reason"][0])
-            with patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0"}):
+            with patch.object(sandbox, "EXTRA_WORKLOADS", ()), patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0"}):
                 lifted = sandbox.phase(binary, seed, base / "lifted", "ubuntu-24.04", "lifted")
                 self.assertEqual(lifted["failures"], [])
                 self.assertEqual(lifted["apparmor_userns"], "0")
                 self.assertEqual(lifted["rows"][0]["overlay"]["tier"], "fuse-userns")
                 self.assertTrue(lifted["rows"][0]["overlay"]["skipped"])
                 self.assertEqual(lifted["dominance"][0]["violations"], [])
-            with patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0", "FAKE_MISS": "1"}):
+            with patch.object(sandbox, "EXTRA_WORKLOADS", ()), patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0", "FAKE_MISS": "1"}):
                 broken = sandbox.phase(binary, seed, base / "broken", "ubuntu-24.04", "lifted")
                 self.assertEqual(broken["dominance"][0]["violations"][0]["kind"], "missing-or-weaker")
             artifacts = base / "artifacts"
@@ -91,7 +91,7 @@ class SandboxTests(unittest.TestCase):
             self.assertTrue(gate.inspect(result)[1])
             self.assertIn("matrix-sandbox-ubuntu-24.04", gate.inspect(result)[1][0])
 
-            with patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0", "FAKE_WRONG_TRACER": "1"}):
+            with patch.object(sandbox, "EXTRA_WORKLOADS", ()), patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0", "FAKE_WRONG_TRACER": "1"}):
                 wrong = sandbox.phase(binary, seed, base / "wrong-tracer", "ubuntu-24.04", "lifted")
                 self.assertTrue(any("expected fuse-userns record" in failure for failure in wrong["failures"]))
                 self.assertEqual(lifted["rows"][0]["overlay"]["tracer"], "overlay-nfs")
