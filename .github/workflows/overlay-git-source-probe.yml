@@ -86,13 +86,25 @@ jobs:
       - name: Run casewise and descriptor probes
         shell: bash
         run: |
+          set +e
           set -uo pipefail
+          failed=0
           for test in \
             changes_to_git_sources_drop_every_blob_id_in_the_run \
             a_hard_link_to_the_worktree_attributes_file_drops_blob_ids \
             a_link_made_from_a_descriptor_for_the_worktree_attributes_drops_blob_ids \
             inherited_descriptors_follow_the_watched_file_rule; do
             echo "=== tier=$STOOP_OVERLAY_TIERS test=$test ==="
-            cargo test --locked --test record_e2e "$test" -- --exact --nocapture
-            echo "RESULT test=$test exit=$?"
+            log="$RUNNER_TEMP/$test.log"
+            cargo test --locked --test record_e2e "$test" -- --exact --nocapture >"$log" 2>&1
+            status=$?
+            cat "$log"
+            echo "RESULT test=$test exit=$status"
+            [ "$status" -eq 0 ] || failed=1
+            summary=$(grep -E '^CASE |^INHERITED |panicked at|test result:|error:' "$log")
+            summary="${summary//'%'/'%25'}"
+            summary="${summary//$'\n'/'%0A'}"
+            summary="${summary//$'\r'/'%0D'}"
+            printf '::notice title=%s::%s\n' "$test" "$summary"
           done
+          exit "$failed"
