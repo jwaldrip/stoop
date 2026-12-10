@@ -64,15 +64,7 @@ Failed recording runs normally retain prior proofs. A failed forced run with a m
 
 ## Upgrading to the overlay
 
-Only files Git tracks count from this release on. In v0.7.0 a file the command opened counted whether Git tracked it or not, so a step that reads only installed dependencies or build output is no longer run again when those change. Add `--probe` for the lockfile or the output that step depends on, for example `--probe 'git hash-object package-lock.json'`.
-
-A step that reads `.git` used to be refused a proof, so it ran every time. It is now recorded and skipped, so add a `--probe` such as `--probe 'git rev-parse HEAD'` when its result depends on history. A step that depends on the network used to be refused a proof unless `--allow-network` was given. It is now recorded and skipped unless a `--probe` names the external state. `--allow-network` is accepted and has no effect.
-
-This release also removes ptrace and DTrace tracing. Existing proofs go cold; the next eligible passing run records them again.
-
-On `ubuntu-slim`, the overlay cannot start, so commands run without proofs even where the earlier tracer could skip them. To go back, pin both the binary and the Action to the previous release.
-
-Runtime shims are removed. Setting `STOOP_SHIMS` prints a removal notice, and `stoop prune --shims` exits 2 with a removal message. `STOOP_MACOS_TRACE` and the Action's `dtrace` input are ignored with a notice.
+This release changes which inputs count and when a command can skip. Read the [upgrade note](https://stoop.build/docs/blind-spots.html#upgrading) before updating.
 
 ## One step in GitHub Actions
 
