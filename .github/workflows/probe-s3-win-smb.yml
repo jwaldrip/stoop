@@ -20,7 +20,7 @@ jobs:
       - name: Checkout fix
         uses: actions/checkout@v4
         with:
-          ref: db35b2955a9a71682d61865692b4957fce582297
+          ref: 0e28ebceca7deb1526286a6a46b15adfa43a883c
           path: fix
       - name: Checkout timing control
         if: matrix.case == 'ordinary'
@@ -155,7 +155,7 @@ jobs:
               if (-not $r.Ok) { throw 'Final launch failed with twenty stale sessions' }
             } finally { foreach ($holder in $holders) { try { $holder.Dispose() } catch { Write-Host "holder close: $_" } } }
           } elseif ($env:PROOF_CASE -eq 'own-child') {
-            for ($i = 1; $i -le 20; $i++) {
+            for ($i = 1; $i -le 40; $i++) {
               $pidFile = Join-Path $base "child-$i"
               $child = '[IO.File]::WriteAllText($env:PROBE_CHILD_PID, $PID); Start-Sleep -Seconds 120'
               $childEncoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
@@ -173,10 +173,11 @@ jobs:
               $childPid = [int][IO.File]::ReadAllText($pidFile)
               $alive = $null -ne (Get-Process -Id $childPid -ErrorAction SilentlyContinue)
               $ok = $p.ExitCode -eq 0 -and $output -match 'MAPPED_CWD=[A-Z]:\\' -and $errors -match 'stoop: recorded' -and -not $alive
+              $errors -split "`n" | Where-Object { $_ -match 'job processes stopped in|WNetCancelConnection clean' } | ForEach-Object { Write-Host "OWN_CHILD_TRACE round=$i $_" }
               Write-Host "OWN_CHILD round=$i alive=$alive ok=$ok"
               if (-not $ok) { throw "OWN_CHILD_FAILED round=$i out=$output err=$errors" }
             }
-            Write-Host 'OWN_CHILD_SUMMARY dead_and_recorded=20 total=20'
+            Write-Host 'OWN_CHILD_SUMMARY dead_and_recorded=40 total=40'
           }
       - name: Report SMB diagnostics
         if: always()
