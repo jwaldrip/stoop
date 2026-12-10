@@ -294,20 +294,15 @@ impl VirtualTree<'_> {
                 }
                 let mut hash = blake3::Hasher::new();
                 for name in names {
-                    if let Some(ignore) = &self.ignore {
-                        let text = std::str::from_utf8(&name)
-                            .map_err(|_| format!("{p} contains a non-UTF-8 entry"))?;
-                        let key = if p == "." {
-                            text.to_owned()
-                        } else {
-                            format!("{p}/{text}")
-                        };
-                        if ignore.is_ignored(&key) {
-                            continue;
-                        }
-                    }
                     let mut child = prefix.clone();
                     child.extend_from_slice(&name);
+                    if self
+                        .ignore
+                        .as_ref()
+                        .is_some_and(|ignore| ignore.is_ignored_bytes(&child))
+                    {
+                        continue;
+                    }
                     let present = match std::str::from_utf8(&child) {
                         Ok(child) => !matches!(self.state(child)?, State::Absent),
                         Err(_) => !self.erased_at(p),
@@ -2838,6 +2833,38 @@ mod tests {
         f.install(vec![proof(vec![input("dir", &id)])]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_tracked_names_obey_ignore_rules_in_planned_listings() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut f = Fixture::new();
+        let dir = f.root.join("dir");
+        let keep = std::ffi::OsStr::from_bytes(b"keep\xff.txt");
+        let excluded = std::ffi::OsStr::from_bytes(b"drop\xff.log");
+        fs::write(dir.join(keep), b"kept").unwrap();
+        fs::write(dir.join(excluded), b"ignored").unwrap();
+        fs::write(f.root.join(".stoopignore"), "*.log\n").unwrap();
+        commit_paths(&mut f, &["dir", ".stoopignore"]);
+        let rules = crate::ignore::Ignore::from_text(Some("*.log\n"), &[], &[]);
+        let mut expected_names = vec![b"a".to_vec(), b"keep\xff.txt".to_vec()];
+        let id = format!(
+            "dl:{}",
+            crate::input::list_hash_of_names(&mut expected_names)
+        );
+        let mut saved = proof(vec![input("dir", &id)]);
+        saved.ignore = Some(rules.patterns());
+        f.install(vec![saved]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(
+            dir.join(std::ffi::OsStr::from_bytes(b"new\xff.txt")),
+            b"new",
+        )
+        .unwrap();
+        commit_paths(&mut f, &["dir"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
     #[test]
     fn listing_that_names_an_untracked_file_is_refused() {
         let mut f = Fixture::new();
