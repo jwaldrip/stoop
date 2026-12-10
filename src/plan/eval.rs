@@ -1663,7 +1663,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_does_not_require_hook_floors() {
+    fn overlay_cools_unknown_or_legacy_hook_floors() {
         for field in ["names", "enumeration", "legacy"] {
             let mut f = Fixture::new();
             let mut p = overlay_proof(vec![]);
@@ -1677,7 +1677,11 @@ mod tests {
                 _ => unreachable!(),
             }
             replace_first(&mut f, p);
-            assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved, "{field}");
+            assert_eq!(
+                f.decide(BTreeMap::new()).code,
+                Code::ProofMissing,
+                "{field}"
+            );
         }
     }
 
@@ -3199,7 +3203,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_refuses_hook_observations_without_recorded_values() {
+    fn planner_discards_legacy_hook_observations_before_evaluation() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
         p.env_relevance = Some(crate::env_relevance::EnvRelevance {
@@ -3216,7 +3220,7 @@ mod tests {
             BTreeMap::from([("GITHUB_HEAD_REF".into(), "feature".into())]),
         ] {
             let decision = f.decide(vars);
-            assert_eq!(decision.code, Code::Unplannable);
+            assert_eq!(decision.code, Code::ProofMissing);
             assert!(!decision.skip);
         }
     }
