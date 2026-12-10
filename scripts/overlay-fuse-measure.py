@@ -2,6 +2,7 @@
 """Collect non-gating overlay timings in a private runner-temp fixture."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,19 @@ import tempfile
 import time
 
 
-TIERS = ("native", "fuse-userns", "fuse-sudo", "nfs-sudo", "fuse-host")
+FUSE_TIERS = ("fuse-userns", "fuse-sudo", "fuse-host")
+CASES = [
+    ("native", "native", "native-direct", None),
+    ("nfs-sudo-standard-release", "nfs-sudo", "standard-release", None),
+] + [
+    (f"{tier}-{profile}-{mode}", tier, profile, mode)
+    for tier in FUSE_TIERS
+    for profile, mode in (
+        ("standard-release", "cached"),
+        ("instrumented-release", "cached"),
+        ("instrumented-release", "zero"),
+    )
+]
 WORKLOADS = ("walk", "jest")
 PAYLOAD = b"abcdefgh"
 
@@ -140,7 +153,7 @@ def clean_environment(scratch):
 def note_unavailable(row, reason, log):
     row.update(status="unavailable", error=reason)
     log.write_text(reason + "\n", encoding="utf-8")
-    print(f"{row['tier_requested']}/{row['workload']}/{row['invocation']}: {reason}", flush=True)
+    print(f"{row['case_id']}/{row['workload']}/{row['invocation']}: {reason}", flush=True)
 
 
 def make_walk(root):
@@ -251,6 +264,20 @@ def classify(row, text, process, first):
             reasons.append("first invocation did not record a proof")
     elif not marker_ok:
         reasons.append("workload result is missing")
+    if row["requested_validity"] is not None:
+        modes = set(re.findall(r"^stoop: fuse validity=(cached|zero)$", text, re.MULTILINE))
+        if len(modes) > 1:
+            reasons.append("multiple FUSE validity modes reported")
+        elif modes:
+            row.update(actual_validity=next(iter(modes)), actual_validity_source="log")
+        elif (row["state"] == "skip" and first and first["status"] == "ok"
+              and first["actual_validity"] == row["requested_validity"]):
+            # A skip uses the separately keyed proof from the verified first run.
+            row.update(actual_validity=first["actual_validity"],
+                       actual_validity_source="preceding_record")
+        if row["actual_validity"] != row["requested_validity"]:
+            reasons.append(f"requested validity {row['requested_validity']}; "
+                           f"observed {row['actual_validity'] or 'no validity marker'}")
     row["expected_state"] = "native" if tier == "native" else ("record" if invocation == 1 else "skip")
     row["expected_state_matched"] = row["state"] == row["expected_state"]
     if reasons:
@@ -329,6 +356,8 @@ def cleanup(scratch, env, log):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stoop", help="path to the release musl stoop binary")
+    parser.add_argument("--instrumented-stoop", required=True,
+                        help="optimized musl release binary built with fault-injection and debug assertions")
     parser.add_argument("--output-dir", required=True, help="new directory under RUNNER_TEMP or the system temp directory")
     parser.add_argument("--timeout", type=int, default=1800, help="per-command safety timeout in seconds")
     args = parser.parse_args()
@@ -343,13 +372,17 @@ def main():
     logs.mkdir()
     scratch = Path(tempfile.mkdtemp(prefix="stoop-overlay-measure-", dir=temp_root)).resolve()
     results_file = output / "results.json"
-    rows = [{"tier_requested": tier, "workload": workload, "invocation": invocation,
-             "status": "pending", "state": "unknown", "actual_tier": None,
-             "actual_tier_source": None, "exit_code": None, "elapsed_seconds": None,
-             "log": f"logs/{tier}-{workload}-{invocation}.log", "error": None}
-            for tier in TIERS for workload in WORKLOADS for invocation in (1, 2)]
+    rows = [{"case_id": case_id, "tier_requested": tier, "build_profile": profile,
+             "requested_validity": mode, "actual_validity": None, "actual_validity_source": None,
+             "workload": workload, "invocation": invocation, "status": "pending",
+             "state": "unknown", "actual_tier": None, "actual_tier_source": None,
+             "exit_code": None, "elapsed_seconds": None,
+             "log": f"logs/{case_id}-{workload}-{invocation}.log", "error": None}
+            for case_id, tier, profile, mode in CASES
+            for workload in WORKLOADS for invocation in (1, 2)]
     results = {"architecture": platform.machine(), "system": platform.system(),
-               "stoop_binary": str(Path(args.stoop).absolute()), "timeout_seconds": args.timeout,
+               "timeout_seconds": args.timeout,
+               "build_labels_source": "caller-supplied paths; optimization, libc and assertion settings are not inspected",
                "fuse_conf": {}, "setup": {}, "runs": rows, "cleanup_error": None}
 
     def save():
@@ -386,18 +419,41 @@ def main():
             warm_log.write_text(jest_error + "\n", encoding="utf-8")
         results["setup"]["jest_cache"] = {"status": "ok" if jest_error is None else "unavailable",
                                           "error": jest_error, "log": "logs/npm-warm.log"}
-        binary = Path(args.stoop).resolve()
-        binary_error = None if binary.is_file() and os.access(binary, os.X_OK) else f"stoop binary is not executable: {binary}"
-        results["setup"]["stoop"] = {"path": str(binary), "error": binary_error}
+        binaries = {}
+        for profile, supplied in (("standard-release", args.stoop),
+                                  ("instrumented-release", args.instrumented_stoop)):
+            path = Path(supplied).resolve()
+            entry = {"path": str(path), "sha256": None, "error": None,
+                     "supplied_profile": ("release musl" if profile == "standard-release" else
+                                          "optimized release musl, fault-injection, debug assertions")}
+            if not path.is_file() or not os.access(path, os.X_OK):
+                entry["error"] = f"stoop binary is not executable: {path}"
+            else:
+                try:
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    entry["sha256"] = digest.hexdigest()
+                except OSError as error:
+                    entry["error"] = f"cannot read stoop binary {path}: {error}"
+            binaries[profile] = entry
+        if (binaries["standard-release"]["sha256"] is not None
+                and binaries["standard-release"]["sha256"] == binaries["instrumented-release"]["sha256"]):
+            for entry in binaries.values():
+                entry["error"] = "standard and instrumented binaries have identical content"
+        results["setup"]["stoop_binaries"] = binaries
         save()
-        for tier in TIERS:
+        for case_id, tier, profile, mode in CASES:
+            binary = None if tier == "native" else Path(binaries[profile]["path"])
+            binary_error = None if tier == "native" else binaries[profile]["error"]
             for workload in WORKLOADS:
-                pair = [row for row in rows if row["tier_requested"] == tier and row["workload"] == workload]
-                fixture = scratch / tier / workload
-                store = scratch / "stores" / tier / workload
-                cache = scratch / "tier-caches" / tier
+                pair = [row for row in rows if row["case_id"] == case_id and row["workload"] == workload]
+                fixture = scratch / case_id / workload
+                store = scratch / "stores" / case_id / workload
+                cache = scratch / "tier-caches" / case_id
                 error = jest_error if workload == "jest" else None
-                if tier != "native" and binary_error:
+                if binary_error:
                     error = binary_error
                 if tier != "native" and sys.platform != "linux":
                     error = "overlay tiers require Linux"
@@ -414,6 +470,8 @@ def main():
                     run_env["npm_config_cache"] = str(cache)
                 if tier != "native":
                     run_env["STOOP_OVERLAY_TIERS"] = tier
+                if mode == "zero":
+                    run_env["STOOP_FUSE_ZERO_CACHE"] = "1"
                 workload_command = [sys.executable, "-u", str(worker), workload]
                 if workload == "jest":
                     workload_command.append(npm or "npm")
@@ -427,7 +485,7 @@ def main():
                         note_unavailable(row, error, log)
                     else:
                         process = run_to_log(command, cwd=fixture, env=run_env, log=log, timeout=args.timeout)
-                        show_log(f"{tier}/{workload}/{row['invocation']}", log, process)
+                        show_log(f"{case_id}/{workload}/{row['invocation']}", log, process)
                         classify(row, log.read_text(encoding="utf-8", errors="replace"), process,
                                  pair[0] if row["invocation"] == 2 else None)
                     print("RESULT " + json.dumps(row, sort_keys=True), flush=True)
