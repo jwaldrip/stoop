@@ -35,6 +35,19 @@ run skip-after-rerun "skip ci"
 printf 'unused-version-two-is-longer\n' > "$W/unused"; sleep 2
 run unread-change-still-skips "skip ci"
 
+# A copy keeps the proof, while changing an observed tool root invalidates it.
+if cp -a "$W" "$T/moved"; then
+  W="$T/moved"
+  run copied-checkout "skip ci"
+  mkdir -p "$T/alternate-tool/bin"
+  PATH="$T/alternate-tool/bin:$PATH" RUNNER_TOOL_CACHE="$T/alternate-tool" \
+    run changed-tool-root "view changed"
+  run restored-tool-root "skip ci"
+else
+  echo "FAIL could not copy checkout"
+  fail=1
+fi
+
 # SIGKILL of the stoop process while a command runs under the overlay.
 TAG="61.$$"
 (cd "$W" && exec "$BIN" run --root "$W" --observer overlay --key kill -- /bin/sleep "$TAG") > "$T/kill.out" 2>&1 &

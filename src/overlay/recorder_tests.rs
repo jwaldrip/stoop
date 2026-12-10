@@ -1,0 +1,292 @@
+use super::Recorder;
+use crate::ignore::Ignore;
+use crate::overlay::{Host, Node};
+use crate::trace::identity::{self, ReadHash, Seen};
+use crate::trace::Trace;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(unix)]
+use crate::overlay::host_unix::UnixHost as TestHost;
+#[cfg(windows)]
+use crate::overlay::host_windows::WindowsHost as TestHost;
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "stoop-recorder-parity-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&path).unwrap();
+        Self(std::fs::canonicalize(path).unwrap())
+    }
+
+    fn host(&self) -> TestHost {
+        TestHost::new(std::slice::from_ref(&self.0), []).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Read,
+    Write(u8),
+    Stat,
+}
+
+fn record_sequence(actions: &[Action]) -> (Fixture, Trace, String) {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("counter");
+    std::fs::write(&path, b"0").unwrap();
+    let prior = crate::input::identify(&path, true, false).unwrap();
+    let host = fixture.host();
+    let (file, _) = host.lookup(host.root(0), OsStr::new("counter")).unwrap();
+    let mut expected = b'0';
+    for action in actions {
+        match *action {
+            Action::Read => {
+                let mut bytes = [0];
+                let (count, _) = host.read(file, 0, &mut bytes).unwrap();
+                assert_eq!((count, bytes), (1, [expected]));
+            }
+            Action::Write(byte) => {
+                host.write(file, 0, &[byte]).unwrap();
+                expected = byte;
+            }
+            Action::Stat => {
+                host.getattr(file).unwrap();
+            }
+        }
+    }
+    assert_eq!(std::fs::read(path).unwrap(), [expected]);
+    let trace = host.finish();
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    assert_eq!(trace.priors.get("counter"), Some(&prior));
+    (fixture, trace, prior)
+}
+
+fn assemble(fixture: &Fixture, trace: &Trace) -> crate::run::Assembled {
+    crate::run::assemble(&fixture.0, &fixture.0, trace, &Ignore::new(&[], None, &[])).unwrap()
+}
+
+#[test]
+fn read_then_different_write_binds_prior_as_input() {
+    let (fixture, trace, prior) = record_sequence(&[Action::Read, Action::Write(b'1')]);
+    assert!(trace.bound_priors.contains("counter"));
+    let proof = assemble(&fixture, &trace);
+    assert!(proof
+        .inputs
+        .iter()
+        .any(|input| input.path == "counter" && input.id == prior));
+    assert!(proof
+        .outputs
+        .iter()
+        .any(|output| output.path == "counter" && output.id != prior));
+}
+
+#[test]
+fn read_then_identical_write_keeps_output_without_prior_input() {
+    let (fixture, trace, prior) = record_sequence(&[Action::Read, Action::Write(b'0')]);
+    assert!(trace.bound_priors.contains("counter"));
+    let proof = assemble(&fixture, &trace);
+    assert!(!proof.inputs.iter().any(|input| input.path == "counter"));
+    assert!(proof
+        .outputs
+        .iter()
+        .any(|output| output.path == "counter" && output.id == prior));
+}
+
+#[test]
+fn write_without_read_does_not_bind_prior() {
+    let (fixture, trace, _) = record_sequence(&[Action::Write(b'1')]);
+    assert!(!trace.bound_priors.contains("counter"));
+    assert!(!assemble(&fixture, &trace)
+        .inputs
+        .iter()
+        .any(|input| input.path == "counter"));
+}
+
+#[test]
+fn read_after_first_write_never_binds_a_later_write() {
+    let (fixture, trace, _) =
+        record_sequence(&[Action::Write(b'1'), Action::Read, Action::Write(b'2')]);
+    assert!(trace.touched[&fixture.0.join("counter")].content);
+    assert!(!trace.bound_priors.contains("counter"));
+    assert!(!assemble(&fixture, &trace)
+        .inputs
+        .iter()
+        .any(|input| input.path == "counter"));
+}
+
+#[test]
+fn stat_then_write_does_not_bind_prior() {
+    let (fixture, trace, _) = record_sequence(&[Action::Stat, Action::Write(b'1')]);
+    assert!(!trace.touched[&fixture.0.join("counter")].content);
+    assert!(!trace.bound_priors.contains("counter"));
+    assert!(!assemble(&fixture, &trace)
+        .inputs
+        .iter()
+        .any(|input| input.path == "counter"));
+}
+
+#[test]
+fn no_prior_or_outside_root_cannot_bind() {
+    let fixture = Fixture::new();
+    let inside = fixture.0.join("inside");
+    let outside = fixture.0.parent().unwrap().join("outside");
+    let recorder = Recorder::new(fixture.0.clone());
+    recorder.touch(&inside, Seen::Absent, true);
+    recorder.change(&inside, None, None, None, false);
+    recorder.change(&inside, Some("a".into()), None, None, false);
+    recorder.touch(&outside, Seen::Absent, true);
+    recorder.change(&outside, Some("a".into()), None, None, false);
+    let trace = recorder.finish();
+    assert!(trace.bound_priors.is_empty());
+    assert!(!trace.priors.contains_key("outside"));
+}
+
+fn fault_switch_case(test_name: &str, should_bind: bool) {
+    const CHILD: &str = "STOOP_TEST_BOUND_PRIORS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let (fixture, trace, prior) = record_sequence(&[Action::Read, Action::Write(b'1')]);
+        assert_eq!(trace.bound_priors.contains("counter"), should_bind);
+        let proof = assemble(&fixture, &trace);
+        assert_eq!(
+            proof
+                .inputs
+                .iter()
+                .any(|input| input.path == "counter" && input.id == prior),
+            should_bind
+        );
+        return;
+    }
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name])
+        .env(CHILD, "1")
+        .env("STOOP_TEST_NO_BOUND_PRIORS", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.success() && stdout.contains("1 passed"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn fault_injection_disables_bound_priors() {
+    fault_switch_case(
+        "overlay::recorder::recorder_tests::fault_injection_disables_bound_priors",
+        false,
+    );
+}
+
+#[cfg(not(feature = "fault-injection"))]
+#[test]
+fn fault_switch_is_inert_without_feature() {
+    fault_switch_case(
+        "overlay::recorder::recorder_tests::fault_switch_is_inert_without_feature",
+        true,
+    );
+}
+
+fn populate_environment_fixture(root: &Path) {
+    std::fs::create_dir(root.join("env")).unwrap();
+    std::fs::create_dir(root.join("bin")).unwrap();
+    std::fs::create_dir(root.join("other")).unwrap();
+    for name in [
+        "bin/env",
+        "bin/printenv",
+        "bin/EnV.ExE",
+        "bin/PrInTeNv.ExE",
+        "other/env",
+    ] {
+        std::fs::write(root.join(name), b"program").unwrap();
+    }
+}
+
+fn environment_cases() -> Vec<(&'static str, bool)> {
+    vec![
+        ("env", false),
+        ("bin/env", true),
+        ("bin/printenv", true),
+        ("bin/EnV.ExE", cfg!(windows)),
+        ("bin/PrInTeNv.ExE", cfg!(windows)),
+        ("other/env", false),
+    ]
+}
+
+#[test]
+fn injected_path_directories_match_canonical_program_parents() {
+    let fixture = Fixture::new();
+    populate_environment_fixture(&fixture.0);
+    for (name, expected) in environment_cases() {
+        let recorder = Recorder::with_path_dirs(
+            fixture.0.clone(),
+            [fixture.0.clone(), fixture.0.join("bin/.")],
+        );
+        let path = fixture.0.join(name);
+        let metadata = std::fs::metadata(&path).unwrap();
+        let seen = if metadata.is_dir() {
+            Seen::Dir(identity::dir_stat(&metadata))
+        } else {
+            Seen::File(identity::file_stat(&metadata), ReadHash::NotNeeded)
+        };
+        recorder.touch(&path, seen, false);
+        assert_eq!(recorder.finish().reads_full_environment, expected, "{name}");
+    }
+}
+
+fn lookup_path(host: &TestHost, name: &str) -> Node {
+    let mut node = host.root(0);
+    for part in Path::new(name).components() {
+        node = host.lookup(node, part.as_os_str()).unwrap().0;
+    }
+    node
+}
+
+#[test]
+fn host_uses_captured_path_for_environment_detection() {
+    const CHILD: &str = "STOOP_TEST_ENV_PATH_DIR";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        for (name, expected) in environment_cases() {
+            let host = TestHost::new(std::slice::from_ref(&root), []).unwrap();
+            lookup_path(&host, name);
+            assert_eq!(host.finish().reads_full_environment, expected, "{name}");
+        }
+        return;
+    }
+    let fixture = Fixture::new();
+    populate_environment_fixture(&fixture.0);
+    let path = std::env::join_paths([fixture.0.clone(), fixture.0.join("bin/.")]).unwrap();
+    let result = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "overlay::recorder::recorder_tests::host_uses_captured_path_for_environment_detection",
+        ])
+        .env(CHILD, &fixture.0)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.success() && stdout.contains("1 passed"),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+}

@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -122,6 +123,9 @@ jobs:
         run: |
           cargo test --features fault-injection --test ledger_e2e panic_
           cargo test --features fault-injection --test ledger_e2e oidc_marker_failure_refuses_the_command
+      - name: Test recorder fault switches
+        # stoop: unwrapped, these tests exercise the embedded observer's recorder.
+        run: cargo test --locked --features fault-injection --bin stoop overlay::recorder
       - name: Refuse fault injection in release builds
         run: |
           if cargo check --release --features fault-injection --bin stoop > "$RUNNER_TEMP/fault-release.log" 2>&1; then
@@ -165,6 +169,7 @@ jobs:
       - run: cargo test
 
   macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: build and unit tests (macOS, untraced)
     runs-on: macos-latest
     steps:
@@ -177,6 +182,7 @@ jobs:
       - run: cargo test
 
   macos-dtrace:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: DTrace tracing (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30

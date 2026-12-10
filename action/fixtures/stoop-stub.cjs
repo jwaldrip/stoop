@@ -2,6 +2,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const args = process.argv.slice(2);
 if (process.env.STUB_LOG) fs.appendFileSync(process.env.STUB_LOG, JSON.stringify(args) + '\n');
+if (process.env.STUB_ENV_LOG) {
+  const credentials = ['ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_RUNTIME_TOKEN']
+    .filter((name) => process.env[name] !== undefined);
+  fs.appendFileSync(process.env.STUB_ENV_LOG, JSON.stringify({args, credentials}) + '\n');
+}
 if (args[0] === '--version') {
   if (process.env.STUB_VERSION_FAIL) process.exit(3);
   console.log(process.env.STUB_VERSION || 'stoop 0.4.0-test');

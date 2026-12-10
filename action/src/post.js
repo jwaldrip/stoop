@@ -5,6 +5,7 @@ import {cacheBackend} from './lib/cache-backend.js';
 import {exitAfterDrain} from './lib/exit.js';
 import {validScope} from './lib/key.js';
 import {describe, echo, safe, warn} from './lib/log.js';
+import {childEnv} from './lib/child-env.js';
 import {runBinary} from './lib/install.js';
 import {loadState} from './lib/state.js';
 import {cachePaths, canWriteCache, clearStore, exceedsStoreSize, fingerprint, validateCacheMetrics} from './lib/store.js';
@@ -37,10 +38,13 @@ async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
   }
 }
 
-/** Runs a stoop command and echoes its output. */
-async function run(file, args, env) {
+/**
+ * Runs a stoop command and echoes its output. The child gets no runner credentials unless the
+ * caller passes `oidc: true` for the one command that mints a token.
+ */
+async function run(file, args, env, {oidc = false} = {}) {
   try {
-    const result = await runBinary(file, args, {env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024});
+    const result = await runBinary(file, args, {env: childEnv(env, {oidc}), timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024});
     echo(result);
     return result.stdout;
   } catch (error) {
@@ -103,7 +107,7 @@ async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
   if (!oversized) {
     await rm(path.join(state.store, 'attest-v1.json'), {force: true});
     if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
-      await attempt(coreApi, 'attest', () => run(state.file, ['store', 'attest', '--scope', state.scope], env));
+      await attempt(coreApi, 'attest', () => run(state.file, ['store', 'attest', '--scope', state.scope], env, {oidc: true}));
     }
     await resetIfOversized();
   }
