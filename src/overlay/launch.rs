@@ -24,11 +24,19 @@ pub(crate) fn unix_socket_path_limit() -> usize {
 pub(crate) fn socket_directory(
     temp: Option<&std::path::Path>,
     name: &str,
-    _socket: &str,
-    _limit: usize,
+    socket: &str,
+    limit: usize,
 ) -> PathBuf {
-    temp.unwrap_or_else(|| std::path::Path::new("/tmp"))
-        .join(name)
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = temp
+        .unwrap_or_else(|| std::path::Path::new("/tmp"))
+        .join(name);
+    if directory.as_os_str().as_bytes().len() + 1 + socket.len() <= limit {
+        directory
+    } else {
+        std::path::Path::new("/tmp").join(name)
+    }
 }
 
 /// One mounted export. The index is the export number passed to `Host::root`.
