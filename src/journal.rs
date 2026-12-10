@@ -1762,6 +1762,44 @@ mod security_tests {
     }
 
     #[test]
+    fn unproven_steps_block_publication_or_record_failure() {
+        for (name, status, how) in [
+            ("untraced", 0, How::Untraced),
+            ("unrecorded", 0, How::Unrecorded("no proof".into())),
+            ("failed untraced", 7, How::Untraced),
+        ] {
+            let fixture = Fixture::new();
+            let _guard = fixture.state.lock().unwrap();
+            let mut journal = fixture.journal();
+            journal.before("step-key").unwrap();
+            let outcome = Outcome {
+                status,
+                key: "step-key".into(),
+                measure: Default::default(),
+                report: Default::default(),
+                how,
+            };
+            journal
+                .after(
+                    &outcome,
+                    &JobStore::new(fixture.temp.join("jobs")),
+                    &Store::new(fixture.temp.join("proofs")),
+                    None,
+                )
+                .unwrap();
+            let saved = Journal::reload_in(&fixture.state).unwrap().unwrap();
+            assert!(saved.record.steps.is_empty(), "{name}: recorded a step");
+            if status == 0 {
+                assert!(!saved.eligible(), "{name}: journal was not blocked");
+                assert_ne!(saved.record.status, Some(RecordStatus::Passed));
+            } else {
+                assert_eq!(saved.record.status, Some(RecordStatus::Failed), "{name}");
+                assert_eq!(saved.record.failed.as_deref(), Some("step-key"), "{name}");
+            }
+        }
+    }
+
+    #[test]
     fn a_failed_step_cannot_be_replaced_by_a_later_success() {
         let fixture = Fixture::new();
         let _guard = fixture.state.lock().unwrap();

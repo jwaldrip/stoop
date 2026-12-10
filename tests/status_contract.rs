@@ -177,12 +177,21 @@ fn expanded_and_ambiguous_hook_shapes_report_launch() {
 #[test]
 fn stopped_after_launch_keeps_launch_record() {
     let dir = temp_dir("status-killed");
-    let mut child = with_status(&dir, &[], "touch ran; exec sleep 30")
-        .process_group(0)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut command = with_status(&dir, &[], "touch ran; exec sleep 30");
+    command.process_group(0).stdout(Stdio::null());
+    #[cfg(target_os = "macos")]
+    let guard_log = temp_dir("status-killed-guard").join("stderr");
+    #[cfg(target_os = "macos")]
+    if support::observer() == support::Observer::Overlay {
+        command
+            .env("STOOP_DEBUG", "1")
+            .stderr(File::create(&guard_log).unwrap());
+    } else {
+        command.stderr(Stdio::null());
+    }
+    #[cfg(not(target_os = "macos"))]
+    command.stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !dir.join("ran").exists() {
         assert!(Instant::now() < deadline, "command did not start");
@@ -193,6 +202,62 @@ fn stopped_after_launch_keeps_launch_record() {
         0
     );
     child.wait().unwrap();
+    #[cfg(target_os = "macos")]
+    let lines = if support::observer() == support::Observer::Overlay {
+        use std::io::Write;
+        use std::os::unix::fs::MetadataExt;
+        let started = Instant::now();
+        let content = loop {
+            match fs::read_to_string(dir.join("status")) {
+                Ok(content) => break content,
+                Err(_) if started.elapsed() < Duration::from_secs(10) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => {
+                    let guard = fs::read_to_string(&guard_log).unwrap_or_default();
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "killed-run window: {} ms",
+                        started.elapsed().as_millis()
+                    );
+                    let _ = writeln!(std::io::stderr(), "guard stderr:\n{guard}");
+                    panic!("status remained unreadable: {error}");
+                }
+            }
+        };
+        let elapsed = started.elapsed();
+        let guard = loop {
+            let guard = fs::read_to_string(&guard_log).unwrap_or_default();
+            if guard.contains("stoop: overlay unmounted in ")
+                || started.elapsed() >= Duration::from_secs(10)
+            {
+                break guard;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "killed-run window: {} ms",
+            elapsed.as_millis()
+        );
+        let _ = writeln!(std::io::stderr(), "guard stderr:\n{guard}");
+        assert!(
+            guard.contains("stoop: overlay unmounted in "),
+            "guard did not report unmount timing"
+        );
+        assert_eq!(
+            fs::metadata(&dir).unwrap().dev(),
+            fs::metadata(dir.parent().unwrap()).unwrap().dev(),
+            "checkout is still a mount point"
+        );
+        content
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<serde_json::Value>>()
+    } else {
+        records(&dir)
+    };
+    #[cfg(not(target_os = "macos"))]
     let lines = records(&dir);
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0]["event"], "launched");

@@ -108,7 +108,7 @@ pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
         if mode == Mode::Off {
             return;
         }
-        if !crate::trace::supported() || crate::run::env_switch("STOOP_OFF", true) {
+        if !crate::overlay::available() || crate::run::env_switch("STOOP_OFF", true) {
             return;
         }
         let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;

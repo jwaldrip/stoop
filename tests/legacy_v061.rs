@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::ClearStoopEnv;
 
 use std::fs;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::process::Output;
 fn run(binary: &Path, root: &Path, store: &Path, mark: &Path) -> Output {
     let output = support::command(binary)
         .current_dir(root)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", root)
         .env("STOOP_STORE", store)

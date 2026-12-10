@@ -65,7 +65,9 @@ impl Drop for SignalGuard {
     }
 }
 
-use super::launch::{LaunchError, LaunchSpec, Launcher, StdioMode};
+use super::launch::{
+    LaunchError, LaunchSpec, Launcher, StdioMode, MOUNT_CHECK_LIMIT, MOUNT_CHECK_NAME, NOT_RECORDED,
+};
 use super::{Bind, Running};
 
 pub(crate) struct MacLauncher;
@@ -144,9 +146,11 @@ impl Launcher for MacLauncher {
             teardown_failed,
             status,
         };
-        // The mount moves this process onto it, and removing the mount leaves it in a
-        // folder that no longer exists.
-        let _working_folder = RestoreWorkingFolder(std::env::current_dir().ok());
+        // Leave the observed folder before mounting so neither the invoking
+        // process nor its guard keeps the new mount busy. Restore it on return.
+        let working_folder = std::env::current_dir().map_err(|e| fail(e, false, false, None))?;
+        let _working_folder = RestoreWorkingFolder(Some(working_folder.clone()));
+        std::env::set_current_dir("/").map_err(|e| fail(e, false, false, None))?;
         let Bind::UnixSocket(socket) = &server.endpoint().bind else {
             return Err(fail(
                 io::Error::new(
@@ -158,6 +162,8 @@ impl Launcher for MacLauncher {
                 None,
             ));
         };
+        let resolved_socket = (!socket.is_absolute()).then(|| working_folder.join(socket));
+        let socket = resolved_socket.as_ref().unwrap_or(socket);
         if spec.argv.is_empty() || spec.roots.is_empty() {
             return Err(fail(
                 io::Error::new(
@@ -183,13 +189,18 @@ impl Launcher for MacLauncher {
             .arg(spec.roots.len().to_string());
         let mut guard_roots = Vec::with_capacity(spec.roots.len());
         for root in &spec.roots {
-            let path =
-                std::fs::canonicalize(&root.path).map_err(|e| fail(e, false, false, None))?;
+            let path = if root.path.is_absolute() {
+                std::fs::canonicalize(&root.path)
+            } else {
+                std::fs::canonicalize(working_folder.join(&root.path))
+            }
+            .map_err(|e| fail(e, false, false, None))?;
             guard.arg(root.export.to_string()).arg(&path);
             guard_roots.push(path);
         }
+        let resolved_cwd = (!spec.cwd.is_absolute()).then(|| working_folder.join(&spec.cwd));
         guard
-            .arg(&spec.cwd)
+            .arg(resolved_cwd.as_ref().unwrap_or(&spec.cwd))
             .arg(&spec.argv[0])
             .args(&spec.argv[1..]);
         for (name, value) in &spec.env {
@@ -216,6 +227,7 @@ impl Launcher for MacLauncher {
             });
         }
         let mut intermediate = guard.spawn().map_err(|e| fail(e, false, false, None))?;
+        crate::overlay::host_unix::raise_descriptor_limit();
         drop(child_control);
         let _ = intermediate.wait();
         let reader = control
@@ -534,13 +546,27 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             }
         }
     }
-    // Opening a root is the first access macOS privacy controls can refuse. Like the
-    // command start below, it blocks for as long as the server stays silent.
+    // Opening a root and looking under it is the first access macOS privacy controls can refuse.
+    // A server that stops answering stops the tier here, within the mount check limit.
     if failure.is_none() {
         let roots: Vec<PathBuf> = mounted.iter().map(|(root, _)| root.clone()).collect();
-        match run_watched(&control, move |_| probe(&roots)) {
-            Ok(Watched::Done(Ok(()))) => {}
+        let checked = std::time::Instant::now();
+        match run_watched(&control, Some(MOUNT_CHECK_LIMIT), move |_| probe(&roots)) {
+            Ok(Watched::Done(Ok(()))) => {
+                if debug {
+                    eprintln!(
+                        "stoop: mount check answered in {:.2} ms",
+                        checked.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
             Ok(Watched::Done(Err(reason))) => failure = Some(reason),
+            Ok(Watched::TimedOut) => {
+                failure = Some(format!(
+                    "mount did not answer within {} ms",
+                    MOUNT_CHECK_LIMIT.as_millis()
+                ))
+            }
             Ok(Watched::OwnerExited(_)) => failure = Some("owner exited before command".into()),
             Err(e) => failure = Some(e.to_string()),
         }
@@ -580,13 +606,28 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             if debug {
                 eprintln!("stoop: overlay starting command");
             }
-            match run_watched(&control, start) {
+            match run_watched(&control, None, start) {
                 Ok(Watched::Done(Ok(mut child))) => {
                     let _ = writeln!(control, "pid {}", child.id());
                     match wait_child(&mut child, &control, Duration::MAX, true) {
                         Ok(Some(status)) => {
                             command_status = Some(status);
                             let _ = writeln!(control, "status {}", status.into_raw());
+                            // The unmount would leave a process the command started working in the
+                            // backing tree, so the proof is refused while one of them still runs.
+                            match live_descendants(child.id() as i32) {
+                                Ok(0) => {}
+                                Ok(_) => {
+                                    failure = Some(format!(
+                                        "{NOT_RECORDED}a process started by the command is still running"
+                                    ))
+                                }
+                                Err(e) => {
+                                    failure = Some(format!(
+                                        "{NOT_RECORDED}cannot tell whether a process started by the command is still running: {e}"
+                                    ))
+                                }
+                            }
                         }
                         Ok(None) => failure = Some("owner exited during command".into()),
                         Err(e) => failure = Some(e.to_string()),
@@ -595,6 +636,10 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                 Ok(Watched::Done(Err(e))) => {
                     let _ = control.write_all(b"not_started\n");
                     failure = Some(e.to_string());
+                }
+                Ok(Watched::TimedOut) => {
+                    let _ = control.write_all(b"not_started\n");
+                    failure = Some("command did not start".into());
                 }
                 Ok(Watched::OwnerExited(pending)) => {
                     failure = Some("owner exited while the command was starting".into());
@@ -610,12 +655,53 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     if debug {
         eprintln!("stoop: overlay unmounting");
     }
+    let unmount_started = debug.then(Instant::now);
     let mut teardown_failed = false;
     for (root, reported_mounted) in mounted.iter().rev() {
+        if command_status.is_some() && *reported_mounted {
+            match try_unmount_clean(root, &socket, &control) {
+                Ok(()) => continue,
+                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+                    if debug {
+                        match Command::new("/usr/sbin/lsof")
+                            .args(["-n", "-P"])
+                            .current_dir("/")
+                            .arg(root)
+                            .output()
+                        {
+                            Ok(output) => {
+                                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                    eprintln!("stoop: busy holder: {line}");
+                                }
+                                for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                    eprintln!("stoop: busy holder: {line}");
+                                }
+                                eprintln!("stoop: busy holder: lsof exit {}", output.status);
+                            }
+                            Err(error) => eprintln!("stoop: busy holder: cannot run lsof: {error}"),
+                        }
+                    }
+                    failure.get_or_insert_with(|| {
+                        format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY)
+                    });
+                }
+                Err(error) => {
+                    failure.get_or_insert_with(|| {
+                        format!("{NOT_RECORDED}cannot determine whether the overlay mount is busy: {error}")
+                    });
+                }
+            }
+        }
         if let Err(e) = unmount(root, &socket, *reported_mounted) {
             teardown_failed = true;
             let _ = writeln!(control, "teardown {e}");
         }
+    }
+    if let Some(started) = unmount_started {
+        eprintln!(
+            "stoop: overlay unmounted in {} ms",
+            started.elapsed().as_millis()
+        );
     }
     // While a mount remains, its socket directory is kept as the record of who made it.
     if !teardown_failed && !owner_alive(&control).unwrap_or(false) {
@@ -710,14 +796,19 @@ enum Watched<T> {
     /// The invoking process exited first. The receiver yields the result once removing
     /// the mounts has released the worker.
     OwnerExited(mpsc::Receiver<T>),
+    /// The work did not finish within its limit. Its worker stays blocked until the mount
+    /// is removed, and the caller removes it.
+    TimedOut,
 }
 
-/// Runs `work` on another thread while this thread keeps watching the invoking process.
+/// Runs `work` on another thread while this thread keeps watching the invoking process,
+/// and gives up after `limit` when one is given.
 ///
 /// The mounts are hard: once the server stops answering, any access below a root blocks
 /// until the mount is removed, and only this thread removes it.
 fn run_watched<T: Send + 'static>(
     control: &UnixStream,
+    limit: Option<Duration>,
     work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
 ) -> io::Result<Watched<T>> {
     let (sender, receiver) = mpsc::channel();
@@ -728,10 +819,15 @@ fn run_watched<T: Send + 'static>(
         .spawn(move || {
             let _ = sender.send(work(&seen));
         })?;
+    let deadline = limit.map(|limit| std::time::Instant::now() + limit);
     loop {
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(value) => return Ok(Watched::Done(value)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    abandoned.store(true, Ordering::SeqCst);
+                    return Ok(Watched::TimedOut);
+                }
                 if !owner_alive(control).unwrap_or(false) {
                     abandoned.store(true, Ordering::SeqCst);
                     return Ok(Watched::OwnerExited(receiver));
@@ -744,8 +840,75 @@ fn run_watched<T: Send + 'static>(
     }
 }
 
-/// Every mounted root must open before the command starts. `stat` still succeeds when
-/// macOS privacy controls deny a network volume, so only an open shows the denial.
+/// The zombie state of a process, as `pbi_status` reports it.
+const SZOMB: u32 = 5;
+
+/// Every process id on the machine.
+fn process_ids() -> io::Result<Vec<i32>> {
+    let mut pids: Vec<i32> = Vec::new();
+    loop {
+        let estimate = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if estimate <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        pids.resize(estimate as usize + 64, 0);
+        let bytes = i32::try_from(pids.len() * std::mem::size_of::<i32>())
+            .map_err(|_| io::Error::other("process table too large"))?;
+        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if listed <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (listed as usize) < pids.len() {
+            pids.truncate(listed as usize);
+            return Ok(pids);
+        }
+    }
+}
+
+/// Processes the command started that are still running: members of its process group, and
+/// processes started by those members. A process that leaves the group is not seen here.
+fn live_descendants(command: i32) -> io::Result<usize> {
+    let mut table = Vec::new();
+    for pid in process_ids()? {
+        if pid <= 0 {
+            continue;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        // Another user's process, or one that has exited, reports nothing.
+        if got != size || info.pbi_status == SZOMB {
+            continue;
+        }
+        table.push((pid, info.pbi_ppid as i32, info.pbi_pgid as i32));
+    }
+    let mut members = std::collections::HashSet::from([command]);
+    loop {
+        let before = members.len();
+        for &(pid, parent, group) in &table {
+            if group == command || members.contains(&parent) {
+                members.insert(pid);
+            }
+        }
+        if members.len() == before {
+            break;
+        }
+    }
+    members.remove(&command);
+    Ok(members.len())
+}
+
+/// Every mounted root must open, and a lookup under it must be answered, before the command
+/// starts. `stat` still succeeds when macOS privacy controls deny a network volume, so only an
+/// open shows the denial. The lookup shows that the server answers requests, not only opens.
 fn probe(roots: &[PathBuf]) -> Result<(), String> {
     for root in roots {
         match std::fs::File::open(root) {
@@ -759,6 +922,14 @@ fn probe(roots: &[PathBuf]) -> Result<(), String> {
             Err(error) => {
                 return Err(format!(
                     "overlay mount at {} cannot be opened: {error}",
+                    root.display()
+                ));
+            }
+        }
+        if let Err(error) = std::fs::symlink_metadata(root.join(MOUNT_CHECK_NAME)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "overlay mount at {} did not answer a lookup: {error}",
                     root.display()
                 ));
             }
@@ -821,6 +992,34 @@ fn mount_position(entries: &[libc::statfs], root: &Path, socket: &Path) -> Mount
         (false, _) => MountPosition::Absent,
         (true, true) => MountPosition::Top,
         (true, false) => MountPosition::Covered,
+    }
+}
+
+/// Ask the kernel whether the mount is busy before forced teardown. Do not let
+/// a silent NFS server block the guard indefinitely.
+fn try_unmount_clean(root: &Path, socket: &Path, control: &UnixStream) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    match mount_position(&mount_table()?, root, socket) {
+        MountPosition::Top => {}
+        MountPosition::Absent => return Err(io::Error::other("overlay mount disappeared")),
+        MountPosition::Covered => return Err(io::Error::other("overlay mount is covered")),
+    }
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other("NUL in mount path"))?;
+    match run_watched(control, Some(MOUNT_CHECK_LIMIT), move |_| {
+        if unsafe { libc::unmount(path.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })? {
+        Watched::Done(result) => result,
+        Watched::OwnerExited(_) => Err(io::Error::other("owner exited during unmount")),
+        Watched::TimedOut => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "unmount did not answer",
+        )),
     }
 }
 
@@ -1157,9 +1356,10 @@ mod tests {
     #[test]
     fn watched_work_reports_its_result_while_the_owner_lives() {
         let (control, _owner) = UnixStream::pair().unwrap();
-        match run_watched(&control, |_| 7).unwrap() {
+        match run_watched(&control, None, |_| 7).unwrap() {
             Watched::Done(value) => assert_eq!(value, 7),
             Watched::OwnerExited(_) => panic!("owner is alive"),
+            Watched::TimedOut => panic!("no timeout was set"),
         }
     }
 
@@ -1169,7 +1369,7 @@ mod tests {
         let (release, blocked) = mpsc::channel::<()>();
         drop(owner);
         let started = Instant::now();
-        let pending = match run_watched(&control, move |abandoned| {
+        let pending = match run_watched(&control, None, move |abandoned| {
             let _ = blocked.recv();
             abandoned.load(Ordering::SeqCst)
         })
@@ -1177,12 +1377,25 @@ mod tests {
         {
             Watched::OwnerExited(pending) => pending,
             Watched::Done(_) => panic!("work was still blocked"),
+            Watched::TimedOut => panic!("no timeout was set"),
         };
         assert!(started.elapsed() < Duration::from_secs(5));
         // Teardown is what releases the worker. It then learns it was abandoned, and its
         // late result is still delivered.
         release.send(()).unwrap();
         assert_eq!(pending.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn silent_mount_check_times_out_with_a_live_owner() {
+        let (control, _owner) = UnixStream::pair().unwrap();
+        let (release, blocked) = mpsc::channel::<()>();
+        let outcome = run_watched(&control, Some(Duration::from_millis(25)), move |_| {
+            let _ = blocked.recv();
+        })
+        .unwrap();
+        assert!(matches!(outcome, Watched::TimedOut));
+        release.send(()).unwrap();
     }
 
     #[test]

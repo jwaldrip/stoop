@@ -250,6 +250,7 @@ for iteration in 1 2; do
   ready="$base/ready-$iteration"
   done_file="$base/done-$iteration"
   output="$base/$iteration"
+  host_wide=0
   printf 'initial\n' > "$base/work/input"
   # The observed shell expands the barrier variables.
   # shellcheck disable=SC2016
@@ -268,6 +269,11 @@ for iteration in 1 2; do
     bad "external control run $iteration did not reach the read barrier" "$output.stderr"
     kill "$race_pid" 2>/dev/null || true
   else
+    # Risk 4: fuse-host records same-user writers through its host-wide mount.
+    if awk -v root="$base/work" '$5 == root && / - fuse\.stoop / { found = 1 } END { exit !found }' /proc/self/mountinfo; then
+      host_wide=1
+      printf 'written only by the outside process\n' > "$base/work/outside-only"
+    fi
     printf 'outside change with a different size\n' > "$base/work/input"
     : > "$done_file"
   fi
@@ -276,13 +282,27 @@ for iteration in 1 2; do
   race_pid=
   if [ "$rc" -ne 0 ]; then bad "external control run $iteration exited $rc" "$output.stderr"; fi
   check_noise "$output.stderr"
-  check_log "external control run $iteration refused" "$output.stderr" '^stoop: not recorded:'
-  check_log "external control run $iteration reason" "$output.stderr" 'overlay input changed before write|changed while the command ran'
-  if grep -Eq 'overlay input changed before write|changed while the command ran' "$output.stderr"; then
-    grep -Em1 'overlay input changed before write|changed while the command ran' "$output.stderr"
+  if [ "$host_wide" -eq 1 ]; then
+    check_log "host-wide control run $iteration recorded" "$output.stderr" '^stoop: recorded '
+    if jq -e '[.proofs[0].outputs[] | select(.path == "outside-only")] | length == 1' \
+      "$base/store/proofs/parity.json" >/dev/null; then
+      echo "PASS host-wide writer went through the mount and its output was recorded"
+    else
+      bad "host-wide control run $iteration omitted the outside writer's output" "$output.stderr"
+    fi
+  else
+    check_log "external control run $iteration refused" "$output.stderr" '^stoop: not recorded:'
+    check_log "external control run $iteration reason" "$output.stderr" 'overlay input changed before write|changed while the command ran'
+    if grep -Eq 'overlay input changed before write|changed while the command ran' "$output.stderr"; then
+      grep -Em1 'overlay input changed before write|changed while the command ran' "$output.stderr"
+    fi
   fi
 done
-end_case 'outside change before write is refused'
+if [ "$host_wide" -eq 1 ]; then
+  end_case 'host-wide outside writer is recorded'
+else
+  end_case 'outside change before write is refused'
+fi
 
 if [ "$noise" -eq 0 ]; then echo 'PASS no mounted NFS message without STOOP_DEBUG'; fi
 echo "overall: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"

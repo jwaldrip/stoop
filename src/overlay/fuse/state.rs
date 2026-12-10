@@ -44,18 +44,22 @@ pub struct Directory {
 }
 
 struct DirectorySnapshot {
-    listing: Arc<Listing>,
+    listing: Option<Arc<Listing>>,
     started: bool,
 }
 
 impl Directory {
     pub fn listing(&self, host: &dyn Host, rewind: bool) -> io::Result<Arc<Listing>> {
         let mut snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-        if rewind && snapshot.started {
-            snapshot.listing = host.list(self.node, false)?;
+        if snapshot.listing.is_none() || (rewind && snapshot.started) {
+            snapshot.listing = Some(host.list(self.node, false)?);
         }
         snapshot.started = true;
-        Ok(Arc::clone(&snapshot.listing))
+        snapshot
+            .listing
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EIO))
     }
 }
 
@@ -138,7 +142,6 @@ impl State {
     pub fn open_directory(&self, id: u64) -> io::Result<u64> {
         let node = self.node(id)?;
         let parent = self.parent(id)?;
-        let listing = self.host.list(node, false)?;
         let mut next = self.next_handle.lock().unwrap_or_else(|e| e.into_inner());
         *next = next
             .checked_add(1)
@@ -153,7 +156,7 @@ impl State {
                     node,
                     parent,
                     snapshot: Mutex::new(DirectorySnapshot {
-                        listing,
+                        listing: None,
                         started: false,
                     }),
                 }),

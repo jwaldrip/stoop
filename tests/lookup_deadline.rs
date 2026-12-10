@@ -58,6 +58,7 @@ impl Work {
             .env("STOOP_DROP_ON_FAILURE", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        support::preserve_observer(&mut cmd);
         cmd
     }
     fn invoke(&self, options: &[&str], script: &str, timeout: Option<&str>) -> Output {
@@ -488,6 +489,7 @@ fn zero_timeout_leaves_record_probes_unlimited() {
 fn timed_out_lookup_probe_never_starts_sync_fetch() {
     let work = Work::new("no-fetch-after-probe");
     git(&work.root, &["init", "-q"]);
+    git(&work.root, &["add", "--", "input"]);
     git(
         &work.root,
         &["remote", "add", "origin", "ssh://example.invalid/repo"],
@@ -668,20 +670,38 @@ fn fifo_swapped_into_store_during_run_is_not_recorded() {
         let out = bounded_output(command);
         assert!(out.status.success(), "command status lost: {}", err(&out));
         assert!(out.stdout.ends_with(b"ran"), "{}", err(&out));
-        assert!(
-            err(&out).contains("not recorded: proof store cannot be read safely"),
-            "{folder}: recorded over an unsafe proof store: {}",
-            err(&out)
-        );
-        assert!(
-            fs::symlink_metadata(store.join(folder).join("deadline.json"))
-                .unwrap()
-                .file_type()
-                .is_fifo(),
-            "{folder}: replaced the FIFO"
-        );
-        if folder == "stats" {
-            assert_eq!(fs::read(&proof).unwrap(), proof_before);
+        if support::observer() == support::Observer::Overlay {
+            assert!(
+                err(&out).contains("Permission denied"),
+                "{folder}: {}",
+                err(&out)
+            );
+            assert!(
+                err(&out).contains("stoop: recorded "),
+                "{folder}: {}",
+                err(&out)
+            );
+            assert!(
+                !fs::symlink_metadata(store.join(folder).join("deadline.json"))
+                    .is_ok_and(|metadata| metadata.file_type().is_fifo())
+            );
+            assert_ne!(fs::read(&proof).unwrap(), proof_before);
+        } else {
+            assert!(
+                err(&out).contains("not recorded: proof store cannot be read safely"),
+                "{folder}: recorded over an unsafe proof store: {}",
+                err(&out)
+            );
+            assert!(
+                fs::symlink_metadata(store.join(folder).join("deadline.json"))
+                    .unwrap()
+                    .file_type()
+                    .is_fifo(),
+                "{folder}: replaced the FIFO"
+            );
+            if folder == "stats" {
+                assert_eq!(fs::read(&proof).unwrap(), proof_before);
+            }
         }
     }
 }
@@ -764,10 +784,19 @@ fn fifo_stats_on_failure_drops_the_proof_but_keeps_the_fifo() {
             "{when}: refuted proof survived unsafe stats: {}",
             err(&out)
         );
-        assert!(
-            fs::symlink_metadata(&stats).unwrap().file_type().is_fifo(),
-            "{when}: stats FIFO was removed"
-        );
+        if when == "during" && support::observer() == support::Observer::Overlay {
+            assert!(
+                err(&out).contains("Permission denied"),
+                "{when}: {}",
+                err(&out)
+            );
+            assert!(!stats.exists(), "{when}: command created hidden stats");
+        } else {
+            assert!(
+                fs::symlink_metadata(&stats).unwrap().file_type().is_fifo(),
+                "{when}: stats FIFO was removed"
+            );
+        }
         let mut next = work.command();
         next.env("STOOP_STORE", &store).args([
             "run", "--root", ".", "--key", "deadline", "--ignore", "fail", "--", "sh", "-c", script,
@@ -783,7 +812,11 @@ fn fifo_stats_on_failure_drops_the_proof_but_keeps_the_fifo() {
             "{when}: {}",
             err(&next)
         );
-        assert!(fs::symlink_metadata(&stats).unwrap().file_type().is_fifo());
+        if when == "during" && support::observer() == support::Observer::Overlay {
+            assert!(!stats.exists(), "{when}: command created hidden stats");
+        } else {
+            assert!(fs::symlink_metadata(&stats).unwrap().file_type().is_fifo());
+        }
     }
 }
 
@@ -807,6 +840,7 @@ fn stalled_remote_times_out_without_importing_a_proof() {
     for restore in [false, true] {
         let work = Work::new("slow-remote");
         git(&work.root, &["init", "-q"]);
+        git(&work.root, &["add", "--", "input"]);
         git(
             &work.root,
             &["remote", "add", "origin", "ssh://example.invalid/repo"],
@@ -863,6 +897,7 @@ fn completed_remote_lookup_imports_and_skips() {
     fs::create_dir_all(&remote).unwrap();
     git(&remote, &["init", "--bare", "-q"]);
     git(&work.root, &["init", "-q"]);
+    git(&work.root, &["add", "--", "input"]);
     git(
         &work.root,
         &["remote", "add", "origin", remote.to_str().unwrap()],

@@ -5,11 +5,19 @@ on:
     branches: [feat/overlay-s9-windows]
     paths:
       - 'src/**'
+      - 'tests/overlay_cli.rs'
       - 'tests/overlay_windows_acceptance.ps1'
+      - 'tests/overlay_windows_regressions.ps1'
+      - 'tests/overlay_windows_isolation.ps1'
+      - 'tests/overlay_windows_retry.ps1'
+      - 'tests/overlay_windows_file_commands.ps1'
+      - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
+      - 'tests/windows_untraced.rs'
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
       - 'tests/overlay_windows_defender.ps1'
+      - 'tests/overlay_semantics.ps1'
       - 'scripts/overlay-windows-share-root.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -20,15 +28,27 @@ on:
       - 'src/overlay/**'
       - 'src/main.rs'
       - 'src/run.rs'
+      - 'tests/overlay_cli.rs'
       - 'tests/overlay_windows_acceptance.ps1'
+      - 'tests/overlay_windows_regressions.ps1'
+      - 'tests/overlay_windows_isolation.ps1'
+      - 'tests/overlay_windows_retry.ps1'
+      - 'tests/overlay_windows_file_commands.ps1'
+      - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
+      - 'tests/windows_untraced.rs'
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
       - 'tests/overlay_windows_defender.ps1'
+      - 'tests/overlay_semantics.ps1'
       - 'scripts/overlay-windows-share-root.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('overlay-windows-pr-{0}', github.ref) || format('overlay-windows-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows-overlay:
@@ -46,6 +66,26 @@ jobs:
       - name: Build launcher
         # stoop: unwrapped, this builds and exercises the observer itself.
         run: cargo build --locked --bin stoop
+      - name: Probe Windows SMB loopback
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this probes the embedded server and the OS SMB client.
+        # The fixed IPv4 name runs before other SMB clients can leave stale sessions.
+        env:
+          STOOP_SMB_TRACE: '1'
+        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture'
+      - name: Check overlay doctor
+        shell: pwsh
+        run: |
+          $output = & "$env:GITHUB_WORKSPACE\target\debug\stoop.exe" doctor 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host "$_" }
+          if (-not ($output -match 'stoop: Windows build \d+')) { throw 'Doctor omitted the Windows build' }
+          if ('${{ matrix.runner }}' -eq 'windows-2022') {
+            if ($code -ne 1 -or -not ($output -match 'overlay unavailable: unsupported Windows build')) { throw "Doctor accepted an unsupported build: $code" }
+          } else {
+            if ($code -ne 0 -or -not ($output -match 'overlay: available \(probe content recorded\)')) { throw "Doctor did not record the probe: $code" }
+          }
+          exit 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -89,16 +129,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           Write-Host 'SMB_OPEN_LIMIT_30_OF_30_PASS'
-      - name: Probe Windows SMB loopback
+      - name: Probe Windows IPv6 SMB loopback
         if: matrix.runner == 'windows-2025'
-        # stoop: unwrapped, this probes the embedded server and the OS SMB client.
         env:
           STOOP_SMB_TRACE: '1'
-        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture'
+        run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_ipv6_loopback_smb -- --exact --ignored --nocapture'
       - name: Verify unsupported Windows build
         if: matrix.runner == 'windows-2022'
         shell: pwsh
         run: ./tests/overlay_windows_unsupported.ps1
+      - name: Test unavailable Windows observer
+        if: matrix.runner == 'windows-2022'
+        env:
+          STOOP_REQUIRE_UNSUPPORTED_WINDOWS: '1'
+        # stoop: unwrapped, these tests exercise the observer itself.
+        run: cargo test --locked --test windows_untraced
+      - name: Check default overlay and doctor
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this checks the observer itself.
+        run: cargo test --locked --test overlay_cli -- --nocapture
       - name: Exercise Windows launcher
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, this exercises stoop as the observer.
@@ -106,6 +155,33 @@ jobs:
         env:
           RUNNER_LABEL: ${{ matrix.runner }}
         run: ./tests/overlay_windows_acceptance.ps1
+      - name: Isolate a held SMB file
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_isolation.ps1 -Case held-file
+      - name: Isolate a held SMB working directory
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_isolation.ps1 -Case held-cwd
+      - name: Isolate concurrent SMB launches
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_isolation.ps1 -Case simultaneous
+      - name: Verify short-name renames
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_regressions.ps1
+      - name: Verify Actions file-command aliases
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_file_commands.ps1
+      - name: Verify Windows file-command identities
+        if: always() && matrix.runner == 'windows-2025'
+        run: cargo test --locked --bin stoop run::env_diagnostics_tests::windows_file_command_targets_distinguish_absent_and_unknown -- --exact --nocapture
+      - name: Verify Git index failure reasons
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_git_error.ps1
       - name: Build Cargo fixture through overlay
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, the fixture exercises the observer.
@@ -145,3 +221,51 @@ jobs:
               Write-Host "Cannot run ${command}: $_"
             }
           }
+      - name: Run Windows overlay semantics
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_semantics.ps1
+      - name: Select the current stoop shell
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\target\debug"
+      - name: Write first Actions output
+        id: semantics_first
+        if: always() && matrix.runner == 'windows-2025'
+        shell: stoop sh {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}\s3m2-shell-store
+          STOOP_NO_RECORD: '0'
+          STOOP_OFF: '0'
+          STOOP_FULL: '0'
+          STOOP_REPORT: 'off'
+        run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
+      - name: Write second Actions output
+        id: semantics_second
+        if: always() && matrix.runner == 'windows-2025'
+        shell: stoop sh {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}\s3m2-shell-store
+          STOOP_NO_RECORD: '0'
+          STOOP_OFF: '0'
+          STOOP_FULL: '0'
+          STOOP_REPORT: 'off'
+        run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
+      - name: Verify Actions outputs
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        env:
+          FIRST_OUTPUT: ${{ steps.semantics_first.outputs.v }}
+          SECOND_OUTPUT: ${{ steps.semantics_second.outputs.v }}
+        run: |
+          if ($env:FIRST_OUTPUT -ne 'seen' -or $env:SECOND_OUTPUT -ne 'seen') {
+            throw "S6 outputs: first=$env:FIRST_OUTPUT second=$env:SECOND_OUTPUT"
+          }
+          Write-Host 'PASS S6 Actions outputs: first=seen second=seen'
+      - name: Verify SMB collision recovery
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: |
+          cargo build --locked --features fault-injection --bin stoop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./tests/overlay_windows_retry.ps1

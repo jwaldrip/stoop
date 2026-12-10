@@ -5,13 +5,14 @@ on:
     branches: [main]
     paths: &overlay_inputs
       - 'src/**'
-      - 'shims/**'
       - 'action/shared/metrics-exclusion.json'
       - 'collector/badge/**'
       - 'site/static/AGENTS.md'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/overlay-macos-proof.sh'
+      - 'scripts/overlay-semantics.sh'
+      - 'scripts/overlay-review-launch.sh'
       - '.github/workflows/overlay-macos.yml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -49,6 +50,75 @@ jobs:
           STOOP_FULL: '1'
         # The proof injects a refused unmount and a delayed command start.
         run: cargo build --locked --features fault-injection --bin stoop
+      - name: Check overlay doctor
+        # stoop: unwrapped, doctor exercises the observer under test.
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor.log"
+          grep -Fx 'stoop: overlay: available (probe content recorded)' "$RUNNER_TEMP/doctor.log"
       - name: Exercise mounts and watchdog recovery
         # stoop: unwrapped, this test deliberately mounts and kills the observer under test.
         run: /bin/bash scripts/overlay-macos-proof.sh "$GITHUB_WORKSPACE/target/debug/stoop"
+      - name: Run macOS overlay semantics
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/overlay-semantics.sh "$GITHUB_WORKSPACE/target/debug/stoop"
+      - name: Select the current stoop shell
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: printf '%s\n' "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
+      - name: Write first Actions output
+        id: semantics_first
+        if: ${{ !cancelled() }}
+        shell: stoop sh {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}/s3m2-shell-store
+          STOOP_NO_RECORD: '0'
+          STOOP_OFF: '0'
+          STOOP_FULL: '0'
+          STOOP_REPORT: 'off'
+        run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
+      - name: Write second Actions output
+        id: semantics_second
+        if: ${{ !cancelled() }}
+        shell: stoop sh {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}/s3m2-shell-store
+          STOOP_NO_RECORD: '0'
+          STOOP_OFF: '0'
+          STOOP_FULL: '0'
+          STOOP_REPORT: 'off'
+        run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
+      - name: Verify Actions outputs
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          FIRST_OUTPUT: ${{ steps.semantics_first.outputs.v }}
+          SECOND_OUTPUT: ${{ steps.semantics_second.outputs.v }}
+        run: |
+          test "$FIRST_OUTPUT" = seen
+          test "$SECOND_OUTPUT" = seen
+          echo 'PASS S6 Actions outputs: first=seen second=seen'
+
+  launch-review:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    name: Launch review (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install coreutils for timeouts
+        run: brew install coreutils
+      - name: Build fault-injection stoop
+        # stoop: unwrapped, the job needs the binary this build produces and a skipped build leaves none.
+        run: cargo build --locked --features fault-injection --bin stoop
+      - name: Run the launch review cases
+        # stoop: unwrapped, the script mounts and kills the observer under test.
+        run: bash scripts/overlay-review-launch.sh "$GITHUB_WORKSPACE/target/debug/stoop" macos

@@ -495,7 +495,7 @@ fn named_info(file: &File, dir: &File, name: &OsStr, class: i32, flags: u32) -> 
             file.as_raw_handle(),
             &mut status,
             data.as_ptr().cast(),
-            (20 + len) as u32,
+            data.len() as u32,
             class,
         )
     };
@@ -802,10 +802,7 @@ impl WindowsHost {
         let current = observe_identity(&entry.handle)?;
         for alias in &entry.aliases {
             let seen = match entry.kind {
-                Kind::File => Seen::File(
-                    identity::file_stat(&metadata),
-                    identity::ReadHash::NotNeeded,
-                ),
+                Kind::File => Seen::File(identity::file_stat(&metadata)),
                 Kind::Dir => Seen::Dir(identity::dir_stat(&metadata)),
                 Kind::Symlink => {
                     Seen::Symlink(identity::link_stat(&metadata, read_reparse(&entry.handle)?))
@@ -1035,9 +1032,7 @@ impl WindowsHost {
                 None => Ok(Seen::Absent),
                 Some(file) => file.metadata().and_then(|meta| {
                     Ok(match metadata_kind(&meta) {
-                        Kind::File => {
-                            Seen::File(identity::file_stat(&meta), identity::ReadHash::NotNeeded)
-                        }
+                        Kind::File => Seen::File(identity::file_stat(&meta)),
                         Kind::Dir => Seen::Dir(identity::dir_stat(&meta)),
                         Kind::Symlink => {
                             Seen::Symlink(identity::link_stat(&meta, read_reparse(file)?))
@@ -1981,6 +1976,71 @@ mod tests {
         let (node, attr) = host.lookup(host.root(0), OsStr::new("junction")).unwrap();
         assert_eq!(attr.kind, Kind::Symlink);
         assert!(!host.readlink(node).unwrap().is_empty());
+    }
+
+    fn short_rename_case(directory: bool, replace: bool, destination: &str) -> io::Result<()> {
+        let fixture = Fixture::new();
+        let source = fixture.0.join("source");
+        let target = fixture.0.join(destination);
+        if directory {
+            fs::create_dir(&source)?;
+            fs::write(source.join("child"), b"source")?;
+            if replace {
+                fs::create_dir(&target)?;
+            }
+        } else {
+            fs::write(&source, b"source")?;
+            if replace {
+                fs::write(&target, b"previous")?;
+            }
+        }
+        let host = fixture.host();
+        let root = host.root(0);
+        if directory {
+            let (dir, _) = host.lookup(root, OsStr::new("source"))?;
+            let (child, _) = host.lookup(dir, OsStr::new("child"))?;
+            host.read(child, 0, &mut [0; 6])?;
+        }
+        host.rename(root, OsStr::new("source"), root, OsStr::new(destination))?;
+        let value = if directory {
+            fs::read(target.join("child"))?
+        } else {
+            fs::read(target)?
+        };
+        if value != b"source" || source.exists() {
+            return Err(io::Error::other(
+                "renamed contents or source name were wrong",
+            ));
+        }
+        Ok(())
+    }
+
+    fn compare_short_rename(directory: bool, replace: bool) {
+        let control = short_rename_case(directory, replace, "long");
+        let short = short_rename_case(directory, replace, "x");
+        eprintln!("long-name control: {control:?}; one-unit target: {short:?}");
+        assert!(control.is_ok(), "long-name control failed: {control:?}");
+        assert!(short.is_ok(), "one-unit target failed: {short:?}");
+    }
+
+    #[test]
+    fn windows_short_rename_file() {
+        compare_short_rename(false, false);
+    }
+
+    #[test]
+    fn windows_short_rename_file_replace() {
+        compare_short_rename(false, true);
+    }
+
+    #[test]
+    fn windows_short_rename_directory() {
+        compare_short_rename(true, false);
+    }
+
+    #[test]
+    fn windows_short_rename_directory_replace() {
+        compare_short_rename(true, true);
     }
 
     #[test]

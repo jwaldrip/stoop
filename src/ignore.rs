@@ -14,8 +14,6 @@ use std::path::Path;
 #[derive(Clone)]
 pub struct Ignore {
     rules: Vec<Rule>,
-    /// Folders excluded by their literal text (`exclude_folder`). Never stored with a proof.
-    folders: Vec<Vec<u8>>,
     /// The patterns a proof stores: defaults, file lines and flags, never transient ones.
     patterns: Vec<String>,
 }
@@ -244,48 +242,33 @@ impl Ignore {
         for t in transient {
             add(t, false);
         }
-        Ignore {
-            rules,
-            folders: Vec::new(),
-            patterns,
-        }
+        Ignore { rules, patterns }
     }
 
     /// `key` is the root-relative or absolute text from `pathutil::to_key`.
     pub fn is_ignored(&self, key: &str) -> bool {
-        let k = key.as_bytes();
-        self.rules.iter().any(|r| r.matches(key))
-            || self.folders.iter().any(|folder| {
-                k.starts_with(folder) && (k.len() == folder.len() || k[folder.len()] == b'/')
-            })
+        self.is_ignored_bytes(key.as_bytes())
     }
 
-    /// An unrepresentable path is ignored only when a UTF-8 ancestor proves the exclusion.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn ignores_utf8_ancestor(&self, root: &Path, path: &Path) -> bool {
-        path.ancestors()
-            .filter(|ancestor| ancestor.to_str().is_some())
-            .any(|ancestor| self.is_ignored(&crate::pathutil::to_key(root, ancestor)))
-    }
-
-    /// Excludes a folder and everything below it, matched by its literal text: no trimming, comment or
-    /// glob handling, so `#cache`, ` c?che ` and `c?che` are each matched under their own name. Like a
-    /// transient pattern, it is never stored with a proof. An empty folder excludes nothing.
-    pub fn exclude_folder(&mut self, folder: &str) {
-        if !folder.is_empty() {
-            self.folders.push(folder.as_bytes().to_vec());
-        }
+    /// Match path bytes without losing non-UTF-8 names from Git directory listings.
+    pub(crate) fn is_ignored_bytes(&self, key: &[u8]) -> bool {
+        self.rules.iter().any(|rule| rule.matches(key))
     }
 
     /// The patterns a proof records. Transient patterns are excluded.
     pub fn patterns(&self) -> Vec<String> {
         self.patterns.clone()
     }
+
+    /// The rules a proof recorded. Transient rules are never stored; they match only the random
+    /// per-run names Git does not track, so a listing of tracked names is the same with or without them.
+    pub(crate) fn recorded(patterns: Option<&[String]>) -> Ignore {
+        Self::new(patterns.unwrap_or(&[]), None, &[])
+    }
 }
 
 impl Rule {
-    fn matches(&self, key: &str) -> bool {
-        let k = key.as_bytes();
+    fn matches(&self, k: &[u8]) -> bool {
         if self.anchored {
             // The pattern names a path; it also covers everything below it.
             for (i, &b) in k.iter().enumerate() {
@@ -355,6 +338,46 @@ mod tests {
     }
 
     #[test]
+    fn byte_names_use_the_same_ignore_rules() {
+        let ignore = ig(&[
+            "node_modules",
+            "app/dist",
+            "*.log",
+            "docs/**/gen",
+            "cache/units",
+        ]);
+        assert!(!ignore.is_ignored_bytes(b"src/\xff.txt"));
+        assert!(ignore.is_ignored_bytes(b"src/\xff.log"));
+        assert!(ignore.is_ignored_bytes(b"app/dist/\xff"));
+        assert!(ignore.is_ignored_bytes(b"cache/units/\xff"));
+        for key in [
+            "node_modules/x/y.js",
+            "app/node_modules/x",
+            "app/src/modules.js",
+            "app/dist",
+            "app/dist/a.js",
+            "other/app/dist/a.js",
+            "a/b/x.log",
+            "a/b/x.txt",
+            "docs/a/b/gen/file",
+            "docs/a/b/other/file",
+            "/proc/self/maps",
+            "/etc/resolv.conf",
+            ".stoop/proofs/x.json",
+            "/etc/passwd",
+            "src/main.rs",
+            "cache/units/x",
+            "cache/units2/x",
+        ] {
+            assert_eq!(
+                ignore.is_ignored(key),
+                ignore.is_ignored_bytes(key.as_bytes()),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
     fn component_names_match_anywhere() {
         let i = ig(&["node_modules"]);
         assert!(i.is_ignored("node_modules/x/y.js"));
@@ -398,23 +421,5 @@ mod tests {
         assert!(stored.iter().any(|p| p == "target"));
         assert!(stored.iter().any(|p| p == "/tmp"));
         assert!(!stored.iter().any(|p| p.contains("step-7f3")));
-    }
-
-    #[test]
-    fn an_excluded_folder_is_matched_by_its_literal_text() {
-        let mut i = ig(&[]);
-        i.exclude_folder("#cache/units/v1");
-        i.exclude_folder(" c?che /units/v1");
-        i.exclude_folder("c?che/units/v1");
-        i.exclude_folder("/work/#store/units/v1");
-        assert!(i.is_ignored("#cache/units/v1"));
-        assert!(i.is_ignored("#cache/units/v1/.x.scratch/changed"));
-        assert!(!i.is_ignored("#cache/units/v10/x"));
-        assert!(i.is_ignored(" c?che /units/v1/x"));
-        assert!(i.is_ignored("c?che/units/v1/x"));
-        assert!(!i.is_ignored("cache/units/v1/x"));
-        assert!(!i.is_ignored("c?che/units/v1x"));
-        assert!(i.is_ignored("/work/#store/units/v1/x"));
-        assert!(i.patterns().iter().all(|p| !p.contains("units/v1")));
     }
 }

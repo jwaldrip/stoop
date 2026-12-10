@@ -11,7 +11,6 @@ T=$(mktemp -d /tmp/stoop-macos-proof.XXXXXXXX)
 T=$(cd "$T" && pwd -P)
 export HOME="$T/home" TMPDIR="$T/tmp"
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.cargo/bin"
-export STOOP_SHIMS=off
 mkdir -p "$HOME/.cargo/bin" "$TMPDIR" "$T/one" "$T/two"
 W1="$T/one"
 W2="$T/two"
@@ -102,6 +101,36 @@ echo input-one > "$W1/in"
 echo input-two > "$W2/in"
 echo unused-one > "$W1/unused"
 printf 'all:\n\tcat in > out\n' > "$W1/Makefile"
+# Owner rule on NFS. macOS has only the NFS tier, and git writes its objects read-only. A file
+# created 0444 through a truncating redirect, or through an exclusive create, takes its write from
+# its owner, and git commits its bytes. Each case runs natively, then observed; the results must match.
+owner_rule_case() {
+  local label=$1 command=$2 native="$T/owner-$1.native" root="$T/owner-$1"
+  rm -rf "$native" "$root"
+  mkdir -p "$native" "$root"
+  for dir in "$native" "$root"; do
+    git -C "$dir" init -q .
+    git -C "$dir" config user.email proof@example.invalid
+    git -C "$dir" config user.name proof
+  done
+  (cd "$native" && bash -c "$command") >"$T/$label.native.out" 2>&1 || {
+    cat "$T/$label.native.out" >&2
+    die "$label: the native run failed"
+  }
+  local out="$T/$label.out"
+  (cd "$root" && STOOP_STORE="$T/store-$label" exec "$BIN" run --root "$root" --observer overlay --key "$label" -- bash -c "$command") >"$out" 2>&1 || {
+    cat "$out" >&2
+    die "$label: the observed run failed"
+  }
+  for file in result content; do
+    cmp -s "$root/$file" "$native/$file" || die "$label: observed $file differs from the native run"
+  done
+  assert_clean "$label"
+  echo "PASS $label: 0444 file created, written and committed under the NFS overlay, matching the native run"
+}
+owner_rule_case owner-0444-truncating-redirect '(umask 222; printf abc > obj) && git add obj && git -c commit.gpgsign=false commit -q -m proof && git log --format=%s -1 > result && cat obj > content'
+owner_rule_case owner-0444-exclusive-create '(umask 222; set -C; printf abc > obj) && git add obj && git -c commit.gpgsign=false commit -q -m proof && git log --format=%s -1 > result && cat obj > content'
+
 run_expected record recorded "$W1" "$T/store-one" ordinary /usr/bin/make
 run_expected skip 'skip ordinary' "$W1" "$T/store-one" ordinary /usr/bin/make
 printf 'input-one-changed\n' > "$W1/in"

@@ -478,12 +478,16 @@ jobs:
           runlog="$RUNNER_TEMP/stoop-runtime-terraform.log"
           summary="$RUNNER_TEMP/stoop-runtime-summary.txt"
           post="$RUNNER_TEMP/stoop-runtime-post.tfplan"
-          trap 'rm -f "$plan" "$planjson" "$runlog" "$summary" "$post"' EXIT
+          passvars="$RUNNER_TEMP/stoop-runtime-passes.tfvars.json"
+          trap 'rm -f "$plan" "$planjson" "$runlog" "$summary" "$post" "$passvars"' EXIT
+          [[ $STOOP_PASSES_PROVISIONED == true || $STOOP_PASSES_PROVISIONED == false ]] || { echo 'Invalid passes provisioning switch.' >&2; exit 1; }
+          # A JSON var file preserves the boolean type in the plan consumed by check-plan.py.
+          printf '{"passes_provisioned": %s}\n' "$STOOP_PASSES_PROVISIONED" > "$passvars"
           root=collector/terraform/runtime
           terraform -chdir="$root" init -input=false -no-color -lockfile=readonly \
             -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/runtime > "$runlog" 2>&1 || { echo 'Runtime initialization failed.' >&2; exit 1; }
           terraform -chdir="$root" plan -json -input=false -no-color -lock-timeout=5m \
-            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -var="project_number=$METRICS_GCP_PROJECT_NUMBER" -var="passes_provisioned=$STOOP_PASSES_PROVISIONED" -out="$plan" > "$runlog" 2>&1 || { echo 'Runtime plan failed.' >&2; python3 collector/terraform/plan-report.py diagnostics "$runlog" >&2; exit 1; }
+            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -var="project_number=$METRICS_GCP_PROJECT_NUMBER" -var-file="$passvars" -out="$plan" > "$runlog" 2>&1 || { echo 'Runtime plan failed.' >&2; python3 collector/terraform/plan-report.py diagnostics "$runlog" >&2; exit 1; }
           terraform -chdir="$root" show -json "$plan" > "$planjson" 2> "$runlog" || { python3 collector/terraform/plan-report.py show-error "$runlog" >&2; exit 1; }
           echo 'Refreshed runtime apply plan using the built image (regenerated after approval):' >> "$GITHUB_STEP_SUMMARY"
           python3 collector/terraform/check-plan.py runtime "$planjson" > "$summary"
@@ -496,7 +500,7 @@ jobs:
           terraform -chdir="$root" apply -json -input=false -no-color -lock-timeout=5m "$plan" > "$runlog" 2>&1 || { echo 'Runtime apply failed.' >&2; python3 collector/terraform/plan-report.py diagnostics "$runlog" >&2; exit 1; }
           rc=0
           terraform -chdir="$root" plan -json -input=false -no-color -lock-timeout=5m -detailed-exitcode \
-            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -var="project_number=$METRICS_GCP_PROJECT_NUMBER" -var="passes_provisioned=$STOOP_PASSES_PROVISIONED" -out="$post" > "$runlog" 2>&1 || rc=$?
+            -var="project_id=$METRICS_GCP_PROJECT" -var="image=$IMAGE" -var="commit_sha=$GITHUB_SHA" -var="project_number=$METRICS_GCP_PROJECT_NUMBER" -var-file="$passvars" -out="$post" > "$runlog" 2>&1 || rc=$?
           if [[ $rc == 2 ]]; then
             echo 'Runtime post-apply plan is not clean.' >&2
             terraform -chdir="$root" show -json "$post" > "$planjson" 2> "$runlog" || { python3 collector/terraform/plan-report.py show-error "$runlog" >&2; exit 1; }

@@ -1,3 +1,0 @@
-{"t":"hello","v":2,"run":"fixture","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}
-{"t":"bye","seq":1}
-{"t":"env","op":"get","name":"GITHUB_LATE","seq":2}

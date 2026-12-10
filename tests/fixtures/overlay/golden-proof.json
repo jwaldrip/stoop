@@ -1,0 +1,36 @@
+{
+  "created": 1700000000,
+  "duration_ms": 42,
+  "argv": ["sh", "-c", "cat input.txt > output.txt"],
+  "cwd": "",
+  "scope": "b3199d36d434044e6778b77d13f8dbaba32a73d9522c1ae8d0f73ef1ff14e71f",
+  "provenance": {
+    "os": "linux",
+    "arch": "x86_64",
+    "tracer": "overlay-fuse",
+    "version": 2,
+    "contract": 2
+  },
+  "env": {"LANG": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"},
+  "env_relevance": {
+    "reasons": {"LANG": "implicit tool setting"},
+    "ignored": [],
+    "complete": true,
+    "mention_hash": "b3199d36d434044e6778b77d13f8dbaba32a73d9522c1ae8d0f73ef1ff14e71f",
+    "full_environment": false,
+    "write_targets": ["output.txt"],
+    "hook_floor": [],
+    "hook_enumeration_floor": false
+  },
+  "inputs": [{"path": "input.txt", "id": "f:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "oid": null}],
+  "outputs": [{"path": "output.txt", "id": "f:af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262", "oid": null}],
+  "removed": ["temporary.txt"],
+  "ignore": [".stoop"],
+  "allow_network": true,
+  "view": "b3199d36d434044e6778b77d13f8dbaba32a73d9522c1ae8d0f73ef1ff14e71f",
+  "priors": [{"path": "output.txt", "id": "a", "oid": null}],
+  "unplannable": [],
+  "probes": {},
+  "env_excluded": [],
+  "env_learned": []
+}

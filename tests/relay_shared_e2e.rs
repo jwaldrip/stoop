@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod support;
+use support::ClearStoopEnv;
+
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -385,7 +388,7 @@ impl Fixture {
     fn cli(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
         command
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/tmp")
             .env("STOOP_REPORT", "off")

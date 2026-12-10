@@ -1,2 +1,0 @@
-{"t":"hello","v":1,"run":"fixture","rt":"fake","rtv":"1","pid":1,"ppid":0,"inst":"0123456789abcdef","sync":true,"seq":0}
-{"t":"lost","\u0074":"bye","why":"hidden loss","seq":1}

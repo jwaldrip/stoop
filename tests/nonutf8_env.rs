@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::ClearStoopEnv;
 
 use std::ffi::OsString;
 use std::fs;
@@ -83,7 +84,7 @@ fn stoop(dir: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .current_dir(dir)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("HOME", dir)
         .env("TMPDIR", dir)

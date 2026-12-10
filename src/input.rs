@@ -7,19 +7,19 @@
 //! - `d`         directory that was looked at, not listed
 //! - `dl:<hash>` directory whose entries were listed
 //! - `l:<text>`  symbolic link (its target is recorded as a separate input)
-//! - `socket:absent` an absolute Unix socket lookup that returned ENOENT
 
 use crate::pathutil::from_key;
 use crate::trace::identity::{self, Post};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
@@ -31,75 +31,11 @@ pub struct Input {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oid_basis: Option<crate::oid_attrs::OidBasis>,
 }
-/// Unlike ordinary absent inputs, this fact follows links and applies outside the root.
-pub(crate) const SOCKET_ABSENT: &str = "socket:absent";
-/// The canonical checkout that owns the absolute socket names in a proof.
-pub(crate) const SOCKET_ROOT: &str = "socket:root";
-
-pub(crate) fn socket_root_mismatch<'a>(
-    root: &Path,
-    inputs: impl Iterator<Item = &'a Input> + Clone,
-) -> Option<Mismatch> {
-    let fact = inputs.clone().find(|input| input.id == SOCKET_ABSENT)?;
-    let mut markers = inputs.filter(|input| input.id == SOCKET_ROOT);
-    let marker = markers.next();
-    let current = fs::canonicalize(root).ok();
-    if markers.next().is_none()
-        && marker.is_some_and(|marker| current.as_deref() == Some(Path::new(&marker.path)))
-    {
-        return None;
-    }
-    Some(Mismatch {
-        path: fact.path.clone(),
-        why: "socket proof belongs to another checkout",
-    })
-}
-/// Check each named component without following symlinks.
-pub(crate) fn route_is_symlink_free(path: &Path) -> bool {
-    if !path.is_absolute() || path.starts_with("/proc") {
-        return false;
-    }
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
-        if component == std::path::Component::ParentDir {
-            prefix.pop();
-        } else {
-            prefix.push(component.as_os_str());
-        }
-        if prefix.starts_with("/proc") {
-            return false;
-        }
-        match fs::symlink_metadata(&prefix) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return false,
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
-            Err(_) => return false,
-        }
-    }
-    true
-}
-
-fn socket_stat_mismatch(result: io::Result<fs::Metadata>) -> Option<&'static str> {
-    match result {
-        Ok(_) => Some("appeared"),
-        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => None,
-        Err(_) => Some("unreadable"),
-    }
-}
-
-pub(crate) fn socket_mismatch(input: &Input) -> Option<Mismatch> {
-    let path = Path::new(&input.path);
-    let why = if !path.is_absolute() {
-        "unreadable"
-    } else if !route_is_symlink_free(path) {
-        "route changed"
-    } else {
-        socket_stat_mismatch(fs::metadata(path))?
-    };
-    Some(Mismatch {
-        path: input.path.clone(),
-        why,
-    })
+pub(crate) fn known_id(id: &str) -> bool {
+    matches!(id, "a" | "d" | "u")
+        || ["f:", "x:", "dl:", "l:"]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
 }
 
 /// Identity of a regular file: a hash of its bytes, and whether any execute bit is set.
@@ -138,8 +74,6 @@ pub fn identify_post(
     oids: bool,
     need_names: bool,
 ) -> (Option<(String, Option<String>)>, Post) {
-    #[cfg(test)]
-    count_identity_read(path);
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -189,7 +123,6 @@ pub fn identify_post(
                 Some((id, oid)),
                 Post::File {
                     stat: identity::file_stat(&after),
-                    hash,
                 },
             )
         }
@@ -241,8 +174,315 @@ pub(crate) fn list_hash_of_names(names: &mut [Vec<u8>]) -> String {
     h.finalize().to_hex().to_string()
 }
 
+/// Whether a listed directory's identity is its tracked names: it lies inside this checkout's own Git
+/// repository (`root` holds a `.git`, and no nested repository sits between the directory and `root`).
+/// Every other listed directory keeps every name on disk.
+pub(crate) fn tracked_listing_applies(root: &Path, dir: &Path) -> bool {
+    dir.strip_prefix(root).is_ok()
+        && root.join(".git").exists()
+        && dir
+            .ancestors()
+            .take_while(|ancestor| *ancestor != root)
+            .all(|ancestor| !ancestor.join(".git").exists())
+}
+
+/// The git-tracked names of a checkout, from one reading of its index. A listed directory is
+/// identified by its tracked names (see `listing_id`), and every decision whether a path counts as
+/// tracked comes from this reading too.
+pub(crate) struct TrackedNames {
+    #[cfg(unix)]
+    root: PathBuf,
+    /// Each directory, with the names the index tracks directly under it.
+    dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>,
+    /// Every tracked path, relative to the root.
+    files: std::collections::BTreeSet<Vec<u8>>,
+    /// Whether the volume folds names (APFS and NTFS by default). A tracked path can then be reached
+    /// under another spelling, so an exact miss is decided by file identity.
+    folds: bool,
+    #[cfg(unix)]
+    file_ids: std::sync::OnceLock<std::collections::HashSet<(u64, u64)>>,
+    #[cfg(unix)]
+    dir_ids: std::sync::OnceLock<std::collections::HashSet<(u64, u64)>>,
+    #[cfg(not(unix))]
+    lowered_files: std::sync::OnceLock<std::collections::HashSet<String>>,
+    #[cfg(not(unix))]
+    lowered_dirs: std::sync::OnceLock<std::collections::HashSet<String>>,
+}
+
+/// The largest `ls-files` listing one reading of the index may return.
+const INDEX_LISTING_BYTES: usize = 512 << 20;
+
+/// The device and inode of a path, without following a final link.
+#[cfg(unix)]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// A path from its bytes, as git records it.
+#[cfg(unix)]
+fn bytes_path(bytes: &[u8]) -> &Path {
+    Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes))
+}
+
+impl TrackedNames {
+    /// Reads the index once, through the bounded probe. An unreadable index is an error, and the
+    /// caller neither records nor reuses a decision made from it.
+    pub(crate) fn read(root: &Path) -> Result<Self, String> {
+        let listing = crate::gitprobe::output_with_reason(
+            root,
+            &["ls-files", "--stage", "-z"],
+            &[],
+            INDEX_LISTING_BYTES,
+        )
+        .map_err(|reason| format!("cannot list the Git index: {reason}"))?;
+        let mut dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        let mut files = std::collections::BTreeSet::new();
+        for record in listing.split(|byte| *byte == 0) {
+            // Each record is `<mode> <object> <stage>`, a tab, then the path.
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let path = &record[tab + 1..];
+            files.insert(path.to_vec());
+            let mut parent: Vec<u8> = Vec::new();
+            for component in path.split(|byte| *byte == b'/') {
+                dirs.entry(parent.clone())
+                    .or_default()
+                    .insert(component.to_vec());
+                if !parent.is_empty() {
+                    parent.push(b'/');
+                }
+                parent.extend_from_slice(component);
+            }
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            root: root.to_path_buf(),
+            dirs,
+            files,
+            // APFS and HFS+ compare names after Unicode normalisation, so a name absent under its exact
+            // spelling can still be tracked. A macOS volume therefore always takes the identity check.
+            folds: cfg!(target_os = "macos") || root.join(".GIT").symlink_metadata().is_ok(),
+            #[cfg(unix)]
+            file_ids: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            dir_ids: std::sync::OnceLock::new(),
+            #[cfg(not(unix))]
+            lowered_files: std::sync::OnceLock::new(),
+            #[cfg(not(unix))]
+            lowered_dirs: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// The names directly under `rel` (empty for the root), in byte order.
+    pub(crate) fn names(&self, rel: &str) -> impl Iterator<Item = &Vec<u8>> {
+        self.dirs.get(rel.as_bytes()).into_iter().flatten()
+    }
+
+    /// Whether the index tracks the file at `rel`, which sits at `abs` on disk.
+    pub(crate) fn tracks_file(&self, rel: &str, abs: &Path) -> bool {
+        self.files.contains(rel.as_bytes()) || (self.folds && self.folded_file(rel, abs))
+    }
+
+    /// Whether the index tracks a file beneath the directory `rel`, which sits at `abs` on disk.
+    pub(crate) fn tracks_dir(&self, rel: &str, abs: &Path) -> bool {
+        self.dirs
+            .get(rel.as_bytes())
+            .is_some_and(|names| !names.is_empty())
+            || (self.folds && self.folded_dir(rel, abs))
+    }
+
+    /// On a folding volume, a tracked file is the same file as a tracked name under another spelling.
+    #[cfg(unix)]
+    fn folded_file(&self, _rel: &str, abs: &Path) -> bool {
+        let Some(id) = identity(abs) else {
+            return false;
+        };
+        self.file_ids
+            .get_or_init(|| {
+                self.files
+                    .iter()
+                    .filter_map(|file| identity(&self.root.join(bytes_path(file))))
+                    .collect()
+            })
+            .contains(&id)
+    }
+
+    /// On a folding volume, a tracked directory is the same directory as a tracked one's parent.
+    #[cfg(unix)]
+    fn folded_dir(&self, _rel: &str, abs: &Path) -> bool {
+        let Some(id) = identity(abs) else {
+            return false;
+        };
+        self.dir_ids
+            .get_or_init(|| {
+                self.dirs
+                    .iter()
+                    .filter(|(_, names)| !names.is_empty())
+                    .filter_map(|(dir, _)| identity(&self.root.join(bytes_path(dir))))
+                    .collect()
+            })
+            .contains(&id)
+    }
+
+    /// Without device and inode numbers, a folding volume is compared by lowercase names.
+    #[cfg(not(unix))]
+    fn folded_file(&self, rel: &str, _abs: &Path) -> bool {
+        self.lowered_files
+            .get_or_init(|| {
+                self.files
+                    .iter()
+                    .map(|file| String::from_utf8_lossy(file).to_lowercase())
+                    .collect()
+            })
+            .contains(&rel.to_lowercase())
+    }
+
+    #[cfg(not(unix))]
+    fn folded_dir(&self, rel: &str, _abs: &Path) -> bool {
+        self.lowered_dirs
+            .get_or_init(|| {
+                self.dirs
+                    .iter()
+                    .filter(|(_, names)| !names.is_empty())
+                    .map(|(dir, _)| String::from_utf8_lossy(dir).to_lowercase())
+                    .collect()
+            })
+            .contains(&rel.to_lowercase())
+    }
+
+    /// The `dl:` identity of a listed directory inside this checkout's repository.
+    pub(crate) fn listing_id(
+        &self,
+        root: &Path,
+        dir: &Path,
+        ignore: &crate::ignore::Ignore,
+    ) -> Result<String, String> {
+        let rel = dir
+            .strip_prefix(root)
+            .map_err(|_| "a listed directory is outside the checkout".to_owned())?
+            .to_str()
+            .ok_or("a listed directory path is not valid UTF-8")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let mut key = rel.as_bytes().to_vec();
+        if !key.is_empty() {
+            key.push(b'/');
+        }
+        let prefix_len = key.len();
+        for name in self.names(&rel) {
+            key.truncate(prefix_len);
+            key.extend_from_slice(name);
+            if ignore.is_ignored_bytes(&key) {
+                continue;
+            }
+            #[cfg(unix)]
+            let entry = dir.join(bytes_path(name));
+            #[cfg(not(unix))]
+            let entry = dir.join(
+                std::str::from_utf8(name)
+                    .map_err(|_| format!("a tracked name under {rel} cannot be represented"))?,
+            );
+            // A tracked name the working tree no longer holds is gone from the listing.
+            if fs::symlink_metadata(entry).is_ok() {
+                names.push(name.clone());
+            }
+        }
+        Ok(format!("dl:{}", list_hash_of_names(&mut names)))
+    }
+}
+
+/// Whether a candidate input `rel` counts under the tracked rule, `abs` being its path on disk. A
+/// directory counts when git tracks a file beneath it, and a listing counts only then (T2). A file
+/// counts when git tracks it (T1). A name that is absent counts when its directory holds tracked
+/// files, and is then compared with git (T3).
+pub(crate) fn counts_as_tracked(names: &TrackedNames, rel: &str, abs: &Path, listed: bool) -> bool {
+    match fs::symlink_metadata(abs) {
+        Ok(metadata) if metadata.is_dir() => names.tracks_dir(rel, abs),
+        Ok(_) => names.tracks_file(rel, abs),
+        Err(_) if listed => names.tracks_dir(rel, abs),
+        Err(_) => {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            names.tracks_dir(parent, abs.parent().unwrap_or(abs))
+        }
+    }
+}
+
+/// Whether git tracks `rel`: as an indexed file, or as a directory with indexed names beneath it. The
+/// same test applies to each prefix of a candidate when its marker is chosen (T7).
+pub(crate) fn tracks_path(names: &TrackedNames, rel: &str, abs: &Path) -> bool {
+    names.tracks_file(rel, abs) || names.tracks_dir(rel, abs)
+}
+
+/// Whether the tracked rule holds `rel` as absent from git: the rule applies at `rel`, and git tracks
+/// neither the path nor anything beneath it. The prior of such a path binds no bytes (T8).
+pub(crate) fn held_absent(names: &TrackedNames, root: &Path, rel: &str) -> bool {
+    let abs = root.join(rel);
+    tracked_listing_applies(root, &abs) && !tracks_path(names, rel, &abs)
+}
+
+/// The path a candidate the tracked rule drops is held under: its top-most prefix that git does not
+/// track. Once the candidate is tracked, that prefix is too, so the proof's verdict changes (T7). A
+/// candidate with no untracked prefix is its own marker.
+pub(crate) fn untracked_marker(names: &TrackedNames, root: &Path, rel: &str) -> String {
+    rel.match_indices('/')
+        .map(|(end, _)| &rel[..end])
+        .chain(std::iter::once(rel))
+        .find(|prefix| !tracks_path(names, prefix, &root.join(prefix)))
+        .unwrap_or(rel)
+        .to_owned()
+}
+
+/// The identity an input recorded as absent has now. A name that exists but git does not track is
+/// still absent for the proof (T1 and T3). A name git tracks is present. Outside the tracked rule
+/// (T5) the identity is unchanged.
+fn absent_adjust(
+    root: &Path,
+    rel: &str,
+    now: Option<String>,
+    index: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    let id = now.as_deref()?;
+    if id == "a" {
+        return now;
+    }
+    let path = from_key(root, rel);
+    if !tracked_listing_applies(root, &path) {
+        return now;
+    }
+    let Ok(names) = index.get_or_init(|| TrackedNames::read(root)).as_ref() else {
+        return None;
+    };
+    if counts_as_tracked(names, rel, &path, false) {
+        now
+    } else {
+        Some("a".to_owned())
+    }
+}
+
+/// The identity a listed directory has now. A directory inside this checkout's own repository is
+/// identified by the tracked names in `index`, which an operation reads at most once; any other
+/// directory, and any path that is not a directory, by the identity `identify` reads.
+fn listed_id_now(
+    root: &Path,
+    path: &Path,
+    inside: bool,
+    ignore: &crate::ignore::Ignore,
+    index: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    if inside
+        && tracked_listing_applies(root, path)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+    {
+        let tracked = index.get_or_init(|| TrackedNames::read(root));
+        return tracked.as_ref().ok()?.listing_id(root, path, ignore).ok();
+    }
+    identify(path, inside, true)
+}
+
 /// Every byte counts, whatever the file is: source, binary, archive, model weights.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub fn hash_file(path: &Path) -> io::Result<String> {
     let (mut f, _) = open_regular_file(path)?;
     let mut h = blake3::Hasher::new();
@@ -331,54 +571,11 @@ fn hash_reader_with_oid(mut reader: impl Read, len: u64) -> io::Result<(String, 
     Ok((blake.finalize().to_hex().to_string(), oid))
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub fn hash_file_with_oid(path: &Path) -> io::Result<(String, Option<String>)> {
     let (file, metadata) = open_regular_file(path)?;
     let len = metadata.len();
     hash_reader_with_oid(file, len)
-}
-
-/// Hash the ordinary prior stream while retaining the opened descriptor's identity and length.
-#[cfg(target_os = "linux")]
-pub fn hash_file_with_identity(
-    path: &Path,
-    oids: bool,
-) -> io::Result<(String, Option<String>, Option<identity::BoundRead>)> {
-    struct Counted<'a> {
-        file: &'a mut fs::File,
-        bytes: u64,
-    }
-    impl Read for Counted<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let n = self.file.read(buffer)?;
-            self.bytes = self.bytes.saturating_add(n as u64);
-            Ok(n)
-        }
-    }
-
-    let (mut file, before) = open_regular_file(path)?;
-    let mut counted = Counted {
-        file: &mut file,
-        bytes: 0,
-    };
-    let (hash, oid) = if oids {
-        hash_reader_with_oid(&mut counted, before.len())?
-    } else {
-        let mut hash = blake3::Hasher::new();
-        hash.update_reader(&mut counted)?;
-        (hash.finalize().to_hex().to_string(), None)
-    };
-    let bytes = counted.bytes;
-    let bound = file
-        .metadata()
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|after| identity::BoundRead {
-            before: identity::file_stat(&before),
-            after: identity::file_stat(&after),
-            bytes,
-        });
-    Ok((hash, oid, bound))
 }
 
 fn hash_observed(path: &Path, oids: bool) -> io::Result<(String, Option<String>, fs::Metadata)> {
@@ -447,30 +644,49 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
     out.into_iter().map(|o| o.unwrap()).collect()
 }
 
+/// Compare recorded inputs under the default ignore rules. Production code passes a proof's own rules
+/// to `verify_with`.
+#[cfg(test)]
+pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
+    verify_with(
+        root,
+        inputs,
+        all,
+        &crate::ignore::Ignore::new(&[], None, &[]),
+    )
+}
+
 /// Compare recorded inputs with the tree as it is now.
 /// With `all == false` the scan stops at the first difference.
-pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
-    if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
-        return vec![mismatch];
-    }
+pub fn verify_with(
+    root: &Path,
+    inputs: &[Input],
+    all: bool,
+    ignore: &crate::ignore::Ignore,
+) -> Vec<Mismatch> {
+    let names = std::sync::OnceLock::new();
     let stop = AtomicBool::new(false);
     let results = par_map(inputs, |inp| {
         if !all && stop.load(Ordering::Relaxed) {
             return None;
         }
-        if inp.id == SOCKET_ROOT {
-            return None;
-        }
-        if inp.id == SOCKET_ABSENT {
-            let diff = socket_mismatch(inp);
-            if diff.is_some() {
-                stop.store(true, Ordering::Relaxed);
-            }
-            return diff;
+        if !known_id(&inp.id) {
+            stop.store(true, Ordering::Relaxed);
+            return Some(Mismatch {
+                path: inp.path.clone(),
+                why: "changed",
+            });
         }
         let inside = !inp.path.starts_with('/');
         let listed = inp.id.starts_with("dl:");
-        let now = identify(&from_key(root, &inp.path), inside, listed);
+        let path = from_key(root, &inp.path);
+        let now = if listed {
+            listed_id_now(root, &path, inside, ignore, &names)
+        } else if inp.id == "a" {
+            absent_adjust(root, &inp.path, identify(&path, inside, false), &names)
+        } else {
+            identify(&path, inside, false)
+        };
         let diff = mismatch(inp, now.as_deref());
         if diff.is_some() {
             stop.store(true, Ordering::Relaxed);
@@ -494,134 +710,6 @@ fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
         path: inp.path.clone(),
         why,
     })
-}
-
-/// Identities read while checking proofs that missed, keyed by the recorded path and listing mode.
-#[derive(Default)]
-#[cfg_attr(test, derive(Clone))]
-pub struct Seen {
-    entries: HashMap<String, [Option<Option<String>>; 2]>,
-}
-
-impl Seen {
-    pub fn get(&self, path: &str, listed: bool) -> Option<Option<&str>> {
-        self.entries
-            .get(path)
-            .and_then(|slots| slots[usize::from(listed)].as_ref().map(|id| id.as_deref()))
-    }
-
-    pub fn insert(&mut self, path: &str, listed: bool, id: Option<String>) {
-        self.entries.entry(path.to_owned()).or_default()[usize::from(listed)] = Some(id);
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.entries
-            .values()
-            .map(|slots| slots.iter().flatten().count())
-            .sum()
-    }
-}
-
-/// Reuse identities from earlier misses, recording only reads made by this miss.
-pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) -> Vec<Mismatch> {
-    if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
-        return vec![mismatch];
-    }
-    let stop = AtomicBool::new(false);
-    let known = &*seen;
-    let results = par_map(inputs, |inp| {
-        if !all && stop.load(Ordering::Relaxed) {
-            return None;
-        }
-        if inp.id == SOCKET_ROOT {
-            return Some((None, None));
-        }
-        if inp.id == SOCKET_ABSENT {
-            let diff = socket_mismatch(inp);
-            if diff.is_some() {
-                stop.store(true, Ordering::Relaxed);
-            }
-            return Some((diff, None));
-        }
-        let listed = inp.id.starts_with("dl:");
-        let mut read = None;
-        let now = match known.get(&inp.path, listed) {
-            Some(now) => now,
-            None => {
-                let inside = !inp.path.starts_with('/');
-                read = Some(identify(&from_key(root, &inp.path), inside, listed));
-                read.as_ref().and_then(|id| id.as_deref())
-            }
-        };
-        let diff = mismatch(inp, now);
-        if diff.is_some() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        Some((diff, read))
-    });
-    let missed = results
-        .iter()
-        .any(|result| result.as_ref().is_some_and(|(diff, _)| diff.is_some()));
-    let mut diffs = Vec::new();
-    for (inp, result) in inputs.iter().zip(results) {
-        if let Some((diff, read)) = result {
-            if missed {
-                if let Some(id) = read {
-                    seen.insert(&inp.path, inp.id.starts_with("dl:"), id);
-                }
-            }
-            diffs.extend(diff);
-        }
-    }
-    diffs
-}
-
-#[cfg(test)]
-static READ_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[cfg(test)]
-static READ_COUNTER_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
-#[cfg(test)]
-static READ_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) struct ReadCounter {
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl ReadCounter {
-    pub(crate) fn count(&self) -> usize {
-        READ_COUNTER.load(Ordering::Relaxed)
-    }
-}
-
-#[cfg(test)]
-impl Drop for ReadCounter {
-    fn drop(&mut self) {
-        *READ_COUNTER_ROOT.lock().unwrap() = None;
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn count_reads_under(root: &Path) -> ReadCounter {
-    let guard = READ_COUNTER_LOCK.lock().unwrap();
-    READ_COUNTER.store(0, Ordering::Relaxed);
-    *READ_COUNTER_ROOT.lock().unwrap() = Some(root.to_path_buf());
-    ReadCounter { _guard: guard }
-}
-
-#[cfg(test)]
-fn count_identity_read(path: &Path) {
-    if READ_COUNTER_ROOT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|root| path.starts_with(root))
-    {
-        READ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    }
 }
 
 #[cfg(test)]
@@ -650,287 +738,40 @@ mod tests {
         d
     }
 
-    fn seen_input(path: &str, id: impl Into<String>) -> Input {
-        Input {
-            path: path.to_owned(),
-            id: id.into(),
-            oid: None,
-            oid_basis: None,
-        }
-    }
-
-    fn seen_diffs(diffs: Vec<Mismatch>) -> Vec<(String, &'static str)> {
-        diffs.into_iter().map(|m| (m.path, m.why)).collect()
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn socket_absence_requires_a_clean_route_and_enoent() {
-        use std::os::unix::fs::symlink;
-        let d = fs::canonicalize(tmp("socket-absence")).unwrap();
-        let socket = d.join("s");
-        let fact = seen_input(socket.to_str().unwrap(), SOCKET_ABSENT);
-        let root = seen_input(d.to_str().unwrap(), SOCKET_ROOT);
-        let inputs = [fact, root];
-        let mut seen = Seen::default();
-        assert!(verify(&d, &inputs, true).is_empty());
-        assert!(verify_seen(&d, &inputs, true, &mut seen).is_empty());
-        assert_eq!(
-            verify(&d, &inputs[..1], true)[0].why,
-            "socket proof belongs to another checkout"
-        );
-        let other = tmp("socket-other-checkout");
-        assert_eq!(
-            verify_seen(&other, &inputs, true, &mut seen)[0].why,
-            "socket proof belongs to another checkout"
-        );
-        fs::remove_dir_all(other).unwrap();
-        assert!(route_is_symlink_free(&d.join("missing-parent/s")));
-        assert!(!route_is_symlink_free(Path::new("relative.sock")));
-        #[cfg(target_os = "linux")]
-        {
-            // The proc policy, not a symlink or an unrelated I/O error, rejects these paths.
-            assert!(fs::symlink_metadata("/proc").unwrap().is_dir());
-            assert!(fs::symlink_metadata("/proc/1").unwrap().is_dir());
-            let missing = Path::new("/proc/1/stoop-socket-proof-missing");
-            assert_eq!(
-                fs::symlink_metadata(missing).unwrap_err().raw_os_error(),
-                Some(libc::ENOENT)
-            );
-            assert!(!route_is_symlink_free(missing));
-            assert!(fs::symlink_metadata("/tmp").unwrap().is_dir());
-            assert!(!route_is_symlink_free(Path::new(
-                "/tmp/../proc/1/stoop-socket-proof-missing"
-            )));
+    fn unknown_input_id_is_changed() {
+        let root = tmp("unknown-input-id");
+        for id in ["future:kind", "socket:absent", "socket:root"] {
+            let input = Input {
+                path: "missing".into(),
+                id: id.into(),
+                oid: None,
+                oid_basis: None,
+            };
+            let result = verify(&root, &[input], true);
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].why, "changed");
         }
-        assert!(socket_mismatch(&seen_input(
-            d.join("missing-parent/s").to_str().unwrap(),
-            SOCKET_ABSENT
-        ))
-        .is_none());
-        symlink("/proc/self/cwd/s", &socket).unwrap();
-        assert_eq!(verify(&d, &inputs, true)[0].why, "route changed");
-        fs::remove_file(&socket).unwrap();
-        symlink(d.join("missing-target"), &socket).unwrap();
-        assert_eq!(socket_mismatch(&inputs[0]).unwrap().why, "route changed");
-        fs::remove_file(&socket).unwrap();
-        fs::create_dir(d.join("other")).unwrap();
-        symlink(d.join("other"), d.join("parent")).unwrap();
-        let parent_link = seen_input(d.join("parent/s").to_str().unwrap(), SOCKET_ABSENT);
-        assert_eq!(socket_mismatch(&parent_link).unwrap().why, "route changed");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        assert_eq!(
-            seen_diffs(verify_seen(&d, &inputs, true, &mut seen)),
-            vec![(socket.to_str().unwrap().to_owned(), "appeared")]
-        );
-        drop(listener);
-        fs::remove_file(&socket).unwrap();
-        fs::write(&socket, b"not a directory").unwrap();
-        let nested = seen_input(socket.join("s").to_str().unwrap(), SOCKET_ABSENT);
-        assert_eq!(socket_mismatch(&nested).unwrap().why, "route changed");
-        for error in [libc::ENOTDIR, libc::EACCES] {
-            assert_eq!(
-                socket_stat_mismatch(Err(io::Error::from_raw_os_error(error))),
-                Some("unreadable")
-            );
-        }
-        assert_eq!(
-            socket_mismatch(&seen_input("relative.sock", SOCKET_ABSENT))
-                .unwrap()
-                .why,
-            "unreadable"
-        );
-        fs::remove_dir_all(d).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
+    /// On macOS a tracked name answers under its decomposed spelling: APFS and HFS+ compare names after
+    /// Unicode normalisation, so the identity check finds the tracked file (T3).
+    #[cfg(target_os = "macos")]
     #[test]
-    fn verify_seen_reads_each_key_once_across_proofs() {
-        let d = tmp("seen-reads-once");
-        fs::write(d.join("a"), b"a").unwrap();
-        fs::write(d.join("b"), b"b").unwrap();
-        let a = seen_input("a", identify(&d.join("a"), true, false).unwrap());
-        let b = seen_input("b", identify(&d.join("b"), true, false).unwrap());
-        let missing1 = seen_input("missing1", "f:old");
-        let missing2 = seen_input("missing2", "f:old");
-        let reads = count_reads_under(&d);
-        let mut seen = Seen::default();
-        assert_eq!(
-            seen_diffs(verify_seen(
-                &d,
-                &[a.clone(), b.clone(), missing1.clone()],
-                false,
-                &mut seen,
-            )),
-            vec![("missing1".into(), "removed")]
-        );
-        assert_eq!(reads.count(), 3);
-        assert_eq!(
-            seen_diffs(verify_seen(
-                &d,
-                &[a.clone(), b.clone(), missing2],
-                false,
-                &mut seen,
-            )),
-            vec![("missing2".into(), "removed")]
-        );
-        assert_eq!(reads.count(), 4);
-        assert_eq!(
-            seen_diffs(verify_seen(&d, &[a, b, missing1], false, &mut seen)),
-            vec![("missing1".into(), "removed")]
-        );
-        assert_eq!(reads.count(), 4);
-        assert_eq!(seen.len(), 4);
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn verify_seen_matches_verify() {
-        fn draw(state: &mut u64) -> usize {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state as usize
-        }
-        let d = tmp("seen-random");
-        fs::create_dir(d.join("dir")).unwrap();
-        fs::create_dir(d.join("alias")).unwrap();
-        fs::write(d.join("file"), b"content").unwrap();
-        fs::write(d.join("dir/child"), b"child").unwrap();
-        let outside = crate::pathutil::to_key(&d.join("other-root"), &d.join("outside-missing"));
-        let file = identify(&d.join("file"), true, false).unwrap();
-        let listing = identify(&d.join("dir"), true, true).unwrap();
-        let paths = [
-            "file",
-            "dir",
-            "dir/child",
-            "missing",
-            "alias/../file",
-            outside.as_str(),
-        ];
-        let ids = [
-            "a",
-            "d",
-            "f:old",
-            "x:old",
-            "dl:old",
-            "u",
-            file.as_str(),
-            listing.as_str(),
-        ];
-        for all in [false, true] {
-            let mut state = 0xa329_f238_1c0d_cab1u64;
-            let mut seen = Seen::default();
-            for round in 0..160 {
-                let count = 1 + draw(&mut state) % 20;
-                let inputs: Vec<_> = (0..count)
-                    .map(|_| {
-                        let path = paths[draw(&mut state) % paths.len()];
-                        let id = ids[draw(&mut state) % ids.len()];
-                        seen_input(path, id)
-                    })
-                    .collect();
-                let expected = seen_diffs(verify(&d, &inputs, all));
-                let actual = seen_diffs(verify_seen(&d, &inputs, all, &mut seen));
-                assert_eq!(
-                    actual, expected,
-                    "all={all} round={round} inputs={inputs:?}"
-                );
-            }
-        }
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn verify_seen_keeps_only_what_it_read() {
-        let d = tmp("seen-only-read");
-        fs::write(d.join("a"), b"a").unwrap();
-        fs::write(d.join("unread"), b"later").unwrap();
-        let a = seen_input("a", identify(&d.join("a"), true, false).unwrap());
-        let unread = seen_input("unread", identify(&d.join("unread"), true, false).unwrap());
-        let outside = crate::pathutil::to_key(&d.join("other-root"), &d.join("outside-missing"));
-        let missing = seen_input(&outside, "f:old");
-        let reads = count_reads_under(&d);
-        let mut seen = Seen::default();
-        assert_eq!(
-            seen_diffs(verify_seen(
-                &d,
-                &[a.clone(), missing.clone(), unread.clone()],
-                false,
-                &mut seen,
-            )),
-            vec![(outside.clone(), "unreadable")]
-        );
-        assert_eq!(reads.count(), 2);
-        assert_eq!(seen.get("a", false), Some(Some(a.id.as_str())));
-        assert_eq!(seen.get(&outside, false), Some(None));
-        assert_eq!(seen.get("unread", false), None);
-        assert_eq!(seen.len(), 2);
-        assert_eq!(
-            seen_diffs(verify_seen(&d, &[unread, missing], false, &mut seen)),
-            vec![(outside, "unreadable")]
-        );
-        assert_eq!(reads.count(), 3);
-        assert_eq!(seen.len(), 3);
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn verify_seen_keeps_listed_and_unlisted_apart() {
-        let d = tmp("seen-listing-modes");
-        fs::create_dir(d.join("dir")).unwrap();
-        fs::write(d.join("dir/child"), b"child").unwrap();
-        let plain = seen_input("dir", "d");
-        let listed = seen_input("dir", identify(&d.join("dir"), true, true).unwrap());
-        let missing = seen_input("missing", "f:old");
-        for (first, second) in [(&plain, &listed), (&listed, &plain)] {
-            let mut seen = Seen::default();
-            assert_eq!(
-                seen_diffs(verify_seen(
-                    &d,
-                    &[first.clone(), missing.clone()],
-                    false,
-                    &mut seen,
-                )),
-                vec![("missing".into(), "removed")]
-            );
-            assert_eq!(
-                seen.get("dir", first.id.starts_with("dl:")),
-                Some(Some(first.id.as_str()))
-            );
-            assert_eq!(seen.get("dir", second.id.starts_with("dl:")), None);
-            assert_eq!(
-                seen_diffs(verify_seen(
-                    &d,
-                    &[second.clone(), missing.clone()],
-                    false,
-                    &mut seen,
-                )),
-                vec![("missing".into(), "removed")]
-            );
-            assert_eq!(seen.get("dir", false), Some(Some("d")));
-            assert_eq!(seen.get("dir", true), Some(Some(listed.id.as_str())));
-            assert_eq!(seen.len(), 3);
-        }
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn a_hit_keeps_no_identities() {
-        let d = tmp("seen-hit");
-        fs::write(d.join("a"), b"a").unwrap();
-        fs::write(d.join("b"), b"b").unwrap();
-        let a = seen_input("a", identify(&d.join("a"), true, false).unwrap());
-        let b = seen_input("b", identify(&d.join("b"), true, false).unwrap());
-        let missing = seen_input("missing", "f:old");
-        let mut seen = Seen::default();
-        assert!(verify_seen(&d, std::slice::from_ref(&a), false, &mut seen).is_empty());
-        assert_eq!(seen.len(), 0);
-        assert!(!verify_seen(&d, &[a.clone(), missing], false, &mut seen).is_empty());
-        assert_eq!(seen.len(), 2);
-        assert!(verify_seen(&d, &[a, b], false, &mut seen).is_empty());
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen.get("b", false), None);
-        fs::remove_dir_all(d).unwrap();
+    fn a_tracked_name_in_another_normal_form_is_tracked_on_macos() {
+        let dir = std::env::temp_dir().join(format!("stoop-nfd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        let composed = "caf\u{e9}.txt";
+        let decomposed = "cafe\u{301}.txt";
+        fs::write(dir.join(composed), b"tracked").unwrap();
+        git(&dir, &["add", "--", composed]);
+        let names = TrackedNames::read(&dir).unwrap();
+        assert!(names.folds, "a macOS volume takes the identity check");
+        assert!(tracks_path(&names, decomposed, &dir.join(decomposed)));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -956,6 +797,28 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracked_listing_preserves_non_utf8_names_and_matches_byte_patterns() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tmp("tracked-listing-non-utf8");
+        git(&root, &["init", "-q"]);
+        let dir = root.join("dir");
+        fs::create_dir(&dir).unwrap();
+        for name in [b"keep\xff.txt".as_slice(), b"drop\xff.log".as_slice()] {
+            fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), b"x").unwrap();
+        }
+        git(&root, &["add", "--", "dir"]);
+        let tracked = TrackedNames::read(&root).unwrap();
+        let ignore = crate::ignore::Ignore::new(&["*.log".into()], None, &[]);
+        let mut expected = vec![b"keep\xff.txt".to_vec()];
+        assert_eq!(
+            tracked.listing_id(&root, &dir, &ignore).unwrap(),
+            format!("dl:{}", list_hash_of_names(&mut expected))
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {
@@ -1344,7 +1207,7 @@ mod tests {
 #[cfg(test)]
 mod post_hash_tests {
     use super::*;
-    use crate::trace::identity::{Observation, ReadHash, Seen};
+    use crate::trace::identity::{Observation, Seen};
 
     #[test]
     fn a_write_between_the_hash_and_post_hash_stat_is_seen() {
@@ -1362,11 +1225,45 @@ mod post_hash_tests {
         });
         let (_, post) = identify_post(&path, true, false, false, false);
         let observation = Observation {
-            seen: Seen::File(first, ReadHash::NotNeeded),
+            seen: Seen::File(first),
             route_physical: true,
             appeared: false,
         };
         assert!(!identity::matches(&observation, &post, None));
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tracked_names_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_index_refuses_to_verify_a_tracked_listing() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "stoop-tracked-names-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/a"), b"a").unwrap();
+        let listing = format!("dl:{}", list_hash_of_names(&mut [b"a".to_vec()]));
+        let input = Input {
+            path: "dir".to_owned(),
+            id: listing,
+            oid: None,
+            oid_basis: None,
+        };
+
+        assert!(TrackedNames::read(&root).is_err());
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let mismatches = verify_with(&root, std::slice::from_ref(&input), true, &ignore);
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].why, "unreadable");
+        fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::ClearStoopEnv;
 #[allow(dead_code)]
 #[path = "../src/pass.rs"]
 mod wire;
@@ -480,6 +481,7 @@ fn command(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
         ])
         .args(opts)
         .args(["--", "sh", "-c", script]);
+    support::preserve_observer(&mut command);
     command
 }
 
@@ -499,6 +501,7 @@ fn shell_command(root: &Path, relay: &Path, script: &Path, job: &str, matrix: &s
         .current_dir(root)
         .arg("sh")
         .arg(script);
+    support::preserve_observer(&mut command);
     command
 }
 fn output(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Output {
@@ -852,7 +855,7 @@ fn unauthenticated_preflight_prepares_argv_and_reports_untraced() {
         let status = root.join("status.jsonl");
         let mut launcher = support::command("/bin/sh");
         launcher
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/tmp")
             .env("STOOP_REPORT", "off")
@@ -1250,24 +1253,6 @@ fn local_only_and_failed_upload_have_distinct_queue_counts() {
             .next()
             .is_some());
     }
-}
-
-#[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
-fn socket_absence_stays_local_but_retains_local_skip() {
-    let temp = Temp::new();
-    let relay = Relay::new(temp.0.join("relay.sock"));
-    let root = workspace(&temp.0, "socket-absence");
-    let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") in (0, errno.ENOENT, errno.ECONNREFUSED); s.close()'; printf ran"#;
-    let first = output(&root, &relay.path, script, &[]);
-    recorded(&first);
-    assert!(
-        stderr(&first).contains("socket-absence facts are not shared yet"),
-        "{}",
-        stderr(&first)
-    );
-    assert!(relay.state.lock().unwrap().records.is_empty());
-    skipped(&output(&root, &relay.path, script, &[]));
 }
 
 #[test]

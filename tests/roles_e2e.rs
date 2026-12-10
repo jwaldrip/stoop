@@ -3,6 +3,7 @@
 
 mod common;
 mod support;
+use support::ClearStoopEnv;
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 const SCRIPT: &str = "cat input >/dev/null; printf x > marker; [ \"$CONTROL\" != fail ] || exit 17";
-const TRACER: &str = "cat /proc/self/status";
+const ROLE_PROBE: &str = "cat input";
 
 struct Workspace {
     base: PathBuf,
@@ -37,10 +38,14 @@ impl Workspace {
         fs::write(root.join("input"), b"first").unwrap();
         Self { base, root, store }
     }
+    fn init_git(&self) {
+        common::git(&self.root, &["init", "-q"]);
+        common::git(&self.root, &["add", "--", "input"]);
+    }
 
     fn command(&self, action: &str, opts: &[&str], script: &str) -> Command {
         let mut command = support::stoop();
-        command.env_clear();
+        command.clear_stoop_env();
         common::clear_env(&mut command);
         command
             .env("PATH", "/usr/bin:/bin")
@@ -110,6 +115,14 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn overlay_was_launched(output: &Output) -> bool {
+    stderr(output).lines().any(|line| {
+        line.starts_with("stoop: overlay frontend=")
+            || line.starts_with("stoop: mounted NFS with")
+            || line.starts_with("stoop: overlay mounting ")
+    })
+}
+
 /// Compare proof and output state while ignoring local metrics bookkeeping.
 fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn visit(root: &Path, path: &Path, items: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
@@ -138,7 +151,7 @@ fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 #[test]
-fn check_role_prints_a_decision_without_a_tracer() {
+fn check_role_without_record_reports_run_decision() {
     let work = Workspace::new();
     let output = work.run(&["--no-record"], "exit 0", &[]);
     let err = stderr(&output);
@@ -148,16 +161,16 @@ fn check_role_prints_a_decision_without_a_tracer() {
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
-fn check_role_miss_runs_without_a_tracer() {
+fn check_role_miss_runs_without_overlay_launch() {
     let work = Workspace::new();
-    let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "1")]);
+    let output = work.run(
+        &[],
+        ROLE_PROBE,
+        &[("STOOP_NO_RECORD", "1"), ("STOOP_DEBUG", "1")],
+    );
     assert!(output.status.success(), "{}", stderr(&output));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let tracer = stdout
-        .lines()
-        .find(|line| line.starts_with("TracerPid:"))
-        .unwrap();
-    assert_eq!(tracer.split_whitespace().nth(1), Some("0"), "{tracer}");
+    assert_eq!(output.stdout, b"first");
+    assert!(!overlay_was_launched(&output), "{}", stderr(&output));
     assert!(
         !stderr(&output).contains("not traced"),
         "{}",
@@ -165,14 +178,13 @@ fn check_role_miss_runs_without_a_tracer() {
     );
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn check_role_miss_leaves_proof_store_files_unchanged() {
     let work = Workspace::new();
     fs::create_dir_all(work.store.join("proofs")).unwrap();
     fs::write(work.store.join("proofs/other.json"), b"other proof").unwrap();
     let before = snapshot(&work.store);
-    let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "1")]);
+    let output = work.run(&[], "cat input >/dev/null", &[("STOOP_NO_RECORD", "1")]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         !work.proof_path().exists(),
@@ -193,10 +205,16 @@ fn check_role_miss_leaves_proof_store_files_unchanged() {
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
-fn false_no_record_switch_records_the_same_command() {
+fn false_no_record_switch_launches_overlay_and_records() {
     let work = Workspace::new();
-    let output = work.run(&[], TRACER, &[("STOOP_NO_RECORD", "0")]);
+    let output = work.run(
+        &[],
+        ROLE_PROBE,
+        &[("STOOP_NO_RECORD", "0"), ("STOOP_DEBUG", "1")],
+    );
     assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(output.stdout, b"first");
+    assert!(overlay_was_launched(&output), "{}", stderr(&output));
     assert!(
         work.proof_path().exists(),
         "STOOP_NO_RECORD=0 did not record: {}",
@@ -341,7 +359,7 @@ fn a_whole_command_recorded_under_shadow_skips_without_it() {
     let work = Workspace::new();
     let first = work.run(&[], SCRIPT, &[("STOOP_SHADOW", "1")]);
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );
@@ -482,7 +500,6 @@ fn failed_restore_usage_before_launch_never_drops_a_proof() {
     assert!(!err.contains("stoop: dropped "), "{err}");
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn unreadable_new_switches_are_on() {
     for switch in ["STOOP_NO_RECORD", "STOOP_SHADOW", "STOOP_DROP_ON_FAILURE"] {
@@ -589,7 +606,7 @@ fn hook_shadow_reuses_the_old_full_environment_guard() {
         .output()
         .unwrap();
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );
@@ -637,7 +654,7 @@ fn hook_force_includes_a_noisy_environment_name() {
         .output()
         .unwrap();
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );
@@ -675,12 +692,7 @@ fn local_drop_warns_that_sync_copies_may_be_used_again() {
             .status()
             .unwrap()
             .success());
-        assert!(Command::new("git")
-            .args(["init", "-q"])
-            .arg(&work.root)
-            .status()
-            .unwrap()
-            .success());
+        work.init_git();
         assert!(Command::new("git")
             .arg("-C")
             .arg(&work.root)
@@ -838,12 +850,7 @@ fn refused_key_bypasses_synced_proof_and_late_refusal_stops_a_hit() {
         .status()
         .unwrap()
         .success());
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .arg(&work.root)
-        .status()
-        .unwrap()
-        .success());
+    work.init_git();
     assert!(Command::new("git")
         .arg("-C")
         .arg(&work.root)
@@ -966,7 +973,6 @@ fn refused_key_bypasses_synced_proof_and_late_refusal_stops_a_hit() {
     assert!(!fetched.exists(), "late refusal imported a remote proof");
 }
 
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
 fn default_failed_miss_keeps_proofs_and_reverting_skips() {
     let work = Workspace::new();
@@ -1088,26 +1094,27 @@ fn passing_record_run_keeps_the_previous_seven_proofs() {
 
 #[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 #[test]
-fn shadow_check_hit_runs_without_a_tracer_and_keeps_proof_bytes() {
+fn shadow_check_hit_runs_without_overlay_and_keeps_proof_bytes() {
     let work = Workspace::new();
-    let script = "cat input >/dev/null; printf x > marker; cat /proc/self/status";
-    let first = work.run(&[], script, &[]);
+    let script = "cat input >/dev/null; printf x > marker; printf role-probe";
+    let first = work.run(&[], script, &[("STOOP_DEBUG", "1")]);
     assert!(first.status.success(), "{}", stderr(&first));
+    assert!(overlay_was_launched(&first), "{}", stderr(&first));
     let before = fs::read(work.proof_path()).unwrap();
     fs::remove_file(work.root.join("marker")).unwrap();
-    let output = work.run(&["--no-record"], script, &[("STOOP_SHADOW", "1")]);
+    let output = work.run(
+        &["--no-record"],
+        script,
+        &[("STOOP_SHADOW", "1"), ("STOOP_DEBUG", "1")],
+    );
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         stderr(&output).contains("stoop: would skip role:"),
         "{}",
         stderr(&output)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let tracer = stdout
-        .lines()
-        .find(|line| line.starts_with("TracerPid:"))
-        .unwrap();
-    assert_eq!(tracer.split_whitespace().nth(1), Some("0"), "{tracer}");
+    assert_eq!(output.stdout, b"role-probe");
+    assert!(!overlay_was_launched(&output), "{}", stderr(&output));
     assert!(work.root.join("marker").exists());
     assert_eq!(fs::read(work.proof_path()).unwrap(), before);
 }
@@ -1123,12 +1130,7 @@ fn check_role_can_use_a_remote_proof_without_writing_its_store() {
         .status()
         .unwrap()
         .success());
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .arg(&work.root)
-        .status()
-        .unwrap()
-        .success());
+    work.init_git();
     assert!(Command::new("git")
         .arg("-C")
         .arg(&work.root)
@@ -1189,4 +1191,53 @@ fn failed_record_without_proofs_leaves_proof_store_untouched() {
             stderr(&output)
         );
     }
+}
+
+fn assert_overlay_start_failed(err: &str) {
+    let line = err
+        .lines()
+        .find(|line| line.starts_with("stoop: not traced (overlay could not start:"))
+        .unwrap_or_else(|| panic!("missing overlay startup refusal: {err}"));
+    println!("{line}");
+}
+
+#[test]
+fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
+    let work = Workspace::new();
+    work.record();
+    let before = fs::read(work.proof_path()).unwrap();
+    fs::write(work.root.join("input"), b"changed").unwrap();
+    for (check, fail) in [(false, false), (false, true), (true, false), (true, true)] {
+        let options: &[&str] = if check { &["--no-record"] } else { &[] };
+        let mut command = work.command("run", options, SCRIPT);
+        support::fail_overlay_start(&mut command, &work.base);
+        let output = command
+            .env("CONTROL", if fail { "fail" } else { "pass" })
+            .output()
+            .unwrap();
+        let err = stderr(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(if fail { 17 } else { 0 }),
+            "{err}"
+        );
+        assert!(work.root.join("marker").exists(), "{err}");
+        if !check {
+            assert_overlay_start_failed(&err);
+        }
+        assert_eq!(fs::read(work.proof_path()).unwrap(), before, "{err}");
+        fs::remove_file(work.root.join("marker")).unwrap();
+    }
+}
+
+#[test]
+fn unavailable_overlay_without_a_prior_proof_stores_no_proof() {
+    let work = Workspace::new();
+    let mut command = work.command("run", &[], SCRIPT);
+    support::fail_overlay_start(&mut command, &work.base);
+    let output = command.env("CONTROL", "fail").output().unwrap();
+    let err = stderr(&output);
+    assert_eq!(output.status.code(), Some(17), "{err}");
+    assert_overlay_start_failed(&err);
+    assert!(!work.proof_path().exists(), "proof was stored: {err}");
 }

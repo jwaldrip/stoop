@@ -17,7 +17,6 @@ foreach ($arg in @('run', '--observer', 'overlay', '--root', $checkout, '--store
         '--key', 'cargo-fixture', '--allow-network', '--', $cargo, 'build', '--offline')) {
     $start.ArgumentList.Add($arg)
 }
-$start.Environment['STOOP_SHIMS'] = 'off'
 $start.Environment['STOOP_DEBUG'] = '1'
 $start.Environment['STOOP_SMB_TRACE'] = '1'
 $start.Environment['STOOP_REPORT'] = 'off'
@@ -40,7 +39,7 @@ foreach ($expected in @('Cargo.toml', 'src/main.rs')) {
 }
 if (-not (Test-Path -LiteralPath (Join-Path $checkout 'target\debug\overlay-fixture.exe'))) { throw 'Cargo build output missing from checkout' }
 if (Test-Path -LiteralPath (Join-Path $base '.checkout.stoop-overlay-marker')) { throw 'Cargo overlay marker survived' }
-$mapping = @(net.exe use | Where-Object { $_ -match '\\\\127\.0\.0\.1\\ovnfs(?:\s|$)' })
+$mapping = @(net.exe use | Where-Object { $_ -match '\\\\(?:127\.0\.0\.1|(?:0{1,4}-){7}0{0,3}1\.ipv6-literal\.net)\\ovnfs(?:\s|$)' })
 if ($mapping.Count) { throw "Cargo overlay mapping survived: $mapping" }
 Write-Host 'CARGO_OVERLAY_OK'
 Remove-Item -LiteralPath $base -Recurse -Force

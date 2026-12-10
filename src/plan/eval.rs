@@ -88,8 +88,17 @@ struct VirtualTree<'a> {
     tree: &'a mut GitTree,
     overlay: BTreeMap<String, Option<String>>,
     erased: BTreeSet<String>,
+    ignore: Option<crate::ignore::Ignore>,
 }
 impl VirtualTree<'_> {
+    /// Whether the planned commit holds nothing at `path`, where the tracked rule applies (see
+    /// `input::tracked_listing_applies`): no file, link, submodule, or directory with entries beneath it.
+    fn absent_from_tree(&self, path: &str) -> bool {
+        crate::input::tracked_listing_applies(self.tree.root(), &self.tree.root().join(path))
+            && self.tree.entry(path).is_none()
+            && self.tree.child_names_raw(path).is_empty()
+    }
+
     fn erased_at(&self, path: &str) -> bool {
         self.erased.contains(path)
             || path
@@ -194,6 +203,11 @@ impl VirtualTree<'_> {
             return Err("git metadata is not represented by the commit tree".into());
         }
         let state = self.state(p)?;
+        // A path the tracked rule dropped is held as absent from git (T7). The planned commit decides it,
+        // so an untracked output of an earlier step does not make it appear.
+        if expected == "a" && self.absent_from_tree(p) {
+            return Ok(Answer::plain("a".into()));
+        }
         Ok(match state {
             State::Absent => Answer::plain("a".into()),
             State::File(Identity::Recorded(id)) | State::Link(Identity::Recorded(id)) => {
@@ -253,16 +267,26 @@ impl VirtualTree<'_> {
                     format!("{p}/").into_bytes()
                 };
                 let mut names = self.tree.child_names_raw(if p == "." { "" } else { p });
-                let overlay_prefix = String::from_utf8(prefix.clone()).expect("UTF-8 path");
-                for (path, _) in self
-                    .overlay
-                    .range(overlay_prefix.clone()..)
-                    .take_while(|(path, _)| path.starts_with(&overlay_prefix))
-                {
-                    let rest = &path.as_bytes()[prefix.len()..];
-                    if let Some(name) = rest.split(|b| *b == b'/').next().filter(|s| !s.is_empty())
+                let dir = if p == "." {
+                    self.tree.root().to_path_buf()
+                } else {
+                    self.tree.root().join(p)
+                };
+                // Where the listing is the tracked names, an untracked name is not in it (see
+                // `input::TrackedNames`); elsewhere every name on disk is.
+                if !crate::input::tracked_listing_applies(self.tree.root(), &dir) {
+                    let overlay_prefix = String::from_utf8(prefix.clone()).expect("UTF-8 path");
+                    for (path, _) in self
+                        .overlay
+                        .range(overlay_prefix.clone()..)
+                        .take_while(|(path, _)| path.starts_with(&overlay_prefix))
                     {
-                        names.insert(name.to_vec());
+                        let rest = &path.as_bytes()[prefix.len()..];
+                        if let Some(name) =
+                            rest.split(|b| *b == b'/').next().filter(|s| !s.is_empty())
+                        {
+                            names.insert(name.to_vec());
+                        }
                     }
                 }
                 if p == "." {
@@ -272,6 +296,13 @@ impl VirtualTree<'_> {
                 for name in names {
                     let mut child = prefix.clone();
                     child.extend_from_slice(&name);
+                    if self
+                        .ignore
+                        .as_ref()
+                        .is_some_and(|ignore| ignore.is_ignored_bytes(&child))
+                    {
+                        continue;
+                    }
                     let present = match std::str::from_utf8(&child) {
                         Ok(child) => !matches!(self.state(child)?, State::Absent),
                         Err(_) => !self.erased_at(p),
@@ -409,7 +440,7 @@ fn known_github(name: &str) -> bool {
     name == "GITHUB_JOB" || crate::gha::context::VERIFIED_VARS.contains(&name)
 }
 
-use crate::trace::version::{MIN_PLANNABLE_OVERLAY_VERSION, MIN_PLANNABLE_RECORDER_VERSION};
+use crate::trace::version::MIN_PLANNABLE_OVERLAY_VERSION;
 
 /// Resolve only runner labels whose platform is known without executing the job.
 fn declared_platform(runs_on: &serde_json::Value) -> Option<(&'static str, &'static str)> {
@@ -430,29 +461,17 @@ fn declared_platform(runs_on: &serde_json::Value) -> Option<(&'static str, &'sta
     }
 }
 
-fn is_overlay_proof(proof: &Proof) -> bool {
-    proof
-        .provenance
-        .as_ref()
-        .is_some_and(|p| p.tracer.starts_with("overlay-"))
-}
-
 fn proof_platform(proof: &Proof, spec: &JobSpec, record: &JobRecord) -> Result<(), &'static str> {
     let p = proof.provenance.as_ref().ok_or("proof lacks provenance")?;
-    let overlay = p.tracer.starts_with("overlay-");
-    let floor = if overlay {
-        MIN_PLANNABLE_OVERLAY_VERSION
-    } else {
-        MIN_PLANNABLE_RECORDER_VERSION
-    };
-    if p.version < floor {
-        return Err("recorder too old: re-record");
-    }
     if p.os != "linux"
-        || !(p.tracer == "ptrace-seccomp" || (overlay && p.contract == Some(2)))
+        || !p.tracer.starts_with("overlay-")
+        || p.contract != Some(2)
         || !matches!(p.arch.as_str(), "x86_64" | "aarch64")
     {
         return Err("proof uses an unsupported platform or tracer");
+    }
+    if p.version < MIN_PLANNABLE_OVERLAY_VERSION {
+        return Err("recorder too old: re-record");
     }
     if let Some((os, arch)) = declared_platform(&spec.runs_on) {
         if p.os != os || p.arch != arch {
@@ -771,18 +790,6 @@ fn evaluate(
                 format!("step {index}: probe cannot be evaluated"),
             );
         }
-        if !is_overlay_proof(proof)
-            && !crate::proof::satisfies_environment_floor(
-                proof,
-                &crate::proof::environment_floor(&loaded),
-                crate::proof::hook_enumeration_floor(&loaded),
-            )
-        {
-            return decision(
-                Code::Unplannable,
-                format!("step {index}: runtime hook dependencies are not bound by its proof"),
-            );
-        }
         proofs.push(loaded.swap_remove(proof_index));
     }
     evidence.steps = steps.len();
@@ -792,6 +799,7 @@ fn evaluate(
         tree: ctx.tree,
         overlay: BTreeMap::new(),
         erased: BTreeSet::new(),
+        ignore: None,
     };
     let ignore_text = match tree.tree.entry(".stoopignore").cloned() {
         None => None,
@@ -839,8 +847,9 @@ fn evaluate(
                 format!("step {index}: an earlier step changes .stoopignore"),
             );
         }
-        let patterns =
-            crate::ignore::Ignore::from_text(ignore_text.as_deref(), flags, &[]).patterns();
+        let step_ignore = crate::ignore::Ignore::from_text(ignore_text.as_deref(), flags, &[]);
+        let patterns = step_ignore.patterns();
+        tree.ignore = Some(step_ignore);
         if proof.ignore.as_ref().is_none_or(|saved| {
             saved.iter().collect::<BTreeSet<_>>() != patterns.iter().collect::<BTreeSet<_>>()
         }) {
@@ -871,26 +880,7 @@ fn evaluate(
                 return $result
             };
         }
-        if let Some(input) = proof
-            .inputs
-            .iter()
-            .find(|input| input.id == crate::input::SOCKET_ABSENT)
-        {
-            stop!(decision(
-                Code::Unplannable,
-                format!(
-                    "step {index}: socket absence {} is host state the planner cannot check",
-                    input.path
-                ),
-            ));
-        }
         for input in &proof.inputs {
-            if input.id == crate::input::SOCKET_ROOT {
-                stop!(decision(
-                    Code::Unplannable,
-                    format!("step {index}: socket checkout {}", input.path)
-                ));
-            }
             if input.path.contains('\u{fffd}')
                 || input.path.chars().any(char::is_control)
                 || !(input.id == "a"
@@ -1255,12 +1245,9 @@ fn evaluate(
     Decision {
         skip: true,
         code: Code::Proved,
-        detail: if proofs.iter().any(is_overlay_proof) {
+        detail:
             "repository inputs match; outside inputs, environment, network and time are assumed"
-        } else {
-            "repository inputs match; outside inputs and environment are assumed"
-        }
-        .into(),
+                .into(),
         evidence: None,
         mismatches: Vec::new(),
         refusals: Vec::new(),
@@ -1519,9 +1506,9 @@ mod tests {
             provenance: Some(crate::trace::Provenance {
                 os: "linux".into(),
                 arch: "x86_64".into(),
-                tracer: "ptrace-seccomp".into(),
-                version: MIN_PLANNABLE_RECORDER_VERSION,
-                contract: None,
+                tracer: "overlay-nfs".into(),
+                version: MIN_PLANNABLE_OVERLAY_VERSION,
+                contract: Some(2),
             }),
             env: BTreeMap::new(),
             inputs,
@@ -1639,22 +1626,19 @@ mod tests {
     }
 
     #[test]
-    fn ptrace_current_version_keeps_its_planning_detail() {
+    fn old_tracer_provenance_is_not_plannable() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
-        p.provenance.as_mut().unwrap().version = crate::trace::version::TRACER_VERSION;
+        let provenance = p.provenance.as_mut().unwrap();
+        provenance.tracer = "ptrace-seccomp".into();
+        provenance.version = 15;
+        provenance.contract = None;
         f.install(vec![p]);
-        let result = f.decide(BTreeMap::new());
-        assert!(result.skip);
-        assert_eq!(result.code, Code::Proved);
-        assert_eq!(
-            result.detail,
-            "repository inputs match; outside inputs and environment are assumed"
-        );
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::ProofPlatform);
     }
 
     #[test]
-    fn mixed_observers_report_overlay_assumptions() {
+    fn multiple_overlay_proofs_report_network_and_time_assumptions() {
         let mut f = Fixture::new();
         f.install(vec![proof(vec![]), overlay_proof(vec![])]);
         let result = f.decide(BTreeMap::new());
@@ -1666,62 +1650,38 @@ mod tests {
     }
 
     #[test]
-    fn socket_markers_are_refused_for_every_observer() {
-        for marker in [crate::input::SOCKET_ABSENT, crate::input::SOCKET_ROOT] {
-            for overlay in [false, true] {
-                let mut f = Fixture::new();
-                let mut p = if overlay {
-                    overlay_proof(vec![])
-                } else {
-                    proof(vec![])
-                };
-                f.install(vec![p.clone()]);
-                assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-                p.inputs.push(input("socket", marker));
-                replace_first(&mut f, p);
-                let result = f.decide(BTreeMap::new());
-                assert_eq!(
-                    result.code,
-                    Code::Unplannable,
-                    "{marker} overlay={overlay}: {}",
-                    result.detail
-                );
-            }
+    fn unknown_input_ids_are_unplannable() {
+        for marker in ["future:kind", "socket:absent", "socket:root"] {
+            let mut f = Fixture::new();
+            let mut p = overlay_proof(vec![]);
+            f.install(vec![p.clone()]);
+            assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+            p.inputs.push(input("unknown", marker));
+            replace_first(&mut f, p);
+            assert_eq!(f.decide(BTreeMap::new()).code, Code::Unplannable);
         }
     }
 
     #[test]
-    fn overlay_does_not_require_hook_floors_but_ptrace_does() {
+    fn overlay_cools_unknown_or_legacy_hook_floors() {
         for field in ["names", "enumeration", "legacy"] {
-            for overlay in [false, true] {
-                let mut f = Fixture::new();
-                let mut p = if overlay {
-                    overlay_proof(vec![])
-                } else {
-                    proof(vec![])
-                };
-                f.install(vec![p.clone()]);
-                assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-                let relevance = p.env_relevance.as_mut().unwrap();
-                match field {
-                    "names" => relevance.hook_floor = None,
-                    "enumeration" => relevance.hook_enumeration_floor = None,
-                    "legacy" => relevance.hook_floor_legacy = true,
-                    _ => unreachable!(),
-                }
-                replace_first(&mut f, p);
-                let result = f.decide(BTreeMap::new());
-                assert_eq!(
-                    result.code,
-                    if overlay {
-                        Code::Proved
-                    } else {
-                        Code::Unplannable
-                    },
-                    "{field} overlay={overlay}: {}",
-                    result.detail
-                );
+            let mut f = Fixture::new();
+            let mut p = overlay_proof(vec![]);
+            f.install(vec![p.clone()]);
+            assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+            let relevance = p.env_relevance.as_mut().unwrap();
+            match field {
+                "names" => relevance.hook_floor = None,
+                "enumeration" => relevance.hook_enumeration_floor = None,
+                "legacy" => relevance.hook_floor_legacy = true,
+                _ => unreachable!(),
             }
+            replace_first(&mut f, p);
+            assert_eq!(
+                f.decide(BTreeMap::new()).code,
+                Code::ProofMissing,
+                "{field}"
+            );
         }
     }
 
@@ -1817,6 +1777,144 @@ mod tests {
         fs::write(f.root.join("fixtures/data"), "changed").unwrap();
         commit_paths(&mut f, &["fixtures", ".stoopignore"]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::RulesChanged);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_read_an_untracked_file_is_held_as_absent_from_git() {
+        use crate::overlay::Host;
+        let mut f = Fixture::new();
+        fs::write(f.root.join("dir/b"), b"untracked").unwrap();
+        // The host reports physical paths, and macOS /var is /private/var: use the physical root.
+        let root = std::fs::canonicalize(&f.root).unwrap();
+        let host =
+            crate::overlay::host_unix::UnixHost::new(std::slice::from_ref(&root), []).unwrap();
+        let (dir, _) = host
+            .lookup(host.root(0), std::ffi::OsStr::new("dir"))
+            .unwrap();
+        let (file, _) = host.lookup(dir, std::ffi::OsStr::new("b")).unwrap();
+        host.read(file, 0, &mut [0u8; 16]).unwrap();
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let recorded = crate::run::assemble(&root, &root, &host.finish(), &ignore).unwrap();
+        let held = recorded.inputs.iter().find(|input| input.path == "dir/b");
+        assert_eq!(held.map(|input| input.id.as_str()), Some("a"));
+        f.install(vec![proof(recorded.inputs)]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(f.root.join("dir/b"), b"changed").unwrap();
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        commit_paths(&mut f, &["dir/b"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
+    fn an_input_held_as_absent_from_git_ignores_an_earlier_untracked_output() {
+        let mut f = Fixture::new();
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("dist", "a"), input("dist/x", "a")]);
+        first.outputs.push(input("dist", "d"));
+        first.outputs.push(input("dist/x", &file_id(b"built")));
+        f.install(vec![first, proof(vec![input("dist", "a")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+    }
+
+    #[test]
+    fn an_input_held_as_absent_from_git_counts_a_path_the_tree_holds() {
+        let mut f = Fixture::new();
+        fs::create_dir_all(f.root.join("src")).unwrap();
+        fs::write(f.root.join("src/gen"), b"tracked").unwrap();
+        commit_paths(&mut f, &["src/gen"]);
+        f.install(vec![proof(vec![input("src/gen", "a")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
+    fn a_tracked_name_an_earlier_step_removed_still_reads_as_absent() {
+        let mut f = Fixture::new();
+        fs::write(f.root.join("old.txt"), b"tracked").unwrap();
+        commit_paths(&mut f, &["old.txt"]);
+        let mut first = proof(vec![]);
+        first.removed.push("old.txt".into());
+        f.install(vec![first, proof(vec![input("old.txt", "a")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+    }
+
+    #[test]
+    fn a_nested_repository_name_keeps_the_earlier_step_output() {
+        let mut f = Fixture::new();
+        let nested = f.root.join("sub");
+        fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "-q"]);
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("sub", "a"), input("sub/x", "a")]);
+        first.outputs.push(input("sub", "d"));
+        first.outputs.push(input("sub/x", &file_id(b"made")));
+        f.install(vec![first, proof(vec![input("sub/x", "a")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
+    fn an_untracked_output_prior_proves_until_git_tracks_the_path() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("cache")).unwrap();
+        fs::write(f.root.join("cache/out"), b"restored").unwrap();
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("cache", "a"), input("cache/out", "a")]);
+        first.outputs.push(input("cache", "d"));
+        first.outputs.push(input("cache/out", &file_id(b"built")));
+        f.install(vec![first]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        commit_paths(&mut f, &["cache/out"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::PriorChanged);
+    }
+
+    #[test]
+    fn a_tracked_output_prior_still_binds_its_bytes() {
+        let mut f = Fixture::new();
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("dir/a", &file_id(b"tracked"))]);
+        first.outputs.push(input("dir/a", &file_id(b"built")));
+        f.install(vec![first]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(f.root.join("dir/a"), b"changed").unwrap();
+        commit_paths(&mut f, &["dir/a"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::PriorChanged);
+    }
+
+    fn fixture_with_ignored_tracked_name() -> Fixture {
+        let mut f = Fixture::new();
+        fs::write(f.root.join("dir/ign"), b"ignored").unwrap();
+        fs::write(f.root.join(".stoopignore"), "ign\n").unwrap();
+        commit_paths(&mut f, &["dir", ".stoopignore"]);
+        f
+    }
+
+    #[test]
+    fn tracked_name_excluded_by_stoopignore_is_left_out_of_the_planned_listing() {
+        let rules = crate::ignore::Ignore::from_text(Some("ign\n"), &[], &[]);
+        let unfiltered = crate::ignore::Ignore::new(&[], None, &[]);
+        let mut f = fixture_with_ignored_tracked_name();
+        let names = crate::input::TrackedNames::read(&f.root).unwrap();
+        let dir = f.root.join("dir");
+        let listed = names.listing_id(&f.root, &dir, &rules).unwrap();
+        let counted = names.listing_id(&f.root, &dir, &unfiltered).unwrap();
+        assert_ne!(
+            listed, counted,
+            "the rule must exclude dir/ign from the listing"
+        );
+
+        // The recorder saved the listing under the committed rule. The planner drops dir/ign too,
+        // so its listing matches and the job is skipped.
+        let mut saved = proof(vec![input("dir", &listed)]);
+        saved.ignore = Some(rules.patterns());
+        f.install(vec![saved]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+
+        // Control: a listing that still counts dir/ign differs from the planner's, so nothing is skipped.
+        let mut f = fixture_with_ignored_tracked_name();
+        let mut saved = proof(vec![input("dir", &counted)]);
+        saved.ignore = Some(rules.patterns());
+        f.install(vec![saved]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
     }
 
     #[test]
@@ -1998,62 +2096,25 @@ mod tests {
         assert_eq!(decision.code, Code::OldProof, "{}", decision.detail);
     }
 
-    fn assert_socket_absence_is_unplannable(mut f: Fixture, socket: std::path::PathBuf) {
-        let name = socket.to_str().unwrap().to_owned();
-        let mut inputs = vec![input(&name, crate::input::SOCKET_ABSENT)];
-        if socket.parent() == Some(f.root.as_path()) {
-            inputs.push(input("s", "a"));
-        }
-        f.install(vec![proof(inputs)]);
-        let missing = f.decide(BTreeMap::new());
-        assert!(!missing.skip);
-        assert_eq!(missing.code, Code::Unplannable);
-        assert!(missing.detail.contains(&name), "{}", missing.detail);
-        assert!(missing
-            .detail
-            .contains("host state the planner cannot check"));
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let appeared = f.decide(BTreeMap::new());
-        assert!(!appeared.skip);
-        assert_eq!(appeared.code, Code::Unplannable);
-        assert!(appeared.detail.contains(&name), "{}", appeared.detail);
-        drop(listener);
-        fs::remove_file(socket).unwrap();
-    }
-
-    #[test]
-    fn outside_socket_absence_is_unplannable() {
-        let f = Fixture::new();
-        let socket = f.root.with_extension("sock");
-        assert_socket_absence_is_unplannable(f, socket);
-    }
-
-    #[test]
-    fn in_repository_socket_absence_is_unplannable() {
-        let f = Fixture::new();
-        let socket = f.root.join("s");
-        assert_socket_absence_is_unplannable(f, socket);
-    }
-
     #[test]
     fn proof_platform_is_bound_to_declared_or_recorded_job_platform() {
         let cases = [
             (
                 "ubuntu-24.04-arm",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 None,
                 Code::ProofPlatform,
             ),
             ("ubuntu-latest", None, None, Code::ProofPlatform),
             (
                 "custom-runner",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 Some(("Linux", "X64")),
                 Code::Proved,
             ),
             (
                 "custom-runner",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 Some(("Linux", "ARM64")),
                 Code::ProofPlatform,
             ),
@@ -2065,7 +2126,7 @@ mod tests {
             ),
             (
                 "custom-runner",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 None,
                 Code::ProofPlatform,
             ),
@@ -2077,25 +2138,25 @@ mod tests {
             ),
             (
                 "windows-latest",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 None,
                 Code::ProofPlatform,
             ),
             (
                 "custom-runner",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 Some(("Windows", "X64")),
                 Code::ProofPlatform,
             ),
             (
                 "custom-runner",
-                Some(("linux", "riscv64", "ptrace-seccomp")),
+                Some(("linux", "riscv64", "overlay-nfs")),
                 Some(("Linux", "riscv64")),
                 Code::ProofPlatform,
             ),
             (
                 "custom-runner",
-                Some(("windows", "x86_64", "ptrace-seccomp")),
+                Some(("windows", "x86_64", "overlay-nfs")),
                 Some(("Windows", "X64")),
                 Code::ProofPlatform,
             ),
@@ -2108,8 +2169,8 @@ mod tests {
                 os: os.into(),
                 arch: arch.into(),
                 tracer: tracer.into(),
-                version: MIN_PLANNABLE_RECORDER_VERSION,
-                contract: None,
+                version: MIN_PLANNABLE_OVERLAY_VERSION,
+                contract: Some(2),
             });
             f.install(vec![p]);
             if let Some((os, arch)) = host {
@@ -2125,7 +2186,7 @@ mod tests {
 
     #[test]
     fn older_recorder_semantics_are_not_plannable() {
-        let current = crate::trace::version::TRACER_VERSION;
+        let current = crate::trace::version::OVERLAY_VERSION;
         for (version, expected) in [(current - 1, Code::ProofPlatform), (current, Code::Proved)] {
             let mut f = Fixture::new();
             let mut p = proof(vec![]);
@@ -2146,16 +2207,19 @@ mod tests {
     fn version_14_unix_peer_proofs_are_not_plannable() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
-        p.provenance.as_mut().unwrap().version = 14;
+        let provenance = p.provenance.as_mut().unwrap();
+        provenance.version = 14;
+        provenance.tracer = "ptrace-seccomp".into();
+        provenance.contract = None;
         f.install(vec![p]);
         let result = f.decide(BTreeMap::new());
         assert_eq!(result.code, Code::ProofPlatform, "{}", result.detail);
-        assert!(result.detail.contains("recorder too old: re-record"));
+        assert!(result.detail.contains("unsupported platform or tracer"));
     }
 
     #[test]
     fn older_recorder_is_blocked_on_custom_runner_host_fallback() {
-        let current = crate::trace::version::TRACER_VERSION;
+        let current = crate::trace::version::OVERLAY_VERSION;
         for (version, expected) in [(current - 1, Code::ProofPlatform), (current, Code::Proved)] {
             let mut f = Fixture::new();
             f.spec.runs_on = serde_json::json!("custom-runner");
@@ -2179,10 +2243,10 @@ mod tests {
     }
 
     #[test]
-    fn recorder_semantics_floor_tracks_the_production_tracer_version() {
+    fn recorder_semantics_floor_tracks_the_overlay_version() {
         assert_eq!(
-            MIN_PLANNABLE_RECORDER_VERSION,
-            crate::trace::version::TRACER_VERSION
+            MIN_PLANNABLE_OVERLAY_VERSION,
+            crate::trace::version::OVERLAY_VERSION
         );
     }
 
@@ -2387,15 +2451,25 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
     #[test]
-    fn listing_matches_runtime_and_overlay() {
+    fn listing_matches_runtime_tracked_names() {
         let mut f = Fixture::new();
-        let initial = crate::input::identify(&f.root.join("dir"), true, true).unwrap();
+        let tracked = |f: &Fixture| {
+            crate::input::TrackedNames::read(&f.root)
+                .unwrap()
+                .listing_id(
+                    &f.root,
+                    &f.root.join("dir"),
+                    &crate::ignore::Ignore::new(&[], None, &[]),
+                )
+                .unwrap()
+        };
+        let initial = tracked(&f);
         let mut first = proof(vec![input("dir", &initial)]);
         first.removed.push("dir/a".into());
         first.outputs.push(input("dir/b", &file_id(b"new")));
         fs::remove_file(f.root.join("dir/a")).unwrap();
         fs::write(f.root.join("dir/b"), b"new").unwrap();
-        let after = crate::input::identify(&f.root.join("dir"), true, true).unwrap();
+        let after = tracked(&f);
         f.install(vec![first, proof(vec![input("dir", &after)])]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
@@ -2652,6 +2726,49 @@ mod tests {
         f.install(vec![proof(vec![input("dir", &id)])]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_utf8_tracked_names_obey_ignore_rules_in_planned_listings() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut f = Fixture::new();
+        let dir = f.root.join("dir");
+        let keep = std::ffi::OsStr::from_bytes(b"keep\xff.txt");
+        let excluded = std::ffi::OsStr::from_bytes(b"drop\xff.log");
+        fs::write(dir.join(keep), b"kept").unwrap();
+        fs::write(dir.join(excluded), b"ignored").unwrap();
+        fs::write(f.root.join(".stoopignore"), "*.log\n").unwrap();
+        commit_paths(&mut f, &["dir", ".stoopignore"]);
+        let rules = crate::ignore::Ignore::from_text(Some("*.log\n"), &[], &[]);
+        let mut expected_names = vec![b"a".to_vec(), b"keep\xff.txt".to_vec()];
+        let id = format!(
+            "dl:{}",
+            crate::input::list_hash_of_names(&mut expected_names)
+        );
+        let mut saved = proof(vec![input("dir", &id)]);
+        saved.ignore = Some(rules.patterns());
+        f.install(vec![saved]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(
+            dir.join(std::ffi::OsStr::from_bytes(b"new\xff.txt")),
+            b"new",
+        )
+        .unwrap();
+        commit_paths(&mut f, &["dir"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
+    fn listing_that_names_an_untracked_file_is_refused() {
+        let mut f = Fixture::new();
+        fs::write(f.root.join("dir/untracked"), b"not in git").unwrap();
+        // The identity a recorder gives the listed directory when it counts every name on disk.
+        let mut names = vec![b"a".to_vec(), b"untracked".to_vec()];
+        let id = format!("dl:{}", crate::input::list_hash_of_names(&mut names));
+        f.install(vec![proof(vec![input("dir", &id)])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
     #[test]
     fn newest_failure_is_reported() {
         let mut f = Fixture::new();
@@ -2670,6 +2787,7 @@ mod tests {
             tree: &mut f.tree,
             overlay: BTreeMap::from([("gen/x".into(), Some(file_id(b"x")))]),
             erased: BTreeSet::new(),
+            ignore: None,
         };
         assert!(matches!(virtual_tree.state("gen"), Ok(State::Dir)));
     }
@@ -3077,7 +3195,6 @@ mod tests {
             &[],
             "",
             &[],
-            &BTreeMap::new(),
         ));
         f.install(vec![p]);
         let decision = f.decide(BTreeMap::new());
@@ -3086,16 +3203,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_refuses_a_proof_without_the_hook_floor_marker() {
-        let mut f = Fixture::new();
-        let mut p = proof(vec![]);
-        p.env_relevance.as_mut().unwrap().hook_floor = None;
-        f.install(vec![p]);
-        assert!(!f.decide(BTreeMap::new()).skip);
-    }
-
-    #[test]
-    fn planner_refuses_hook_observations_without_recorded_values() {
+    fn planner_discards_legacy_hook_observations_before_evaluation() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
         p.env_relevance = Some(crate::env_relevance::EnvRelevance {
@@ -3112,50 +3220,9 @@ mod tests {
             BTreeMap::from([("GITHUB_HEAD_REF".into(), "feature".into())]),
         ] {
             let decision = f.decide(vars);
-            assert_eq!(decision.code, Code::Unplannable);
+            assert_eq!(decision.code, Code::ProofMissing);
             assert!(!decision.skip);
         }
-    }
-
-    #[test]
-    fn planner_cannot_reuse_a_proof_older_than_hook_dependencies() {
-        let mut f = Fixture::new();
-        f.install(vec![proof(vec![])]);
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-        let mut newer = proof(vec![]);
-        newer.created = 95;
-        newer.env_relevance = Some(crate::env_relevance::EnvRelevance {
-            reasons: BTreeMap::from([("GITHUB_HEAD_REF".into(), "read through a hook".into())]),
-            hook_floor: Some(BTreeSet::from(["GITHUB_HEAD_REF".into()])),
-            hook_enumeration_floor: Some(false),
-            ..Default::default()
-        });
-        newer
-            .env
-            .insert("GITHUB_HEAD_REF".into(), crate::run::ENV_UNSET.into());
-        f.proofs.save("sh-0", newer).unwrap();
-        let decision = f.decide(BTreeMap::from([(
-            "GITHUB_HEAD_REF".into(),
-            "feature".into(),
-        )]));
-        assert_eq!(decision.code, Code::Unplannable);
-        assert!(!decision.skip);
-    }
-
-    #[test]
-    fn planner_refuses_a_proof_older_than_hook_enumeration() {
-        let mut f = Fixture::new();
-        f.install(vec![proof(vec![])]);
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-        let mut newer = proof(vec![]);
-        newer.created = 95;
-        let relevance = newer.env_relevance.as_mut().unwrap();
-        relevance.hook_enumeration_floor = Some(true);
-        relevance.full_environment = true;
-        f.proofs.save("sh-0", newer).unwrap();
-        let decision = f.decide(BTreeMap::new());
-        assert_eq!(decision.code, Code::Unplannable);
-        assert!(!decision.skip);
     }
 
     #[test]
@@ -3617,6 +3684,7 @@ mod tests {
             tree: &mut f.tree,
             overlay: BTreeMap::from([("build/out".into(), Some(file_id(b"ok")))]),
             erased: BTreeSet::new(),
+            ignore: None,
         };
         assert!(matches!(virtual_tree.state("build/out"), Ok(State::Absent)));
     }

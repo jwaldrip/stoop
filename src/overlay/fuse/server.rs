@@ -7,14 +7,10 @@ use super::{
 use crate::overlay::{Bind, Endpoint, Host, Running, Server};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixDatagram;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-const WORKERS: usize = 4;
-const QUEUE: usize = 64;
 
 #[derive(Default)]
 struct Requests {
@@ -55,7 +51,6 @@ struct Active {
     stop: Arc<AtomicBool>,
     requests: RequestGate,
     threads: Vec<JoinHandle<()>>,
-    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Running for Active {
@@ -63,45 +58,27 @@ impl Running for Active {
         &self.endpoint
     }
 
-    /// A WouldBlock result means a worker has not stopped; the caller must veto recording.
+    /// A WouldBlock result means a transport has not stopped; the caller must veto recording.
     fn shutdown(&mut self) -> io::Result<()> {
         let (lock, _) = &*self.requests;
         lock.lock().unwrap_or_else(|e| e.into_inner()).stopping = true;
         self.stop.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while !self.threads.iter().all(JoinHandle::is_finished) {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "FUSE transport threads have not stopped",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
         for thread in self.threads.drain(..) {
             if thread.join().is_err() {
                 lock.lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .reply_error
                     .get_or_insert_with(|| "FUSE transport thread panicked".to_string());
-            }
-        }
-        let deadline = Instant::now() + Duration::from_millis(100);
-        loop {
-            let finished = self
-                .workers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .all(JoinHandle::is_finished);
-            if finished {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "FUSE workers have not stopped",
-                ));
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-        let mut workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
-        for worker in workers.drain(..) {
-            if worker.join().is_err() {
-                lock.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .reply_error
-                    .get_or_insert_with(|| "FUSE worker thread panicked".to_string());
             }
         }
         let requests = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -162,21 +139,15 @@ impl Server for FuseServer {
             stop: Arc::clone(&stop),
             requests: Arc::new((Mutex::new(Requests::default()), Condvar::new())),
             threads: Vec::new(),
-            workers: Arc::new(Mutex::new(Vec::new())),
         };
         for (export, fd) in fds.into_iter().enumerate() {
             let requests = Arc::clone(&active.requests);
             let state = Arc::new(State::new(Arc::clone(&host), export as u32));
             let stopped = Arc::clone(&stop);
-            let workers = Arc::clone(&active.workers);
-            let (ready_tx, ready_rx) = mpsc::sync_channel(1);
             let thread = thread::Builder::new()
                 .name(format!("stoop-fuse-{export}"))
-                .spawn(move || serve(fd, state, stopped, requests, workers, ready_tx))?;
+                .spawn(move || serve(fd, state, stopped, requests))?;
             active.threads.push(thread);
-            ready_rx
-                .recv()
-                .map_err(|_| io::Error::other("FUSE worker setup failed"))??;
         }
         Ok(Box::new(active))
     }
@@ -187,6 +158,14 @@ pub(super) fn process(state: &State, bytes: &[u8]) -> Option<Vec<u8>> {
     let unique = wire::get_u64(bytes, 8).ok()?;
     if unique == 0 || opcode == 2 || opcode == 42 {
         return None;
+    }
+    #[cfg(feature = "fault-injection")]
+    {
+        // Fault injection for the review probe: INIT is answered, then the server never
+        // answers another request, so a mount that exists but does not serve.
+        if opcode != 26 && std::env::var_os("STOOP_TEST_FUSE_NO_REPLY").is_some() {
+            return None;
+        }
     }
     let request = match Request::parse(bytes) {
         Ok(request) => request,
@@ -247,111 +226,18 @@ fn connection_gone(error: &io::Error) -> bool {
     )
 }
 
-fn serve(
-    fd: OwnedFd,
-    state: Arc<State>,
-    stop: Arc<AtomicBool>,
-    gate: RequestGate,
-    workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    ready: mpsc::SyncSender<io::Result<()>>,
-) {
-    let wake_pair = UnixDatagram::pair().and_then(|(read, write)| {
-        read.set_nonblocking(true)?;
-        write.set_nonblocking(true)?;
-        Ok((read, Arc::new(write)))
-    });
-    let (wake_read, wake_write) = match wake_pair {
-        Ok(pair) => pair,
-        Err(error) => {
-            let _ = ready.send(Err(error));
-            return;
-        }
-    };
+fn serve(fd: OwnedFd, state: Arc<State>, stop: Arc<AtomicBool>, gate: RequestGate) {
     let _transport_exit = TransportExit(Arc::clone(&gate));
-    let (requests_tx, requests_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
-    let requests_rx = Arc::new(Mutex::new(requests_rx));
-    let (replies_tx, replies_rx) = mpsc::sync_channel::<Vec<u8>>(QUEUE);
-    for index in 0..WORKERS {
-        let requests = Arc::clone(&requests_rx);
-        let replies = replies_tx.clone();
-        let wake = Arc::clone(&wake_write);
-        let state = Arc::clone(&state);
-        let gate = Arc::clone(&gate);
-        let spawn = thread::Builder::new()
-            .name(format!("stoop-fuse-worker-{index}"))
-            .spawn(move || loop {
-                let request = requests.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                let Ok(request) = request else {
-                    break;
-                };
-                let _ = wake.send(&[1]);
-                let flight = {
-                    let mut requests = gate.0.lock().unwrap_or_else(|e| e.into_inner());
-                    if requests.stopping {
-                        break;
-                    }
-                    requests.in_flight += 1;
-                    InFlight(Arc::clone(&gate))
-                };
-                let reply = process(&state, &request);
-                drop(flight);
-                if let Some(reply) = reply {
-                    if replies.send(reply).is_err() {
-                        break;
-                    }
-                    let _ = wake.send(&[1]);
-                }
-            });
-        match spawn {
-            Ok(worker) => workers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(worker),
-            Err(error) => {
-                let _ = ready.send(Err(error));
-                return;
-            }
-        }
-    }
-    let _ = ready.send(Ok(()));
-    drop(replies_tx);
     let raw = fd.as_raw_fd();
     let mut seen_request = false;
-    let mut pending = None;
     let mut buffer = vec![0u8; MAX_REQUEST];
     while !stop.load(Ordering::Acquire) {
-        while let Ok(reply) = replies_rx.try_recv() {
-            if let Err(error) = write_response(raw, &reply, &stop) {
-                let terminal = connection_gone(&error);
-                let mut requests = gate.0.lock().unwrap_or_else(|e| e.into_inner());
-                requests
-                    .reply_error
-                    .get_or_insert_with(|| format!("FUSE reply failed: {error}"));
-                if terminal {
-                    return;
-                }
-            }
-        }
-        if let Some(request) = pending.take() {
-            match requests_tx.try_send(request) {
-                Ok(()) => {}
-                Err(mpsc::TrySendError::Full(request)) => pending = Some(request),
-                Err(mpsc::TrySendError::Disconnected(_)) => break,
-            }
-        }
-        let mut pollfds = [
-            libc::pollfd {
-                fd: raw,
-                events: if pending.is_none() { libc::POLLIN } else { 0 },
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: wake_read.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let count = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, 20) };
+        let mut pollfd = libc::pollfd {
+            fd: raw,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let count = unsafe { libc::poll(&mut pollfd, 1, 20) };
         if count < 0 {
             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -361,11 +247,7 @@ fn serve(
         if count == 0 {
             continue;
         }
-        if pollfds[1].revents & libc::POLLIN != 0 {
-            let mut wake = [0u8; 64];
-            while wake_read.recv(&mut wake).is_ok() {}
-        }
-        let events = pollfds[0].revents;
+        let events = pollfd.revents;
         if events & (libc::POLLHUP | libc::POLLNVAL) != 0 {
             break;
         }
@@ -377,7 +259,7 @@ fn serve(
             thread::sleep(Duration::from_millis(20));
             continue;
         }
-        if events & libc::POLLIN == 0 || pending.is_some() {
+        if events & libc::POLLIN == 0 {
             continue;
         }
         let count = unsafe { libc::read(raw, buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -396,6 +278,27 @@ fn serve(
             break;
         }
         seen_request = true;
-        pending = Some(buffer[..count as usize].to_vec());
+        let flight = {
+            let mut requests = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+            if requests.stopping {
+                break;
+            }
+            requests.in_flight += 1;
+            InFlight(Arc::clone(&gate))
+        };
+        let reply = process(&state, &buffer[..count as usize]);
+        drop(flight);
+        if let Some(reply) = reply {
+            if let Err(error) = write_response(raw, &reply, &stop) {
+                let terminal = connection_gone(&error);
+                let mut requests = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                requests
+                    .reply_error
+                    .get_or_insert_with(|| format!("FUSE reply failed: {error}"));
+                if terminal {
+                    return;
+                }
+            }
+        }
     }
 }

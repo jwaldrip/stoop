@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::ClearStoopEnv;
 
 use serde_json::{json, Value};
 use std::ffi::CString;
@@ -31,7 +32,7 @@ impl Fixture {
     fn command(&self) -> Command {
         let mut command = support::stoop();
         command
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)
             .env("GITHUB_ACTIONS", "true")

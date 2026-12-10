@@ -40,7 +40,7 @@ struct Shared {
     preauth: Arc<std::sync::atomic::AtomicUsize>,
     receive_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
-struct SmbRunning {
+pub(crate) struct SmbRunning {
     endpoint: Endpoint,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -58,13 +58,14 @@ impl Server for SmbServer {
             }
         };
         Self::start_with_listener(host, TcpListener::bind(address)?)
+            .map(|server| server as Box<dyn Running>)
     }
 }
 impl SmbServer {
     pub(crate) fn start_with_listener(
         host: Arc<dyn Host>,
         listener: TcpListener,
-    ) -> io::Result<Box<dyn Running>> {
+    ) -> io::Result<Box<SmbRunning>> {
         let address = listener.local_addr()?;
         if !address.ip().is_loopback() {
             return Err(io::Error::new(
@@ -112,7 +113,7 @@ impl SmbServer {
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
-                        let Ok(handle) = stream.try_clone() else {
+                        let Ok(handle) = clone_private(&stream) else {
                             continue;
                         };
                         let mut clients = state.clients.lock().unwrap();
@@ -165,6 +166,13 @@ impl SmbServer {
             shared,
             thread: Some(thread),
         }))
+    }
+}
+
+#[cfg(windows)]
+impl SmbRunning {
+    pub(crate) fn open_paths(&self) -> Vec<String> {
+        self.shared.locks.open_paths(3)
     }
 }
 impl Running for SmbRunning {
@@ -1105,15 +1113,47 @@ mod smb1_bootstrap_tests {
     }
 }
 
+/// Clear inheritance on a socket handle. Measured on Rust 1.97.1 (windows-2025): `accept`
+/// returns a non-inheritable socket, while `try_clone` returns an inheritable one.
+#[cfg(windows)]
+pub(crate) fn make_non_inheritable(socket: &TcpStream) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetHandleInformation(object: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    let handle = socket.as_raw_socket() as usize as *mut std::ffi::c_void;
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn make_non_inheritable(_socket: &TcpStream) -> io::Result<()> {
+    Ok(())
+}
+
+/// Clone a socket for a server thread. On Windows (Rust 1.97.1, windows-2025), `accept` returns
+/// a non-inheritable socket but `try_clone` returns an inheritable one, and a child spawned while
+/// that clone exists inherits it. The inherited copy keeps the TCP connection open after the
+/// server process is killed, so the peer sees no close.
+fn clone_private(stream: &TcpStream) -> io::Result<TcpStream> {
+    let clone = stream.try_clone()?;
+    make_non_inheritable(&clone)?;
+    Ok(clone)
+}
+
 fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
     let mut wire_trace = WireTrace::new(&stream);
     let handshake_deadline = std::time::Instant::now() + Duration::from_secs(10);
     let mut preauth = Some(preauth);
     let mut connection = Connection::new(Arc::clone(&shared.locks));
-    let Ok(shutdown_stream) = stream.try_clone() else {
+    let Ok(shutdown_stream) = clone_private(&stream) else {
         return;
     };
-    let Ok(output_stream) = stream.try_clone() else {
+    let Ok(output_stream) = clone_private(&stream) else {
         return;
     };
     if output_stream
@@ -1656,5 +1696,105 @@ mod shutdown_tests {
         drop(peer);
         worker.join().unwrap();
         assert!(result.is_ok(), "read ignored the server stop flag");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod inheritance_tests {
+    use super::*;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetHandleInformation(object: *mut std::ffi::c_void, flags: *mut u32) -> i32;
+    }
+
+    fn inherits(socket: &TcpStream) -> bool {
+        use std::os::windows::io::AsRawSocket;
+        let mut flags = 0u32;
+        let handle = socket.as_raw_socket() as usize as *mut std::ffi::c_void;
+        assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+        flags & 0x1 != 0
+    }
+
+    /// Kills and reaps the child on every exit path, including a failed assertion.
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Measured on Rust 1.97.1, windows-2025: `accept` returns a non-inheritable socket.
+    #[test]
+    fn accepted_socket_is_not_inheritable() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(!inherits(&accepted), "accepted socket is inheritable");
+    }
+
+    /// `clone_private` returns a socket that children do not inherit.
+    #[test]
+    fn private_clone_is_not_inheritable() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let clone = clone_private(&accepted).unwrap();
+        assert!(!inherits(&clone), "private clone is inheritable");
+    }
+
+    /// A child spawned while the server holds clones must not keep the peer's connection open
+    /// after the server drops its sockets.
+    #[test]
+    fn peer_sees_close_when_child_inherits_no_clone() {
+        use std::process::{Command, Stdio};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        // Can-fail control: with plain `try_clone`, the child inherits both copies and the peer
+        // sees no close. The probe runs this test with STOOP_TEST_PLAIN_SMB_CLONE=1 and expects
+        // it to fail with the message below.
+        let plain = std::env::var_os("STOOP_TEST_PLAIN_SMB_CLONE").is_some();
+        let copy = |socket: &TcpStream| {
+            if plain {
+                socket.try_clone().unwrap()
+            } else {
+                clone_private(socket).unwrap()
+            }
+        };
+        let (first, second) = (copy(&accepted), copy(&accepted));
+        let child = Command::new("cmd")
+            .args(["/c", "ping", "-n", "9", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let _child = KillOnDrop(child);
+        drop(accepted);
+        drop(first);
+        drop(second);
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut byte = [0u8; 1];
+        match peer.read(&mut byte) {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                panic!("peer saw no close within 2 s: {error}")
+            }
+            other => panic!("peer read unexpected data or error: {other:?}"),
+        }
     }
 }

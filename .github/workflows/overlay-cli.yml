@@ -6,9 +6,12 @@ on:
       - 'src/overlay/**'
       - 'src/run.rs'
       - 'src/main.rs'
-      - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
+      - 'scripts/overlay-semantics.sh'
+      - 'scripts/overlay-review-inputs.sh'
+      - 'scripts/overlay-review-host.sh'
+      - 'scripts/overlay-review-launch.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -17,12 +20,19 @@ on:
       - 'src/overlay/**'
       - 'src/run.rs'
       - 'src/main.rs'
-      - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
+      - 'scripts/overlay-semantics.sh'
+      - 'scripts/overlay-review-inputs.sh'
+      - 'scripts/overlay-review-host.sh'
+      - 'scripts/overlay-review-launch.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('overlay-cli-pr-{0}', github.ref) || format('overlay-cli-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   cli:
@@ -30,16 +40,62 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tier: [fuse-userns, fuse-sudo, nfs-sudo, fuse-host]
     runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install NFS client utilities
-        run: sudo apt-get update && sudo apt-get install -y nfs-common make
+      - name: Install overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      - name: Allow unprivileged user namespaces for the rootless tier
+        if: matrix.tier == 'fuse-userns'
+        run: |
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 0
       - name: Build stoop
         id: build
-        run: cargo build --bin stoop
-      - name: Run the CLI proof through sudo helper
-        run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop"
+        run: cargo build --locked --bin stoop
+      - name: Check overlay doctor
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PWD/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor.log"
+          grep -Fx "stoop: overlay $STOOP_OVERLAY_TIERS: available (probe content recorded)" "$RUNNER_TEMP/doctor.log"
+      - name: Check doctor across tiers and a blocked user namespace
+        if: matrix.runner == 'ubuntu-24.04' && matrix.tier == 'fuse-sudo'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STOOP_OVERLAY_TIERS=fuse-userns,fuse-sudo,nfs-sudo,fuse-host "$PWD/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor-all.log"
+          for tier in fuse-userns fuse-sudo nfs-sudo fuse-host; do
+            grep -F "stoop: overlay $tier:" "$RUNNER_TEMP/doctor-all.log"
+          done
+          if unshare -Ur true >/dev/null 2>&1; then
+            echo 'User namespaces are available; no blocked-tier control on this runner.'
+          else
+            set +e
+            STOOP_OVERLAY_TIERS=fuse-userns "$PWD/target/debug/stoop" doctor >"$RUNNER_TEMP/doctor-blocked.log" 2>&1
+            rc=$?
+            set -e
+            cat "$RUNNER_TEMP/doctor-blocked.log"
+            test "$rc" -eq 1
+            grep -F 'stoop: overlay fuse-userns: unavailable (' "$RUNNER_TEMP/doctor-blocked.log"
+          fi
+      - name: Prove an unavailable tier fails
+        if: matrix.runner == 'ubuntu-24.04' && matrix.tier == 'fuse-sudo'
+        run: |
+          log="$RUNNER_TEMP/unavailable-tier.log"
+          if bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" unavailable-control >"$log" 2>&1; then
+            cat "$log"
+            echo "FAIL unavailable tier was accepted"
+            exit 1
+          fi
+          cat "$log"
+          grep -qF 'FAIL requested tier unavailable-control did not start' "$log"
+          echo "PASS unavailable tier was rejected"
+      - name: Run the CLI proof on the selected tier
+        run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
       - name: Run overlay parity proof
         run: bash scripts/overlay-parity-proof.sh "$PWD/target/debug/stoop"
       - name: Run overlay regression tests
@@ -66,7 +122,7 @@ jobs:
             target="${entry%% *}"
             test_name="${entry#* }"
             log="$RUNNER_TEMP/overlay-regression-$test_name.log"
-            if STOOP_OBSERVER=overlay cargo test --locked --test "$target" "$test_name" -- --exact --nocapture >"$log" 2>&1 &&
+            if cargo test --locked --test "$target" "$test_name" -- --exact --nocapture >"$log" 2>&1 &&
               grep -qE '^test result: ok\. 1 passed; 0 failed;' "$log"; then
               echo "PASS $target::$test_name"
             else
@@ -76,3 +132,107 @@ jobs:
             fi
           done
           exit "$fail"
+      - name: Test file-command switch in normal build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --locked --bin stoop file_command_fault_switch_is_feature_gated -- --nocapture
+      - name: Run overlay semantics with switches on normal build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          STOOP_TEST_NO_BOUND_PRIORS: '1'
+          STOOP_TEST_NO_FILE_COMMAND_CHECK: '1'
+        run: bash scripts/overlay-semantics.sh "$PWD/target/debug/stoop"
+      - name: Select the current stoop shell
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: printf '%s\n' "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
+      - name: Write first Actions output
+        id: semantics_first
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: stoop sh {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}/s3m2-shell-store
+          STOOP_NO_RECORD: '0'
+          STOOP_OFF: '0'
+          STOOP_FULL: '0'
+          STOOP_REPORT: 'off'
+        run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
+      - name: Write second Actions output
+        id: semantics_second
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: stoop sh {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}/s3m2-shell-store
+          STOOP_NO_RECORD: '0'
+          STOOP_OFF: '0'
+          STOOP_FULL: '0'
+          STOOP_REPORT: 'off'
+        run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
+      - name: Verify Actions outputs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          FIRST_OUTPUT: ${{ steps.semantics_first.outputs.v }}
+          SECOND_OUTPUT: ${{ steps.semantics_second.outputs.v }}
+        run: |
+          test "$FIRST_OUTPUT" = seen
+          test "$SECOND_OUTPUT" = seen
+          echo 'PASS S6 Actions outputs: first=seen second=seen'
+      - name: Run the inputs review cases
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/overlay-review-inputs.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
+      - name: Run the host review cases
+        # stoop: unwrapped, the cases mount the observer under test and compare each result with a native run.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/overlay-review-host.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
+      - name: Check expected-fault mode rejects a normal build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          log="$RUNNER_TEMP/overlay-expected-fault-normal.log"
+          if bash scripts/overlay-semantics.sh "$PWD/target/debug/stoop" --expect-fault >"$log" 2>&1; then
+            cat "$log"
+            echo 'FAIL expected-fault accepted a normal build'
+            exit 1
+          fi
+          cat "$log"
+          for n in 1 2 3 4 5 6 7; do grep -qxF "PASS S$n" "$log"; done
+          for row in T7-FILE T7-DIR T8-control T8 T5 G1 G1-WRITE G2 G3 ROOT-LISTING; do grep -qxF "PASS $row" "$log"; done
+          grep -qxF 'S3 did not expose the expected fault' "$log"
+          grep -qxF 'S6 did not expose the expected fault' "$log"
+          grep -qxF 'T8-control did not expose the expected fault' "$log"
+          grep -qxF 'overall: FAIL' "$log"
+          echo 'PASS expected-fault rejected a normal build'
+      - name: Build fault-injection stoop
+        id: fault-build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo build --locked --features fault-injection --bin stoop
+      - name: Test file-command switch in fault build
+        if: ${{ !cancelled() && steps.fault-build.outcome == 'success' }}
+        run: cargo test --locked --features fault-injection --bin stoop file_command_fault_switch_is_feature_gated -- --nocapture
+      - name: Run expected overlay faults
+        if: ${{ !cancelled() && steps.fault-build.outcome == 'success' }}
+        run: bash scripts/overlay-semantics.sh "$PWD/target/debug/stoop" --expect-fault
+
+  launch-review:
+    name: Launch review (${{ matrix.runner }} ${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tier: [fuse-userns, fuse-sudo, nfs-sudo, fuse-host]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      - name: Allow unprivileged user namespaces for the rootless tier
+        if: matrix.tier == 'fuse-userns'
+        run: |
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 0
+      - name: Build fault-injection stoop
+        # stoop: unwrapped, the job needs the binary this build produces and a skipped build leaves none.
+        run: cargo build --locked --features fault-injection --bin stoop
+      - name: Run the launch review cases
+        # stoop: unwrapped, the script mounts and kills the observer under test.
+        run: bash scripts/overlay-review-launch.sh "$PWD/target/debug/stoop" "${{ matrix.tier }}"

@@ -2540,7 +2540,7 @@ mod tests {
             cwd: Some(String::new()),
             scope: None,
             shell_identity: None,
-            provenance: Some(crate::trace::Provenance::current()),
+            provenance: Some(crate::trace::Provenance::overlay()),
             env: BTreeMap::new(),
             inputs: vec![],
             outputs: vec![],

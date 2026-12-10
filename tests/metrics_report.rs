@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::ClearStoopEnv;
 
 use serde_json::{json, Value};
 use std::fs;
@@ -29,7 +30,8 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let temp = root.join("runner");
-        fs::create_dir_all(root.join("work/.git")).unwrap();
+        fs::create_dir_all(root.join("work")).unwrap();
+        support::git(&root.join("work"), &["init", "-q"]);
         fs::create_dir(&temp).unwrap();
         let bin = root.join("fixture-curl");
         fs::create_dir(&bin).unwrap();
@@ -51,7 +53,7 @@ done
     fn command(&self, url: &str) -> Command {
         let mut command = support::stoop();
         command
-            .env_clear()
+            .clear_stoop_env()
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.root.join("fixture-curl").display()),

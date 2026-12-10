@@ -28,18 +28,19 @@ impl Workspace {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        support::git(&root, &["init", "-q"]);
         Self(root)
     }
 
     fn cli(&self, args: &[&str]) -> Output {
-        support::stoop()
+        let mut command = support::stoop();
+        command
             .current_dir(&self.0)
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .args(args)
-            .output()
-            .unwrap()
+            .env("PATH", "/usr/bin:/bin");
+        support::preserve_observer(&mut command);
+        command.args(args).output().unwrap()
     }
 
     fn proof_file(&self, key: &str) -> PathBuf {
@@ -134,57 +135,6 @@ fn traced_recording_is_timed_and_the_skip_and_listing_show_it() {
     let listing = workspace.cli(&["ls"]);
     checked(&listing);
     assert!(proof_line(&listing, "timer").ends_with("\ttook 1s"));
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
-#[test]
-fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
-    let workspace = Workspace::new();
-    let path = workspace.proof_file("manual");
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let proof = json!({
-        "v": tracer_version::PROOF_VERSION,
-        "key": "manual",
-        "proofs": [{
-            "created": 4_000_000_000u64,
-            "argv": ["sh", "-c", "exit 73"],
-            "cwd": "",
-            "provenance": {
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "tracer": "ptrace-seccomp",
-                "version": tracer_version::TRACER_VERSION
-            },
-            "env": {"PATH": blake3::hash(b"/usr/bin:/bin").to_hex().to_string()},
-            "env_relevance": {
-                "reasons": {"PATH": "allowlisted"},
-                "ignored": [],
-                "complete": true,
-                "mention_hash": blake3::hash(b"env-relevance-v2:false:sh -c exit 73 ").to_hex().to_string(),
-                "hook_floor": [],
-                "hook_enumeration_floor": false
-            },
-            "inputs": [],
-            "outputs": [],
-            "ignore": ["/proc", "/sys", "/dev", "/run", "/tmp", "/var/tmp", "/var/run",
-                       "/etc/resolv.conf", "/etc/hosts", "/etc/hostname", "/etc/mtab", ".stoop"],
-            "allow_network": false,
-            "probes": {}
-        }]
-    });
-    fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
-    let output = workspace.cli(&["run", "--key", "manual", "--", "sh", "-c", "exit 73"]);
-    checked(&output);
-    let line = skip_line(&output, "manual");
-    assert!(line.ends_with("ms)"), "{line}");
-    assert!(!line.contains("the recorded run took"), "{line}");
-    let listing = workspace.cli(&["ls"]);
-    checked(&listing);
-    let line = proof_line(&listing, "manual");
-    assert!(line.ends_with("\ttook ?"), "{line}");
 }
 
 #[test]

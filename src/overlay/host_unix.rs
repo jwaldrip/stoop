@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn component(name: &OsStr) -> io::Result<CString> {
@@ -125,6 +126,72 @@ fn directory_names(dir: &File) -> io::Result<Vec<OsString>> {
     Ok(names)
 }
 
+/// Reopens a directory for reading by its alias. The object opened must still be the directory
+/// that was looked up, or the listing is refused.
+fn reopen_readable(alias: &Alias, stat: &libc::stat) -> io::Result<File> {
+    let readable = open_at(
+        &alias.parent,
+        &alias.name,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    )?;
+    let opened = stat_fd(&readable)?;
+    if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+        return Err(errno(libc::ESTALE));
+    }
+    Ok(readable)
+}
+
+/// Sets the mode the command asked for, exactly. A FUSE request already carries the command's
+/// umask, and the observer's own umask would otherwise apply a second time at the create.
+fn set_mode_at(parent: &File, name: &CStr, mode: u32) -> io::Result<()> {
+    syscall_result(unsafe {
+        libc::fchmodat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            (mode & 0o7777) as libc::mode_t,
+            0,
+        )
+    })
+}
+
+fn set_fd_mode(file: &File, mode: u32) -> io::Result<()> {
+    syscall_result(unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) })
+}
+
+/// The access mode a descriptor was opened with, or None when the kernel will not say.
+fn access_of(file: &File) -> Option<i32> {
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    (flags >= 0).then_some(flags & libc::O_ACCMODE)
+}
+
+/// Whether a descriptor opened with access `held` serves a request for `access`. A read needs a
+/// descriptor that is not write-only, and a write needs one that is not read-only.
+fn serves(held: i32, access: i32) -> bool {
+    let (reads, writes) = (held != libc::O_WRONLY, held != libc::O_RDONLY);
+    let (need_read, need_write) = (access != libc::O_WRONLY, access != libc::O_RDONLY);
+    (!need_read || reads) && (!need_write || writes)
+}
+
+/// Flags for a directory opened without read permission: search only, so names beneath it
+/// still resolve, as native lookup does.
+#[cfg(target_os = "linux")]
+const SEARCH_ONLY: i32 = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(target_os = "macos")]
+const SEARCH_ONLY: i32 = libc::O_SEARCH;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SEARCH_ONLY: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
+
+/// Opens a directory for a lookup. A directory that refuses reading is opened search-only.
+fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
+    match open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+            open_at(parent, name, SEARCH_ONLY, 0)
+        }
+        result => result,
+    }
+}
+
 type Directory = Arc<File>;
 
 #[cfg(test)]
@@ -162,7 +229,7 @@ mod tests {
 
 use super::recorder::Recorder;
 use super::{Attr, DirEntry, Host, Kind, Listing, NewKind, Node, SetAttr, Statfs};
-use crate::trace::identity::{self, DirSeen, FileStat, LinkSeen, ReadHash, Seen};
+use crate::trace::identity::{self, DirSeen, FileStat, LinkSeen, Seen};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -182,6 +249,21 @@ struct Entry {
     export: u32,
     kind: Kind,
     content_read: bool,
+    /// FUSE opens not yet released. A file holds a descriptor only while this is nonzero.
+    opens: u32,
+    /// The names the inode had before the run changed any of them, as the host first saw them. A name the run
+    /// wrote, and a name under a parent that has none, is not an original, and a run-created inode has none. A
+    /// read after none of the current names is an original binds the prior of each original name.
+    original: Vec<PathBuf>,
+    /// The run created this inode, so no lookup gives it an original name.
+    created: bool,
+}
+
+impl Entry {
+    /// Drops a name the run removed from the inode. The original name stays, so a later read still binds it.
+    fn detach(&mut self, path: &Path) {
+        self.aliases.retain(|item| item.path.as_path() != path);
+    }
 }
 
 struct PendingChange {
@@ -204,6 +286,8 @@ struct Table {
 pub(crate) struct UnixHost {
     table: Mutex<Table>,
     recorder: Recorder,
+    /// Set by a frontend that sends no opens: its by-name data paths may use the owner override.
+    owner_override: AtomicBool,
     hidden: HashSet<PathBuf>,
 }
 
@@ -278,17 +362,14 @@ fn observed(stat: &libc::stat, alias: &Alias) -> io::Result<Seen> {
     let mtime_ns = i128::from(stat.st_mtime) * 1_000_000_000 + i128::from(stat.st_mtime_nsec);
     let ctime_ns = i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec);
     Ok(match kind(stat)? {
-        Kind::File => Seen::File(
-            FileStat {
-                dev,
-                ino,
-                size: stat.st_size.max(0) as u64,
-                mtime_ns,
-                ctime_ns,
-                mode: stat.st_mode as u32,
-            },
-            ReadHash::NotNeeded,
-        ),
+        Kind::File => Seen::File(FileStat {
+            dev,
+            ino,
+            size: stat.st_size.max(0) as u64,
+            mtime_ns,
+            ctime_ns,
+            mode: stat.st_mode as u32,
+        }),
         Kind::Dir => Seen::Dir(DirSeen {
             dev,
             ino,
@@ -355,14 +436,29 @@ impl UnixHost {
                 name: CString::new(".").unwrap(),
                 path,
             };
-            let node = table.intern(alias, stat, Some(handle), export as u32)?;
+            let original = vec![alias.path.clone()];
+            let node = table.intern(alias, stat, Some(handle), export as u32, original)?;
             table.roots.push(node);
         }
         Ok(Self {
             table: Mutex::new(table),
             recorder: Recorder::new(root),
+            owner_override: AtomicBool::new(false),
             hidden,
         })
+    }
+
+    /// A frontend that sends no opens (NFS) turns the owner override on for its by-name data paths.
+    /// A FUSE host never does: its opens arrive, and a truncate by path must fail as it does natively.
+    pub(crate) fn with_owner_override(self) -> Self {
+        self.owner_override.store(true, Ordering::Relaxed);
+        self
+    }
+
+    /// Whether the owner override is on. Tests read it to prove the declaration arrived or was cleared.
+    #[cfg(test)]
+    pub(crate) fn no_opens(&self) -> bool {
+        self.owner_override.load(Ordering::Relaxed)
     }
 
     pub(crate) fn with_ignore(mut self, ignore: &crate::ignore::Ignore) -> Self {
@@ -385,6 +481,22 @@ impl UnixHost {
     }
 
     pub(crate) fn finish(self) -> crate::trace::Trace {
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            let table = self.table.lock().unwrap();
+            let files = table
+                .entries
+                .values()
+                .filter(|entry| entry.kind == Kind::File && entry.handle.is_some())
+                .count();
+            let directories = table
+                .entries
+                .values()
+                .filter(|entry| entry.kind == Kind::Dir && entry.handle.is_some())
+                .count();
+            eprintln!(
+                "stoop: overlay host descriptors: files_pinned={files} directories={directories}"
+            );
+        }
         self.recorder.finish()
     }
 }
@@ -415,6 +527,7 @@ impl Table {
         stat: libc::stat,
         handle: Option<Directory>,
         export: u32,
+        original: Vec<PathBuf>,
     ) -> io::Result<Node> {
         let identity = (stat.st_dev as u64, stat.st_ino);
         let scoped_identity = (export, identity.0, identity.1);
@@ -422,6 +535,13 @@ impl Table {
             let entry = self.entries.get_mut(&node).unwrap();
             if !entry.aliases.iter().any(|a| a.path == alias.path) {
                 entry.aliases.push(alias);
+            }
+            if !entry.created {
+                for path in original {
+                    if !entry.original.contains(&path) {
+                        entry.original.push(path);
+                    }
+                }
             }
             return Ok(node);
         }
@@ -435,18 +555,303 @@ impl Table {
             node,
             Entry {
                 aliases: vec![alias],
+                original,
                 handle,
                 identity,
                 kind: kind(&stat)?,
                 export,
                 content_read: false,
+                opens: 0,
+                created: false,
             },
         );
         Ok(node)
     }
 }
 
+/// Whether an error reports that the process has no file descriptors left.
+fn is_exhausted(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE))
+}
+
+/// Raises this process's soft descriptor limit to its hard limit. The observer serves every
+/// protocol request in this process, so it needs far more descriptors than the command it watches.
+/// Callers run it after the process that starts the command exists, which keeps the limit that
+/// process started with. On macOS the kernel caps a soft limit at `kern.maxfilesperproc`.
+pub(crate) fn raise_descriptor_limit() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return;
+    }
+    let target = descriptor_ceiling(limit.rlim_max);
+    if target > limit.rlim_cur {
+        let raised = libc::rlimit {
+            rlim_cur: target,
+            rlim_max: limit.rlim_max,
+        };
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_NOFILE, &raised);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn descriptor_ceiling(hard: libc::rlim_t) -> libc::rlim_t {
+    let mut cap: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let Ok(name) = std::ffi::CString::new("kern.maxfilesperproc") else {
+        return hard;
+    };
+    let read = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut cap as *mut libc::c_int).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read == 0 && cap > 0 {
+        hard.min(cap as libc::rlim_t)
+    } else {
+        hard
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn descriptor_ceiling(hard: libc::rlim_t) -> libc::rlim_t {
+    hard
+}
+
 impl UnixHost {
+    /// Whether the node holds a descriptor for FUSE opens. Tests read the pin through this.
+    #[cfg(test)]
+    pub(crate) fn pinned(&self, node: Node) -> bool {
+        self.table
+            .lock()
+            .unwrap()
+            .entries
+            .get(&node)
+            .is_some_and(|entry| entry.handle.is_some())
+    }
+
+    /// The access mode of a node's pinned descriptor (`O_RDONLY`, `O_WRONLY`, `O_RDWR`), or
+    /// `None` when the node holds no pin. Tests read it to prove a read-only open never gets a
+    /// writable descriptor.
+    #[cfg(test)]
+    pub(crate) fn pin_access(&self, node: Node) -> Option<i32> {
+        let table = self.table.lock().unwrap();
+        let handle = table.entries.get(&node)?.handle.as_ref()?;
+        let mode = unsafe { libc::fcntl(handle.as_raw_fd(), libc::F_GETFL) };
+        (mode >= 0).then_some(mode & libc::O_ACCMODE)
+    }
+
+    /// File descriptors the host holds for FUSE opens: one per pinned file. Directories keep one
+    /// descriptor each for their lookup and are not counted, so a leak of file pins is visible on
+    /// its own. Tests read it to prove nothing leaks across open cycles.
+    #[cfg(test)]
+    pub(crate) fn open_descriptors(&self) -> usize {
+        self.table
+            .lock()
+            .unwrap()
+            .entries
+            .values()
+            .filter(|entry| entry.kind == Kind::File && entry.handle.is_some())
+            .count()
+    }
+
+    /// Descriptor exhaustion in the observer means its answer may differ from the command's.
+    /// The proof is vetoed, and the error goes back to the command.
+    fn checked<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(err) = &result {
+            if is_exhausted(err) {
+                self.recorder.veto("overlay ran out of file descriptors");
+            }
+        }
+        result
+    }
+
+    /// Opens a node's current name for one call and keeps nothing. A names-only listing leaves
+    /// files without a handle, so a read or a mode change opens the file here instead.
+    fn open_current(&self, entry: &Entry, flags: i32) -> io::Result<File> {
+        let (_, alias) = self.current(entry)?;
+        self.open_at_checked(entry, &alias, flags)
+    }
+
+    /// Opens a named file and checks that it is still the node's inode.
+    #[allow(clippy::unnecessary_cast)]
+    fn open_at_checked(&self, entry: &Entry, alias: &Alias, flags: i32) -> io::Result<File> {
+        let file = self.checked(open_at(&alias.parent, &alias.name, flags, 0))?;
+        let opened = stat_fd(&file)?;
+        if (opened.st_dev as u64, opened.st_ino) != entry.identity {
+            return Err(errno(libc::ESTALE));
+        }
+        Ok(file)
+    }
+
+    /// Opens a named file for a by-name data request: a read, a write, a truncate or a sync. A
+    /// frontend that sends no opens leaves access to the mode checks, so when the owner override is
+    /// on and the open is refused to the file's owner, the owner is served as the kernel NFS server
+    /// serves it. A FUSE host never sets the override: its own open is the permission check.
+    fn open_for_data(&self, entry: &Entry, alias: &Alias, flags: i32) -> io::Result<File> {
+        match self.open_at_checked(entry, alias, flags) {
+            Err(err)
+                if err.raw_os_error() == Some(libc::EACCES)
+                    && self.owner_override.load(Ordering::Relaxed) =>
+            {
+                self.open_as_owner(entry, alias, flags)
+            }
+            result => result,
+        }
+    }
+
+    /// Opens a node's current name for a by-name data request, with the owner override.
+    fn open_named_for_data(&self, entry: &Entry, flags: i32) -> io::Result<File> {
+        let (_, alias) = self.current(entry)?;
+        self.open_for_data(entry, &alias, flags)
+    }
+
+    /// Opens a file its owner may not open, for a frontend that sends no opens. The owner bit the
+    /// request needs is added while the open runs, and the exact old mode goes back through the
+    /// descriptor that changed it, whether or not the open worked. The mode change goes through a
+    /// descriptor identified first, so a name swapped in the meantime cannot send the bit elsewhere.
+    #[allow(clippy::unnecessary_cast)]
+    fn open_as_owner(&self, entry: &Entry, alias: &Alias, flags: i32) -> io::Result<File> {
+        let needed: u32 = match flags & libc::O_ACCMODE {
+            libc::O_RDONLY => 0o400,
+            libc::O_WRONLY => 0o200,
+            _ => 0o600,
+        };
+        let holder = self
+            .checked(open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
+            .or_else(|_| self.checked(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)));
+        let holder = match holder {
+            Ok(holder) => holder,
+            // The owner may open the file neither for read nor for write, so no descriptor can change its mode.
+            Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+                return self.open_as_owner_by_name(entry, alias, flags, needed);
+            }
+            Err(err) => return Err(err),
+        };
+        let held = stat_fd(&holder)?;
+        if (held.st_dev as u64, held.st_ino) != entry.identity {
+            return Err(errno(libc::ESTALE));
+        }
+        if held.st_uid != unsafe { libc::geteuid() } {
+            return Err(errno(libc::EACCES));
+        }
+        let old = (held.st_mode & 0o7777) as u32;
+        set_fd_mode(&holder, old | needed)?;
+        let opened = self.checked(open_at(&alias.parent, &alias.name, flags, 0));
+        let restored = set_fd_mode(&holder, old);
+        let file = opened?;
+        restored?;
+        let now = stat_fd(&file)?;
+        if (now.st_dev as u64, now.st_ino) != entry.identity {
+            return Err(errno(libc::ESTALE));
+        }
+        Ok(file)
+    }
+
+    /// Whether a stat is the inode a node holds.
+    #[allow(clippy::unnecessary_cast)]
+    fn holds(stat: &libc::stat, identity: (u64, u64)) -> bool {
+        (stat.st_dev as u64, stat.st_ino) == identity
+    }
+
+    /// The route for a file its owner may open neither for read nor for write, such as a mode of 0000. No
+    /// descriptor can change its mode, so the file is identified by name, its mode is changed by name, the request
+    /// is opened, and the old mode goes back through the opened descriptor. A process outside the run that renames
+    /// the file between the identity check and the open is outside what the proof tracks.
+    #[allow(clippy::unnecessary_cast)]
+    fn open_as_owner_by_name(
+        &self,
+        entry: &Entry,
+        alias: &Alias,
+        flags: i32,
+        needed: u32,
+    ) -> io::Result<File> {
+        let before = stat_at(&alias.parent, &alias.name)?;
+        if !Self::holds(&before, entry.identity) {
+            return Err(errno(libc::ESTALE));
+        }
+        if before.st_uid != unsafe { libc::geteuid() } {
+            return Err(errno(libc::EACCES));
+        }
+        let old = (before.st_mode & 0o7777) as u32;
+        set_mode_at(&alias.parent, &alias.name, old | needed)?;
+        match self.checked(open_at(&alias.parent, &alias.name, flags, 0)) {
+            Ok(file) => {
+                let restored = set_fd_mode(&file, old);
+                let now = stat_fd(&file);
+                restored?;
+                if !Self::holds(&now?, entry.identity) {
+                    return Err(errno(libc::ESTALE));
+                }
+                Ok(file)
+            }
+            Err(err) => {
+                // Nothing was opened to restore through, so the mode goes back by name while the name still holds this inode.
+                let still = stat_at(&alias.parent, &alias.name);
+                if still.is_ok_and(|now| Self::holds(&now, entry.identity)) {
+                    set_mode_at(&alias.parent, &alias.name, old)?;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// Opens the file for an access request when the node holds no pin. A write-only request may fall
+    /// back to O_WRONLY on EACCES. No other request does, so a read never gets a write-only descriptor.
+    fn open_for_access(&self, entry: &Entry, access: i32) -> io::Result<File> {
+        match access {
+            libc::O_RDONLY => self.open_current(entry, libc::O_RDONLY),
+            libc::O_WRONLY => match self.open_current(entry, libc::O_RDWR) {
+                Ok(file) => Ok(file),
+                Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+                    self.open_current(entry, libc::O_WRONLY)
+                }
+                Err(err) => Err(err),
+            },
+            _ => self.open_current(entry, libc::O_RDWR),
+        }
+    }
+
+    /// Reopens a pinned file with `flags` on the same inode. The name is tried first. When the name is
+    /// gone or names another inode (ENOENT, ESTALE), the pinned descriptor's own /proc path reaches the
+    /// inode on Linux, and that open's failure is returned as its own error. Any other failure of the
+    /// name route, such as a permission error, is returned as it is.
+    #[allow(clippy::unnecessary_cast)]
+    fn upgrade_pin(&self, entry: &Entry, flags: i32) -> io::Result<File> {
+        match self.open_current(entry, flags) {
+            Ok(file) => Ok(file),
+            Err(by_name) if matches!(by_name.raw_os_error(), Some(libc::ENOENT | libc::ESTALE)) => {
+                #[cfg(target_os = "linux")]
+                if let Some(pin) = entry.handle.as_ref() {
+                    let path = format!("/proc/self/fd/{}", pin.as_raw_fd());
+                    let c = CString::new(path).map_err(|_| errno(libc::EINVAL))?;
+                    let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC) };
+                    let opened = if fd < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(unsafe { File::from_raw_fd(fd) })
+                    };
+                    let file = self.checked(opened)?;
+                    let stat = stat_fd(&file)?;
+                    if (stat.st_dev as u64, stat.st_ino) != entry.identity {
+                        return Err(errno(libc::ESTALE));
+                    }
+                    return Ok(file);
+                }
+                Err(by_name)
+            }
+            Err(by_name) => Err(by_name),
+        }
+    }
+
     fn record(&self, entry: &Entry, stat: &libc::stat, content: bool) {
         for alias in &entry.aliases {
             match observed(stat, alias) {
@@ -749,7 +1154,12 @@ impl Host for UnixHost {
         }
         let (stat, alias) = self.current(entry)?;
         self.record(entry, &stat, false);
+        self.recorder.mark_readlinked(&alias.path);
         read_link_at(&alias.parent, &alias.name)
+    }
+
+    fn set_no_opens(&self, on: bool) {
+        self.owner_override.store(on, Ordering::Relaxed);
     }
 
     fn read(&self, node: Node, offset: u64, buffer: &mut [u8]) -> io::Result<(usize, bool)> {
@@ -761,9 +1171,43 @@ impl Host for UnixHost {
         if entry.kind != Kind::File {
             return Err(errno(libc::EINVAL));
         }
-        let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
-        let stat = stat_fd(fd)?;
+        let fd = match &entry.handle {
+            Some(fd) => Arc::clone(fd),
+            None => match self.open_named_for_data(entry, libc::O_RDONLY) {
+                Ok(file) => Arc::new(file),
+                Err(err) => {
+                    // Without a pinned descriptor the bytes of a replaced or removed file cannot be
+                    // reached, so the proof is refused rather than bound to bytes it never saw.
+                    self.recorder
+                        .veto("a command read a file the host cannot reach by name or descriptor");
+                    return Err(err);
+                }
+            },
+        };
+        let stat = stat_fd(&fd)?;
         entry.content_read = true;
+        if !entry.original.is_empty()
+            && !entry
+                .aliases
+                .iter()
+                .any(|alias| entry.original.contains(&alias.path))
+        {
+            // None of the inode's current names is one it had before the run. A stored prior for an original name binds.
+            // Otherwise a name under a folder the run renamed is left alone: the shared comparison decides names under a
+            // folder the run renamed (issue #330). Any other name is refused, naming it.
+            for path in entry.original.clone() {
+                if !self.recorder.tracks(&path) {
+                    continue;
+                }
+                if self.recorder.bind_stored_prior(&path) || self.recorder.under_renamed(&path) {
+                    continue;
+                }
+                self.recorder.veto(format!(
+                    "a command read {} after that name was moved or removed, and its earlier bytes were not captured",
+                    path.display()
+                ));
+            }
+        }
         self.record(entry, &stat, true);
         let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
         let count = unsafe {
@@ -783,6 +1227,50 @@ impl Host for UnixHost {
         ))
     }
 
+    fn open(&self, node: Node, flags: u32) -> io::Result<()> {
+        let mut table = self.table.lock().unwrap();
+        let entry = table
+            .entries
+            .get_mut(&node)
+            .ok_or_else(|| errno(libc::ESTALE))?;
+        if entry.kind != Kind::File {
+            return Ok(());
+        }
+        let access = flags as i32 & libc::O_ACCMODE;
+        // The pin serves the request when it holds each access the request needs. A pin that lacks
+        // one is upgraded to O_RDWR on the same inode, and the upgrade's error is the open's error.
+        // A read open of a file the host may not read fails here, as a native open does.
+        let serving = entry
+            .handle
+            .as_ref()
+            .map(|pin| access_of(pin).is_some_and(|held| serves(held, access)));
+        match serving {
+            Some(true) => {}
+            Some(false) => {
+                let file = self.upgrade_pin(entry, libc::O_RDWR)?;
+                entry.handle = Some(Arc::new(file));
+            }
+            None => {
+                let file = self.open_for_access(entry, access)?;
+                entry.handle = Some(Arc::new(file));
+            }
+        }
+        entry.opens += 1;
+        Ok(())
+    }
+
+    fn release(&self, node: Node) {
+        let mut table = self.table.lock().unwrap();
+        if let Some(entry) = table.entries.get_mut(&node) {
+            if entry.kind == Kind::File {
+                entry.opens = entry.opens.saturating_sub(1);
+                if entry.opens == 0 {
+                    entry.handle = None;
+                }
+            }
+        }
+    }
+
     fn write(&self, node: Node, offset: u64, data: &[u8]) -> io::Result<Attr> {
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;
@@ -790,12 +1278,12 @@ impl Host for UnixHost {
             return Err(errno(libc::EINVAL));
         }
         let current = self.current(entry);
-        let stat = match &current {
-            Ok((stat, _)) => *stat,
-            Err(_) if entry.aliases.is_empty() => {
-                stat_fd(entry.handle.as_ref().ok_or_else(|| errno(libc::ESTALE))?)?
-            }
-            Err(_) => return Err(errno(libc::ESTALE)),
+        // A file FUSE opened is written through the descriptor it holds, so a file replaced or
+        // unlinked after the open still takes the write.
+        let stat = match (&entry.handle, &current) {
+            (Some(handle), _) => stat_fd(handle)?,
+            (None, Ok((stat, _))) => *stat,
+            (None, Err(_)) => return Err(errno(libc::ESTALE)),
         };
         let mut changes = Some(
             entry
@@ -804,9 +1292,12 @@ impl Host for UnixHost {
                 .map(|item| self.before_change(item, Some(&stat), None, false))
                 .collect(),
         );
-        let file = match current {
-            Ok((_, alias)) => Arc::new(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)?),
-            Err(_) => Arc::clone(entry.handle.as_ref().ok_or_else(|| errno(libc::ESTALE))?),
+        let file = match (&entry.handle, current) {
+            (Some(handle), _) => Arc::clone(handle),
+            (None, Ok((_, alias))) => {
+                Arc::new(self.open_for_data(entry, &alias, libc::O_WRONLY)?)
+            }
+            (None, Err(_)) => return Err(errno(libc::ESTALE)),
         };
         let actual = stat_fd(&file)?;
         if (actual.st_dev, actual.st_ino) != (stat.st_dev, stat.st_ino) {
@@ -849,8 +1340,9 @@ impl Host for UnixHost {
                 Arc::clone(file)
             } else {
                 let (expected, alias) = self.current(entry)?;
-                let file = open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0)
-                    .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0))?;
+                let file = self
+                    .open_for_data(entry, &alias, libc::O_RDONLY)
+                    .or_else(|_| self.open_for_data(entry, &alias, libc::O_WRONLY))?;
                 let actual = stat_fd(&file)?;
                 if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino) {
                     self.recorder
@@ -873,9 +1365,21 @@ impl Host for UnixHost {
         let (directory, path) = table.directory(dir)?;
         let stat = stat_fd(&directory)?;
         self.record(entry, &stat, false);
+        let listed = match self.checked(directory_names(&directory)) {
+            Ok(listed) => listed,
+            // A directory held search-only cannot be read, so it is reopened by its alias.
+            Err(err) if err.raw_os_error() == Some(libc::EBADF) => {
+                let readable = reopen_readable(
+                    entry.aliases.first().ok_or_else(|| errno(libc::ESTALE))?,
+                    &stat,
+                )?;
+                directory_names(&readable)?
+            }
+            Err(err) => return Err(err),
+        };
         let mut entries = Vec::new();
         let mut names = identity::Names::new();
-        for name in directory_names(&directory)? {
+        for name in listed {
             let alias = Self::alias(Arc::clone(&directory), path.clone(), &name)?;
             if self.is_hidden(&alias.path) {
                 continue;
@@ -917,64 +1421,117 @@ impl Host for UnixHost {
     fn setattr(&self, node: Node, set: &SetAttr) -> io::Result<Attr> {
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;
-        let (stat, alias) = self.current(entry)?;
-        let mut changes = Some(
-            entry
-                .aliases
-                .iter()
-                .map(|item| self.before_change(item, Some(&stat), None, false))
-                .collect(),
-        );
+        // The pin is the file the command opened. Mode, size, owner, group and times go through it
+        // whether or not the name still exists, as the native calls do on an open file. A file with
+        // no pin is reached by its name alone.
+        let pinned = entry.handle.clone();
+        let named = self.current(entry);
+        let owner_or_times =
+            set.uid.is_some() || set.gid.is_some() || set.atime.is_some() || set.mtime.is_some();
+        if pinned.is_none() && named.is_err() && owner_or_times {
+            return Err(errno(libc::ESTALE));
+        }
+        let mut changes = match &named {
+            Ok((stat, _)) => Some(
+                entry
+                    .aliases
+                    .iter()
+                    .map(|item| self.before_change(item, Some(stat), None, false))
+                    .collect(),
+            ),
+            Err(_) => None,
+        };
         if let Some(mode) = set.mode {
             if entry.kind == Kind::Symlink {
                 return Err(errno(libc::EOPNOTSUPP));
             }
-            let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
-            if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+            match &pinned {
+                Some(fd) => {
+                    if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                // chmod needs ownership of the file, not access to it, so a file its owner may not read is
+                // changed by name, after checking that the name still holds this node's inode.
+                None => {
+                    let (stat, alias) = match &named {
+                        Ok(found) => found,
+                        Err(err) => return Err(errno(err.raw_os_error().unwrap_or(libc::ESTALE))),
+                    };
+                    if !Self::holds(stat, entry.identity) {
+                        return Err(errno(libc::ESTALE));
+                    }
+                    set_mode_at(&alias.parent, &alias.name, mode)?;
+                }
+            }
+            self.commit_once(&mut changes);
+        }
+        if let Some(size) = set.size {
+            let size = libc::off_t::try_from(size).map_err(|_| errno(libc::EOVERFLOW))?;
+            let fd = match (&pinned, &named) {
+                // A pin open for writing takes the truncate as the command's own descriptor.
+                (Some(fd), _) if access_of(fd).is_some_and(|held| held != libc::O_RDONLY) => {
+                    Arc::clone(fd)
+                }
+                // Otherwise the name serves the truncate: identity-checked, and the owner rule applies.
+                (_, Ok((_, alias))) => {
+                    Arc::new(self.open_for_data(entry, alias, libc::O_WRONLY)?)
+                }
+                // A read-only pin whose name is gone: the pinned inode is reopened for writing.
+                (Some(_), Err(_)) => Arc::new(self.upgrade_pin(entry, libc::O_RDWR)?),
+                (None, Err(err)) => return Err(errno(err.raw_os_error().unwrap_or(libc::ESTALE))),
+            };
+            if unsafe { libc::ftruncate(fd.as_raw_fd(), size) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             self.commit_once(&mut changes);
         }
-        if (set.uid.is_some() || set.gid.is_some())
-            && unsafe {
-                libc::fchownat(
-                    alias.parent.as_raw_fd(),
-                    alias.name.as_ptr(),
-                    set.uid.unwrap_or(u32::MAX),
-                    set.gid.unwrap_or(u32::MAX),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
         if set.uid.is_some() || set.gid.is_some() {
-            self.commit_once(&mut changes);
-        }
-        if let Some(size) = set.size {
-            let file = open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)?;
-            let size = libc::off_t::try_from(size).map_err(|_| errno(libc::EOVERFLOW))?;
-            if unsafe { libc::ftruncate(file.as_raw_fd(), size) } != 0 {
+            let (uid, gid) = (set.uid.unwrap_or(u32::MAX), set.gid.unwrap_or(u32::MAX));
+            let done = match (&pinned, &named) {
+                (Some(fd), _) => unsafe { libc::fchown(fd.as_raw_fd(), uid, gid) },
+                (None, Ok((_, alias))) => unsafe {
+                    libc::fchownat(
+                        alias.parent.as_raw_fd(),
+                        alias.name.as_ptr(),
+                        uid,
+                        gid,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                },
+                (None, Err(_)) => return Err(errno(libc::ESTALE)),
+            };
+            if done != 0 {
                 return Err(io::Error::last_os_error());
             }
             self.commit_once(&mut changes);
         }
         if set.atime.is_some() || set.mtime.is_some() {
             let times = [to_timespec(set.atime), to_timespec(set.mtime)];
-            if unsafe {
-                libc::utimensat(
-                    alias.parent.as_raw_fd(),
-                    alias.name.as_ptr(),
-                    times.as_ptr(),
-                    libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
+            let done = match (&pinned, &named) {
+                (Some(fd), _) => unsafe { libc::futimens(fd.as_raw_fd(), times.as_ptr()) },
+                (None, Ok((_, alias))) => unsafe {
+                    libc::utimensat(
+                        alias.parent.as_raw_fd(),
+                        alias.name.as_ptr(),
+                        times.as_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                },
+                (None, Err(_)) => return Err(errno(libc::ESTALE)),
+            };
+            if done != 0 {
                 return Err(io::Error::last_os_error());
             }
             self.commit_once(&mut changes);
         }
-        attrs(&stat_at(&alias.parent, &alias.name)?)
+        // The pin answers for the command's file when there is one. A file with no pin answers by
+        // its name, and a file with neither was refused before anything changed.
+        match (pinned, named) {
+            (Some(fd), _) => attrs(&stat_fd(&fd)?),
+            (None, Ok((_, alias))) => attrs(&stat_at(&alias.parent, &alias.name)?),
+            (None, Err(err)) => Err(err),
+        }
     }
 
     fn create(
@@ -984,111 +1541,45 @@ impl Host for UnixHost {
         kind: NewKind,
         exclusive: bool,
     ) -> io::Result<(Node, Attr)> {
-        let table = self.table.lock().unwrap();
-        let (parent, path) = table.directory(dir)?;
-        let alias = Self::alias(parent, path, name)?;
-        if self.is_hidden(&alias.path) {
-            return Err(errno(libc::EACCES));
-        }
-        let old = match stat_at(&alias.parent, &alias.name) {
-            Ok(stat) => Some(stat),
-            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
-            Err(err) => return Err(err),
-        };
-        if matches!(&kind, NewKind::File { .. })
-            && old
-                .as_ref()
-                .is_some_and(|stat| exclusive || stat.st_mode & libc::S_IFMT != libc::S_IFREG)
-        {
-            return Err(errno(libc::EEXIST));
-        }
-        let parent_id = table.get(dir)?.identity;
-        let change = if old.is_some() && matches!(&kind, NewKind::File { .. }) {
-            None
-        } else {
-            Some(self.before_change(
-                &alias,
-                old.as_ref(),
-                Some(parent_id),
-                old.is_none() && matches!(kind, NewKind::Dir { .. }),
-            ))
-        };
-        let mut created = old.is_none();
-        let result = match &kind {
-            NewKind::File { mode } => {
-                let flags = libc::O_CREAT
-                    | libc::O_WRONLY
-                    | if exclusive || old.is_none() {
-                        libc::O_EXCL
-                    } else {
-                        0
-                    };
-                match open_at(&alias.parent, &alias.name, flags, *mode as libc::mode_t) {
-                    Ok(file) => {
-                        if let Some(old) = &old {
-                            let current = stat_fd(&file)?;
-                            if (old.st_dev, old.st_ino) != (current.st_dev, current.st_ino) {
-                                self.recorder
-                                    .veto("overlay create target changed during open");
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(err)
-                        if !exclusive
-                            && old.is_none()
-                            && err.raw_os_error() == Some(libc::EEXIST) =>
-                    {
-                        self.recorder
-                            .veto("overlay create raced with another writer");
-                        created = false;
-                        open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0).map(drop)
-                    }
-                    Err(err) => Err(err),
-                }
-            }
-            NewKind::Dir { mode } => syscall_result(unsafe {
-                libc::mkdirat(
-                    alias.parent.as_raw_fd(),
-                    alias.name.as_ptr(),
-                    *mode as libc::mode_t,
-                )
-            }),
-            NewKind::Fifo { mode } => syscall_result(unsafe {
-                libc::mkfifoat(
-                    alias.parent.as_raw_fd(),
-                    alias.name.as_ptr(),
-                    *mode as libc::mode_t,
-                )
-            }),
-            NewKind::Symlink { target } => {
-                let target = CString::new(target.as_bytes()).map_err(|_| errno(libc::EINVAL))?;
-                syscall_result(unsafe {
-                    libc::symlinkat(
-                        target.as_ptr(),
-                        alias.parent.as_raw_fd(),
-                        alias.name.as_ptr(),
-                    )
-                })
-            }
-            NewKind::Socket { mode } => {
-                socket_at(&alias.parent, &alias.name, *mode).map_err(|error| {
-                    if error.raw_os_error() == Some(libc::EADDRINUSE) {
-                        errno(libc::EEXIST)
-                    } else {
-                        error
-                    }
-                })
-            }
-        };
-        result?;
-        if let (true, Some(change)) = (created, change) {
-            self.commit_changes(vec![change]);
-        }
-        drop(table);
-        self.lookup(dir, name)
+        self.create_inner(dir, name, kind, exclusive, None)
     }
 
+    /// Creates a file and keeps the descriptor that created it as the FUSE pin, so the writes that
+    /// follow take the same file even when its mode forbids writing (git writes its objects 0444).
+    /// The pin is held with one open, which the kernel releases.
+    fn create_open(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+        flags: u32,
+    ) -> io::Result<(Node, Attr)> {
+        let mut creating = None;
+        let (node, attr) = self.create_inner(dir, name, kind, exclusive, Some(&mut creating))?;
+        match creating {
+            // The creating descriptor is the pin. Its access is O_RDWR, so it serves a write
+            // request in full, and a read request reads through it as well.
+            Some(file) => {
+                let mut table = self.table.lock().unwrap();
+                if let Some(entry) = table.entries.get_mut(&node) {
+                    // An open that already holds O_RDWR keeps its descriptor. Any other pin is replaced
+                    // by the creating descriptor, which is O_RDWR. Each open adds one; each release takes one.
+                    let wide = entry
+                        .handle
+                        .as_ref()
+                        .is_some_and(|held| access_of(held) == Some(libc::O_RDWR));
+                    if !wide {
+                        entry.handle = Some(Arc::new(file));
+                    }
+                    entry.opens += 1;
+                }
+            }
+            // Not a regular file: fall back to an open by name, as the default does.
+            None => self.open(node, flags)?,
+        }
+        Ok((node, attr))
+    }
     #[allow(clippy::unnecessary_cast)]
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
         let mut table = self.table.lock().unwrap();
@@ -1120,7 +1611,7 @@ impl Host for UnixHost {
         let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
         if let Some(node) = table.by_inode.get(&identity).copied() {
             let entry = table.entries.get_mut(&node).unwrap();
-            entry.aliases.retain(|item| item.path != alias.path);
+            entry.detach(&alias.path);
             if stat.st_nlink <= 1 || rmdir {
                 table.by_inode.remove(&identity);
             }
@@ -1268,12 +1759,7 @@ impl Host for UnixHost {
                     replaced.st_ino,
                 );
                 if let Some(node) = table.by_inode.get(&identity).copied() {
-                    table
-                        .entries
-                        .get_mut(&node)
-                        .unwrap()
-                        .aliases
-                        .retain(|a| a.path != target.path);
+                    table.entries.get_mut(&node).unwrap().detach(&target.path);
                     if replaced.st_nlink <= 1 {
                         table.by_inode.remove(&identity);
                     }
@@ -1401,6 +1887,7 @@ mod host_tests {
     use std::collections::BTreeSet;
     use std::fs::hard_link;
     use std::os::unix::fs::symlink;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1818,6 +2305,7 @@ mod host_tests {
         let host = f.host();
         let root = host.root(0);
         let (node, _) = host.lookup(root, OsStr::new("data")).unwrap();
+        host.open(node, libc::O_RDWR as u32).unwrap();
         host.remove(root, OsStr::new("data"), false).unwrap();
         host.write(node, 0, b"other").unwrap();
         let mut buffer = [0u8; 5];
@@ -1939,9 +2427,867 @@ mod host_tests {
         assert!(!trace.touched.contains_key(&checkout.join("state")));
         assert!(!trace.touched.contains_key(&tools.join("state")));
     }
+
+    /// Descriptors this process holds for files under `root`. Other tests run in this process and hold their own
+    /// descriptors, so a count of every descriptor moves with them. The host's own are the ones under its fixture.
+    fn review_open_descriptors(root: &Path) -> usize {
+        let root = std::fs::canonicalize(root).unwrap();
+        let dir = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<i32>().ok())
+            .filter(|&fd| review_fd_path(fd).is_some_and(|path| path.starts_with(&root)))
+            .count()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn review_fd_path(fd: i32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn review_fd_path(fd: i32) -> Option<PathBuf> {
+        let mut buf = [0 as libc::c_char; libc::PATH_MAX as usize];
+        if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let path = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+        path.to_str().ok().map(PathBuf::from)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn review_fd_path(_fd: i32) -> Option<PathBuf> {
+        None
+    }
+
+    /// R1: a file its owner may open neither for read nor for write is written and read as its owner, and its mode
+    /// is restored to 0000 afterwards.
+    #[test]
+    fn review_r1_owner_writes_and_reads_a_created_0000_file() {
+        let f = Fixture::new();
+        let host = f.host().with_owner_override();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(
+                root,
+                OsStr::new("locked"),
+                NewKind::File { mode: 0o000 },
+                true,
+            )
+            .unwrap();
+        host.write(node, 0, b"abc").unwrap();
+        let mut bytes = [0u8; 3];
+        assert_eq!(host.read(node, 0, &mut bytes).unwrap().0, 3);
+        assert_eq!(&bytes, b"abc");
+        let mode = std::fs::metadata(f.0.join("locked"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o000, "the owner's mode is restored");
+    }
+
+    /// R3: chmod needs ownership, not access. A file its owner may not read takes a mode change without a pin.
+    #[test]
+    fn review_r3_chmod_of_a_created_0200_file_without_a_pin() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(root, OsStr::new("wo"), NewKind::File { mode: 0o200 }, true)
+            .unwrap();
+        host.setattr(
+            node,
+            &SetAttr {
+                mode: Some(0o644),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        let mode = std::fs::metadata(f.0.join("wo"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o644);
+    }
+
+    /// The count moves with the descriptors a test holds under its own root and with nothing else, so the bound
+    /// the lookup test asserts is measured against real descriptors and not a counter that always reads zero.
+    #[test]
+    fn review_open_descriptors_counts_this_roots_descriptors() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"x").unwrap();
+        let before = review_open_descriptors(&f.0);
+        let held: Vec<std::fs::File> = (0..5)
+            .map(|_| std::fs::File::open(f.0.join("file")).unwrap())
+            .collect();
+        assert_eq!(review_open_descriptors(&f.0), before + 5);
+        drop(held);
+        assert_eq!(review_open_descriptors(&f.0), before);
+    }
+
+    /// Restores a directory's permission bits when the test ends, so the fixture can be removed.
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn review_f12_lookup_through_searchable_unreadable_directory() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("fixtures")).unwrap();
+        std::fs::write(f.0.join("fixtures/config"), b"present").unwrap();
+        std::fs::set_permissions(f.0.join("fixtures"), std::fs::Permissions::from_mode(0o111))
+            .unwrap();
+        let _restore = RestoreMode(f.0.join("fixtures"));
+        assert!(
+            std::fs::metadata(f.0.join("fixtures/config")).is_ok(),
+            "precondition: native stat succeeds through a searchable directory"
+        );
+        let host = f.host();
+        let (dir, _) = host
+            .lookup(host.root(0), OsStr::new("fixtures"))
+            .expect("lookup through a searchable, unreadable directory must succeed");
+        let (file, _) = host
+            .lookup(dir, OsStr::new("config"))
+            .expect("lookup under a searchable, unreadable directory must succeed");
+        let mut buffer = [0u8; 7];
+        assert_eq!(host.read(file, 0, &mut buffer).unwrap().0, 7);
+        let trace = host.finish();
+        assert!(trace.touched.contains_key(&f.0.join("fixtures")));
+        assert!(trace.touched.contains_key(&f.0.join("fixtures/config")));
+    }
+
+    #[test]
+    fn review_f12_control_lookup_through_readable_directory() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("fixtures")).unwrap();
+        std::fs::write(f.0.join("fixtures/config"), b"present").unwrap();
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("fixtures")).unwrap();
+        let (file, _) = host.lookup(dir, OsStr::new("config")).unwrap();
+        let mut buffer = [0u8; 7];
+        assert_eq!(host.read(file, 0, &mut buffer).unwrap().0, 7);
+        let trace = host.finish();
+        assert!(trace.touched.contains_key(&f.0.join("fixtures/config")));
+    }
+
+    #[test]
+    fn review_f14_names_only_listing_keeps_no_child_descriptors() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        for i in 0..300 {
+            std::fs::write(f.0.join(format!("dir/e{i:03}")), b"x").unwrap();
+        }
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        let before = review_open_descriptors(&f.0);
+        let listing = host.list(dir, false).unwrap();
+        let after = review_open_descriptors(&f.0);
+        assert_eq!(listing.entries.len(), 300);
+        assert_eq!(
+            after,
+            before,
+            "a names-only listing of 300 children kept {} descriptors under the root",
+            after.saturating_sub(before)
+        );
+    }
+
+    #[test]
+    fn review_f14_control_late_entry_reads_after_a_names_only_listing() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        for i in 0..300 {
+            std::fs::write(f.0.join(format!("dir/e{i:03}")), format!("{i}")).unwrap();
+        }
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        drop(host.list(dir, false).unwrap());
+        let (late, attr) = host.lookup(dir, OsStr::new("e299")).unwrap();
+        assert_eq!(attr.size, 3);
+        let mut buffer = [0u8; 3];
+        assert_eq!(host.read(late, 0, &mut buffer).unwrap().0, 3);
+        assert_eq!(&buffer, b"299");
+    }
+
+    #[test]
+    fn review_f15_create_keeps_the_requested_mode_under_a_nonzero_umask() {
+        // The umask belongs to the process and the harness runs tests in parallel, so the
+        // assertions run in a child process that sets its own umask first.
+        if std::env::var_os("STOOP_REVIEW_UMASK_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "overlay::host_unix::host_tests::review_f15_create_keeps_the_requested_mode_under_a_nonzero_umask",
+                    "--nocapture",
+                ])
+                .env("STOOP_REVIEW_UMASK_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "umask child run failed: {status}");
+            return;
+        }
+        unsafe { libc::umask(0o022) };
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let requests = [
+            ("file", NewKind::File { mode: 0o666 }, 0o666),
+            ("dir", NewKind::Dir { mode: 0o777 }, 0o777),
+            ("fifo", NewKind::Fifo { mode: 0o666 }, 0o666),
+            ("socket", NewKind::Socket { mode: 0o666 }, 0o666),
+        ];
+        let mut wrong = Vec::new();
+        for (name, kind, want) in requests {
+            host.create(root, OsStr::new(name), kind, true).unwrap();
+            let got = std::fs::symlink_metadata(f.0.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            println!("review_f15 {name}: requested {want:o}, got {got:o}");
+            if got != want {
+                wrong.push(format!("{name} got {got:o}, requested {want:o}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "umask 022 changed the requested mode: {wrong:?}"
+        );
+    }
+    /// H1: a truncate by path (a SETATTR that has no open of its own) while the file is open
+    /// read-only must truncate the file. The read-only pin cannot be truncated; the name can.
+    #[test]
+    fn review_h1_truncate_by_path_with_a_read_only_pin_truncates_the_file() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"abcdef").unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("file")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        host.setattr(
+            node,
+            &SetAttr {
+                size: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(f.0.join("file")).unwrap(), b"");
+        host.release(node);
+    }
+
+    /// H3: owner and group go through the pinned descriptor, as a native fchown does, so they
+    /// succeed on an unlinked open file instead of being refused.
+    #[test]
+    fn review_h3_chown_through_the_pin_serves_an_unlinked_open_file() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"abc").unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("file")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        std::fs::remove_file(f.0.join("file")).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        host.setattr(
+            node,
+            &SetAttr {
+                uid: Some(uid),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        host.release(node);
+    }
+
+    /// H4: a non-exclusive create over an open file adds an open; the first release must not drop
+    /// the pin the other open still holds.
+    #[test]
+    fn review_h4_create_over_an_open_file_keeps_the_pin_for_every_open() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"abc").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("file")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        host.create_open(
+            root,
+            OsStr::new("file"),
+            NewKind::File { mode: 0o644 },
+            false,
+            libc::O_RDWR as u32,
+        )
+        .unwrap();
+        host.release(node);
+        assert!(host.pinned(node), "the other open still holds the pin");
+        host.release(node);
+        assert!(!host.pinned(node), "the last release drops the pin");
+    }
+
+    /// H5: a read open must fail at the open when the pin cannot read, as a native open does.
+    #[test]
+    fn review_h5_read_open_of_a_write_only_pin_fails_at_the_open() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(
+                root,
+                OsStr::new("wonly"),
+                NewKind::File { mode: 0o200 },
+                true,
+            )
+            .unwrap();
+        host.open(node, libc::O_WRONLY as u32).unwrap();
+        let read = host.open(node, libc::O_RDONLY as u32);
+        assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        host.release(node);
+    }
+
+    /// H6: when the name is gone, a pin that cannot be upgraded reports the upgrade's own error, not
+    /// the missing name's. The owner may not write this file, so the descriptor's /proc route refuses
+    /// with EACCES, and that is the error the command gets.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn review_h6_upgrade_reports_its_own_error_when_the_name_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        std::fs::write(f.0.join("ro"), b"abc").unwrap();
+        std::fs::set_permissions(f.0.join("ro"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("ro")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        std::fs::remove_file(f.0.join("ro")).unwrap();
+        let upgrade = host.open(node, libc::O_RDWR as u32);
+        assert_eq!(upgrade.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        host.release(node);
+    }
+
+    /// Owner override: a file created 0444 takes a truncate and a write from its owner, and keeps
+    /// its exact mode afterwards. Only a frontend without opens (NFS) gets this.
+    #[test]
+    fn review_owner_override_truncates_and_writes_a_created_0444_file_as_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let host = UnixHost::new(std::slice::from_ref(&f.0), [])
+            .unwrap()
+            .with_owner_override();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(root, OsStr::new("obj"), NewKind::File { mode: 0o444 }, true)
+            .unwrap();
+        host.setattr(
+            node,
+            &SetAttr {
+                size: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        host.write(node, 0, b"data").unwrap();
+        assert_eq!(std::fs::read(f.0.join("obj")).unwrap(), b"data");
+        let mode = std::fs::metadata(f.0.join("obj"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o444, "the exact mode is put back");
+    }
+
+    /// Owner override: a file created 0200 is read back by its owner, and keeps its mode.
+    #[test]
+    fn review_owner_override_reads_a_created_0200_file_as_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let host = UnixHost::new(std::slice::from_ref(&f.0), [])
+            .unwrap()
+            .with_owner_override();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(root, OsStr::new("wo"), NewKind::File { mode: 0o200 }, true)
+            .unwrap();
+        host.write(node, 0, b"abc").unwrap();
+        let mut buf = [0u8; 3];
+        let (count, _) = host.read(node, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..count], b"abc");
+        let mode = std::fs::metadata(f.0.join("wo"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o200, "the exact mode is put back");
+    }
+
+    /// Control: without the override a host refuses the truncate of a 0444 file, as natively.
+    #[test]
+    fn review_owner_override_stays_off_without_the_flag() {
+        let f = Fixture::new();
+        let host = UnixHost::new(std::slice::from_ref(&f.0), []).unwrap();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(root, OsStr::new("obj"), NewKind::File { mode: 0o444 }, true)
+            .unwrap();
+        assert!(
+            host.setattr(
+                node,
+                &SetAttr {
+                    size: Some(0),
+                    ..SetAttr::default()
+                }
+            )
+            .is_err(),
+            "a 0444 file refuses the truncate without the override"
+        );
+        assert!(
+            host.write(node, 0, b"x").is_err(),
+            "a 0444 file refuses a by-name write without the override"
+        );
+    }
+
+    #[test]
+    fn review_f14r_lookups_and_reads_hold_no_file_descriptors() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        for i in 0..3000 {
+            std::fs::write(f.0.join(format!("dir/e{i:04}")), b"x").unwrap();
+        }
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        let before = review_open_descriptors(&f.0);
+        for i in 0..3000 {
+            let name = format!("e{i:04}");
+            let (file, _) = host.lookup(dir, OsStr::new(&name)).unwrap();
+            let mut byte = [0u8; 1];
+            assert_eq!(host.read(file, 0, &mut byte).unwrap().0, 1);
+        }
+        let after = review_open_descriptors(&f.0);
+        assert_eq!(
+            after,
+            before,
+            "3,000 lookups and reads kept {} descriptors under the root",
+            after.saturating_sub(before)
+        );
+    }
+
+    /// F2N: an NFS client renames the open file aside, renames a new file over the name and reads the old inode
+    /// through its handle with no open. The old bytes bind the prior of the name the inode had before the run.
+    #[test]
+    fn review_f2n_renamed_aside_then_read_binds_the_original_name() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let expected = crate::input::identify(&f.0.join("config"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new(".nfs1"))
+            .unwrap();
+        let (tmp, _) = host
+            .create(root, OsStr::new("tmp"), NewKind::File { mode: 0o644 }, true)
+            .unwrap();
+        host.write(tmp, 0, b"new").unwrap();
+        host.rename(root, OsStr::new("tmp"), root, OsStr::new("config"))
+            .unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert_eq!(trace.priors.get("config"), Some(&expected));
+        assert!(trace.bound_priors.contains("config"));
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N: a command pins a file, renames it aside, writes a new file under its name and reads the old bytes
+    /// through the pinned descriptor. The read binds the prior of the name the file had before the run.
+    #[test]
+    fn review_f2n_by_hand_sequence_through_a_pin_binds_the_original_name() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let expected = crate::input::identify(&f.0.join("config"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new("config.old"))
+            .unwrap();
+        let (fresh, _) = host
+            .create(
+                root,
+                OsStr::new("config"),
+                NewKind::File { mode: 0o644 },
+                true,
+            )
+            .unwrap();
+        host.write(fresh, 0, b"new").unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        host.release(node);
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert_eq!(trace.priors.get("config"), Some(&expected));
+        assert!(trace.bound_priors.contains("config"));
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N: a file read through a folder the run renamed, after the lookup that observed it, binds nothing, hashes
+    /// nothing and is not refused. The shared comparison decides names under a folder the run renamed (issue #330).
+    #[test]
+    fn review_f2n_lookup_then_folder_rename_then_read_binds_nothing() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/file"), b"old").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (dir, _) = host.lookup(root, OsStr::new("dir")).unwrap();
+        let (file, _) = host.lookup(dir, OsStr::new("file")).unwrap();
+        host.rename(root, OsStr::new("dir"), root, OsStr::new("dir.old"))
+            .unwrap();
+        let spent = host.prior_bytes_used();
+        let mut bytes = [0u8; 3];
+        host.read(file, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        assert_eq!(host.prior_bytes_used(), spent, "no prior was hashed");
+        let trace = host.finish();
+        assert!(trace.bound_priors.is_empty(), "{:?}", trace.bound_priors);
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N: a file first reached under a folder the run renamed has no original name, so a read binds nothing and
+    /// hashes nothing.
+    #[test]
+    fn review_f2n_fresh_lookup_under_a_renamed_folder_binds_nothing() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/file"), b"old").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (dir, _) = host.lookup(root, OsStr::new("dir")).unwrap();
+        host.rename(root, OsStr::new("dir"), root, OsStr::new("dir.old"))
+            .unwrap();
+        let spent = host.prior_bytes_used();
+        let (file, _) = host.lookup(dir, OsStr::new("file")).unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(file, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        assert_eq!(host.prior_bytes_used(), spent, "no prior was hashed");
+        assert!(host.original_names_of(file).is_empty());
+        let trace = host.finish();
+        assert!(trace.bound_priors.is_empty(), "{:?}", trace.bound_priors);
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N: a command holds a file, moves its folder away, creates a file of the same name with other bytes, and reads
+    /// the held file. The creation changed a name the run had observed, so verify_before_change refuses the proof, and
+    /// that refusal is the only one.
+    #[test]
+    fn review_f2n_recreated_name_under_a_moved_folder_is_refused_as_changed_before_write() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/file"), b"old").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (dir, _) = host.lookup(root, OsStr::new("dir")).unwrap();
+        let (held, _) = host.lookup(dir, OsStr::new("file")).unwrap();
+        host.rename(root, OsStr::new("dir"), root, OsStr::new("dir.old"))
+            .unwrap();
+        let (fresh_dir, _) = host
+            .create(root, OsStr::new("dir"), NewKind::Dir { mode: 0o755 }, true)
+            .unwrap();
+        let (fresh, _) = host
+            .create(
+                fresh_dir,
+                OsStr::new("file"),
+                NewKind::File { mode: 0o644 },
+                true,
+            )
+            .unwrap();
+        host.write(fresh, 0, b"new").unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(held, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert!(
+            trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("input changed before write")
+                    && reason.contains("dir/file")),
+            "{:?}",
+            trace.unsound
+        );
+        assert!(
+            trace
+                .unsound
+                .iter()
+                .all(|reason| reason.contains("input changed before write")),
+            "{:?}",
+            trace.unsound
+        );
+    }
+
+    /// F2N: a command writes a file under its original name, renames it aside and reads it. The read binds the prior
+    /// the write captured, which is the bytes before the write, and is not refused.
+    #[test]
+    fn review_f2n_written_then_renamed_aside_binds_the_stored_prior() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let expected = crate::input::identify(&f.0.join("config"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.write(node, 0, b"new").unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new("config.aside"))
+            .unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"new");
+        let trace = host.finish();
+        assert_eq!(trace.priors.get("config"), Some(&expected));
+        assert!(trace.bound_priors.contains("config"));
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N: the run creates a file in a folder, renames the folder away and back, and looks the file up again. The
+    /// file has no original name, because the run created it.
+    #[test]
+    fn review_f2n_created_file_moved_with_its_folder_has_no_original_name() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (dir, _) = host
+            .create(root, OsStr::new("d"), NewKind::Dir { mode: 0o755 }, true)
+            .unwrap();
+        let (created, _) = host
+            .create(dir, OsStr::new("x"), NewKind::File { mode: 0o644 }, true)
+            .unwrap();
+        host.rename(root, OsStr::new("d"), root, OsStr::new("e"))
+            .unwrap();
+        host.rename(root, OsStr::new("e"), root, OsStr::new("d"))
+            .unwrap();
+        let (again, _) = host.lookup(dir, OsStr::new("x")).unwrap();
+        assert!(again == created, "the same inode comes back");
+        assert!(host.original_names_of(again).is_empty());
+    }
+
+    /// F2N: a command pins a file, the file stops being readable by name, and the command renames it aside and reads
+    /// it through the pin. The rename could not capture what the name held, so the read is refused, naming the name.
+    #[test]
+    fn review_f2n_renamed_aside_without_a_captured_prior_is_refused_naming_the_file() {
+        // Root reads any file by name, so the rename captures the prior and nothing is refused.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        std::fs::set_permissions(f.0.join("config"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new("config.old"))
+            .unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        host.release(node);
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert!(!trace.priors.contains_key("config"), "{:?}", trace.priors);
+        assert!(
+            trace.unsound.iter().any(|reason| reason.contains("config")
+                && reason.contains("its earlier bytes were not captured")),
+            "{:?}",
+            trace.unsound
+        );
+    }
+
+    /// F2N control: a file the run created, renamed and then read binds nothing and is not refused.
+    #[test]
+    fn review_f2n_control_created_renamed_then_read_binds_nothing() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (tmp, _) = host
+            .create(root, OsStr::new("tmp"), NewKind::File { mode: 0o644 }, true)
+            .unwrap();
+        host.write(tmp, 0, b"x").unwrap();
+        host.rename(root, OsStr::new("tmp"), root, OsStr::new("out"))
+            .unwrap();
+        let (out, _) = host.lookup(root, OsStr::new("out")).unwrap();
+        let mut byte = [0u8; 1];
+        host.read(out, 0, &mut byte).unwrap();
+        let trace = host.finish();
+        assert!(trace.bound_priors.is_empty(), "{:?}", trace.bound_priors);
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N control: a name renamed aside and back again, then read, binds nothing extra and is not refused.
+    #[test]
+    fn review_f2n_control_renamed_aside_and_back_then_read_binds_nothing() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new("config.tmp"))
+            .unwrap();
+        host.rename(root, OsStr::new("config.tmp"), root, OsStr::new("config"))
+            .unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert!(trace.bound_priors.is_empty(), "{:?}", trace.bound_priors);
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
 }
 
 impl UnixHost {
+    /// `keep` receives the descriptor that created a regular file, when the caller asked for it.
+    fn create_inner(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+        mut keep: Option<&mut Option<File>>,
+    ) -> io::Result<(Node, Attr)> {
+        let table = self.table.lock().unwrap();
+        let (parent, path) = table.directory(dir)?;
+        let alias = Self::alias(parent, path, name)?;
+        if self.is_hidden(&alias.path) {
+            return Err(errno(libc::EACCES));
+        }
+        let old = match stat_at(&alias.parent, &alias.name) {
+            Ok(stat) => Some(stat),
+            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
+            Err(err) => return Err(err),
+        };
+        if matches!(&kind, NewKind::File { .. })
+            && old
+                .as_ref()
+                .is_some_and(|stat| exclusive || stat.st_mode & libc::S_IFMT != libc::S_IFREG)
+        {
+            return Err(errno(libc::EEXIST));
+        }
+        let parent_id = table.get(dir)?.identity;
+        let change = if old.is_some() && matches!(&kind, NewKind::File { .. }) {
+            None
+        } else {
+            Some(self.before_change(
+                &alias,
+                old.as_ref(),
+                Some(parent_id),
+                old.is_none() && matches!(kind, NewKind::Dir { .. }),
+            ))
+        };
+        let mut created = old.is_none();
+        let result = match &kind {
+            NewKind::File { mode } => {
+                let pinning = keep.is_some();
+                let flags = libc::O_CREAT
+                    | if pinning {
+                        libc::O_RDWR
+                    } else {
+                        libc::O_WRONLY
+                    }
+                    | if exclusive || old.is_none() {
+                        libc::O_EXCL
+                    } else {
+                        0
+                    };
+                match self.checked(open_at(
+                    &alias.parent,
+                    &alias.name,
+                    flags,
+                    *mode as libc::mode_t,
+                )) {
+                    Ok(file) => {
+                        let result = match &old {
+                            Some(old) => {
+                                let current = stat_fd(&file)?;
+                                if (old.st_dev, old.st_ino) != (current.st_dev, current.st_ino) {
+                                    self.recorder
+                                        .veto("overlay create target changed during open");
+                                }
+                                Ok(())
+                            }
+                            None => set_fd_mode(&file, *mode),
+                        };
+                        if result.is_ok() {
+                            if let Some(slot) = keep.as_mut() {
+                                **slot = Some(file);
+                            }
+                        }
+                        result
+                    }
+                    Err(err)
+                        if !exclusive
+                            && old.is_none()
+                            && err.raw_os_error() == Some(libc::EEXIST) =>
+                    {
+                        self.recorder
+                            .veto("overlay create raced with another writer");
+                        created = false;
+                        open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0).map(drop)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            NewKind::Dir { mode } => syscall_result(unsafe {
+                libc::mkdirat(
+                    alias.parent.as_raw_fd(),
+                    alias.name.as_ptr(),
+                    *mode as libc::mode_t,
+                )
+            })
+            .and_then(|()| set_mode_at(&alias.parent, &alias.name, *mode)),
+            NewKind::Fifo { mode } => syscall_result(unsafe {
+                libc::mkfifoat(
+                    alias.parent.as_raw_fd(),
+                    alias.name.as_ptr(),
+                    *mode as libc::mode_t,
+                )
+            })
+            .and_then(|()| set_mode_at(&alias.parent, &alias.name, *mode)),
+            NewKind::Symlink { target } => {
+                let target = CString::new(target.as_bytes()).map_err(|_| errno(libc::EINVAL))?;
+                syscall_result(unsafe {
+                    libc::symlinkat(
+                        target.as_ptr(),
+                        alias.parent.as_raw_fd(),
+                        alias.name.as_ptr(),
+                    )
+                })
+            }
+            NewKind::Socket { mode } => {
+                socket_at(&alias.parent, &alias.name, *mode).map_err(|error| {
+                    if error.raw_os_error() == Some(libc::EADDRINUSE) {
+                        errno(libc::EEXIST)
+                    } else {
+                        error
+                    }
+                })
+            }
+        };
+        result?;
+        if let (true, Some(change)) = (created, change) {
+            self.commit_changes(vec![change]);
+        }
+        drop(table);
+        let (node, attr) = self.lookup(dir, name)?;
+        if created {
+            let mut table = self.table.lock().unwrap();
+            table
+                .entries
+                .get_mut(&node)
+                .ok_or_else(|| errno(libc::ESTALE))?
+                .created = true;
+        }
+        Ok((node, attr))
+    }
     fn lookup_entry(&self, dir: Node, name: &OsStr, record: bool) -> io::Result<(Node, Attr)> {
         let mut table = self.table.lock().unwrap();
         let (parent, path) = table.directory(dir)?;
@@ -1959,17 +3305,11 @@ impl UnixHost {
                 return Err(err);
             }
         };
+        // Files hold no descriptor after a lookup. FUSE OPEN pins one while the file is open.
         let handle = match kind(&stat)? {
-            Kind::Dir => Some(Arc::new(open_at(
-                &alias.parent,
-                &alias.name,
-                libc::O_RDONLY | libc::O_DIRECTORY,
-                0,
-            )?)),
-            Kind::File => open_at(&alias.parent, &alias.name, libc::O_RDWR, 0)
-                .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
-                .ok()
-                .map(Arc::new),
+            Kind::Dir => Some(Arc::new(
+                self.checked(open_directory_at(&alias.parent, &alias.name))?,
+            )),
             _ => None,
         };
         if let Some(fd) = &handle {
@@ -1980,10 +3320,44 @@ impl UnixHost {
             }
         }
         let export = table.get(dir)?.export;
-        let node = table.intern(alias, stat, handle, export)?;
+        let original = self.first_sight_originals(&table, dir, &alias)?;
+        let node = table.intern(alias, stat, handle, export, original)?;
         if record {
             self.record(table.get(node)?, &stat, false);
         }
         Ok((node, attrs(&stat)?))
+    }
+
+    /// The original names a lookup gives an inode as the host first sees it: its own name, unless the run wrote that
+    /// name, or a directory above it has moved away from its original name. A name under a moved directory has none,
+    /// since the bytes it holds were not the bytes it held before the run.
+    fn first_sight_originals(
+        &self,
+        table: &Table,
+        dir: Node,
+        alias: &Alias,
+    ) -> io::Result<Vec<PathBuf>> {
+        let parent = table.get(dir)?;
+        let moved = parent.original.is_empty()
+            || !parent
+                .aliases
+                .iter()
+                .any(|item| parent.original.contains(&item.path));
+        if moved || self.recorder.was_written(&alias.path) {
+            return Ok(Vec::new());
+        }
+        Ok(vec![alias.path.clone()])
+    }
+
+    /// The original names of a node, for tests that check which names an inode had before the run.
+    #[cfg(test)]
+    pub(crate) fn original_names_of(&self, node: Node) -> Vec<PathBuf> {
+        self.table
+            .lock()
+            .unwrap()
+            .entries
+            .get(&node)
+            .map(|entry| entry.original.clone())
+            .unwrap_or_default()
     }
 }
