@@ -138,6 +138,11 @@ pub trait Host: Send + Sync {
     /// returns. It is not fsynced; the view lives for one stoop command, so crash durability is
     /// not a goal and protocol servers may reply with the strongest stability class.
     fn write(&self, node: Node, offset: u64, data: &[u8]) -> io::Result<Attr>;
+    /// Flush completed writes to stable storage, without recording a new access.
+    /// Directory nodes flush their entries; `data_only` permits omitting unrelated metadata.
+    fn fsync(&self, _node: Node, _data_only: bool) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+    }
     fn create(
         &self,
         dir: Node,
@@ -147,6 +152,22 @@ pub trait Host: Send + Sync {
     ) -> io::Result<(Node, Attr)>;
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()>;
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()>;
+    /// Atomically rename with Linux RENAME_NOREPLACE, RENAME_EXCHANGE or RENAME_WHITEOUT flags.
+    /// Hosts that do not implement flagged renames reject them without changing either path.
+    fn rename_flags(
+        &self,
+        from_dir: Node,
+        from: &OsStr,
+        to_dir: Node,
+        to: &OsStr,
+        flags: u32,
+    ) -> io::Result<()> {
+        if flags == 0 {
+            self.rename(from_dir, from, to_dir, to)
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }
+    }
     fn link(&self, node: Node, dir: Node, name: &OsStr) -> io::Result<Attr>;
     fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>>;
     fn statfs(&self) -> io::Result<Statfs>;
@@ -163,6 +184,10 @@ pub enum Bind {
     Address(std::net::SocketAddr),
     /// A Unix socket in a 0700 directory (macOS NFS).
     UnixSocket(PathBuf),
+    /// Open FUSE device descriptors in export order. The server duplicates them; the caller
+    /// retains ownership of the originals for mounting.
+    #[cfg(unix)]
+    Fuse { devices: Vec<std::os::fd::RawFd> },
 }
 
 /// What a client needs to mount a started server.
@@ -189,11 +214,17 @@ pub trait Server {
         Self: Sized;
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) mod fdpass;
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub(crate) mod fuse;
 #[cfg(unix)]
 pub(crate) mod host_unix;
 #[cfg(windows)]
 pub(crate) mod host_windows;
 pub(crate) mod launch;
+#[cfg(target_os = "linux")]
+pub(crate) mod launch_fuse_host;
 #[cfg(target_os = "linux")]
 pub(crate) mod launch_linux;
 #[cfg(target_os = "macos")]

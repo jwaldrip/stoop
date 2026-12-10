@@ -1,0 +1,520 @@
+use super::state::State;
+use super::wire::{self, get_u32, get_u64, put_u16, put_u32, put_u64, Request, MAX_IO};
+use crate::overlay::{Attr, Kind, NewKind, Node, SetAttr};
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const FUSE_MAJOR: u32 = 7;
+const FUSE_MINOR: u32 = 31;
+const MAX_WRITE: u32 = MAX_IO as u32;
+
+fn errno(code: i32) -> io::Error {
+    io::Error::from_raw_os_error(code)
+}
+
+fn component(bytes: &[u8]) -> io::Result<&OsStr> {
+    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+        return Err(errno(libc::EINVAL));
+    }
+    Ok(OsStr::from_bytes(bytes))
+}
+
+fn kind_mode(kind: Kind) -> u32 {
+    match kind {
+        Kind::File => 0o100000,
+        Kind::Dir => 0o040000,
+        Kind::Symlink => 0o120000,
+        Kind::Fifo => 0o010000,
+        Kind::Socket => 0o140000,
+        Kind::CharDev => 0o020000,
+        Kind::BlockDev => 0o060000,
+    }
+}
+
+fn encode_time(time: SystemTime) -> (u64, u32) {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => (d.as_secs(), d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            if d.subsec_nanos() == 0 {
+                ((-(d.as_secs() as i64)) as u64, 0)
+            } else {
+                (
+                    (-(d.as_secs() as i64) - 1) as u64,
+                    1_000_000_000 - d.subsec_nanos(),
+                )
+            }
+        }
+    }
+}
+
+fn decode_time(seconds: u64, nanos: u32) -> io::Result<SystemTime> {
+    if nanos >= 1_000_000_000 {
+        return Err(errno(libc::EINVAL));
+    }
+    let signed = seconds as i64;
+    if signed >= 0 {
+        UNIX_EPOCH.checked_add(Duration::new(signed as u64, nanos))
+    } else {
+        let epoch = UNIX_EPOCH.checked_sub(Duration::from_secs(signed.unsigned_abs()));
+        epoch.and_then(|time| time.checked_add(Duration::from_nanos(u64::from(nanos))))
+    }
+    .ok_or_else(|| errno(libc::EOVERFLOW))
+}
+
+fn attr(out: &mut Vec<u8>, id: u64, a: &Attr) {
+    put_u64(out, id);
+    put_u64(out, a.size);
+    put_u64(out, a.used.saturating_add(511) / 512);
+    let (atime, ansec) = encode_time(a.atime);
+    let (mtime, mnsec) = encode_time(a.mtime);
+    let (ctime, cnsec) = encode_time(a.ctime);
+    put_u64(out, atime);
+    put_u64(out, mtime);
+    put_u64(out, ctime);
+    put_u32(out, ansec);
+    put_u32(out, mnsec);
+    put_u32(out, cnsec);
+    put_u32(out, kind_mode(a.kind) | (a.mode & 0o7777));
+    put_u32(out, a.nlink);
+    put_u32(out, a.uid);
+    put_u32(out, a.gid);
+    let (major, minor) = a.rdev;
+    let device = ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & !0xff) << 12);
+    put_u32(out, device);
+    put_u32(out, 4096);
+    put_u32(out, 0);
+}
+
+fn entry(state: &State, id: u64, a: &Attr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    put_u64(&mut out, id);
+    put_u64(&mut out, 0);
+    put_u64(&mut out, state.cache_validity());
+    put_u64(&mut out, state.cache_validity());
+    put_u32(&mut out, 0);
+    put_u32(&mut out, 0);
+    attr(&mut out, id, a);
+    out
+}
+
+fn negative_entry(state: &State) -> Vec<u8> {
+    let mut out = vec![0; 128];
+    out[16..24].copy_from_slice(&state.cache_validity().to_ne_bytes());
+    out
+}
+
+fn attributes(state: &State, id: u64, a: &Attr) -> Vec<u8> {
+    let mut out = Vec::with_capacity(104);
+    put_u64(&mut out, state.cache_validity());
+    put_u32(&mut out, 0);
+    put_u32(&mut out, 0);
+    attr(&mut out, id, a);
+    out
+}
+
+fn opened(handle: u64, keep_cache: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    put_u64(&mut out, handle);
+    put_u32(
+        &mut out,
+        if keep_cache {
+            wire::FOPEN_KEEP_CACHE
+        } else {
+            0
+        },
+    );
+    put_u32(&mut out, 0);
+    out
+}
+
+fn created(state: &State, dir: u64, node: Node, a: &Attr, open: bool) -> io::Result<Vec<u8>> {
+    let id = state.inode(node, dir)?;
+    let mut out = entry(state, id, a);
+    if open {
+        out.extend_from_slice(&opened(0, true));
+    }
+    Ok(out)
+}
+
+fn one_name(body: &[u8]) -> io::Result<&OsStr> {
+    component(wire::names(body, 1)?[0])
+}
+
+fn init(state: &State, body: &[u8]) -> io::Result<Vec<u8>> {
+    let major = get_u32(body, 0)?;
+    let minor = get_u32(body, 4)?;
+    let mut out = Vec::with_capacity(64);
+    put_u32(&mut out, FUSE_MAJOR);
+    if major > FUSE_MAJOR {
+        put_u32(&mut out, FUSE_MINOR);
+        return Ok(out);
+    }
+    if major != FUSE_MAJOR || minor < 12 {
+        return Err(errno(libc::EPROTO));
+    }
+    let minor = minor.min(FUSE_MINOR);
+    let readahead = get_u32(body, 8)?.min(MAX_WRITE);
+    let offered = get_u32(body, 12)?;
+    let mut supported = wire::FUSE_ASYNC_READ | wire::FUSE_BIG_WRITES;
+    if minor >= 23 {
+        supported |= wire::FUSE_NO_OPEN_SUPPORT;
+    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if minor >= 28 && page_size > 0 {
+        supported |= wire::FUSE_MAX_PAGES;
+    }
+    let flags = offered & supported;
+    state.set_flags(flags);
+    if std::env::var_os("STOOP_DEBUG").is_some() {
+        eprintln!("stoop: fuse INIT offered=0x{offered:x} accepted=0x{flags:x}");
+    }
+    put_u32(&mut out, minor);
+    put_u32(&mut out, readahead);
+    put_u32(&mut out, flags);
+    put_u16(&mut out, 4);
+    put_u16(&mut out, 3);
+    put_u32(&mut out, MAX_WRITE);
+    if minor >= 23 {
+        put_u32(&mut out, 1);
+        let max_pages = if flags & wire::FUSE_MAX_PAGES != 0 {
+            let page_size = page_size as usize;
+            MAX_IO.div_ceil(page_size).min(u16::MAX as usize) as u16
+        } else {
+            0
+        };
+        put_u16(&mut out, max_pages);
+        put_u16(&mut out, 0);
+        out.resize(64, 0);
+    }
+    Ok(out)
+}
+
+fn setattr(body: &[u8]) -> io::Result<SetAttr> {
+    if body.len() < 88 {
+        return Err(wire::invalid());
+    }
+    let valid = get_u32(body, 0)?;
+    let now = SystemTime::now();
+    let atime = if valid & (1 << 7) != 0 {
+        Some(now)
+    } else if valid & (1 << 4) != 0 {
+        Some(decode_time(get_u64(body, 32)?, get_u32(body, 56)?)?)
+    } else {
+        None
+    };
+    let mtime = if valid & (1 << 8) != 0 {
+        Some(now)
+    } else if valid & (1 << 5) != 0 {
+        Some(decode_time(get_u64(body, 40)?, get_u32(body, 60)?)?)
+    } else {
+        None
+    };
+    Ok(SetAttr {
+        mode: (valid & 1 != 0).then(|| get_u32(body, 68)).transpose()?,
+        uid: (valid & 2 != 0).then(|| get_u32(body, 76)).transpose()?,
+        gid: (valid & 4 != 0).then(|| get_u32(body, 80)).transpose()?,
+        size: (valid & 8 != 0).then(|| get_u64(body, 16)).transpose()?,
+        atime,
+        mtime,
+    })
+}
+
+fn append_dirent(out: &mut Vec<u8>, limit: usize, ino: u64, next: u64, name: &[u8]) -> bool {
+    let Some(length) = 24usize
+        .checked_add(name.len())
+        .and_then(|n| n.checked_add(7))
+        .map(|n| n & !7)
+    else {
+        return false;
+    };
+    if length > limit.saturating_sub(out.len()) || name.len() > u32::MAX as usize {
+        return false;
+    }
+    let start = out.len();
+    put_u64(out, ino);
+    put_u64(out, next);
+    put_u32(out, name.len() as u32);
+    // The names-only snapshot does not record entry attributes.
+    put_u32(out, 0); // DT_UNKNOWN
+    out.extend_from_slice(name);
+    out.resize(start + length, 0);
+    true
+}
+
+fn readdir(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
+    let handle = get_u64(req.body, 0)?;
+    let offset = get_u64(req.body, 8)?;
+    let size = (get_u32(req.body, 16)? as usize).min(MAX_IO);
+    let directory = state.directory(handle, state.node(req.nodeid)?)?;
+    let listing = directory.listing(state.host.as_ref(), offset == 0)?;
+    let mut out = Vec::with_capacity(size);
+    let mut index = usize::try_from(offset).map_err(|_| errno(libc::EINVAL))?;
+    let count = listing.entries.len().saturating_add(2);
+    while index < count {
+        let next = (index + 1) as u64;
+        let (inode, name): (u64, &[u8]) = match index {
+            0 => (req.nodeid, b"."),
+            1 => (directory.parent, b".."),
+            n => {
+                let item = &listing.entries[n - 2];
+                (state.inode(item.node, req.nodeid)?, item.name.as_bytes())
+            }
+        };
+        if !append_dirent(&mut out, size, inode, next, name) {
+            break;
+        }
+        index += 1;
+    }
+    Ok(out)
+}
+
+fn access(req: &Request<'_>, a: &Attr) -> io::Result<()> {
+    let mask = get_u32(req.body, 0)?;
+    if mask & !7 != 0 {
+        return Err(errno(libc::EINVAL));
+    }
+    if req.uid == 0 {
+        if mask & 1 != 0 && a.kind != Kind::Dir && a.mode & 0o111 == 0 {
+            return Err(errno(libc::EACCES));
+        }
+        return Ok(());
+    }
+    let shift = if req.uid == a.uid {
+        6
+    } else if req.gid == a.gid {
+        3
+    } else {
+        0
+    };
+    if ((a.mode >> shift) & mask) == mask {
+        Ok(())
+    } else {
+        Err(errno(libc::EACCES))
+    }
+}
+
+pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
+    match req.opcode {
+        26 => init(state, req.body),
+        1 => match state
+            .host
+            .lookup(state.node(req.nodeid)?, one_name(req.body)?)
+        {
+            Ok((node, a)) => created(state, req.nodeid, node, &a, false),
+            Err(error) if error.raw_os_error() == Some(libc::ENOENT) => Ok(negative_entry(state)),
+            Err(error) => Err(error),
+        },
+        3 => Ok(attributes(
+            state,
+            req.nodeid,
+            &state.host.getattr(state.node(req.nodeid)?)?,
+        )),
+        4 => Ok(attributes(
+            state,
+            req.nodeid,
+            &state
+                .host
+                .setattr(state.node(req.nodeid)?, &setattr(req.body)?)?,
+        )),
+        5 => Ok(state.host.readlink(state.node(req.nodeid)?)?.into_vec()),
+        6 => {
+            let names = wire::names(req.body, 2)?;
+            let kind = NewKind::Symlink {
+                target: OsString::from_vec(names[1].to_vec()),
+            };
+            let (node, a) =
+                state
+                    .host
+                    .create(state.node(req.nodeid)?, component(names[0])?, kind, true)?;
+            created(state, req.nodeid, node, &a, false)
+        }
+        8 | 9 => {
+            let (kind, offset) = if req.opcode == 8 {
+                let mode = get_u32(req.body, 0)?;
+                let kind = match mode & 0o170000 {
+                    0o010000 => NewKind::Fifo {
+                        mode: mode & 0o7777,
+                    },
+                    0o140000 => NewKind::Socket {
+                        mode: mode & 0o7777,
+                    },
+                    _ => return Err(errno(libc::EOPNOTSUPP)),
+                };
+                (kind, 16)
+            } else {
+                (
+                    NewKind::Dir {
+                        mode: get_u32(req.body, 0)? & 0o7777,
+                    },
+                    8,
+                )
+            };
+            let name = one_name(req.body.get(offset..).ok_or_else(wire::invalid)?)?;
+            let (node, a) = state
+                .host
+                .create(state.node(req.nodeid)?, name, kind, true)?;
+            created(state, req.nodeid, node, &a, false)
+        }
+        10 | 11 => {
+            state.host.remove(
+                state.node(req.nodeid)?,
+                one_name(req.body)?,
+                req.opcode == 11,
+            )?;
+            Ok(Vec::new())
+        }
+        12 | 45 => {
+            let target = get_u64(req.body, 0)?;
+            let (flags, offset) = if req.opcode == 45 {
+                (get_u32(req.body, 8)?, 16)
+            } else {
+                (0, 8)
+            };
+            let names = wire::names(req.body.get(offset..).ok_or_else(wire::invalid)?, 2)?;
+            let from = component(names[0])?;
+            let to = component(names[1])?;
+            let from_dir = state.node(req.nodeid)?;
+            let to_dir = state.node(target)?;
+            let moved = state.host.lookup(from_dir, from).ok().map(|(node, _)| node);
+            let swapped = if flags & 2 != 0 {
+                state.host.lookup(to_dir, to).ok().map(|(node, _)| node)
+            } else {
+                None
+            };
+            state.host.rename_flags(from_dir, from, to_dir, to, flags)?;
+            if let Some(node) = moved {
+                state.move_parent(node, target);
+            }
+            if let Some(node) = swapped {
+                state.move_parent(node, req.nodeid);
+            }
+            Ok(Vec::new())
+        }
+        13 => {
+            let source = state.node(get_u64(req.body, 0)?)?;
+            let name = one_name(req.body.get(8..).ok_or_else(wire::invalid)?)?;
+            let a = state.host.link(source, state.node(req.nodeid)?, name)?;
+            created(state, req.nodeid, source, &a, false)
+        }
+        14 => {
+            get_u32(req.body, 0)?;
+            let node = state.node(req.nodeid)?;
+            if state.flags() & wire::FUSE_NO_OPEN_SUPPORT != 0 {
+                return Err(errno(libc::ENOSYS));
+            }
+            let a = state.host.getattr(node)?;
+            if a.kind == Kind::Dir {
+                return Err(errno(libc::EISDIR));
+            }
+            if a.kind == Kind::Symlink {
+                return Err(errno(libc::ELOOP));
+            }
+            Ok(opened(0, true))
+        }
+        15 => {
+            get_u64(req.body, 0)?;
+            let offset = get_u64(req.body, 8)?;
+            let size = (get_u32(req.body, 16)? as usize).min(MAX_IO);
+            let mut out = vec![0; size];
+            let (read, _) = state.host.read(state.node(req.nodeid)?, offset, &mut out)?;
+            if read > out.len() {
+                return Err(errno(libc::EIO));
+            }
+            out.truncate(read);
+            Ok(out)
+        }
+        16 => {
+            get_u64(req.body, 0)?;
+            let offset = get_u64(req.body, 8)?;
+            let size = get_u32(req.body, 16)? as usize;
+            let data = req.body.get(40..).ok_or_else(wire::invalid)?;
+            if size != data.len() || size > MAX_IO {
+                return Err(errno(libc::EINVAL));
+            }
+            state.host.write(state.node(req.nodeid)?, offset, data)?;
+            let mut out = Vec::with_capacity(8);
+            put_u32(&mut out, size as u32);
+            put_u32(&mut out, 0);
+            Ok(out)
+        }
+        17 => {
+            let fs = state.host.statfs()?;
+            let mut out = Vec::with_capacity(80);
+            for value in [
+                fs.total_bytes / 4096,
+                fs.free_bytes / 4096,
+                fs.avail_bytes / 4096,
+                fs.total_files,
+                fs.free_files,
+            ] {
+                put_u64(&mut out, value);
+            }
+            put_u32(&mut out, 4096);
+            put_u32(&mut out, 255);
+            put_u32(&mut out, 4096);
+            out.resize(80, 0);
+            Ok(out)
+        }
+        18 => {
+            get_u64(req.body, 0)?;
+            Ok(Vec::new())
+        }
+        20 | 30 => {
+            get_u64(req.body, 0)?;
+            let data_only = get_u32(req.body, 8)? & 1 != 0;
+            let node = state.node(req.nodeid)?;
+            match state.host.fsync(node, data_only) {
+                Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => Err(errno(libc::EIO)),
+                result => {
+                    result?;
+                    Ok(Vec::new())
+                }
+            }
+        }
+        25 | 31..=33 => Err(errno(libc::ENOSYS)),
+        27 => {
+            get_u32(req.body, 0)?;
+            Ok(opened(state.open_directory(req.nodeid)?, false))
+        }
+        28 => readdir(state, req),
+        29 => {
+            state.release_directory(get_u64(req.body, 0)?, state.node(req.nodeid)?)?;
+            Ok(Vec::new())
+        }
+        34 => {
+            access(req, &state.host.getattr(state.node(req.nodeid)?)?)?;
+            Ok(Vec::new())
+        }
+        35 => {
+            let flags = get_u32(req.body, 0)?;
+            let mode = get_u32(req.body, 4)? & 0o7777;
+            let name = one_name(req.body.get(16..).ok_or_else(wire::invalid)?)?;
+            let (node, a) = state.host.create(
+                state.node(req.nodeid)?,
+                name,
+                NewKind::File { mode },
+                flags & libc::O_EXCL as u32 != 0,
+            )?;
+            if flags & libc::O_TRUNC as u32 != 0 {
+                let a = state.host.setattr(
+                    node,
+                    &SetAttr {
+                        size: Some(0),
+                        ..SetAttr::default()
+                    },
+                )?;
+                return created(state, req.nodeid, node, &a, true);
+            }
+            created(state, req.nodeid, node, &a, true)
+        }
+        36 => {
+            get_u64(req.body, 0)?;
+            Err(errno(libc::ENOSYS))
+        }
+        38 => Ok(Vec::new()),
+        _ => Err(errno(libc::ENOSYS)),
+    }
+}

@@ -105,6 +105,15 @@ impl Provenance {
             contract: Some(2),
         }
     }
+    /// Accept overlay proofs produced by any frontend with the same contract.
+    pub fn is_overlay_match(&self) -> bool {
+        self.os == std::env::consts::OS
+            && self.arch == std::env::consts::ARCH
+            && self.tracer.starts_with("overlay-")
+            && self.version == version::OVERLAY_VERSION
+            && self.contract == Some(2)
+    }
+
     #[cfg(target_os = "macos")]
     pub fn dtrace() -> Self {
         Self {
@@ -250,6 +259,8 @@ pub struct Trace {
     pub(crate) overlay_hidden: HashSet<PathBuf>,
     /// Hash of the active overlay view, absent for syscall observers.
     pub(crate) overlay_view: Option<String>,
+    /// Overlay frontend used for provenance, or the platform default when absent.
+    pub(crate) overlay_frontend: Option<&'static str>,
     /// Canonical export roots used to scope runtime-hook evidence.
     pub(crate) overlay_roots: Vec<PathBuf>,
     /// Paths and inodes that the run may have modified.

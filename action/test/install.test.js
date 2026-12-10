@@ -73,6 +73,27 @@ test('installs the pinned release from a loopback fixture', {skip: POSIX_ONLY}, 
   assert.match(await readFile(result.file, 'utf8'), /stoop 0\.4\.0/);
 });
 
+test('the release path gives tar and the downloaded binary no runner credentials', {skip: POSIX_ONLY}, async () => {
+  const dir = await mkdtemp(path.join(root, 'credentials-'));
+  const names = ['ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'CONTROL_VISIBLE'];
+  // Each script writes the names it can see. CONTROL_VISIBLE proves a script can see a variable at all.
+  const report = (file) => [`: > "${file}"`,
+    ...names.map((name) => `[ -n "\${${name}+set}" ] && echo ${name} >> "${file}"`)].join('\n');
+  const realTar = execFileSync('/bin/sh', ['-c', 'command -v tar'], {encoding: 'utf8'}).trim();
+  await writeFile(path.join(dir, 'tar'), `#!/bin/sh\n${report(path.join(dir, 'tar.seen'))}\nexec "${realTar}" "$@"\n`, {mode: 0o755});
+  const bytes = tarArchive([{name: 'stoop', data: `#!/bin/sh\n${report(path.join(dir, 'stoop.seen'))}\nprintf 'stoop 0.4.0\\n'\n`}]);
+  served = bytes;
+  const result = await install({
+    env: {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64', PATH: `${dir}${path.delimiter}${process.env.PATH}`, CONTROL_VISIBLE: '1',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token',
+      ACTIONS_RUNTIME_TOKEN: 'runtime-token'},
+    actionDir, binDir: path.join(dir, 'bin'), mode: 'on', manifest: manifestFor(bytes), testBaseUrl: baseUrl,
+  });
+  assert.equal(result.shim, false);
+  assert.equal(await readFile(path.join(dir, 'tar.seen'), 'utf8'), 'CONTROL_VISIBLE\n');
+  assert.equal(await readFile(path.join(dir, 'stoop.seen'), 'utf8'), 'CONTROL_VISIBLE\n');
+});
+
 test('the release packager member and all four target asset names install', {skip: POSIX_ONLY}, async () => {
   const binary = path.join(root, 'packaged-stoop');
   const archive = path.join(root, 'packaged.tar.gz');

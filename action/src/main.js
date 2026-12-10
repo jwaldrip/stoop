@@ -4,6 +4,7 @@ import {mkdtemp, readFile, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {cacheBackend, CacheUnavailable} from './lib/cache-backend.js';
+import {childEnv} from './lib/child-env.js';
 import {exitAfterDrain} from './lib/exit.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {cacheKeys, matchesCacheKey, validScope} from './lib/key.js';
@@ -62,7 +63,7 @@ export async function bounded(operation, timeoutMs, onTimeout = () => true) {
 async function verified(file, env, staged, scope, signal) {
   try {
     const output = await runBinary(file, ['store', 'verify', '--store', staged, '--scope', scope],
-      {env, signal, timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
+      {env: childEnv(env), signal, timeout: COMMAND_TIMEOUT_MS, windowsHide: true});
     signal.throwIfAborted();
     echo(output);
     return true;

@@ -10,6 +10,7 @@ on:
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
       - 'tests/overlay_windows_defender.ps1'
+      - 'scripts/overlay-windows-share-root.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -24,6 +25,7 @@ on:
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
       - 'tests/overlay_windows_defender.ps1'
+      - 'scripts/overlay-windows-share-root.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -44,6 +46,18 @@ jobs:
       - name: Build launcher
         # stoop: unwrapped, this builds and exercises the observer itself.
         run: cargo build --locked --bin stoop
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install pytest
+        run: python -m pip install pytest==8.3.5
+      - name: Reproduce Windows share-root and share-mode behavior
+        # stoop: unwrapped, this reproduces the observer's own behavior.
+        shell: pwsh
+        run: ./scripts/overlay-windows-share-root.ps1
       - name: Validate root selection
         # stoop: unwrapped, observer self-tests must not be nested in another observer.
         run: 'cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture'
@@ -58,9 +72,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --bin stoop overlay::host_windows::tests::rename_directory_with_open_child_and_file_replacement -- --exact --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Validate SMB bootstrap
+      - name: Validate recorder parity
+        # stoop: unwrapped, these tests drive the embedded observer's recorder.
+        run: 'cargo test --locked --bin stoop overlay::recorder -- --nocapture'
+      - name: Validate SMB server
         # stoop: unwrapped, these tests exercise the embedded SMB observer.
-        run: 'cargo test --locked --bin stoop overlay::smb::server::smb1_bootstrap_tests -- --nocapture'
+        run: 'cargo test --locked --bin stoop overlay::smb -- --nocapture'
+      - name: Probe the SMB global open limit 30 times
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this probes the embedded SMB observer.
+        shell: pwsh
+        run: |
+          for ($attempt = 1; $attempt -le 30; $attempt++) {
+            Write-Host "SMB open-limit proof $attempt/30"
+            cargo test --locked --bin stoop overlay::smb::tests::global_open_limit_rejects_before_creating_file -- --exact --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host 'SMB_OPEN_LIMIT_30_OF_30_PASS'
       - name: Probe Windows SMB loopback
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, this probes the embedded server and the OS SMB client.

@@ -1,5 +1,6 @@
 //! Per-run observations shared by the filesystem frontends.
 
+use crate::ignore::Ignore;
 use crate::trace::identity::{self, ListSeen, Observation, Seen};
 use crate::trace::Trace;
 use std::path::{Path, PathBuf};
@@ -11,11 +12,35 @@ pub(crate) const MAX_PATHS: usize = 1 << 20;
 pub(crate) struct Recorder {
     trace: Mutex<Trace>,
     root: PathBuf,
+    path_dirs: Vec<PathBuf>,
+    ignore: Option<Ignore>,
     prior_bytes: Mutex<u64>,
 }
 
 impl Recorder {
+    /// Canonicalizes PATH directories by path, so the host must be constructed before its mount exists.
     pub(crate) fn new(root: PathBuf) -> Self {
+        let path_dirs = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+            .unwrap_or_default();
+        Self::with_path_dirs(root, path_dirs)
+    }
+
+    pub(crate) fn with_path_dirs(
+        root: PathBuf,
+        path_dirs: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        let path_dirs = path_dirs
+            .into_iter()
+            .filter_map(|dir| {
+                let dir = if dir.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    dir
+                };
+                std::fs::canonicalize(dir).ok()
+            })
+            .collect();
         let trace = Trace {
             seen: Some(Default::default()),
             ..Trace::default()
@@ -23,11 +48,49 @@ impl Recorder {
         Self {
             trace: Mutex::new(trace),
             root,
+            path_dirs,
+            ignore: None,
             prior_bytes: Mutex::new(0),
         }
     }
 
+    pub(crate) fn set_ignore(&mut self, ignore: &Ignore) {
+        self.ignore = Some(ignore.clone());
+    }
+
+    pub(crate) fn is_ignored(&self, path: &Path) -> bool {
+        let Some(ignore) = &self.ignore else {
+            return false;
+        };
+        let relative = path.strip_prefix(&self.root).unwrap_or(path);
+        if cfg!(windows) || relative.to_str().is_some() {
+            return ignore.is_ignored(&crate::pathutil::to_key(&self.root, path));
+        }
+        let inside = path.starts_with(&self.root);
+        path.ancestors()
+            .take_while(|ancestor| !inside || ancestor.starts_with(&self.root))
+            .filter(|ancestor| {
+                ancestor
+                    .strip_prefix(&self.root)
+                    .unwrap_or(ancestor)
+                    .to_str()
+                    .is_some()
+            })
+            .any(|ancestor| ignore.is_ignored(&crate::pathutil::to_key(&self.root, ancestor)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_bytes_used(&self) -> u64 {
+        *self.prior_bytes.lock().unwrap()
+    }
+
     pub(crate) fn touch(&self, path: &Path, seen: Seen, content: bool) {
+        // Do not read the filesystem here because an observed root may already be mounted.
+        let reads_environment = matches!(&seen, Seen::File(..) | Seen::Symlink(..))
+            && path.file_name().is_some_and(is_environment_command)
+            && path
+                .parent()
+                .is_some_and(|parent| self.path_dirs.iter().any(|dir| dir == parent));
         let mut trace = self.trace.lock().unwrap();
         if !trace.touched.contains_key(path) && trace.touched.len() >= MAX_PATHS {
             if trace.unsound.is_empty() {
@@ -50,12 +113,7 @@ impl Recorder {
                 route_physical: true,
                 appeared: false,
             });
-        if path
-            .file_name()
-            .is_some_and(|name| name == "env" || name == "printenv")
-        {
-            trace.reads_full_environment = true;
-        }
+        trace.reads_full_environment |= reads_environment;
     }
 
     /// `list` records its complete returned snapshot, even if the protocol only pages part of it.
@@ -87,7 +145,8 @@ impl Recorder {
         created_dir: bool,
     ) {
         let mut trace = self.trace.lock().unwrap();
-        if !trace.written.contains(path) && trace.written.len() >= MAX_PATHS {
+        let first_change = !trace.written.contains(path);
+        if first_change && trace.written.len() >= MAX_PATHS {
             if !trace
                 .unsound
                 .iter()
@@ -114,6 +173,16 @@ impl Recorder {
         if let (Ok(relative), Some(prior)) = (path.strip_prefix(&self.root), prior) {
             if let Some(key) = relative.to_str() {
                 let key = key.replace(std::path::MAIN_SEPARATOR, "/");
+                #[cfg(feature = "fault-injection")]
+                let bind_enabled = std::env::var_os("STOOP_TEST_NO_BOUND_PRIORS").is_none();
+                #[cfg(not(feature = "fault-injection"))]
+                let bind_enabled = true;
+                if bind_enabled
+                    && first_change
+                    && trace.touched.get(path).is_some_and(|touch| touch.content)
+                {
+                    trace.bound_priors.insert(key.clone());
+                }
                 trace.keys.insert(path.to_path_buf(), key.clone());
                 trace.priors.entry(key).or_insert(prior);
             } else {
@@ -153,6 +222,36 @@ impl Recorder {
         }
     }
 
+    fn proof_key(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        if self.is_ignored(path)
+            || relative
+                .components()
+                .any(|part| crate::pathutil::is_git_name(part.as_os_str()))
+        {
+            return None;
+        }
+        relative.to_str()?;
+        Some(crate::pathutil::to_key(&self.root, path))
+    }
+
+    pub(crate) fn directory_rename(&self, from: &Path, to: &Path) {
+        let from_key = self.proof_key(from);
+        let to_key = self.proof_key(to);
+        if from_key.is_none() && to_key.is_none() {
+            return;
+        }
+        let from_key = from_key.unwrap_or_else(|| crate::pathutil::to_key(&self.root, from));
+        let to_key = to_key.unwrap_or_else(|| crate::pathutil::to_key(&self.root, to));
+        self.unplannable(format!("it renamed the directory {from_key} to {to_key}"));
+    }
+
+    pub(crate) fn nonempty_directory_removal(&self, path: &Path) {
+        if let Some(key) = self.proof_key(path) {
+            self.unplannable(format!("it removed the non-empty directory {key}"));
+        }
+    }
+
     /// Detect a changed input before a write makes the ordinary post-run comparison ineligible.
     pub(crate) fn verify_before_change(&self, path: &Path, current: &Seen) {
         let mut trace = self.trace.lock().unwrap();
@@ -163,7 +262,50 @@ impl Recorder {
             .seen
             .as_ref()
             .and_then(|seen| seen.get(path))
-            .is_some_and(|first| &first.seen != current);
+            .is_some_and(|first| {
+                if let Seen::Dir(stat) = current {
+                    let post = identity::Post::Dir {
+                        stat: *stat,
+                        names: None,
+                    };
+                    if matches!(
+                        identity::skip(&trace.footprint, Some(first), path, true, &post),
+                        Some(identity::Skip::OwnEntries)
+                    ) {
+                        return false;
+                    }
+                }
+                &first.seen != current
+            });
+        if changed {
+            let reason = format!("overlay input changed before write: {}", path.display());
+            if !trace.unsound.contains(&reason) {
+                trace.unsound.push(reason);
+            }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn needs_listing_verification(&self, path: &Path, current: &Seen) -> bool {
+        listing_needs_verification(&self.trace.lock().unwrap(), path, current)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn verify_listing_before_change(
+        &self,
+        path: &Path,
+        current: &Seen,
+        names: &[std::ffi::OsString],
+    ) {
+        let mut trace = self.trace.lock().unwrap();
+        if !listing_needs_verification(&trace, path, current) {
+            return;
+        }
+        let expected = trace.listings[path].names.as_ref().unwrap();
+        let changed = expected.len() != names.len()
+            || names
+                .iter()
+                .any(|name| !expected.contains(name.as_encoded_bytes()));
         if changed {
             let reason = format!("overlay input changed before write: {}", path.display());
             if !trace.unsound.contains(&reason) {
@@ -180,6 +322,51 @@ impl Recorder {
         self.trace.lock().unwrap().written.contains(path)
     }
 }
+
+#[cfg(any(windows, test))]
+fn listing_needs_verification(trace: &Trace, path: &Path, current: &Seen) -> bool {
+    let Seen::Dir(stat) = current else {
+        return false;
+    };
+    if trace.written.contains(path)
+        || !trace
+            .listings
+            .get(path)
+            .is_some_and(|listing| listing.names.is_some())
+    {
+        return false;
+    }
+    let Some(first) = trace.seen.as_ref().and_then(|seen| seen.get(path)) else {
+        return false;
+    };
+    let post = identity::Post::Dir {
+        stat: *stat,
+        names: None,
+    };
+    !matches!(
+        identity::skip(&trace.footprint, Some(first), path, true, &post),
+        Some(identity::Skip::OwnEntries)
+    )
+}
+
+fn is_environment_command(name: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    {
+        name.to_str().is_some_and(|name| {
+            ["env", "printenv", "env.exe", "printenv.exe"]
+                .iter()
+                .any(|candidate| name.eq_ignore_ascii_case(candidate))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        name == "env" || name == "printenv"
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[path = "recorder_tests.rs"]
+mod recorder_tests;
 
 #[cfg(test)]
 mod tests {

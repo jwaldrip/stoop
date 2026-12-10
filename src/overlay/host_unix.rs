@@ -181,6 +181,7 @@ struct Entry {
     identity: (u64, u64),
     export: u32,
     kind: Kind,
+    content_read: bool,
 }
 
 struct PendingChange {
@@ -364,6 +365,16 @@ impl UnixHost {
         })
     }
 
+    pub(crate) fn with_ignore(mut self, ignore: &crate::ignore::Ignore) -> Self {
+        self.recorder.set_ignore(ignore);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_bytes_used(&self) -> u64 {
+        self.recorder.prior_bytes_used()
+    }
+
     fn is_hidden(&self, path: &Path) -> bool {
         self.hidden.iter().any(|hidden| path.starts_with(hidden))
     }
@@ -428,6 +439,7 @@ impl Table {
                 identity,
                 kind: kind(&stat)?,
                 export,
+                content_read: false,
             },
         );
         Ok(node)
@@ -438,7 +450,9 @@ impl UnixHost {
     fn record(&self, entry: &Entry, stat: &libc::stat, content: bool) {
         for alias in &entry.aliases {
             match observed(stat, alias) {
-                Ok(seen) => self.recorder.touch(&alias.path, seen, content),
+                Ok(seen) => self
+                    .recorder
+                    .touch(&alias.path, seen, content || entry.content_read),
                 Err(err) => self.recorder.veto(format!(
                     "overlay cannot observe {}: {err}",
                     alias.path.display()
@@ -525,7 +539,9 @@ impl UnixHost {
         parent: Option<(u64, u64)>,
         created_dir: bool,
     ) -> PendingChange {
-        if !self.recorder.was_written(&alias.path) {
+        let capture_prior =
+            !self.recorder.is_ignored(&alias.path) && !self.recorder.was_written(&alias.path);
+        if capture_prior {
             let current = match stat {
                 Some(stat) => observed(stat, alias),
                 None => Ok(Seen::Absent),
@@ -539,10 +555,10 @@ impl UnixHost {
         }
         PendingChange {
             path: alias.path.clone(),
-            prior: if self.recorder.was_written(&alias.path) {
-                None
-            } else {
+            prior: if capture_prior {
                 self.snapshot(alias, stat)
+            } else {
+                None
             },
             inode: stat.map(|s| (s.st_dev as u64, s.st_ino)),
             parent,
@@ -737,13 +753,17 @@ impl Host for UnixHost {
     }
 
     fn read(&self, node: Node, offset: u64, buffer: &mut [u8]) -> io::Result<(usize, bool)> {
-        let table = self.table.lock().unwrap();
-        let entry = table.get(node)?;
+        let mut table = self.table.lock().unwrap();
+        let entry = table
+            .entries
+            .get_mut(&node)
+            .ok_or_else(|| errno(libc::ESTALE))?;
         if entry.kind != Kind::File {
             return Err(errno(libc::EINVAL));
         }
         let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
         let stat = stat_fd(fd)?;
+        entry.content_read = true;
         self.record(entry, &stat, true);
         let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
         let count = unsafe {
@@ -817,8 +837,34 @@ impl Host for UnixHost {
             self.commit_once(&mut changes);
             pos += n as usize;
         }
-        file.sync_all()?;
+        // Completed pwrite calls are visible to host reads; crash durability is not required.
         attrs(&stat_fd(&file)?)
+    }
+
+    fn fsync(&self, node: Node, data_only: bool) -> io::Result<()> {
+        let file = {
+            let table = self.table.lock().unwrap();
+            let entry = table.get(node)?;
+            if let Some(file) = &entry.handle {
+                Arc::clone(file)
+            } else {
+                let (expected, alias) = self.current(entry)?;
+                let file = open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0)
+                    .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0))?;
+                let actual = stat_fd(&file)?;
+                if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino) {
+                    self.recorder
+                        .veto("overlay fsync target changed during open");
+                    return Err(errno(libc::ESTALE));
+                }
+                Arc::new(file)
+            }
+        };
+        if data_only {
+            file.sync_data()
+        } else {
+            file.sync_all()
+        }
     }
 
     fn list(&self, dir: Node, with_attrs: bool) -> io::Result<Arc<Listing>> {
@@ -949,13 +995,24 @@ impl Host for UnixHost {
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
             Err(err) => return Err(err),
         };
+        if matches!(&kind, NewKind::File { .. })
+            && old
+                .as_ref()
+                .is_some_and(|stat| exclusive || stat.st_mode & libc::S_IFMT != libc::S_IFREG)
+        {
+            return Err(errno(libc::EEXIST));
+        }
         let parent_id = table.get(dir)?.identity;
-        let change = self.before_change(
-            &alias,
-            old.as_ref(),
-            Some(parent_id),
-            old.is_none() && matches!(kind, NewKind::Dir { .. }),
-        );
+        let change = if old.is_some() && matches!(&kind, NewKind::File { .. }) {
+            None
+        } else {
+            Some(self.before_change(
+                &alias,
+                old.as_ref(),
+                Some(parent_id),
+                old.is_none() && matches!(kind, NewKind::Dir { .. }),
+            ))
+        };
         let mut created = old.is_none();
         let result = match &kind {
             NewKind::File { mode } => {
@@ -1014,10 +1071,18 @@ impl Host for UnixHost {
                     )
                 })
             }
-            NewKind::Socket { mode } => socket_at(&alias.parent, &alias.name, *mode),
+            NewKind::Socket { mode } => {
+                socket_at(&alias.parent, &alias.name, *mode).map_err(|error| {
+                    if error.raw_os_error() == Some(libc::EADDRINUSE) {
+                        errno(libc::EEXIST)
+                    } else {
+                        error
+                    }
+                })
+            }
         };
         result?;
-        if created {
+        if let (true, Some(change)) = (created, change) {
             self.commit_changes(vec![change]);
         }
         drop(table);
@@ -1034,13 +1099,23 @@ impl Host for UnixHost {
         }
         let stat = stat_at(&alias.parent, &alias.name)?;
         let change = self.before_change(&alias, Some(&stat), Some(table.get(dir)?.identity), false);
-        syscall_result(unsafe {
+        if let Err(error) = syscall_result(unsafe {
             libc::unlinkat(
                 alias.parent.as_raw_fd(),
                 alias.name.as_ptr(),
                 if rmdir { libc::AT_REMOVEDIR } else { 0 },
             )
-        })?;
+        }) {
+            if rmdir
+                && matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+                )
+            {
+                self.recorder.nonempty_directory_removal(&alias.path);
+            }
+            return Err(error);
+        }
         self.commit_changes(vec![change]);
         let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
         if let Some(node) = table.by_inode.get(&identity).copied() {
@@ -1053,10 +1128,39 @@ impl Host for UnixHost {
         Ok(())
     }
 
-    #[allow(clippy::unnecessary_cast)]
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
+        self.rename_flags(from_dir, from, to_dir, to, 0)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn rename_flags(
+        &self,
+        from_dir: Node,
+        from: &OsStr,
+        to_dir: Node,
+        to: &OsStr,
+        flags: u32,
+    ) -> io::Result<()> {
+        // Linux RENAME_EXCHANGE cannot be combined with NOREPLACE or WHITEOUT.
+        if flags & !7 != 0 || (flags & 2 != 0 && flags & 5 != 0) {
+            return Err(errno(libc::EINVAL));
+        }
         let mut table = self.table.lock().unwrap();
         if table.get(from_dir)?.export != table.get(to_dir)?.export {
+            let aliases = table.directory(from_dir).and_then(|(parent, path)| {
+                let source = Self::alias(parent, path, from)?;
+                let (parent, path) = table.directory(to_dir)?;
+                Ok((source, Self::alias(parent, path, to)?))
+            });
+            if let Ok((source, target)) = aliases {
+                if !self.is_hidden(&source.path)
+                    && !self.is_hidden(&target.path)
+                    && stat_at(&source.parent, &source.name)
+                        .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+                {
+                    self.recorder.directory_rename(&source.path, &target.path);
+                }
+            }
             return Err(errno(libc::EXDEV));
         }
         let (source, source_path) = table.directory(from_dir)?;
@@ -1067,6 +1171,9 @@ impl Host for UnixHost {
             return Err(errno(libc::EACCES));
         }
         let source_stat = stat_at(&source.parent, &source.name)?;
+        if source_stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            self.recorder.directory_rename(&source.path, &target.path);
+        }
         let target_stat = match stat_at(&target.parent, &target.name) {
             Ok(stat) => Some(stat),
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
@@ -1084,35 +1191,79 @@ impl Host for UnixHost {
             Some(table.get(to_dir)?.identity),
             false,
         );
-        syscall_result(unsafe {
-            libc::renameat(
-                source.parent.as_raw_fd(),
-                source.name.as_ptr(),
-                target.parent.as_raw_fd(),
-                target.name.as_ptr(),
-            )
-        })?;
+        let result = if flags == 0 {
+            unsafe {
+                libc::renameat(
+                    source.parent.as_raw_fd(),
+                    source.name.as_ptr(),
+                    target.parent.as_raw_fd(),
+                    target.name.as_ptr(),
+                )
+            }
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        source.parent.as_raw_fd(),
+                        source.name.as_ptr(),
+                        target.parent.as_raw_fd(),
+                        target.name.as_ptr(),
+                        flags,
+                    ) as libc::c_int
+                }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if flags & 4 != 0 {
+                    return Err(errno(libc::EOPNOTSUPP));
+                }
+                let native = if flags == 1 {
+                    libc::RENAME_EXCL
+                } else {
+                    libc::RENAME_SWAP
+                };
+                unsafe {
+                    libc::renameatx_np(
+                        source.parent.as_raw_fd(),
+                        source.name.as_ptr(),
+                        target.parent.as_raw_fd(),
+                        target.name.as_ptr(),
+                        native,
+                    )
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                return Err(errno(libc::EOPNOTSUPP));
+            }
+        };
+        syscall_result(result)?;
         if target_stat.as_ref().is_some_and(|target| {
             (target.st_dev, target.st_ino) == (source_stat.st_dev, source_stat.st_ino)
         }) {
             return Ok(());
         }
         self.commit_changes(vec![source_change, target_change]);
-        if let Some(replaced) = target_stat {
-            let identity = (
-                table.get(to_dir)?.export,
-                replaced.st_dev as u64,
-                replaced.st_ino,
-            );
-            if let Some(node) = table.by_inode.get(&identity).copied() {
-                table
-                    .entries
-                    .get_mut(&node)
-                    .unwrap()
-                    .aliases
-                    .retain(|a| a.path != target.path);
-                if replaced.st_nlink <= 1 {
-                    table.by_inode.remove(&identity);
+        let exchange = flags & 2 != 0;
+        if !exchange {
+            if let Some(replaced) = target_stat {
+                let identity = (
+                    table.get(to_dir)?.export,
+                    replaced.st_dev as u64,
+                    replaced.st_ino,
+                );
+                if let Some(node) = table.by_inode.get(&identity).copied() {
+                    table
+                        .entries
+                        .get_mut(&node)
+                        .unwrap()
+                        .aliases
+                        .retain(|a| a.path != target.path);
+                    if replaced.st_nlink <= 1 {
+                        table.by_inode.remove(&identity);
+                    }
                 }
             }
         }
@@ -1124,8 +1275,14 @@ impl Host for UnixHost {
             for alias in &mut entry.aliases {
                 if alias.path == source.path {
                     *alias = target.clone();
+                } else if exchange && alias.path == target.path {
+                    *alias = source.clone();
                 } else if let Ok(suffix) = alias.path.strip_prefix(&source.path) {
                     alias.path = target.path.join(suffix);
+                } else if exchange {
+                    if let Ok(suffix) = alias.path.strip_prefix(&target.path) {
+                        alias.path = source.path.join(suffix);
+                    }
                 }
             }
         }
@@ -1322,6 +1479,85 @@ mod host_tests {
         let trace = host.finish();
         assert_eq!(trace.priors["data"], expected);
         assert_eq!(std::fs::read(path).unwrap(), b"againal");
+    }
+
+    #[test]
+    fn hard_link_aliases_record_content_in_both_lookup_orders() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("a"), b"shared").unwrap();
+        hard_link(f.0.join("a"), f.0.join("b")).unwrap();
+        for alias_before_read in [false, true] {
+            let host = f.host();
+            let root = host.root(0);
+            let a = host.lookup(root, OsStr::new("a")).unwrap().0;
+            if alias_before_read {
+                assert_eq!(host.lookup(root, OsStr::new("b")).unwrap().0, a);
+            }
+            let mut bytes = [0u8; 6];
+            assert_eq!(host.read(a, 0, &mut bytes).unwrap().0, 6);
+            assert_eq!(&bytes, b"shared");
+            if !alias_before_read {
+                assert_eq!(host.lookup(root, OsStr::new("b")).unwrap().0, a);
+            }
+            let trace = host.finish();
+            assert!(trace.touched[&f.0.join("a")].content);
+            assert!(trace.touched[&f.0.join("b")].content);
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_no_replace_preserves_existing_target_and_records_success() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("source"), b"source").unwrap();
+        std::fs::write(f.0.join("target"), b"target").unwrap();
+        let original = crate::input::identify(&f.0.join("source"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("source")).unwrap();
+        let error = host
+            .rename_flags(root, OsStr::new("source"), root, OsStr::new("target"), 1)
+            .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read(f.0.join("source")).unwrap(), b"source");
+        assert_eq!(std::fs::read(f.0.join("target")).unwrap(), b"target");
+        host.rename_flags(root, OsStr::new("source"), root, OsStr::new("new"), 1)
+            .unwrap();
+        assert_eq!(host.lookup(root, OsStr::new("new")).unwrap().0, node);
+        assert_eq!(std::fs::read(f.0.join("new")).unwrap(), b"source");
+        let trace = host.finish();
+        assert_eq!(trace.priors["source"], original);
+        assert_eq!(trace.priors["new"], "a");
+        assert!(!trace.priors.contains_key("target"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_exchange_updates_both_directory_subtrees_and_priors() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("left")).unwrap();
+        std::fs::create_dir(f.0.join("right")).unwrap();
+        std::fs::write(f.0.join("left/file"), b"left").unwrap();
+        std::fs::write(f.0.join("right/file"), b"right").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let left = host.lookup(root, OsStr::new("left")).unwrap().0;
+        let right = host.lookup(root, OsStr::new("right")).unwrap().0;
+        let left_file = host.lookup(left, OsStr::new("file")).unwrap().0;
+        let right_file = host.lookup(right, OsStr::new("file")).unwrap().0;
+        host.rename_flags(root, OsStr::new("left"), root, OsStr::new("right"), 2)
+            .unwrap();
+        assert_eq!(host.lookup(root, OsStr::new("left")).unwrap().0, right);
+        assert_eq!(host.lookup(root, OsStr::new("right")).unwrap().0, left);
+        host.write(left_file, 0, b"L").unwrap();
+        host.write(right_file, 0, b"R").unwrap();
+        assert_eq!(std::fs::read(f.0.join("right/file")).unwrap(), b"Left");
+        assert_eq!(std::fs::read(f.0.join("left/file")).unwrap(), b"Right");
+        let trace = host.finish();
+        assert_eq!(trace.priors["left"], "d");
+        assert_eq!(trace.priors["right"], "d");
+        assert!(trace.file_command_writes.contains(&f.0.join("left")));
+        assert!(trace.file_command_writes.contains(&f.0.join("right")));
     }
 
     #[test]
