@@ -78,6 +78,17 @@ jobs:
       - name: Validate SMB server
         # stoop: unwrapped, these tests exercise the embedded SMB observer.
         run: 'cargo test --locked --bin stoop overlay::smb -- --nocapture'
+      - name: Probe the SMB global open limit 30 times
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this probes the embedded SMB observer.
+        shell: pwsh
+        run: |
+          for ($attempt = 1; $attempt -le 30; $attempt++) {
+            Write-Host "SMB open-limit proof $attempt/30"
+            cargo test --locked --bin stoop overlay::smb::tests::global_open_limit_rejects_before_creating_file -- --exact --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Write-Host 'SMB_OPEN_LIMIT_30_OF_30_PASS'
       - name: Probe Windows SMB loopback
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, this probes the embedded server and the OS SMB client.
