@@ -26,6 +26,10 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
 
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('overlay-cli-pr-{0}', github.ref) || format('overlay-cli-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   cli:
     strategy:

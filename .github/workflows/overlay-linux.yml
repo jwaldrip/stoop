@@ -18,6 +18,10 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
 
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('overlay-linux-pr-{0}', github.ref) || format('overlay-linux-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   launcher:
     strategy:
