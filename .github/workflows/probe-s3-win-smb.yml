@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        case: [root, subdirectory, writes, children, held-file, held-root, held-subdirectory, released-holder]
+        case: [children]
     env:
       STOOP_SMB_TRACE: '1'
       STOOP_DEBUG: '1'
@@ -48,7 +48,8 @@ jobs:
             1..200 | ForEach-Object { [IO.File]::WriteAllText("file-$_.txt", 'content') }
           }
           if ($env:TEST_CASE -eq 'children') {
-            $child = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-NonInteractive','-Command','[IO.File]::ReadAllText("source.txt") | Out-Null') -PassThru -NoNewWindow
+            $childCode = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes('[IO.File]::ReadAllText("source.txt") | Out-Null'))
+            $child = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand',$childCode) -PassThru -NoNewWindow
             $child.WaitForExit()
             if ($child.ExitCode -ne 0) { throw 'child failed' }
           }
