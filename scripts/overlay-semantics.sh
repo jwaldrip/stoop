@@ -50,7 +50,7 @@ run_step() {
   if [ "${CASE_UNRELATED+x}" ]; then
     environment+=("SEMANTICS_UNRELATED=$CASE_UNRELATED")
   fi
-  (cd "$W" && env -i "${environment[@]}" "$BIN" run --root "$W" --store "$STORE" \
+  (cd "$W" && exec env -i "${environment[@]}" "$BIN" run --root "$W" --store "$STORE" \
     --observer overlay --key semantics -- /bin/sh -c "$command") >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "$label exited $rc"
