@@ -1,20 +1,20 @@
-name: S3-T overlay test probe
+name: Overlay test suite
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: s3t-overlay-${{ github.head_ref }}
+  group: overlay-tests-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   overlay-tests:
-    # Keep both forced tiers until ordinary test jobs cover them.
-    if: github.head_ref == 'feat/s3t-tests-under-overlay' || github.head_ref == 'integrate/s3-wave3' || github.head_ref == 'feat/s3x-flip'
     name: overlay tests ${{ matrix.tier }} shard ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
