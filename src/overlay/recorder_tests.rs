@@ -696,6 +696,7 @@ fn review_f2_file_replaced_then_read_through_its_open_descriptor() {
     let host = fixture.host();
     let root = host.root(0);
     let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+    host.open(node, libc::O_RDONLY as u32).unwrap();
     let (tmp, _) = host
         .create(
             root,

@@ -2333,11 +2333,27 @@ fn inherited_stdin_read_then_truncate_records_old_content() {
         .stdin(input)
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    if support::observer() == support::Observer::Overlay {
+        // The overlay cannot serve a file the command already holds open, so it runs the command
+        // without a proof and names the descriptor.
+        assert!(
+            stderr.contains(
+                "stoop: not traced (descriptor 0 is a file inside the checkout that was opened before the run: "
+            ) && stderr.contains("running without a proof"),
+            "{stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(w.root.join("config.txt")).unwrap(),
+            "new\n"
+        );
+        assert!(
+            !w.store().join("proofs").join("t.json").exists(),
+            "{stderr}"
+        );
+        return;
+    }
     assert_eq!(
         prior(&w.proof(), "config.txt"),
         Some(format!("f:{}", hash(b"old content")))

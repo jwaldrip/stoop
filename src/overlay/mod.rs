@@ -166,6 +166,20 @@ pub trait Host: Send + Sync {
     fn fsync(&self, _node: Node, _data_only: bool) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
     }
+    /// A FUSE client opened or created this file with these flags. The host holds the file
+    /// open until the matching `release`, so a read or write after its name was replaced or
+    /// unlinked still reaches the file the command opened. Protocol servers keep nothing.
+    fn open(&self, _node: Node, _flags: u32) -> io::Result<()> {
+        Ok(())
+    }
+    /// A FUSE client released a file it opened. The last release drops its descriptor.
+    fn release(&self, _node: Node) {}
+    /// A frontend that sends no opens sets this while it serves the host and clears it when it stops.
+    /// NFSv3 is one. While it is set, a host that holds descriptors serves a by-name data request as
+    /// the file's owner when the mode refuses the access, as the kernel NFS server does. FUSE sends
+    /// opens and never sets it: a truncate by path on a read-only file must fail there, and the
+    /// host's own open is the permission check.
+    fn set_no_opens(&self, _on: bool) {}
     fn create(
         &self,
         dir: Node,
@@ -173,6 +187,22 @@ pub trait Host: Send + Sync {
         kind: NewKind,
         exclusive: bool,
     ) -> io::Result<(Node, Attr)>;
+    /// A FUSE client created this file and opened it for writing, with the flags of its open.
+    /// The creating descriptor is the one the host keeps, so the writes that follow reach the
+    /// file even when its mode forbids writing. The default creates and then opens by name, which
+    /// is what protocol servers need: they keep nothing.
+    fn create_open(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+        flags: u32,
+    ) -> io::Result<(Node, Attr)> {
+        let (node, attr) = self.create(dir, name, kind, exclusive)?;
+        self.open(node, flags)?;
+        Ok((node, attr))
+    }
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()>;
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()>;
     /// Atomically rename with Linux RENAME_NOREPLACE, RENAME_EXCHANGE or RENAME_WHITEOUT flags.
