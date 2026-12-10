@@ -106,6 +106,18 @@ def collect(runner, steps):
     evidence = BASE / "evidence"
     modes = ("native", "dtrace", "overlay") if sys.platform == "darwin" else ("native", "overlay")
     dtrace = steps.get("dtrace_probe", {}).get("outputs", {}).get("available") == "true"
+    refusal_path = evidence / "refusal.json"
+    unsupported = runner == "windows-2022"
+    refused = False
+    if unsupported:
+        if refusal_path.is_file():
+            observation = json.loads(refusal_path.read_text(encoding="utf-8"))
+            result["observations"]["windows-unsupported"] = observation
+            refused = (observation.get("passed") is True
+                       and windows_refusal_matches(observation.get("exit"), observation.get("output", ""),
+                                                   observation.get("proof")))
+        if not refused:
+            result["failures"].append("Windows unsupported-build behavior did not match the slice X baseline")
     for workload in fixtures.WORKLOADS:
         row = {}
         result["measurements"][workload] = row
@@ -125,6 +137,9 @@ def collect(runner, steps):
                     "step_names": {"record": f"{mode} {workload} record", "skip": f"{mode} {workload} skip"},
                     "outcomes": {"record": first, "skip": second}, "execution_count": count}
             row[label] = item
+            if refused and mode == "overlay":
+                item["reason"] = "overlay unavailable on this Windows build; see windows-unsupported observation"
+                continue
             expected_executions = 2 if mode == "native" else 1
             if first != "success" or second != "success" or count != expected_executions:
                 result["failures"].append(f"{workload} {label}: outcomes {first}/{second}, executions {count}; expected {expected_executions}")
@@ -149,20 +164,21 @@ def collect(runner, steps):
                                         "proof": str(path.relative_to(evidence))})
             except (OSError, ValueError, TypeError) as error:
                 result["failures"].append(f"{workload} {label}: invalid proof: {error}")
-    first = steps.get("file_command_first", {})
-    second = steps.get("file_command_second", {})
-    marker = BASE / "file-command-marker"
-    count = len(marker.read_text(encoding="utf-8").splitlines()) if marker.exists() else 0
-    proof_dir = BASE / "file-command-store" / "proofs"
-    proof_exists = proof_dir.is_dir() and any(proof_dir.glob("*.json"))
-    file_passed = (first.get("outcome") == second.get("outcome") == "success"
-                   and first.get("outputs", {}).get("matrix") == "seen"
-                   and second.get("outputs", {}).get("matrix") == "seen"
-                   and count == 2 and not proof_exists)
-    result["checks"]["file_command"].append({
-        "name": "dynamic output", "passed": file_passed,
-        "detail": f"executions={count}; proof={proof_exists}; outputs={first.get('outputs')}/{second.get('outputs')}",
-    })
+    if not refused:
+        first = steps.get("file_command_first", {})
+        second = steps.get("file_command_second", {})
+        marker = BASE / "file-command-marker"
+        count = len(marker.read_text(encoding="utf-8").splitlines()) if marker.exists() else 0
+        proof_dir = BASE / "file-command-store" / "proofs"
+        proof_exists = proof_dir.is_dir() and any(proof_dir.glob("*.json"))
+        file_passed = (first.get("outcome") == second.get("outcome") == "success"
+                       and first.get("outputs", {}).get("matrix") == "seen"
+                       and second.get("outputs", {}).get("matrix") == "seen"
+                       and count == 2 and not proof_exists)
+        result["checks"]["file_command"].append({
+            "name": "dynamic output", "passed": file_passed,
+            "detail": f"executions={count}; proof={proof_exists}; outputs={first.get('outputs')}/{second.get('outputs')}",
+        })
     try:
         before = set(json.loads((BASE / "mounts-before.json").read_text(encoding="utf-8")))
         remaining = sorted(set(mount_snapshot()) - before)
@@ -173,6 +189,11 @@ def collect(runner, steps):
                                                "detail": str(error)})
     _save(result)
     return result
+
+
+def windows_refusal_matches(status, output, proof):
+    # Slice X changes this to require the command to run and return exit 7.
+    return status == 2 and "26100" in output and "REFUSAL_COMMAND_RAN" not in output and proof is False
 
 
 def refusal(binary):
@@ -186,7 +207,8 @@ def refusal(binary):
                              text=True, errors="replace")
     proof = (store / "proofs" / "refusal.json").is_file()
     result = {"exit": process.returncode, "output": process.stdout, "proof": proof,
-              "passed": process.returncode == 7 and "REFUSAL_COMMAND_RAN" in process.stdout and not proof}
+              "command_ran": "REFUSAL_COMMAND_RAN" in process.stdout,
+              "passed": windows_refusal_matches(process.returncode, process.stdout, proof)}
     path = BASE / "evidence" / "refusal.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
@@ -211,14 +233,7 @@ def main():
             return run_step(options.observer, options.workload, options.phase)
         elif options.operation == "collect":
             steps = json.loads(os.environ.get("MATRIX_STEPS_JSON", "{}"))
-            result = collect(options.runner, steps)
-            path = BASE / "evidence" / "refusal.json"
-            if path.exists():
-                observation = json.loads(path.read_text(encoding="utf-8"))
-                result["observations"]["windows-unsupported"] = observation
-                if not observation["passed"]:
-                    result["failures"].append("Windows unsupported-build fallback did not run the command with exit 7")
-                _save(result)
+            collect(options.runner, steps)
         else:
             if not options.binary:
                 raise ValueError("refusal needs --binary")

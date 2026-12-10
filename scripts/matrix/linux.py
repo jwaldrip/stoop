@@ -105,6 +105,10 @@ def summary(samples):
 
 
 def selected_tier(output):
+    start = output.find("MATRIX_WORKLOAD_START")
+    end = output.rfind("MATRIX_WORKLOAD_OK")
+    if start >= 0 and end > start:
+        output = output[:start] + output[end:]
     match = re.search(r"stoop: overlay frontend=\S+ tier=([a-z0-9-]+)", output)
     if match:
         return match.group(1)

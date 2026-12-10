@@ -13,6 +13,7 @@ import dominance
 import fixtures
 import gate
 import report
+import portable
 import linux
 import selection
 import workload
@@ -68,6 +69,43 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.assertIn("build_mac_arm", dependencies("linux_x86"))
 
 
+class WindowsRefusalTests(unittest.TestCase):
+    def test_unsupported_baseline_requires_every_condition(self):
+        message = "unsupported Windows build; requires build 26100 or later"
+        self.assertTrue(portable.windows_refusal_matches(2, message, False))
+        self.assertFalse(portable.windows_refusal_matches(7, message, False))
+        self.assertFalse(portable.windows_refusal_matches(2, "unsupported", False))
+        self.assertFalse(portable.windows_refusal_matches(2, message + " REFUSAL_COMMAND_RAN", False))
+        self.assertFalse(portable.windows_refusal_matches(2, message, True))
+
+    def test_collector_requires_refusal_and_preserves_native_control(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            (base / "evidence").mkdir()
+            (base / "markers").mkdir()
+            (base / "markers/native-nested").write_text("run\nrun\n")
+            (base / "mounts-before.json").write_text("[]")
+            observation = {"exit": 2, "output": "unsupported; requires 26100", "proof": False,
+                           "command_ran": False, "passed": True}
+            refusal = base / "evidence/refusal.json"
+            refusal.write_text(json.dumps(observation))
+            steps = {"native_nested_record": {"outcome": "success"},
+                     "native_nested_skip": {"outcome": "success"},
+                     "overlay_nested_record": {"outcome": "failure"},
+                     "overlay_nested_skip": {"outcome": "failure"}}
+            with patch.object(portable, "BASE", base), patch.object(fixtures, "WORKLOADS", ("nested",)), \
+                 patch.object(portable.sys, "platform", "win32"), patch.object(portable, "mount_snapshot", return_value=[]):
+                result = portable.collect("windows-2022", steps)
+                self.assertEqual(result["failures"], [])
+                self.assertEqual(result["measurements"]["nested"]["native"]["execution_count"], 2)
+                self.assertEqual(result["measurements"]["nested"]["smb"]["records"], [])
+                self.assertIn("requires 26100", report.render(result))
+                observation["exit"] = 7
+                refusal.write_text(json.dumps(observation))
+                broken = portable.collect("windows-2022", steps)
+                self.assertTrue(any("unsupported-build" in failure for failure in broken["failures"]))
+
+
 class FixtureTests(unittest.TestCase):
     def test_nested_overlay_forces_the_inner_observer(self):
         env = {"MATRIX_BINARY": "/fake/stoop", "MATRIX_INNER_STORE": "/tmp/fake-store"}
@@ -94,6 +132,14 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(linux.selected_tier("stoop: overlay frontend=fuse tier=fuse-host"), "fuse-host")
         self.assertEqual(linux.selected_tier("stoop: mounted NFS with mount(2)"), "nfs-sudo")
         self.assertIsNone(linux.selected_tier("stoop: recorded"))
+
+    def test_nested_launcher_message_cannot_mask_outer_tier(self):
+        start = "MATRIX_WORKLOAD_START nested_overlay\n"
+        end = "MATRIX_WORKLOAD_OK nested_overlay\n"
+        fuse = "stoop: overlay frontend=fuse tier=fuse-sudo\n"
+        nfs = "stoop: overlay frontend=nfs tier=nfs-sudo\n"
+        self.assertEqual(linux.selected_tier(start + fuse + end + nfs), "nfs-sudo")
+        self.assertEqual(linux.selected_tier(fuse + start + nfs + end), "fuse-sudo")
 
     def test_observed_run_refuses_an_existing_store(self):
         with tempfile.TemporaryDirectory() as temp:

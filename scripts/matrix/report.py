@@ -103,6 +103,15 @@ def render(result):
         lines.extend(["", "### Startup measurement notes", ""])
         for mode, reason in startup_failures:
             lines.append(f"- {_cell(mode)}: not measured: {_cell(reason)}")
+    unsupported = result.get("observations", {}).get("windows-unsupported")
+    if unsupported is not None:
+        lines.extend(["", "### Unsupported Windows build", "",
+                      "| Expected behavior | Exit | Command ran | Proof | Message |",
+                      "| --- | --- | --- | --- | --- |"])
+        cells = [unsupported.get("passed"), unsupported.get("exit"),
+                 unsupported.get("command_ran", "unknown"), unsupported.get("proof"),
+                 unsupported.get("output", "").strip()]
+        lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     sandbox = result.get("observations", {}).get("ci-sandbox", [])
     if sandbox:
         lines.extend(["", "### CI sandbox", "",
