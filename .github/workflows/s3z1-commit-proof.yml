@@ -1,0 +1,46 @@
+name: S3 Z1 commit proof
+
+on:
+  push:
+    branches: [probe/s3z1-commits-22698d3f]
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    name: Compile each step-one commit (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-latest, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile each commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          for sha in 444eb979e364414f7680ebe160394e6408985e5d dc65a22ccdcc15ad50921964fa5d17599e686fd1 22698d3f49f74222d9db43dd27f3ee90f282c444; do
+            git switch --detach "$sha"
+            echo "CHECKING_COMMIT $sha"
+            cargo check --locked --all-targets
+            echo "COMPILED_COMMIT $sha"
+          done
+
+  macos-suite:
+    name: Full macOS suite (step one)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 22698d3f49f74222d9db43dd27f3ee90f282c444
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run full suite
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/stoop-s3z1-macos.log"
