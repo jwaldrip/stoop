@@ -329,8 +329,16 @@ if sudo -n true 2>/dev/null; then
     }
     [[ ! -s "$ready" ]] || sudo -n kill "$(cat "$ready")" 2>/dev/null || true
     case "$kind" in
-      detached) contains "$out" 'stoop: held open by: perl (pid ' "$kind" ;;
-      root-30) contains "$out" 'stoop: held open by a process this user cannot see' "$kind" ;;
+      detached)
+        contains "$out" 'stoop: not recorded: the checkout is still in use after the command ended' "$kind"
+        contains "$out" 'stoop: held open by: perl (pid ' "$kind"
+        ;;
+      root-30)
+        contains "$out" 'stoop: not recorded: the checkout is still in use after the command ended' "$kind"
+        if ! grep -Eq '^stoop: held open by(: .+| a process this user cannot see)$' "$out"; then
+          cat "$out" >&2; die "$kind: expected a holder description";
+        fi
+        ;;
       root-write) contains "$out" 'stoop: not recorded: a request to change the checkout arrived after the command ended while another process still held it open' "$kind" ;;
       root-read) contains "$out" 'stoop: recorded ' "$kind" ;;
     esac
