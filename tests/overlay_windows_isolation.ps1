@@ -72,11 +72,12 @@ function Finish-Run($run, [string] $label, [string] $expected = 'recorded') {
         throw "$label did not run from its mapped drive"
     }
     if ($expected -eq 'measured') {
-        $status = [regex]::Match($err, 'WNetCancelConnection clean [A-Z]: status=(\d+)')
-        if (-not $status.Success) { throw "$label did not report its unforced disconnect status" }
-        $code = [int]$status.Groups[1].Value
-        Write-Host "UNFORCED_RESULT label=$label state=$HolderState status=$code"
-        $expected = if ($code -eq 0) { 'recorded' } elseif ($code -in @(2401, 2404)) { 'busy' } else { 'unknown' }
+        $statuses = [regex]::Matches($err, 'WNetCancelConnection clean [A-Z]: status=(\d+)')
+        if ($statuses.Count -eq 0) { throw "$label did not report its unforced disconnect status" }
+        $first = [int]$statuses[0].Groups[1].Value
+        $last = [int]$statuses[$statuses.Count - 1].Groups[1].Value
+        Write-Host "UNFORCED_RESULT label=$label state=$HolderState status=$first final=$last"
+        $expected = if ($last -eq 0) { 'recorded' } elseif ($last -in @(2401, 2404)) { 'busy' } else { 'unknown' }
     }
     if ($expected -eq 'busy') {
         if ($err -notmatch 'stoop: not recorded: the checkout is still in use after the command ended' -or

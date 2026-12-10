@@ -110,6 +110,54 @@ fn name_conflict(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(1219 | 67 | -1067646965))
 }
 
+fn settle_disconnect(
+    mut disconnect: impl FnMut() -> io::Result<()>,
+    mut elapsed: impl FnMut() -> std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> (io::Result<()>, Option<std::time::Duration>) {
+    use std::time::Duration;
+
+    // One transient cleared in 11 ms (job 149296919883); the fastest measured
+    // real holder released in 969 ms (job 149260926663). The 250 ms bound is
+    // 22.7 times the former and 25.8% of the latter.
+    let limit = Duration::from_millis(250);
+    let mut result = disconnect();
+    if !result
+        .as_ref()
+        .err()
+        .is_some_and(|error| matches!(error.raw_os_error(), Some(2401 | 2404)))
+    {
+        return (result, None);
+    }
+    loop {
+        let now = elapsed();
+        if now >= limit {
+            return (result, None);
+        }
+        sleep(Duration::from_millis(10).min(limit - now));
+        if elapsed() >= limit {
+            return (result, None);
+        }
+        let next = disconnect();
+        if next.is_ok() {
+            let took = elapsed();
+            return if took <= limit {
+                (next, Some(took))
+            } else {
+                (result, None)
+            };
+        }
+        let busy = next
+            .as_ref()
+            .err()
+            .is_some_and(|error| matches!(error.raw_os_error(), Some(2401 | 2404)));
+        result = next;
+        if !busy {
+            return (result, None);
+        }
+    }
+}
+
 fn clean_refusal(result: io::Result<()>, paths: impl FnOnce() -> Vec<String>) -> Option<String> {
     match result {
         Ok(()) => None,
@@ -405,7 +453,18 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     let mut refusal = process_refusal;
     if child_started && result.is_ok() {
         for (drive, remote) in drives.iter().zip(&mapped_remotes).rev() {
-            let clean = mapping::disconnect_clean(OsStr::new(drive), OsStr::new(remote));
+            let started = std::time::Instant::now();
+            let (clean, settled) = settle_disconnect(
+                || mapping::disconnect_clean(OsStr::new(drive), OsStr::new(remote)),
+                || started.elapsed(),
+                std::thread::sleep,
+            );
+            if let Some(duration) = settled {
+                debug(format_args!(
+                    "SMB clean disconnect settled in {} ms",
+                    duration.as_millis()
+                ));
+            }
             let current = clean_refusal(clean, || server.open_paths());
             if refusal.is_none() {
                 refusal = current;
@@ -560,6 +619,75 @@ mod tests {
         })
         .unwrap();
         assert!(reason.starts_with("cannot determine whether the drive is still in use: "));
+    }
+
+    #[test]
+    fn clean_disconnect_settles_only_busy_statuses() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let clock = Cell::new(Duration::ZERO);
+        let calls = Cell::new(0);
+        let (result, waited) = settle_disconnect(
+            || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+            || clock.get(),
+            |duration| clock.set(clock.get() + duration),
+        );
+        assert!(result.is_ok());
+        assert_eq!(waited, None);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(clock.get(), Duration::ZERO);
+
+        for busy in [2401, 2404] {
+            clock.set(Duration::ZERO);
+            calls.set(0);
+            let (result, waited) = settle_disconnect(
+                || {
+                    calls.set(calls.get() + 1);
+                    if calls.get() == 1 {
+                        Err(io::Error::from_raw_os_error(busy))
+                    } else {
+                        Ok(())
+                    }
+                },
+                || clock.get(),
+                |duration| clock.set(clock.get() + duration),
+            );
+            assert!(result.is_ok());
+            assert_eq!(waited, Some(Duration::from_millis(10)));
+            assert_eq!(calls.get(), 2);
+
+            clock.set(Duration::ZERO);
+            let (result, waited) = settle_disconnect(
+                || Err(io::Error::from_raw_os_error(busy)),
+                || clock.get(),
+                |duration| clock.set(clock.get() + duration),
+            );
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(busy));
+            assert_eq!(waited, None);
+            assert_eq!(clock.get(), Duration::from_millis(250));
+        }
+
+        clock.set(Duration::ZERO);
+        calls.set(0);
+        let (result, waited) = settle_disconnect(
+            || {
+                calls.set(calls.get() + 1);
+                Err(io::Error::from_raw_os_error(if calls.get() == 1 {
+                    2401
+                } else {
+                    5
+                }))
+            },
+            || clock.get(),
+            |duration| clock.set(clock.get() + duration),
+        );
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(5));
+        assert_eq!(waited, None);
+        assert_eq!(clock.get(), Duration::from_millis(10));
     }
 
     #[test]
