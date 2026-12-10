@@ -144,6 +144,7 @@ case_s4() {
 case_s5() {
   prepare s5 || return 1
   mkdir -p "$W/files" && printf 'first\n' >"$W/files/alpha" || return 1
+  git -C "$W" add -- files/alpha || return 1
   local cmd='ls -1 files; echo COMMAND_EXECUTED'
   run_step s5-first recorded "$cmd" || return 1
   grep -qxF alpha "$T/s5-first.stdout" || return 1
@@ -151,6 +152,7 @@ case_s5() {
   printf 'different unread content\n' >"$W/files/alpha" || return 1
   run_step s5-content skip "$cmd" || return 1
   printf 'new\n' >"$W/files/beta" || return 1
+  git -C "$W" add -- files/beta || return 1
   run_step s5-added recorded "$cmd" || return 1
   grep -qxF beta "$T/s5-added.stdout" || return 1
 }
