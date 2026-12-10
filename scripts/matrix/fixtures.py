@@ -12,7 +12,8 @@ import sys
 import tarfile
 
 
-WORKLOADS = ("cargo", "npm", "pytest", "make", "walk", "nested", "nested_overlay")
+WORKLOADS = ("cargo", "npm", "pytest", "make", "walk", "nested", "nested_overlay",
+             "dir-rename", "rmdir-nonempty")
 SEMANTIC_FIXTURES_S1_TO_S7 = ()
 
 
@@ -122,6 +123,15 @@ def prepare(source, seed, workloads=WORKLOADS):
             nested = seed / name
             nested.mkdir()
             (nested / "input.txt").write_text("nested input\n", encoding="utf-8")
+    if "dir-rename" in workloads:
+        for name in ("x", "y"):
+            directory = seed / "dir-rename" / name
+            directory.mkdir(parents=True)
+            (directory / "input.txt").write_text(f"{name} input\n", encoding="utf-8")
+    if "rmdir-nonempty" in workloads:
+        directory = seed / "rmdir-nonempty" / "d"
+        directory.mkdir(parents=True)
+        (directory / "input.txt").write_text("nonempty\n", encoding="utf-8")
     for name in workloads:
         shutil.copy2(source / "scripts/matrix/workload.py", seed / name / ".matrix-workload.py")
     fingerprints = {name: digest(seed / name) for name in workloads}

@@ -116,7 +116,8 @@ def collect(runner, steps):
             store = BASE / "stores" / (mode + "-" + workload)
             marker = BASE / "markers" / (mode + "-" + workload)
             count = len(marker.read_text(encoding="utf-8").splitlines()) if marker.exists() else 0
-            record_id, skip_id = f"{mode}_{workload}_record", f"{mode}_{workload}_skip"
+            step_workload = workload.replace("-", "_")
+            record_id, skip_id = f"{mode}_{step_workload}_record", f"{mode}_{step_workload}_skip"
             first = steps.get(record_id, {}).get("outcome", "missing")
             second = steps.get(skip_id, {}).get("outcome", "missing")
             item = {"requested_observer": mode, "requested_tier": label if mode == "overlay" else None,

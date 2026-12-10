@@ -183,7 +183,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workload: [cargo, npm, pytest, make, walk, nested, nested_overlay]
+        workload: [cargo, npm, pytest, make, walk, nested, nested_overlay, dir-rename, rmdir-nonempty]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -489,6 +489,62 @@ jobs:
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested_overlay
+      - name: native dir-rename record
+        id: native_dir_rename_record
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/dir-rename
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-dir-rename
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-dir-rename
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-dir-rename
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py dir-rename
+      - name: native dir-rename skip
+        id: native_dir_rename_skip
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/dir-rename
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-dir-rename
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-dir-rename
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-dir-rename
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py dir-rename
+      - name: native rmdir-nonempty record
+        id: native_rmdir_nonempty_record
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/rmdir-nonempty
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-rmdir-nonempty
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-rmdir-nonempty
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-rmdir-nonempty
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py rmdir-nonempty
+      - name: native rmdir-nonempty skip
+        id: native_rmdir_nonempty_skip
+        continue-on-error: true
+        shell: bash
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/native/rmdir-nonempty
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/native-rmdir-nonempty
+          MATRIX_OBSERVER: auto
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/native-rmdir-nonempty
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/native-rmdir-nonempty
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py rmdir-nonempty
       - name: Clean dtrace cargo
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
@@ -718,6 +774,70 @@ jobs:
           STOOP_FULL: '0'
           STOOP_MACOS_TRACE: dtrace
         run: python .matrix-workload.py nested_overlay
+      - name: dtrace dir-rename record
+        id: dtrace_dir_rename_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/dir-rename
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-dir-rename
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-dir-rename
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-dir-rename
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py dir-rename
+      - name: dtrace dir-rename skip
+        id: dtrace_dir_rename_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/dir-rename
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-dir-rename
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-dir-rename
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-dir-rename
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py dir-rename
+      - name: dtrace rmdir-nonempty record
+        id: dtrace_rmdir_nonempty_record
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/rmdir-nonempty
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-rmdir-nonempty
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-rmdir-nonempty
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-rmdir-nonempty
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py rmdir-nonempty
+      - name: dtrace rmdir-nonempty skip
+        id: dtrace_rmdir_nonempty_skip
+        if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
+        continue-on-error: true
+        shell: stoop sh --observer dtrace {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/rmdir-nonempty
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-rmdir-nonempty
+          MATRIX_OBSERVER: dtrace
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/dtrace-rmdir-nonempty
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/dtrace-rmdir-nonempty
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+          STOOP_MACOS_TRACE: dtrace
+        run: python .matrix-workload.py rmdir-nonempty
       - name: Clean overlay cargo
         continue-on-error: true
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
@@ -918,6 +1038,62 @@ jobs:
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
         run: python .matrix-workload.py nested_overlay
+      - name: overlay dir-rename record
+        id: overlay_dir_rename_record
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/dir-rename
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-dir-rename
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-dir-rename
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-dir-rename
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py dir-rename
+      - name: overlay dir-rename skip
+        id: overlay_dir_rename_skip
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/dir-rename
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-dir-rename
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-dir-rename
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-dir-rename
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py dir-rename
+      - name: overlay rmdir-nonempty record
+        id: overlay_rmdir_nonempty_record
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/rmdir-nonempty
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-rmdir-nonempty
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-rmdir-nonempty
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-rmdir-nonempty
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py rmdir-nonempty
+      - name: overlay rmdir-nonempty skip
+        id: overlay_rmdir_nonempty_skip
+        continue-on-error: true
+        shell: stoop sh --observer overlay {0}
+        working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/rmdir-nonempty
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-rmdir-nonempty
+          MATRIX_OBSERVER: overlay
+          MATRIX_INNER_STORE: ${{ runner.temp }}/matrix-portable/inner/overlay-rmdir-nonempty
+          STOOP_STORE: ${{ runner.temp }}/matrix-portable/stores/overlay-rmdir-nonempty
+          STOOP_SHIMS: 'off'
+          STOOP_NO_RECORD: '0'
+          STOOP_FULL: '0'
+        run: python .matrix-workload.py rmdir-nonempty
       - name: File command first
         id: file_command_first
         continue-on-error: true

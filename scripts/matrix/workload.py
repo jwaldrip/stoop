@@ -59,6 +59,13 @@ def main():
         run([str(binary.resolve())])
     elif name == "walk":
         walk()
+    elif name == "dir-rename":
+        if not Path("x").exists():
+            os.rename("y", "x")
+            os.rename("yold", "y")
+        run([program("sh"), "-c", "mv y yold && mv x y"])
+    elif name == "rmdir-nonempty":
+        run([program("sh"), "-c", "rmdir d || true"])
     elif name in {"nested", "nested_overlay"}:
         observer = "overlay" if name == "nested_overlay" else os.environ.get("MATRIX_OBSERVER", "auto")
         store = Path(os.environ["MATRIX_INNER_STORE"])
