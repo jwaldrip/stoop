@@ -72,7 +72,7 @@ Each decision is one line on stderr:
 
 A failed run writes no new proof. Prior proofs normally remain; if a forced recording run matched a proof and then failed, stoop drops the key's local proofs. `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.
 
-Linux uses FUSE or NFS; macOS uses NFS. Recording in a Git checkout on macOS is under investigation. Windows source builds use SMB on build 26100 or later, but there is no Windows release binary yet: https://github.com/jwaldrip/stoop/issues/320 tracks paths that can bypass the mapped drive. If the mount cannot start, stoop runs the command without a proof and returns its exit status.
+Linux uses FUSE or NFS; macOS uses NFS. On macOS, another process working exactly in the repository root prevents recording. Use `shell: stoop sh {0}` for a CI step, or start stoop from a subfolder with `--root` naming the repository, with no other process working in the root. Windows source builds use SMB on build 26100 or later, but there is no Windows release binary yet: https://github.com/jwaldrip/stoop/issues/320 tracks paths that can bypass the mapped drive. If the mount cannot start, stoop runs the command without a proof and returns its exit status.
 
 Use `explain` to see the decision without launching the command. It checks local proofs only; configured probes can run. It exits 0 for a skip and 1 for a run.
 

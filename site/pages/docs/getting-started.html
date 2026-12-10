@@ -8,7 +8,7 @@
 <pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
 <span class="p">$</span> cargo build --release      <span class="c"># binary at target/release/stoop</span></code></pre>
 <div class="note">
-  <p><strong>stoop uses a filesystem overlay.</strong> Linux uses FUSE or NFS, and macOS uses NFS. Recording in a Git checkout on macOS is under investigation. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount cannot start, the command runs without a proof.</p>
+  <p><strong>stoop uses a filesystem overlay.</strong> Linux uses FUSE or NFS, and macOS uses NFS. A process working in the macOS repository root can prevent recording; see the <a href="blind-spots.html#macos-busy">macOS limits</a>. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount cannot start, the command runs without a proof.</p>
 </div>
 
 <h2 id="first-run">Wrap a command</h2>

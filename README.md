@@ -150,7 +150,7 @@ Linux tries four mount tiers in order: `fuse-userns`, `fuse-sudo`, `nfs-sudo`, t
 <!-- TODO-MAIN G-C: speed rows from the PR #301 gate run -->
 See the [overlay measurements](docs/overlay-measurements.md).
 
-macOS uses a loopback NFS mount. If `mount_nfs` is refused, check the Network Volumes privacy permission. Recording in a Git checkout on macOS is under investigation.
+macOS uses a loopback NFS mount. If `mount_nfs` is refused, check the Network Volumes privacy permission. A process working in the repository root can prevent recording; see the [macOS limits](https://stoop.build/docs/blind-spots.html#macos-busy).
 
 Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when no mount starts, the command runs without a proof and returns its own exit status. Run `stoop doctor` to check the host.
 
