@@ -1,7 +1,7 @@
 name: Overlay Linux launcher
 on:
   push:
-    branches: [feat/overlay-s3-linux]
+    branches: [feat/overlay-s3-linux, feat/s3l2-fuse-shared-proof]
     paths:
       - 'src/overlay/**'
       - 'src/main.rs'
@@ -29,3 +29,61 @@ jobs:
       - name: Require clippy success
         if: always() && steps.clippy.outcome != 'success'
         run: exit 1
+
+  shared-proof-baseline:
+    if: github.ref == 'refs/heads/feat/s3l2-fuse-shared-proof'
+    name: Shared proof baseline (${{ matrix.runner }}, ${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tier: [fuse-sudo, nfs-sudo, fuse-host]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      - name: Build stoop
+        # stoop: unwrapped -- the binary being built is the observer under test
+        run: cargo build --locked --bin stoop
+      - name: Run the existing shared proof with a forced tier
+        # stoop: unwrapped -- the proof exercises the observer itself
+        env:
+          STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+          STOOP_DEBUG: '1'
+        run: |
+          probe_dir="$RUNNER_TEMP/s3l2-baseline"
+          wrapper="$RUNNER_TEMP/s3l2-stoop"
+          mkdir -p "$probe_dir"
+          # run_command in the existing proof clears the environment, so restore
+          # the selected tier in the executable it invokes as well.
+          printf '#!/usr/bin/env bash\nexport STOOP_OVERLAY_TIERS=%q STOOP_DEBUG=1\nexec %q "$@"\n' \
+            "$STOOP_OVERLAY_TIERS" "$PWD/target/debug/stoop" > "$wrapper"
+          chmod +x "$wrapper"
+          RUNNER_TEMP="$probe_dir" bash scripts/overlay-cli-proof.sh "$wrapper"
+      - name: Print observed tier and stored provenance
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          shopt -s nullglob
+          found=0
+          for dir in "$RUNNER_TEMP"/s3l2-baseline/overlay-cli.*; do
+            found=1
+            for log in "$dir"/*.out; do
+              echo "--- $(basename "$log") tier diagnostics"
+              grep -E 'stoop: (overlay frontend=|overlay tier=.*unavailable|mounted NFS)' "$log" || true
+            done
+            for proof in "$dir"/oid-store/proofs/oid.json "$dir"/control-store/proofs/control.json; do
+              if [ -f "$proof" ]; then
+                jq -r --arg file "${proof#"$dir"/}" \
+                  '.proofs | to_entries[] | "stored proof \($file) index=\(.key) tracer=\(.value.provenance.tracer // "missing")"' "$proof"
+              else
+                echo "stored proof ${proof#"$dir"/} unavailable"
+              fi
+            done
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "shared proof did not produce a run directory"
+          fi
