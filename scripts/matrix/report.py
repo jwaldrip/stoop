@@ -9,7 +9,7 @@ import sys
 
 
 FIELDS = ("record median / max", "skip median / max",
-          "startup p50 / p95 (ms; driver time.perf_counter)", "inputs", "tier / tracer")
+          "startup p50 / p95 (ms; driver time.perf_counter)", "inputs", "tier / tracer", "unplannable")
 
 
 def _cell(value):
@@ -55,12 +55,17 @@ def _values(data, startup, mode):
                      and not isinstance(record.get("input_count"), bool)})
     identities = sorted({(str(record.get("tier") or "-"), str(record.get("tracer") or "-"))
                          for record in records})
+    reasons = {json.dumps(record["unplannable"], ensure_ascii=False)
+               for record in records if isinstance(record.get("unplannable"), list)}
+    if any("unplannable" not in record for record in records):
+        reasons.add("not measured")
     return [
         _pair(data.get("record"), "median_s", "max_s"),
         _pair(data.get("skip"), "median_s", "max_s"),
         _pair(startup.get(mode), "p50_ms", "p95_ms"),
         ", ".join(map(str, counts)) if counts else "not measured",
         "; ".join(f"{tier} / {tracer}" for tier, tracer in identities) if identities else "not measured",
+        "; ".join(sorted(reasons)) if reasons else "not measured",
     ]
 
 

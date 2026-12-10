@@ -190,6 +190,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn("ptrace-default | False | False | stoop: not recorded: network | stoop: ran", text)
         self.assertNotIn("### Net loopback", report.render(results()))
 
+    def test_report_shows_both_observers_unplannable_lists(self):
+        data = results()
+        data["measurements"]["build"]["ptrace"]["records"][0]["unplannable"] = ["renamed a directory"]
+        data["measurements"]["build"]["fuse-userns"]["records"][0]["unplannable"] = []
+        text = report.render(data)
+        self.assertIn('["renamed a directory"]', text)
+        self.assertIn("| [] |", text)
+        self.assertIn("ptrace unplannable", text)
+        self.assertIn("fuse-userns unplannable", text)
+
     def test_instrument_and_startup_refusal_are_visible(self):
         data = results()
         data["measurements"]["build"]["ptrace"]["record"]["source"] = "GitHub Actions jobs API, 1 s resolution"
