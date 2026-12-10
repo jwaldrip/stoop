@@ -879,6 +879,82 @@ helper_death_after_spawn() {
   finish
 }
 
+# The owner may die while its command is running. No command or late write may survive it.
+owner_sigkill_stops_command() {
+  begin owner-sigkill-stops-command
+  if [ "$TIER" = macos ]; then
+    not_applicable "$CASE" "covered by overlay-macos-proof.sh"
+    return
+  fi
+  printf 'input\n' > "$W/input"
+  local token="$D/owner-death-command" script owner shell_pid="" sleep_pid="" pid comm state
+  local waited=0
+  # The command shell expands its positional arguments, not the proof harness.
+  # shellcheck disable=SC2016
+  script='printf ready > "$1"; sleep 4; printf finished > "$2"; printf late > late.txt'
+  (cd "$W" && exec env -u STOOP_OFF -u STOOP_FULL -u STOOP_NO_RECORD \
+    STOOP_DEBUG=1 STOOP_OVERLAY_TIERS="$TIERS" "$BIN" run --root "$W" --store "$S" \
+    --observer overlay --key owner-death -- /bin/sh -c "$script" sh "$D/started" "$D/finished" "$token") \
+    >"$D/owner.out" 2>"$D/owner.err" &
+  owner=$!
+  while [ ! -e "$D/started" ] && kill -0 "$owner" 2>/dev/null && [ "$waited" -lt 300 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if [ ! -e "$D/started" ]; then
+    fail "the command did not start before owner death"
+    kill -KILL "$owner" 2>/dev/null || true
+    wait "$owner" 2>/dev/null || true
+    evidence "$D/owner.err"
+    finish
+    return
+  fi
+  if [ "$TIER" = nfs-sudo ]; then
+    has "$D/owner.err" '^stoop: mounted NFS with ' || fail "the NFS mount was not observed"
+  else
+    has "$D/owner.err" "^stoop: overlay frontend=fuse tier=$TIER$" || fail "the requested FUSE tier was not observed"
+  fi
+  for pid in $(pgrep -f -- "$token" 2>/dev/null || true); do
+    comm="$(ps -o comm= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    [ "$comm" = sh ] && shell_pid="$pid"
+  done
+  waited=0
+  while [ -n "$shell_pid" ] && [ -z "$sleep_pid" ] && [ "$waited" -lt 20 ]; do
+    sleep_pid="$(pgrep -P "$shell_pid" -x sleep 2>/dev/null || true)"
+    [ -n "$sleep_pid" ] || sleep 0.1
+    waited=$((waited + 1))
+  done
+  if [ -z "$shell_pid" ] || [ -z "$sleep_pid" ]; then
+    fail "the running shell and its sleep process were not observed"
+  fi
+  if ! kill -KILL "$owner" 2>/dev/null; then
+    fail "stoop exited before it could be killed"
+  fi
+  wait "$owner" 2>/dev/null || true
+  sleep 5
+  for pid in $shell_pid $sleep_pid; do
+    state="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d '[:space:]')"
+    if [ -n "$state" ] && [[ "$state" != Z* ]]; then
+      fail "command process $pid survived owner SIGKILL (state $state)"
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done
+  [ ! -e "$D/finished" ] || fail "the command reached its final marker after owner SIGKILL"
+  if ! "$TIMEOUT" -k 1 5 ls "$W" >"$D/ls.out" 2>"$D/ls.err"; then
+    fail "the checkout did not list after owner SIGKILL"
+    evidence "$D/ls.err"
+  elif [ -e "$W/late.txt" ]; then
+    fail "the command wrote into the checkout after owner SIGKILL"
+  fi
+  run_argv "$D/recovery.err" 45 "$W" /bin/cat input >"$D/recovery.out"
+  local rc=$?
+  if [ "$rc" -ne 0 ] || ! has "$D/recovery.err" '^stoop: recorded '; then
+    fail "the next ordinary run did not record (exit $rc)"
+    evidence "$D/recovery.err"
+  fi
+  finish
+}
+
 control_helper_alive() {
   begin control-helper-alive
   local target="$D/executions"
@@ -1206,6 +1282,7 @@ first_process_fails_before_start
 init_missing_program
 init_not_executable
 helper_death_after_spawn
+owner_sigkill_stops_command
 control_helper_alive
 mount_check_input_count
 default_store_mount_check
