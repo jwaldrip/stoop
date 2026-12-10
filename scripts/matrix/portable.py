@@ -118,6 +118,7 @@ def collect(runner, steps):
             if not windows_refusal_matches(phase, mode, item.get("exit"), item.get("output", ""),
                                            item.get("proof", True), item.get("job", True)):
                 result["failures"].append(f"Windows unsupported-build {mode} control failed for phase {phase}")
+    for workload in fixtures.WORKLOADS:
         row = {}
         result["measurements"][workload] = row
         for mode in modes:
@@ -159,7 +160,8 @@ def collect(runner, steps):
                     if phase == "pre-flip":
                         return (entry.get("exit") == 1 and not entry.get("proof", True) and not entry.get("job", True)
                                 and "unsupported Windows build " in output and "overlay requires build 26100 or later" in output
-                                and "returned non-zero exit status 2" in output and "INNER_EXECUTED" not in output)
+                                and "returned non-zero exit status 2" in output
+                                and not any(line.startswith("INNER_EXECUTED ") for line in output.splitlines()))
                     return windows_refusal_matches(phase, "overlay", entry.get("exit"), output,
                                                    entry.get("proof", True), entry.get("job", True),
                                                    0, "INNER_EXECUTED")
@@ -202,7 +204,7 @@ def collect(runner, steps):
                                         "proof": str(path.relative_to(evidence))})
             except (OSError, ValueError, TypeError) as error:
                 result["failures"].append(f"{workload} {label}: invalid proof: {error}")
-    if not refused:
+    if not unsupported:
         first = steps.get("file_command_first", {})
         second = steps.get("file_command_second", {})
         marker = BASE / "file-command-marker"
