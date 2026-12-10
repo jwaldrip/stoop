@@ -1,4 +1,4 @@
-name: S3 Windows Git error regression probe
+name: S3 Windows root refusal probe
 
 on:
   push:
@@ -16,8 +16,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build debug observer
-        run: cargo build --locked --bin stoop
-      - name: Test Git index error reasons
-        shell: pwsh
-        run: ./tests/overlay_windows_git_error.ps1
+      - name: Test drive and share root refusal
+        run: cargo test --locked --bin stoop overlay::launch_windows::tests::drive_and_share_roots_report_why_overlay_cannot_start -- --exact --nocapture
