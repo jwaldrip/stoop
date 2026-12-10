@@ -153,8 +153,13 @@ def assess(trace, overlay, roots, checkout, trace_checkout=None, *, case=None,
         raise ValueError("at least one overlay root is required")
     if (trace_tracked is None) != (overlay_tracked is None):
         raise ValueError("both tracked snapshots are required")
-    if trace_tracked is not None and trace_tracked != overlay_tracked:
-        raise ValueError("tracked index snapshots differ")
+    if trace_tracked is not None:
+        for snapshot, expected_root in ((trace_tracked, trace_checkout), (overlay_tracked, checkout)):
+            if not isinstance(snapshot, dict) or snapshot.get("version") != 1 or snapshot.get("root") != str(expected_root):
+                raise ValueError("tracked snapshot version or checkout root is invalid")
+        if ({key: value for key, value in trace_tracked.items() if key != "root"} !=
+                {key: value for key, value in overlay_tracked.items() if key != "root"}):
+            raise ValueError("tracked index snapshots differ")
     tracked = Tracked(trace_tracked or {"git": False})
     if trace.get("argv") != overlay.get("argv") or not isinstance(trace.get("argv"), list):
         raise ValueError("proofs have different or missing commands")
@@ -232,15 +237,21 @@ def main(argv=None):
     parser.add_argument("--trace-checkout", help="tracer checkout root, if different")
     parser.add_argument("--root", action="append", required=True, help="overlay root; repeat for each root")
     parser.add_argument("--case", help="case name for explained unplannable allowances")
+    parser.add_argument("--trace-tracked", type=Path)
+    parser.add_argument("--overlay-tracked", type=Path)
+    parser.add_argument("--details", action="store_true")
     args = parser.parse_args(argv)
     try:
-        violations = compare(read_proof(args.trace), read_proof(args.overlay), args.root,
-                             args.checkout, args.trace_checkout, case=args.case)
+        trace_tracked = json.loads(args.trace_tracked.read_text()) if args.trace_tracked else None
+        overlay_tracked = json.loads(args.overlay_tracked.read_text()) if args.overlay_tracked else None
+        result = assess(read_proof(args.trace), read_proof(args.overlay), args.root,
+                        args.checkout, args.trace_checkout, case=args.case,
+                        trace_tracked=trace_tracked, overlay_tracked=overlay_tracked)
     except (OSError, ValueError, TypeError) as error:
         print(f"dominance: {error}", file=sys.stderr)
         return 2
-    print(json.dumps(violations, indent=2, sort_keys=True))
-    return 1 if violations else 0
+    print(json.dumps(result if args.details else result["violations"], indent=2, sort_keys=True))
+    return 1 if result["violations"] else 0
 
 
 if __name__ == "__main__":

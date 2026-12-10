@@ -101,6 +101,32 @@ def render(result):
         reason = ("cargo (not measured: this clean-build corpus exceeded ubuntu-slim's 15-minute job limit; "
                   "see https://github.com/jwaldrip/stoop/actions/runs/48462986832/job/148879688319)")
         lines.append("| " + " | ".join([_cell(reason)] + ["not measured"] * (len(columns) - 1)) + " |")
+    limits = result.get("observations", {}).get("step-shell-limits")
+    if limits is not None:
+        lines.extend(["", f"Step shell descriptor limit: soft {_cell(limits.get('soft'))}, hard {_cell(limits.get('hard'))}."])
+    checks = result.get("checks", {}).get("dominance", [])
+    not_compared = result.get("observations", {}).get("not-compared", [])
+    if checks or not_compared:
+        lines.extend(["", "### Dominance", "",
+                      "| Check | Violations | Compared | Untracked tracer paths (overlay) | Listing ids not compared |",
+                      "| --- | --- | --- | --- | --- |"])
+        for check in checks:
+            untracked = check.get("untracked")
+            if isinstance(untracked, list):
+                details = [f"{item['key']} [{item.get('tracer_id', 'unknown')}] (held: {item.get('held') or 'not held'})" for item in untracked]
+                untracked_text = "; ".join(details[:8]) + (f"; +{len(details) - 8} more" if len(details) > 8 else "")
+            else:
+                untracked_text = "not measured"
+            listings = check.get("listings")
+            listing_text = ("; ".join(item["key"] for item in listings) + " (listing on both sides; ids not comparable)"
+                            if listings else "-" if isinstance(listings, list) else "not measured")
+            cells = [check.get("name"), len(check.get("violations", [])), check.get("compared", "not measured"),
+                     untracked_text or "-", listing_text]
+            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+        for item in not_compared:
+            cells = [f"{item.get('workload')} / {item.get('mode')}", "not compared", "not measured",
+                     item.get("reason"), "not measured"]
+            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     startup_failures = [(mode, data["reason"]) for mode, data in startup.items()
                         if isinstance(data, dict) and data.get("reason")]
     if startup_failures:
@@ -136,6 +162,7 @@ def render(result):
         lines.extend(["", "### CI sandbox", "",
                       "| Phase | Workload | Ptrace | Overlay | Tier | Overlay reason | Dominance violations |",
                       "| --- | --- | --- | --- | --- | --- | --- |"])
+        sandbox_notes = []
         for phase in sandbox:
             for row in phase.get("rows", []):
                 def state(item):
@@ -153,8 +180,13 @@ def render(result):
                          "; ".join(overlay.get("reason", [])) or "-",
                          row.get("dominance_violations", "not measured")]
                 lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+                if row.get("workload", "").startswith("npm") and not trace.get("proof_recorded"):
+                    why = "; ".join(trace.get("reason", [])) or "no ptrace proof"
+                    sandbox_notes.append(f"- {_cell(phase.get('phase'))} / {_cell(row['workload'])}: no ptrace comparison: {_cell(why)}")
             for failure in phase.get("failures", []):
-                lines.append(f"- {_cell(phase.get('phase', 'unknown'))}: {_cell(failure)}")
+                sandbox_notes.append(f"- {_cell(phase.get('phase', 'unknown'))}: {_cell(failure)}")
+        if sandbox_notes:
+            lines.extend(["", *sandbox_notes])
     nested = [(workload, mode, run) for workload in ("nested", "nested_overlay")
               for mode, data in measurements.get(workload, {}).items() if mode != "native"
               for run in data.get("runs", [])]

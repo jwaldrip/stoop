@@ -138,8 +138,9 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(linux.nested_refusal("nested_overlay", "ptrace",
                                              ["stoop: not recorded: it connected to a local service"]),
                          "tracer refused, not compared")
-        self.assertEqual(linux.nested_refusal("nested_overlay", "overlay", ["stoop: not recorded: it reads .git"]),
-                         "expected to change with #323")
+        self.assertIsNone(linux.nested_refusal("nested_overlay", "overlay", ["stoop: not recorded: it reads .git"]))
+        self.assertEqual(linux.nested_refusal("git-head", "ptrace", ["stoop: not recorded: it reads .git"]),
+                         "tracer refused, not compared")
         self.assertIsNone(linux.nested_refusal("nested", "ptrace", ["stoop: not recorded: unknown failure"]))
         self.assertIsNone(linux.nested_refusal("nested", "overlay", ["it reads .git", "another failure"]))
 
@@ -297,6 +298,48 @@ class FixtureTests(unittest.TestCase):
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                     self.assertEqual(run.returncode, 0, run.stdout)
                     self.assertIn(f"MATRIX_WORKLOAD_OK {name}", run.stdout)
+
+    def test_git_corpus_wires_snapshots_and_catches_missing_tracked_input(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            missing = [False]
+            def observe(_binary, _label, _argv, root, _env, _store, _log, observer, _tier):
+                snapshot = {"version": 1, "root": str(root), "git": True, "files": ["src/input.txt"],
+                            "nested": [], "folds": False}
+                run = {"record_exit": 0, "skip_exit": 0, "command_ran": True, "skipped": True,
+                       "record_seconds": .1, "skip_seconds": .1, "reason": [],
+                       "tier": "fuse-sudo" if observer == "overlay" else None, "tracked_snapshot": snapshot}
+                inputs = [] if missing[0] and observer == "overlay" else [{"path": "src/input.txt", "id": "f:one"}]
+                proof = {"argv": ["read"], "cwd": "", "inputs": inputs,
+                         "provenance": {"tracer": "overlay-fuse" if observer == "overlay" else "ptrace-seccomp",
+                                        "contract": 2}}
+                return run, proof, base / "evidence" / "proof.json"
+            def execute(*_args):
+                return 0, "MATRIX_WORKLOAD_OK git-tracked", .1
+            def run():
+                result = {"measurements": {}, "observations": {}, "failures": [], "checks": {"dominance": []}}
+                with patch.object(fixtures, "restore", return_value="fixture"), patch.object(linux, "execute", side_effect=execute), \
+                     patch.object(linux, "observed", side_effect=observe):
+                    linux.run_corpus(base / "stoop", base / "seed", base / "evidence", result, {}, 1, ["auto"], ["git-tracked"])
+                return result
+            good = run()
+            self.assertEqual(good["failures"], [])
+            self.assertEqual(good["checks"]["dominance"][0]["compared"], 1)
+            self.assertEqual(good["checks"]["dominance"][0]["violations"], [])
+            missing[0] = True
+            broken = run()
+            self.assertEqual(broken["checks"]["dominance"][0]["violations"][0]["kind"], "missing-or-weaker")
+
+    def test_git_case_guard_rejects_missing_tracked_and_untracked_markers(self):
+        root = Path("/matrix")
+        tracked = {"inputs": [{"path": "src/input.txt", "id": "f:hash"}], "outputs": [], "priors": []}
+        self.assertEqual(linux.git_case_problems("git-tracked", "overlay", tracked, root), [])
+        self.assertTrue(linux.git_case_problems("git-tracked", "overlay", {"inputs": []}, root))
+        untracked = {"inputs": [{"path": "build", "id": "a"}], "outputs": [], "priors": []}
+        self.assertEqual(linux.git_case_problems("git-untracked-dir", "overlay", untracked, root), [])
+        self.assertTrue(linux.git_case_problems("git-untracked-dir", "overlay", {"inputs": []}, root))
+        untracked["outputs"] = [{"path": ".git/HEAD", "id": "f:bad"}]
+        self.assertIn(".git", linux.git_case_problems("git-untracked-dir", "overlay", untracked, root)[0])
 
     @unittest.skipUnless(shutil.which("git"), "git is unavailable")
     def test_tracked_snapshot_distinguishes_index_changes(self):

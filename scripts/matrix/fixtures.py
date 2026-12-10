@@ -68,7 +68,7 @@ def tracked_snapshot(root):
     """Snapshot the checkout index before an observer records a proof."""
     root = Path(os.path.abspath(os.path.normpath(root)))
     if not (root / ".git").exists():
-        return {"git": False}
+        return {"version": 1, "root": str(root), "git": False}
     env = {name: value for name, value in os.environ.items()
            if not name.startswith("GIT_") and name not in {"EDITOR", "VISUAL", "PAGER"}}
     env.update({"GIT_CEILING_DIRECTORIES": str(root.parent), "GIT_TERMINAL_PROMPT": "0",
@@ -90,7 +90,7 @@ def tracked_snapshot(root):
             if (candidate / ".git").exists():
                 nested.append(candidate.relative_to(root).as_posix())
                 dirs.remove(name)
-    return {"git": True, "files": files, "nested": sorted(nested),
+    return {"version": 1, "root": str(root), "git": True, "files": files, "nested": sorted(nested),
             "folds": sys.platform == "darwin" or (root / ".GIT").exists()}
 
 

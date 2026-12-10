@@ -102,7 +102,7 @@ def phase(binary, seed, work, runner, name, watch=None):
                     detail = run["hang"]
                     results["failures"].append(f"{name} {workload} {observer}: HANG {detail['stage']}; capture {detail['capture_dir']}")
                     if proof is not None:
-                        proofs[observer] = (proof, path, linux.roots_for(root))
+                        proofs[observer] = (proof, path, linux.roots_for(root), run.get("tracked_snapshot"))
                     continue
                 if run["record_exit"] != 0 or run["skip_exit"] != 0 or not run["command_ran"]:
                     results["failures"].append(f"{name} {workload} {observer}: command failed; see {log.name} logs")
@@ -135,19 +135,20 @@ def phase(binary, seed, work, runner, name, watch=None):
                                                         "input_change_reran", "output_reflects_change")):
                         results["failures"].append(f"{name} {workload} overlay: nested outer control failed: {control}")
                 if proof is not None:
-                    proofs[observer] = (proof, path, linux.roots_for(root))
+                    proofs[observer] = (proof, path, linux.roots_for(root), run.get("tracked_snapshot"))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 row[observer] = {"error": str(error)}
                 results["failures"].append(f"{name} {workload} {observer}: {error}")
         if name == "lifted" and "ptrace" in proofs and "overlay" in proofs:
-            tracer, tracer_path, _ = proofs["ptrace"]
-            overlay, overlay_path, roots = proofs["overlay"]
+            tracer, tracer_path, _, trace_tracked = proofs["ptrace"]
+            overlay, overlay_path, roots, overlay_tracked = proofs["overlay"]
             try:
-                violations = dominance.compare(tracer, overlay, roots, root, case=workload)
-                results["dominance"].append({"name": f"sandbox {name} / {workload}", "violations": violations,
+                comparison = dominance.assess(tracer, overlay, roots, root, case=workload,
+                                              trace_tracked=trace_tracked, overlay_tracked=overlay_tracked)
+                results["dominance"].append({"name": f"sandbox {name} / {workload}", **comparison,
                                              "trace_proof": str(tracer_path.relative_to(evidence)),
                                              "overlay_proof": str(overlay_path.relative_to(evidence))})
-                row["dominance_violations"] = len(violations)
+                row["dominance_violations"] = len(comparison["violations"])
             except (ValueError, TypeError) as error:
                 results["failures"].append(f"{name} {workload}: cannot compare proofs: {error}")
     _write(work / "sandbox-" / f"{name}.json", results)

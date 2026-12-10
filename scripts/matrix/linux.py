@@ -144,6 +144,9 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
         shutil.copy2(path, snapshot)
         if tracked != fixtures.tracked_snapshot(root):
             raise RuntimeError("Git index changed during recording; cannot compare proof")
+        sidecar = snapshot.with_suffix(".tracked.json")
+        with sidecar.open("x", encoding="utf-8") as output:
+            json.dump(tracked, output, sort_keys=True)
         path = snapshot
     second = (None, "", 0.0) if hang else run(command, root, run_env, log.with_name(log.name + "-skip.log"))
     hang = hang or getattr(second, "hang", None)
@@ -176,14 +179,15 @@ def _failed(results, message):
 
 
 def nested_refusal(workload, observer, reasons):
-    if workload not in {"nested", "nested_overlay"} or not reasons:
+    if observer != "ptrace" or not reasons:
         return None
-    if observer == "ptrace":
+    allowed = ()
+    if workload in {"nested", "nested_overlay"}:
         allowed = ("it traced another process", "it connected to a local service")
-        if all(any(text in line for text in allowed) for line in reasons):
-            return "tracer refused, not compared"
-    if observer == "overlay" and all("it reads .git" in line for line in reasons):
-        return "expected to change with #323"
+    elif workload == "git-head":
+        allowed = ("it reads .git",)
+    if allowed and all(any(text in line for text in allowed) for line in reasons):
+        return "tracer refused, not compared"
     return None
 
 
@@ -219,6 +223,38 @@ def nested_outer_control(binary, root, env, store, log, tier, proof, workload, r
     if getattr(replay, "hang", None):
         result["hang"] = replay.hang
     return result
+
+
+def git_case_problems(workload, observer, proof, root):
+    if workload not in fixtures.GIT_CASES:
+        return []
+    problems = []
+    inputs = {}
+    for field in ("inputs", "outputs", "priors"):
+        for entry in proof.get(field) or []:
+            path = Path(entry["path"])
+            if ".git" in path.parts:
+                problems.append(f"{field} contains .git: {path}")
+            if field == "inputs":
+                path = path if path.is_absolute() else root / path
+                inputs.setdefault(Path(os.path.normpath(path)), set()).add(entry["id"])
+    expected = {
+        "git-tracked": ("src/input.txt", ("f:", "x:")),
+        "git-untracked-file": ("src/scratch.txt", ("a",)),
+        "git-untracked-dir": ("build", ("a",)),
+        "git-listing": ("pkg", ("dl:",)),
+        "git-head": ("src/input.txt", ("f:", "x:")),
+    }
+    path, prefixes = expected[workload]
+    ids = inputs.get(Path(os.path.normpath(root / path)), set())
+    if observer == "ptrace" and workload in {"git-untracked-file", "git-untracked-dir"}:
+        raw = "src/scratch.txt" if workload == "git-untracked-file" else "build/out/data.txt"
+        ids |= inputs.get(Path(os.path.normpath(root / raw)), set())
+        prefixes = ("a", "f:", "x:")
+    if not any(any(identity == prefix if prefix == "a" else identity.startswith(prefix) for prefix in prefixes)
+               for identity in ids):
+        problems.append(f"expected {path} {prefixes}, got {sorted(ids)}")
+    return problems
 
 
 def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
@@ -276,6 +312,8 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                                 _failed(results, f"{workload} {label} repeat {repeat}: no proof; reason {run['reason']}")
                             continue
                         provenance = proof.get("provenance") or {}
+                        for problem in git_case_problems(workload, observer, proof, root):
+                            _failed(results, f"{workload} {label} repeat {repeat}: {problem}")
                         tracer = provenance.get("tracer")
                         actual_tier = run["tier"] if observer == "overlay" else None
                         expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(actual_tier)
@@ -298,12 +336,12 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                                                                 "input_change_reran", "output_reflects_change")):
                                 _failed(results, f"{workload} {label} repeat {repeat}: nested outer proof/control failed: {control}")
                         if observer == "ptrace":
-                            trace_proof = (proof, path, roots)
+                            trace_proof = (proof, path, roots, run.get("tracked_snapshot"))
                         else:
-                            pending.append((label, proof, path, roots))
+                            pending.append((label, proof, path, roots, run.get("tracked_snapshot")))
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     _failed(results, f"{workload} {label} repeat {repeat}: {error}")
-            for label, proof, path, roots in pending:
+            for label, proof, path, roots, overlay_tracked in pending:
                 if trace_proof is None:
                     if tracer_refused:
                         results["observations"].setdefault("not-compared", []).append(
@@ -311,11 +349,12 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                     else:
                         _failed(results, f"{workload} {label} repeat {repeat}: ptrace proof missing, dominance not measured")
                     continue
-                original, original_path, _ = trace_proof
+                original, original_path, _, trace_tracked = trace_proof
                 try:
-                    violations = dominance.compare(original, proof, roots, root, case=workload)
+                    comparison = dominance.assess(original, proof, roots, root, case=workload,
+                                                  trace_tracked=trace_tracked, overlay_tracked=overlay_tracked)
                     results["checks"]["dominance"].append({
-                        "name": f"{workload} / {label} / {repeat}", "violations": violations,
+                        "name": f"{workload} / {label} / {repeat}", **comparison,
                         "trace_proof": str(original_path.relative_to(evidence)),
                         "overlay_proof": str(path.relative_to(evidence)),
                     })
@@ -519,14 +558,14 @@ def main():
     parser.add_argument("--repeats", type=int, required=True)
     parser.add_argument("--tiers", default="auto")
     parser.add_argument("--runner", required=True)
-    parser.add_argument("--workloads", default=",".join(fixtures.WORKLOADS))
+    parser.add_argument("--workloads", default=",".join(fixtures.LINUX_WORKLOADS))
     parser.add_argument("--no-supplemental", action="store_true")
     args = parser.parse_args()
     tiers = [tier.strip() for tier in args.tiers.split(",") if tier.strip()]
     workloads = [name.strip() for name in args.workloads.split(",") if name.strip()]
     if (args.repeats < 1 or not tiers or any(tier not in {*TIERS, "auto"} for tier in tiers)
             or len(set(tiers)) != len(tiers) or not workloads
-            or any(name not in fixtures.WORKLOADS for name in workloads)):
+            or any(name not in fixtures.LINUX_WORKLOADS for name in workloads)):
         raise SystemExit("repeats must be positive and tiers and workloads must be valid")
     binary = args.binary.resolve()
     evidence = Path(os.environ["RUNNER_TEMP"]) / "matrix-evidence"
@@ -534,6 +573,9 @@ def main():
     results = {"runner": args.runner, "sha": os.environ.get("GITHUB_SHA"), "measurements": {},
                "startup": {}, "checks": {name: [] for name in ("dominance", "reuse", "file_command", "teardown")},
                "failures": [], "observations": {}}
+    if "MATRIX_SHELL_SOFT" in os.environ and "MATRIX_SHELL_HARD" in os.environ:
+        results["observations"]["step-shell-limits"] = {
+            "soft": os.environ["MATRIX_SHELL_SOFT"], "hard": os.environ["MATRIX_SHELL_HARD"]}
     env = environment(binary)
     failed_setup = False
     try:

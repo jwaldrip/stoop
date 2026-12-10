@@ -166,6 +166,28 @@ class GateTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_dominance_table_separates_untracked_and_listings(self):
+        data = results()
+        data["checks"]["dominance"][0].update({
+            "compared": 1,
+            "untracked": [{"key": "node_modules/file", "tracer_id": "f:one", "held": "ancestor"}],
+            "listings": [{"key": "src"}],
+        })
+        rendered = report.render(data)
+        self.assertIn("node_modules/file [f:one] (held: ancestor)", rendered)
+        self.assertIn("src (listing on both sides; ids not comparable)", rendered)
+        self.assertIn("| build / fuse-userns | 0 | 1 |", rendered)
+
+    def test_sandbox_npm_reports_why_ptrace_was_not_compared(self):
+        data = results()
+        data["observations"] = {"ci-sandbox": [{"phase": "lifted", "apparmor_userns": "0", "failures": [],
+            "rows": [{"workload": "npm", "ptrace": {"proof_recorded": False,
+                       "reason": ["stoop: not recorded: connect to 127.0.0.53:53"]}, "overlay": {}}]}]}
+        rendered = report.render(data)
+        self.assertIn("lifted / npm: no ptrace comparison: stoop: not recorded: connect to 127.0.0.53:53", rendered)
+        data["observations"]["ci-sandbox"][0]["rows"][0]["ptrace"]["proof_recorded"] = True
+        self.assertNotIn("no ptrace comparison", report.render(data))
+
     def test_renders_expected_table(self):
         expected = (HERE / "report-expected.txt").read_text(encoding="utf-8")
         self.assertEqual(report.render(results()), expected)
