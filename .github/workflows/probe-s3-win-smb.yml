@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recipe: [unit, back-to-back, held-handle, killed-stoop, candidate]
+        recipe: [unit, back-to-back, held-handle, killed-stoop, candidate, pile-up]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -40,6 +40,7 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $checkout 'source.txt'), 'source')
           $script:seq = 0
           $script:mode = 'control'
+          $script:probeAddress = '127.0.0.2'
           function Start-Launch([string] $command, [string] $signal = '', [string] $release = '') {
             $script:seq++
             $start = [Diagnostics.ProcessStartInfo]::new()
@@ -57,7 +58,7 @@ jobs:
             $start.Environment['STOOP_SHIMS'] = 'off'
             $start.Environment['STOOP_REPORT'] = 'off'
             $start.Environment['STOOP_DEBUG'] = '1'
-            $start.Environment['STOOP_SMB_TRACE'] = '1'
+              $start.Environment['STOOP_PROBE_ADDRESS'] = $script:probeAddress
             if ($script:mode -eq 'address') {
               $start.Environment['STOOP_PROBE_ADDRESS'] = '127.0.0.2'
             }
@@ -112,7 +113,55 @@ jobs:
             Write-Host "net use: $net"
           }
           $passes = 0; $failures = 0; $invalid = 0
-          if ($env:RECIPE -eq 'candidate') {
+          if ($env:RECIPE -eq 'pile-up') {
+            $holders = [Collections.Generic.List[System.IO.FileStream]]::new()
+            try {
+              for ($index = 1; $index -le 20; $index++) {
+                $script:mode = 'address'
+                $script:probeAddress = "127.0.1.$index"
+                $signal = Join-Path $base "pile-signal-$index"
+                $release = Join-Path $base "pile-release-$index"
+                $seed = Start-Launch $gated $signal $release
+                Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'pile seed signal'
+                if ($seed.Process.HasExited) {
+                  $failed = Finish-Launch $seed
+                  throw "PILE_SEED_FAILED index=$index code=$($failed.Code) err=$($failed.Err)"
+                }
+                $mappedFile = [IO.File]::ReadAllText($signal)
+                $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                $holders.Add($holder)
+                [IO.File]::WriteAllText($release, 'exit')
+                $seedResult = Finish-Launch $seed
+                if (-not $seedResult.Ok) {
+                  throw "PILE_SEED_FAILED index=$index code=$($seedResult.Code) err=$($seedResult.Err)"
+                }
+                Write-Host "PILE_SEED index=$index address=$script:probeAddress recorded=$($seedResult.Err -match 'stoop: recorded')"
+                try {
+                  $byte = $holder.ReadByte()
+                  Write-Host "STALE_READ index=$index result=success byte=$byte"
+                } catch {
+                  $e = $_.Exception
+                  Write-Host "STALE_READ index=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)"
+                }
+                try {
+                  $holder.WriteByte(88)
+                  $holder.Flush($true)
+                  Write-Host "STALE_WRITE index=$index result=success"
+                } catch {
+                  $e = $_.Exception
+                  Write-Host "STALE_WRITE index=$index type=$($e.GetType().FullName) hresult=$($e.HResult) message=$($e.Message) inner=$($e.InnerException)"
+                }
+                if ($index -in @(1, 5, 20)) {
+                  $script:probeAddress = "127.0.2.$index"
+                  $probe = Finish-Launch (Start-Launch $short)
+                  Write-Host "PILE_RESULT held=$index address=$script:probeAddress ok=$($probe.Ok) code=$($probe.Code) exit=$($probe.Exit)"
+                  $probe.Err -split "`n" | Where-Object { $_ -match 'listening on|mapped [A-Z]:|not traced' } | ForEach-Object { Write-Host "PILE_TRACE $_" }
+                }
+              }
+            } finally {
+              foreach ($holder in $holders) { $holder.Dispose() }
+            }
+          } elseif ($env:RECIPE -eq 'candidate') {
             $sums = @{}
             foreach ($candidateMode in @('control', 'address', 'retry', 'control-wait', 'wait')) {
               $sums[$candidateMode] = @{ ok = 0; failed = 0; seed_failed = 0 }
