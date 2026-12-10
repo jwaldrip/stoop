@@ -28,6 +28,38 @@ fn marker(root: &Path) -> io::Result<PathBuf> {
     Ok(root.with_file_name(filename))
 }
 
+fn valid_remote(remote: &str) -> bool {
+    if remote.starts_with("\\\\127.") {
+        return true;
+    }
+    let Some((host, share)) = remote.strip_prefix("\\\\").and_then(|r| r.split_once('\\')) else {
+        return false;
+    };
+    let Some(groups) = host.strip_suffix(".ipv6-literal.net") else {
+        return false;
+    };
+    let groups: Vec<_> = groups.split('-').collect();
+    if groups.len() != 8
+        || groups[..7].iter().any(|group| {
+            group.is_empty() || group.len() > 4 || !group.bytes().all(|byte| byte == b'0')
+        })
+        || groups[7].is_empty()
+        || groups[7].len() > 4
+        || !groups[7].ends_with('1')
+        || !groups[7][..groups[7].len() - 1]
+            .bytes()
+            .all(|byte| byte == b'0')
+    {
+        return false;
+    }
+    share == "ovnfs"
+        || share.strip_prefix("ovnfs-").is_some_and(|index| {
+            index
+                .parse::<u32>()
+                .is_ok_and(|value| value != 0 && value.to_string() == index)
+        })
+}
+
 /// Create the marker before mapping so a crash cannot leave an unknown drive.
 pub(super) fn mark(root: &Path, drive: &str, remote: &str) -> io::Result<()> {
     let mut file = OpenOptions::new()
@@ -86,7 +118,7 @@ pub(super) fn restore(root: &Path, owner_is_dead: bool) -> io::Result<()> {
         || drive.len() != 2
         || !drive.as_bytes()[0].is_ascii_alphabetic()
         || !drive.ends_with(':')
-        || !remote.starts_with("\\\\127.")
+        || !valid_remote(remote)
     {
         return Err(invalid());
     }
@@ -118,4 +150,35 @@ pub(super) fn restore(root: &Path, owner_is_dead: bool) -> io::Result<()> {
     }
     super::runner::guard_debug(format_args!("disconnected"));
     fs::remove_file(marker)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_validation_accepts_only_overlay_loopback_names() {
+        assert!(valid_remote(r"\\127.0.0.1\ovnfs"));
+        assert!(valid_remote(
+            r"\\0-00-000-0000-0-00-000-0001.ipv6-literal.net\ovnfs"
+        ));
+        assert!(valid_remote(r"\\0-0-0-0-0-0-0-1.ipv6-literal.net\ovnfs-2"));
+        assert!(!valid_remote(r"\\server\ovnfs"));
+        assert!(!valid_remote(r"\\0-0-0-0-0-0-0-2.ipv6-literal.net\ovnfs"));
+        assert!(!valid_remote(r"\\0-0-0-0-0-0-0-1.ipv6-literal.net\other"));
+    }
+
+    #[test]
+    fn invalid_marker_is_left_untouched() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-invalid-marker-{}", std::process::id()));
+        let marker = marker(&root).unwrap();
+        std::fs::write(&marker, "1\nZ:\n\\\\other-server\\ovnfs\n").unwrap();
+        assert_eq!(
+            restore(&root, true).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(marker.exists());
+        std::fs::remove_file(marker).unwrap();
+    }
 }
