@@ -802,6 +802,18 @@ fn reported_reason_code(reason_code: &'static str, why: &str) -> &'static str {
 }
 
 #[cfg(test)]
+fn tracer_fixture_opts() -> Opts {
+    Opts {
+        observer: if cfg!(target_os = "macos") {
+            Observer::Dtrace
+        } else {
+            Observer::Ptrace
+        },
+        ..Opts::default()
+    }
+}
+
+#[cfg(test)]
 mod env_diagnostics_tests {
     use super::*;
 
@@ -845,7 +857,7 @@ mod env_diagnostics_tests {
         }))
         .unwrap();
         let store = Store::new(root.join("store"));
-        let opts = Opts::default();
+        let opts = tracer_fixture_opts();
         let relevance = crate::env_relevance::record(
             &root,
             std::slice::from_ref(&input),
@@ -1166,7 +1178,7 @@ mod env_diagnostics_tests {
         let root = std::env::temp_dir().join(format!("stoop-proof-floor-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(root.join("store"));
-        let opts = Opts::default();
+        let opts = tracer_fixture_opts();
         let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&opts));
         let mut old: Proof = serde_json::from_value(serde_json::json!({
             "created": 1, "argv": [], "env": {}, "inputs": [],
@@ -1254,7 +1266,7 @@ mod env_diagnostics_tests {
             std::env::temp_dir().join(format!("stoop-enumeration-floor-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(root.join("store"));
-        let opts = Opts::default();
+        let opts = tracer_fixture_opts();
         let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&opts));
         let mut older: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": {}, "inputs": [],
@@ -10339,7 +10351,7 @@ mod lookup_seen_tests {
             oid: None,
             oid_basis: None,
         };
-        let opts = Opts::default();
+        let opts = tracer_fixture_opts();
         let mention = command_mentions(&opts);
         let relevance = crate::env_relevance::record(
             &dir,
@@ -10585,7 +10597,7 @@ mod lookup_seen_tests {
                 },
             )
             .unwrap();
-        let o = Opts::default();
+        let o = tracer_fixture_opts();
         let rel_cwd = String::new();
         let scope = None;
         let hook = None;
@@ -10694,7 +10706,7 @@ mod lookup_seen_tests {
         store.save("mixed", miss1).unwrap();
         store.save("hit", hit).unwrap();
         store.save("output-miss", output_miss).unwrap();
-        let o = Opts::default();
+        let o = tracer_fixture_opts();
         let rel_cwd = String::new();
         let scope = None;
         let hook = None;
@@ -11014,7 +11026,7 @@ mod reason_override_tests {
             argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
             no_record: true,
             quiet: true,
-            ..Opts::default()
+            ..tracer_fixture_opts()
         };
         let slots: Vec<_> = maintenance_count()
             .map(maintenance_slot_names)
