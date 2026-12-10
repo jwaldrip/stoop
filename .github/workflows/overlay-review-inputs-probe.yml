@@ -1,36 +1,32 @@
 name: Temporary overlay input review probe
 
 on:
-  pull_request:
-    paths:
-      - 'scripts/overlay-review-inputs.sh'
-      - '.github/workflows/overlay-review-inputs-probe.yml'
-      - 'src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
+  push:
+    branches:
+      - probe/s3-inputs-both
 
 permissions:
   contents: read
 
 concurrency:
-  group: overlay-review-inputs-probe-${{ github.event.pull_request.number }}
+  group: overlay-review-inputs-probe-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   inputs:
-    name: Overlay inputs base (${{ matrix.tier }}, ${{ matrix.runner }})
+    name: Overlay inputs ${{ matrix.side }} (${{ matrix.tier }}, ${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
+        side: [base, head]
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
         tier: [fuse-sudo, nfs-sudo]
     runs-on: ${{ matrix.runner }}
     steps:
-      # The script comes from the pushed head; the binary under test is built from the base commit.
+      # The script comes from the head checkout; each binary under test is built from its own commit.
       - uses: actions/checkout@v4
         with:
           path: head
-          ref: ${{ github.event.pull_request.head.sha }}
       - uses: actions/checkout@v4
         with:
           path: base
@@ -38,13 +34,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: base
+          workspaces: ${{ matrix.side }}
       - name: Install the NFS client and jq
         run: sudo apt-get update && sudo apt-get install -y nfs-common jq
-      - name: Build the base binary
-        working-directory: base
+      - name: Build the binary under test
+        working-directory: ${{ matrix.side }}
         # stoop: unwrapped -- the binary being built is the observer under test
         run: cargo build --locked --bin stoop
-      - name: Exercise the input cases on the base binary
+      - name: Exercise the input cases
         # stoop: unwrapped -- the proof exercises the observer and its signal handling
-        run: bash head/scripts/overlay-review-inputs.sh "$PWD/base/target/debug/stoop" "${{ matrix.tier }}"
+        run: bash head/scripts/overlay-review-inputs.sh "$PWD/${{ matrix.side }}/target/debug/stoop" "${{ matrix.tier }}"
