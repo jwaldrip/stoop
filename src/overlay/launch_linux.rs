@@ -329,7 +329,12 @@ fn launch_request(
         } else if line == "clean" {
             clean = true;
         } else if let Some(message) = line.strip_prefix("error ") {
-            // The helper still finishes its teardown, so keep reading until it closes the socket.
+            // Release an unanswered FUSE request before waiting for init to exit. Errors only
+            // arrive before the command starts, so the server is always closed here.
+            if let Some(mut server) = fuse_server.take() {
+                server_error = server.shutdown().err();
+            }
+            // The helper still finishes its teardown, including its S handshake.
             first_error.get_or_insert_with(|| message.to_owned());
         }
     }
