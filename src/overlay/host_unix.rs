@@ -251,19 +251,16 @@ struct Entry {
     content_read: bool,
     /// FUSE opens not yet released. A file holds a descriptor only while this is nonzero.
     opens: u32,
-    /// Names this run removed from the inode, in order. A read through the pinned descriptor after
-    /// a removal binds the prior each former name had when it changed.
-    former: Vec<PathBuf>,
+    /// The names the inode had before the run changed any of them, as the host first saw them. A name the run
+    /// wrote, and a name under a parent that has none, is not an original, and a run-created inode has none. A
+    /// read after none of the current names is an original binds the prior of each original name.
+    original: Vec<PathBuf>,
 }
 
 impl Entry {
-    /// Drops a name this run removed from the inode and keeps it as a former name.
+    /// Drops a name the run removed from the inode. The original name stays, so a later read still binds it.
     fn detach(&mut self, path: &Path) {
-        let before = self.aliases.len();
         self.aliases.retain(|item| item.path.as_path() != path);
-        if self.aliases.len() != before {
-            self.former.push(path.to_path_buf());
-        }
     }
 }
 
@@ -440,7 +437,8 @@ impl UnixHost {
                 name: CString::new(".").unwrap(),
                 path,
             };
-            let node = table.intern(alias, stat, Some(handle), export as u32)?;
+            let original = vec![alias.path.clone()];
+            let node = table.intern(alias, stat, Some(handle), export as u32, original)?;
             table.roots.push(node);
         }
         Ok(Self {
@@ -530,6 +528,7 @@ impl Table {
         stat: libc::stat,
         handle: Option<Directory>,
         export: u32,
+        original: Vec<PathBuf>,
     ) -> io::Result<Node> {
         let identity = (stat.st_dev as u64, stat.st_ino);
         let scoped_identity = (export, identity.0, identity.1);
@@ -537,6 +536,11 @@ impl Table {
             let entry = self.entries.get_mut(&node).unwrap();
             if !entry.aliases.iter().any(|a| a.path == alias.path) {
                 entry.aliases.push(alias);
+            }
+            for path in original {
+                if !entry.original.contains(&path) {
+                    entry.original.push(path);
+                }
             }
             return Ok(node);
         }
@@ -550,7 +554,7 @@ impl Table {
             node,
             Entry {
                 aliases: vec![alias],
-                former: Vec::new(),
+                original,
                 handle,
                 identity,
                 kind: kind(&stat)?,
@@ -874,6 +878,46 @@ impl UnixHost {
         }
     }
 
+    /// The prior of a regular file's bytes, read through a descriptor the command read. It takes the identity
+    /// `snapshot` takes of a name, so a prior captured here binds as one captured at the change would.
+    fn snapshot_fd(&self, file: &File, stat: &libc::stat) -> Result<String, String> {
+        let size = u64::try_from(stat.st_size).unwrap_or(0);
+        if !self.recorder.reserve_prior(size) {
+            return Err("the prior was not captured within the hashing limit".into());
+        }
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 64 * 1024];
+        let mut offset = 0u64;
+        while offset < size {
+            let want = (size - offset).min(buffer.len() as u64) as usize;
+            let Ok(position) = libc::off_t::try_from(offset) else {
+                return Err("the prior is beyond the readable range".into());
+            };
+            let read = unsafe {
+                libc::pread(file.as_raw_fd(), buffer.as_mut_ptr().cast(), want, position)
+            };
+            if read < 0 {
+                return Err("the prior could not be read from the descriptor".into());
+            }
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read as usize]);
+            offset += read as u64;
+        }
+        let after = stat_fd(file)
+            .map_err(|_| "the prior could not be read from the descriptor".to_string())?;
+        let identity =
+            |s: &libc::stat| (s.st_dev, s.st_ino, s.st_size, s.st_mtime, s.st_mtime_nsec);
+        if offset != size || identity(&after) != identity(stat) {
+            return Err("the prior changed while it was captured".into());
+        }
+        Ok(crate::input::file_id(
+            stat.st_mode & 0o111 != 0,
+            hasher.finalize().to_hex().as_ref(),
+        ))
+    }
+
     #[allow(clippy::unnecessary_cast)]
     fn before_change(
         &self,
@@ -1124,19 +1168,26 @@ impl Host for UnixHost {
         };
         let stat = stat_fd(&fd)?;
         entry.content_read = true;
-        if entry.aliases.is_empty() {
-            // The pinned descriptor holds the bytes each former name had when that name changed.
-            // Bind each prior as an input, as a read before the change would have. A name the run
-            // created has no prior and binds nothing; a name whose prior was not captured refuses.
-            if entry.former.is_empty()
-                || !entry
-                    .former
-                    .iter()
-                    .all(|path| self.recorder.bind_changed_prior(path))
-            {
-                self.recorder.veto(
-                    "a command read a file through a descriptor after its names changed, and no prior was captured",
-                );
+        if !entry.original.is_empty()
+            && !entry
+                .aliases
+                .iter()
+                .any(|alias| entry.original.contains(&alias.path))
+        {
+            // None of the inode's current names is one it had before the run, so the bytes read are the prior of
+            // each original name. Bind each one, as a read before the change would have.
+            let inode_written = entry
+                .aliases
+                .iter()
+                .any(|alias| self.recorder.was_written(&alias.path));
+            for path in entry.original.clone() {
+                self.recorder.bind_displaced(&path, || {
+                    if inode_written {
+                        Err("a command wrote the file under another name before reading it through this descriptor".into())
+                    } else {
+                        self.snapshot_fd(&fd, &stat)
+                    }
+                });
             }
         }
         self.record(entry, &stat, true);
@@ -1690,25 +1741,19 @@ impl Host for UnixHost {
             if entry.export != export {
                 continue;
             }
-            let mut changed = Vec::new();
             for alias in &mut entry.aliases {
                 if alias.path == source.path {
-                    changed.push(alias.path.clone());
                     *alias = target.clone();
                 } else if exchange && alias.path == target.path {
-                    changed.push(alias.path.clone());
                     *alias = source.clone();
                 } else if let Ok(suffix) = alias.path.strip_prefix(&source.path) {
-                    changed.push(alias.path.clone());
                     alias.path = target.path.join(suffix);
                 } else if exchange {
                     if let Ok(suffix) = alias.path.strip_prefix(&target.path) {
-                        changed.push(alias.path.clone());
                         alias.path = source.path.join(suffix);
                     }
                 }
             }
-            entry.former.extend(changed);
         }
         Ok(())
     }
@@ -2700,6 +2745,149 @@ mod host_tests {
             after.saturating_sub(before)
         );
     }
+
+    /// F2N: an NFS client renames the open file aside, renames a new file over the name and reads the old inode
+    /// through its handle with no open. The old bytes bind the prior of the name the inode had before the run.
+    #[test]
+    fn review_f2n_renamed_aside_then_read_binds_the_original_name() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let expected = crate::input::identify(&f.0.join("config"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new(".nfs1"))
+            .unwrap();
+        let (tmp, _) = host
+            .create(root, OsStr::new("tmp"), NewKind::File { mode: 0o644 }, true)
+            .unwrap();
+        host.write(tmp, 0, b"new").unwrap();
+        host.rename(root, OsStr::new("tmp"), root, OsStr::new("config"))
+            .unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert_eq!(trace.priors.get("config"), Some(&expected));
+        assert!(trace.bound_priors.contains("config"));
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N: a command pins a file, renames it aside, writes a new file under its name and reads the old bytes
+    /// through the pinned descriptor. The read binds the prior of the name the file had before the run.
+    #[test]
+    fn review_f2n_by_hand_sequence_through_a_pin_binds_the_original_name() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let expected = crate::input::identify(&f.0.join("config"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new("config.old"))
+            .unwrap();
+        let (fresh, _) = host
+            .create(
+                root,
+                OsStr::new("config"),
+                NewKind::File { mode: 0o644 },
+                true,
+            )
+            .unwrap();
+        host.write(fresh, 0, b"new").unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        host.release(node);
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert_eq!(trace.priors.get("config"), Some(&expected));
+        assert!(trace.bound_priors.contains("config"));
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N: a file read through a folder the run renamed binds the prior of the file's old name under the folder.
+    #[test]
+    fn review_f2n_file_read_through_a_renamed_folder_binds_its_original_name() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/file"), b"old").unwrap();
+        let expected = crate::input::identify(&f.0.join("dir/file"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (dir, _) = host.lookup(root, OsStr::new("dir")).unwrap();
+        let (file, _) = host.lookup(dir, OsStr::new("file")).unwrap();
+        host.rename(root, OsStr::new("dir"), root, OsStr::new("dir.old"))
+            .unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(file, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert_eq!(trace.priors.get("dir/file"), Some(&expected));
+        assert!(trace.bound_priors.contains("dir/file"));
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N: the same folder rename, with the file first looked up under the folder's new name.
+    #[test]
+    fn review_f2n_fresh_lookup_under_a_renamed_folder_binds_its_original_name() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        std::fs::write(f.0.join("dir/file"), b"old").unwrap();
+        let expected = crate::input::identify(&f.0.join("dir/file"), true, false).unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (dir, _) = host.lookup(root, OsStr::new("dir")).unwrap();
+        host.rename(root, OsStr::new("dir"), root, OsStr::new("dir.old"))
+            .unwrap();
+        let (file, _) = host.lookup(dir, OsStr::new("file")).unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(file, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert_eq!(trace.priors.get("dir/file"), Some(&expected));
+        assert!(trace.bound_priors.contains("dir/file"));
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N control: a file the run created, renamed and then read binds nothing and is not refused.
+    #[test]
+    fn review_f2n_control_created_renamed_then_read_binds_nothing() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (tmp, _) = host
+            .create(root, OsStr::new("tmp"), NewKind::File { mode: 0o644 }, true)
+            .unwrap();
+        host.write(tmp, 0, b"x").unwrap();
+        host.rename(root, OsStr::new("tmp"), root, OsStr::new("out"))
+            .unwrap();
+        let (out, _) = host.lookup(root, OsStr::new("out")).unwrap();
+        let mut byte = [0u8; 1];
+        host.read(out, 0, &mut byte).unwrap();
+        let trace = host.finish();
+        assert!(trace.bound_priors.is_empty(), "{:?}", trace.bound_priors);
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
+
+    /// F2N control: a name renamed aside and back again, then read, binds nothing extra and is not refused.
+    #[test]
+    fn review_f2n_control_renamed_aside_and_back_then_read_binds_nothing() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new("config.tmp"))
+            .unwrap();
+        host.rename(root, OsStr::new("config.tmp"), root, OsStr::new("config"))
+            .unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert!(trace.bound_priors.is_empty(), "{:?}", trace.bound_priors);
+        assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    }
 }
 
 impl UnixHost {
@@ -2869,10 +3057,33 @@ impl UnixHost {
             }
         }
         let export = table.get(dir)?.export;
-        let node = table.intern(alias, stat, handle, export)?;
+        let original = self.original_names(&table, dir, name, &alias)?;
+        let node = table.intern(alias, stat, handle, export, original)?;
         if record {
             self.record(table.get(node)?, &stat, false);
         }
         Ok((node, attrs(&stat)?))
+    }
+
+    /// The names the inode had before the run, as a lookup of `name` under `dir` shows them. A name the run wrote
+    /// has none. Under a parent with original names, the same name under each of them that the run did not write
+    /// is an original too: a folder above the name may have moved since the inode was first seen.
+    fn original_names(
+        &self,
+        table: &Table,
+        dir: Node,
+        name: &OsStr,
+        alias: &Alias,
+    ) -> io::Result<Vec<PathBuf>> {
+        if self.recorder.was_written(&alias.path) {
+            return Ok(Vec::new());
+        }
+        Ok(table
+            .get(dir)?
+            .original
+            .iter()
+            .map(|parent| parent.join(name))
+            .filter(|path| !self.recorder.was_written(path))
+            .collect())
     }
 }

@@ -126,24 +126,45 @@ impl Recorder {
         trace.reads_full_environment |= reads_environment;
     }
 
-    /// A command read bytes through a descriptor after a name those bytes came from had changed.
-    /// Those bytes are the prior the name had when it changed, so the prior binds as an input, as a
-    /// read before the change would have. A name the run created has no prior and binds nothing.
-    /// Returns false when the run changed a name whose prior was not captured.
-    pub(crate) fn bind_changed_prior(&self, path: &Path) -> bool {
-        let mut trace = self.trace.lock().unwrap();
-        let key = trace.keys.get(path).cloned();
-        match key {
-            Some(key) if trace.priors.contains_key(&key) => {
-                let touch = trace.touched.entry(path.to_path_buf()).or_default();
-                touch.read = true;
-                touch.content = true;
-                trace.bound_priors.insert(key);
-                true
+    /// Binds the prior of a name the command read through a descriptor after none of the inode's names was
+    /// one it had before the run: an NFS client renamed the open file aside, a folder above the name moved, or
+    /// the name was replaced or removed. A prior captured when the run changed the name binds as it was. Failing
+    /// that, `capture` takes the prior from the descriptor the command read through, and a name the run wrote has
+    /// no prior this read can bind. Every refusal names the path.
+    pub(crate) fn bind_displaced(
+        &self,
+        path: &Path,
+        capture: impl FnOnce() -> Result<String, String>,
+    ) -> bool {
+        let Some(key) = self.proof_key(path) else {
+            return true;
+        };
+        let known = self.trace.lock().unwrap().priors.contains_key(&key);
+        if !known {
+            if self.trace.lock().unwrap().written.contains(path) {
+                self.veto(format!(
+                    "a command read {} after the run had written it, so the bytes it had before are unknown",
+                    path.display()
+                ));
+                return false;
             }
-            Some(_) => false,
-            None => trace.written.contains(path),
+            match capture() {
+                Ok(prior) => {
+                    self.trace.lock().unwrap().priors.insert(key.clone(), prior);
+                }
+                Err(reason) => {
+                    self.veto(format!("{reason}: {}", path.display()));
+                    return false;
+                }
+            }
         }
+        let mut trace = self.trace.lock().unwrap();
+        trace.keys.insert(path.to_path_buf(), key.clone());
+        let touch = trace.touched.entry(path.to_path_buf()).or_default();
+        touch.read = true;
+        touch.content = true;
+        trace.bound_priors.insert(key);
+        true
     }
 
     /// The overlay read this link with readlink, which does not follow it.

@@ -144,6 +144,70 @@ case_f2_control_open_read() {
   end_case "$n"
 }
 
+# F2N defect: a file renamed aside, replaced under its name, then read by its old name binds the bytes it had.
+case_f2n_renamed_aside_then_read() {
+  local n=f2n-renamed-aside-then-read
+  new_case "$n"
+  reset_env "$n"
+  printf 'old\n' > "$T/$n/work/config"
+  local cmd='mv config config.old; printf "new\n" > config; cat config.old > result'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  expect_file "$n" result old
+  expect_inputs "$n" config
+  run_once "$n" 2 "$cmd"
+  executed "$n" 2
+  expect_file "$n" result new
+  end_case "$n"
+}
+
+# F2N defect: a file read through a folder the command renamed. The rename makes the run unplannable, so run 2
+# must execute rather than skip, and it must read the bytes the file held.
+case_f2n_folder_renamed_then_read() {
+  local n=f2n-folder-renamed-then-read
+  new_case "$n"
+  reset_env "$n"
+  mkdir "$T/$n/work/dir"
+  printf 'old\n' > "$T/$n/work/dir/file"
+  local cmd='d=moved.$$; mv dir "$d"; mkdir dir; printf "new\n" > dir/file; cat "$d/file" > result'
+  run_once "$n" 1 "$cmd"
+  expect_file "$n" result old
+  run_once "$n" 2 "$cmd"
+  if grep -Eq '^stoop: skip ' "$T/$n/2.stderr"; then
+    bad "run 2 skipped although the command read through a renamed folder" "$T/$n/2.stderr"
+  fi
+  expect_file "$n" result new
+  end_case "$n"
+}
+
+# F2N control: a file the command created, renamed and read binds nothing, so the next run skips.
+case_f2n_control_created_renamed_then_read() {
+  local n=f2n-control-created-renamed-then-read
+  new_case "$n"
+  reset_env "$n"
+  local cmd='printf "x\n" > tmp; mv tmp out; cat out > result'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  run_once "$n" 2 "$cmd"
+  skipped "$n" 2
+  end_case "$n"
+}
+
+# F2N control: a file renamed aside and back, then read, binds nothing extra, so the next run skips.
+case_f2n_control_renamed_aside_and_back() {
+  local n=f2n-control-renamed-aside-and-back
+  new_case "$n"
+  reset_env "$n"
+  printf 'old\n' > "$T/$n/work/config"
+  local cmd='mv config config.tmp; mv config.tmp config; cat config > result'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  expect_file "$n" result old
+  run_once "$n" 2 "$cmd"
+  skipped "$n" 2
+  end_case "$n"
+}
+
 # F3 defect: a zero-length file is read and then appended to. Reading it gives no content request.
 case_f3_empty_read_then_append() {
   local n=f3-empty-read-then-append
@@ -435,6 +499,10 @@ case_item1_plain_directory_unchanged_skips() {
 
 case_f2_replaced_then_read_old_descriptor
 case_f2_control_open_read
+case_f2n_renamed_aside_then_read
+case_f2n_folder_renamed_then_read
+case_f2n_control_created_renamed_then_read
+case_f2n_control_renamed_aside_and_back
 case_f3_empty_read_then_append
 case_f3_control_read_only
 case_e1_event_payload_read
