@@ -1,0 +1,197 @@
+name: Probe Windows SMB sessions
+on:
+  push:
+    branches: [probe/s3-win-smb]
+
+jobs:
+  reproduce:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        recipe: [unit, back-to-back, held-handle, killed-stoop]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build launcher and ignored unit test
+        shell: pwsh
+        run: |
+          cargo build --locked --bin stoop
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb --no-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Measure SMB launch recipe
+        shell: pwsh
+        env:
+          RECIPE: ${{ matrix.recipe }}
+          STOOP_DEBUG: '1'
+          STOOP_SMB_TRACE: '1'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $binary = Join-Path $env:GITHUB_WORKSPACE 'target\debug\stoop.exe'
+          $base = Join-Path $env:RUNNER_TEMP ('smb-probe-' + [guid]::NewGuid().ToString('N'))
+          $checkout = Join-Path $base 'checkout'
+          $store = Join-Path $base 'store'
+          $marker = Join-Path $base '.checkout.stoop-overlay-marker'
+          New-Item -ItemType Directory -Path $checkout -Force | Out-Null
+          [IO.File]::WriteAllText((Join-Path $checkout 'source.txt'), 'source')
+          $script:seq = 0
+          function Start-Launch([string] $command, [string] $signal = '', [string] $release = '') {
+            $script:seq++
+            $start = [Diagnostics.ProcessStartInfo]::new()
+            $start.FileName = $binary
+            $start.WorkingDirectory = $checkout
+            $start.UseShellExecute = $false
+            $start.RedirectStandardOutput = $true
+            $start.RedirectStandardError = $true
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+            foreach ($arg in @('run', '--observer', 'overlay', '--root', $checkout, '--store', $store,
+                '--key', "probe-$($script:seq)", '--allow-network', '--', (Join-Path $PSHOME 'pwsh.exe'),
+                '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)) {
+              $start.ArgumentList.Add($arg)
+            }
+            $start.Environment['STOOP_SHIMS'] = 'off'
+            $start.Environment['STOOP_REPORT'] = 'off'
+            $start.Environment['STOOP_DEBUG'] = '1'
+            $start.Environment['STOOP_SMB_TRACE'] = '1'
+            $start.Environment['PROBE_SIGNAL'] = $signal
+            $start.Environment['PROBE_RELEASE'] = $release
+            $p = [Diagnostics.Process]::Start($start)
+            return @{ Process = $p; Out = $p.StandardOutput.ReadToEndAsync(); Err = $p.StandardError.ReadToEndAsync() }
+          }
+          function Finish-Launch($run) {
+            if (-not $run.Process.WaitForExit(30000)) {
+              $run.Process.Kill()
+              throw "stoop process $($run.Process.Id) timed out"
+            }
+            $out = $run.Out.GetAwaiter().GetResult()
+            $err = $run.Err.GetAwaiter().GetResult()
+            $mapped = [regex]::Match($err, 'mapped ([A-Z]:)')
+            $cwd = [regex]::Match($out, '(?m)^PROBE_COMMAND_MAPPED=([A-Z]:)\\')
+            $ok = $run.Process.ExitCode -eq 0 -and $mapped.Success -and $cwd.Success -and $mapped.Groups[1].Value -eq $cwd.Groups[1].Value -and $err -match 'stoop: recorded'
+            $code = [regex]::Match($err, 'os error (\d+)')
+            return @{ Ok = $ok; Exit = $run.Process.ExitCode; Out = $out; Err = $err; Code = $(if ($code.Success) { $code.Groups[1].Value } else { 'none' }) }
+          }
+          $short = '[IO.File]::ReadAllText("source.txt") | Out-Null; Write-Output ("PROBE_COMMAND_MAPPED=" + (Get-Location).Path)'
+          $gated = @'
+          [IO.File]::ReadAllText("source.txt") | Out-Null
+          Write-Output ("PROBE_COMMAND_MAPPED=" + (Get-Location).Path)
+          [IO.File]::WriteAllText($env:PROBE_SIGNAL, [IO.Path]::GetFullPath('source.txt'))
+          $deadline = [DateTime]::UtcNow.AddSeconds(25)
+          while (-not (Test-Path -LiteralPath $env:PROBE_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 20 }
+          if (-not (Test-Path -LiteralPath $env:PROBE_RELEASE)) { exit 3 }
+          '@
+          function Wait-Condition([scriptblock] $condition, [int] $seconds, [string] $label) {
+            $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              if (& $condition) { return }
+              Start-Sleep -Milliseconds 50
+            }
+            throw "Timeout waiting for $label"
+          }
+          function Show-Trace([string] $text) {
+            $text -split "`n" | Where-Object { $_ -match 'SMB .*command=Some\((2|4|5|6)\)|SMB .* closed|windows overlay: (listening|mapped |watchdog|waiting)' } | ForEach-Object { Write-Host "TRACE $_" }
+          }
+          function Show-State([string] $label) {
+            Write-Host "STATE $label utc=$([DateTime]::UtcNow.ToString('o'))"
+            try { Get-SmbConnection -ErrorAction Stop | Format-List * | Out-String -Width 4096 | Write-Host } catch { Write-Host "Get-SmbConnection: $_" }
+            $net = & net.exe use 2>&1 | Out-String
+            Write-Host "net use: $net"
+          }
+          $passes = 0; $failures = 0; $invalid = 0
+          for ($round = 1; $round -le 20; $round++) {
+            Write-Host "ROUND recipe=$env:RECIPE round=$round"
+            $holder = $null
+            $seedOk = $true
+            if ($env:RECIPE -eq 'unit') {
+              $unit = & cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture 2>&1 | Out-String -Width 4096
+              $seedOk = $LASTEXITCODE -eq 0
+              if ($round -eq 1 -or -not $seedOk) { Write-Host "UNIT $unit" }
+            } elseif ($env:RECIPE -eq 'back-to-back') {
+              $seed = Finish-Launch (Start-Launch $short)
+              $seedOk = $seed.Ok
+              if ($round -eq 1 -or -not $seedOk) { Show-Trace $seed.Err; Write-Host "SEED exit=$($seed.Exit) code=$($seed.Code) out=$($seed.Out) err=$($seed.Err)" }
+            } else {
+              $signal = Join-Path $base "signal-$round"
+              $release = Join-Path $base "release-$round"
+              $seed = Start-Launch $gated $signal $release
+              Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'seed command signal'
+              if ($seed.Process.HasExited) {
+                $seedResult = Finish-Launch $seed
+                $seedOk = $false
+                Write-Host "SEED_FAILED exit=$($seedResult.Exit) code=$($seedResult.Code) out=$($seedResult.Out) err=$($seedResult.Err)"
+              } elseif ($env:RECIPE -eq 'held-handle') {
+                $mappedFile = [IO.File]::ReadAllText($signal)
+                $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                [IO.File]::WriteAllText($release, 'exit')
+                $seedResult = Finish-Launch $seed
+                $seedOk = $seedResult.Ok
+                if ($round -eq 1 -or -not $seedOk) { Show-Trace $seedResult.Err; Write-Host "SEED exit=$($seedResult.Exit) code=$($seedResult.Code) out=$($seedResult.Out) err=$($seedResult.Err)" }
+              } else {
+                $seed.Process.Kill()
+                $null = $seed.Process.WaitForExit(30000)
+                Wait-Condition { -not (Test-Path -LiteralPath $marker) } 30 'watchdog recovery marker removal'
+                $seedResult = Finish-Launch $seed
+                if ($round -eq 1) { Show-Trace $seedResult.Err; Write-Host "KILLED_SEED out=$($seedResult.Out) err=$($seedResult.Err)" }
+              }
+            }
+            if (-not $seedOk) {
+              $invalid++
+              Write-Host "ROUND_INVALID recipe=$env:RECIPE round=$round reason=seed"
+              if ($holder) { $holder.Dispose() }
+              & net.exe use '\\127.0.0.1\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
+              continue
+            }
+            $started = [DateTime]::UtcNow
+            $result = Finish-Launch (Start-Launch $short)
+            if ($round -eq 1 -or -not $result.Ok) { Show-Trace $result.Err }
+            if ($result.Ok) {
+              $passes++
+              Write-Host "ROUND_PASS recipe=$env:RECIPE round=$round"
+            } else {
+              $failures++
+              Write-Host "ROUND_FAIL recipe=$env:RECIPE round=$round code=$($result.Code) exit=$($result.Exit) out=$($result.Out) err=$($result.Err)"
+              Show-State "initial-failure recipe=$env:RECIPE round=$round"
+              $recovered = $false
+              for ($attempt = 1; $attempt -le 6; $attempt++) {
+                Start-Sleep -Seconds 5
+                Show-State "before-retry recipe=$env:RECIPE round=$round attempt=$attempt"
+                $retry = Finish-Launch (Start-Launch $short)
+                $elapsed = [math]::Round(([DateTime]::UtcNow - $started).TotalSeconds, 3)
+                Write-Host "DURATION recipe=$env:RECIPE round=$round attempt=$attempt elapsed=$elapsed ok=$($retry.Ok) code=$($retry.Code)"
+                if ($retry.Ok) { $recovered = $true; break }
+              }
+              if (-not $recovered) { Write-Host "DURATION_CAPPED recipe=$env:RECIPE round=$round" }
+            }
+            if ($holder) { $holder.Dispose() }
+            if (-not $result.Ok) {
+              & net.exe use '\\127.0.0.1\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
+            }
+          }
+          Write-Host "SUMMARY recipe=$env:RECIPE passes=$passes failures=$failures invalid=$invalid total=20"
+      - name: Report Windows SMB client diagnostics
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($name in @(
+              'Microsoft-Windows-SMBClient/Connectivity',
+              'Microsoft-Windows-SMBClient/Operational',
+              'Microsoft-Windows-SMBClient/Security')) {
+            Write-Host "SMB event log: $name"
+            try {
+              Get-WinEvent -LogName $name -MaxEvents 50 -ErrorAction Stop |
+                Format-List TimeCreated,Id,LevelDisplayName,Message | Out-String -Width 4096 | Write-Host
+            } catch {
+              Write-Host "Cannot read ${name}: $_"
+            }
+          }
+          foreach ($command in @('Get-SmbConnection', 'Get-SmbClientConfiguration', 'Get-SmbClientNetworkInterface')) {
+            Write-Host "SMB client: $command"
+            try {
+              & $command -ErrorAction Stop | Format-List * | Out-String -Width 4096 | Write-Host
+            } catch {
+              Write-Host "Cannot run ${command}: $_"
+            }
+          }
