@@ -5,15 +5,10 @@
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
+use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
 use std::time::{SystemTime, UNIX_EPOCH};
-
-pub const RACY_WINDOW_NS: i128 = 2_000_000_000;
 pub const READ_HASH_BUDGET: u64 = 1 << 30;
 pub const MAX_LISTED_NAMES: usize = 1 << 20;
 pub type Names = BTreeSet<Box<[u8]>>;
@@ -26,28 +21,6 @@ pub struct FileStat {
     pub mtime_ns: i128,
     pub ctime_ns: i128,
     pub mode: u32,
-}
-
-/// Descriptor metadata from the same read that produced a prior's content digest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BoundRead {
-    pub before: FileStat,
-    pub after: FileStat,
-    pub bytes: u64,
-}
-
-pub fn matches_prior(seen: &Seen, bound: &BoundRead, digest: &str) -> bool {
-    let Seen::File(first, read_hash) = seen else {
-        return false;
-    };
-    bound.before == *first
-        && bound.after == *first
-        && bound.bytes == first.size
-        && match read_hash {
-            ReadHash::NotNeeded => true,
-            ReadHash::Hashed(read_digest) => read_digest == digest,
-            ReadHash::StatOnly => false,
-        }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,15 +42,11 @@ pub struct LinkSeen {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReadHash {
     NotNeeded,
-    Hashed(String),
-    /// The bounded read or either identity check failed; compare stat only.
-    StatOnly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
     Absent,
-    Unreadable,
     Special,
     File(FileStat, ReadHash),
     Dir(DirSeen),
@@ -128,7 +97,6 @@ pub enum Post {
     Special,
     File {
         stat: FileStat,
-        hash: String,
     },
     /// The file can be stated, but its contents cannot be read.
     FileStat(FileStat),
@@ -150,25 +118,12 @@ pub enum Skip {
     OwnAccess,
 }
 
-#[derive(Default)]
-pub struct ReadBudget {
-    pub hashed: u64,
-    pub logged: u32,
-}
-
-pub fn now_ns() -> i128 {
-    system_ns(SystemTime::now())
-}
-
+#[cfg(not(unix))]
 fn system_ns(time: SystemTime) -> i128 {
     match time.duration_since(UNIX_EPOCH) {
         Ok(elapsed) => elapsed.as_nanos() as i128,
         Err(before) => -(before.duration().as_nanos() as i128),
     }
-}
-
-pub fn racy(mtime_ns: i128, ctime_ns: i128, now_ns: i128) -> bool {
-    mtime_ns.max(ctime_ns) >= now_ns - RACY_WINDOW_NS
 }
 
 #[cfg(unix)]
@@ -228,68 +183,6 @@ pub fn read_names_capped(dir: &Path, cap: usize) -> Option<Names> {
     )
 }
 
-/// Snapshot a directory without advancing its access time. Any failure falls back to stat-only.
-#[cfg(target_os = "linux")]
-pub fn read_names_quiet(dir: &Path, expected: &DirSeen, cap: usize) -> Option<Names> {
-    use std::ffi::CStr;
-    use std::os::fd::{FromRawFd, IntoRawFd};
-
-    let mut options = fs::OpenOptions::new();
-    options.read(true).custom_flags(
-        libc::O_DIRECTORY | libc::O_NOATIME | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-    );
-    let file = options.open(dir).ok()?;
-    if !file
-        .metadata()
-        .is_ok_and(|metadata| metadata.is_dir() && dir_stat(&metadata) == *expected)
-    {
-        return None;
-    }
-    let fd = file.into_raw_fd();
-    let stream = unsafe { libc::fdopendir(fd) };
-    if stream.is_null() {
-        unsafe { libc::close(fd) };
-        return None;
-    }
-    struct Stream(*mut libc::DIR);
-    impl Drop for Stream {
-        fn drop(&mut self) {
-            unsafe { libc::closedir(self.0) };
-        }
-    }
-    let stream = Stream(stream);
-    let mut names = Names::new();
-    let mut count = 0;
-    loop {
-        unsafe { *libc::__errno_location() = 0 };
-        let entry = unsafe { libc::readdir(stream.0) };
-        if entry.is_null() {
-            if unsafe { *libc::__errno_location() } != 0 {
-                return None;
-            }
-            break;
-        }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-        if name == b"." || name == b".." {
-            continue;
-        }
-        if count == cap {
-            return None;
-        }
-        count += 1;
-        names.insert(name.into());
-    }
-    let borrowed =
-        std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_fd(libc::dirfd(stream.0)) });
-    if !borrowed
-        .metadata()
-        .is_ok_and(|metadata| metadata.is_dir() && dir_stat(&metadata) == *expected)
-    {
-        return None;
-    }
-    Some(names)
-}
-
 fn take_names<I>(entries: I, cap: usize) -> Option<Names>
 where
     I: IntoIterator<Item = io::Result<OsString>>,
@@ -303,91 +196,6 @@ where
         names.insert(name.as_encoded_bytes().into());
     }
     Some(names)
-}
-
-pub fn observe(path: &Path) -> Seen {
-    match fs::symlink_metadata(path) {
-        Err(error) if crate::oid_attrs::is_absent(&error) => Seen::Absent,
-        Err(_) => Seen::Unreadable,
-        Ok(metadata) if metadata.file_type().is_symlink() => match fs::read_link(path) {
-            Ok(target) => Seen::Symlink(link_stat(&metadata, target.into_os_string())),
-            Err(_) => Seen::Unreadable,
-        },
-        Ok(metadata) if metadata.is_file() => Seen::File(file_stat(&metadata), ReadHash::NotNeeded),
-        Ok(metadata) if metadata.is_dir() => Seen::Dir(dir_stat(&metadata)),
-        Ok(_) => Seen::Special,
-    }
-}
-
-/// Hash only an opened regular file whose descriptor retains the first stat throughout the read.
-pub fn hash_bound(path: &Path, expected: &FileStat, budget: &mut ReadBudget) -> ReadHash {
-    if budget.hashed > READ_HASH_BUDGET {
-        return ReadHash::StatOnly;
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(target_os = "linux")]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOATIME);
-    #[cfg(all(unix, not(target_os = "linux")))]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
-    #[cfg(windows)]
-    options.custom_flags(0x0020_0000);
-    let Ok(file) = options.open(path) else {
-        return ReadHash::StatOnly;
-    };
-    hash_opened(&file, &file, expected, budget)
-}
-
-fn hash_opened<R: Read>(
-    file: &fs::File,
-    mut reader: R,
-    expected: &FileStat,
-    budget: &mut ReadBudget,
-) -> ReadHash {
-    let Ok(before) = file.metadata() else {
-        return ReadHash::StatOnly;
-    };
-    if !before.is_file() || file_stat(&before) != *expected {
-        return ReadHash::StatOnly;
-    }
-    let remaining = READ_HASH_BUDGET.saturating_sub(budget.hashed);
-    let mut consumed = 0_u64;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let limit = (remaining + 1 - consumed).min(buffer.len() as u64) as usize;
-        let n = match reader.read(&mut buffer[..limit]) {
-            Ok(n) => n,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return ReadHash::StatOnly,
-        };
-        if n == 0 {
-            break;
-        }
-        consumed += n as u64;
-        budget.hashed = budget.hashed.saturating_add(n as u64);
-        if consumed > remaining {
-            return ReadHash::StatOnly;
-        }
-        hasher.update(&buffer[..n]);
-    }
-    let Ok(after) = file.metadata() else {
-        return ReadHash::StatOnly;
-    };
-    if !after.is_file() || file_stat(&after) != *expected || consumed != expected.size {
-        return ReadHash::StatOnly;
-    }
-    ReadHash::Hashed(hasher.finalize().to_hex().to_string())
-}
-
-pub fn hash_racy_at_read(seen: &mut Seen, path: &Path, now: i128, budget: &mut ReadBudget) -> bool {
-    if let Seen::File(stat, hash) = seen {
-        if *hash == ReadHash::NotNeeded && racy(stat.mtime_ns, stat.ctime_ns, now) {
-            *hash = hash_bound(path, stat, budget);
-            return matches!(hash, ReadHash::Hashed(_));
-        }
-    }
-    false
 }
 
 fn seen_inode(seen: &Seen) -> Option<(u64, u64)> {
@@ -458,10 +266,7 @@ pub fn skip(
     {
         return Some(Skip::OwnInode);
     }
-    if footprint.access_changed
-        && matches!(post, Post::Unreadable)
-        && !matches!(observation.seen, Seen::Unreadable)
-    {
+    if footprint.access_changed && matches!(post, Post::Unreadable) {
         return Some(Skip::OwnAccess);
     }
     None
@@ -471,21 +276,9 @@ pub fn skip(
 pub fn matches(observation: &Observation, post: &Post, listing: Option<&ListSeen>) -> bool {
     match (&observation.seen, post) {
         (Seen::Absent, Post::Absent) => !observation.appeared,
-        (Seen::Unreadable, Post::Unreadable) | (Seen::Special, Post::Special) => true,
+        (Seen::Special, Post::Special) => true,
         (Seen::File(first, _), Post::FileStat(last)) => first == last,
-        (
-            Seen::File(first, hash),
-            Post::File {
-                stat,
-                hash: final_hash,
-            },
-        ) => {
-            first == stat
-                && match hash {
-                    ReadHash::Hashed(first_hash) => first_hash == final_hash,
-                    ReadHash::NotNeeded | ReadHash::StatOnly => true,
-                }
-        }
+        (Seen::File(first, _), Post::File { stat }) => first == stat,
         (Seen::Dir(_), Post::Dir { stat, names }) => match listing {
             None => true,
             Some(first) => {
@@ -543,112 +336,30 @@ mod tests {
     }
 
     #[test]
-    fn racy_includes_the_boundary_and_the_future() {
-        let edge = NOW - RACY_WINDOW_NS;
-        assert!(racy(edge, 0, NOW));
-        assert!(racy(0, edge, NOW));
-        assert!(!racy(edge - 1, edge - 1, NOW));
-        assert!(racy(NOW + 1, 0, NOW));
-        assert!(racy(0, NOW + 1, NOW));
-    }
-
-    #[test]
-    fn file_comparison_checks_every_field_and_the_read_hash() {
+    fn file_comparison_checks_every_field() {
         let base = stat();
-        for read_hash in [
-            ReadHash::NotNeeded,
-            ReadHash::StatOnly,
-            ReadHash::Hashed("hash".into()),
+        let first = observation(Seen::File(base, ReadHash::NotNeeded));
+        let post = |stat| Post::File { stat };
+        assert!(matches(&first, &post(base), None));
+        for changed in [
+            FileStat { dev: 9, ..base },
+            FileStat { ino: 9, ..base },
+            FileStat { size: 9, ..base },
+            FileStat {
+                mtime_ns: NOW + 1,
+                ..base
+            },
+            FileStat {
+                ctime_ns: NOW + 1,
+                ..base
+            },
+            FileStat {
+                mode: 0o755,
+                ..base
+            },
         ] {
-            let first = observation(Seen::File(base, read_hash));
-            let post = |stat| Post::File {
-                stat,
-                hash: "hash".into(),
-            };
-            assert!(matches(&first, &post(base), None));
-            for changed in [
-                FileStat { dev: 9, ..base },
-                FileStat { ino: 9, ..base },
-                FileStat { size: 9, ..base },
-                FileStat {
-                    mtime_ns: NOW + 1,
-                    ..base
-                },
-                FileStat {
-                    ctime_ns: NOW + 1,
-                    ..base
-                },
-                FileStat {
-                    mode: 0o755,
-                    ..base
-                },
-            ] {
-                assert!(!matches(&first, &post(changed), None), "{changed:?}");
-            }
+            assert!(!matches(&first, &post(changed), None), "{changed:?}");
         }
-        let first = observation(Seen::File(base, ReadHash::Hashed("first".into())));
-        assert!(!matches(
-            &first,
-            &Post::File {
-                stat: base,
-                hash: "other".into()
-            },
-            None
-        ));
-    }
-
-    #[test]
-    fn bound_prior_requires_stable_stats_length_and_the_racy_read_digest() {
-        let first = stat();
-        let bound = BoundRead {
-            before: first,
-            after: first,
-            bytes: first.size,
-        };
-        assert!(matches_prior(
-            &Seen::File(first, ReadHash::NotNeeded),
-            &bound,
-            "new"
-        ));
-        assert!(matches_prior(
-            &Seen::File(first, ReadHash::Hashed("same".into())),
-            &bound,
-            "same"
-        ));
-        assert!(!matches_prior(
-            &Seen::File(first, ReadHash::Hashed("old".into())),
-            &bound,
-            "new"
-        ));
-        assert!(!matches_prior(
-            &Seen::File(first, ReadHash::StatOnly),
-            &bound,
-            "new"
-        ));
-        assert!(!matches_prior(
-            &Seen::File(first, ReadHash::NotNeeded),
-            &BoundRead { bytes: 2, ..bound },
-            "new"
-        ));
-        assert!(!matches_prior(
-            &Seen::File(first, ReadHash::NotNeeded),
-            &BoundRead {
-                after: FileStat {
-                    ctime_ns: NOW + 1,
-                    ..first
-                },
-                ..bound
-            },
-            "new"
-        ));
-        assert!(!matches_prior(
-            &Seen::File(first, ReadHash::NotNeeded),
-            &BoundRead {
-                before: FileStat { ino: 99, ..first },
-                ..bound
-            },
-            "new"
-        ));
     }
 
     #[test]
@@ -658,11 +369,6 @@ mod tests {
         absent.appeared = true;
         assert!(!matches(&absent, &Post::Absent, None));
         assert!(!matches(&absent, &Post::Unreadable, None));
-        assert!(matches(
-            &observation(Seen::Unreadable),
-            &Post::Unreadable,
-            None
-        ));
         assert!(matches(&observation(Seen::Special), &Post::Special, None));
         let link = LinkSeen {
             dev: 1,
@@ -724,10 +430,7 @@ mod tests {
     #[test]
     fn each_skip_reason_has_a_distinct_control() {
         let first = observation(Seen::File(stat(), ReadHash::NotNeeded));
-        let post = Post::File {
-            stat: stat(),
-            hash: "h".into(),
-        };
+        let post = Post::File { stat: stat() };
         let path = Path::new("/root/d/f");
         let mut footprint = Footprint::default();
         assert_eq!(
@@ -783,7 +486,6 @@ mod tests {
                 ino: 10,
                 ..stat()
             },
-            hash: "h".into(),
         };
         footprint.inodes.insert((9, 10));
         assert_eq!(
@@ -828,28 +530,15 @@ mod tests {
     }
 
     #[test]
-    fn access_change_leaves_readable_and_already_unreadable_looks_to_the_comparison() {
+    fn access_change_leaves_readable_looks_to_the_comparison() {
         let path = Path::new("/root/d/f");
         let footprint = Footprint {
             access_changed: true,
             ..Footprint::default()
         };
-        let file = Post::File {
-            stat: stat(),
-            hash: "h".into(),
-        };
+        let file = Post::File { stat: stat() };
         let first = observation(Seen::File(stat(), ReadHash::NotNeeded));
         assert_eq!(skip(&footprint, Some(&first), path, false, &file), None);
-        assert_eq!(
-            skip(
-                &footprint,
-                Some(&observation(Seen::Unreadable)),
-                path,
-                false,
-                &Post::Unreadable
-            ),
-            None
-        );
         let quiet = Footprint::default();
         assert_eq!(
             skip(&quiet, Some(&first), path, false, &Post::Unreadable),
@@ -900,10 +589,7 @@ mod tests {
         assert!(link_route_unknown(&both));
         let path = Path::new("/root/d/f");
         let first = observation(Seen::File(stat(), ReadHash::NotNeeded));
-        let post = Post::File {
-            stat: stat(),
-            hash: "h".into(),
-        };
+        let post = Post::File { stat: stat() };
         assert_eq!(skip(&link, Some(&first), path, false, &post), None);
         assert_eq!(skip(&swap, Some(&first), path, false, &post), None);
         assert_eq!(
@@ -926,41 +612,5 @@ mod tests {
             .into_iter()
             .map(|value| Ok(OsString::from(value)));
         assert_eq!(take_names(entries, 2), Some(names(&["a", "b"])));
-    }
-
-    #[test]
-    fn bounded_hash_falls_back_on_overflow_and_stat_mismatch() {
-        let dir = std::env::temp_dir().join(format!("stoop-core3a-hash-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("file");
-        fs::write(&path, b"bytes").unwrap();
-        let expected = file_stat(&fs::metadata(&path).unwrap());
-        let mut budget = ReadBudget {
-            hashed: READ_HASH_BUDGET - 2,
-            logged: 0,
-        };
-        assert_eq!(
-            hash_bound(&path, &expected, &mut budget),
-            ReadHash::StatOnly
-        );
-        assert_eq!(budget.hashed, READ_HASH_BUDGET + 1);
-        let mut budget = ReadBudget::default();
-        assert_eq!(
-            hash_bound(
-                &path,
-                &FileStat {
-                    size: expected.size + 1,
-                    ..expected
-                },
-                &mut budget
-            ),
-            ReadHash::StatOnly
-        );
-        assert_eq!(budget.hashed, 0);
-        assert_eq!(
-            hash_bound(&path, &expected, &mut budget),
-            ReadHash::Hashed(blake3::hash(b"bytes").to_hex().to_string())
-        );
-        fs::remove_dir_all(dir).unwrap();
     }
 }
