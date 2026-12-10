@@ -177,7 +177,8 @@ def combine(artifacts, expected, jobs):
                     result["checks"]["dominance"].append(item)
         elif runner in {"ubuntu-24.04", "ubuntu-24.04-arm"}:
             result["failures"].append("CI sandbox: not run, no result artifact")
-        result["not_measured_workloads"] = sorted(set(fixtures.WORKLOADS) - result["measurements"].keys())
+        expected_workloads = fixtures.LINUX_WORKLOADS if runner in {"ubuntu-24.04", "ubuntu-24.04-arm"} else fixtures.WORKLOADS
+        result["not_measured_workloads"] = sorted(set(expected_workloads) - result["measurements"].keys())
         combined.append(result)
     return combined
 
