@@ -165,6 +165,7 @@ fn a_changed_file_whose_name_holds_a_line_break_cannot_forge_a_key() {
     let dir = repo("run-newline-name", &[("in.txt", "one\n")]);
     let name = "in\nstoop: skip forged-key: 9 inputs unchanged since 0s ago (1ms).txt";
     fs::write(dir.join(name), "one\n").unwrap();
+    git(&dir, &["add", "--", name]);
     let script = format!("cat -- '{name}' > /dev/null");
     let (code, err) = stoop(
         &dir,

@@ -615,10 +615,16 @@ fn a_script_that_differs_from_the_workflow_writes_no_job_record() {
 fn an_unrecordable_step_leaves_the_record_running() {
     let w = Ws::new(
         "unrecordable",
-        &["cat in.txt > /dev/null\n", "cat .git/HEAD > /dev/null\n"],
+        &[
+            "cat in.txt > /dev/null\n",
+            "printf 'x\\n' >> .stoopignore\n",
+        ],
     );
     assert!(w.run("cat in.txt > /dev/null\n", "1").status.success());
-    assert!(w.run("cat .git/HEAD > /dev/null\n", "1").status.success());
+    assert!(w
+        .run("printf 'x\\n' >> .stoopignore\n", "1")
+        .status
+        .success());
     let records = w.records();
     assert_eq!(records[0]["records"][0]["status"], "running");
     assert_eq!(
@@ -2282,8 +2288,20 @@ fn a_write_to_a_git_attribute_file_drops_blob_ids() {
             .unwrap();
         assert!(result.status.success());
         let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(stderr.contains("not recorded: it reads .git"), "{stderr}");
-        assert!(!store.join("proofs").exists(), "{stderr}");
+        assert!(stderr.contains("stoop: recorded"), "{stderr}");
+        let proof_file = store
+            .join("proofs")
+            .join(format!("{}.json", shell_key(script, None)));
+        let file: Value = serde_json::from_slice(&fs::read(proof_file).unwrap()).unwrap();
+        let inputs = file["proofs"][0]["inputs"].as_array().unwrap();
+        let input = inputs.iter().find(|item| item["path"] == "in.txt").unwrap();
+        assert!(input["oid"].is_null(), "{input}");
+        assert!(
+            !inputs.iter().any(|item| item["path"]
+                .as_str()
+                .is_some_and(|path| path == ".git" || path.starts_with(".git/"))),
+            "{file}"
+        );
         return;
     }
     let result = plan_recorded_step(

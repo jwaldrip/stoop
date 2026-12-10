@@ -1188,13 +1188,10 @@ fn writes_git_does_not_read_keep_every_blob_id() {
         "cat in.txt >/dev/null && printf x > '{}' && mkdir -p \"$HOME/.cache/tool\" && printf x > \"$HOME/.cache/tool/x\" && printf x > \"$HOME/.profile\" && printf x > \"$XDG_CONFIG_HOME/tool.conf\" && printf x > \"$XDG_CONFIG_HOME/git/ignore\" && printf x > .git/objects/stoop-object && printf x > .git/stoop-note && mkdir -p sibling && printf x > sibling/out",
         outside.join("file").display()
     );
+    let p = recorded(&w, &script);
     if support::observer() == support::Observer::Overlay {
-        let (status, stderr) = w.sh(&script);
-        assert_eq!(status, 0, "{stderr}");
-        assert!(stderr.contains("not recorded: it reads .git"), "{stderr}");
-        assert!(!w.store().join("proofs/t.json").exists());
+        assert_unknown_oid_basis(entry(&p, "inputs", "in.txt"));
     } else {
-        let p = recorded(&w, &script);
         assert_blob_oid(&p, "inputs", "in.txt", &oid);
     }
     fs::remove_dir_all(&outside).unwrap();
@@ -1265,68 +1262,31 @@ fn changes_to_git_sources_drop_every_blob_id_in_the_run() {
                     .unwrap();
             }
         };
-        let dot_git = matches!(
-            *name,
-            "repo-info-attributes-created"
-                | "repo-info-attributes-renamed"
-                | "repo-config-appended"
-                | "repo-index-written"
-                | "repo-commondir-created"
-                | "repo-config-worktree-created"
-        );
-        let changed_oid = if support::observer() == support::Observer::Overlay && dot_git {
-            let changed = std::panic::catch_unwind(|| {
-                let (w, oid) = committed_input(name);
-                seed(&w, entries);
-                prepare(&w);
-                w.syscall_probe();
-                let (status, stderr) = w.sh(&changed_script);
-                assert_eq!(status, 0, "{name}: {stderr}");
-                assert!(
-                    stderr.contains("not recorded: it reads .git"),
-                    "{name}: {stderr}"
-                );
-                assert!(
-                    !w.store().join("proofs/t.json").exists(),
-                    "{name}: {stderr}"
-                );
-                w.clean();
-                oid
-            });
-            match changed {
-                Ok(oid) => Some(oid),
-                Err(_) => {
-                    failures.push(format!("{name}: expected .git refusal"));
-                    None
-                }
-            }
-        } else {
-            let changed =
-                std::panic::catch_unwind(|| seeded_run(name, entries, prepare, &changed_script));
-            match changed {
-                Ok((proof, oid)) => {
-                    let expected_keep = support::observer() == support::Observer::Overlay
-                        && matches!(
-                            *name,
-                            "home-symlink-to-config" | "repo-directory-with-attributes-renamed"
-                        );
-                    let check = std::panic::catch_unwind(|| {
-                        if expected_keep {
-                            // Neither the unused alias nor the untracked directory changes a Git input.
-                            assert_blob_oid(&proof, "inputs", "in.txt", &oid);
-                        } else {
-                            assert_unknown_oid_basis(entry(&proof, "inputs", "in.txt"));
-                        }
-                    });
-                    if check.is_err() {
-                        failures.push(format!("{name}: changed input OID mismatch"));
+        let changed =
+            std::panic::catch_unwind(|| seeded_run(name, entries, prepare, &changed_script));
+        let changed_oid = match changed {
+            Ok((proof, oid)) => {
+                let expected_keep = support::observer() == support::Observer::Overlay
+                    && matches!(
+                        *name,
+                        "home-symlink-to-config" | "repo-directory-with-attributes-renamed"
+                    );
+                let check = std::panic::catch_unwind(|| {
+                    if expected_keep {
+                        // Neither the unused alias nor the untracked directory changes a Git input.
+                        assert_blob_oid(&proof, "inputs", "in.txt", &oid);
+                    } else {
+                        assert_unknown_oid_basis(entry(&proof, "inputs", "in.txt"));
                     }
-                    Some(oid)
+                });
+                if check.is_err() {
+                    failures.push(format!("{name}: changed input OID mismatch"));
                 }
-                Err(_) => {
-                    failures.push(format!("{name}: changed run failed"));
-                    None
-                }
+                Some(oid)
+            }
+            Err(_) => {
+                failures.push(format!("{name}: changed run failed"));
+                None
             }
         };
         match std::panic::catch_unwind(|| {
@@ -1370,17 +1330,23 @@ fn changes_to_git_sources_drop_every_blob_id_in_the_run() {
     }
 }
 
-/// A symbolic link made into the git directory is a read of `.git` through another name. The run
-/// is refused as not recorded, so no proof can skip it and no blob id is claimed.
+/// A link into `.git` does not prevent recording, but writing Git's attributes drops blob ids.
 #[test]
-fn a_symlink_into_git_is_not_recorded() {
+fn a_symlink_into_git_is_recorded_without_git_inputs() {
     let (w, _oid) = committed_input("oid-symlink-into-git");
     seed(&w, &[]);
-    let (code, err) = w.sh(
+    let p = recorded(
+        &w,
         "cat in.txt >/dev/null && ln -s \"$PWD/.git/info\" \"$HOME/link\" && printf '# x\\n' >> \"$HOME/link/attributes\"",
     );
-    assert_eq!(code, 0, "{err}");
-    assert!(err.contains("not recorded: it reads .git"), "{err}");
+    assert!(
+        !pairs(&p, "inputs")
+            .iter()
+            .any(|(path, _)| path == ".git" || path.starts_with(".git/")),
+        "{p}"
+    );
+    #[cfg(target_os = "linux")]
+    assert_unknown_oid_basis(entry(&p, "inputs", "in.txt"));
     w.clean();
 }
 
@@ -1586,6 +1552,7 @@ fn sha256_repository_never_records_sha1_input_or_prior_oids() {
     let w = Ws::new("oid-sha256");
     w.git(&["init", "-q", "--object-format=sha256"]);
     w.write("prior.txt", "before\n");
+    w.track(&["in.txt", "prior.txt"]);
     let p = recorded(&w, "cat in.txt >/dev/null; printf after > prior.txt");
     assert_unknown_oid_basis(entry(&p, "inputs", "in.txt"));
     assert_unknown_oid_basis(entry(&p, "priors", "prior.txt"));
@@ -3320,10 +3287,34 @@ fn direct_nonread_observations_keep_call_time_target() {
             "python3 -c 'import os; open(\"dl/../dl/a.txt\").read(); {action}' && ln -sfn d2 dl"
         );
         let p = recorded(&w, &command);
-        assert!(
-            pairs(&p, "inputs").iter().any(|(key, _)| key == "d1/sub"),
-            "{op}: {p}",
-        );
+        if support::observer() == support::Observer::Overlay {
+            if op == "chmod" {
+                for field in ["outputs", "priors"] {
+                    assert!(
+                        pairs(&p, field).contains(&("d1/sub".into(), "d".into())),
+                        "{op}: {field}: {p}"
+                    );
+                }
+            } else {
+                assert!(
+                    pairs(&p, "inputs").iter().any(|(key, _)| key == "d1/sub"),
+                    "{op}: {p}"
+                );
+            }
+            for field in ["inputs", "outputs", "priors"] {
+                assert!(
+                    !pairs(&p, field)
+                        .iter()
+                        .any(|(key, _)| key == "d2/sub" || key.starts_with("d2/sub/")),
+                    "{op}: {field}: {p}"
+                );
+            }
+        } else {
+            assert!(
+                pairs(&p, "inputs").iter().any(|(key, _)| key == "d1/sub"),
+                "{op}: {p}"
+            );
+        }
     }
 }
 

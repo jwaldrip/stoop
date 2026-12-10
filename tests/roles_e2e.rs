@@ -37,6 +37,10 @@ impl Workspace {
         fs::write(root.join("input"), b"first").unwrap();
         Self { base, root, store }
     }
+    fn init_git(&self) {
+        common::git(&self.root, &["init", "-q"]);
+        common::git(&self.root, &["add", "--", "input"]);
+    }
 
     fn command(&self, action: &str, opts: &[&str], script: &str) -> Command {
         let mut command = support::stoop();
@@ -675,12 +679,7 @@ fn local_drop_warns_that_sync_copies_may_be_used_again() {
             .status()
             .unwrap()
             .success());
-        assert!(Command::new("git")
-            .args(["init", "-q"])
-            .arg(&work.root)
-            .status()
-            .unwrap()
-            .success());
+        work.init_git();
         assert!(Command::new("git")
             .arg("-C")
             .arg(&work.root)
@@ -838,12 +837,7 @@ fn refused_key_bypasses_synced_proof_and_late_refusal_stops_a_hit() {
         .status()
         .unwrap()
         .success());
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .arg(&work.root)
-        .status()
-        .unwrap()
-        .success());
+    work.init_git();
     assert!(Command::new("git")
         .arg("-C")
         .arg(&work.root)
@@ -1123,12 +1117,7 @@ fn check_role_can_use_a_remote_proof_without_writing_its_store() {
         .status()
         .unwrap()
         .success());
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .arg(&work.root)
-        .status()
-        .unwrap()
-        .success());
+    work.init_git();
     assert!(Command::new("git")
         .arg("-C")
         .arg(&work.root)

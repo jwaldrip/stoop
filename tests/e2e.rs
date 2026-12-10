@@ -1043,13 +1043,45 @@ fn children_and_grandchildren_are_traced() {
 }
 
 #[test]
-fn reading_git_state_is_never_recorded() {
+fn reading_git_state_is_recorded_and_skips_after_a_new_commit() {
     let w = Ws::new("git");
-    w.write(".git/HEAD", "ref: refs/heads/main");
+    git(&w.root, &["init", "-q"]);
+    git(&w.root, &["add", "--", "in.txt"]);
+    git(
+        &w.root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "first",
+        ],
+    );
+    let before = git(&w.root, &["rev-parse", "HEAD"]);
     let script = "cat .git/HEAD > /dev/null";
-    let (_, e) = w.sh(script);
-    assert!(e.contains("not recorded") && e.contains(".git"), "{e}");
-    assert!(!skipped(&w.sh(script).1));
+    let (code, first) = w.sh(script);
+    assert_eq!(code, 0, "{first}");
+    assert!(first.contains("stoop: recorded"), "{first}");
+    let (_, second) = w.sh(script);
+    assert!(skipped(&second), "{second}");
+    git(
+        &w.root,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "second",
+        ],
+    );
+    assert_ne!(before, git(&w.root, &["rev-parse", "HEAD"]));
+    let (_, after_commit) = w.sh(script);
+    assert!(skipped(&after_commit), "{after_commit}");
 }
 
 #[test]
@@ -2521,6 +2553,7 @@ impl Ws {
     /// Make the workspace a git checkout whose `origin` is `remote`.
     fn with_remote(self, remote: &Path) -> Ws {
         git(&self.root, &["init", "-q", "."]);
+        git(&self.root, &["add", "--", "in.txt"]);
         git(
             &self.root,
             &["remote", "add", "origin", remote.to_str().unwrap()],
