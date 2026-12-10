@@ -375,6 +375,58 @@ mod create_tests {
         empty_attrs(&mut args);
         assert_eq!(fixture.status(11, args), 17);
     }
+
+    fn unchecked_with_mode(fixture: &mut RpcFixture, size: Option<u64>, set_mtime: bool) -> u32 {
+        let mut args = fixture.args("file");
+        args.u32(0);
+        args.u32(1);
+        args.u32(0o644);
+        args.u32(0);
+        args.u32(0);
+        if let Some(size) = size {
+            args.u32(1);
+            args.u64(size);
+        } else {
+            args.u32(0);
+        }
+        args.u32(0);
+        if set_mtime {
+            args.u32(2);
+            args.u32(1);
+            args.u32(0);
+        } else {
+            args.u32(0);
+        }
+        fixture.status(8, args)
+    }
+
+    #[test]
+    fn unchecked_create_truncates_existing_file_without_changing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = RpcFixture::new();
+        let path = fixture.root.join("file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unchecked_with_mode(&mut fixture, Some(0), false), 0);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(fs::read(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unchecked_create_without_size_preserves_existing_content_and_attributes() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = RpcFixture::new();
+        let path = fixture.root.join("file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(unchecked_with_mode(&mut fixture, None, true), 0);
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
+        assert_eq!(metadata.modified().unwrap(), modified);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
 }
 
 fn timed(command: &mut Command, deadline: Duration) -> io::Result<Output> {
