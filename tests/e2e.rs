@@ -346,7 +346,7 @@ fn openat2_beneath_tracks_directory_type_and_file_contents() {
     );
     w.write("sub/in.txt", "identical");
     let (_, restored) = w.sh(script);
-    assert!(restored.contains("stoop: recorded "), "{restored}");
+    assert!(skipped(&restored), "{restored}");
     fs::remove_dir_all(w.root.join("sub")).unwrap();
     std::os::unix::fs::symlink(w.root.join("other"), w.root.join("sub")).unwrap();
     let (_, replaced) = w.sh(script);
