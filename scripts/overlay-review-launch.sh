@@ -939,12 +939,61 @@ receive_failure_runs_once() {
   finish
 }
 
+guard_alive_ten_seconds() {
+  begin guard-alive-ten-seconds
+  if [ "$TIER" != fuse-host ]; then
+    not_applicable "$CASE" "fuse-host only"
+    return
+  fi
+  run_stoop "$D/run.err" 45 'sleep 10; echo alive > result'
+  local rc=$?
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != alive ] ||
+     ! has "$D/run.err" '^stoop: recorded '; then
+    fail "the command did not finish and record while its guard stayed alive (exit $rc)"
+    evidence "$D/run.err"
+  fi
+  finish
+}
+
+macos_clean_unmount_samples() {
+  begin macos-clean-unmount-samples
+  if [ "$TIER" != macos ]; then
+    not_applicable "$CASE" "macOS only"
+    return
+  fi
+  local W S i recorded=0 skipped=0 refused=0 other=0
+  for i in $(seq 1 20); do
+    W="$D/work-$i"
+    S="$D/store-$i"
+    mkdir -p "$W" "$S"
+    local script='printf one > one; printf two > two; printf three > three'
+    run_stoop "$D/first-$i.err" 120 "$script"
+    if has "$D/first-$i.err" '^stoop: recorded '; then
+      recorded=$((recorded + 1))
+      run_stoop "$D/second-$i.err" 120 "$script"
+      if has "$D/second-$i.err" '^stoop: skip '; then skipped=$((skipped + 1)); fi
+    elif has "$D/first-$i.err" '^stoop: not recorded: '; then
+      refused=$((refused + 1))
+      evidence "$D/first-$i.err"
+    else
+      other=$((other + 1))
+      evidence "$D/first-$i.err"
+    fi
+  done
+  info "recorded=$recorded skipped=$skipped refused=$refused other=$other samples=20"
+  if [ "$recorded" -ne 20 ] || [ "$skipped" -ne 20 ]; then
+    fail "clean runs did not all record and skip"
+  fi
+  finish
+}
+
 echo "probe: $("$BIN" --version 2>/dev/null | head -n 1) rev=$(git rev-parse --short HEAD 2>/dev/null || echo unknown) tier=$TIER host=$(uname -sm)"
 if [ "${STOOP_REVIEW_INPUT_ONLY:-0}" = 1 ]; then
   mount_check_input_count
   exit "$failed"
 fi
 
+macos_clean_unmount_samples
 inherited_stdin
 inherited_stdin_reuse_boundary
 control_inherited_stdin
@@ -974,6 +1023,7 @@ mount_check_input_count
 default_store_mount_check
 init_cwd_locked
 guard_death
+guard_alive_ten_seconds
 control_fuse_host
 descendant_outlives_linux
 descendant_outlives_macos
