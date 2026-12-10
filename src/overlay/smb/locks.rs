@@ -514,6 +514,81 @@ fn overlap(a: u64, al: u64, b: u64, bl: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn location(directory: bool) -> Location {
+        Location {
+            parent: Node(1),
+            name: "entry".to_owned(),
+            path: "entry".to_owned(),
+            export: 0,
+            directory,
+        }
+    }
+
+    #[test]
+    fn attribute_only_open_succeeds_after_data_or_delete_open() {
+        for directory in [false, true] {
+            for existing_access in [1, 2, 0x20, 0x10000] {
+                for attribute_access in [0, 0x80, 0x0010_0000, 0x0010_0180] {
+                    for share in 0..=7 {
+                        let locks = Locks::new();
+                        locks
+                            .reserve(Node(2), 1, existing_access, 0, location(directory))
+                            .unwrap();
+                        let result =
+                            locks.reserve(Node(2), 2, attribute_access, share, location(directory));
+                        assert!(
+                            result.is_ok(),
+                            "attribute-only open after access {existing_access:#x}, share {share:#x}, directory={directory}: {result:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn attribute_only_open_does_not_block_later_data_or_delete_open() {
+        for directory in [false, true] {
+            for attribute_access in [0, 0x80, 0x0010_0000, 0x0010_0180] {
+                for data_access in [1, 2, 0x20, 0x10000] {
+                    let locks = Locks::new();
+                    locks
+                        .reserve(Node(2), 1, attribute_access, 0, location(directory))
+                        .unwrap();
+                    let result = locks.reserve(Node(2), 2, data_access, 0, location(directory));
+                    assert!(
+                        result.is_ok(),
+                        "access {data_access:#x} after attribute-only open, directory={directory}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn conflicting_data_and_delete_opens_still_fail() {
+        for directory in [false, true] {
+            for access in [1, 2, 0x20, 0x10000] {
+                for (first_share, second_share) in [(0, 7), (7, 0)] {
+                    let locks = Locks::new();
+                    locks
+                        .reserve(Node(2), 1, access, first_share, location(directory))
+                        .unwrap();
+                    assert_eq!(
+                        locks.reserve(Node(2), 2, access, second_share, location(directory)),
+                        Err(0xc0000043)
+                    );
+                }
+                let locks = Locks::new();
+                locks
+                    .reserve(Node(2), 1, access, 7, location(directory))
+                    .unwrap();
+                assert!(locks
+                    .reserve(Node(2), 2, access, 7, location(directory))
+                    .is_ok());
+            }
+        }
+    }
 
     #[test]
     fn notifications_filter_export_directory_depth_and_kind() {
