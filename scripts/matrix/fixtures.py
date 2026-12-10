@@ -58,10 +58,13 @@ def _archive(source, target):
     try:
         with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
             archive.extractall(target, filter="fully_trusted")
+        while process.stdout.read(65536):
+            pass
     finally:
         process.stdout.close()
-    if process.wait():
-        raise RuntimeError("git archive failed")
+    status = process.wait()
+    if status:
+        raise RuntimeError(f"git archive failed with exit {status}")
 
 
 def tracked_snapshot(root):
