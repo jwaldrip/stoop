@@ -1789,17 +1789,100 @@ fn smb_security_rejects_in_window_replay() {
 }
 
 #[test]
-fn smb_limits_directory_wildcard_work_per_query() {
+fn smb_directory_wildcard_budget_in_process() {
+    use super::files::{Files, ListingBudget};
+    use super::locks::Locks;
+
     let host = Arc::new(TempHost::new());
-    for i in 0..2000 {
-        fs::write(host.root.join(format!("f{i:04}")), b"").unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(host.root.join(name), b"").unwrap();
     }
-    let server = SmbServer::start(host, Bind::Loopback { port: None }).unwrap();
-    let mut client = security_client(server.endpoint());
-    let root = security_root(&mut client);
-    let pattern = "?".repeat(255);
-    let reply = security_query_pattern(&mut client, root, &pattern, 0, 65536);
-    assert_eq!(u32at(&reply, 8), 0xc000009a);
+    let open = |limit| {
+        let mut files = Files::new_with_wildcard_work_limit(
+            Arc::new(Locks::new()),
+            host.clone(),
+            Arc::new(Mutex::new(ListingBudget::default())),
+            limit,
+        );
+        let mut raw = vec![0; 64 + 56];
+        let body = &mut raw[64..];
+        p16(body, 0, 57);
+        p32(body, 24, 0x001f01ff);
+        p32(body, 32, 7);
+        p32(body, 36, 1);
+        p32(body, 40, 1);
+        let (status, reply) = files.dispatch(5, &raw, 0, host.as_ref()).unwrap();
+        assert_eq!(status, 0);
+        let handle = u64at(&reply, 64);
+        (files, handle)
+    };
+    let query = |files: &mut Files, handle, pattern: Option<&str>| {
+        let mut raw = vec![0; 64 + 32];
+        let body = &mut raw[64..];
+        p16(body, 0, 33);
+        body[2] = 12;
+        p64(body, 8, handle);
+        p64(body, 16, handle);
+        p32(body, 28, 65536);
+        if let Some(pattern) = pattern {
+            let name = utf16(pattern);
+            p16(body, 24, 96);
+            p16(body, 26, name.len() as u16);
+            raw.extend(name);
+        }
+        files.dispatch(14, &raw, 0, host.as_ref())
+    };
+    let entries = |reply: &[u8]| {
+        let mut names = Vec::new();
+        let mut pos = 8;
+        loop {
+            let next = u32at(reply, pos) as usize;
+            let len = u32at(reply, pos + 8) as usize;
+            let name = reply[pos + 12..pos + 12 + len]
+                .chunks_exact(2)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+                .collect::<Vec<_>>();
+            names.push(String::from_utf16(&name).unwrap());
+            if next == 0 {
+                return names;
+            }
+            pos += next;
+        }
+    };
+
+    // Each five-byte pattern costs 25 units per five-byte name.
+    let (mut exact, handle) = open(75);
+    let (status, reply) = query(&mut exact, handle, Some("*.txt")).unwrap();
+    assert_eq!(status, 0);
+    let mut names = entries(&reply);
+    names.sort();
+    assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(query(&mut exact, handle, None), Err(0x80000006));
+
+    let (mut limited, handle) = open(50);
+    let (status, first) = query(&mut limited, handle, Some("*.txt")).unwrap();
+    assert_eq!(status, 0);
+    let mut names = entries(&first);
+    assert_eq!(names.len(), 2);
+    let (status, second) = query(&mut limited, handle, None).unwrap();
+    assert_eq!(status, 0);
+    names.extend(entries(&second));
+    names.sort();
+    assert_eq!(names, ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(query(&mut limited, handle, None), Err(0x80000006));
+
+    let (mut unmatched, handle) = open(50);
+    assert_eq!(
+        query(&mut unmatched, handle, Some("*.log")),
+        Err(0xc000009a)
+    );
+    assert_eq!(query(&mut unmatched, handle, None), Err(0x80000006));
+
+    let (mut below_entry, handle) = open(24);
+    assert_eq!(
+        query(&mut below_entry, handle, Some("*.txt")),
+        Err(0xc000009a)
+    );
 }
 
 #[test]

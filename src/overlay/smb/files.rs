@@ -220,6 +220,7 @@ pub(super) struct Files {
     host: Arc<dyn Host>,
     opened: HashMap<u64, Open>,
     listing_budget: Arc<Mutex<ListingBudget>>,
+    wildcard_work_limit: usize,
 }
 impl Files {
     pub(super) fn new(
@@ -231,8 +232,21 @@ impl Files {
             locks,
             host,
             listing_budget,
+            wildcard_work_limit: MAX_WILDCARD_WORK,
             opened: HashMap::new(),
         }
+    }
+    #[cfg(test)]
+    pub(super) fn new_with_wildcard_work_limit(
+        locks: Arc<Locks>,
+        host: Arc<dyn Host>,
+        listing_budget: Arc<Mutex<ListingBudget>>,
+        limit: usize,
+    ) -> Self {
+        assert!(limit <= MAX_WILDCARD_WORK);
+        let mut files = Self::new(locks, host, listing_budget);
+        files.wildcard_work_limit = limit;
+        files
     }
     fn open(&self, b: &[u8], offset: usize) -> Result<&Open, u32> {
         let id = get64(b, offset).ok_or(INVALID)?;
@@ -822,7 +836,7 @@ impl Files {
         while o.cursor < list.entries.len() {
             let e = &list.entries[o.cursor];
             let entry_work = o.pattern.len().saturating_mul(e.name.len().max(1));
-            if entry_work > MAX_WILDCARD_WORK.saturating_sub(work) {
+            if entry_work > self.wildcard_work_limit.saturating_sub(work) {
                 if data.is_empty() {
                     return Err(0xc000009a);
                 }
