@@ -29,7 +29,6 @@ function Run-Observed([string] $Root, [string] $Store, [hashtable] $Destinations
         $start.ArgumentList.Add($arg)
     }
     foreach ($name in $commandNames) { $start.Environment[$name] = $Destinations[$name] }
-    $start.Environment['STOOP_SHIMS'] = 'off'
     $start.Environment['STOOP_REPORT'] = 'off'
     $process = [Diagnostics.Process]::Start($start)
     $stdout = $process.StandardOutput.ReadToEndAsync()

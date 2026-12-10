@@ -2,8 +2,6 @@
 //! repositories, and inspect processes. Each test file includes this module with `mod common;`.
 #![allow(dead_code)]
 
-pub mod shim;
-
 use crate::support;
 
 use serde_json::{json, Value};
@@ -20,7 +18,7 @@ use std::time::{Duration, Instant};
 pub const MODERN: &str = "2026-07-28";
 
 /// Variables that would change what stoop does. Tests start from none of them.
-const CLEARED: [&str; 22] = [
+const CLEARED: [&str; 19] = [
     "CI",
     "STOOP_STORE",
     "STOOP_SYNC",
@@ -35,9 +33,6 @@ const CLEARED: [&str; 22] = [
     "STOOP_MAX_AGE",
     "STOOP_PASS_ENV",
     "STOOP_SHIMS",
-    "STOOP_SHIM_DIAGNOSTIC",
-    "STOOP_SHIM_HOME",
-    "STOOP_SHIM_KEEP_EVENTS",
     "STOOP_TEST_TRACE_DROP",
     "STOOP_ENV_SALT",
     "STOOP_MATRIX",

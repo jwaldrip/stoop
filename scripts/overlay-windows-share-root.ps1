@@ -81,7 +81,6 @@ function Invoke-Case($case, [bool] $overlay) {
                 '--store', $store, '--key', $name, '--allow-network', '--', $case.Exe)) {
             $start.ArgumentList.Add($arg)
         }
-        $start.Environment['STOOP_SHIMS'] = 'off'
         $start.Environment['STOOP_REPORT'] = 'off'
         $start.Environment['STOOP_FULL'] = '1'
         $start.Environment['STOOP_DEBUG'] = '1'

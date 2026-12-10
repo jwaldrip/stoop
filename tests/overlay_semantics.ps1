@@ -41,7 +41,6 @@ function Invoke-Step([string] $Label, [string] $Expected, [string] $Command) {
         $start.Environment.Remove($name) | Out-Null
     }
     $start.Environment['PATH'] = "$gitDir;$env:SystemRoot\System32;$env:SystemRoot"
-    $start.Environment['STOOP_SHIMS'] = 'off'
     $start.Environment['STOOP_REPORT'] = 'off'
     $start.Environment['STOOP_DEBUG'] = '1'
     $start.Environment['SEMANTICS_USED'] = $script:used

@@ -18,7 +18,6 @@ function Invoke-Observer([string] $mode, [int] $exitCode) {
         '--', (Join-Path $env:SystemRoot 'System32\cmd.exe'), '/d', '/c',
         "echo COMMAND_RAN & exit /b $exitCode")
     foreach ($arg in $arguments) { $start.ArgumentList.Add($arg) }
-    $start.Environment['STOOP_SHIMS'] = 'off'
     $start.Environment['STOOP_REPORT'] = 'off'
     $process = [Diagnostics.Process]::Start($start)
     $stdout = $process.StandardOutput.ReadToEndAsync()

@@ -1188,8 +1188,7 @@ fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
         let options: &[&str] = if check { &["--no-record"] } else { &[] };
         let output = work
             .command("run", options, SCRIPT)
-            .env("STOOP_SHIMS", "node")
-            .env("STOOP_SHIM_HOME", "relative")
+            .env("TMPDIR", work.base.join("missing-temp"))
             .env("CONTROL", if fail { "fail" } else { "pass" })
             .output()
             .unwrap();
@@ -1202,9 +1201,7 @@ fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
         assert!(work.root.join("marker").exists(), "{err}");
         if !check {
             assert!(
-                err.contains(
-                    "overlay could not start: runtime hook home must be an absolute UTF-8 path"
-                ),
+                err.contains("overlay could not start: No such file or directory (os error 2)"),
                 "{err}"
             );
         }
@@ -1218,15 +1215,14 @@ fn unavailable_overlay_without_a_prior_proof_leaves_store_absent() {
     let work = Workspace::new();
     let output = work
         .command("run", &[], SCRIPT)
-        .env("STOOP_SHIMS", "node")
-        .env("STOOP_SHIM_HOME", "relative")
+        .env("TMPDIR", work.base.join("missing-temp"))
         .env("CONTROL", "fail")
         .output()
         .unwrap();
     let err = stderr(&output);
     assert_eq!(output.status.code(), Some(17), "{err}");
     assert!(
-        err.contains("overlay could not start: runtime hook home must be an absolute UTF-8 path"),
+        err.contains("overlay could not start: No such file or directory (os error 2)"),
         "{err}"
     );
     assert!(!work.store.exists(), "store was created: {err}");

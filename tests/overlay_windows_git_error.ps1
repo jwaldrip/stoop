@@ -35,7 +35,6 @@ function Run-Case([string] $Name, [bool] $MissingGit) {
         $start.Environment['COMSPEC'] = $env:ComSpec
         $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
     }
-    $start.Environment['STOOP_SHIMS'] = 'off'
     $start.Environment['STOOP_REPORT'] = 'off'
     $process = [Diagnostics.Process]::Start($start)
     $stdout = $process.StandardOutput.ReadToEndAsync()

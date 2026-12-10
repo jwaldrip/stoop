@@ -231,7 +231,7 @@ fn scannable(name: &str) -> bool {
     // in input bytes without treating all other non-UTF-8 names as text.
     #[cfg(unix)]
     if let Some(hex) = name.strip_prefix('\0') {
-        return reserved_shim_name(name)
+        return reserved_retired_runtime_control(name)
             && hex.len() % 2 == 0
             && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
     }
@@ -458,19 +458,25 @@ pub(crate) fn runner_volatile(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// A runtime-control key, including raw Unix names encoded by `env_key`.
-pub(crate) fn reserved_shim_name(name: &str) -> bool {
-    name.starts_with("STOOP_SHIM")
-        || name.strip_prefix('\0').is_some_and(|hex| {
-            hex.get(..20)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("53544f4f505f5348494d"))
+/// Preserve the retired control prefix's environment classification for existing proofs.
+fn reserved_retired_runtime_control(name: &str) -> bool {
+    let prefix = crate::RETIRED_RUNTIME_ENV.strip_suffix('S').unwrap();
+    if name.starts_with(prefix) {
+        return true;
+    }
+    name.strip_prefix('\0').is_some_and(|hex| {
+        let mut digits = hex.chars();
+        prefix.bytes().all(|byte| {
+            digits.next().and_then(|digit| digit.to_digit(16)) == Some(u32::from(byte >> 4))
+                && digits.next().and_then(|digit| digit.to_digit(16)) == Some(u32::from(byte & 15))
         })
+    })
 }
 
 /// Stoop's own mode selectors are not command inputs unless the command names them.
 pub(crate) fn requires_mention(name: &str) -> bool {
     runner_volatile(name)
-        || reserved_shim_name(name)
+        || reserved_retired_runtime_control(name)
         || name == "STOOP_TEST_TRACE_DROP"
         || matches!(
             name,
@@ -792,17 +798,18 @@ mod tests {
     }
 
     #[test]
-    fn shim_controls_require_an_explicit_mention() {
+    fn retired_runtime_controls_require_an_explicit_mention() {
+        let prefix = crate::RETIRED_RUNTIME_ENV.strip_suffix('S').unwrap();
         for name in [
-            "STOOP_SHIMS",
-            "STOOP_SHIM_DIAGNOSTIC",
-            "STOOP_SHIM_HOME",
-            "STOOP_SHIM_EVENTS",
-            "STOOP_SHIM_ORIG_NODE_OPTIONS",
-            "STOOP_TEST_TRACE_DROP",
+            crate::RETIRED_RUNTIME_ENV.to_owned(),
+            format!("{prefix}_DIAGNOSTIC"),
+            format!("{prefix}_HOME"),
+            format!("{prefix}_EVENTS"),
+            format!("{prefix}_ORIG_NODE_OPTIONS"),
+            "STOOP_TEST_TRACE_DROP".to_owned(),
         ] {
-            assert!(requires_mention(name), "{name}");
-            assert_unmentioned_variable_is_irrelevant(name);
+            assert!(requires_mention(&name), "{name}");
+            assert_unmentioned_variable_is_irrelevant(&name);
         }
     }
 
@@ -851,10 +858,15 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn encoded_shim_controls_share_the_reserved_prefix_policy() {
+    fn encoded_retired_controls_share_the_reserved_prefix_policy() {
         use std::os::unix::ffi::OsStringExt;
 
-        let mut bytes = b"STOOP_SHIM_PRIVATE_".to_vec();
+        let mut bytes = crate::RETIRED_RUNTIME_ENV
+            .strip_suffix('S')
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        bytes.extend_from_slice(b"_PRIVATE_");
         bytes.push(0xff);
         let name = crate::run::env_key(&std::ffi::OsString::from_vec(bytes.clone()));
         let fixture = Fixture::new();

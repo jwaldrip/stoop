@@ -1145,10 +1145,9 @@ mod env_diagnostics_tests {
     }
 
     #[test]
-    #[cfg(all(target_os = "macos", debug_assertions))]
-    #[ignore = "removed in Z2"]
-    fn shim_diagnostic_failure_keeps_existing_proof() {
-        const CHILD: &str = "STOOP_TEST_SHIM_DIAGNOSTIC_CHILD";
+    #[cfg(target_os = "macos")]
+    fn failed_forced_run_invalidates_prior_proof() {
+        const CHILD: &str = "STOOP_TEST_FAILED_FORCED_RUN";
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
             let store_path = root.join("store");
@@ -1157,16 +1156,15 @@ mod env_diagnostics_tests {
                 "created": 1, "argv": ["/usr/bin/false"], "env": {}, "inputs": []
             }))
             .unwrap();
-            store.save("diagnostic", proof).unwrap();
+            store.save("failed", proof).unwrap();
             let outcome = run_internal(
                 Opts {
-                    key: Some("diagnostic".into()),
+                    key: Some("failed".into()),
                     root: Some(root),
                     store: Some(store_path),
                     argv: vec!["/usr/bin/false".into()],
                     literal: true,
                     no_metrics: true,
-                    observer: Observer::Auto,
                     quiet: true,
                     ..Opts::default()
                 },
@@ -1174,97 +1172,31 @@ mod env_diagnostics_tests {
                 false,
             );
             assert_ne!(outcome.status, 0);
-            assert!(
-                !store.load_checked("diagnostic").unwrap().is_empty(),
-                "a failed diagnostic deleted the earlier proof"
-            );
+            assert!(store.load_checked("failed").unwrap().is_empty());
             return;
         }
-
-        let root =
-            std::env::temp_dir().join(format!("stoop-diagnostic-proof-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("stoop-failed-forced-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("run::env_diagnostics_tests::shim_diagnostic_failure_keeps_existing_proof")
-            .arg("--nocapture")
+            .args([
+                "--exact",
+                "run::env_diagnostics_tests::failed_forced_run_invalidates_prior_proof",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
             .env(CHILD, &root)
-            .env("STOOP_SHIM_HOME", root.join("shims"))
-            .env("STOOP_SHIMS", "fake")
-            .env("STOOP_SHIM_DIAGNOSTIC", "1")
             .env("STOOP_DROP_ON_FAILURE", "1")
             .env("STOOP_FULL", "1")
-            .env_remove("STOOP_MACOS_TRACE")
             .output()
             .unwrap();
-        let _ = std::fs::remove_dir_all(root);
         assert!(
             output.status.success(),
             "child failed:\n{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn disabled_shims_keep_failed_run_proof_invalidation() {
-        const CHILD: &str = "STOOP_TEST_DISABLED_SHIM_CHILD";
-        if let Some(root) = std::env::var_os(CHILD) {
-            let root = PathBuf::from(root);
-            let store_path = root.join("store");
-            let store = Store::new(store_path.clone());
-            let proof: Proof = serde_json::from_value(serde_json::json!({
-                "created": 1, "argv": ["/usr/bin/false"], "env": {}, "inputs": []
-            }))
-            .unwrap();
-            store.save("disabled", proof).unwrap();
-            let outcome = run_internal(
-                Opts {
-                    key: Some("disabled".into()),
-                    root: Some(root),
-                    store: Some(store_path),
-                    argv: vec!["/usr/bin/false".into()],
-                    literal: true,
-                    no_metrics: true,
-                    quiet: true,
-                    ..Opts::default()
-                },
-                false,
-                false,
-            );
-            assert_ne!(outcome.status, 0);
-            assert!(store.load_checked("disabled").unwrap().is_empty());
-            return;
-        }
-        let root =
-            std::env::temp_dir().join(format!("stoop-disabled-shims-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        for mode in ["0", "default"] {
-            let child_root = root.join(mode);
-            std::fs::create_dir_all(&child_root).unwrap();
-            let output = Command::new(std::env::current_exe().unwrap())
-                .arg("--exact")
-                .arg(
-                    "run::env_diagnostics_tests::disabled_shims_keep_failed_run_proof_invalidation",
-                )
-                .arg("--nocapture")
-                .env(CHILD, &child_root)
-                .env("STOOP_SHIM_HOME", child_root.join("shims"))
-                .env("STOOP_SHIMS", mode)
-                .env("STOOP_SHIM_DIAGNOSTIC", "1")
-                .env("STOOP_DROP_ON_FAILURE", "1")
-                .env("STOOP_FULL", "1")
-                .env_remove("STOOP_MACOS_TRACE")
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "mode {mode} failed:\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -6544,7 +6476,6 @@ mod overlay_view_tests {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "run::overlay_view_tests::flip_overlay_proof_is_reused_with_either_network_flag", "--nocapture"])
                 .env(CHILD, "1")
-                .env("STOOP_SHIMS", "off")
                 .output()
                 .unwrap();
             assert!(

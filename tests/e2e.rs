@@ -11,7 +11,6 @@ use support::ClearStoopEnv;
 
 struct Ws {
     root: PathBuf,
-    tracer: bool,
 }
 
 impl Ws {
@@ -20,10 +19,7 @@ impl Ws {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("in.txt"), "one").unwrap();
-        Ws {
-            root,
-            tracer: support::tracer_pinned(),
-        }
+        Ws { root }
     }
 
     fn write(&self, rel: &str, body: &str) {
@@ -37,7 +33,6 @@ impl Ws {
         let mut command = support::stoop();
         let (subcommand, args) = args.split_first().expect("stoop needs a subcommand");
         command.arg(subcommand);
-        support::add_tracer(&mut command, self.tracer);
         let out = command
             .args(args)
             .current_dir(&self.root)

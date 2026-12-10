@@ -266,7 +266,7 @@ def clean_environment(scratch):
     config.mkdir()
     env.update({
         "HOME": str(home), "XDG_CONFIG_HOME": str(config), "CI": "true",
-        "STOOP_DEBUG": "1", "STOOP_REPORT": "off", "STOOP_SHIMS": "off",
+        "STOOP_DEBUG": "1", "STOOP_REPORT": "off",
         "DO_NOT_TRACK": "1", "PYTHONDONTWRITEBYTECODE": "1",
     })
     return env

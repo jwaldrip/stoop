@@ -10,7 +10,7 @@ A claim that depends on an open pull request names that pull request. A requirem
 
 The overlay serves the checkout to the command through a filesystem mount. Each request the command makes reaches a `Host` implementation, which records it and writes through to the real checkout. Before a write, the host saves the path's prior state, so a failed or killed command leaves the checkout as the command left it. The protocol frontends (NFS on Unix, the FUSE server on Linux, SMB on Windows) turn client requests into `Host` calls and record nothing themselves (`src/overlay/mod.rs`, lines 108 to 113).
 
-The checkout is the observed root. A runtime-hook home is a second root only while runtime shims are enabled (`overlay_view` in `src/run.rs`). Tool directories such as `~/.cargo` are outside the view (`ViewInput::roots` in `src/run.rs`).
+At that snapshot, the checkout was the observed root and the runtime-hook home could be a second root. The current overlay observes only the checkout; tool directories such as `~/.cargo` are outside the view.
 
 The proof claims that everything the command read through the view was recorded. The overlay is not a sandbox, and it does not stop a command from reading other paths (`src/overlay/mod.rs`, lines 12 and 13).
 
@@ -151,11 +151,11 @@ The tier order is the delivery owner's design: `fuse-userns`, `fuse-sudo`, `nfs-
 
 These are requirements. This commit does not have them. The release must:
 
-- make the overlay the only observer: `auto` and `overlay` mean the same, and the tracers and shims are removed in the same release;
+- make the overlay the only observer: `auto` and `overlay` mean the same, and the tracers and runtime hooks are removed in the same release;
 - run the command without a proof when the overlay cannot start, report the reasons (including on unsupported Windows builds), and never launch a command twice;
 - record every proof once more after the change, accept `--allow-network` as a no-op, and state that probes name external state;
 - make `stoop doctor` test the overlay: each Linux tier, the Network Volumes hint on macOS, and the Windows build;
-- keep the removal notices for `STOOP_SHIMS`, `STOOP_MACOS_TRACE`, the Action's `dtrace` input and `stoop prune --shims`;
+- keep the removal notices for the retired runtime controls, `STOOP_MACOS_TRACE` and the Action's `dtrace` input;
 - publish the measured results, explain the loss of skips on `ubuntu-slim`, and tell users to pin the previous binary and Action to roll back.
 
 The full sequence, deletion list, correctness gate and owner decisions are in [the flip plan](overlay-flip-plan.md).

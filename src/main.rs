@@ -44,6 +44,8 @@ use run::Opts;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
+pub(crate) const RETIRED_RUNTIME_ENV: &str = "STOOP_SHIMS";
+
 #[cfg(unix)]
 type PanicGate = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
@@ -425,7 +427,7 @@ fn main() {
 
 fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     if args.first().map(OsString::as_os_str) != Some(OsStr::new("__sandbox"))
-        && std::env::var_os("STOOP_SHIMS").is_some()
+        && std::env::var_os(RETIRED_RUNTIME_ENV).is_some()
     {
         eprintln!("stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used");
     }

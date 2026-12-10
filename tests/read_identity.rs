@@ -105,7 +105,6 @@ fn spawn(case: &Case, key: &str, script: &str, env: &[(&str, &Path)]) -> Child {
     let mut command = support::stoop();
     clean(&mut command);
     command.arg("run");
-    support::add_tracer(&mut command, support::tracer_pinned());
     command
         .arg("--root")
         .arg(case.root())

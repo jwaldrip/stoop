@@ -20,7 +20,6 @@ fn clear_git_env(command: &mut Command) {
 
 struct Ws {
     root: PathBuf,
-    tracer: bool,
 }
 
 impl Ws {
@@ -33,10 +32,7 @@ impl Ws {
         )));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("in.txt"), "one").unwrap();
-        Ws {
-            root,
-            tracer: support::tracer_pinned(),
-        }
+        Ws { root }
     }
 
     fn write(&self, rel: &str, body: &str) {
@@ -160,7 +156,6 @@ impl Ws {
             cmd.env("STOOP_DEBUG", "1");
         }
         cmd.arg("run");
-        support::add_tracer(&mut cmd, self.tracer);
         let out = cmd
             .args([
                 "--root",
@@ -209,7 +204,6 @@ impl Ws {
         let mut command = support::stoop();
         clear_git_env(&mut command);
         command.arg("explain");
-        support::add_tracer(&mut command, self.tracer);
         let output = command
             .arg("--root")
             .arg(&self.root)

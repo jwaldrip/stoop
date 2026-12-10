@@ -1,4 +1,4 @@
-This is the historical plan, including its pre-flip descriptions and gates. The Z1 tree removes the development observer switch and the old observers; the plan's remaining Z2 work is separate.
+This is the historical plan, including its pre-flip descriptions and gates. The Z1 and Z2 changes remove the development observer switch, the old observers, and the runtime hooks.
 
 This spec was written by a planner on the configured plan model, without editing, mounting, pushing or calling a GitHub write API. The delivery owner amended it on 2026-12-09 after the maintainer answered its questions. The amendments are applied in place below; this section records them.
 
@@ -54,7 +54,7 @@ The base is main at 9a658753, the merge of #295. Its tree is the tree of 5584ea8
 
 **Root set** (current rules, plus the macOS rule from (g)):
 - Root 0: the canonical checkout.
-- Further roots: `$HOME/.cargo`, `$HOME/.npm`, `$HOME/.rustup` (when a PATH entry has a `.cargo` component) and `$RUNNER_TOOL_CACHE`. Each is included only when a PATH entry starts with it. Overlapping roots are dropped as today. The shim home is a further root until slice Z2.
+- Further roots: `$HOME/.cargo`, `$HOME/.npm`, `$HOME/.rustup` (when a PATH entry has a `.cargo` component) and `$RUNNER_TOOL_CACHE`. Each is included only when a PATH entry starts with it. Overlapping roots are dropped as today. The runtime-hook home is a further root until slice Z2.
 
 **How reuse then works.**
 - Fresh runner on the same image: same paths, so same view.
@@ -83,7 +83,7 @@ The base is main at 9a658753, the merge of #295. Its tree is the tree of 5584ea8
 - Planning stays Linux x86_64/aarch64 only.
 - Messages: below the floor, `recorder too old: re-record`; any other mismatch, `proof uses an unsupported platform or tracer`.
 - The "proved" detail for overlay proofs (eval.rs:1241) reads `repository inputs match; outside inputs, environment, network and time are assumed`. The planner cannot recompute the planned runner's view, so the view is assumed, in the same way absolute inputs outside the payload already are (eval.rs:892-905).
-- Fields that only ptrace or shims fill are inert for overlay proofs: socket ids (eval.rs:860-871) and the hook floors. `allow_network` must be present (eval.rs:738-740); overlay proofs always carry it.
+- Fields that only ptrace or runtime hooks fill are inert for overlay proofs: socket ids (eval.rs:860-871) and the hook floors. `allow_network` must be present (eval.rs:738-740); overlay proofs always carry it.
 
 ### (c) Blob ids. Slice C.
 
@@ -130,7 +130,7 @@ Input oids are produced; prior oids are not, and the planner hashes those blobs 
 
 ### (g) macOS roots. Slice A.
 
-On macOS, further roots are added only when `CI` is `true` or `1`, case-insensitively; otherwise the view is the checkout only. Linux and Windows are unchanged. The shim home keeps today's behaviour until Z2.
+On macOS, further roots are added only when `CI` is `true` or `1`, case-insensitively; otherwise the view is the checkout only. Linux and Windows are unchanged. The runtime-hook home keeps its earlier behavior until Z2.
 
 ### (h) Linux launcher. Slices L1 (#292) and L2.
 
@@ -197,28 +197,28 @@ On macOS, further roots are added only when `CI` is `true` or `1`, case-insensit
 - Tracer-only switches:
   - `STOOP_MACOS_TRACE`: one notice that it is ignored. The notice names no other switch.
   - The `STOOP_DTRACE_*` variables are read only when a test selects DTrace, until Z1 deletes their readers. After Z1 they are ignored without a notice.
-  - The `STOOP_SHIM*` variables and runtime-hook evidence are unchanged until Z2.
+  - The runtime-hook environment controls and evidence are unchanged until Z2.
 - `stoop doctor`:
   - Runs the overlay self-test on a scratch temp root, using `cat probe` or `type probe`, and checks that the trace recorded `probe` with content.
   - Linux: one line per tier, each tested by forcing that tier.
   - macOS: says whether tool roots apply (CI or not) and, when `mount_nfs` is refused, gives the Network Volumes privacy permission hint.
   - Windows: reports the build number.
-  - Exits 0 when any tier or the self-test passes. From X on, doctor prints nothing about ptrace or DTrace. The shim lines remain until Z2.
+  - Exits 0 when any tier or the self-test passes. From X on, doctor prints nothing about ptrace or DTrace. The runtime-hook lines remain until Z2.
 - Versions: `OVERLAY_VERSION = 2`. Every overlay proof from before X goes cold. ptrace and DTrace proofs report `provenance changed`, a one-time cold start. Old files load and are pruned by age.
 - X commits a golden fixture `tests/fixtures/overlay/golden-proof.json` and asserts its `digest()` and `signature()`.
-- Action: nothing required for Linux and macOS. It needs a Windows target once the release owner builds one. In Z1, its `dtrace` input becomes a no-op notice. The Action's fallback wrapper and `tests/action_shim.rs` are unaffected because `--observer` stays a value-taking option.
+- Action: nothing required for Linux and macOS. It needs a Windows target once the release owner builds one. In Z1, its `dtrace` input becomes a no-op notice. The Action's fallback wrapper and its tests are unaffected because `--observer` stays a value-taking option.
 - Docs: only sentences made false by the flip. The documentation survey's ranges: README.md:22, 46-57, 142-146, 152-164, 191-199, 209-227, 233-239; site/pages/index.html:326-331; docs/blind-spots.html:2-23, 110-128; how-it-works.html:2-13, 37, 86-91; cli.html (doctor, `--observer`, `--allow-network`, DTrace env); ci.html:12-15, 23, 49-50, 244-248; faq.html:8-9, 18-19; getting-started.html:10-11, 46-52; mcp.html:42-43; roadmap.html:30, 37; plus the main.rs usage text.
   - Amendment, 2026-12-10 (owner: "lets make sure all of our docs are updated with the fuse version to reflect all of this"). The documentation is no longer limited to sentences the flip makes false, and X does not edit it. Two documentation slices own it: the design-record slice (branch `docs/s3-overlay-design`: docs/overlay-observer.md as the current design record, docs/overlay-flip-plan.md, AGENTS.md, collector/OPERATIONS.md; lands with wave 3) and the release-docs slice (branch `docs/s3-overlay-release`: README.md, everything under site/, action description text; describes the release state; lands with the flip, through the same integration merge as Z1 and Z2). The documentation fact sheet is kept outside this repository. X still generates `docs/overlay-measurements.md` from the gate run and still owns the usage text and MCP descriptions; the release-docs slice sends X the wording list and adds the links in a last pass against the flip's tree.
   - The pages describe the state the release ships in: the overlay is the only observer. No page describes a way to select ptrace or DTrace.
   - X adds an upgrade note to the README and ci.html. It says that this release removes ptrace and DTrace tracing, that every proof is recorded again once, that a step which depends on the network is now recorded and can be skipped unless a probe names what it depends on, and that going back means pinning the previous release of the binary and the Action.
   - X adds `docs/overlay-measurements.md`, rendered by `scripts/matrix/report.py` from the gate run at the X head, and links it from the README and how-it-works.html. That is where the numbers are published (Q1).
-- Before X merges, the delivery owner tells the release owner four things: X changes the default; Z1 and Z2 follow on main and delete the tracers and the shims; the one release that contains all three records every proof again; and no version bump may reach main between X's merge and Z2's merge.
+- Before X merges, the delivery owner tells the release owner four things: X changes the default; Z1 and Z2 follow on main and delete the tracers and runtime hooks; the one release that contains all three records every proof again; and no version bump may reach main between X's merge and Z2's merge.
 
 ## 3. Deletion: two PRs, Z1 then Z2
 
-The deletion is two PRs, and both ship in the same release as X (Q2). Z1 removes the tracers and the development switch and is the irreversible step. Z2 removes an opt-in subsystem whose code threads through environment relevance and proof fields. Z2 goes second because the tracers host the shim hooks (`run_with_shim`, `ShimActivity`), which Z1 removes. Every commit in each PR must compile on Linux, macOS and Windows; the commit orders below guarantee that.
+The deletion is two PRs, and both ship in the same release as X (Q2). Z1 removes the tracers and the development switch and is the irreversible step. Z2 removes an opt-in runtime-hook subsystem whose code threads through environment relevance and proof fields. Z2 goes second because the tracers host those hooks, which Z1 removes. Every commit in each PR must compile on Linux, macOS and Windows; the commit orders below guarantee that.
 
-**Amendment, 2026-12-10 (delivery owner, from slice T's manifest).** 35 tests labelled Z2 (the shim tests) select ptrace or DTrace, and the tracers host the shim hooks, so after Z1 those tests have nothing to run against. Settled:
+**Amendment, 2026-12-10 (delivery owner, from slice T's manifest).** 35 tests labelled Z2 select ptrace or DTrace, and the tracers host the runtime hooks, so after Z1 those tests have nothing to run against. Settled:
 - Z1 and Z2 stay two pull requests and land on main through one integration merge, so main never holds the state between them. The gate condition below is unchanged: it is proven on the tree Z1 merges onto, which contains X.
 - In Z1, the commit that removes the `ptrace` and `dtrace` values marks every Z2-labelled test that selects a tracer as ignored with the reason `removed in Z2`. Z2 deletes them. Z1 deletes nothing labelled Z2.
 - `tests/tracer_only.txt` marks those tests with a third field: `path::fn  Z2  tracer`.
@@ -239,18 +239,18 @@ Z1 does not wait for a release or for consumer pipelines (Q2). The dominance com
    - The ptrace branch of the planner, and the `SOCKET_*` ids in input.rs, proof.rs and eval.rs. An unknown id must verify as changed, with a test.
 4. Delete tests and CI: `tests/tracer_errors.rs`, `tests/macos_diagnostic.rs`, `tests/macos_record.rs`, `tests/normalize_recorder_fixtures*.py`, every Z1 entry in `tests/tracer_only.txt`, the ci.yml `macos-dtrace` job, the linux job's x32/userfaultfd and traced-budget steps, and overlay-matrix.yml's ptrace and DTrace modes and dominance job, with `dominance.py` and its tests (the archived `overlay-dominance-final` run is the record). Correct every doc that still mentions ptrace or DTrace, and make the Action's `dtrace` input a no-op that prints one notice.
 
-**Z1 keeps:** `Trace` with `touched`, `seen`, `listings`, `overlay_*`, `footprint`, `bound_priors`, `written`, `created_dirs`, `keys`, `priors`, `oid_epoch`, `oid_attrs_changed`, `file_command_writes`, `unsound`, `unplannable`, `status` and the shim fields; `Touch`; `ExitKind`; overlay-only `Provenance`; the `identity` module; `OVERLAY_VERSION`, `PROOF_VERSION` and the plannable floor; `hook/{mod,config,store}.rs`; the `__sandbox`, `__overlay_guard`, `__overlay_windows_guard` and `__fuse_guard` helpers; the fault-injection feature; `libc`.
+**Z1 keeps:** `Trace` with `touched`, `seen`, `listings`, `overlay_*`, `footprint`, `bound_priors`, `written`, `created_dirs`, `keys`, `priors`, `oid_epoch`, `oid_attrs_changed`, `file_command_writes`, `unsound`, `unplannable`, `status` and the runtime-hook fields; `Touch`; `ExitKind`; overlay-only `Provenance`; the `identity` module; `OVERLAY_VERSION`, `PROOF_VERSION` and the plannable floor; `hook/{mod,config,store}.rs`; the `__sandbox`, `__overlay_guard`, `__overlay_windows_guard` and `__fuse_guard` helpers; the fault-injection feature; `libc`.
 
 **Z2 commits:**
-1. Remove shim integration from run.rs, main.rs and the view. `STOOP_SHIMS`, if set, prints one removal notice.
-2. Delete `src/shim/**`, `shims/**`, the trace shim fields and `ShimActivity`, the runtime-hook evidence joins in environment relevance and write targets, and `stoop prune --shims`, which then exits 2 with a removal message.
-3. Delete `tests/shim_*.rs`, `tests/common/shim.rs`, `tests/fixtures/shim/**`, the Z2 manifest entries, and the workflows `shim-core.yml`, `shim-node.yml` and `shim-python.yml`. Correct the runtime-hook docs.
+1. Remove runtime-hook integration from the run, command entry, and view code. The retired environment option prints one removal notice.
+2. Delete runtime-hook implementations, observation fields, evidence joins, and the retired cleanup option, which exits 2 with a removal message.
+3. Delete the runtime-hook tests, fixtures, manifest entries, and workflows. Correct the runtime-hook docs.
 
 **Z1 and Z2 acceptance:**
 - The golden digest and signature are unchanged. X, Z1 and Z2 ship in one release, so users see one cold start either way, but a digest that moves during a deletion means the deletion changed what an overlay proof says.
 - An old ptrace proof in the store produces `provenance changed`, not a crash, and is re-recorded.
 - `git grep -nIE 'ptrace|seccomp|dtrace|STOOP_MACOS_TRACE' -- src tests` after Z1 matches only the `STOOP_MACOS_TRACE` notice, the old-proof fixture above, and their tests.
-- The equivalent grep for `shim|STOOP_SHIM` after Z2 matches only `tests/action_shim.rs`, `action/**` and the notice.
+- The retired runtime-hook implementation is absent; removal notices and compatibility tests remain.
 
 ## 4. Slices
 
@@ -351,7 +351,7 @@ All prefixed S3-. "Owns" means no other slice edits those files at the same time
 ### T. Tests run under the overlay
 - Owns: `tests/**` (except M2's new files), `#[cfg(test)]` modules in files not owned by another slice at the time, ci.yml (new job `tests (overlay)`), and new `tests/tracer_only.txt` (lines of the form `path::fn  Z1|Z2`).
 - Rules: 
-  1. A test whose subject is ptrace, DTrace or shims pins `--observer ptrace|dtrace`, or `Observer::Ptrace|Dtrace` in-process, and is listed in the manifest.
+  1. A test whose subject is ptrace, DTrace or runtime hooks pins `--observer ptrace|dtrace`, or `Observer::Ptrace|Dtrace` in-process, and is listed in the manifest.
   2. A shared test passes under both observers. Behaviour that differs by contract (network refusal, socket facts, exec diagnostics) is asserted only when a tracer is the observer, through `support::observer()`.
   3. On macOS, tests that launch an observed run, plus `mount_conformance`, skip with a printed reason unless `STOOP_OVERLAY_TESTS=1`.
   4. No test is deleted in T.

@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths: &overlay_inputs
       - 'src/**'
-      - 'shims/**'
       - 'action/shared/metrics-exclusion.json'
       - 'collector/badge/**'
       - 'site/static/AGENTS.md'
@@ -78,7 +77,6 @@ jobs:
           STOOP_NO_RECORD: '0'
           STOOP_OFF: '0'
           STOOP_FULL: '0'
-          STOOP_SHIMS: 'off'
           STOOP_REPORT: 'off'
         run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
       - name: Write second Actions output
@@ -90,7 +88,6 @@ jobs:
           STOOP_NO_RECORD: '0'
           STOOP_OFF: '0'
           STOOP_FULL: '0'
-          STOOP_SHIMS: 'off'
           STOOP_REPORT: 'off'
         run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
       - name: Verify Actions outputs

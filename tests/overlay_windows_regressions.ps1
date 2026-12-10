@@ -31,7 +31,6 @@ foreach ($arg in @('run', '--root', $root, '--store', $store, '--key', 'short-re
         '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded)) {
     $start.ArgumentList.Add($arg)
 }
-$start.Environment['STOOP_SHIMS'] = 'off'
 $start.Environment['STOOP_REPORT'] = 'off'
 $process = [Diagnostics.Process]::Start($start)
 $stdout = $process.StandardOutput.ReadToEndAsync()
