@@ -253,10 +253,14 @@ impl Ignore {
 
     /// `key` is the root-relative or absolute text from `pathutil::to_key`.
     pub fn is_ignored(&self, key: &str) -> bool {
-        let k = key.as_bytes();
-        self.rules.iter().any(|r| r.matches(key))
+        self.is_ignored_bytes(key.as_bytes())
+    }
+
+    /// Match path bytes without losing non-UTF-8 names from Git directory listings.
+    pub(crate) fn is_ignored_bytes(&self, key: &[u8]) -> bool {
+        self.rules.iter().any(|rule| rule.matches(key))
             || self.folders.iter().any(|folder| {
-                k.starts_with(folder) && (k.len() == folder.len() || k[folder.len()] == b'/')
+                key.starts_with(folder) && (key.len() == folder.len() || key[folder.len()] == b'/')
             })
     }
 
@@ -290,8 +294,7 @@ impl Ignore {
 }
 
 impl Rule {
-    fn matches(&self, key: &str) -> bool {
-        let k = key.as_bytes();
+    fn matches(&self, k: &[u8]) -> bool {
         if self.anchored {
             // The pattern names a path; it also covers everything below it.
             for (i, &b) in k.iter().enumerate() {
@@ -358,6 +361,41 @@ mod tests {
             None,
             &[],
         )
+    }
+
+    #[test]
+    fn byte_names_use_the_same_ignore_rules() {
+        let mut ignore = ig(&["node_modules", "app/dist", "*.log", "docs/**/gen"]);
+        ignore.exclude_folder("cache/units");
+        assert!(!ignore.is_ignored_bytes(b"src/\xff.txt"));
+        assert!(ignore.is_ignored_bytes(b"src/\xff.log"));
+        assert!(ignore.is_ignored_bytes(b"app/dist/\xff"));
+        assert!(ignore.is_ignored_bytes(b"cache/units/\xff"));
+        for key in [
+            "node_modules/x/y.js",
+            "app/node_modules/x",
+            "app/src/modules.js",
+            "app/dist",
+            "app/dist/a.js",
+            "other/app/dist/a.js",
+            "a/b/x.log",
+            "a/b/x.txt",
+            "docs/a/b/gen/file",
+            "docs/a/b/other/file",
+            "/proc/self/maps",
+            "/etc/resolv.conf",
+            ".stoop/proofs/x.json",
+            "/etc/passwd",
+            "src/main.rs",
+            "cache/units/x",
+            "cache/units2/x",
+        ] {
+            assert_eq!(
+                ignore.is_ignored(key),
+                ignore.is_ignored_bytes(key.as_bytes()),
+                "{key}"
+            );
+        }
     }
 
     #[test]

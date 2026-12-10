@@ -581,11 +581,20 @@ fn receive_mount_fd(
         owner_state(control, true)?;
         let events = poll_fd(comm.as_raw_fd(), POLL_MS)?;
         if events & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            return super::super::fdpass::receive_fusermount_fd(comm);
+            return super::super::fdpass::receive_fusermount_fd(comm).map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    io::Error::new(
+                        error.kind(),
+                        format!("fusermount3 could not mount FUSE: {error}"),
+                    )
+                } else {
+                    error
+                }
+            });
         }
         if child.try_wait()?.is_some() {
             return Err(io::Error::other(
-                "fusermount3 exited before sending its descriptor",
+                "fusermount3 could not mount FUSE: helper exited before sending its descriptor",
             ));
         }
         if Instant::now() >= deadline {

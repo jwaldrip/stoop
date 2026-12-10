@@ -257,6 +257,7 @@ pub(crate) fn tracked_listing_applies(root: &Path, dir: &Path) -> bool {
 /// identified by its tracked names (see `listing_id`), and every decision whether a path counts as
 /// tracked comes from this reading too.
 pub(crate) struct TrackedNames {
+    #[cfg(unix)]
     root: PathBuf,
     /// Each directory, with the names the index tracks directly under it.
     dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>,
@@ -323,6 +324,7 @@ impl TrackedNames {
             }
         }
         Ok(Self {
+            #[cfg(unix)]
             root: root.to_path_buf(),
             dirs,
             files,
@@ -431,16 +433,26 @@ impl TrackedNames {
             .ok_or("a listed directory path is not valid UTF-8")?
             .replace(std::path::MAIN_SEPARATOR, "/");
         let mut names: Vec<Vec<u8>> = Vec::new();
+        let mut key = rel.as_bytes().to_vec();
+        if !key.is_empty() {
+            key.push(b'/');
+        }
+        let prefix_len = key.len();
         for name in self.names(&rel) {
-            let text = std::str::from_utf8(name)
-                .map_err(|_| format!("a tracked name under {rel} is not valid UTF-8"))?;
-            let key = if rel.is_empty() {
-                text.to_owned()
-            } else {
-                format!("{rel}/{text}")
-            };
+            key.truncate(prefix_len);
+            key.extend_from_slice(name);
+            if ignore.is_ignored_bytes(&key) {
+                continue;
+            }
+            #[cfg(unix)]
+            let entry = dir.join(bytes_path(name));
+            #[cfg(not(unix))]
+            let entry = dir.join(
+                std::str::from_utf8(name)
+                    .map_err(|_| format!("a tracked name under {rel} cannot be represented"))?,
+            );
             // A tracked name the working tree no longer holds is gone from the listing.
-            if fs::symlink_metadata(dir.join(text)).is_ok() && !ignore.is_ignored(&key) {
+            if fs::symlink_metadata(entry).is_ok() {
                 names.push(name.clone());
             }
         }
@@ -1325,6 +1337,28 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tracked_listing_preserves_non_utf8_names_and_matches_byte_patterns() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tmp("tracked-listing-non-utf8");
+        git(&root, &["init", "-q"]);
+        let dir = root.join("dir");
+        fs::create_dir(&dir).unwrap();
+        for name in [b"keep\xff.txt".as_slice(), b"drop\xff.log".as_slice()] {
+            fs::write(dir.join(std::ffi::OsStr::from_bytes(name)), b"x").unwrap();
+        }
+        git(&root, &["add", "--", "dir"]);
+        let tracked = TrackedNames::read(&root).unwrap();
+        let ignore = crate::ignore::Ignore::new(&["*.log".into()], None, &[]);
+        let mut expected = vec![b"keep\xff.txt".to_vec()];
+        assert_eq!(
+            tracked.listing_id(&root, &dir, &ignore).unwrap(),
+            format!("dl:{}", list_hash_of_names(&mut expected))
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn pseudo_random_bytes(len: usize) -> Vec<u8> {

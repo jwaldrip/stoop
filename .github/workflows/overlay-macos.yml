@@ -12,6 +12,7 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/overlay-macos-proof.sh'
+      - 'scripts/overlay-semantics.sh'
       - '.github/workflows/overlay-macos.yml'
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -52,3 +53,47 @@ jobs:
       - name: Exercise mounts and watchdog recovery
         # stoop: unwrapped, this test deliberately mounts and kills the observer under test.
         run: /bin/bash scripts/overlay-macos-proof.sh "$GITHUB_WORKSPACE/target/debug/stoop"
+      - name: Run macOS overlay semantics
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/overlay-semantics.sh "$GITHUB_WORKSPACE/target/debug/stoop"
+      - name: Select the current stoop shell
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: printf '%s\n' "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
+      - name: Write first Actions output
+        id: semantics_first
+        if: ${{ !cancelled() }}
+        shell: stoop sh {0}
+        env:
+          STOOP_OBSERVER: overlay
+          STOOP_STORE: ${{ runner.temp }}/s3m2-shell-store
+          STOOP_NO_RECORD: '0'
+          STOOP_OFF: '0'
+          STOOP_FULL: '0'
+          STOOP_SHIMS: 'off'
+          STOOP_REPORT: 'off'
+        run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
+      - name: Write second Actions output
+        id: semantics_second
+        if: ${{ !cancelled() }}
+        shell: stoop sh {0}
+        env:
+          STOOP_OBSERVER: overlay
+          STOOP_STORE: ${{ runner.temp }}/s3m2-shell-store
+          STOOP_NO_RECORD: '0'
+          STOOP_OFF: '0'
+          STOOP_FULL: '0'
+          STOOP_SHIMS: 'off'
+          STOOP_REPORT: 'off'
+        run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
+      - name: Verify Actions outputs
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          FIRST_OUTPUT: ${{ steps.semantics_first.outputs.v }}
+          SECOND_OUTPUT: ${{ steps.semantics_second.outputs.v }}
+        run: |
+          test "$FIRST_OUTPUT" = seen
+          test "$SECOND_OUTPUT" = seen
+          echo 'PASS S6 Actions outputs: first=seen second=seen'

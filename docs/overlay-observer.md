@@ -1,290 +1,163 @@
-# Overlay observer: design and slice plan
+# Overlay observer design
 
-## Amendment (Jason, 2026-12-09): no confinement
+This record describes the overlay as it stands at commit `2d14b0ce`, the head of the wave 3 integration branch ([PR #326](https://github.com/jwaldrip/stoop/pull/326)) when this revision was written. The source under `src/` and `tests/` at that commit is the same as at `2d2d07e6`; the later commit changes only `scripts/overlay-cli-proof.sh`. `origin/main` at `dc04f34f` does not have this code yet: its overlay source is the wave 2 integration at `b3c7b538`. The released observer is still the syscall tracer: ptrace on Linux, and DTrace on macOS only when `STOOP_MACOS_TRACE=dtrace` is set. On this commit, `--observer overlay` selects the overlay. `auto` uses the tracer on Linux. On macOS, `auto` runs without a proof unless `STOOP_MACOS_TRACE=dtrace` is set (`observer_available` in `src/run.rs`, lines 6548 to 6550; `supported` in `src/trace/mod.rs`, lines 50 to 60). The default changes only in the release described in [the flip plan](overlay-flip-plan.md).
 
-Confinement is dropped on every OS. Where the spec below describes it, read as follows.
+A claim that depends on an open pull request names that pull request. A requirement that the flip adds, and that this commit does not have, is marked as a requirement.
 
-- The proof claim is: everything the command read through the observed view was recorded. Reads outside the observed roots, network, time and randomness are untracked by contract.
-- Observed roots: the checkout, plus tool-cache roots taken from PATH (`~/.cargo`, `~/.npm`, `$RUNNER_TOOL_CACHE`), plus any `--root PATH`. Everything else is untracked.
-- Linux: no `pivot_root` and no minimal `/dev`. The launcher unshares a mount namespace and a PID namespace. Neither restricts what the command may read: they exist only so teardown is unconditional, because when the namespace's init dies the kernel kills every descendant (setsid and daemonized children included) and destroys the private NFS mounts. It mounts the NFS export over the checkout path (and the other roots) before running the command as the caller's uid, with a fresh procfs inside the private mount namespace.
-- macOS: no Seatbelt profile and no `sandbox_init`. Mount over the observed roots, with the watchdog below.
-- Windows: no confinement gate. The command runs from a mapped SMB drive, with its working directory translated to the same relative location in that drive. The original checkout stays in place. Arguments and environment variables are unchanged, so absolute paths they contain can still refer to the unobserved host checkout. Tools that embed their working directory see the drive-letter path. The path mode is part of the proof's view hash.
-- Unconditional teardown (section 7), the veto list, the `view` hash, and the `overlay-nfs` / `overlay-smb` observer kinds all stay. `confinement` in the provenance fields is dropped.
+## The observed view
 
-Everything else in the spec stands, including write-through (not copy-up), directory-handle host reads, SMB 2.1 with NTLMv2 and HMAC-SHA256 signing, no new crates, and the slice order.
+The overlay serves the checkout to the command through a filesystem mount. Each request the command makes reaches a `Host` implementation, which records it and writes through to the real checkout. Before a write, the host saves the path's prior state, so a failed or killed command leaves the checkout as the command left it. The protocol frontends (NFS on Unix, the FUSE server on Linux, SMB on Windows) turn client requests into `Host` calls and record nothing themselves (`src/overlay/mod.rs`, lines 108 to 113).
 
-The shared trait lives in `src/overlay/mod.rs`. Change a signature only in a change that updates every implementation.
+The checkout is the observed root. A runtime-hook home is a second root only while runtime shims are enabled (`overlay_view` in `src/run.rs`). Tool directories such as `~/.cargo` are outside the view (`ViewInput::roots` in `src/run.rs`).
 
-## Spec
+The proof claims that everything the command read through the view was recorded. The overlay is not a sandbox, and it does not stop a command from reading other paths (`src/overlay/mod.rs`, lines 12 and 13).
 
-**Status:** this is a spec. I edited no files. Claims marked [INFERENCE] or "unproven" have not been checked against a running system.
+## Serving the checkout
 
-## 1. Goal
-`stoop run` runs one command inside a view of the host filesystem that stoop serves itself. Every path the command's process tree can reach is either recorded the first time it is touched, or refused the same way on every run. The result fills the existing `Trace` struct (src/trace/mod.rs:178-252), so `run.rs` and `proof.rs` keep building proofs the way they do now.
+### Linux
 
-## 2. Corrections to the brief
-- **Write through to the host; don't use a copy-on-write upper layer.** ovnfs keeps the source untouched until `apply` (copy-up in overlay/overlay.go:717-971, rename :1399-1631, whiteouts :1907-1965). A CI step is different: its writes have to land in the real checkout, including when it fails or is killed. Before the first change to any path, the server saves that path's prior state, then applies the write. That gives `build_priors` (run.rs:6283) exactly what it needs.
-- **The host reader must use directory handles, not paths.** ovnfs reads the host by path (overlay/layer.go:20-33, hostops.go:294-309). On macOS and Windows stoop mounts over the very paths it serves, so the server would loop back into its own mount. On Linux this doesn't matter: the mount exists only inside the command's namespace, which the server never sees.
-- **Use SMB 2.1, not 3.1.1.** ovnfs picks 3.1.1 (negotiate.go:69-83) and signs with AES-CMAC/GMAC (conn.go:698-716). Microsoft documents that Windows 11 24H2 and Server 2025 still accept dialect 2.0.2 by default and require signing; 2.x signs with HMAC-SHA256. Choosing 0x0210 means `ring` covers signing, with no AES, CMAC, SHA-512 preauth or key derivation. Unproven until slice S7 runs.
-- **macOS needs AppleDouble handling (nfs/appledouble.go).** The macOS NFS client writes a `._name` file next to every new file (docs/platforms.md:55-61). With write-through, those would land in the checkout. The server keeps them in memory, never lists them, and never records them.
-- **Attributes returned with directory listings are a soundness hole.** READDIRPLUS replies, and Windows' directory cache filled from QUERY_DIRECTORY, let the client answer a `stat` without asking the server. The fix is in §5.
-- **The shim is not an observer.** It adds runtime-hook evidence on top of whichever observer runs (src/shim/mod.rs:1-24).
-- **Windows `D:` (the Actions workspace) moves to ReFS on 2026-11-30**, per the runner-images readme. ReFS file IDs are 128-bit.
+The launcher tries four tiers in order. A tier that fails before the command starts, with its teardown complete, hands over to the next tier. A command that has started is never launched again.
 
-## 3. Use a crate or port from ovnfs
-| Piece | Decision | Why |
-|---|---|---|
-| NFSv3, MOUNT, RPC/XDR | Port from ovnfs | nfsserve 0.11 and nfs3_server 0.12 are BSD-3-Clause (compatible), but both pull in tokio, async, anyhow and tracing, and neither has ovnfs's macOS client workarounds. |
-| SMB2 | Port from ovnfs at dialect 2.1 | smb-server 0.12.2 (MIT) is 97k lines, needs tokio "full", async-trait, binrw, aes-gcm and cap-std, and was first published 2026-04-30. |
-| NTLMv2 / SPNEGO | Port `smb/auth` (ntlm.go, spnego.go, md4.go). Write MD5 and HMAC-MD5 by hand and test them against the RFC 1321 and RFC 2104 vectors. HMAC-SHA256 comes from `ring`. Don't offer key exchange, so no RC4 is needed. | The `sspi` crate is heavy. Whether Windows clients accept a session without key exchange is unproven until S7. |
-| Win32 calls | Add `windows-sys` 0.52 as a direct dependency | It is already in Cargo.lock through ring 0.17.14, so no new crate enters the build. |
-| macOS Seatbelt | FFI to `sandbox_init` | No crate needed. |
+| Tier | Needs | Scope |
+| --- | --- | --- |
+| `fuse-userns` | `/dev/fuse`, and permission for user, mount and PID namespaces | Private to the run |
+| `fuse-sudo` | `/dev/fuse`, and passwordless `sudo -n` | Private to the run |
+| `nfs-sudo` | Passwordless `sudo -n`, and a loopback NFS mount | Private to the run |
+| `fuse-host` | `/dev/fuse` and `fusermount3` | Visible to the whole host; last resort |
 
-**Net: no new crates.**
+`STOOP_OVERLAY_TIERS` restricts and orders the tiers, for diagnosis. `STOOP_DEBUG` prints each tier that fails and the reason (`launch_linux_overlay` in `src/run.rs`, from line 7077).
 
-## 4. The ovnfs code to port
-**NFS (about 4.4k Go lines kept or adapted):**
-- rpc.go:325-417 (framing, AUTH_NONE/AUTH_SYS) and :497-522 (dispatch, with the v4 branch removed)
-- xdr.go:9-177
-- mount.go:3-55: MNT succeeds only for a per-run secret path
-- v3.go:16-297: drop the recall hooks
-- v3file.go: WRITE at :416 replies FILE_SYNC
-- v3ns.go: MKNOD at :309 creates FIFOs and sockets only
-- v3dir.go:8-206: READDIRPLUS returns NOTSUPP
-- v3attr.go:313-374
-- attr.go:249-305: 64-byte handles, keeping `fhSpread` (:257-276) for the macOS client's handle hashing
-- dir.go:10-294: cookies, verifier (:157-175), `resume3` (:95-118)
-- status.go:9-106: keep the macOS EEXIST→INVAL case (:44-59)
-- order.go:5-73
-- appledouble.go, plus a virtual `.metadata_never_index` so Spotlight skips the mount
-- server.go, without the recall code at :167-195
+### macOS
 
-Drop: every v4*.go, writebehind.go, kept.go, dirchange.go, and serve_unix.go:38-96.
+stoop serves the checkout over NFS through a Unix socket and mounts it with `/sbin/mount_nfs` (`src/overlay/launch_unix.rs`, lines 135 and 501). A guard process supervises the command and removes the mount. When macOS denies access to the mount, the launcher asks for the terminal or agent app to be allowed under Network Volumes (`src/overlay/launch_unix.rs`, line 755).
 
-**SMB (about 3.5k Go lines, [INFERENCE]):**
-- conn.go:404-530 and :622-648 (transport, credits, compounding), plus only the HMAC branch of :698-716
-- header.go; negotiate.go fixed to 0x0210 with no negotiate contexts
-- session.go:14-179; tree.go:8-81: accept IPC$ but drop the srvsvc/DCE-RPC code in ipc.go
-- create.go:508-1249, rw.go, dir.go:29-183, info.go, setinfo.go, lock.go
-- ioctl.go:16-188: everything except what clients need returns NOT_SUPPORTED
+On 2026-12-10 the semantic probe ran on Apple silicon and Intel hosted runners. Cases S1, S2, S6 and S7 passed on both. Cases S3, S4 and S5 were refused with `not recorded: it reads .git` on both, and each job reported `overall: FAIL` before it was cancelled. The probe is on the branch `probe/s3m2-macos`, not in this commit.
 
-Drop: oplocks and leases (grant none), notify.go (NOT_SUPPORTED), CMAC, KDF, GMAC, encryption, multichannel, durable handles.
+A file-system capture matched to the server's request log (probe run 48479214023, jobs 148922286049 and 148922286500) identifies the reader as `fseventsd`, the macOS file-event daemon. After files are created in a repository, it walks the new tree. The mount covers the checkout for every process on the machine, so its lookups and listings under `.git` reach the server, and the command never names `.git`. In probe run 48475744577, whose runs started after the files were created, every case recorded and skipped. PR #323 removes the `.git` refusal under the owner's decision Q8, so that refusal does not apply once it merges.
 
-Windows glue: mount_windows.go:98-153 (WNetAddConnection4W with an SSPI identity) and :234-242 (port chosen by OS build); smbaccount_windows.go becomes a per-run account held in memory.
+Recording in a git checkout on macOS is unproven until a macOS run on a tree with PR #323 has passed.
 
-**Lifecycle code to keep:** mount_process_unix.go:18-76 (5 s command deadlines), mount_unix.go:106-141, mount_darwin.go:75-92 (mount table via getfsstat with MNT_NOWAIT), guard_darwin.go:9-35 (kqueue NOTE_EXIT), vnodes_darwin.go:10-25 (warning in `stoop doctor`).
+### Windows
 
-**Drop:** the guard.go restart logic (it reattaches and never unmounts, :132-138), the router/registry, tune, watch, git, remote, store, fuse, winfsp and kmod.
+stoop serves the checkout through its built-in SMB server. The command runs from a mapped drive that corresponds to the checkout. The overlay needs Windows build 26100 or later (`src/overlay/launch_windows/runner.rs`, lines 43 to 50). Absolute paths in arguments or the environment can still name the original checkout, and the mapped drive does not cover them. [Issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks this gap, and it blocks adding a Windows release target. `release.yml` has no Windows target, so no published release carries a Windows binary.
 
-## 5. Shared contract (S1 lands it first)
-```rust
-// src/overlay/mod.rs
-pub struct Node(pub u64); // per run, never reused: (dev,ino) or (volume serial, FILE_ID_128)
-pub trait Host: Send + Sync {
-    fn root(&self, export: u32) -> Node;
-    fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)>;
-    fn getattr(&self, n: Node) -> io::Result<Attr>;
-    fn setattr(&self, n: Node, s: &SetAttr) -> io::Result<Attr>;
-    fn readlink(&self, n: Node) -> io::Result<OsString>;
-    fn read(&self, n: Node, off: u64, buf: &mut [u8]) -> io::Result<(usize, bool)>;
-    fn write(&self, n: Node, off: u64, data: &[u8]) -> io::Result<Attr>; // synchronous, write-through
-    fn create(&self, dir: Node, name: &OsStr, kind: NewKind, exclusive: bool) -> io::Result<(Node, Attr)>;
-    fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()>;
-    fn rename(&self, fd: Node, f: &OsStr, td: Node, t: &OsStr) -> io::Result<()>;
-    fn link(&self, n: Node, dir: Node, name: &OsStr) -> io::Result<Attr>;
-    fn list(&self, dir: Node, attrs: bool) -> io::Result<Arc<Listing>>; // whole snapshot; protocol code pages it
-    fn statfs(&self) -> io::Result<Statfs>;
-}
-```
-**Where recording happens.** Recording lives inside the one `Host` implementation for each OS family, so the NFS and SMB servers record the same way and protocol code never records anything.
+On 2026-12-10 the probe's S1 to S7 cases passed on windows-2025. windows-2022 is below the build floor.
 
-**How requests map to the `Trace`:**
-- A lookup that finds the path, a getattr or access check, or an SMB create or query-info sets `touched[p].read`.
-- A read also sets `.content`.
-- A readlink marks the link itself.
-- A listing sets `.listed` and stores `listings[dir]` from every name in the snapshot `Host::list` returns, recorded at call time even if a protocol client pages through only part of it. This is a dependency on the full directory content: it can only over-invalidate, never under-record. Protocol servers page the returned snapshot without further `Host` calls.
-- An SMB listing also marks every returned entry `.read`, because Windows can answer later stats from it.
-- A failed lookup inside a root is still recorded as touched, so the path is recorded as absent (`a`).
-- On first access, `seen[p]` stores the server's own fstat of the path.
-- On the first change to a path, the server hashes or lists the existing target first, then applies the change. That fills `priors`, `keys`, `written`, `created_dirs`, `footprint.inodes` and `file_command_writes`.
-- Paths are the server's canonical host paths, so a symlink or bind-mount alias can't hide a read.
-- stoop's own state directory and the server's socket directory are hidden from the view.
+### Launch failures
 
-**Provenance.**
-- The `tracer` field becomes `overlay-nfs` or `overlay-smb`, with its own `OVERLAY_VERSION`.
-- Add two optional fields: `confinement` (for example `linux-ns-1`) and `contract` (2 means network and time are not tracked).
-- Skip serializing them when they are empty, so ptrace and DTrace proof digests don't change. `is_current` compares them, so proofs from different observers stay unusable to each other, as today (mod.rs:90-97).
-- `Proof` gains `view: Option<String>`: a hash of the observed roots, pinned identities, policy text and exposed sockets. Reuse compares it the same way `allow_network` is compared now (run.rs:4802).
+Before the command starts, a failed launch prints `stoop: not traced (<reason>); running without a proof`, and the command runs. Its exit status is returned (`src/run.rs`, line 5943). On Linux, the reason lists one entry for each tier attempted. A failure after the command has started cannot produce a proof.
 
-**Veto: run the command but record nothing** when any of these happen:
-- the host returns an error that isn't an ordinary errno;
-- the recorder hits its cap;
-- an input's identity at recording time differs from its first-access identity and the run didn't write it;
-- confinement or teardown fails;
-- unit mode is requested (it stays on ptrace in v1);
-- something writes stoop's runtime-hook install.
+On this commit, an explicit `--observer overlay` on a Windows build below 26100 exits with status 2 without running the command (`src/run.rs`, line 2929). The flip replaces that with the run-without-proof behavior.
 
-**Not tracked by contract, and no veto:**
-- network traffic, including TCP and abstract sockets;
-- time and randomness;
-- /proc, /sys, /dev and sysctl;
-- requests to macOS system daemons over Mach/XPC;
-- exposed host sockets;
-- `/proc/*/environ`. Env relevance stays the heuristic README:219 already describes. A lookup of `env` or `printenv` sets `reads_full_environment`.
+Two open items keep this from being reliable: the rootless sandbox problem under [Hosted runners and containers](#hosted-runners-and-containers), and the launch checks in [PR #321](https://github.com/jwaldrip/stoop/pull/321), which hold checks and partial fixes and are not complete.
 
-## 6. Confinement and what each proof can claim
-**Linux ships first.**
-- `sudo -n stoop __sandbox` starts a root helper. If sudo or the mount fails, stoop falls back to ptrace.
-- The helper's child does the following, in order:
-  1. Unshares mount, PID and IPC namespaces and makes `/` rprivate.
-  2. Calls mount(2) for `nfs` at `127.0.0.1:/<secret>` with `vers=3,proto=tcp,port=P,mountport=P,mountproto=tcp,addr=127.0.0.1,nolock,nordirplus,soft,timeo=600,retrans=2` and the nosuid and nodev flags.
-  3. The server serves the host's `/` and shows the pseudo-filesystem mount points as empty directories.
-  4. Calls `pivot_root(".", ".")`, then detaches the old root.
-  5. Mounts a fresh proc, read-only sysfs, a tmpfs `/dev` holding only null, zero, full, random, urandom and tty, a new devpts instance, tmpfs `/dev/shm`, and mqueue.
-  6. Closes every inherited descriptor and drops to the caller's uid and gids.
-  7. Sets NO_NEW_PRIVS (ptrace already does this, linux.rs:1060) and PDEATHSIG, then execs the command.
-- **Blocks:** every host path (none exists in the namespace), `/proc/<host pid>/root`, sudo and setuid binaries, device nodes, the host's `/dev/shm` and SysV IPC.
-- **Escapes:** daemons reachable over TCP or abstract sockets.
-- **Claim:** every file the process tree could reach was served and recorded on first access.
+## Inputs
 
-**macOS ships second.**
-- Observed roots are mounted over their own paths: the checkout, plus toolchain roots taken from PATH (`~/.cargo`, `~/.rustup`, `$RUNNER_TOOL_CACHE`, `/opt/homebrew`).
-- The server opens each root's directory handle before mounting, then uses only `*at` calls with O_NOFOLLOW.
-- `mount_nfs` connects through a 0700 Unix socket (mount_cmd.go:40-42).
-- A child process calls `sandbox_init` with deny-by-default:
-  - process, mach, network, sysctl and IPC operations are allowed;
-  - reads are allowed only on the observed roots, metadata of their parent directories, basic `/dev` nodes, a fresh TMPDIR, and the sealed system volume (`/System`, `/usr` except `/usr/local`, `/bin`, `/sbin`, the cryptex);
-  - the sealed volume is pinned as one synthetic input carrying the OS build, the same way DTrace provenance already does (macos.rs:58-64);
-  - writes are allowed only to the observed roots and TMPDIR.
-- **Blocks:** every other read, stat or exec, refused the same way on every run. The policy text is hashed into `view`.
-- **Escapes:** Mach/XPC daemons (trustd, opendirectoryd, launchd job submission), and descriptors handed in by outside processes.
-- **Claim:** every readable path was recorded, pinned to the OS build, or refused the same way every run.
-- **v1 scope:** command-line toolchains only. xcodebuild and simulator jobs fall back to DTrace.
+Each read the command makes through the view is an input. The rules in the list below are the owner's decisions Q4 to Q8 (see Decisions). They are in [PR #323](https://github.com/jwaldrip/stoop/pull/323), which is open. The paragraph after the list describes the wave 3 tree, which does not have them yet.
 
-**Windows drive-letter mode.**
-- The launcher maps each observed root to a drive and runs the command in the corresponding working directory. It does not rename or replace the host checkout.
-- Absolute paths in arguments or the environment still name their original locations; only accesses through the mapped drive are recorded.
-- **Teardown support:** the command tree runs in a job object.
-- **Confinement:** no documented mechanism is known to restrict an unmodified toolchain's reads.
-  - AppContainer/LPAC needs network capabilities just to reach SMB, and breaks registry, temp and pipe access.
-  - Restricted tokens either still admit most of `C:\` or need ACL rewrites across it.
-  - S9 measures both. Until one passes, Windows records observe-only proofs that never skip (decision D1).
+The rules in PR #323:
 
-## 7. Unmount and cleanup on every exit path
-**Linux:** the host never sees a mount.
-- **Normal exit:** the helper force-unmounts after the command exits.
-- **stoop dies:** the helper sees end-of-file on a pipe from stoop and SIGKILLs the namespace's init process.
-- **The helper dies:** init's PDEATHSIG fires.
-- **Either way:** when the PID namespace's init dies, the kernel kills the whole tree and destroys the mount namespace with its mounts. The `soft` mount option bounds any wait on a dead server; S3's kill tests have to prove this.
+- T1. In a git repository, a path is an input only if the checkout's own index tracks it. An untracked path is never an input, whatever the command did with it: looked it up, stat'ed it, received it from a directory listing, or opened and read it.
+- T2. Nothing under a directory that holds no tracked file counts: no file, no listing and no absent name. `node_modules`, `dist`, `target` and `.git` are the usual cases.
+- T3. In a directory that holds tracked files, a tracked file counts as it does today: by content, and by whether any execute bit is set. A listing counts by its tracked names. A name the command looked for and did not find stays an input and is compared against git, so creating the file changes nothing and `git add` makes the command run again.
+- T4. The decision is taken when the proof is assembled, from one reading of the index. A path is dropped only when it is certainly untracked. Where the volume folds case or normalisation, a path that matches a tracked name under folding is kept. If the index cannot be read, the run is not recorded.
+- T5. Where the tracked rule does not apply, everything counts as before: when there is no `.git` at the checkout root, or when a nested repository or submodule sits at or above the path.
+- T6. Outputs do not change. What the command writes inside the repository is recorded as an output whether git tracks it or not, must be in place for a skip, and can be restored with `--restore`.
+- T7. A path that does not count is not forgotten. The proof records its top-most untracked prefix as absent from git: one input per untracked directory, or per untracked file in a tracked directory, whatever the command did beneath it. Content never counts. Adding the path, or anything under that directory, to git makes the command run again, and from that run on it counts. Where the tracked rule applies, the absent input means that git does not track the path. The same meaning holds when the proof is assembled, when it is verified, and in the planner. The planner answers such an input from the commit tree alone, so an untracked output of an earlier step does not count either.
+- G1. Nothing under `.git` is an input, an output or a reason to refuse. Reads, writes, lookups and listings are treated alike. Two precisions. The restore store keeps its reserved-name checks: a declared output tree that holds `.git` or `.stoop` is not stored, and a stored entry naming one is not restored. A step whose job is to change the repository itself (fetch, commit, submodule update) is recorded like any other, and what it did under `.git` is neither checked for a skip nor restored. A `.git` line in `.stoopignore` is no longer needed and stays harmless.
+- G2. Blob ids stay sound. When git's own sources change during a run (configuration, attributes or the index), the run's blob ids are dropped and content hashes are used. The run is still recorded. The before and after comparison that detects the change is in [PR #317](https://github.com/jwaldrip/stoop/pull/317).
 
-**macOS:**
-- **The watchdog:** before the first mount, stoop double-forks a watchdog in its own session. It holds a pipe whose write end is close-on-exec in stoop, and watches stoop's exit with kqueue.
-- **If the pipe closes without a "done" byte**, the watchdog:
-  1. Kills the command's process group and its recorded descendants.
-  2. Force-unmounts every mount in reverse order.
-  3. Confirms the mounts are gone with getfsstat (MNT_NOWAIT), retrying a bounded number of times.
-- **Signals:** stoop forwards INT, TERM and HUP to the command, waits, then unmounts.
-- **Panics:** the release profile aborts on panic (Cargo.toml), which also takes the watchdog path.
-- **Next start:** each start first clears any stale stoop mounts, and nothing ever stats inside a mount that might be dead.
+On the wave 3 tree, the rules above are not in the code. Every file the command reads counts by content, whether git tracks it or not. A lookup that finds nothing counts, so creating that name later makes the run repeat (`lookup_entry` in `src/overlay/host_unix.rs`, from line 1945). A directory listing records the directory. On Unix, it records the entries as well only when the listing returns attributes (`list` in `src/overlay/host_unix.rs`, line 870, and `lookup_entry`, line 1945). On Windows, it records each entry it returns, because the Windows host records every entry it looks up (`src/overlay/host_windows.rs`, lines 1220 to 1233 and 1723). FUSE listings return names only (`src/overlay/fuse/dispatch.rs`, line 240). NFS listings carry no attributes (`src/overlay/nfs/dispatch.rs`, line 56). SMB listings request attributes (`src/overlay/smb/files.rs`, line 810). The checkout root's listing is never an input for a whole-command proof. The production path passes `RootListing::Drop` (`src/run.rs`, lines 7561 and 7858). A change only to a file's modification time does not make the run repeat. A content change does. Environment variables follow the existing relevance rule (`src/env_relevance.rs`). The GitHub Actions event payload is not yet an input: how `GITHUB_EVENT_PATH` counts is part of PR #323. Today a `.git` access is refused with `not recorded: it reads .git` (`src/run.rs`, lines 7976 to 7982), and PR #323 removes that refusal. A command that inherits a writable file or directory from its caller runs with no check. PR #321 adds that check; the wave 3 tree handles only the MCP status descriptor (`src/main.rs`, lines 1572 to 1597).
 
-**Windows:**
-- **The command tree:** kill-on-job-close kills it when stoop dies.
-- **The watchdog:** it runs outside the command's job, waits on stoop's process handle, then cancels the drive mappings. If an enclosing job kills both stoop and the watchdog, the next start repairs the mappings.
-- **Next start:** each start repairs anything left over.
-- **Stale mappings:** a random 127.x.y.z address per run avoids error 1219 when a stale mapping survives [INFERENCE].
+## Limits
 
-## 8. Slices
-"Depends on" lists what must land first. S2 and S7 only need S1's signatures, so they start in parallel with S1.
+- Not tracked: network traffic, the clock and randomness. A step that depends on the network can be recorded and skipped. Name the external state with `--probe CMD` (`src/main.rs`, line 130). `--allow-network` is still accepted. The flip makes it a no-op.
+- Not tracked: reads outside the checkout, including tool directories such as `~/.cargo`, `~/.npm`, `~/.rustup` and `RUNNER_TOOL_CACHE`. A toolchain updated in place at the same path is not noticed. On Windows, absolute paths that bypass the mapped drive are not seen.
+- A change that another process makes during the run is compared with what the command read when the run ends. A difference refuses the proof. A change reverted before the run ends leaves no trace.
+- Not tracked: permission bits other than the execute bit, owners, timestamps, free space, filesystem type, the absolute checkout path, and relationships between hard-linked inodes. The content ID records whether any execute bit is set (`src/input.rs`, lines 107 and 208). The owner accepted the rest as review risks.
+- On `fuse-host`, another process of the same user can reach the mount, and its reads are attributed to the run. On macOS the mount covers the checkout for every process on the machine, so their reads are attributed to the run as well.
+- Untracked files (PR #323, Q7). A step that reads only installed dependencies or build output does not run again when they change, because it never reads the inputs that changed. For example, a step that reads only `node_modules` does not run again after a lockfile-only bump, because it never reads the lockfile. A test step that reads only `dist` is skipped when `dist` changed. Generated code that is never committed, and a new source file that waits until it is added to git, have the same effect. The lever is `--probe`, for example `--probe 'git hash-object package-lock.json'` on the step that depends on installed packages. Adding that path, or anything under its directory, to git makes the command run again, and from that run on it counts (T7).
+- Git history (PR #323, Q8). A commit-message check, a changed-files script or a version stamp that reads `.git` is recorded once and skipped on later commits. Leave such a step unwrapped, or give it a probe (`--probe 'git rev-parse HEAD'`).
+- System services on macOS (measured on the probe runs). The macOS file-event daemon and the search indexer can read the attributes of files in the checkout during a run. With PR #323, a tracked file one of them touches is recorded as an input although the command did not read it. That can only cause an extra run later, never a wrong skip. It is most likely for files created or changed just before the run.
+- Inherited descriptors (PR #321, not in the wave 3 tree). A command that inherits a regular file or a directory inside the repository from its caller runs without a proof, with a message that names the descriptor and the path. Standard output is almost always a pipe and is unaffected, and so is a redirect inside the wrapped command.
+- Repository-changing steps (PR #323, G1). A step whose job is to change the repository itself, such as a fetch, a commit or a submodule update, is recorded like any other. What it did under `.git` is neither checked for a skip nor restored.
+- No Git index (PR #323). When git cannot list the index (git is missing, or it refuses the checkout's ownership), a run in a git checkout is not recorded. The reason reads `cannot list the Git index`.
 
-**S1. Contract, Unix `Host`, recorder.** No dependencies; lands first.
-- Owns: src/overlay/{mod,recorder,host_unix}.rs and the adapter that produces a `Trace`.
-- Done when:
-  - tests that drive `Host` on a temp tree produce the same `Input` list through `build_inputs` as `identify()` does;
-  - the prior state is saved before the first write;
-  - a change to a file from outside the run, after its first access, vetoes the proof.
+## Recording refusals
 
-**S2. NFSv3 server.** Depends on S1's signatures.
-- Done when:
-  - a conformance script (create, write, rename, symlink, link, chmod, truncate, mmap, readdir) gives the same results on the mount as on a native directory, on Ubuntu with sudo and on macOS as a user mount;
-  - READDIRPLUS returns NOTSUPP;
-  - no `._` files exist on disk afterwards.
+In each case below the command still runs, and no proof is recorded.
 
-**S3. Linux launcher.** Depends on S1 and S2.
-- Done when:
-  - a `cargo build` fixture passes on ubuntu-24.04 and ubuntu-24.04-arm;
-  - these attempts all fail: reading through `/proc/1/root`, `sudo`, opening a device node, using an inherited descriptor, reading a file in the host's `/dev/shm`;
-  - after SIGKILL of stoop, the helper or init mid-build, the host mountinfo has no 127.0.0.1 NFS line, no stoop-tagged processes remain, and the checkout is intact.
+- A change to a GitHub Actions file command. The files are `GITHUB_OUTPUT`, `GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_STATE` and `GITHUB_STEP_SUMMARY`. A changed file gives `it wrote a GitHub Actions file command`. A file that cannot be read, is not a regular file, or is larger than 16 MiB gives `cannot verify GitHub Actions file command <NAME>` (`src/gha/file_commands.rs`, from line 5; `src/run.rs`, line 7029).
+- A file whose content changed while its size and modification second stayed equal, when an earlier proof recorded its content (`src/run.rs`, lines 6336 and 7456).
+- A repository path, or a symlink target, with bytes that are invalid UTF-8 (`src/run.rs`, lines 7887 to 8055).
+- A write to `.stoopignore` (`build_outputs` in `src/run.rs`, from line 7675).
+- A recorder limit: 2^20 paths (`src/overlay/recorder.rs`, line 10), or a listing with more names than the trace accepts. The message names the limit.
+- Other evidence failures, such as a failed probe or a failed teardown, also prevent a proof (`launch_overlay` in `src/run.rs`; `src/run.rs`, line 5993).
 
-**S4. run.rs integration.** Depends on S1.
-- Owns: trace/mod.rs, version.rs, proof.rs, run.rs, main.rs (doctor) and README.
-- Covers: observer selection (`auto`, `overlay`, `ptrace`, `dtrace`), the `view` and `contract` fields, the network contract, unit-mode refusal, and the shim footprint built from server-side writes (compose.rs:230-252).
-- Must apply the Unix `Host`'s hidden-name filter (its exported `hidden()` set) when validating overlay listings through `identity::matches`. `Host::list` omits those names from recorded listings, so comparing against the raw directory listing returns Changed: a safe false veto that S4 removes.
-- Done when:
-  - record then skip works;
-  - editing a recorded input forces a run, while editing an unrecorded file still skips;
-  - ptrace and overlay proofs are never used for each other.
+Not in this commit: a file replaced while the command holds it open and then reads it; a writable or directory descriptor inherited from the parent (PR #321); on macOS, a process started by the command that is still alive when the command exits. The owner's plan places these in wave 3.
 
-**S5. Differential corpus.** Depends on S3 and S4.
-- Runs `cargo build`, `npm ci` with tests, `pytest` and `make` under both ptrace and the overlay.
-- Done when:
-  - every ptrace input outside /proc, /sys and /dev also appears in the overlay's set;
-  - a `make` target whose only dependency is a stat reached through `ls -l` reruns after that file's mtime changes.
+## Filesystem differences by tier
 
-**S6. macOS.** Depends on S1, S2 and S4.
-- Done when, on macos-latest (arm64) and macos-15-intel:
-  - the corpus passes;
-  - reads of `~/.ssh` and `/usr/local` are refused;
-  - after SIGKILL of stoop, no stoop mount remains after 10 s;
-  - after killing both stoop and the watchdog, the next run clears the stale mount;
-  - the input sets match the existing DTrace job (ci.yml:179-206).
+The table shows what the mount does differently for each way of serving the checkout. "Not established" means the tree does not settle the behaviour; it does not mean the behaviour fails. "Yes" and "no" describe what the code does on the wave 3 tree. Cells tagged PR #316 are measured results from that pull request's conformance check (run 48477478709), not wave 3 behaviour. The notes below the table give the evidence.
 
-**S7. SMB 2.1 server with NTLMv2.** Depends on S1's signatures.
+| Behaviour | fuse-userns | fuse-sudo | nfs-sudo | fuse-host | macOS | Windows |
+| --- | --- | --- | --- | --- | --- | --- |
+| Unix socket: connect across the mount edge (note 1) | not established | not established | not established | not established | not established | not applicable (note 2) |
+| Unix socket: node created inside the mount (note 2) | yes | yes | yes | yes | yes | refused |
+| `O_TMPFILE` (note 3) | not established | unsupported (PR #316) | unsupported (PR #316) | unsupported (PR #316) | not applicable (Linux flag) | not applicable (Linux flag) |
+| `RENAME_EXCHANGE` (note 4) | not established | yes (PR #316) | unsupported (PR #316) | yes (PR #316) | not established | not applicable (Linux call) |
+| `RENAME_NOREPLACE` (note 4) | not established | not established | not established | not established | not established | not applicable (Linux call) |
+| Hard link across the edge (note 5) | EXDEV between exports | EXDEV between exports | EXDEV between exports | EXDEV between exports | EXDEV between exports | error 17 between exports |
+| Private PID namespace (note 6) | yes | yes | yes | no | no | no |
+| One request at a time per mount (note 7) | no on this tree; yes after PR #315 | no on this tree; yes after PR #315 | one per connection | no on this tree; yes after PR #315 | one per connection | one per SMB client connection |
 
-**S8. Windows `Host`.** Runs in parallel with S7.
-- Covers: handle-relative NtCreateFile, FILE_ID_INFO identities (for ReFS), reparse points.
+1. Unix sockets across the edge. The launcher connects only to its own control sockets (`src/overlay/launch_linux.rs`, line 656; `src/overlay/launch_unix.rs`, line 1002). No test connects to a socket on either side of the mount edge. The owner's earlier runs reported sockets across the edge as unavailable. No log in the tree records that, so the table keeps "not established". A socket outside the checkout is reached by its host path directly, and the proof does not record that connection.
+2. Socket nodes. FUSE creates them (`src/overlay/fuse/dispatch.rs`, lines 340 to 342; `src/overlay/host_unix.rs`, line 1074). The NFS frontend creates them for MKNOD type 6 (`src/overlay/nfs/namespace.rs`, lines 98 to 104). Windows refuses socket and FIFO nodes (`src/overlay/host_windows.rs`, lines 1508 to 1509).
+3. `O_TMPFILE`. On the wave 3 tree, no code under `src/overlay` or in the tests refers to it. The FUSE create handler reads only `O_EXCL` and `O_TRUNC` (`src/overlay/fuse/dispatch.rs`, lines 491 to 515), and an unknown operation returns `ENOSYS` (line 518). PR #316 measures it: the native filesystem returns ok, and the overlay returns unsupported on fuse-sudo, nfs-sudo and fuse-host (run 48477478709, jobs 148916500734, 148916500839 and 148916500678). The fuse-userns tier is not established.
+4. Renames. On the wave 3 tree, the FUSE server passes the flags to the host (`src/overlay/fuse/dispatch.rs`, lines 369 to 390; the host call is at line 387). The Unix host accepts the flag bits and calls `renameat2` on the checkout (`src/overlay/host_unix.rs`, lines 1136 to 1147 and 1221 to 1226). On macOS the host maps the exchange flag to `RENAME_SWAP` (`src/overlay/host_unix.rs`, line 1238). The NFS rename carries no flags (`src/overlay/nfs/virtual_host.rs`, lines 325 to 357), so the NFS server cannot receive them. The default host rejects any flag with `EINVAL` (`src/overlay/mod.rs`, lines 157 to 170), and Windows uses that default. PR #316 measures `RENAME_EXCHANGE`: the native filesystem returns ok, and the overlay returns ok on fuse-sudo and fuse-host and unsupported on nfs-sudo (run 48477478709, jobs 148916500734, 148916500839 and 148916500678). The fuse-userns tier and the macOS client are not established. PR #316 does not measure `RENAME_NOREPLACE`, so its row stays not established on every tier.
+5. Hard links. The Unix host returns `EXDEV` when the two directories belong to different exports (`src/overlay/host_unix.rs`, lines 1305 to 1308). A unit test asserts that for a link and for a rename (lines 1888 to 1935). NFS does the same (`src/overlay/nfs/virtual_host.rs`, lines 358 to 382). The kernel decides a link across the mount boundary itself, before the request reaches stoop. No test in the tree makes that link, so the tree does not settle that case. Windows returns the raw error 17 for a cross-export link, and refuses directory links (`src/overlay/host_windows.rs`, lines 1686 to 1703).
+6. PID namespace. The Linux helper creates the namespace in `setup()` (`src/overlay/launch_linux.rs`, lines 411 to 415, called at line 559) for the three private tiers. `fuse-host` runs through `fusermount3` and `setsid` with no `unshare` (`src/overlay/launch_fuse_host.rs`, line 391). The macOS launcher calls `setsid` (`src/overlay/launch_unix.rs`, line 444) and no `unshare`. The Windows launcher has no namespace code.
+7. Requests in flight. On this tree the FUSE server starts four worker threads that share one request queue (`src/overlay/fuse/server.rs`, line 16 and lines 274 to 315), so requests on one mount can run at once. The host table lock serialises part of their work: reads hold it through `pread` (`src/overlay/host_unix.rs`, lines 756 to 784), and listings hold it from line 871 to 897. An fsync copies the file handle under the lock and syncs outside it (lines 846 to 867). With more than one export, two exports on one mount can therefore overlap during an fsync. The default view has one export. [PR #315](https://github.com/jwaldrip/stoop/pull/315) replaces the worker threads with one transport thread per export, which handles each request before it reads the next (its `src/overlay/fuse/server.rs`, lines 148 to 149 and 281). The NFS frontend starts one thread per connection, and each connection serves its requests in order (`src/overlay/nfs/server.rs`, lines 168 to 199). Connections per mount are not established. Windows starts one thread per SMB client connection (`src/overlay/smb/server.rs`, lines 99 to 135), and host calls take mutexes (`src/overlay/host_windows.rs`, lines 611, 785, 843 to 844, 1080 and 1127). Per-call locking on Windows is not established.
 
-**S9. Windows launcher and confinement gate.** Depends on S7 and S8.
-- Runs on windows-2022 (build 20348, port 445 with LanmanServer stopped in a setup step) and windows-2025 (build 26100, any port via the transport option).
-- Done when:
-  - the conformance script passes on the mapped drive;
-  - the command runs at the corresponding relative path on the mapped drive;
-  - after a kill, the sweep removes the stale mappings;
-  - Defender's cost is measured with and without an exclusion;
-  - for each confinement candidate, a canary read outside the view is blocked while `cargo` and `node` hello-world builds still pass.
+The `._` companion names that macOS creates are kept private by the NFS frontend. They are not listed and not recorded (`src/overlay/nfs/virtual_host.rs`, lines 1 and 95). On the host-wide tier, see the Limits section.
 
-**Independent review** is required for S3, S6, S9 (security boundaries) and for S7's authentication and signing. The other slices get a review bounded to their named risks.
+## Hosted runners and containers
 
-## 9. Risks, highest first
-1. Windows confinement may have no workable mechanism.
-2. macOS:
-   - deny-by-default can break real toolchains;
-   - mounts are machine-wide, so accesses by other processes get recorded too, which hurts the skip rate;
-   - sandbox-exec has reported failures on macOS 26 [INFERENCE];
-   - mounting over root-owned roots needs sudo.
-3. Listing caches: closed by NOTSUPP and per-entry SMB recording, but only once S5's mutation test passes.
-4. Loopback NFS can deadlock under memory pressure: the unprivileged server can't set PR_SET_IO_FLUSHER, which needs CAP_SYS_RESOURCE. Fallback: run the server in a helper-forked process that sets the flag, then drops its uid.
-5. Performance:
-   - one GETATTR per open (close-to-open consistency);
-   - installs that create many small files;
-   - macOS's kern.maxvnodes cap;
-   - Defender scanning SMB reads (ovnfs measured 4.8 s, falling to 3.7 s with an exclusion).
-6. A raw mount(2) of NFS without `mount.nfs` may not work on runner kernels. Unproven until S3.
-7. Host sockets can't be reached through NFS, so ssh-agent and docker steps break (D2).
-8. Every existing proof goes cold when the observer switches. The network promises in README:49 and :231 change.
+- `ubuntu-24.04` and `ubuntu-24.04-arm`. Run 48462986757, on pull request #301 at `367e76ed`, shows success on both architectures for six FUSE jobs of `.github/workflows/overlay-fuse.yml` at that commit: `fuse-userns` (the user namespace tier, after the AppArmor restriction is lifted), `fuse-sudo` (the private mount), `fuse-host` (the host mount), `descriptor` (descriptor handoff), `fuse-userns-fallback` (checks that the stock value is 1 and expects a fall-back to `fuse-sudo`) and `measurements` (release measurements). The measurements are not in this record.
+- Forced tiers. Runs 48470613740 (`cli`) and 48470613896 (`Overlay conformance`) passed on both architectures for `fuse-sudo`, `nfs-sudo` and `fuse-host`. The source probe in run 48470613838 failed on all four of its rows. The record does not count that probe as a pass.
+- Stock images restrict unprivileged user namespaces. Passwordless sudo covers the private `fuse-sudo` tier. The owner's runbook lifts the restriction for a sandbox without sudo before the sandbox starts, with `sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. The setting covers the whole runner VM and every process in the job. Without it, the command runs without a proof.
+- Open fault, found 2026-12-10. In run 48462986832, the two sandbox jobs (`CI sandbox (ubuntu-24.04)` and `CI sandbox (ubuntu-24.04-arm)`) print the stock value (1) of the restriction and record a first set of workloads, and every recorded entry in that set exits 0. The job then prints the lifted value (0) and records a second set. In that second set, the cargo overlay recording and the npm ptrace recordings exit 0, but the npm overlay recording never finishes, and both jobs were cancelled at 04:40 UTC. The log does not print the tier that served either set. The owner says the sandbox runs only the rootless tier; this record does not check that. The cause of the npm stall is unknown. Success for every workload in such a sandbox is unproven.
+- `ubuntu-slim`. Run 48462986832, job `Slim corpus (make)`: the overlay could not start, and the command ran without a proof. The owner's notes say the ptrace observer works on this runner. This record does not check that. After the flip, no observer remains on this runner, so commands run without a proof and stop skipping.
+- Containers. The owner's container notes say FUSE needs `/dev/fuse`, and either user namespaces with a mountable `/proc` or root mount rights. A partly hidden `/proc` stops the rootless tier, and the launcher moves to the next tier (`src/overlay/launch_linux.rs`, from line 143).
+- `windows-2025`. The probe's S1 to S7 cases passed in run 48472195532. `windows-2022` is below the build floor (see Windows).
+- macOS runners are described in the macOS section above.
 
-## 10. Decisions for Jason
-**D1. If no Windows mechanism passes S9:**
-- (a) Windows stays observe-only and never skips until one passes. **Recommended.**
-- (b) Windows skips under a named, weaker claim.
-- (c) Use ETW to detect reads outside the view and veto. ETW is a tracer, and whether it reports fast-path attribute queries is unproven.
+## Decisions
 
-**D2. Host daemon sockets (`SSH_AUTH_SOCK`, `docker.sock`):**
-- (a) Unreachable by default. A `--socket PATH` flag exposes one, recorded in `view` and documented as untracked. **Recommended.**
-- (b) Always exposed.
-- (c) Any use vetoes the proof.
+- 2026-12-09, Q1, performance. "No speed gate: flip on correctness, publish the numbers." The flip gate is correctness only.
+- 2026-12-09, Q2, rollback. "As originally planned: flip and delete in the same release. Rolling back means pinning the previous release." No release lever sits between the flip and the deletion.
+- 2026-12-09, Q3, hosted Linux. The delivery owner chose the tier order below and told Jason of it.
+- 2026-12-10, Q4, listings. Jason said "listing files and reading files are different beats, I care about the reads, not the lists". He chose to keep listed directories as inputs, counting git-tracked names, on the condition "as long as you can prevent false negatives ... And zero config". He chose tracked names again after a case where a pull request adds a file that a tool finds by scanning a folder.
+- 2026-12-10, Q5, opened files. A file the command opens counts whether or not git tracks it. Q7 supersedes this for files inside a git repository.
+- 2026-12-10, Q6, tool directories. The repository is the only observed root. A toolchain updated in place at the same path is not noticed.
+- 2026-12-10, Q7, untracked files. Asked while the macOS `.git` refusal in git repositories was open, Jason said: "I dont mind the fs reaching untracked files. I just dont want it to report on them for pass proof (if thats whats holding up running in a git repo)". He chose that a file git does not track never counts, even when the command opens and reads it. The consequence shown to him: a test step that reads build output from an earlier step is skipped when that output changed, unless it also reads the tracked sources.
+- 2026-12-10, Q8, `.git`. Jason chose that `.git` never blocks a proof and never counts, even when the command reads it. The consequence shown to him: a commit-message check or a version stamp that reads history is recorded once and skipped on later commits.
 
-## 11. What would prove this spec wrong
-- S5 finds a ptrace input the overlay misses outside the pseudo-filesystems.
-- Runner kernels refuse the raw NFS mount.
-- macOS refuses a non-root mount over the checkout, or Seatbelt can't express the allow-list without breaking `cargo` or `node`.
-- Windows clients refuse dialect 2.1.
+The tier order is the delivery owner's design: `fuse-userns`, `fuse-sudo`, `nfs-sudo`, `fuse-host`. If release-build measurements show FUSE slower than NFS, `nfs-sudo` moves ahead of `fuse-sudo`.
+
+## Requirements for the flip release
+
+These are requirements. This commit does not have them. The release must:
+
+- make the overlay the only observer: `auto` and `overlay` mean the same, and the tracers and shims are removed in the same release;
+- run the command without a proof when the overlay cannot start, report the reasons (including on unsupported Windows builds), and never launch a command twice;
+- record every proof once more after the change, accept `--allow-network` as a no-op, and state that probes name external state;
+- make `stoop doctor` test the overlay: each Linux tier, the Network Volumes hint on macOS, and the Windows build;
+- keep the removal notices for `STOOP_SHIMS`, `STOOP_MACOS_TRACE`, the Action's `dtrace` input and `stoop prune --shims`;
+- publish the measured results, explain the loss of skips on `ubuntu-slim`, and tell users to pin the previous binary and Action to roll back.
+
+The full sequence, deletion list, correctness gate and owner decisions are in [the flip plan](overlay-flip-plan.md).
+
+## Known leftovers
+
+`RootListing::Record` in `src/run.rs` survives from the removed unit mode. It has no caller outside a test, and the flip deletes it with the tracer-era code. The checkout root's listing is never an input.
