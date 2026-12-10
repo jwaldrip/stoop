@@ -85,6 +85,16 @@ impl Recorder {
     }
 
     pub(crate) fn touch(&self, path: &Path, seen: Seen, content: bool) {
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("STOOP_DEBUG").is_some()
+            && path.components().any(|part| part.as_os_str() == ".git")
+        {
+            let (procedure, micros) = crate::overlay::nfs::probe_context();
+            eprintln!(
+                "MACGIT touch epoch_us={micros} nfs={procedure} content={content} seen={seen:?} path={}",
+                path.display()
+            );
+        }
         // Do not read the filesystem here because an observed root may already be mounted.
         let reads_environment = matches!(&seen, Seen::File(..) | Seen::Symlink(..))
             && path.file_name().is_some_and(is_environment_command)

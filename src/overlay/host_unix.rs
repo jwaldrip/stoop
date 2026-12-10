@@ -1946,6 +1946,19 @@ impl UnixHost {
         let mut table = self.table.lock().unwrap();
         let (parent, path) = table.directory(dir)?;
         let alias = Self::alias(parent, path, name)?;
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("STOOP_DEBUG").is_some()
+            && alias
+                .path
+                .components()
+                .any(|part| part.as_os_str() == ".git")
+        {
+            let (procedure, micros) = crate::overlay::nfs::probe_context();
+            eprintln!(
+                "MACGIT lookup_entry epoch_us={micros} nfs={procedure} record={record} path={}",
+                alias.path.display()
+            );
+        }
         if self.is_hidden(&alias.path) {
             return Err(errno(libc::ENOENT));
         }

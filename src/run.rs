@@ -8063,6 +8063,24 @@ fn build_inputs_with(
         }
     }
     if reads_git {
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            for (path, touch) in &trace.touched {
+                let physical = phys.locate(path).map(|located| located.path);
+                if path.components().any(|part| is_git_name(part.as_os_str()))
+                    || physical.as_ref().is_some_and(|resolved| {
+                        resolved.strip_prefix(&real_root).is_ok_and(|rel| {
+                            rel.components().any(|part| is_git_name(part.as_os_str()))
+                        })
+                    })
+                {
+                    let key = to_key(root, path);
+                    eprintln!(
+                        "MACGIT refusal path={} physical={physical:?} key={key:?} ignored={} read={} listed={} content={}",
+                        path.display(), ignore.is_ignored(&key), touch.read, touch.listed, touch.content
+                    );
+                }
+            }
+        }
         return Err("it reads .git, so a skip could hide a history change (add `.git` to .stoopignore if that read cannot change the result)".into());
     }
     // All known paths share the snapshot taken before the command started. A

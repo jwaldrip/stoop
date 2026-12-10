@@ -1,0 +1,26 @@
+name: Probe macOS overlay git touches
+
+on:
+  push:
+    branches: [probe/s3-macos-git]
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Git-touch attribution (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build instrumented revision
+        run: cargo build --locked --bin stoop --features fault-injection
+      - name: Capture NFS and filesystem attribution
+        run: /bin/bash scripts/probe-macos-git.sh "$GITHUB_WORKSPACE/target/debug/stoop"

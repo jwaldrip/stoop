@@ -578,13 +578,31 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                 command.spawn()
             };
             if debug {
-                eprintln!("stoop: overlay starting command");
+                let (_, micros) = crate::overlay::nfs::probe_context();
+                eprintln!(
+                    "MACGIT phase=command_spawn epoch_us={micros} guard_pid={}",
+                    std::process::id()
+                );
             }
             match run_watched(&control, start) {
                 Ok(Watched::Done(Ok(mut child))) => {
+                    if debug {
+                        let (_, micros) = crate::overlay::nfs::probe_context();
+                        eprintln!(
+                            "MACGIT phase=command_started epoch_us={micros} pid={}",
+                            child.id()
+                        );
+                    }
                     let _ = writeln!(control, "pid {}", child.id());
                     match wait_child(&mut child, &control, Duration::MAX, true) {
                         Ok(Some(status)) => {
+                            if debug {
+                                let (_, micros) = crate::overlay::nfs::probe_context();
+                                eprintln!(
+                                    "MACGIT phase=command_exited epoch_us={micros} pid={}",
+                                    child.id()
+                                );
+                            }
                             command_status = Some(status);
                             let _ = writeln!(control, "status {}", status.into_raw());
                         }

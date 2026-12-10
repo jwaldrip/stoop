@@ -37,6 +37,12 @@ impl State {
     }
 
     pub(super) fn dispatch(&self, mut call: Call<'_>, out: &mut Encoder) -> Accept {
+        #[cfg(target_os = "macos")]
+        super::set_probe_procedure(if call.program == 100003 {
+            call.procedure
+        } else {
+            u32::MAX
+        });
         match call.program {
             100003 | 100005 if call.version != 3 => Accept::ProgramMismatch { low: 3, high: 3 },
             100005 => self
