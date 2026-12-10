@@ -136,7 +136,7 @@ def compare(trace, overlay, roots, checkout, trace_checkout=None):
             }
             if differing:
                 for overlay_id in differing:
-                    violations.append({**details, "kind": "differs", "overlay_id": overlay_id})
+                    violations.append({**details, "kind": "differs", "overlay_id": overlay_id, "tried": ["D1"]})
                 continue
             if "match" in comparisons.values():
                 continue

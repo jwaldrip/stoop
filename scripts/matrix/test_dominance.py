@@ -46,6 +46,7 @@ class DominanceTests(unittest.TestCase):
         self.assertEqual(failures[0]["path"], CHECKOUT + "/file")
         self.assertEqual(failures[0]["tracer_id"], "f:before")
         self.assertEqual(failures[0]["overlay_id"], "f:after")
+        self.assertEqual(failures[0]["tried"], ["D1"])
 
     def test_same_class_changed_directory_listing_differs(self):
         trace = proof("ptrace-seccomp", [entry("dir", "dl:before")])
