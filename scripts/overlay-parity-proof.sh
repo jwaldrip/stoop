@@ -58,12 +58,31 @@ run_once() {
   check_noise "$output.stderr"
 }
 
+run_exchange() {
+  local name="$1" base="$T/$1" output="$T/$1/1"
+  (cd "$base/work" && env -u STOOP_OFF -u STOOP_FULL \
+    STOOP_DEBUG=1 STOOP_OVERLAY_TIERS=fuse-sudo \
+    "$BIN" run --root "$base/work" --store "$base/store" --observer overlay \
+    --key parity -- ./syscall-probe exchange left right) \
+    >"$output.stdout" 2>"$output.stderr"
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then bad "$name exchange exited $rc" "$output.stderr"; fi
+  check_log "$name selected fuse-sudo" "$output.stderr" '^stoop: overlay frontend=fuse tier=fuse-sudo$'
+  check_log "$name recorded" "$output.stderr" '^stoop: recorded '
+}
+
 # Temporary before/after regression probe for the directory exchange fix.
 if STOOP_OBSERVER=overlay STOOP_OVERLAY_TIERS=fuse-sudo \
   cargo test --locked --test record_e2e exchanging_a_file_with_a_directory_is_unplannable -- --exact --nocapture; then
   echo 'PASS record_e2e::exchanging_a_file_with_a_directory_is_unplannable'
 else
   bad 'record_e2e::exchanging_a_file_with_a_directory_is_unplannable'
+fi
+if STOOP_OBSERVER=overlay STOOP_OVERLAY_TIERS=fuse-sudo \
+  cargo test --locked --test record_e2e rename_exchange_captures_both_original_files -- --exact --nocapture; then
+  echo 'PASS record_e2e::rename_exchange_captures_both_original_files'
+else
+  bad 'record_e2e::rename_exchange_captures_both_original_files'
 fi
 
 for name in symlink executable tar child-chmod remove ignored chmod external; do
@@ -81,8 +100,107 @@ mkdir -p "$T/child-chmod/work/out" "$T/chmod/work/out"
 mkdir -p "$T/remove/work/existing_tree/sub"
 printf 'old\n' > "$T/remove/work/existing_tree/sub/file"
 printf 'report.xml\n' > "$T/ignored/work/.stoopignore"
+
+if ! cc tests/fixtures/recorder_syscalls.c -o "$T/syscall-probe"; then
+  bad 'compile exchange syscall probe'
+fi
+for name in exchange-file-directory exchange-directory-file exchange-directories exchange-files exchange-symlinks; do
+  mkdir -p "$T/$name/work" "$T/$name/store"
+  cp "$T/syscall-probe" "$T/$name/work/syscall-probe"
+done
+printf 'file\n' > "$T/exchange-file-directory/work/left"
+mkdir -p "$T/exchange-file-directory/work/right"
+printf 'child\n' > "$T/exchange-file-directory/work/right/child"
+mkdir -p "$T/exchange-directory-file/work/left"
+printf 'child\n' > "$T/exchange-directory-file/work/left/child"
+printf 'file\n' > "$T/exchange-directory-file/work/right"
+mkdir -p "$T/exchange-directories/work/left" "$T/exchange-directories/work/right"
+printf 'left child\n' > "$T/exchange-directories/work/left/child"
+printf 'right child\n' > "$T/exchange-directories/work/right/child"
+printf 'left file\n' > "$T/exchange-files/work/left"
+printf 'right file\n' > "$T/exchange-files/work/right"
+mkdir "$T/exchange-symlinks/work/target-dir"
+printf 'target\n' > "$T/exchange-symlinks/work/target-file"
+ln -s target-dir "$T/exchange-symlinks/work/left"
+ln -s target-file "$T/exchange-symlinks/work/right"
 # Let the initial directory identities age before recording.
 sleep 2
+
+run_exchange exchange-file-directory
+proof="$T/exchange-file-directory/store/proofs/parity.json"
+if jq -e '.proofs[0].unplannable | index("it renamed the directory right to left") != null' "$proof" >/dev/null; then
+  jq -r '.proofs[0].unplannable[]' "$proof"
+else
+  bad 'file-directory exchange missing directory rename reason' "$proof"
+fi
+if [ "$(cat "$T/exchange-file-directory/work/left/child" 2>/dev/null)" != child ] ||
+  [ "$(cat "$T/exchange-file-directory/work/right" 2>/dev/null)" != file ]; then
+  bad 'file-directory exchange did not swap both entries'
+fi
+end_case 'exchange file with directory'
+
+run_exchange exchange-directory-file
+proof="$T/exchange-directory-file/store/proofs/parity.json"
+if jq -e '.proofs[0].unplannable | index("it renamed the directory left to right") != null' "$proof" >/dev/null; then
+  jq -r '.proofs[0].unplannable[]' "$proof"
+else
+  bad 'directory-file exchange missing directory rename reason' "$proof"
+fi
+if [ "$(cat "$T/exchange-directory-file/work/left" 2>/dev/null)" != file ] ||
+  [ "$(cat "$T/exchange-directory-file/work/right/child" 2>/dev/null)" != child ]; then
+  bad 'directory-file exchange did not swap both entries'
+fi
+end_case 'exchange directory with file'
+
+run_exchange exchange-directories
+proof="$T/exchange-directories/store/proofs/parity.json"
+if jq -e '.proofs[0].unplannable |
+  (index("it renamed the directory left to right") != null) and
+  (index("it renamed the directory right to left") != null)' "$proof" >/dev/null; then
+  jq -r '.proofs[0].unplannable[]' "$proof"
+else
+  bad 'directory-directory exchange missing directory rename reasons' "$proof"
+fi
+if [ "$(cat "$T/exchange-directories/work/left/child" 2>/dev/null)" != 'right child' ] ||
+  [ "$(cat "$T/exchange-directories/work/right/child" 2>/dev/null)" != 'left child' ]; then
+  bad 'directory-directory exchange did not swap both subtrees'
+fi
+end_case 'exchange two directories'
+
+run_exchange exchange-files
+proof="$T/exchange-files/store/proofs/parity.json"
+if ! jq -e '
+  .proofs[0] as $p |
+  ([$p.priors[] | select(.path == "left") | .id][0]) as $left |
+  ([$p.priors[] | select(.path == "right") | .id][0]) as $right |
+  ($p.unplannable | length) == 0 and
+  ($left | startswith("f:")) and ($right | startswith("f:")) and $left != $right and
+  any($p.outputs[]; .path == "left" and .id == $right) and
+  any($p.outputs[]; .path == "right" and .id == $left)
+' "$proof" >/dev/null; then
+  bad 'file exchange should be plannable with both original priors' "$proof"
+fi
+if [ "$(cat "$T/exchange-files/work/left" 2>/dev/null)" != 'right file' ] ||
+  [ "$(cat "$T/exchange-files/work/right" 2>/dev/null)" != 'left file' ]; then
+  bad 'file exchange did not swap both files'
+fi
+end_case 'exchange two regular files'
+
+run_exchange exchange-symlinks
+proof="$T/exchange-symlinks/store/proofs/parity.json"
+if ! jq -e '
+  .proofs[0] as $p |
+  ($p.unplannable | length) == 0 and
+  any($p.priors[]; .path == "left" and .id == "l:target-dir") and
+  any($p.priors[]; .path == "right" and .id == "l:target-file")
+' "$proof" >/dev/null; then
+  bad 'symlink exchange should be plannable with both link priors' "$proof"
+fi
+if [ "$(readlink "$T/exchange-symlinks/work/left")" != target-file ] ||
+  [ "$(readlink "$T/exchange-symlinks/work/right")" != target-dir ]; then
+  bad 'symlink exchange did not swap both links'
+fi
+end_case 'exchange two symlinks'
 
 run_once symlink 1 'echo x > link'
 check_log 'symlink first run recorded' "$T/symlink/1.stderr" '^stoop: recorded '
