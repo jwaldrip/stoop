@@ -255,14 +255,6 @@ impl Ignore {
         self.rules.iter().any(|rule| rule.matches(key))
     }
 
-    /// An unrepresentable path is ignored only when a UTF-8 ancestor proves the exclusion.
-    #[cfg(target_os = "linux")]
-    pub(crate) fn ignores_utf8_ancestor(&self, root: &Path, path: &Path) -> bool {
-        path.ancestors()
-            .filter(|ancestor| ancestor.to_str().is_some())
-            .any(|ancestor| self.is_ignored(&crate::pathutil::to_key(root, ancestor)))
-    }
-
     /// The patterns a proof records. Transient patterns are excluded.
     pub fn patterns(&self) -> Vec<String> {
         self.patterns.clone()

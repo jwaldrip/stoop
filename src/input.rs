@@ -123,7 +123,6 @@ pub fn identify_post(
                 Some((id, oid)),
                 Post::File {
                     stat: identity::file_stat(&after),
-                    hash,
                 },
             )
         }
@@ -483,7 +482,7 @@ fn listed_id_now(
 }
 
 /// Every byte counts, whatever the file is: source, binary, archive, model weights.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub fn hash_file(path: &Path) -> io::Result<String> {
     let (mut f, _) = open_regular_file(path)?;
     let mut h = blake3::Hasher::new();
@@ -572,54 +571,11 @@ fn hash_reader_with_oid(mut reader: impl Read, len: u64) -> io::Result<(String, 
     Ok((blake.finalize().to_hex().to_string(), oid))
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(test)]
 pub fn hash_file_with_oid(path: &Path) -> io::Result<(String, Option<String>)> {
     let (file, metadata) = open_regular_file(path)?;
     let len = metadata.len();
     hash_reader_with_oid(file, len)
-}
-
-/// Hash the ordinary prior stream while retaining the opened descriptor's identity and length.
-#[cfg(target_os = "linux")]
-pub fn hash_file_with_identity(
-    path: &Path,
-    oids: bool,
-) -> io::Result<(String, Option<String>, Option<identity::BoundRead>)> {
-    struct Counted<'a> {
-        file: &'a mut fs::File,
-        bytes: u64,
-    }
-    impl Read for Counted<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let n = self.file.read(buffer)?;
-            self.bytes = self.bytes.saturating_add(n as u64);
-            Ok(n)
-        }
-    }
-
-    let (mut file, before) = open_regular_file(path)?;
-    let mut counted = Counted {
-        file: &mut file,
-        bytes: 0,
-    };
-    let (hash, oid) = if oids {
-        hash_reader_with_oid(&mut counted, before.len())?
-    } else {
-        let mut hash = blake3::Hasher::new();
-        hash.update_reader(&mut counted)?;
-        (hash.finalize().to_hex().to_string(), None)
-    };
-    let bytes = counted.bytes;
-    let bound = file
-        .metadata()
-        .ok()
-        .filter(|m| m.is_file())
-        .map(|after| identity::BoundRead {
-            before: identity::file_stat(&before),
-            after: identity::file_stat(&after),
-            bytes,
-        });
-    Ok((hash, oid, bound))
 }
 
 fn hash_observed(path: &Path, oids: bool) -> io::Result<(String, Option<String>, fs::Metadata)> {
@@ -1251,7 +1207,7 @@ mod tests {
 #[cfg(test)]
 mod post_hash_tests {
     use super::*;
-    use crate::trace::identity::{Observation, ReadHash, Seen};
+    use crate::trace::identity::{Observation, Seen};
 
     #[test]
     fn a_write_between_the_hash_and_post_hash_stat_is_seen() {
@@ -1269,7 +1225,7 @@ mod post_hash_tests {
         });
         let (_, post) = identify_post(&path, true, false, false, false);
         let observation = Observation {
-            seen: Seen::File(first, ReadHash::NotNeeded),
+            seen: Seen::File(first),
             route_physical: true,
             appeared: false,
         };

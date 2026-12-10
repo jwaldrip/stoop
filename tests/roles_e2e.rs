@@ -151,7 +151,7 @@ fn snapshot(path: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
 }
 
 #[test]
-fn check_role_prints_a_decision_without_a_tracer() {
+fn check_role_without_record_reports_run_decision() {
     let work = Workspace::new();
     let output = work.run(&["--no-record"], "exit 0", &[]);
     let err = stderr(&output);
