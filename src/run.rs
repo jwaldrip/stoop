@@ -6050,7 +6050,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     shim_exclude(&mut ignore, root);
     match assemble(root, &real_root, &trace, &ignore) {
         Ok(Assembled {
-            inputs,
+            mut inputs,
             outputs,
             removed,
             priors,
@@ -6061,7 +6061,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             for stat in &mut stats {
                 stat.consumed &= candidates.contains(&stat.key);
             }
-            let n = inputs.len();
             let maintenance = maintenance_count();
             let generated = maintenance.map(maintenance_slot_names);
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
@@ -6151,6 +6150,31 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 &trace.file_command_writes,
                 trace.shim_verified_root.as_deref(),
             ));
+            // The Actions event payload is a proof input when the command can read it: env-relevance
+            // names GITHUB_EVENT_PATH. The payload is outside the observed roots, so only this input lets
+            // the planner compare the payload it finds at the next run with the one this run saw.
+            match event_payload_input(&relevance.reasons, env_str("GITHUB_EVENT_PATH").as_deref()) {
+                Ok(Some(input)) => {
+                    if inputs.iter().all(|known| known.path != input.path) {
+                        inputs.push(input);
+                        inputs.sort_by(|a, b| a.path.cmp(&b.path));
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    if !o.quiet {
+                        eprintln!("stoop: not recorded: {why}");
+                    }
+                    return Outcome {
+                        status,
+                        key,
+                        measure: Default::default(),
+                        report: Report::default(),
+                        how: How::Unrecorded(why),
+                    };
+                }
+            }
+            let n = inputs.len();
             let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
             let mut env: BTreeMap<_, _> = cx
                 .env_now
@@ -7550,6 +7574,89 @@ pub(crate) struct Assembled {
     read_reasons: Vec<String>,
     write_reasons: Vec<String>,
     stats: Vec<RecordedStat>,
+}
+
+/// The Actions event payload as a proof input, when the command can read it. `reasons` names
+/// GITHUB_EVENT_PATH by env-relevance evidence (a mention in the command or in a file it runs, a
+/// forced name, or an observation). The payload sits outside the observed roots, so this input is
+/// the only record the planner has of the payload the run read.
+fn event_payload_input(
+    reasons: &BTreeMap<String, String>,
+    payload: Option<&str>,
+) -> Result<Option<Input>, String> {
+    if !reasons.contains_key("GITHUB_EVENT_PATH") {
+        return Ok(None);
+    }
+    let Some(path) = payload.filter(|path| !path.is_empty()) else {
+        return Ok(None);
+    };
+    if !Path::new(path).is_absolute() {
+        return Err("the event payload path is relative, so its content cannot be recorded".into());
+    }
+    let id = match crate::input::identify(Path::new(path), true, false) {
+        Some(id) if id == "a" || id.starts_with("f:") || id.starts_with("x:") => id,
+        _ => {
+            return Err(
+                "the event payload is not a regular file, so its content cannot be recorded".into(),
+            )
+        }
+    };
+    Ok(Some(Input {
+        path: path.to_owned(),
+        id,
+        oid: None,
+        oid_basis: None,
+    }))
+}
+
+#[cfg(test)]
+mod event_payload_tests {
+    use super::*;
+
+    fn relevant() -> BTreeMap<String, String> {
+        BTreeMap::from([(
+            "GITHUB_EVENT_PATH".to_owned(),
+            "named in command".to_owned(),
+        )])
+    }
+
+    #[test]
+    fn review_e1_relevant_event_payload_is_a_proof_input() {
+        let dir = std::env::temp_dir().join(format!("stoop-e1-relevant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = dir.join("event.json");
+        std::fs::write(&payload, br#"{"sel":"a"}"#).unwrap();
+        let path = payload.to_string_lossy().into_owned();
+        let input = event_payload_input(&relevant(), Some(&path))
+            .unwrap()
+            .expect("a payload the command can read is a proof input");
+        assert_eq!(input.path, path);
+        assert_eq!(
+            Some(input.id),
+            crate::input::identify(&payload, true, false)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn control_e1_unnamed_event_payload_is_not_a_proof_input() {
+        let input = event_payload_input(&BTreeMap::new(), Some("/runner/event.json")).unwrap();
+        assert!(input.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_e1_event_payload_that_is_a_link_is_refused() {
+        let dir = std::env::temp_dir().join(format!("stoop-e1-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.json");
+        std::fs::write(&target, b"{}").unwrap();
+        let link = dir.join("event.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let path = link.to_string_lossy().into_owned();
+        assert!(event_payload_input(&relevant(), Some(&path)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 pub(crate) fn assemble(
