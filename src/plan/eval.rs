@@ -1885,10 +1885,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "E4 step b"]
     fn an_input_held_as_absent_from_git_ignores_an_earlier_untracked_output() {
         let mut f = Fixture::new();
         let mut first = proof(vec![]);
+        first.priors = Some(vec![input("dist", "a"), input("dist/x", "a")]);
+        first.outputs.push(input("dist", "d"));
         first.outputs.push(input("dist/x", &file_id(b"built")));
         f.install(vec![first, proof(vec![input("dist", "a")])]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
@@ -1916,13 +1917,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "E4 step b"]
     fn a_nested_repository_name_keeps_the_earlier_step_output() {
         let mut f = Fixture::new();
         let nested = f.root.join("sub");
         fs::create_dir(&nested).unwrap();
         git(&nested, &["init", "-q"]);
         let mut first = proof(vec![]);
+        first.priors = Some(vec![input("sub", "a"), input("sub/x", "a")]);
+        first.outputs.push(input("sub", "d"));
         first.outputs.push(input("sub/x", &file_id(b"made")));
         f.install(vec![first, proof(vec![input("sub/x", "a")])]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
