@@ -3253,7 +3253,12 @@ impl UnixHost {
         drop(table);
         let (node, attr) = self.lookup(dir, name)?;
         if created {
-            self.table.lock().unwrap().get(node)?.created.set(true);
+            let mut table = self.table.lock().unwrap();
+            table
+                .entries
+                .get_mut(&node)
+                .ok_or_else(|| errno(libc::ESTALE))?
+                .created = true;
         }
         Ok((node, attr))
     }
