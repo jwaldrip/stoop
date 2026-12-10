@@ -40,7 +40,7 @@ struct Shared {
     preauth: Arc<std::sync::atomic::AtomicUsize>,
     receive_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
-struct SmbRunning {
+pub(crate) struct SmbRunning {
     endpoint: Endpoint,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -58,13 +58,14 @@ impl Server for SmbServer {
             }
         };
         Self::start_with_listener(host, TcpListener::bind(address)?)
+            .map(|server| server as Box<dyn Running>)
     }
 }
 impl SmbServer {
     pub(crate) fn start_with_listener(
         host: Arc<dyn Host>,
         listener: TcpListener,
-    ) -> io::Result<Box<dyn Running>> {
+    ) -> io::Result<Box<SmbRunning>> {
         let address = listener.local_addr()?;
         if !address.ip().is_loopback() {
             return Err(io::Error::new(
@@ -165,6 +166,13 @@ impl SmbServer {
             shared,
             thread: Some(thread),
         }))
+    }
+}
+
+#[cfg(windows)]
+impl SmbRunning {
+    pub(crate) fn open_paths(&self) -> Vec<String> {
+        self.shared.locks.open_paths(3)
     }
 }
 impl Running for SmbRunning {

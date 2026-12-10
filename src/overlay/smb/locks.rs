@@ -141,6 +141,27 @@ impl Locks {
             name_eq: platform_name_eq,
         }
     }
+    #[cfg(windows)]
+    pub(super) fn open_paths(&self, limit: usize) -> Vec<String> {
+        let opens = self.opens.lock().unwrap();
+        let mut paths = Vec::new();
+        for open in &opens.entries {
+            if let Some(link) = opens.links.get(&open.link) {
+                let path = if link.location.path.is_empty() {
+                    "."
+                } else {
+                    &link.location.path
+                };
+                if !paths.iter().any(|existing| existing == path) {
+                    paths.push(path.to_owned());
+                    if paths.len() == limit {
+                        break;
+                    }
+                }
+            }
+        }
+        paths
+    }
     pub(super) fn location(&self, link: u64) -> Option<Location> {
         self.opens
             .lock()

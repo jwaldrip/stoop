@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::{contains_root, mapping, process, recovery, validate_roots, LaunchOutcome, PATH_MODE};
 use crate::overlay::launch::{LaunchError, LaunchSpec, StdioMode};
 use crate::overlay::smb::{self, server::SmbServer};
-use crate::overlay::Host;
+use crate::overlay::{Host, Running};
 
 #[repr(C)]
 struct Version {
@@ -106,6 +106,27 @@ fn loopback_listener(
 
 fn name_conflict(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(1219 | 67 | -1067646965))
+}
+
+fn clean_refusal(result: io::Result<()>, paths: impl FnOnce() -> Vec<String>) -> Option<String> {
+    match result {
+        Ok(()) => None,
+        Err(error) if matches!(error.raw_os_error(), Some(2401 | 2404)) => {
+            let paths = paths();
+            let paths = if paths.is_empty() {
+                "no paths observed".to_owned()
+            } else {
+                paths.join(", ")
+            };
+            Some(format!(
+                "{}\0{paths}",
+                crate::overlay::launch::CHECKOUT_BUSY
+            ))
+        }
+        Err(error) => Some(format!(
+            "cannot determine whether the drive is still in use: {error}"
+        )),
+    }
 }
 
 pub(super) fn guard_debug(message: std::fmt::Arguments<'_>) {
@@ -276,6 +297,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         ));
     }
     debug(format_args!("watchdog armed"));
+    let mut mapped_remotes = Vec::with_capacity(roots.len());
     let setup = (|| -> io::Result<()> {
         let attempts = if ipv6 { 4 } else { 1 };
         let mut used_names = Vec::with_capacity(attempts);
@@ -304,6 +326,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
                         port,
                         &server.endpoint().secret,
                     )?;
+                    mapped_remotes.push(remote);
                     debug(format_args!("mapped {}", drives[index]));
                 }
                 Ok(())
@@ -314,6 +337,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
                     for root in roots[..marked].iter().rev() {
                         recovery::restore(root, true)?;
                     }
+                    mapped_remotes.clear();
                     if attempt == attempts {
                         return Err(io::Error::other(format!(
                             "the Windows SMB client still holds a connection from an earlier launch: {error}"
@@ -359,6 +383,16 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             }
         }
     };
+    let mut refusal = None;
+    if child_started && result.is_ok() {
+        for (drive, remote) in drives.iter().zip(&mapped_remotes).rev() {
+            let clean = mapping::disconnect_clean(OsStr::new(drive), OsStr::new(remote));
+            let current = clean_refusal(clean, || server.open_paths());
+            if refusal.is_none() {
+                refusal = current;
+            }
+        }
+    }
     drop(guard.stdin.take());
     debug(format_args!("waiting for watchdog teardown"));
     let guard_result = guard.wait();
@@ -377,6 +411,14 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     }
     if let Err(teardown_error) = teardown {
         return Err(error(teardown_error, child_started, true, result.ok()));
+    }
+    if let Some(reason) = refusal {
+        return Err(error(
+            io::Error::other(format!("{}{reason}", crate::overlay::launch::NOT_RECORDED)),
+            child_started,
+            false,
+            result.ok(),
+        ));
     }
     result.map_err(|e| error(e, child_started, false, None))
 }
@@ -475,6 +517,26 @@ mod tests {
         assert_ne!(first, second);
         assert_ne!(second, third);
         assert_eq!(used, vec![u16::MAX, 0, 1]);
+    }
+
+    #[test]
+    fn clean_disconnect_status_controls_proof_refusal() {
+        assert!(clean_refusal(Ok(()), || panic!("paths not needed")).is_none());
+        for code in [2401, 2404] {
+            let reason = clean_refusal(Err(io::Error::from_raw_os_error(code)), || {
+                vec!["source.txt".to_owned()]
+            })
+            .unwrap();
+            assert_eq!(
+                reason,
+                format!("{}\0source.txt", crate::overlay::launch::CHECKOUT_BUSY)
+            );
+        }
+        let reason = clean_refusal(Err(io::Error::from_raw_os_error(5)), || {
+            panic!("paths not needed")
+        })
+        .unwrap();
+        assert!(reason.starts_with("cannot determine whether the drive is still in use: "));
     }
 
     #[test]

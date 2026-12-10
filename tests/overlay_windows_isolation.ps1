@@ -57,7 +57,7 @@ if (-not (Test-Path -LiteralPath $env:STOOP_ISOLATION_RELEASE)) { throw 'Release
     return @{ Process = $process; Out = $process.StandardOutput.ReadToEndAsync(); Err = $process.StandardError.ReadToEndAsync() }
 }
 
-function Finish-Run($run, [string] $label) {
+function Finish-Run($run, [string] $label, [bool] $expectBusy = $false) {
     if (-not $run.Process.WaitForExit(30000)) {
         $run.Process.Kill()
         throw "$label timed out"
@@ -66,8 +66,16 @@ function Finish-Run($run, [string] $label) {
     $err = $run.Err.GetAwaiter().GetResult()
     Write-Host "$label stdout: $out"
     Write-Host "$label stderr: $err"
-    if ($run.Process.ExitCode -ne 0 -or $out -notmatch 'MAPPED_CWD=[A-Z]:\\' -or $err -notmatch 'stoop: recorded') {
-        throw "$label did not run and record from its mapped drive"
+    if ($run.Process.ExitCode -ne 0 -or $out -notmatch 'MAPPED_CWD=[A-Z]:\\') {
+        throw "$label did not run from its mapped drive"
+    }
+    if ($expectBusy) {
+        if ($err -notmatch 'stoop: not recorded: the checkout is still in use after the command ended' -or
+            $err -notmatch 'stoop: still-open paths:' -or $err -match 'stoop: recorded') {
+            throw "$label did not refuse the busy checkout"
+        }
+    } elseif ($err -notmatch 'stoop: recorded') {
+        throw "$label did not record"
     }
 }
 
@@ -121,7 +129,7 @@ catch { [IO.File]::WriteAllText($env:STOOP_HOLDER_RESULT, 'error=' + $_.Exceptio
             }
             if ($Case -ne 'simultaneous') {
                 [IO.File]::WriteAllText($firstRelease, 'exit')
-                Finish-Run $first 'first'
+                Finish-Run $first 'first' $true
             }
             $second = Start-Run $secondRoot $store "second-$round" $secondSignal $secondRelease
             Wait-Until { (Test-Path -LiteralPath $secondSignal) -or $second.Process.HasExited } 'second mapped command'

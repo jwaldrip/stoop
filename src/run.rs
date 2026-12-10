@@ -6818,11 +6818,19 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         Err(why) => {
             if !o.quiet {
                 let reason = why.to_string();
+                let (display, paths) = match reason.split_once('\0') {
+                    Some((display, paths)) if display == crate::overlay::launch::CHECKOUT_BUSY => {
+                        (display, Some(paths))
+                    }
+                    _ => (reason.as_str(), None),
+                };
                 eprintln!(
                     "stoop: not recorded: {}",
-                    crate::shim::events::refusal_for_display(&reason, redact_paths())
+                    crate::shim::events::refusal_for_display(display, redact_paths())
                 );
-                if reason == crate::overlay::launch::CHECKOUT_BUSY
+                if let Some(paths) = paths {
+                    eprintln!("stoop: still-open paths: {}", safe(paths));
+                } else if display == crate::overlay::launch::CHECKOUT_BUSY
                     && std::env::var_os("STOOP_DEBUG").is_none()
                 {
                     eprintln!("stoop: set STOOP_DEBUG=1 to list the processes holding it");
@@ -7735,9 +7743,12 @@ fn launch_overlay(
     trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
     if let Some(reason) = refusal {
-        trace
-            .unsound
-            .push(format!("overlay teardown or observation failed: {reason}"));
+        match reason.strip_prefix(crate::overlay::launch::NOT_RECORDED) {
+            Some(chosen) => trace.unsound.push(chosen.to_owned()),
+            None => trace
+                .unsound
+                .push(format!("overlay teardown or observation failed: {reason}")),
+        }
     }
     evidence.finish(&mut trace);
     Ok(trace)
