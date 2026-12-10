@@ -987,6 +987,7 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
         cwd: Option<String>,
         scope: Option<String>,
         provenance: Option<RecordedProvenance>,
+        view: Option<String>,
         shell_identity: Option<RecordedShellIdentity>,
     }
     let scripts = ["cat in.txt > /dev/null\n", "true\n"];
@@ -1035,6 +1036,12 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
                 &p.provenance,
             ))
             .unwrap();
+            if let Some(view) = &p.view {
+                assert_eq!(bytes.pop(), Some(b']'));
+                bytes.extend_from_slice(b",{\"view\":");
+                serde_json::to_writer(&mut bytes, view).unwrap();
+                bytes.extend_from_slice(b"}]");
+            }
             if let Some(relevance) = &p.env_relevance {
                 assert_eq!(bytes.pop(), Some(b']'));
                 bytes.extend_from_slice(b",{\"env_relevance\":");
@@ -1156,6 +1163,7 @@ fn concurrent_proof_race(proof_only: bool) {
         cwd: Option<String>,
         scope: Option<String>,
         provenance: Option<RecordedProvenance>,
+        view: Option<String>,
         shell_identity: Option<RecordedShellIdentity>,
     }
     let script = "cat in.txt > /dev/null\n";
@@ -1232,6 +1240,12 @@ fn concurrent_proof_race(proof_only: bool) {
             &p.provenance,
         ))
         .unwrap();
+        if let Some(view) = &p.view {
+            assert_eq!(bytes.pop(), Some(b']'));
+            bytes.extend_from_slice(b",{\"view\":");
+            serde_json::to_writer(&mut bytes, view).unwrap();
+            bytes.extend_from_slice(b"}]");
+        }
         if let Some(relevance) = &p.env_relevance {
             assert_eq!(bytes.pop(), Some(b']'));
             bytes.extend_from_slice(b",{\"env_relevance\":");

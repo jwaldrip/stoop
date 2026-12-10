@@ -2660,7 +2660,10 @@ fn reading_written_file_through_outside_directory_alias_is_unplannable() {
         );
         w.write("in.txt", "one");
         let (_, restored) = w.sh(&script);
-        assert!(restored.contains("stoop: skip"), "{restored}");
+        assert!(
+            !restored.contains("stoop: skip") && restored.contains("output in.txt changed"),
+            "{restored}"
+        );
     } else {
         assert!(has_reason(&p, "and also wrote it"), "{:?}", reasons(&p));
     }
@@ -3319,8 +3322,7 @@ fn direct_nonread_observations_keep_call_time_target() {
         let p = recorded(&w, &command);
         assert!(
             pairs(&p, "inputs").iter().any(|(key, _)| key == "d1/sub"),
-            "{op}: {:?}",
-            pairs(&p, "inputs")
+            "{op}: {p}",
         );
     }
 }
