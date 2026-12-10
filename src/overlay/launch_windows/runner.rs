@@ -1,6 +1,6 @@
 use std::ffi::{c_void, OsStr, OsString};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::{contains_root, mapping, process, recovery, validate_roots, LaunchOutcome, PATH_MODE};
 use crate::overlay::launch::{LaunchError, LaunchSpec, StdioMode};
 use crate::overlay::smb::{self, server::SmbServer};
-use crate::overlay::{Bind, Host, Server};
+use crate::overlay::Host;
 
 #[repr(C)]
 struct Version {
@@ -62,6 +62,42 @@ fn debug(message: std::fmt::Arguments<'_>) {
     if std::env::var_os("STOOP_DEBUG").is_some() {
         eprintln!("stoop: windows overlay: {message}");
     }
+}
+
+fn ipv6_name(bits: u16) -> String {
+    let mut groups = Vec::with_capacity(8);
+    for index in 0..8 {
+        let width = usize::from((bits >> (index * 2)) & 3) + 1;
+        groups.push(format!("{:0width$}", u8::from(index == 7), width = width));
+    }
+    format!("{}.ipv6-literal.net", groups.join("-"))
+}
+
+fn random_name() -> io::Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0; 2];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| io::Error::other("random generator failed"))?;
+    Ok(ipv6_name(u16::from_ne_bytes(bytes)))
+}
+
+fn loopback_listener(
+    mut bind: impl FnMut(SocketAddr) -> io::Result<TcpListener>,
+) -> io::Result<(TcpListener, bool)> {
+    match bind(SocketAddr::from((Ipv6Addr::LOCALHOST, 0))) {
+        Ok(listener) => Ok((listener, true)),
+        Err(error) => {
+            debug(format_args!(
+                "IPv6 loopback unavailable ({error}); using IPv4"
+            ));
+            bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).map(|listener| (listener, false))
+        }
+    }
+}
+
+fn name_conflict(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(1219 | 67 | -1067646965))
 }
 
 pub(super) fn guard_debug(message: std::fmt::Arguments<'_>) {
@@ -136,10 +172,13 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             None,
         ));
     }
-    let address = Ipv4Addr::LOCALHOST;
-    let bind = SocketAddr::from((address, 0));
+    let (listener, ipv6) =
+        loopback_listener(TcpListener::bind).map_err(|e| error(e, false, false, None))?;
+    let address = listener
+        .local_addr()
+        .map_err(|e| error(e, false, false, None))?;
     let mut server =
-        SmbServer::start(host, Bind::Address(bind)).map_err(|e| error(e, false, false, None))?;
+        SmbServer::start_with_listener(host, listener).map_err(|e| error(e, false, false, None))?;
     let port = server.endpoint().port.ok_or_else(|| {
         error(
             io::Error::other("SMB server did not return a port"),
@@ -148,7 +187,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             None,
         )
     })?;
-    debug(format_args!("listening on {address}:{port}"));
+    debug(format_args!("listening on {address}"));
     let used = unsafe { GetLogicalDrives() };
     let drives: Vec<String> = (3..26)
         .rev()
@@ -230,22 +269,52 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     }
     debug(format_args!("watchdog armed"));
     let setup = (|| -> io::Result<()> {
-        for (index, root) in roots.iter().enumerate() {
-            if guard.try_wait()?.is_some() {
-                return Err(io::Error::other("overlay watchdog failed to start"));
+        let attempts = if ipv6 { 4 } else { 1 };
+        for attempt in 1..=attempts {
+            let name = if ipv6 {
+                random_name()?
+            } else {
+                "127.0.0.1".into()
+            };
+            debug(format_args!(
+                "SMB name attempt {attempt}/{attempts}: {name}"
+            ));
+            let mut marked = 0;
+            let mapped = (|| -> io::Result<()> {
+                for (index, root) in roots.iter().enumerate() {
+                    if guard.try_wait()?.is_some() {
+                        return Err(io::Error::other("overlay watchdog failed to start"));
+                    }
+                    let remote = format!("\\\\{}\\{}", name, smb::share_name(index as u32));
+                    recovery::mark(root, &drives[index], &remote)?;
+                    marked += 1;
+                    debug(format_args!("mapping {} to {remote}", drives[index]));
+                    mapping::connect(
+                        OsStr::new(&drives[index]),
+                        OsStr::new(&remote),
+                        port,
+                        &server.endpoint().secret,
+                    )?;
+                    debug(format_args!("mapped {}", drives[index]));
+                }
+                Ok(())
+            })();
+            match mapped {
+                Ok(()) => return Ok(()),
+                Err(error) if name_conflict(&error) => {
+                    if attempt == attempts {
+                        return Err(io::Error::other(format!(
+                            "the Windows SMB client still holds a connection from an earlier launch: {error}"
+                        )));
+                    }
+                    for root in roots[..marked].iter().rev() {
+                        recovery::restore(root, true)?;
+                    }
+                }
+                Err(error) => return Err(error),
             }
-            let remote = format!("\\\\{}\\{}", address, smb::share_name(index as u32));
-            recovery::mark(root, &drives[index], &remote)?;
-            debug(format_args!("mapping {} to {remote}", drives[index]));
-            mapping::connect(
-                OsStr::new(&drives[index]),
-                OsStr::new(&remote),
-                port,
-                &server.endpoint().secret,
-            )?;
-            debug(format_args!("mapped {}", drives[index]));
         }
-        Ok(())
+        unreachable!("at least one SMB name is attempted")
     })();
     let mut child_started = false;
     let result = match setup {
@@ -373,4 +442,43 @@ pub(crate) fn guard_main(args: &[OsString]) -> i32 {
     guard_debug(format_args!("restore complete"));
     debug(format_args!("watchdog restore complete"));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn ipv6_names_cover_all_padding_combinations() {
+        let names: HashSet<_> = (0..=u16::MAX).map(ipv6_name).collect();
+        assert_eq!(names.len(), 65_536);
+        assert!(names.contains("0-0-0-0-0-0-0-1.ipv6-literal.net"));
+        assert!(names.contains("0000-0000-0000-0000-0000-0000-0000-0001.ipv6-literal.net"));
+    }
+
+    #[test]
+    fn ipv6_bind_failure_falls_back_to_ipv4() {
+        let mut attempts = Vec::new();
+        let (listener, ipv6) = loopback_listener(|address| {
+            attempts.push(address);
+            if address.is_ipv6() {
+                Err(io::Error::from_raw_os_error(10047))
+            } else {
+                TcpListener::bind(address)
+            }
+        })
+        .unwrap();
+        assert!(!ipv6);
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    }
+
+    #[test]
+    fn conflicts_are_limited_to_known_smb_name_errors() {
+        for code in [1219, 67, -1067646965] {
+            assert!(name_conflict(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!name_conflict(&io::Error::from_raw_os_error(5)));
+    }
 }
