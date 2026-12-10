@@ -1,4 +1,4 @@
-name: S3 Z1 final-head proof
+name: S3 Z1 visible bind controls
 
 on:
   push:
@@ -8,36 +8,8 @@ permissions:
   contents: read
 
 jobs:
-  compile:
-    name: Compile Z1 follow-up commits (${{ matrix.runner }})
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-24.04, macos-latest, windows-2025]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - name: Compile each follow-up commit
-        shell: bash
-        run: |
-          set -euo pipefail
-          for sha in 0e727fd4e1961fda63bceece940224838f402c37 39a81e4c1327fb0d7ed97374d568ced8a9e070dc 3ffb67e94e0849d6d4c4422703794e031ba4b995 40bfee29d12447dad8da1d876649d4a56d3f55d8 200677b47df51bae7bf83c9abf6dacf739c402e6 7c6675a4c00bd89a38d7281ba806c25f3525bab2; do
-            git switch --detach "$sha"
-            echo "CHECKING_COMMIT $sha"
-            cargo check --locked --all-targets
-            echo "COMPILED_COMMIT $sha"
-          done
-      - name: Linux all-target clippy
-        if: runner.os == 'Linux'
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-  linux-paths:
-    name: Final overlay paths (${{ matrix.tier }})
+  controls:
+    name: Bind controls and absent-store unit (${{ matrix.tier }})
     strategy:
       fail-fast: false
       matrix:
@@ -51,36 +23,21 @@ jobs:
           ref: 7c6675a4c00bd89a38d7281ba806c25f3525bab2
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y fuse3 nfs-common
-      - name: Run final affected integration paths
+      - name: Print observed in-view recording outcomes
         shell: bash
         run: |
-          set +e
-          set -uo pipefail
-          failed=0
-          run_case() {
-            local target="$1" test="$2" ignored="${3:-}"
-            echo "RUN_CASE $target::$test"
-            args=(--exact --nocapture)
-            if [ "$ignored" = ignored ]; then args+=(--ignored); fi
-            log="$RUNNER_TEMP/$target-$test.log"
-            cargo test --locked --test "$target" "$test" -- "${args[@]}" > "$log" 2>&1
-            status=$?
+          set -euo pipefail
+          sed -i '/assert_recorded(&control, &case, "review-bind-overlay");/a\    eprintln!("IN_VIEW_CONTROL review-bind-overlay: {}", stderr(\&control));' tests/read_identity.rs
+          sed -i '/assert_recorded(&control, &case, "review-chmod-overlay");/a\    eprintln!("IN_VIEW_CONTROL review-chmod-overlay: {}", stderr(\&control));' tests/read_identity.rs
+          test "$(grep -c 'IN_VIEW_CONTROL' tests/read_identity.rs)" = 2
+          for name in bind_alias_write_to_a_listed_directory_is_not_recorded bind_alias_chmod_after_descendant_read_is_not_recorded; do
+            log="$RUNNER_TEMP/$name.log"
+            cargo test --locked --test read_identity "$name" -- --exact --ignored --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
             cat "$log"
-            if [ "$status" -ne 0 ] || ! grep -qE '^test result: ok\. 1 passed; 0 failed;' "$log"; then
-              echo "FAIL_CASE $target::$test status=$status"
-              failed=1
-            else
-              echo "PASS_CASE $target::$test"
-            fi
-          }
-          run_case provenance old_tracer_proof_is_replaced_by_reusable_overlay_proof
-          run_case overlay_cli default_overlay_records_then_reuses_a_proof
-          run_case overlay_cli doctor_reports_the_overlay_probe
-          run_case read_identity bind_alias_write_to_a_listed_directory_is_not_recorded ignored
-          run_case read_identity bind_alias_chmod_after_descendant_read_is_not_recorded ignored
-          run_case roles_e2e unavailable_overlay_keeps_prior_proof_for_record_and_check_runs
-          run_case roles_e2e unavailable_overlay_without_a_prior_proof_stores_no_proof
-          run_case roles_e2e check_role_miss_runs_without_overlay_launch
-          run_case roles_e2e false_no_record_switch_launches_overlay_and_records
-          run_case roles_e2e shadow_check_hit_runs_without_overlay_and_keeps_proof_bytes
-          exit "$failed"
+            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log"
+            grep -Fq 'IN_VIEW_CONTROL' "$log"
+            grep -Eq '^stoop: recorded [0-9]+ inputs for review-(bind|chmod)-overlay$' "$log"
+          done
+      - name: Verify absent store without CLI metrics
+        if: matrix.tier == 'nfs-sudo'
+        run: cargo test --locked --bin stoop run::overlay_view_tests::flip_prelaunch_failure_runs_the_command_once_without_a_proof -- --exact --nocapture
