@@ -231,7 +231,18 @@ pub(super) fn connect(drive: &OsStr, remote: &OsStr, port: u16, password: &str) 
             size_of::<TransportOption>() as u32,
         )
     };
-    result(unsafe { WNetAddConnection4W(0, &resource, auth.0, auth_len, 4, options, options_len) })
+    if std::env::var_os("STOOP_DEBUG").is_some() {
+        let name = std::ffi::OsString::from_wide(&drive[..drive.len() - 1]);
+        debug_mapping(&name, &drive, "before WNetAddConnection4", 0);
+        eprintln!("S3PROBE connecting SMB port={port}");
+    }
+    let status =
+        unsafe { WNetAddConnection4W(0, &resource, auth.0, auth_len, 4, options, options_len) };
+    if std::env::var_os("STOOP_DEBUG").is_some() {
+        let name = std::ffi::OsString::from_wide(&drive[..drive.len() - 1]);
+        debug_mapping(&name, &drive, "WNetAddConnection4", status);
+    }
+    result(status)
 }
 
 /// Disconnect only if the drive still points to this run's share.
