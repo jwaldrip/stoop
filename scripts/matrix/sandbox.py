@@ -68,10 +68,11 @@ def phase(binary, seed, work, runner, name):
                 elif name == "stock":
                     if proof is None and not any("not traced" in reason for reason in run["reason"]):
                         results["failures"].append(f"{name} {workload} overlay: no proof or visible fallback reason")
-                    elif proof is not None and (tracer not in dominance.OVERLAY_TRACERS
+                    elif proof is not None and (linux.TIERS.get(run["tier"]) is None
+                                                or tracer != linux.TIERS[run["tier"]]
                                                 or provenance.get("contract") != 2 or not run["skipped"]):
                         results["failures"].append(f"{name} {workload} overlay: invalid record or replay")
-                elif (proof is None or tracer != "overlay-fuse" or provenance.get("contract") != 2
+                elif (proof is None or tracer != linux.TIERS["fuse-userns"] or provenance.get("contract") != 2
                       or run["tier"] != "fuse-userns" or not run["skipped"]):
                     results["failures"].append(f"{name} {workload} overlay: expected fuse-userns record and skip; {run['reason']}")
                 if proof is not None:

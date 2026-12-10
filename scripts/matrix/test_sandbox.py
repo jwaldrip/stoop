@@ -33,14 +33,14 @@ if result.returncode:
 if not (mode == 'overlay' and os.environ.get('FAKE_STOCK') == '1'):
     path.parent.mkdir(parents=True, exist_ok=True)
     inputs = [] if mode == 'overlay' and os.environ.get('FAKE_MISS') == '1' else [{{'path': 'd/input.txt', 'id': 'f:abc'}}]
-    provenance = {{'tracer': 'ptrace-seccomp' if mode == 'ptrace' else 'overlay-fuse', 'contract': 2}}
+    provenance = {{'tracer': 'ptrace-seccomp' if mode == 'ptrace' else ('overlay-fuse' if os.environ.get('FAKE_WRONG_TRACER') == '1' else 'overlay-nfs'), 'contract': 2}}
     path.write_text(json.dumps({{'proofs': [{{'argv': command, 'cwd': '', 'provenance': provenance,
                                                   'inputs': inputs, 'outputs': [], 'priors': []}}]}}))
 '''
 
 
 class SandboxTests(unittest.TestCase):
-    @patch.object(sandbox, "userns_restriction", side_effect=("1", "0", "0"))
+    @patch.object(sandbox, "userns_restriction", side_effect=("1", "0", "0", "0"))
     def test_stock_fallback_and_lifted_dominance_with_negative_control(self, _restriction):
         source = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temp:
@@ -88,6 +88,11 @@ class SandboxTests(unittest.TestCase):
             result = aggregate.combine(artifacts, ["ubuntu-24.04"], {})[0]
             self.assertTrue(gate.inspect(result)[1])
             self.assertIn("matrix-sandbox-ubuntu-24.04", gate.inspect(result)[1][0])
+
+            with patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0", "FAKE_WRONG_TRACER": "1"}):
+                wrong = sandbox.phase(binary, seed, base / "wrong-tracer", "ubuntu-24.04", "lifted")
+                self.assertTrue(any("expected fuse-userns record" in failure for failure in wrong["failures"]))
+                self.assertEqual(lifted["rows"][0]["overlay"]["tracer"], "overlay-nfs")
 
 
 if __name__ == "__main__":

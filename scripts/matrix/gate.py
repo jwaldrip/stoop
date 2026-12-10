@@ -8,10 +8,11 @@ import sys
 
 
 CHECKS = ("dominance", "reuse", "file_command", "teardown")
+FUSE_TRACER = "overlay-nfs"  # L1 baseline; tighten to overlay-fuse when L2 lands.
 TIER_TRACERS = {
-    "fuse-userns": "overlay-fuse",
-    "fuse-sudo": "overlay-fuse",
-    "fuse-host": "overlay-fuse",
+    "fuse-userns": FUSE_TRACER,
+    "fuse-sudo": FUSE_TRACER,
+    "fuse-host": FUSE_TRACER,
     "nfs-sudo": "overlay-nfs",
     "nfs": "overlay-nfs",
     "smb": "overlay-smb",

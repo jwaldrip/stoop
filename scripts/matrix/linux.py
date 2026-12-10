@@ -18,10 +18,10 @@ import time
 
 import dominance
 import fixtures
+from gate import TIER_TRACERS
 
 
-TIERS = {"fuse-userns": "overlay-fuse", "fuse-sudo": "overlay-fuse",
-         "fuse-host": "overlay-fuse", "nfs-sudo": "overlay-nfs"}
+TIERS = {tier: TIER_TRACERS[tier] for tier in ("fuse-userns", "fuse-sudo", "fuse-host", "nfs-sudo")}
 
 
 def roots_for(root, env):
@@ -200,12 +200,12 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                             continue
                         provenance = proof.get("provenance") or {}
                         tracer = provenance.get("tracer")
-                        expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(tier)
-                        if (observer == "ptrace" and tracer != expected) or (
-                            observer == "overlay" and (not str(tracer).startswith("overlay-") or (expected and tracer != expected))
-                        ):
-                            _failed(results, f"{workload} {label} repeat {repeat}: unexpected tracer {tracer!r}, expected {expected or 'overlay-*'}")
                         actual_tier = run["tier"] if observer == "overlay" else None
+                        expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(actual_tier)
+                        if expected is None or tracer != expected:
+                            _failed(results, f"{workload} {label} repeat {repeat}: tracer {tracer!r}, selected tier {actual_tier!r}, expected {expected!r}")
+                        if observer == "overlay" and tier != "auto" and actual_tier != tier:
+                            _failed(results, f"{workload} {label} repeat {repeat}: requested tier {tier}, selected {actual_tier!r}")
                         roots = roots_for(root, run_env)
                         record = {"tracer": tracer, "tier": actual_tier, "contract": provenance.get("contract"),
                                   "input_count": root_count(proof, root, roots),
@@ -266,12 +266,14 @@ def startup(binary, evidence, results, env, tiers):
                 proof, _ = proof_at(store, "startup")
                 provenance = (proof or {}).get("provenance") or {}
                 tracer = provenance.get("tracer")
-                expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(tier)
-                if (proof is None or (expected and tracer != expected)
-                        or (observer == "overlay" and (not str(tracer).startswith("overlay-")
-                                                       or provenance.get("contract") != 2))):
-                    item["reason"] = (f"missing or wrong proof; tracer {tracer!r}; "
-                                      f"contract {provenance.get('contract')!r}; exit {status}: {output.strip()}")
+                actual_tier = selected_tier(output) if observer == "overlay" else None
+                expected = "ptrace-seccomp" if observer == "ptrace" else TIERS.get(actual_tier)
+                if (proof is None or expected is None or tracer != expected
+                        or (observer == "overlay" and (provenance.get("contract") != 2
+                                                       or (tier != "auto" and tier != actual_tier)))):
+                    item["reason"] = (f"missing or wrong proof; tracer {tracer!r}; tier {actual_tier!r}; "
+                                      f"expected {expected!r}; contract {provenance.get('contract')!r}; "
+                                      f"exit {status}: {output.strip()}")
                     break
             if status != 0:
                 item["reason"] = f"exit {status}: {output.strip()}"

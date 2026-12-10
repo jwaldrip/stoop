@@ -26,7 +26,7 @@ def results():
                 "fuse-userns": {"requested_observer": "overlay", "requested_tier": "fuse-userns",
                                  "record": {"median_s": 5, "max_s": 6},
                                  "skip": {"median_s": 0.7, "max_s": 0.8},
-                                 "records": [{"tracer": "overlay-fuse", "tier": "fuse-userns",
+                                 "records": [{"tracer": "overlay-nfs", "tier": "fuse-userns",
                                               "contract": 2, "input_count": 4}]},
             },
         },
@@ -110,7 +110,7 @@ class GateTests(unittest.TestCase):
             {"tracer": "ptrace-seccomp", "tier": "fuse-userns", "contract": 2})
         outcome = run_gate(data)
         self.assertEqual(outcome.returncode, 1)
-        self.assertIn("expected overlay-fuse", outcome.stdout)
+        self.assertIn("expected overlay-nfs", outcome.stdout)
         data = results()
         data["measurements"]["build"]["fuse-userns"]["records"][0]["contract"] = 1
         self.assertIn("expected 2", run_gate(data).stdout)
@@ -140,7 +140,7 @@ class GateTests(unittest.TestCase):
         overlay["requested_tier"] = "auto"
         data["measurements"]["build"]["auto"] = overlay
         self.assertEqual(run_gate(data).returncode, 0)
-        overlay["records"][0]["tier"] = "nfs-sudo"
+        overlay["records"][0]["tracer"] = "overlay-fuse"
         self.assertIn("expected overlay-nfs", run_gate(data).stdout)
         self.assertEqual(run_gate(data).returncode, 1)
 
