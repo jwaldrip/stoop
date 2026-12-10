@@ -858,9 +858,83 @@ inherited_pipe_fd3() {
     fail "descriptor 3 pipe was not passed through tier $TIER"
     evidence "$D/overlay.err"
   elif { [ "$TIER" = fuse-sudo ] || [ "$TIER" = nfs-sudo ]; } &&
-       ! has "$D/overlay.err" "tier=$TIER unavailable: descriptor 3 would not reach the command through sudo"; then
-    fail "the sudo tier did not explain why it could not pass descriptor 3"
+       ! has "$D/overlay.err" '^stoop: recorded '; then
+    fail "the sudo tier delivered descriptor 3 but did not record"
     evidence "$D/overlay.err"
+  fi
+  finish
+}
+
+# Compare the same pipe and append-file descriptors with an untraced run.
+forwarded_pipe_and_append() {
+  begin forwarded-pipe-and-append
+  local fdroot=/proc/self/fd
+  [ "$TIER" = macos ] && fdroot=/dev/fd
+  local common="test -e '$fdroot/7' && test -e '$fdroot/9' && printf pipe >&7 && printf append >&9"
+  local flags="python3 -c 'import fcntl; print(fcntl.fcntl(7, fcntl.F_GETFL)); print(fcntl.fcntl(9, fcntl.F_GETFL))'"
+  plain_run "$D/plain.err" "$W" /bin/sh -c "$common && $flags > '$D/plain.flags'" \
+    7> >(cat > "$D/plain.pipe") 9>> "$D/plain.append"
+  local plain_rc=$?
+  run_stoop "$D/overlay.err" 120 "$common && $flags > '$D/overlay.flags'" \
+    7> >(cat > "$D/overlay.pipe") 9>> "$D/overlay.append"
+  local rc=$? waited=0
+  while { [ ! -s "$D/plain.pipe" ] || [ ! -s "$D/overlay.pipe" ]; } && [ "$waited" -lt 50 ]; do
+    sleep .1
+    waited=$((waited + 1))
+  done
+  if [ "$plain_rc" -ne 0 ] || [ "$(cat "$D/plain.pipe" 2>/dev/null)" != pipe ] ||
+     [ "$(cat "$D/plain.append" 2>/dev/null)" != append ]; then
+    fail "plain-run pipe or append control failed (exit $plain_rc)"
+    evidence "$D/plain.err"
+  elif [ "$rc" -ne 0 ] || [ "$(cat "$D/overlay.pipe" 2>/dev/null)" != pipe ] ||
+       [ "$(cat "$D/overlay.append" 2>/dev/null)" != append ] ||
+       ! cmp -s "$D/plain.flags" "$D/overlay.flags" ||
+       ! has "$D/overlay.err" '^stoop: recorded '; then
+    fail "descriptor numbers, bytes, flags, or recorded proof differed from plain (exit $rc)"
+    evidence "$D/overlay.err"
+  fi
+  finish
+}
+
+cloexec_descriptor_absent() {
+  begin cloexec-descriptor-absent
+  local fdroot=/proc/self/fd
+  [ "$TIER" = macos ] && fdroot=/dev/fd
+  (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL \
+    STOOP_DEBUG=1 STOOP_OVERLAY_TIERS="$TIER" \
+    python3 -c 'import os,sys; f=os.open(sys.argv[1],os.O_WRONLY|os.O_CREAT,0o600); os.dup2(f,8,inheritable=False); os.chdir(sys.argv[2]); os.execv(sys.argv[3],sys.argv[3:])' \
+    "$D/cloexec" "$W" "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- \
+    /bin/sh -c "test ! -e '$fdroot/8' && echo absent > result") 2>"$D/run.err"
+  local rc=$?
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != absent ] ||
+     ! has "$D/run.err" '^stoop: recorded '; then
+    fail "a close-on-exec descriptor reached the command or the run was not recorded (exit $rc)"
+    evidence "$D/run.err"
+  fi
+  finish
+}
+
+receive_failure_runs_once() {
+  begin receive-failure-runs-once
+  case "$TIER" in
+    fuse-sudo | nfs-sudo) ;;
+    *) not_applicable "$CASE" "sudo helper tiers only"; return ;;
+  esac
+  local EXTRA="STOOP_TEST_FD_RECEIVE_FAIL=1"
+  run_stoop "$D/run.err" 120 "echo execution >> '$D/executions'; printf pipe >&7" \
+    7> >(cat > "$D/pipe")
+  local rc=$? waited=0
+  while [ ! -s "$D/pipe" ] && [ "$waited" -lt 50 ]; do
+    sleep .1
+    waited=$((waited + 1))
+  done
+  local lines
+  lines="$(wc -l < "$D/executions" 2>/dev/null || echo 0)"
+  if [ "$rc" -ne 0 ] || [ "$lines" -ne 1 ] || [ "$(cat "$D/pipe" 2>/dev/null)" != pipe ] ||
+     ! has "$D/run.err" 'test fault injected inherited descriptor receive failure' ||
+     ! has "$D/run.err" 'running without a proof' || has "$D/run.err" '^stoop: recorded '; then
+    fail "receive failure did not fall through exactly once without a proof (exit $rc, lines $lines)"
+    evidence "$D/run.err"
   fi
   finish
 }
@@ -880,6 +954,9 @@ inherited_fd3
 control_inherited_fd3
 inherited_fd63
 inherited_pipe_fd3
+forwarded_pipe_and_append
+cloexec_descriptor_absent
+receive_failure_runs_once
 inherited_directory_stdin
 control_stdin_devnull
 control_no_reply_tier

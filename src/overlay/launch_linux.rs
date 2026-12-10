@@ -654,20 +654,13 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
     Ok(())
 }
 
-/// Duplicate into a slot which will not be overwritten when targets are installed.
-fn duplicate_away(fd: i32, targets: &std::collections::HashSet<i32>) -> io::Result<OwnedFd> {
-    let mut reserved = Vec::new();
-    loop {
-        let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-        if duplicated < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let duplicated = unsafe { OwnedFd::from_raw_fd(duplicated) };
-        if !targets.contains(&duplicated.as_raw_fd()) {
-            return Ok(duplicated);
-        }
-        reserved.push(duplicated);
+/// Move a helper-owned descriptor above every caller target before installing them.
+fn duplicate_above(fd: i32, minimum: i32) -> io::Result<OwnedFd> {
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, minimum) };
+    if duplicated < 0 {
+        return Err(io::Error::last_os_error());
     }
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
 }
 
 /// Receive the whole descriptor set before installing any target or mounting.
@@ -682,6 +675,12 @@ fn install_forwarded_descriptors(control: &mut UnixStream, numbers: &[i32]) -> i
             numbers.len()
         )));
     }
+    let highest = *numbers.iter().max().unwrap();
+    let minimum = highest.checked_add(1).ok_or_else(|| {
+        io::Error::other(format!(
+            "cannot relocate helper descriptors above {highest}"
+        ))
+    })?;
     // Before setup, this process owns only the control socket above the standard
     // streams. Refuse rather than overwrite an unknown descriptor.
     let open: Vec<i32> = std::fs::read_dir("/proc/self/fd")?
@@ -699,7 +698,11 @@ fn install_forwarded_descriptors(control: &mut UnixStream, numbers: &[i32]) -> i
             )));
         }
     }
-    let relocated_control = duplicate_away(control.as_raw_fd(), &targets)?;
+    let relocated_control = duplicate_above(control.as_raw_fd(), minimum).map_err(|error| {
+        io::Error::other(format!(
+            "cannot relocate control descriptor above {highest}: {error}"
+        ))
+    })?;
     *control = UnixStream::from(relocated_control);
     let mut received = Vec::with_capacity(numbers.len());
     while received.len() < numbers.len() {
@@ -713,7 +716,9 @@ fn install_forwarded_descriptors(control: &mut UnixStream, numbers: &[i32]) -> i
                     "unexpected forwarded descriptor {target}"
                 )));
             }
-            let safe = duplicate_away(fd.as_raw_fd(), &targets)?;
+            let safe = duplicate_above(fd.as_raw_fd(), minimum).map_err(|error| {
+                io::Error::other(format!("cannot relocate descriptor {target}: {error}"))
+            })?;
             received.push((target, safe));
         }
     }
@@ -748,6 +753,7 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
             .iter()
             .any(|(key, _)| key == b"STOOP_TEST_FD_RECEIVE_FAIL")
     {
+        eprintln!("stoop: test fault injected inherited descriptor receive failure");
         return Err(io::Error::other(
             "injected inherited descriptor receive failure",
         ));

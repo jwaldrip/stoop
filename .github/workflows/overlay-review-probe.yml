@@ -39,6 +39,10 @@ jobs:
       - name: Build the observer under test
         # stoop: unwrapped -- the binary being built is the observer under test
         run: cargo build --locked --bin stoop --features fault-injection
+      - name: Test descriptor passing
+        if: matrix.runner == 'ubuntu-24.04' && matrix.tier == 'nfs-sudo'
+        # stoop: unwrapped -- this tests the observer's descriptor transport
+        run: cargo test --locked --bin stoop fdpass -- --test-threads=1
       - name: Build the unfixed observer
         # stoop: unwrapped -- this is the unfixed observer used for comparison
         run: CARGO_TARGET_DIR="$RUNNER_TEMP/stoop-baseline-target" cargo build --locked --manifest-path baseline/Cargo.toml --bin stoop --features fault-injection

@@ -375,6 +375,42 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unnecessary_cast)]
+    fn inherited_descriptor_chunk_rejects_mismatched_count() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let mut payload = [0u8; 12];
+        payload[..4].copy_from_slice(&2u32.to_ne_bytes());
+        payload[4..8].copy_from_slice(&7i32.to_ne_bytes());
+        payload[8..12].copy_from_slice(&9i32.to_ne_bytes());
+        let mut iov = libc::iovec {
+            iov_base: payload.as_mut_ptr().cast(),
+            iov_len: payload.len(),
+        };
+        let mut control = [0usize; 8];
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(mem::size_of::<RawFd>() as u32) } as _;
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<RawFd>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), source.as_raw_fd());
+            assert_eq!(
+                libc::sendmsg(sender.as_raw_fd(), &msg, libc::MSG_NOSIGNAL),
+                12
+            );
+        }
+        assert_eq!(
+            receive_fd_chunk(&receiver).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
     fn truncated_inherited_descriptor_chunk_closes_received_fds() {
         const CHILD: &str = "STOOP_TEST_FDPASS_TRUNCATED_CHILD";
         if std::env::var_os(CHILD).is_none() {
