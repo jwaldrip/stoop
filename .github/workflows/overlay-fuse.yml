@@ -8,6 +8,8 @@ on:
       - 'src/run.rs'
       - 'src/main.rs'
       - 'scripts/overlay-fuse-host-proof.sh'
+      - 'scripts/overlay-fuse-measure.py'
+      - 'scripts/overlay-fuse-access.py'
       - 'scripts/overlay-fuse-proof.sh'
       - '.github/workflows/overlay-fuse.yml'
       - 'Cargo.toml'
@@ -123,3 +125,53 @@ jobs:
       - name: Exercise the host FUSE observer
         # stoop: unwrapped -- the proof exercises the observer and its signal handling
         run: bash scripts/overlay-fuse-host-proof.sh "$PWD/target/debug/stoop"
+
+  measurements:
+    name: FUSE release measurements (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install measurement prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools nfs-common
+          rustup target add '${{ matrix.target }}'
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build standard release
+        # stoop: unwrapped -- the binary being built is the observer under test
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-release
+        run: cargo build --locked --release --target '${{ matrix.target }}' --bin stoop
+      - name: Build optimized cache baseline
+        # stoop: unwrapped -- the binary being built is the observer under test
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-instrumented
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
+        run: cargo build --locked --release --target '${{ matrix.target }}' --bin stoop --features fault-injection
+      - name: Record access outcomes
+        # stoop: unwrapped -- the probe exercises the observer itself
+        run: python3 scripts/overlay-fuse-access.py "$RUNNER_TEMP/stoop-release/${{ matrix.target }}/release/stoop"
+      - name: Record workload timings
+        # stoop: unwrapped -- the measurement compares native and observer invocations
+        run: |
+          python3 scripts/overlay-fuse-measure.py "$RUNNER_TEMP/stoop-release/${{ matrix.target }}/release/stoop" \
+            --instrumented-stoop "$RUNNER_TEMP/stoop-instrumented/${{ matrix.target }}/release/stoop" \
+            --output-dir "$RUNNER_TEMP/stoop-overlay-measure"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuse-measurements-${{ matrix.runner }}
+          path: ${{ runner.temp }}/stoop-overlay-measure/
+          if-no-files-found: warn
