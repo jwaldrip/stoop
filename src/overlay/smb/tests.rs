@@ -2189,11 +2189,22 @@ fn global_open_limit_rejects_before_creating_file() {
     let host = Arc::new(TempHost::new());
     let server = SmbServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
     let mut clients: Vec<_> = (0..5).map(|_| security_client(server.endpoint())).collect();
-    for client in clients.iter_mut().take(4) {
-        for _ in 0..1024 {
-            security_root(client);
+    let mut slowest = std::time::Duration::ZERO;
+    for (client_index, client) in clients.iter_mut().take(4).enumerate() {
+        for open_index in 0..1024 {
+            let started = std::time::Instant::now();
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| security_root(client)));
+            slowest = slowest.max(started.elapsed());
+            if let Err(error) = result {
+                eprintln!(
+                    "open-limit setup failed: client={client_index} root_open={open_index} slowest={slowest:?}"
+                );
+                std::panic::resume_unwind(error);
+            }
         }
     }
+    eprintln!("open-limit setup complete: 4096 root opens, slowest={slowest:?}");
     let name = utf16("must-not-exist");
     let mut create = vec![0; 56];
     p16(&mut create, 0, 57);
