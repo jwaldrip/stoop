@@ -113,54 +113,56 @@ jobs:
           }
           $passes = 0; $failures = 0; $invalid = 0
           if ($env:RECIPE -eq 'candidate') {
-            function Initialize-Stale([int] $index) {
-              $signal = Join-Path $base "candidate-signal-$index"
-              $release = Join-Path $base "candidate-release-$index"
-              $script:mode = 'control'
-              Remove-Item -LiteralPath $signal, $release -Force -ErrorAction SilentlyContinue
-              $victim = Start-Launch $gated $signal $release
-              Wait-Condition { (Test-Path -LiteralPath $signal) -or $victim.Process.HasExited } 30 'candidate seed'
-              if ($victim.Process.HasExited) {
-                $failed = Finish-Launch $victim
-                Write-Host "CANDIDATE_SEED_FAILED code=$($failed.Code) err=$($failed.Err)"
-                return $false
-              }
-              $victim.Process.Kill()
-              $null = $victim.Process.WaitForExit(30000)
-              Wait-Condition { -not (Test-Path -LiteralPath $marker) } 30 'candidate watchdog'
-              $null = Finish-Launch $victim
-              return $true
-            }
             $sums = @{}
-            foreach ($mode in @('control', 'address', 'retry', 'wait')) {
-              $sums[$mode] = @{ ok = 0; failed = 0; seed_failed = 0 }
+            foreach ($candidateMode in @('control', 'address', 'retry', 'control-wait', 'wait')) {
+              $sums[$candidateMode] = @{ ok = 0; failed = 0; seed_failed = 0 }
               for ($case = 1; $case -le 20; $case++) {
-                if ($mode -eq 'wait') {
-                  $script:mode = 'wait'
+                if ($candidateMode -eq 'wait' -or $candidateMode -eq 'control-wait') {
+                  $script:mode = $(if ($candidateMode -eq 'wait') { 'wait' } else { 'control' })
                   $seedResult = Finish-Launch (Start-Launch $short)
                   if (-not $seedResult.Ok) {
-                    $sums[$mode].seed_failed++
-                    Write-Host "CANDIDATE_SEED_FAILED mode=$mode round=$case code=$($seedResult.Code) err=$($seedResult.Err)"
+                    $sums[$candidateMode].seed_failed++
+                    Write-Host "CANDIDATE_SEED_FAILED mode=$candidateMode round=$case code=$($seedResult.Code) err=$($seedResult.Err)"
                     continue
                   }
                   $seedResult.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_WAIT_LOGOFF|command=Some\((2|4)\)' } | ForEach-Object { Write-Host "CANDIDATE_TRACE $_" }
-                } elseif (-not (Initialize-Stale $case)) {
-                  $sums[$mode].seed_failed++
-                  continue
+                } else {
+                  $signal = Join-Path $base "candidate-held-$candidateMode-$case"
+                  $release = Join-Path $base "candidate-release-$candidateMode-$case"
+                  $script:mode = 'control'
+                  $seed = Start-Launch $gated $signal $release
+                  Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'candidate held signal'
+                  if ($seed.Process.HasExited) {
+                    $seedResult = Finish-Launch $seed
+                    $sums[$candidateMode].seed_failed++
+                    Write-Host "CANDIDATE_SEED_FAILED mode=$candidateMode round=$case code=$($seedResult.Code) err=$($seedResult.Err)"
+                    continue
+                  }
+                  $mappedFile = [IO.File]::ReadAllText($signal)
+                  $holder = [IO.File]::Open($mappedFile, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                  [IO.File]::WriteAllText($release, 'exit')
+                  $seedResult = Finish-Launch $seed
+                  if (-not $seedResult.Ok) {
+                    $holder.Dispose()
+                    $sums[$candidateMode].seed_failed++
+                    Write-Host "CANDIDATE_SEED_FAILED mode=$candidateMode round=$case code=$($seedResult.Code) err=$($seedResult.Err)"
+                    continue
+                  }
                 }
-                $script:mode = $mode
+                $script:mode = $candidateMode
                 $answer = Finish-Launch (Start-Launch $short)
-                if ($answer.Ok) { $sums[$mode].ok++ } else { $sums[$mode].failed++ }
-                Write-Host "CANDIDATE_RESULT mode=$mode round=$case ok=$($answer.Ok) code=$($answer.Code) exit=$($answer.Exit)"
+                if ($answer.Ok) { $sums[$candidateMode].ok++ } else { $sums[$candidateMode].failed++ }
+                Write-Host "CANDIDATE_RESULT mode=$candidateMode round=$case ok=$($answer.Ok) code=$($answer.Code) exit=$($answer.Exit)"
                 $answer.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_|listening on|mapped [A-Z]:|command=Some\((2|4)\)' } | ForEach-Object { Write-Host "CANDIDATE_TRACE $_" }
+                if ($holder) { $holder.Dispose(); $holder = $null }
                 if (-not $answer.Ok) {
-                  Show-State "candidate mode=$mode round=$case"
+                  Show-State "candidate mode=$candidateMode round=$case"
                   & net.exe use '\\127.0.0.1\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
                   & net.exe use '\\127.0.0.2\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
                   Start-Sleep -Milliseconds 100
                 }
               }
-              Write-Host "CANDIDATE_SUMMARY mode=$mode ok=$($sums[$mode].ok) failed=$($sums[$mode].failed) seed_failed=$($sums[$mode].seed_failed) total=20"
+              Write-Host "CANDIDATE_SUMMARY mode=$candidateMode ok=$($sums[$candidateMode].ok) failed=$($sums[$candidateMode].failed) seed_failed=$($sums[$candidateMode].seed_failed) total=20"
             }
           } else {
           for ($round = 1; $round -le 20; $round++) {
