@@ -265,7 +265,16 @@ fn setup(req: &Request) -> io::Result<()> {
     mount_fs("none", b"/", "", libc::MS_REC | libc::MS_PRIVATE, "")?;
     for (root, export) in &req.roots {
         let source = format!("127.0.0.1:{}/{export}", req.secret);
-        let options = format!("vers=3,proto=tcp,port={0},mountport={0},mountproto=tcp,addr=127.0.0.1,nolock,nordirplus,soft,timeo=600,retrans=2", req.port);
+        let mut options = format!("vers=3,proto=tcp,port={0},mountport={0},mountproto=tcp,addr=127.0.0.1,nolock,nordirplus,soft,timeo=600,retrans=2", req.port);
+        // PROBE ONLY, never merged: extra NFS options for the outside-writer measurement.
+        // A file, because this runs behind sudo and the environment does not reach it.
+        if let Ok(extra) = std::fs::read_to_string("/tmp/stoop-probe-nfs-opts") {
+            let extra = extra.trim();
+            if !extra.is_empty() {
+                options.push(',');
+                options.push_str(extra);
+            }
+        }
         if mount_fs(
             &source,
             root,

@@ -1,0 +1,71 @@
+name: Probe outside writer (never merge)
+
+# One-off measurement: what a command observed through the overlay sees when a process
+# outside the run changes the checkout, per client cache setting, and what each setting costs.
+# Runs only on its own probe branch. The branch is deleted after the result is read.
+on:
+  push:
+    branches: [probe/s3-outside-writer]
+
+permissions:
+  contents: read
+
+env:
+  STOOP_REPORT: "off"
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build stoop (release)
+        run: cargo build --locked --release --bin stoop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stoop-bin
+          path: target/release/stoop
+          retention-days: 1
+
+  probe:
+    name: outside writer (${{ matrix.config.name }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - { name: nfs-default, opts: "" }
+          - { name: nfs-negative-off, opts: "lookupcache=positive" }
+          - { name: nfs-negative-off-dirs-0, opts: "lookupcache=positive,acdirmin=0,acdirmax=0" }
+          - { name: nfs-all-1s, opts: "lookupcache=positive,acregmin=1,acregmax=1,acdirmin=1,acdirmax=1" }
+          - { name: nfs-no-cache, opts: "lookupcache=none,actimeo=0" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stoop-bin
+          path: bin
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common
+      - name: Probe
+        env:
+          OPTS: ${{ matrix.config.opts }}
+        run: |
+          set +e
+          chmod +x bin/stoop
+          echo "kernel: $(uname -r)"
+          echo "extra mount options: ${OPTS:-none}"
+          if [ -n "$OPTS" ]; then printf %s "$OPTS" > /tmp/stoop-probe-nfs-opts; fi
+          echo "::group::control without stoop"
+          bash scripts/probe-outside-writer.sh "$PWD/bin/stoop" plain
+          echo "::endgroup::"
+          echo "::group::under the overlay"
+          bash scripts/probe-outside-writer.sh "$PWD/bin/stoop" overlay
+          echo "::endgroup::"
+          echo "::group::cost"
+          bash scripts/probe-bench.sh "$PWD/bin/stoop"
+          echo "::endgroup::"
+          echo "loopback mounts left: $(grep -c '127.0.0.1' /proc/self/mountinfo || true)"
