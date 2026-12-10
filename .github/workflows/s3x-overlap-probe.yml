@@ -17,7 +17,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y nfs-common make zsh fish dash jq
       - name: Build isolated test
         run: |
-          cargo test --locked --no-run --message-format=json --test journal_security_e2e > "$RUNNER_TEMP/build.json"
+          cargo test --locked --features fault-injection --no-run --message-format=json --test journal_security_e2e > "$RUNNER_TEMP/build.json"
           jq -r 'select(.reason == "compiler-artifact" and .target.name == "journal_security_e2e" and .profile.test == true and .executable != null) | .executable' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/test-exe"
           test -s "$RUNNER_TEMP/test-exe"
       - name: Diagnose overlap on both tiers

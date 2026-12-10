@@ -64,6 +64,9 @@ impl Fixture {
         if std::env::var_os("STOOP_DEBUG").is_some() {
             command.env("STOOP_DEBUG", "1");
         }
+        if let Some(value) = std::env::var_os("STOOP_FUSE_ZERO_CACHE") {
+            command.env("STOOP_FUSE_ZERO_CACHE", value);
+        }
         command
     }
 

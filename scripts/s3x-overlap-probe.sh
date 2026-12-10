@@ -6,9 +6,9 @@ seconds=${STOOP_PROBE_TIMEOUT:-180}
 test_name=overlapping_shell_blocks_the_active_publish_before_either_finishes
 
 probe() {
-  local tier=$1 log="$RUNNER_TEMP/overlap-$1.log" pid result=0 timed_out=0
-  printf '\n=== %s: starting overlap test ===\n' "$tier"
-  STOOP_OBSERVER=overlay STOOP_OVERLAY_TIERS="$tier" STOOP_DEBUG=1 \
+  local tier=$1 zero=$2 label="$1-zero-$2" log="$RUNNER_TEMP/overlap-$1-zero-$2.log" pid result=0 timed_out=0 fixture
+  printf '\n=== %s: starting overlap test ===\n' "$label"
+  STOOP_OBSERVER=overlay STOOP_OVERLAY_TIERS="$tier" STOOP_DEBUG=1 STOOP_FUSE_ZERO_CACHE="$zero" \
     setsid "$exe" "$test_name" --exact --nocapture >"$log" 2>&1 &
   pid=$!
   for ((i=0; i<seconds; i++)); do
@@ -17,17 +17,23 @@ probe() {
   done
   if kill -0 "$pid" 2>/dev/null; then
     timed_out=1
-    printf '\n=== %s: timed out after %s s, captured test stdout and stderr ===\n' "$tier" "$seconds"
+    printf '\n=== %s: timed out after %s s, captured test stdout and stderr ===\n' "$label" "$seconds"
     cat "$log"
-    printf '\n=== %s: process table ===\n' "$tier"
+    fixture=$(awk '/^overlap probe fixture: / {print $NF; exit}' "$log")
+    printf '\n=== %s: host-side marker state ===\n' "$label"
+    for marker in first-ready first-go second-ran runner/stoop/journal.blocked; do
+      stat -c '%n: %F %s bytes' "$fixture/$marker" 2>&1 || true
+    done
+    printf '\n=== %s: process table ===\n' "$label"
     ps -eo pid,ppid,pgid,stat,etime,args | awk 'NR == 1 || /stoop|journal_secur/ {print}'
-    printf '\n=== %s: FUSE mounts ===\n' "$tier"
+    printf '\n=== %s: FUSE mounts ===\n' "$label"
     awk '/fuse/ {print}' /proc/mounts
-    printf '\n=== %s: process wait channels, stacks and descriptors ===\n' "$tier"
+    printf '\n=== %s: process wait channels, stacks and descriptors ===\n' "$label"
     for process in $(ps -eo pid=,comm= | awk '$2 ~ /^stoop/ || $2 ~ /^journal_secur/ {print $1}'); do
       printf '\n--- pid %s ---\n' "$process"
       sudo cat "/proc/$process/stack" 2>&1 || cat "/proc/$process/wchan" 2>&1 || true
       sudo ls -l "/proc/$process/fd" 2>&1 || true
+      sudo cat "/proc/$process/mountinfo" 2>/dev/null | awk '/fuse/ {print}' || true
     done
     kill -TERM -- "-$pid" 2>/dev/null || true
     sleep 2
@@ -35,16 +41,18 @@ probe() {
   fi
   wait "$pid" || result=$?
   if (( timed_out )); then return 124; fi
-  printf '\n=== %s: captured test stdout and stderr ===\n' "$tier"
+  printf '\n=== %s: captured test stdout and stderr ===\n' "$label"
   cat "$log"
-  printf '=== %s: exit %s ===\n' "$tier" "$result"
+  printf '=== %s: exit %s ===\n' "$label" "$result"
   return "$result"
 }
 
-# Run the control first so a hung FUSE namespace cannot affect it.
-probe nfs-sudo
+# Run the NFS and zero-cache controls before the potentially hung case.
+probe nfs-sudo 0
 nfs=$?
-probe fuse-sudo
+probe fuse-sudo 1
+zero=$?
+probe fuse-sudo 0
 fuse=$?
-printf '\ncontrol nfs-sudo=%s fuse-sudo=%s\n' "$nfs" "$fuse"
-(( nfs == 0 && fuse == 0 ))
+printf '\ncontrol nfs-sudo=%s fuse-zero=%s fuse-cached=%s\n' "$nfs" "$zero" "$fuse"
+(( nfs == 0 && zero == 0 && fuse == 0 ))
