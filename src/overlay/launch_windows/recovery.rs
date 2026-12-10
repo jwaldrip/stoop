@@ -16,9 +16,12 @@ extern "system" {
 }
 
 fn marker(root: &Path) -> io::Result<PathBuf> {
-    let name = root
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "root has no name"))?;
+    let name = root.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "checkout is a drive or share root, which the overlay cannot map yet",
+        )
+    })?;
     let mut filename = OsString::from(".");
     filename.push(name);
     filename.push(".stoop-overlay-marker");
