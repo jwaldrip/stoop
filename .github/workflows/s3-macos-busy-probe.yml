@@ -47,10 +47,13 @@ jobs:
               "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$err"
           }
           controls_failed=0
-          D="$T/descendant"
+          safety_controls() {
+          local control_variant="$1"
+          D="$T/$control_variant-descendant"
           W="$D/work"
           S="$D/store"
           mkdir -p "$W" "$S"
+          if [ "$control_variant" = marker ]; then touch "$W/.metadata_never_index"; fi
           script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
           run_stoop "$D/first.err" "$script"
           rc=$?
@@ -70,10 +73,11 @@ jobs:
             echo 'PROBE_CONTROL descendant-reuse=PASS'
           fi
           for hold_seconds in 30 3; do
-            D="$T/detached-$hold_seconds"
+            D="$T/$control_variant-detached-$hold_seconds"
             W="$D/work"
             S="$D/store"
             mkdir -p "$W" "$S"
+            if [ "$control_variant" = marker ]; then touch "$W/.metadata_never_index"; fi
             printf 'input\n' > "$W/config"
             cat > "$D/hold.pl" <<'PERL'
           use strict;
@@ -101,6 +105,7 @@ jobs:
             cat "$D/run.err"
             echo "PROBE_CONTROL_EVIDENCE detached-$hold_seconds end"
           done
+          }
           all_failed="$controls_failed"
           for variant in baseline sleep-0 sleep-2 files-0 files-20 marker mount-mdutil spotlight-off spotlight-on; do
             files=200
@@ -138,6 +143,13 @@ jobs:
               all_failed=1
               continue
             fi
+            case "$variant" in
+              baseline|marker|spotlight-off|spotlight-on)
+                echo "PROBE_CONTROL_SET variant=$variant begin"
+                safety_controls "$variant"
+                echo "PROBE_CONTROL_SET variant=$variant end"
+                ;;
+            esac
             recorded=0
             skipped=0
             busy=0
@@ -202,5 +214,6 @@ jobs:
               all_failed=1
             fi
           done
+          if [ "$controls_failed" -ne 0 ]; then all_failed=1; fi
           echo "PROBE_FINAL runner=$PLATFORM controls_failed=$controls_failed failed=$all_failed"
           [ "$all_failed" -eq 0 ]
