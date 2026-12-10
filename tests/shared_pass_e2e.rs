@@ -1262,7 +1262,7 @@ fn local_only_and_failed_upload_have_distinct_queue_counts() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
+#[ignore = "removed in Z1"]
 fn socket_absence_stays_local_but_retains_local_skip() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

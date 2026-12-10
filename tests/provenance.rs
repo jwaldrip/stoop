@@ -154,6 +154,7 @@ fn assert_cold(provenance: Option<serde_json::Value>, linux_reason: &str) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_different_os_cannot_use_the_proof() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let mut p = current();
@@ -167,6 +168,7 @@ fn a_different_os_cannot_use_the_proof() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_different_architecture_cannot_use_the_proof() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let mut p = current();
@@ -180,6 +182,7 @@ fn a_different_architecture_cannot_use_the_proof() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_different_tracer_or_version_cannot_use_the_proof() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let mut p = current();
@@ -191,6 +194,7 @@ fn a_different_tracer_or_version_cannot_use_the_proof() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn version_14_unix_peer_proofs_are_cold() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let mut p = current();
@@ -199,12 +203,14 @@ fn version_14_unix_peer_proofs_are_cold() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn legacy_proofs_without_provenance_are_cold() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     assert_cold(None, "no proof yet");
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn version_eight_store_is_cold_to_a_version_nine_reader() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
@@ -234,6 +240,7 @@ fn version_eight_store_is_cold_to_a_version_nine_reader() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 #[test]
+#[ignore = "removed in Z1"]
 fn no_tracer_runs_once_even_with_a_matching_proof() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
@@ -259,6 +266,7 @@ fn no_tracer_runs_once_even_with_a_matching_proof() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 #[test]
+#[ignore = "removed in Z1"]
 fn no_tracer_explains_that_it_would_run() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
@@ -278,6 +286,7 @@ fn no_tracer_explains_that_it_would_run() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
+#[ignore = "removed in Z1"]
 fn matching_platform_still_uses_a_proof() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
@@ -289,6 +298,7 @@ fn matching_platform_still_uses_a_proof() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn legacy_proof_without_network_option_is_cold() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();

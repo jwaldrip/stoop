@@ -130,9 +130,8 @@ jobs:
 
   windows:
     name: Fake diagnostic (Windows, untraced)
-    runs-on: windows-latest
+    runs-on: windows-2022
     env:
-      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_FAKE: '1'
     steps:
       - uses: actions/checkout@v4

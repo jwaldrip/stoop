@@ -128,6 +128,16 @@ impl ShimFixture {
         launch: (Option<i32>, bool),
     ) -> Output {
         assert!(!argv.is_empty(), "fixture needs a command");
+        #[cfg(windows)]
+        if env
+            .iter()
+            .any(|(name, value)| *name == "STOOP_SHIM_DIAGNOSTIC" && *value == "1")
+        {
+            assert!(
+                !crate::support::windows_overlay_supported(),
+                "untraced shim diagnostics require an unsupported Windows build"
+            );
+        }
         let (inherited_fd, isolated_env) = launch;
         let mut command = crate::support::stoop();
         if isolated_env {
@@ -188,13 +198,6 @@ impl ShimFixture {
             .args(argv);
         #[cfg(not(target_os = "macos"))]
         command.args(argv);
-        #[cfg(windows)]
-        if env
-            .iter()
-            .any(|(name, value)| *name == "STOOP_SHIM_DIAGNOSTIC" && *value == "1")
-        {
-            command.env("STOOP_OBSERVER", "ptrace");
-        }
         for (name, value) in env {
             command.env(name, value);
         }
@@ -279,6 +282,16 @@ impl ShimFixture {
         env: &[(&str, &str)],
         tap: &Path,
     ) -> std::process::Command {
+        #[cfg(windows)]
+        if env
+            .iter()
+            .any(|(name, value)| *name == "STOOP_SHIM_DIAGNOSTIC" && *value == "1")
+        {
+            assert!(
+                !crate::support::windows_overlay_supported(),
+                "untraced shim diagnostics require an unsupported Windows build"
+            );
+        }
         let mut command = crate::support::stoop();
         super::clear_env(&mut command);
         for (name, _) in std::env::vars_os() {
@@ -311,13 +324,6 @@ impl ShimFixture {
         command.env("STOOP_TEST_TRACE_TAP", tap);
         #[cfg(not(all(target_os = "linux", feature = "fault-injection")))]
         let _ = tap;
-        #[cfg(windows)]
-        if env
-            .iter()
-            .any(|(name, value)| *name == "STOOP_SHIM_DIAGNOSTIC" && *value == "1")
-        {
-            command.env("STOOP_OBSERVER", "ptrace");
-        }
         for (name, value) in env {
             command.env(name, value);
         }

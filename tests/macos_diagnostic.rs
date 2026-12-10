@@ -121,6 +121,7 @@ fn listed(stderr: &str, verb: &str) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_fixture_with_a_tree_and_failed_lookups_is_observed_in_full_and_never_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -229,6 +230,7 @@ fn a_fixture_with_a_tree_and_failed_lookups_is_observed_in_full_and_never_record
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_tracer_killed_mid_run_returns_the_status_and_says_the_report_is_unsound() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -269,6 +271,7 @@ fn a_tracer_killed_mid_run_returns_the_status_and_says_the_report_is_unsound() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn check_role_runs_the_diagnostic_without_recording_or_changing_the_decision() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -324,6 +327,7 @@ fn check_role_runs_the_diagnostic_without_recording_or_changing_the_decision() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn an_opt_in_without_passwordless_sudo_says_unknown_and_runs_the_command_once() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -345,6 +349,7 @@ fn an_opt_in_without_passwordless_sudo_says_unknown_and_runs_the_command_once() 
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn without_the_switch_the_command_runs_untraced_as_before() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -366,6 +371,7 @@ fn without_the_switch_the_command_runs_untraced_as_before() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_switch_value_that_is_not_utf8_is_not_an_opt_in() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -410,6 +416,7 @@ int main(int argc, char **argv) {
 "#;
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_child_started_by_posix_spawn_in_another_directory_is_placed_by_its_file_action() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -452,6 +459,7 @@ fn a_child_started_by_posix_spawn_in_another_directory_is_placed_by_its_file_act
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_newline_in_a_file_name_makes_the_run_unsound_and_lists_no_half_of_it() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

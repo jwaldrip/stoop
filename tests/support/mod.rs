@@ -67,12 +67,10 @@ pub fn stoop() -> Command {
     result
 }
 
-/// Preserve the selected observer when a fixture clears unrelated environment.
+/// Preserve the selected overlay tier when a fixture clears unrelated environment.
 pub fn preserve_observer(command: &mut Command) {
-    for name in ["STOOP_OBSERVER", "STOOP_OVERLAY_TIERS"] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
+    if let Some(value) = std::env::var_os("STOOP_OVERLAY_TIERS") {
+        command.env("STOOP_OVERLAY_TIERS", value);
     }
 }
 
@@ -91,25 +89,19 @@ impl ClearStoopEnv for Command {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Observer {
     Overlay,
-    Ptrace,
-    Dtrace,
     Unavailable,
 }
 
-pub fn observer_for(value: Option<&str>, os: &str, windows_supported: bool) -> Observer {
-    match value {
-        Some("ptrace") if os == "linux" => Observer::Ptrace,
-        Some("dtrace") if os == "macos" => Observer::Dtrace,
-        Some("ptrace" | "dtrace") => Observer::Unavailable,
-        _ if os == "linux" || os == "macos" || (os == "windows" && windows_supported) => {
-            Observer::Overlay
-        }
-        _ => Observer::Unavailable,
+pub fn observer_for(os: &str, windows_supported: bool) -> Observer {
+    if os == "linux" || os == "macos" || (os == "windows" && windows_supported) {
+        Observer::Overlay
+    } else {
+        Observer::Unavailable
     }
 }
 
 #[cfg(windows)]
-fn windows_overlay_supported() -> bool {
+pub fn windows_overlay_supported() -> bool {
     #[repr(C)]
     struct Version {
         size: u32,
@@ -133,11 +125,7 @@ pub fn observer() -> Observer {
     let windows_supported = windows_overlay_supported();
     #[cfg(not(windows))]
     let windows_supported = false;
-    observer_for(
-        std::env::var("STOOP_OBSERVER").ok().as_deref(),
-        std::env::consts::OS,
-        windows_supported,
-    )
+    observer_for(std::env::consts::OS, windows_supported)
 }
 
 pub fn forced_nfs_tier() -> bool {

@@ -145,6 +145,7 @@ fn traced_recording_is_timed_and_the_skip_and_listing_show_it() {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
+#[ignore = "removed in Z1"]
 fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

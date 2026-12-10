@@ -211,6 +211,7 @@ int main(int argc, char **argv) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_command_is_recorded_and_the_second_run_is_skipped() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -229,6 +230,7 @@ fn a_command_is_recorded_and_the_second_run_is_skipped() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_proof_from_the_tracer_before_the_path_census_is_recorded_again() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -271,6 +273,7 @@ fn a_proof_from_the_tracer_before_the_path_census_is_recorded_again() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn an_ignored_device_that_changes_during_the_run_does_not_stop_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -303,6 +306,7 @@ fn an_ignored_device_that_changes_during_the_run_does_not_stop_recording() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn changing_an_input_runs_the_command_again() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -325,6 +329,7 @@ fn changing_an_input_runs_the_command_again() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_missing_output_runs_the_command_again() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -343,6 +348,7 @@ fn a_missing_output_runs_the_command_again() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_file_that_was_absent_and_appears_runs_the_command_again() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -361,6 +367,7 @@ fn a_file_that_was_absent_and_appears_runs_the_command_again() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_directory_that_was_listed_runs_the_command_again_when_its_entries_change() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -383,6 +390,7 @@ fn a_directory_that_was_listed_runs_the_command_again_when_its_entries_change() 
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_child_in_another_directory_is_followed() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -402,6 +410,7 @@ fn a_child_in_another_directory_is_followed() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn the_network_stops_the_recording_and_names_the_destination() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -417,6 +426,7 @@ fn the_network_stops_the_recording_and_names_the_destination() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_lookup_that_depends_on_permissions_stops_the_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -432,6 +442,7 @@ fn a_lookup_that_depends_on_permissions_stops_the_recording() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn an_input_that_changes_during_the_run_stops_the_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -479,6 +490,7 @@ fn an_input_that_changes_during_the_run_stops_the_recording() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_script_run_through_its_interpreter_line_is_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -514,6 +526,7 @@ fn a_script_run_through_its_interpreter_line_is_recorded() {
 /// child's directory first. No system call shows that directory change, so the tracer must read the
 /// action itself.
 #[test]
+#[ignore = "removed in Z1"]
 fn a_spawn_file_action_that_changes_directory_is_followed() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -563,6 +576,7 @@ int main(int argc, char **argv) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn never_touched_paths_are_recorded_and_invalidate() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -644,6 +658,7 @@ int main(void) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_never_touched_stat_path_is_recorded_or_refused_without_a_proof() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -719,6 +734,7 @@ int main(void) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn never_touched_literal_paths_are_recorded_and_invalidate() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -807,6 +823,7 @@ int main(void) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn readlink_with_overlapping_path_and_output_tracks_the_link() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -860,6 +877,7 @@ int main(void) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_null_path_is_refused_by_the_call_accounting() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -908,6 +926,7 @@ int main(void) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn never_touched_spawn_actions_are_recorded_and_invalidate() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -989,6 +1008,7 @@ int main(void) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn an_invalid_user_pointer_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1046,6 +1066,7 @@ int main(void) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_path_read_that_faults_leaves_nothing_for_the_next_call() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1085,6 +1106,7 @@ int main(void) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1120,6 +1142,7 @@ fn truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_truncating_open_reports_its_path_when_the_file_it_empties_holds_it() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1180,6 +1203,7 @@ fn doctor_reports_the_overlay_probe() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1200,6 +1224,7 @@ fn a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents() 
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn listing_the_repository_root_stops_the_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1214,6 +1239,7 @@ fn listing_the_repository_root_stops_the_recording() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn input_inherited_on_standard_input_stops_the_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

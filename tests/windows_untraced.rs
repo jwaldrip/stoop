@@ -2,6 +2,8 @@
 //! The Windows 2022 overlay refusal itself is exercised by overlay_windows_unsupported.ps1.
 #![cfg(windows)]
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -27,7 +29,6 @@ impl Work {
             .args(args)
             .current_dir(cwd)
             .env("STOOP_STORE", self.dir.join("store"))
-            .env("STOOP_OBSERVER", "ptrace")
             .env_remove("STOOP_OFF")
             .env_remove("STOOP_FULL")
             .env_remove("GITHUB_ACTIONS")
@@ -48,11 +49,17 @@ fn text(bytes: &[u8]) -> String {
 
 #[test]
 fn the_exit_code_comes_through_and_the_run_says_it_was_not_traced() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     let w = Work::new("exit");
     let out = w.stoop(&["run", "--root", ".", "--", "cmd", "/c", "exit", "3"]);
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}");
-    assert!(stderr.contains("no compatible tracer"), "{stderr}");
+    assert!(
+        stderr.contains("overlay could not start: unsupported Windows build"),
+        "{stderr}"
+    );
     assert!(stderr.contains("not traced"), "{stderr}");
     assert!(stderr.contains("26100"), "{stderr}");
     assert!(
@@ -63,6 +70,9 @@ fn the_exit_code_comes_through_and_the_run_says_it_was_not_traced() {
 
 #[test]
 fn an_ntstatus_exit_code_is_the_code_stoop_exits_with() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     let w = Work::new("ntstatus");
     // 0xC0000005, an access violation, as a signed 32-bit exit code.
     let out = w.stoop(&[
@@ -85,6 +95,9 @@ fn an_ntstatus_exit_code_is_the_code_stoop_exits_with() {
 
 #[test]
 fn a_run_that_passes_is_run_again_because_nothing_was_recorded() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     let w = Work::new("again");
     let counter = w.dir.join("count.txt");
     let script = "echo x>> count.txt";
@@ -98,6 +111,9 @@ fn a_run_that_passes_is_run_again_because_nothing_was_recorded() {
 
 #[test]
 fn explain_exits_1_and_says_the_command_is_not_traced() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     let w = Work::new("explain");
     let out = w.stoop(&["explain", "--root", ".", "--", "cmd", "/c", "echo", "hi"]);
     let stderr = text(&out.stderr);
@@ -107,6 +123,9 @@ fn explain_exits_1_and_says_the_command_is_not_traced() {
 
 #[test]
 fn the_working_directory_environment_and_output_pass_through() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     let w = Work::new("stdio");
     let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
         .args([
@@ -120,7 +139,6 @@ fn the_working_directory_environment_and_output_pass_through() {
         ])
         .current_dir(w.dir.join("sub"))
         .env("STOOP_STORE", w.dir.join("store"))
-        .env("STOOP_OBSERVER", "ptrace")
         .env("STOOP_WIN_VAR", "hello-from-env")
         .env_remove("STOOP_OFF")
         .env_remove("GITHUB_ACTIONS")
@@ -134,6 +152,9 @@ fn the_working_directory_environment_and_output_pass_through() {
 
 #[test]
 fn a_missing_command_exits_127() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     let w = Work::new("missing");
     let out = w.stoop(&["run", "--root", ".", "--", "stoop-no-such-command-anywhere"]);
     assert_eq!(out.status.code(), Some(127), "{}", text(&out.stderr));
@@ -141,6 +162,9 @@ fn a_missing_command_exits_127() {
 
 #[test]
 fn stoop_sh_runs_the_script_under_bash_and_returns_its_status() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     // `bash` on a Windows runner's PATH can be the WSL launcher, which does not run scripts.
     // `stoop sh` needs Git for Windows' bash, so put it first.
     let git_bin = std::path::Path::new(r"C:\Program Files\Git\bin");
@@ -160,7 +184,6 @@ fn stoop_sh_runs_the_script_under_bash_and_returns_its_status() {
         .args(["sh", &script.to_str().unwrap().replace('\\', "/")])
         .current_dir(&w.dir)
         .env("STOOP_STORE", w.dir.join("store"))
-        .env("STOOP_OBSERVER", "ptrace")
         .env("PATH", path)
         .env_remove("STOOP_OFF")
         .env_remove("GITHUB_ACTIONS")
@@ -174,6 +197,9 @@ fn stoop_sh_runs_the_script_under_bash_and_returns_its_status() {
 
 #[test]
 fn publishing_shell_runs_without_publishing_job_records() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     let git_bin = std::path::Path::new(r"C:\Program Files\Git\bin");
     assert!(
         git_bin.join("bash.exe").exists(),
@@ -191,7 +217,6 @@ fn publishing_shell_runs_without_publishing_job_records() {
         .args(["sh", &script.to_str().unwrap().replace('\\', "/")])
         .current_dir(&w.dir)
         .env("STOOP_STORE", w.dir.join("store"))
-        .env("STOOP_OBSERVER", "ptrace")
         .env("RUNNER_TEMP", &w.dir)
         .env("GITHUB_ACTIONS", "true")
         .env("STOOP_SYNC", "git")

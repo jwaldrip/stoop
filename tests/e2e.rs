@@ -228,6 +228,7 @@ fn unchanged_inputs_skip_and_a_changed_input_runs() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
+#[ignore = "removed in Z1"]
 fn compat_openat2_syscall_is_not_recorded_as_native() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -253,6 +254,7 @@ fn x32_syscalls_are_denied_without_hiding_file_access() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn userfaultfd_syscall_is_denied() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -265,6 +267,7 @@ fn userfaultfd_syscall_is_denied() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn userfaultfd_device_open_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -280,6 +283,7 @@ fn userfaultfd_device_open_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -297,6 +301,7 @@ fn userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn clone_untraced_is_never_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -312,6 +317,7 @@ fn clone_untraced_is_never_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn attempts_to_write_process_memory_are_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -327,6 +333,7 @@ fn attempts_to_write_process_memory_are_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn opening_a_proc_memory_file_for_writing_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -422,6 +429,7 @@ fn openat2_can_create_a_missing_final_component() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn openat2_nonexclusive_creation_is_refused() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -437,6 +445,7 @@ fn openat2_nonexclusive_creation_is_refused() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn openat2_refuses_a_shared_path_mapping() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -452,6 +461,7 @@ fn openat2_refuses_a_shared_path_mapping() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn openat2_refuses_shared_filesystem_or_descriptor_tables() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -490,6 +500,7 @@ os.waitpid(child, 0)
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn openat2_refuses_shared_filesystem_after_child_exec() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -556,6 +567,7 @@ fn openat2_tar_flags_and_supported_resolution_flags_record() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn openat2_unsupported_resolution_and_unsafe_routes_are_refused() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -586,6 +598,7 @@ fn openat2_unsupported_resolution_and_unsafe_routes_are_refused() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn openat2_concurrent_link_swaps_never_record_an_exdev() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -658,6 +671,7 @@ fn tar_extract_records_and_invalidates_an_archive_change() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn openat2_with_shared_argument_mapping_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -673,6 +687,7 @@ fn openat2_with_shared_argument_mapping_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn openat2_with_a_live_shared_address_space_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -705,6 +720,7 @@ t.join()
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn traced_unix_listener_and_client_are_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -826,6 +842,7 @@ os.unlink("empty.sock")
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_shared_descriptor_table_cannot_authorize_a_unix_peer() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -860,6 +877,7 @@ os.unlink("owned.sock")
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -897,6 +915,7 @@ fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_datagram_socketpair_reconnected_to_an_outside_peer_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -929,6 +948,7 @@ fn a_datagram_socketpair_reconnected_to_an_outside_peer_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn an_outside_client_accepted_by_the_trace_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2515,6 +2535,7 @@ fn a_probe_that_changes_during_the_run_blocks_recording() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn using_the_network_is_never_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

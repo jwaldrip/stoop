@@ -128,6 +128,7 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn legacy_proof_without_option_is_a_miss() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
@@ -337,6 +338,7 @@ fn non_utf8_directories_do_not_share_keys() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn explicitly_named_proofs_cannot_skip_from_another_directory() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
@@ -362,25 +364,14 @@ fn explicitly_named_proofs_cannot_skip_from_another_directory() {
 #[test]
 fn observer_selection_matches_the_default_and_platform() {
     use support::Observer::*;
-    assert_eq!(support::observer_for(None, "linux", false), Overlay);
-    assert_eq!(support::observer_for(Some("auto"), "macos", false), Overlay);
-    assert_eq!(support::observer_for(None, "windows", false), Unavailable);
-    assert_eq!(support::observer_for(None, "windows", true), Overlay);
-    assert_eq!(
-        support::observer_for(Some("ptrace"), "linux", false),
-        Ptrace
-    );
-    assert_eq!(
-        support::observer_for(Some("dtrace"), "macos", false),
-        Dtrace
-    );
-    assert_eq!(
-        support::observer_for(Some("ptrace"), "windows", true),
-        Unavailable
-    );
+    assert_eq!(support::observer_for("linux", false), Overlay);
+    assert_eq!(support::observer_for("macos", false), Overlay);
+    assert_eq!(support::observer_for("windows", false), Unavailable);
+    assert_eq!(support::observer_for("windows", true), Overlay);
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn legacy_proof_without_a_directory_cannot_hide_a_command() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
@@ -396,6 +387,7 @@ fn legacy_proof_without_a_directory_cannot_hide_a_command() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn explain_and_ls_name_the_directory() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();

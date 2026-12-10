@@ -58,6 +58,7 @@ if [ -n "$value" ]; then printf 'VALUE=%s\n' "$value"; else printf 'VALUE=<unset
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn enabling_runtime_hooks_requires_a_hooked_proof() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -106,6 +107,7 @@ fn enabling_runtime_hooks_requires_a_hooked_proof() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn enabling_a_hook_preserves_changed_input_witnesses() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -172,6 +174,7 @@ fn explain_matches_a_run_when_the_shim_home_is_unusable() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -244,6 +247,7 @@ fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn hook_observed_appended_git_slot_records_the_supplied_value_and_reuses_it() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -431,6 +435,7 @@ print("RECEIVED_DESCRIPTOR")
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn received_descriptor_keeps_leased_runtime_hooks() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -453,6 +458,7 @@ fn received_descriptor_keeps_leased_runtime_hooks() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn received_descriptor_with_tmpfs_hook_home_names_tmpfs() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -478,6 +484,7 @@ fn received_descriptor_with_tmpfs_hook_home_names_tmpfs() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn tmpfs_hook_home_without_descriptor_reception_still_records() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -497,6 +504,7 @@ fn tmpfs_hook_home_without_descriptor_reception_still_records() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn in_flight_writable_hook_descriptor_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -591,6 +599,7 @@ print("RESTORED_HOOK_BYTES")
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn nested_seccomp_filters_refuse_hook_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -629,6 +638,7 @@ fn nested_seccomp_filters_refuse_hook_recording() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn linux_complete_prefix_truncation_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -691,6 +701,7 @@ echo "STREAM_PID=$$"
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_hello_only_synchronous_stream_records_and_skips() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -727,6 +738,7 @@ echo HELLO_ONLY_EXECUTED
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 #[test]
+#[ignore = "removed in Z2"]
 fn forced_fake_recordings_keep_their_identity_and_refuse_scratch_destruction() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -803,6 +815,7 @@ echo completed
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn linux_scratch_destructive_operations_refuse_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -907,6 +920,7 @@ print("EXERCISED=" + case)
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn linux_ftruncate_through_external_hard_link_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -968,6 +982,7 @@ echo truncated-alias
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_reads_inside_the_launch_run_folder_are_ignored() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1052,6 +1067,7 @@ printf '\n'
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn ordinary_file_linked_from_run_folder_remains_an_input() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1128,6 +1144,7 @@ cat "$file"
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_install_tampering_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1215,6 +1232,7 @@ printf '\n'
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_ignore_env_overrides_observed_and_force_overrides_ignore() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1273,6 +1291,7 @@ fn fake_ignore_env_overrides_observed_and_force_overrides_ignore() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn ignored_hook_name_must_be_bound_when_it_becomes_included() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1303,6 +1322,7 @@ fn ignored_hook_name_must_be_bound_when_it_becomes_included() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn enumeration_respects_ignored_and_included_names() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1345,6 +1365,7 @@ fn enumeration_respects_ignored_and_included_names() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn hook_enumeration_blocks_older_unhooked_proofs_and_binds_runner_names() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1413,6 +1434,7 @@ fn hook_enumeration_blocks_older_unhooked_proofs_and_binds_runner_names() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn explicitly_mentioned_stoop_shim_controls_count() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1475,6 +1497,9 @@ fn fake_windows_emitter_helper() {
 #[cfg(windows)]
 #[test]
 fn fake_windows_diagnostic_reports_names_and_never_records() {
+    if support::windows_overlay_supported() {
+        return;
+    }
     let fixture = ShimFixture::new("windows-diagnostic");
     let executable = std::env::current_exe().unwrap();
     let argv = [
@@ -1489,7 +1514,6 @@ fn fake_windows_diagnostic_reports_names_and_never_records() {
             &argv,
             &[
                 ("STOOP_SHIM_DIAGNOSTIC", "1"),
-                ("STOOP_OBSERVER", "ptrace"),
                 ("STOOP_SHIM_TEST_EMITTER", "1"),
             ],
         );
@@ -1539,6 +1563,7 @@ fn fake_prune_command_removes_an_unused_install() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn linux_anonymous_temporary_files_keep_a_hooked_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1641,6 +1666,7 @@ def test_stdout_is_captured_in_an_anonymous_file():
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn linux_failed_tmpfile_opens_keep_a_hooked_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1680,6 +1706,7 @@ for name, path, flags, expected in (
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn linux_anonymous_file_linked_into_the_hook_install_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1850,6 +1877,7 @@ print("EXERCISED=" + variant)
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "removed in Z2"]
 fn linux_anonymous_file_linked_to_an_unresolvable_destination_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2343,6 +2371,7 @@ fn macos_refuses_scratch_case(case: &str) {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_lost_beacon_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2603,6 +2632,7 @@ fn macos_linkat_following_stream_is_not_recorded() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_missing_controls_beacon_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2632,6 +2662,7 @@ fn fake_missing_controls_beacon_refuses_recording() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_start_beacon_precedes_unwritable_events_refusal() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2699,6 +2730,7 @@ fn fake_record_after_bye_refuses_recording() {
 
 #[cfg(unix)]
 #[test]
+#[ignore = "removed in Z2"]
 fn fake_selected_without_runtime_records_and_skips() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

@@ -439,6 +439,7 @@ fn a_write_through_a_hard_link_after_the_read_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn an_outside_root_input_rewritten_mid_run_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -463,6 +464,7 @@ fn an_outside_root_input_rewritten_mid_run_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn an_outside_root_input_deleted_mid_run_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -506,6 +508,7 @@ fn a_symlink_retargeted_mid_run_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_path_that_appears_is_read_and_disappears_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -674,6 +677,7 @@ fn a_hard_link_write_skips_the_read_twin_by_inode() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn outside_link_route_is_skipped() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -741,6 +745,7 @@ fn inherited_writable_descriptor_skips_its_inode() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_read_beneath_an_outside_renamed_directory_is_skipped_as_own_path() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -765,6 +770,7 @@ fn a_read_beneath_an_outside_renamed_directory_is_skipped_as_own_path() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn an_unobserved_outside_link_target_keeps_v9_behavior() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -805,6 +811,7 @@ fn a_racy_target_reached_through_a_link_is_hashed_at_the_read() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn received_descriptor_uncertainty_skips_comparison() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -905,6 +912,7 @@ fn read_probe_does_not_change_the_atime_seen_by_the_tracee() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn listing_probe_does_not_change_directory_atime_seen_by_the_tracee() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1015,6 +1023,7 @@ fn bind_mount_entry_change_does_not_refuse_the_original_listing() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn overlapping_symlink_retarget_and_blocked_write_skip_comparison() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1217,6 +1226,7 @@ fn missing_parent_write_does_not_hide_external_edit() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn concurrent_symlink_creation_skips_comparison() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1271,6 +1281,7 @@ fn chmod_directory_through_bind_alias_keeps_v9_recording() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn concurrent_symlink_rename_skips_comparison() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1293,6 +1304,7 @@ fn concurrent_symlink_rename_skips_comparison() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn concurrent_symlink_source_hard_link_skips_comparison() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1363,6 +1375,7 @@ fn a_directory_rename_without_a_hard_link_keeps_comparison() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_directory_rename_and_a_hard_link_in_one_run_skip_comparison() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1386,6 +1399,7 @@ fn a_directory_rename_and_a_hard_link_in_one_run_skip_comparison() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_directory_exchange_and_a_hard_link_in_one_run_skip_comparison() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -1411,6 +1425,7 @@ fn a_directory_exchange_and_a_hard_link_in_one_run_skip_comparison() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn a_hard_link_from_an_explicit_directory_descriptor_with_a_live_task_skips_comparison() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2041,6 +2056,7 @@ fn direct_foreign_edit_before_write_keeps_foreign_prior() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn direct_promotion_copies_the_git_oid_and_its_basis() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

@@ -175,6 +175,7 @@ fn node_read_esm_events() {
 
 #[cfg(debug_assertions)]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_read_recorded_and_esm_exports() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -240,6 +241,7 @@ fn node_dynamic_env_events() {
 
 #[cfg(debug_assertions)]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_dynamic_env_diagnostic_and_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -249,6 +251,7 @@ fn node_dynamic_env_diagnostic_and_recording() {
 
 #[cfg(debug_assertions)]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_enabling_hook_must_not_reuse_uninstrumented_proof() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -289,6 +292,7 @@ fn node_enabling_hook_must_not_reuse_uninstrumented_proof() {
 
 #[cfg(debug_assertions)]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_spec_end_to_end_steps_one_to_three() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -406,6 +410,7 @@ fn node_enum_and_spawn_events() {
 
 #[cfg(debug_assertions)]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_enum_and_spawn_suppression() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -491,6 +496,7 @@ fn node_tracer_miss_refuses() {
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_bypass_covered_by_tracer() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

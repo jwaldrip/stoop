@@ -7,6 +7,7 @@ use std::fs;
 use std::process::Command;
 
 #[test]
+#[ignore = "removed in Z1"]
 fn wait_failure_after_exec_never_runs_the_command_twice() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

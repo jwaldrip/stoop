@@ -1145,6 +1145,7 @@ fn changing_attribute_sources_drops_previously_captured_oids() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn tracer_conservatively_invalidates_oid_for_directory_and_link_attempts() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2456,6 +2457,7 @@ fn anonymous_tmpfile_linked_by_descriptor_records_the_new_name() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn anonymous_tmpfile_linked_through_proc_fd_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2534,6 +2536,7 @@ fn fchmodat2_and_fchmod_record_mode_changes_and_original_bytes() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn accesses_through_deleted_directory_fd_refuse_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -2798,6 +2801,7 @@ fn read_only_proc_self_cwd_is_an_input() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn unresolved_numeric_process_alias_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3042,6 +3046,7 @@ fn assert_unkeyable_proc_fd_is_not_recorded(method: &str) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn execve_memfd_script_through_proc_fd_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3050,6 +3055,7 @@ fn execve_memfd_script_through_proc_fd_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn execve_deleted_script_through_proc_fd_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3182,6 +3188,7 @@ fn app_working_directory_records_script_key_without_dot_components() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn namespace_change_attempt_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3198,6 +3205,7 @@ fn namespace_change_attempt_is_not_recorded() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn mount_api_and_namespace_clone_attempts_are_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3307,6 +3315,7 @@ fn concurrent_alias_retargets_do_not_leave_stale_cached_parents() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn executing_an_unkeyable_memfd_refuses_recording() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3455,6 +3464,7 @@ fn second_absence_probe_keeps_the_physical_missing_path() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn open_by_handle_attempt_is_not_recorded() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3582,6 +3592,7 @@ const MISSING_SOCKET_CONNECT: &str = r#"python3 -c 'import errno, socket; s = so
 const LOCAL_CONNECT_REFUSAL: &str = "it connected to a local service (service.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway";
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3617,6 +3628,7 @@ fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn socket_proof_carries_option_identity_and_a_pre_option_copy_is_cold() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3657,6 +3669,7 @@ fn socket_proof_carries_option_identity_and_a_pre_option_copy_is_cold() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn socket_proof_from_another_checkout_cannot_skip() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3754,6 +3767,7 @@ fn assert_socket_absence_is_checked(w: &Ws, path: &std::path::Path) {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_missing_default_ignored_path_is_checked() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3765,6 +3779,7 @@ fn connect_missing_default_ignored_path_is_checked() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_missing_user_ignored_path_is_checked() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3777,6 +3792,7 @@ fn connect_missing_user_ignored_path_is_checked() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_missing_outside_path_is_checked() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3792,6 +3808,7 @@ fn connect_missing_outside_path_is_checked() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_dangling_link_to_outside_socket_is_refused() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3816,6 +3833,7 @@ fn connect_dangling_link_to_outside_socket_is_refused() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn socket_absence_refuses_a_rebound_checkout_root() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3842,6 +3860,7 @@ fn socket_absence_refuses_a_rebound_checkout_root() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_live_listener_is_refused() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3860,6 +3879,7 @@ fn connect_live_listener_is_refused() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_refused_socket_without_listener_is_refused() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3878,6 +3898,7 @@ fn connect_refused_socket_without_listener_is_refused() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_nonblocking_live_listener_is_refused() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3893,6 +3914,7 @@ fn connect_nonblocking_live_listener_is_refused() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_allow_network_still_records_a_live_connection() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3933,6 +3955,7 @@ fn connect_allow_network_still_records_a_live_connection() {
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_threads_missing_and_live_are_refused() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -3976,6 +3999,7 @@ open("missing-done", "w").close()
 }
 
 #[test]
+#[ignore = "removed in Z1"]
 fn connect_missing_abstract_socket_is_still_refused() {
     let Some(_tracer) = support::pin_tracer() else {
         return;

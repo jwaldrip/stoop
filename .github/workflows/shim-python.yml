@@ -18,6 +18,7 @@ on:
       - 'shims/COVERAGE.md'
       - 'tests/common/**'
       - 'tests/support/**'
+      - 'tests/windows_untraced.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/shim-python.yml'
@@ -123,9 +124,8 @@ jobs:
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
         run: cargo test --features fault-injection --test shim_python -- --nocapture --test-threads=1
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     env:
-      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_PYTHON: '1'
       STOOP_SHIM_DIAGNOSTIC: '1'
     steps:

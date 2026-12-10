@@ -20,6 +20,7 @@ on:
       - 'shims/COVERAGE.md'
       - 'tests/common/**'
       - 'tests/support/**'
+      - 'tests/windows_untraced.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/shim-node.yml'
@@ -138,9 +139,8 @@ jobs:
 
   windows:
     name: Node on Windows diagnostic
-    runs-on: windows-latest
+    runs-on: windows-2022
     env:
-      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_NODE: '1'
       STOOP_SHIM_DIAGNOSTIC: '1'
     steps:

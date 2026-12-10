@@ -124,7 +124,7 @@ OPTIONS
   --ignore-env NAME exempt a variable (unless also named by --env)
   --no-learn-volatile  do not update the local volatility history
   --allow-network   the overlay never tracks network access; allow it with a tracer
-  --observer KIND   select auto, overlay, ptrace, or dtrace (auto uses overlay)
+  --observer KIND   select auto or overlay (both use overlay)
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
   --probe CMD       external state to verify: CMD's output must match for a skip
@@ -1341,11 +1341,8 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
                 o.observer = match val("--observer")?.as_str() {
                     "auto" => run::Observer::Auto,
                     "overlay" => run::Observer::Overlay,
-                    "ptrace" => run::Observer::Ptrace,
-                    "dtrace" => run::Observer::Dtrace,
-                    _ => return Err("--observer must be auto, overlay, ptrace, or dtrace".into()),
+                    _ => return Err("--observer must be auto or overlay".into()),
                 };
-                o.observer_explicit = true;
             }
             "--allow-network" => o.allow_network = true,
             "--ignore-env" => o.ignore_env.push(val("--ignore-env")?),

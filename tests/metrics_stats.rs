@@ -172,6 +172,7 @@ fn stoop_off_does_not_create_metrics() {
 
 #[cfg(target_os = "macos")]
 #[test]
+#[ignore = "removed in Z1"]
 fn untraced_macos_run_does_not_create_metrics() {
     let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();

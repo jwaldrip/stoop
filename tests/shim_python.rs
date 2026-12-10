@@ -319,6 +319,7 @@ except OSError: pass
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
+#[ignore = "removed in Z2"]
 fn python_read_recorded_and_dynamic_environment_is_additive() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
@@ -399,10 +400,7 @@ fn python_tracer_miss_refuses_only_with_hook_enabled() {
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses repository root listing (#253)"
-)]
+#[ignore = "removed in Z2"]
 fn python_ctypes_bypass_is_covered_by_the_tracer() {
     let Some(_tracer) = support::pin_tracer() else {
         return;
