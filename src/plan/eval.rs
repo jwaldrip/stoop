@@ -3202,15 +3202,6 @@ mod tests {
     }
 
     #[test]
-    fn planner_refuses_a_proof_without_the_hook_floor_marker() {
-        let mut f = Fixture::new();
-        let mut p = proof(vec![]);
-        p.env_relevance.as_mut().unwrap().hook_floor = None;
-        f.install(vec![p]);
-        assert!(!f.decide(BTreeMap::new()).skip);
-    }
-
-    #[test]
     fn planner_refuses_hook_observations_without_recorded_values() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
@@ -3231,47 +3222,6 @@ mod tests {
             assert_eq!(decision.code, Code::Unplannable);
             assert!(!decision.skip);
         }
-    }
-
-    #[test]
-    fn planner_cannot_reuse_a_proof_older_than_hook_dependencies() {
-        let mut f = Fixture::new();
-        f.install(vec![proof(vec![])]);
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-        let mut newer = proof(vec![]);
-        newer.created = 95;
-        newer.env_relevance = Some(crate::env_relevance::EnvRelevance {
-            reasons: BTreeMap::from([("GITHUB_HEAD_REF".into(), "read through a hook".into())]),
-            hook_floor: Some(BTreeSet::from(["GITHUB_HEAD_REF".into()])),
-            hook_enumeration_floor: Some(false),
-            ..Default::default()
-        });
-        newer
-            .env
-            .insert("GITHUB_HEAD_REF".into(), crate::run::ENV_UNSET.into());
-        f.proofs.save("sh-0", newer).unwrap();
-        let decision = f.decide(BTreeMap::from([(
-            "GITHUB_HEAD_REF".into(),
-            "feature".into(),
-        )]));
-        assert_eq!(decision.code, Code::Unplannable);
-        assert!(!decision.skip);
-    }
-
-    #[test]
-    fn planner_refuses_a_proof_older_than_hook_enumeration() {
-        let mut f = Fixture::new();
-        f.install(vec![proof(vec![])]);
-        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-        let mut newer = proof(vec![]);
-        newer.created = 95;
-        let relevance = newer.env_relevance.as_mut().unwrap();
-        relevance.hook_enumeration_floor = Some(true);
-        relevance.full_environment = true;
-        f.proofs.save("sh-0", newer).unwrap();
-        let decision = f.decide(BTreeMap::new());
-        assert_eq!(decision.code, Code::Unplannable);
-        assert!(!decision.skip);
     }
 
     #[test]

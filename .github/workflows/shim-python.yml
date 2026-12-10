@@ -141,6 +141,7 @@ jobs:
         # stoop: unwrapped -- Windows has no recording tracer for a surrounding stoop run
         run: cargo test --features fault-injection --test shim_python -- --nocapture
   budget:
+    if: false # removed in Z2
     strategy:
       fail-fast: false
       matrix:

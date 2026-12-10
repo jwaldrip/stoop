@@ -333,7 +333,7 @@ fn recorded_v12_proof_is_not_planned() {
     let decision = f.decision();
     assert!(!decision.skip);
     assert_eq!(decision.code, Code::ProofPlatform);
-    assert!(decision.detail.contains("recorder too old: re-record"));
+    assert!(decision.detail.contains("unsupported platform or tracer"));
 }
 
 #[test]

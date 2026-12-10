@@ -156,6 +156,7 @@ jobs:
         run: cargo test --locked --features fault-injection --test shim_node -- --nocapture
 
   budget:
+    if: false # removed in Z2
     name: Traced Node budget (${{ matrix.runner }})
     strategy:
       fail-fast: false

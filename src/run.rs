@@ -2218,7 +2218,7 @@ pub(crate) struct Report {
 pub(crate) enum LaunchState {
     Idle,
     Deciding { plain_argv: Vec<OsString> },
-    Running { key: String, traced: bool },
+    Running { key: String },
     Finished { status: i32 },
 }
 
@@ -2233,7 +2233,7 @@ struct Runtime {
     store: Option<PathBuf>,
     launched: bool,
     exit_kind: trace::ExitKind,
-    diagnostic: bool,
+    shim_diagnostic: bool,
     lookup_timed_out: bool,
     lookup_deadline: Option<Instant>,
     matched_proof: bool,
@@ -2362,10 +2362,10 @@ fn command_started() -> Instant {
         runtime.launched = true;
         runtime.key.clone()
     });
-    set_unless_finished(LaunchState::Running { key, traced: false });
+    set_unless_finished(LaunchState::Running { key });
     #[cfg(feature = "fault-injection")]
-    if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("before-tracer-promotion") {
-        panic!("injected before tracer promotion");
+    if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("after-launch-announcement") {
+        panic!("injected after launch announcement");
     }
     Instant::now()
 }
@@ -2398,7 +2398,6 @@ fn command_not_started(started: Instant, previously_started: bool) {
         set_unless_finished(if previously_started {
             LaunchState::Running {
                 key: runtime.key.clone(),
-                traced: false,
             }
         } else {
             LaunchState::Deciding {
@@ -2760,7 +2759,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     if may_record
         && !runtime.pass_unauthenticated
         && runtime.launched
-        && !runtime.diagnostic
+        && !runtime.shim_diagnostic
         && ((outcome.status != 0 && (drop_on_failure || matched_failure || full))
             || (full && runtime.lookup_timed_out))
     {
@@ -6022,6 +6021,22 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
     };
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+    // A run that cannot be recorded does not mount the overlay.
+    if let Err(error) = store.stats_checked(&key) {
+        if !o.quiet {
+            eprintln!(
+                "stoop: stats file cannot be read safely ({}); running plainly without a proof",
+                safe(&error.to_string())
+            );
+        }
+        return Outcome {
+            status: plain(&o.argv, &[]),
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Unrecorded("unsafe stats file".into()),
+        };
+    }
     let prepared = if o.restore.is_empty() {
         None
     } else if hook.is_some() {
@@ -11561,7 +11576,7 @@ fn shim_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
             return None;
         }
     };
-    RUNTIME.with(|runtime| runtime.borrow_mut().diagnostic = true);
+    RUNTIME.with(|runtime| runtime.borrow_mut().shim_diagnostic = true);
     let status = plain_with_edits(&o.argv, &[], launch.edits(), Some(cwd));
     let mut events = launch.read();
     if crate::shim::assets::verify(session.install()).is_err() {

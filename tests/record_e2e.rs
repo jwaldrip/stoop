@@ -433,12 +433,7 @@ fn git_root_records_blob_ids_for_file_inputs_and_symlink_targets() {
         }
         let prior = entry(&p, "priors", "prior.txt");
         assert_eq!(prior["id"], format!("f:{}", hash(b"before\n")));
-        if gitdir_file {
-            assert_unknown_oid_basis(prior);
-        } else {
-            let oid = w.git(&["rev-parse", "HEAD:prior.txt"]);
-            assert_blob_oid(&p, "priors", "prior.txt", &oid);
-        }
+        assert_unknown_oid_basis(prior);
 
         for (path, target) in [
             ("alias.txt", "l:target.txt"),
@@ -477,7 +472,7 @@ fn git_root_records_blob_ids_for_file_inputs_and_symlink_targets() {
 }
 
 #[test]
-fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
+fn bulk_overwrites_keep_prior_hashes_without_blob_ids() {
     use std::os::unix::fs::PermissionsExt;
 
     let w = Ws::new("oid-prior-batch");
@@ -486,7 +481,6 @@ fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
         w.write(&format!("prior/{i:03}.txt"), "before\n");
     }
     w.commit_all();
-    let oid = w.git(&["hash-object", "--no-filters", "prior/000.txt"]);
 
     let path = std::env::var_os("PATH").expect("PATH for Git");
     let real_git = std::env::split_paths(&path)
@@ -547,7 +541,7 @@ fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
         let path = format!("prior/{i:03}.txt");
         let item = entry(&p, "priors", &path);
         assert_eq!(item["id"], format!("f:{}", hash(b"before\n")));
-        assert_blob_oid(&p, "priors", &path, &oid);
+        assert_unknown_oid_basis(item);
     }
     let invocations = fs::read_to_string(log).unwrap();
     let total = invocations
@@ -602,7 +596,6 @@ fn inherited_git_environment_declines_unless_it_is_harmless() {
         w.write("prior.txt", "before\n");
         w.commit_all();
         let input_oid = w.git(&["hash-object", "--no-filters", "in.txt"]);
-        let prior_oid = w.git(&["hash-object", "--no-filters", "prior.txt"]);
         let store = w.store();
         let mut command = support::stoop();
         command
@@ -633,7 +626,7 @@ fn inherited_git_environment_declines_unless_it_is_harmless() {
         let p = w.proof();
         if expect_oid {
             assert_blob_oid(&p, "inputs", "in.txt", &input_oid);
-            assert_blob_oid(&p, "priors", "prior.txt", &prior_oid);
+            assert_unknown_oid_basis(entry(&p, "priors", "prior.txt"));
         } else {
             assert_unknown_oid_basis(entry(&p, "inputs", "in.txt"));
             assert_unknown_oid_basis(entry(&p, "priors", "prior.txt"));
@@ -708,9 +701,7 @@ fn git_root_records_original_content_prior_but_never_output_blob_ids() {
         let item = entry(&p, "priors", path);
         let id = format!("{kind}:{}", hash(old.as_bytes()));
         assert_eq!(item["id"].as_str(), Some(id.as_str()), "{item}");
-        let tree_path = format!("HEAD:{path}");
-        let old_oid = w.git(&["rev-parse", &tree_path]);
-        assert_blob_oid(&p, "priors", path, &old_oid);
+        assert_unknown_oid_basis(item);
     }
     assert_ne!(
         w.git(&["hash-object", "--no-filters", "config.txt"]),
@@ -966,7 +957,7 @@ fn git_conversion_attributes_omit_input_and_prior_oids_without_running_filters()
     }
     let plain_oid = w.git(&["hash-object", "--no-filters", "input-plain"]);
     assert_blob_oid(&p, "inputs", "input-plain", &plain_oid);
-    assert_blob_oid(&p, "priors", "prior-plain", &plain_oid);
+    assert_unknown_oid_basis(entry(&p, "priors", "prior-plain"));
     assert_eq!(
         entry(&p, "inputs", "input-plain")["oid_basis"]["text"],
         "unspecified"
@@ -1583,21 +1574,22 @@ fn writes_through_links_made_before_the_run_follow_the_target() {
     }
 }
 
-/// A recorded prior keeps its blob id when the same run also writes outside the repository.
+/// A prior keeps its content hash without a blob id beside outside writes.
 #[test]
-fn priors_keep_their_blob_ids_beside_outside_writes() {
+fn priors_keep_content_hashes_beside_outside_writes() {
     let w = Ws::new("oid-prior-outside");
     w.write("config.txt", "old\n");
     w.init_git();
     w.commit_all();
-    let oid = w.git(&["rev-parse", "HEAD:config.txt"]);
     let outside = std::env::temp_dir().join(format!("stoop-oid-prior-{}", std::process::id()));
     let script = format!(
         "printf 'new\\n' > config.txt && printf x > '{}'",
         outside.display()
     );
     let p = recorded(&w, &script);
-    assert_blob_oid(&p, "priors", "config.txt", &oid);
+    let prior = entry(&p, "priors", "config.txt");
+    assert_eq!(prior["id"], format!("f:{}", hash(b"old\n")));
+    assert_unknown_oid_basis(prior);
     let _ = fs::remove_file(&outside);
     w.clean();
 }

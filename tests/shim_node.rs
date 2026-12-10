@@ -457,6 +457,7 @@ fn node_exec_does_not_log_shell_command_contents() {
 
 #[cfg(all(debug_assertions, unix, feature = "fault-injection"))]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_tracer_miss_refuses() {
     let Some(node) = node() else { return };
     if !tracer() {
@@ -1492,10 +1493,7 @@ fn node_npm_run_preload_output() {
 
 #[cfg(unix)]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace reports live processes (#250)"
-)]
+#[ignore = "removed in Z2"]
 fn node_npm_run_inherits_the_preload() {
     check_node_npm_run_inherits_the_preload(true);
 }
@@ -1642,10 +1640,7 @@ fn node_tsc_enumeration_events() {
 
 #[cfg(all(unix, debug_assertions))]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace reports live processes (#250)"
-)]
+#[ignore = "removed in Z2"]
 fn node_tsc_enumeration_is_conservatively_relevant() {
     observed_tool_enumeration("tsc", true);
 }
@@ -1741,12 +1736,14 @@ fn check_node_yarn_pnp_preload_order(recording: bool) {
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_yarn_pnp_preload_events() {
     check_node_yarn_pnp_preload_order(false);
 }
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
+#[ignore = "removed in Z2"]
 fn node_yarn_pnp_preload_order() {
     check_node_yarn_pnp_preload_order(true);
 }

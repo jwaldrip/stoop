@@ -157,3 +157,11 @@ tests/shim_node.rs::node_spec_end_to_end_steps_one_to_three  Z2  tracer
 tests/shim_python.rs::python_ctypes_bypass_is_covered_by_the_tracer  Z2  tracer
 tests/shim_python.rs::python_read_recorded_and_dynamic_environment_is_additive  Z2  tracer
 tests/tracer_errors.rs::wait_failure_after_exec_never_runs_the_command_twice  Z1
+tests/shim_node.rs::node_tracer_miss_refuses  Z2  tracer
+tests/shim_node.rs::node_npm_run_inherits_the_preload  Z2  tracer
+tests/shim_node.rs::node_tsc_enumeration_is_conservatively_relevant  Z2  tracer
+tests/shim_node.rs::node_yarn_pnp_preload_events  Z2  tracer
+tests/shim_node.rs::node_yarn_pnp_preload_order  Z2  tracer
+tests/shim_python.rs::python_tracer_miss_refuses_only_with_hook_enabled  Z2  tracer
+tests/shim_python.rs::python_pytest_records_and_ignores_new_runner_values  Z2  tracer
+tests/shim_python.rs::python_pytest_tmpfile_diagnostic  Z2  tracer

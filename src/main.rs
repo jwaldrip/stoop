@@ -855,18 +855,14 @@ fn install_panic_hook() {
                 eprintln!("stoop: internal error before a command was resolved: {message}; refusing to guess");
                 std::process::exit(125);
             }
-            run::LaunchState::Running { key, traced } => {
+            run::LaunchState::Running { key } => {
                 let key = safe_workflow(&key);
-                let detail = if traced {
-                    format!(
-                        "internal error while tracing {key}: {message}; the command was stopped"
-                    )
-                } else {
-                    format!("internal error while {key} was running untraced: {message}; the command was not stopped and may still be running")
-                };
+                let detail = format!(
+                    "internal error while {key} was running: {message}; command state is unknown"
+                );
                 eprintln!("stoop: {detail}");
                 if run::env_switch("GITHUB_ACTIONS", true) {
-                    eprintln!("::error title=stoop::{detail}; re-run the failed job; a re-run attempt runs it without the tracer");
+                    eprintln!("::error title=stoop::{detail}; re-run the failed job; when using the stoop action, a re-run uses check mode");
                 }
                 std::process::exit(125);
             }
@@ -910,11 +906,9 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
 fn inject_before() {
     match std::env::var("STOOP_TEST_PANIC").as_deref() {
         Ok("idle") => panic!("injected idle panic"),
-        Ok("during-untraced") | Ok("during-traced") => {
-            let traced = std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("during-traced");
+        Ok("during-command") => {
             std::thread::spawn(move || loop {
-                if matches!(run::launch_state(), run::LaunchState::Running { traced: current, .. } if current == traced)
-                {
+                if matches!(run::launch_state(), run::LaunchState::Running { .. }) {
                     panic!("injected during panic");
                 }
                 std::thread::yield_now();

@@ -370,6 +370,7 @@ fn python_read_recorded_and_dynamic_environment_is_additive() {
 
 #[cfg(all(debug_assertions, unix, feature = "fault-injection"))]
 #[test]
+#[ignore = "removed in Z2"]
 fn python_tracer_miss_refuses_only_with_hook_enabled() {
     if !tracer() {
         return;
@@ -754,10 +755,7 @@ const PYTEST_CACHE_CHECK: &str =
 
 #[cfg(all(debug_assertions, unix))]
 #[test]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "macOS DTrace refuses repository root listing (#253)"
-)]
+#[ignore = "removed in Z2"]
 fn python_pytest_records_and_ignores_new_runner_values() {
     if !tracer() {
         return;
@@ -1679,6 +1677,7 @@ fn python_reentrant_audit_reads_do_not_deadlock_or_disappear() {
 
 #[cfg(all(debug_assertions, target_os = "linux"))]
 #[test]
+#[ignore = "removed in Z2"]
 fn python_pytest_tmpfile_diagnostic() {
     if !tracer() {
         return;
