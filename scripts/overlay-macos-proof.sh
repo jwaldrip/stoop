@@ -287,4 +287,57 @@ run_expected other-checkout-after 'skip other-checkout' "$W2" "$T/store-other-ch
   /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/other-checkout-runs"
 [[ $(wc -l < "$T/other-checkout-runs" | tr -d ' ') == 1 ]] || die "other-checkout ran again although its proof was recorded"
 
+cat > "$T/held.pl" <<'PERL'
+use strict;
+use warnings;
+use POSIX qw(setsid);
+setsid() >= 0 or die "setsid: $!";
+open(my $held, '<', $ARGV[0]) or die "open: $!";
+chdir('/') or die "chdir: $!";
+open(my $ready, '>', $ARGV[1]) or die "ready: $!";
+print $ready "$$\n";
+close($ready);
+if ($ARGV[3] eq 'write') {
+  select(undef, undef, undef, 0.15);
+  open(my $out, '>', $ARGV[4]) or die "write: $!";
+  print $out "late\n";
+  close($out);
+  select(undef, undef, undef, 0.15);
+} else {
+  select(undef, undef, undef, $ARGV[2]);
+}
+PERL
+
+if sudo -n true 2>/dev/null; then
+  for kind in detached root-30 root-write root-read; do
+    root="$T/holder-$kind"
+    store="$T/holder-store-$kind"
+    ready="$T/holder-$kind.ready"
+    out="$T/holder-$kind.out"
+    mkdir -p "$root" "$store"
+    printf 'input\n' > "$root/config"
+    prefix=""
+    duration=0.3
+    action=read
+    [[ "$kind" == detached ]] && duration=30
+    [[ "$kind" == root-30 ]] && duration=30
+    [[ "$kind" == root-* ]] && prefix='sudo -n'
+    [[ "$kind" == root-write ]] && action=write
+    script="$prefix perl '$T/held.pl' '$root/config' '$ready' '$duration' '$action' '$root/late.txt' & i=0; while [ ! -s '$ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$ready' && echo first > result"
+    (cd "$root" && STOOP_STORE="$store" exec "$BIN" run --root "$root" --observer overlay --key "$kind" -- /bin/sh -c "$script") >"$out" 2>&1 || {
+      cat "$out" >&2; die "$kind command failed";
+    }
+    [[ ! -s "$ready" ]] || sudo -n kill "$(cat "$ready")" 2>/dev/null || true
+    case "$kind" in
+      detached) contains "$out" 'stoop: held open by: perl (pid ' "$kind" ;;
+      root-30) contains "$out" 'stoop: held open by a process this user cannot see' "$kind" ;;
+      root-write) contains "$out" 'stoop: not recorded: the checkout was written to after the command ended while another process still held it open' "$kind" ;;
+      root-read) contains "$out" 'stoop: recorded ' "$kind" ;;
+    esac
+    assert_clean "$kind"
+  done
+else
+  echo 'N/A macOS holder controls: passwordless sudo unavailable'
+fi
+
 echo 'PASS macOS overlay proof'
