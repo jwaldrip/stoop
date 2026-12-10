@@ -153,9 +153,14 @@ fn a_content_read_input_with_an_unchanged_stat_still_records() {
     w.set_modified("src.txt", original_time);
     let (status, stderr) = w.sh("cat src.txt >/dev/null");
     assert_eq!(status, 0, "{stderr}");
-    assert!(stderr.contains("stoop: recorded"), "{stderr}");
-    assert!(!stderr.contains("not recorded"), "{stderr}");
-    assert_eq!(w.proof_count(), 2);
+    if support::observer() == support::Observer::Overlay {
+        assert!(stderr.contains(REFUSAL), "{stderr}");
+        assert_eq!(w.proof_count(), 1, "{stderr}");
+    } else {
+        assert!(stderr.contains("stoop: recorded"), "{stderr}");
+        assert!(!stderr.contains("not recorded"), "{stderr}");
+        assert_eq!(w.proof_count(), 2);
+    }
 }
 
 #[test]
@@ -425,8 +430,13 @@ fn content_reads_through_aliases_are_ored_with_stat_only_touches() {
     w.set_modified("src.txt", original_time);
     let (status, stderr) = w.sh(command);
     assert_eq!(status, 0, "{stderr}");
-    assert!(stderr.contains("stoop: recorded"), "{stderr}");
-    assert!(!stderr.contains("not recorded"), "{stderr}");
+    if support::observer() == support::Observer::Overlay {
+        assert!(stderr.contains(REFUSAL), "{stderr}");
+        assert_eq!(w.proof_count(), 1, "{stderr}");
+    } else {
+        assert!(stderr.contains("stoop: recorded"), "{stderr}");
+        assert!(!stderr.contains("not recorded"), "{stderr}");
+    }
 }
 
 #[test]

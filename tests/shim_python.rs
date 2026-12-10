@@ -320,6 +320,7 @@ except OSError: pass
 #[cfg(all(debug_assertions, unix))]
 #[test]
 fn python_read_recorded_and_dynamic_environment_is_additive() {
+    let _tracer = support::pin_tracer();
     if !tracer() {
         return;
     }
@@ -401,6 +402,7 @@ fn python_tracer_miss_refuses_only_with_hook_enabled() {
     ignore = "macOS DTrace refuses repository root listing (#253)"
 )]
 fn python_ctypes_bypass_is_covered_by_the_tracer() {
+    let _tracer = support::pin_tracer();
     if !tracer() {
         return;
     }

@@ -19,7 +19,8 @@ impl Workspace {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        support::git(&root, &["init", "-q"]);
         Self(root)
     }
     fn command(&self) -> Command {
@@ -196,7 +197,11 @@ mod traced {
         let w = Workspace::new();
         let first = w.cli(run_args());
         success(&first);
-        assert!(text(&first).contains("recorded"), "{}", text(&first));
+        assert!(
+            text(&first).contains("stoop: recorded "),
+            "{}",
+            text(&first)
+        );
         assert_skip(&w.cli(run_args()));
         let initial = w.stats();
         assert_eq!(window(&initial)["checks"], 2);

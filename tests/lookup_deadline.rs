@@ -488,6 +488,7 @@ fn zero_timeout_leaves_record_probes_unlimited() {
 fn timed_out_lookup_probe_never_starts_sync_fetch() {
     let work = Work::new("no-fetch-after-probe");
     git(&work.root, &["init", "-q"]);
+    git(&work.root, &["add", "--", "input"]);
     git(
         &work.root,
         &["remote", "add", "origin", "ssh://example.invalid/repo"],
@@ -807,6 +808,7 @@ fn stalled_remote_times_out_without_importing_a_proof() {
     for restore in [false, true] {
         let work = Work::new("slow-remote");
         git(&work.root, &["init", "-q"]);
+        git(&work.root, &["add", "--", "input"]);
         git(
             &work.root,
             &["remote", "add", "origin", "ssh://example.invalid/repo"],
@@ -863,6 +865,7 @@ fn completed_remote_lookup_imports_and_skips() {
     fs::create_dir_all(&remote).unwrap();
     git(&remote, &["init", "--bare", "-q"]);
     git(&work.root, &["init", "-q"]);
+    git(&work.root, &["add", "--", "input"]);
     git(
         &work.root,
         &["remote", "add", "origin", remote.to_str().unwrap()],
