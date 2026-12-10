@@ -1136,8 +1136,10 @@ fn changing_attribute_sources_drops_previously_captured_oids() {
             prior["id"].as_str(),
             Some(format!("f:{}", hash(b"before\n")).as_str())
         );
-        assert_unknown_oid_basis(input);
-        assert_unknown_oid_basis(prior);
+        for (field, item) in [("input", input), ("prior", prior)] {
+            assert!(item["oid"].is_null(), "{name} {field}: {item}");
+            assert!(item.get("oid_basis").is_none(), "{name} {field}: {item}");
+        }
         w.clean();
     }
 }
