@@ -22,6 +22,8 @@ case_name=
 case_why=
 W=
 
+# Run by the EXIT trap below, which shellcheck cannot see.
+# shellcheck disable=SC2329
 cleanup() {
   if [ -n "$TC" ]; then rm -rf -- "$TC"; fi
   rm -rf -- "$T"
@@ -339,6 +341,8 @@ case_f15_control() {
 case_f6() {
   begin f6-appledouble
   printf 'real\n' >"$W/._config"
+  # The command runs in the child shell, so its variables must expand there, not here.
+  # shellcheck disable=SC2016
   local command='if test -f ._config && test "$(cat ._config)" = real; then echo yes; else echo no; fi > result; printf written > ._saved'
   native before "$command"
   clean result ._saved
