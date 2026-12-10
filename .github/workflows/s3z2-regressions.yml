@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 4b64c577a4d6bf259f15f3ad31e5c6a2c115e421
+          ref: 6f1f3f6d72407ea6b17974549dd9f7e82d50f3f1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check red and green controls
