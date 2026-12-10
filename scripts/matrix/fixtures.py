@@ -120,8 +120,18 @@ def prepare_git_case(root, name, script):
 def prepare(source, seed, workloads=WORKLOADS):
     source, seed = Path(source), Path(seed)
     seed.mkdir(parents=True, exist_ok=False)
+    cache_seeds = seed / ".matrix-cache-seeds"
     if "cargo" in workloads:
         _archive(source, seed / "cargo")
+        cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+        cargo_seed = cache_seeds / "cargo-home"
+        cargo_seed.mkdir(parents=True)
+        for name in ("registry", "git", "config", "config.toml"):
+            source_path = cargo_home / name
+            if source_path.is_dir():
+                shutil.copytree(source_path, cargo_seed / name)
+            elif source_path.is_file():
+                shutil.copy2(source_path, cargo_seed / name)
     if "npm" in workloads:
         npm = seed / "npm"
         (npm / "src").mkdir(parents=True)
@@ -137,18 +147,19 @@ def prepare(source, seed, workloads=WORKLOADS):
         npm_command = shutil.which("npm")
         if not npm_command:
             raise RuntimeError("npm is unavailable")
-        run([npm_command, "--logs-max=0", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], npm)
-        run([npm_command, "--logs-max=0", "ci", "--no-audit", "--no-fund"], npm)
+        npm_cache = cache_seeds / "npm"
+        npm_cache.mkdir(parents=True)
+        env = os.environ.copy()
+        env["npm_config_cache"] = str(npm_cache)
+        run([npm_command, "--logs-max=0", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], npm, env)
+        run([npm_command, "--logs-max=0", "ci", "--no-audit", "--no-fund"], npm, env)
         shutil.rmtree(npm / "node_modules")
     if "npm-cache-in-checkout" in workloads:
         if "npm" not in workloads:
             raise ValueError("npm-cache-in-checkout needs the npm fixture")
         cached = seed / "npm-cache-in-checkout"
         shutil.copytree(seed / "npm", cached)
-        env = os.environ.copy()
-        env["npm_config_cache"] = str(cached / ".npm-cache")
-        run([npm_command, "--logs-max=0", "ci", "--no-audit", "--no-fund"], cached, env)
-        shutil.rmtree(cached / "node_modules")
+        shutil.copytree(npm_cache, cached / ".npm-cache")
     if "pytest" in workloads:
         trial_file = source / ".github/pytest-trial/driver.py"
         tree = ast.parse(trial_file.read_text(encoding="utf-8"), filename=str(trial_file))

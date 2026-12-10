@@ -21,6 +21,21 @@ def _number(value):
         return None
     return f"{value:.6f}"
 
+def _cache_state(value):
+    if not isinstance(value, dict):
+        return "not measured"
+    parts = []
+    for stage in ("record", "replay"):
+        item = value.get(stage, {})
+        equal = item.get("equal")
+        verdict = "equal" if equal is True else "different" if equal is False else "not measured"
+        snapshots = item.get("ptrace") if equal is True else {
+            "ptrace": item.get("ptrace"), "overlay": item.get("overlay")
+        } if equal is False else None
+        parts.append(f"{stage}: {verdict}" + (f" {json.dumps(snapshots, sort_keys=True)}" if snapshots else ""))
+    return "; ".join(parts)
+
+
 
 def _pair(values, first, second):
     if not isinstance(values, dict):
@@ -108,8 +123,8 @@ def render(result):
     not_compared = result.get("observations", {}).get("not-compared", [])
     if checks or not_compared:
         lines.extend(["", "### Dominance", "",
-                      "| Check | Violations | Compared | Untracked tracer paths (overlay) | Listing ids not compared |",
-                      "| --- | --- | --- | --- | --- |"])
+                      "| Check | Violations | Compared | Untracked tracer paths (overlay) | Listing ids not compared | Cache state |",
+                      "| --- | --- | --- | --- | --- | --- |"])
         for check in checks:
             untracked = check.get("untracked")
             if isinstance(untracked, list):
@@ -121,11 +136,11 @@ def render(result):
             listing_text = ("; ".join(item["key"] for item in listings) + " (listing on both sides; ids not comparable)"
                             if listings else "-" if isinstance(listings, list) else "not measured")
             cells = [check.get("name"), len(check.get("violations", [])), check.get("compared", "not measured"),
-                     untracked_text or "-", listing_text]
+                     untracked_text or "-", listing_text, _cache_state(check.get("cache_state"))]
             lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
         for item in not_compared:
             cells = [f"{item.get('workload')} / {item.get('mode')}", "not compared", "not measured",
-                     item.get("reason"), "not measured"]
+                     item.get("reason"), "not measured", "not measured"]
             lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     startup_failures = [(mode, data["reason"]) for mode, data in startup.items()
                         if isinstance(data, dict) and data.get("reason")]

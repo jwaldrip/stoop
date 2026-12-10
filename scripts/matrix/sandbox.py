@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+import cache
 import hang
 import dominance
 import fixtures
@@ -75,10 +76,13 @@ def phase(binary, seed, work, runner, name, watch=None):
         results["rows"].append(row)
         proofs = {}
         for observer in ("ptrace", "overlay"):
+            workload_cache = None
             try:
                 fingerprint = fixtures.restore(seed, root, workload)
+                workload_cache = cache.WorkloadCache(seed, root, workload, env)
+                run_env = workload_cache.env
                 if workload == "cargo":
-                    clean = executor(["cargo", "clean", "--release", "-p", "stoop"], root, env,
+                    clean = executor(["cargo", "clean", "--release", "-p", "stoop"], root, run_env,
                                      evidence / "logs" / f"{workload}-{observer}-clean.log")
                     if getattr(clean, "hang", None):
                         row[observer] = {"hang": clean.hang}
@@ -89,8 +93,9 @@ def phase(binary, seed, work, runner, name, watch=None):
                 store = evidence / "stores" / f"{workload}-{observer}"
                 log = evidence / "logs" / f"{workload}-{observer}"
                 run, proof, path = linux.observed(binary, observer, [sys.executable, ".matrix-workload.py", workload],
-                                                   root, env, store, log, observer,
-                                                   "auto" if observer == "overlay" else None, run=executor)
+                                                   root, run_env, store, log, observer,
+                                                   "auto" if observer == "overlay" else None, run=executor,
+                                                   workload_cache=workload_cache)
                 provenance = (proof or {}).get("provenance") or {}
                 tracer = provenance.get("tracer")
                 item = {**run, "fixture_sha256": fingerprint, "tracer": tracer,
@@ -124,7 +129,7 @@ def phase(binary, seed, work, runner, name, watch=None):
                       or run["tier"] != "fuse-userns" or not run["skipped"]):
                     results["failures"].append(f"{name} {workload} overlay: expected fuse-userns record and skip; {run['reason']}")
                 if observer == "overlay" and proof is not None and workload in {"nested", "nested_overlay"}:
-                    control = linux.nested_outer_control(binary, root, env, store, log, "auto", proof, workload,
+                    control = linux.nested_outer_control(binary, root, run_env, store, log, "auto", proof, workload,
                                                          run=executor)
                     item["outer_control"] = control
                     if control.get("hang"):
@@ -139,6 +144,9 @@ def phase(binary, seed, work, runner, name, watch=None):
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 row[observer] = {"error": str(error)}
                 results["failures"].append(f"{name} {workload} {observer}: {error}")
+            finally:
+                if workload_cache is not None:
+                    workload_cache.close()
         if name == "lifted" and "ptrace" in proofs and "overlay" in proofs:
             tracer, tracer_path, _, trace_tracked = proofs["ptrace"]
             overlay, overlay_path, roots, overlay_tracked = proofs["overlay"]
@@ -146,6 +154,8 @@ def phase(binary, seed, work, runner, name, watch=None):
                 comparison = dominance.assess(tracer, overlay, roots, root, case=workload,
                                               trace_tracked=trace_tracked, overlay_tracked=overlay_tracked)
                 results["dominance"].append({"name": f"sandbox {name} / {workload}", **comparison,
+                                             "cache_state": cache.comparison(row["ptrace"].get("cache_state"),
+                                                                             row["overlay"].get("cache_state")),
                                              "trace_proof": str(tracer_path.relative_to(evidence)),
                                              "overlay_proof": str(overlay_path.relative_to(evidence))})
                 row["dominance_violations"] = len(comparison["violations"])

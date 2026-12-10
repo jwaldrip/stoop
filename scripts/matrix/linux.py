@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 
+import cache
 import dominance
 import fixtures
 import rename_cases
@@ -122,7 +123,7 @@ def nested_parts(output):
     return output[:match.start()] + output[match.end() + end.end():], output[match.end():end_pos]
 
 
-def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=None):
+def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=None, workload_cache=None):
     run = run or execute
     store.mkdir(parents=True, exist_ok=False)
     key = "matrix"
@@ -136,6 +137,7 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
     command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", key,
                "--observer", mode, "--", *argv]
     tracked = fixtures.tracked_snapshot(root)
+    cache_states = {"record": workload_cache.snapshot()} if workload_cache else None
     first = run(command, root, run_env, log.with_name(log.name + "-record.log"))
     hang = getattr(first, "hang", None)
     proof, path = (None, None) if hang else proof_at(store, key)
@@ -149,6 +151,8 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
         with sidecar.open("x", encoding="utf-8") as output:
             json.dump(tracked, output, sort_keys=True)
         path = snapshot
+    if cache_states is not None and not hang:
+        cache_states["replay"] = workload_cache.snapshot()
     second = (None, "", 0.0) if hang else run(command, root, run_env, log.with_name(log.name + "-skip.log"))
     hang = hang or getattr(second, "hang", None)
     outer, inner = nested_parts(first[1])
@@ -162,6 +166,8 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
               "skipped": "stoop: skip " in replay_outer,
               "record_seconds": first[2], "skip_seconds": second[2], "tracked_snapshot": tracked}
+    if cache_states is not None:
+        result["cache_state"] = cache_states
     if inner is not None:
         result["inner"] = {
             "tier": selected_tier(inner),
@@ -275,26 +281,31 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                     "records": [], "record_samples": [], "skip_samples": [], "runs": [],
                 })
                 root = work / workload
+                workload_cache = None
                 try:
                     fingerprint = fixtures.restore(seed, root, workload)
+                    workload_cache = cache.WorkloadCache(seed, root, workload, env)
+                    run_env = workload_cache.env
                     if workload == "cargo":
-                        execute(["cargo", "clean", "--release", "-p", "stoop"], root, env,
+                        execute(["cargo", "clean", "--release", "-p", "stoop"], root, run_env,
                                 evidence / "logs" / f"{workload}-{label}-{repeat}-clean.log")
                     argv = [sys.executable, ".matrix-workload.py", workload]
-                    run_env = env.copy()
                     run_env["MATRIX_OBSERVER"] = observer if observer != "native" else "auto"
                     run_env["MATRIX_INNER_STORE"] = str(evidence / "inner" / f"{workload}-{label}-{repeat}")
                     log = evidence / "logs" / f"{workload}-{label}-{repeat}"
                     if observer == "native":
+                        states = {"record": workload_cache.snapshot()}
                         first = execute(argv, root, run_env, log.with_name(log.name + "-record.log"))
+                        states["replay"] = workload_cache.snapshot()
                         second = execute(argv, root, run_env, log.with_name(log.name + "-skip.log"))
                         run = {"record_exit": first[0], "skip_exit": second[0],
-                               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
+                               "command_ran": "MATRIX_WORKLOAD_OK" in first[1], "cache_state": states,
                                "record_seconds": first[2], "skip_seconds": second[2]}
                         proof = path = None
                     else:
                         store = evidence / "stores" / f"{workload}-{label}-{repeat}"
-                        run, proof, path = observed(binary, label, argv, root, run_env, store, log, observer, tier)
+                        run, proof, path = observed(binary, label, argv, root, run_env, store, log, observer, tier,
+                                                    workload_cache=workload_cache)
                     run["fixture_sha256"] = fingerprint
                     mode_data["runs"].append(run)
                     mode_data["record_samples"].append(run["record_seconds"])
@@ -337,12 +348,15 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                                                                 "input_change_reran", "output_reflects_change")):
                                 _failed(results, f"{workload} {label} repeat {repeat}: nested outer proof/control failed: {control}")
                         if observer == "ptrace":
-                            trace_proof = (proof, path, roots, run.get("tracked_snapshot"))
+                            trace_proof = (proof, path, roots, run.get("tracked_snapshot"), run.get("cache_state"))
                         else:
-                            pending.append((label, proof, path, roots, run.get("tracked_snapshot")))
+                            pending.append((label, proof, path, roots, run.get("tracked_snapshot"), run.get("cache_state")))
                 except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                     _failed(results, f"{workload} {label} repeat {repeat}: {error}")
-            for label, proof, path, roots, overlay_tracked in pending:
+                finally:
+                    if workload_cache is not None:
+                        workload_cache.close()
+            for label, proof, path, roots, overlay_tracked, overlay_cache in pending:
                 if trace_proof is None:
                     if tracer_refused:
                         results["observations"].setdefault("not-compared", []).append(
@@ -350,12 +364,13 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                     else:
                         _failed(results, f"{workload} {label} repeat {repeat}: ptrace proof missing, dominance not measured")
                     continue
-                original, original_path, _, trace_tracked = trace_proof
+                original, original_path, _, trace_tracked, trace_cache = trace_proof
                 try:
                     comparison = dominance.assess(original, proof, roots, root, case=workload,
                                                   trace_tracked=trace_tracked, overlay_tracked=overlay_tracked)
                     results["checks"]["dominance"].append({
                         "name": f"{workload} / {label} / {repeat}", **comparison,
+                        "cache_state": cache.comparison(trace_cache, overlay_cache),
                         "trace_proof": str(original_path.relative_to(evidence)),
                         "overlay_proof": str(path.relative_to(evidence)),
                     })
