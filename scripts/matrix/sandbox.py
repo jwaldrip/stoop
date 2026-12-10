@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Measure the corpus under the CI sandbox without changing its privilege model."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import dominance
+import fixtures
+import linux
+
+
+def _write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def phase(binary, seed, work, runner, name):
+    evidence = work / "evidence"
+    evidence.mkdir(parents=True, exist_ok=False)
+    results = {"runner": runner, "phase": name, "rows": [], "dominance": [], "failures": []}
+    env = linux.environment(binary)
+    env["CARGO_TARGET_DIR"] = os.environ["MATRIX_CARGO_TARGET"]
+    for workload in fixtures.WORKLOADS:
+        root = work / "work" / workload
+        row = {"phase": name, "workload": workload}
+        results["rows"].append(row)
+        proofs = {}
+        for observer in ("ptrace", "overlay"):
+            try:
+                fingerprint = fixtures.restore(seed, root, workload)
+                if workload == "cargo":
+                    status, output, _ = linux.execute(["cargo", "clean", "--release", "-p", "stoop"], root, env,
+                                                       evidence / "logs" / f"{workload}-{observer}-clean.log")
+                    if status:
+                        raise RuntimeError(f"cargo clean failed: {output}")
+                store = evidence / "stores" / f"{workload}-{observer}"
+                log = evidence / "logs" / f"{workload}-{observer}"
+                run, proof, path = linux.observed(binary, observer, [sys.executable, ".matrix-workload.py", workload],
+                                                   root, env, store, log, observer,
+                                                   "auto" if observer == "overlay" else None)
+                provenance = (proof or {}).get("provenance") or {}
+                tracer = provenance.get("tracer")
+                item = {**run, "fixture_sha256": fingerprint, "tracer": tracer,
+                        "contract": provenance.get("contract"),
+                        "unplannable": (proof or {}).get("unplannable"),
+                        "proof": str(path.relative_to(evidence)) if path else None}
+                row[observer] = item
+                if run["record_exit"] != 0 or run["skip_exit"] != 0 or not run["command_ran"]:
+                    results["failures"].append(f"{name} {workload} {observer}: command failed; see {log.name} logs")
+                if observer == "ptrace":
+                    if proof is None or tracer != "ptrace-seccomp" or not run["skipped"]:
+                        results["failures"].append(f"{name} {workload} ptrace: no valid record and skip; {run['reason']}")
+                elif name == "stock":
+                    if proof is None and not any("not traced" in reason for reason in run["reason"]):
+                        results["failures"].append(f"{name} {workload} overlay: no proof or visible fallback reason")
+                    elif proof is not None and (tracer not in dominance.OVERLAY_TRACERS
+                                                or provenance.get("contract") != 2 or not run["skipped"]):
+                        results["failures"].append(f"{name} {workload} overlay: invalid record or replay")
+                elif (proof is None or tracer != "overlay-fuse" or provenance.get("contract") != 2
+                      or run["tier"] != "fuse-userns" or not run["skipped"]):
+                    results["failures"].append(f"{name} {workload} overlay: expected fuse-userns record and skip; {run['reason']}")
+                if proof is not None:
+                    proofs[observer] = (proof, path, linux.roots_for(root, env))
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                row[observer] = {"error": str(error)}
+                results["failures"].append(f"{name} {workload} {observer}: {error}")
+        if name == "lifted" and "ptrace" in proofs and "overlay" in proofs:
+            tracer, tracer_path, _ = proofs["ptrace"]
+            overlay, overlay_path, roots = proofs["overlay"]
+            try:
+                violations = dominance.compare(tracer, overlay, roots, root, case=workload)
+                results["dominance"].append({"name": f"sandbox {name} / {workload}", "violations": violations,
+                                             "trace_proof": str(tracer_path.relative_to(evidence)),
+                                             "overlay_proof": str(overlay_path.relative_to(evidence))})
+                row["dominance_violations"] = len(violations)
+            except (ValueError, TypeError) as error:
+                results["failures"].append(f"{name} {workload}: cannot compare proofs: {error}")
+    _write(work / "sandbox-" / f"{name}.json", results)
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("operation", choices=("prepare", "phase", "merge", "failure"))
+    parser.add_argument("--binary", type=Path)
+    parser.add_argument("--seed", type=Path)
+    parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--runner", required=True)
+    parser.add_argument("--phase", choices=("stock", "lifted"))
+    parser.add_argument("--reason")
+    args = parser.parse_args()
+    try:
+        if args.operation == "prepare":
+            if args.seed is None:
+                raise ValueError("prepare needs a seed path")
+            fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), args.seed)
+        elif args.operation == "phase":
+            if args.binary is None or args.seed is None or args.phase is None:
+                raise ValueError("phase needs binary, seed and phase")
+            phase(args.binary.resolve(), args.seed, args.work, args.runner, args.phase)
+        elif args.operation == "failure":
+            if args.phase is None or not args.reason:
+                raise ValueError("failure needs phase and reason")
+            _write(args.work / "sandbox-" / f"{args.phase}.json", {"runner": args.runner, "phase": args.phase,
+                   "rows": [], "dominance": [], "failures": [f"{args.phase}: not run: {args.reason}"]})
+        else:
+            phases = []
+            for name in ("stock", "lifted"):
+                path = args.work / name / "sandbox-" / f"{name}.json"
+                if path.is_file():
+                    phases.append(json.loads(path.read_text(encoding="utf-8")))
+                else:
+                    phases.append({"runner": args.runner, "phase": name, "rows": [], "dominance": [],
+                                   "failures": [f"{name}: not run: missing phase result"]})
+            _write(args.work / "sandbox.json", {"runner": args.runner, "phases": phases})
+    except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(f"sandbox matrix: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
