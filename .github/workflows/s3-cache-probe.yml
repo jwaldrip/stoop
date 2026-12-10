@@ -1,0 +1,65 @@
+name: S3 cold npm comparison
+on:
+  push:
+    branches:
+      - 'probe/s3-cache-*'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  compare:
+    name: Lifted sandbox npm (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            artifact: matrix-bin-linux-x86_64
+          - runner: ubuntu-24.04-arm
+            artifact: matrix-bin-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/matrix-bin
+          run-id: 48521366422
+          github-token: ${{ github.token }}
+      - name: Compare cold npm runs
+        shell: bash
+        env:
+          MATRIX_RUNNER: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          export MATRIX_BINARY="$RUNNER_TEMP/matrix-bin/stoop"
+          chmod +x "$MATRIX_BINARY"
+          python scripts/matrix/probe_cache_npm.py prepare
+          original=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+          cleanup() { sudo -n sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$original" >/dev/null; sudo -n ip netns delete s3-cache; }
+          trap cleanup EXIT
+          sudo -n ip netns add s3-cache
+          sudo -n ip -n s3-cache link set lo up
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          mkdir -p "$RUNNER_TEMP/targeted-npm/tmp"
+          sudo -n unshare --mount --propagation private -- nsenter --net=/run/netns/s3-cache -- \
+            setpriv --reuid="$(id -u)" --regid=nogroup --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs -- \
+            env -i PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP/targeted-npm/tmp" \
+              GITHUB_WORKSPACE="$GITHUB_WORKSPACE" MATRIX_BINARY="$MATRIX_BINARY" MATRIX_RUNNER="$MATRIX_RUNNER" \
+              MATRIX_CARGO_TARGET="$RUNNER_TEMP/unused" PYTHONDONTWRITEBYTECODE=1 \
+              "$(command -v python)" "$GITHUB_WORKSPACE/scripts/matrix/probe_cache_npm.py" compare
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: targeted-npm-${{ matrix.runner }}
+          path: ${{ runner.temp }}/targeted-npm/lifted/
+          if-no-files-found: error
