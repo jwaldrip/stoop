@@ -1,6 +1,6 @@
 use super::{digest::*, server::SmbServer};
 use crate::overlay::{
-    Attr, Bind, DirEntry, Host, Kind, Listing, NewKind, Node, Server, SetAttr, Statfs,
+    Attr, Bind, DirEntry, Host, Kind, Listing, NewKind, Node, Running, Server, SetAttr, Statfs,
 };
 use ring::hmac;
 use std::collections::HashMap;
