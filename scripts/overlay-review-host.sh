@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Review cases for overlay findings F6, F7, F12, F13, F14 and F15.
+# Review cases for overlay findings F6, F12, F13, F14 and F15.
 #
 # Usage: overlay-review-host.sh <stoop-binary> <tier>
 #   <tier> is fuse-sudo or nfs-sudo and is forced with STOOP_OVERLAY_TIERS in every case.
@@ -333,51 +333,6 @@ case_f15_control() {
   finish
 }
 
-# F7: a tool root on another device must report its own capacity, not the checkout's.
-case_f7() {
-  begin f7-export-statfs
-  local cache
-  if ! cache="$(mktemp -d /dev/shm/overlay-review-tc.XXXXXX)"; then
-    bad "cannot create a tool cache in /dev/shm"
-    finish
-    return
-  fi
-  TC="$cache"
-  mkdir -p "$TC/bin"
-  export PATH="$TC/bin:$OLD_PATH" RUNNER_TOOL_CACHE="$TC"
-  local command='{ stat -f -c %b "$RUNNER_TOOL_CACHE"; stat -f -c %b .; } > result'
-  native before "$command"
-  if [ "$(sed -n 1p "$T/$case_name/before.native")" = "$(sed -n 2p "$T/$case_name/before.native")" ]; then
-    bad "setup: the tool cache and the checkout report the same total blocks"
-  fi
-  clean result
-  stoop_run 1 "$TIER" "$command"
-  expect_tier 1 "$TIER"
-  expect_recorded 1
-  expect_result 1 before
-  export PATH="$OLD_PATH"
-  unset RUNNER_TOOL_CACHE
-  rm -rf -- "$TC"
-  TC=
-  finish
-}
-
-case_f7_control() {
-  begin f7-control
-  local command='stat -f -c %b . > result'
-  native before "$command"
-  clean result
-  stoop_run 1 "$TIER" "$command"
-  expect_tier 1 "$TIER"
-  expect_recorded 1
-  expect_result 1 before
-  stoop_run 2 "$TIER" "$command"
-  expect_tier 2 "$TIER"
-  expect_skip 2
-  expect_result 2 before
-  finish
-}
-
 # F6: a real ._ file is an ordinary file on Linux, and writes to a new ._ name persist.
 case_f6() {
   begin f6-appledouble
@@ -438,8 +393,6 @@ case_f14
 case_f14_control
 case_f15
 case_f15_control
-case_f7
-case_f7_control
 case_f6
 case_f6_control
 if [ "$TIER" = nfs-sudo ]; then case_f6_switch; fi

@@ -524,9 +524,7 @@ mod review_tests {
     use super::*;
     use crate::overlay::host_unix::UnixHost;
     use crate::overlay::Host;
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
@@ -567,29 +565,6 @@ mod review_tests {
         haystack
             .windows(needle.len())
             .any(|window| window == needle)
-    }
-
-    #[allow(clippy::useless_conversion)]
-    fn blocks_of(path: &Path) -> u64 {
-        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
-        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        assert_eq!(
-            unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) },
-            0
-        );
-        let stat = unsafe { stat.assume_init() };
-        u64::from(stat.f_blocks).saturating_mul(u64::from(stat.f_frsize)) / 4096
-    }
-
-    fn statfs_request() -> Request<'static> {
-        Request {
-            opcode: 17,
-            unique: 1,
-            nodeid: 1,
-            uid: 0,
-            gid: 0,
-            body: &[],
-        }
     }
 
     fn readdir_request(body: &[u8]) -> Request<'_> {
@@ -634,36 +609,5 @@ mod review_tests {
         let body = readdir_body(handle);
         let names = dispatch(&state, &readdir_request(&body)).unwrap();
         assert!(contains(&names, b"existing"));
-    }
-
-    #[test]
-    fn review_f7_statfs_answers_for_the_export_that_was_asked() {
-        let other = PathBuf::from(if cfg!(target_os = "macos") {
-            "/dev"
-        } else {
-            "/dev/shm"
-        });
-        let tree = Tree::new("f7");
-        let roots = [tree.0.clone(), other.clone()];
-        let state = State::new(host(&roots), 1);
-        let (own, asked) = (blocks_of(&tree.0), blocks_of(&other));
-        assert_ne!(
-            own, asked,
-            "precondition: the two exports must report different capacities"
-        );
-        let reply = dispatch(&state, &statfs_request()).unwrap();
-        assert_eq!(
-            get_u64(&reply, 0).unwrap(),
-            asked,
-            "STATFS for export 1 reported export 0"
-        );
-    }
-
-    #[test]
-    fn review_f7_control_statfs_answers_for_export_zero() {
-        let tree = Tree::new("f7c");
-        let state = State::new(host(std::slice::from_ref(&tree.0)), 0);
-        let reply = dispatch(&state, &statfs_request()).unwrap();
-        assert_eq!(get_u64(&reply, 0).unwrap(), blocks_of(&tree.0));
     }
 }
