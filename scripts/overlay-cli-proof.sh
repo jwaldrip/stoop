@@ -31,7 +31,7 @@ run_command() { # run_command <label> <expected> <root> <store> <key> <command>.
   local label="$1" expect="$2" root="$3" store="$4" key="$5"; shift 5
   local out="$T/$label.out"
   (cd "$root" && env -i PATH="$PATH" HOME="$T/home" XDG_CONFIG_HOME="$T/config" \
-    GITHUB_OUTPUT="$GITHUB_OUTPUT" STOOP_STORE="$store" \
+    GITHUB_OUTPUT="$GITHUB_OUTPUT" STOOP_STORE="$store" STOOP_DEBUG=1 \
     "$BIN" run --root "$root" --observer overlay --key "$key" -- "$@") > "$out" 2>&1
   local rc=$?
   echo "--- $label exit=$rc"
@@ -108,6 +108,9 @@ if "${git_cmd[@]}" init -q --object-format=sha1 \
   sleep 2
   run_command oid-record "stoop: recorded " \
     "$R" "$T/oid-store" oid /bin/sh -c 'cat tracked.txt >/dev/null'
+  check oid-epoch-captured "$T/oid-record.out" \
+    "stoop: overlay OID evidence: captured=true changed=false"
+  grep -F "stoop: overlay OID evidence:" "$T/oid-record.out" || true
   oid_proof="$T/oid-store/proofs/oid.json"
   if jq -e --arg oid "$expected_oid" \
     '[.proofs[0].inputs[] | select(.path == "tracked.txt")] as $inputs
@@ -123,6 +126,9 @@ if "${git_cmd[@]}" init -q --object-format=sha1 \
   run_command oid-attributes-record "stoop: recorded " \
     "$R" "$T/oid-attributes-store" oid-attributes /bin/sh -c \
     'cat tracked.txt >/dev/null; printf "# changed\n" > .gitattributes'
+  check oid-epoch-invalidated "$T/oid-attributes-record.out" \
+    "stoop: overlay OID evidence: captured=true changed=true"
+  grep -F "stoop: overlay OID evidence:" "$T/oid-attributes-record.out" || true
   attrs_proof="$T/oid-attributes-store/proofs/oid-attributes.json"
   if jq -e \
     '[.proofs[0].inputs[] | select(.path == "tracked.txt")] as $inputs

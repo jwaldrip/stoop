@@ -542,15 +542,19 @@ const HARMLESS_GIT_ENV: &[&[u8]] = &[
     b"GIT_TERMINAL_PROMPT",
 ];
 
-/// Capture the repository's configuration and attribute batch for the known
-/// worktree paths, for this process. An inherited `GIT_*` variable declines the
-/// capture unless it is in `HARMLESS_GIT_ENV`, because Git's environment can
-/// select attribute sources, object formats or directories that this capture
-/// does not model.
+/// Capture the repository's configuration and attribute batch for the known worktree paths.
+/// Refuse Git environment overrides except the harmless variables and the launch guard's own
+/// verified maintenance settings.
 pub fn capture(root: &Path) -> Option<Epoch> {
+    let guarded_maintenance = crate::run::guarded_maintenance_env_is_clean();
     let declined = std::env::vars_os().any(|(key, _)| {
         let key = key.as_encoded_bytes();
-        key.starts_with(b"GIT_") && !HARMLESS_GIT_ENV.contains(&key)
+        let injected = guarded_maintenance
+            && (key == b"GIT_CONFIG_COUNT"
+                || std::str::from_utf8(key)
+                    .ok()
+                    .is_some_and(|name| crate::run::maintenance_override(name, 0)));
+        key.starts_with(b"GIT_") && !HARMLESS_GIT_ENV.contains(&key) && !injected
     });
     if declined {
         return None;
@@ -1600,6 +1604,98 @@ mod tests {
                 out.status.success(),
                 "{name}: {}",
                 String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_git_env_probe_child() {
+        let Some(root) = std::env::var_os("STOOP_GUARDED_GIT_ENV_PROBE") else {
+            return;
+        };
+        let case = std::env::var("STOOP_GUARDED_GIT_ENV_CASE").unwrap();
+        match case.as_str() {
+            "preexisting-pair" => {
+                std::env::set_var("GIT_CONFIG_COUNT", "1");
+                std::env::set_var("GIT_CONFIG_KEY_0", "core.attributesfile");
+                std::env::set_var("GIT_CONFIG_VALUE_0", "/other");
+            }
+            "shadowed-pair" => {
+                std::env::set_var("GIT_CONFIG_KEY_0", "core.attributesfile");
+                std::env::set_var("GIT_CONFIG_VALUE_0", "/other");
+            }
+            "attribute-source" => std::env::set_var("GIT_ATTR_SOURCE", "HEAD"),
+            "unknown-override" => std::env::set_var("GIT_UNRECOGNIZED_OVERRIDE", "1"),
+            "spoofed-pairs" => {
+                for (key, value) in crate::run::maintenance_env() {
+                    std::env::set_var(key, value);
+                }
+                assert!(capture(Path::new(&root)).is_none());
+                return;
+            }
+            _ => {}
+        }
+        let _guard = crate::run::LaunchEnvGuard::apply(&[]);
+        match case.as_str() {
+            "changed-value" => std::env::set_var("GIT_CONFIG_VALUE_0", "true"),
+            "changed-position" => std::env::set_var("GIT_CONFIG_KEY_0", "gc.auto"),
+            "extra-pair" => {
+                std::env::set_var("GIT_CONFIG_COUNT", "3");
+                std::env::set_var("GIT_CONFIG_KEY_2", "core.attributesfile");
+                std::env::set_var("GIT_CONFIG_VALUE_2", "/other");
+            }
+            "extra-inactive-pair" => {
+                std::env::set_var("GIT_CONFIG_KEY_2", "core.attributesfile");
+                std::env::set_var("GIT_CONFIG_VALUE_2", "/other");
+            }
+            "nested" => {
+                assert!(capture(Path::new(&root)).is_some());
+                {
+                    let _inner = crate::run::LaunchEnvGuard::apply(&[]);
+                    assert!(capture(Path::new(&root)).is_none());
+                }
+                assert!(capture(Path::new(&root)).is_some());
+                return;
+            }
+            _ => {}
+        }
+        assert_eq!(
+            capture(Path::new(&root)).is_some(),
+            case == "clean",
+            "{case}"
+        );
+    }
+
+    #[test]
+    fn only_fresh_exact_guarded_maintenance_keeps_the_epoch() {
+        let repo = Repo::new();
+        for case in [
+            "clean",
+            "preexisting-pair",
+            "shadowed-pair",
+            "changed-value",
+            "changed-position",
+            "extra-pair",
+            "extra-inactive-pair",
+            "attribute-source",
+            "unknown-override",
+            "spoofed-pairs",
+            "nested",
+        ] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "oid_attrs::tests::guarded_git_env_probe_child"])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &repo.0)
+                .env("STOOP_GUARDED_GIT_ENV_PROBE", &repo.0)
+                .env("STOOP_GUARDED_GIT_ENV_CASE", case)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{case}: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
             );
         }
     }

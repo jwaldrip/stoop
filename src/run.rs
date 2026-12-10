@@ -1950,12 +1950,46 @@ pub(crate) fn maintenance_env() -> Vec<(OsString, OsString)> {
     entries
 }
 
+thread_local! {
+    static FRESH_MAINTENANCE_ENV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only the active guard's exact maintenance settings can be ignored by an OID capture.
+pub(crate) fn guarded_maintenance_env_is_clean() -> bool {
+    if !FRESH_MAINTENANCE_ENV.with(std::cell::Cell::get) {
+        return false;
+    }
+    let Some(count) = std::env::var_os("GIT_CONFIG_COUNT") else {
+        return false;
+    };
+    let Some(count) = count.to_str() else {
+        return false;
+    };
+    if count.is_empty()
+        || !count.bytes().all(|byte| byte.is_ascii_digit())
+        || (count.len() > 1 && count.starts_with('0'))
+        || count.parse::<usize>().ok() != Some(GIT_MAINTENANCE_OPTIONS.len())
+    {
+        return false;
+    }
+    GIT_MAINTENANCE_OPTIONS
+        .iter()
+        .enumerate()
+        .all(|(index, (key, value))| {
+            std::env::var_os(format!("GIT_CONFIG_KEY_{index}")).as_deref() == Some(OsStr::new(key))
+                && std::env::var_os(format!("GIT_CONFIG_VALUE_{index}")).as_deref()
+                    == Some(OsStr::new(value))
+        })
+}
+
 /// The tracer inherits these edits at fork/exec and the parent restores them afterwards.
-struct LaunchEnvGuard(Vec<(OsString, Option<OsString>)>);
+pub(crate) struct LaunchEnvGuard(Vec<(OsString, Option<OsString>)>, bool);
 
 impl LaunchEnvGuard {
-    fn apply(edits: &[crate::shim::runtimes::EnvEdit]) -> Self {
+    pub(crate) fn apply(edits: &[crate::shim::runtimes::EnvEdit]) -> Self {
         use crate::shim::runtimes::EnvEdit;
+        let fresh =
+            !std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_CONFIG_"));
         let mut previous = Vec::new();
         for (key, value) in maintenance_env() {
             previous.push((key.clone(), std::env::var_os(&key)));
@@ -1972,7 +2006,8 @@ impl LaunchEnvGuard {
                 EnvEdit::Unset(key) => std::env::remove_var(key),
             }
         }
-        Self(previous)
+        let was_fresh = FRESH_MAINTENANCE_ENV.with(|state| state.replace(fresh));
+        Self(previous, was_fresh)
     }
 }
 
@@ -1985,6 +2020,7 @@ impl Drop for LaunchEnvGuard {
                 std::env::remove_var(key);
             }
         }
+        FRESH_MAINTENANCE_ENV.with(|state| state.set(self.1));
     }
 }
 
@@ -7080,6 +7116,13 @@ impl OverlayLaunchEvidence {
                 trace.oid_attrs_changed |= crate::oid_attrs::writes_invalidate(
                     epoch,
                     trace.written.iter().chain(&trace.created_dirs),
+                );
+            }
+            if std::env::var_os("STOOP_DEBUG").is_some() {
+                eprintln!(
+                    "stoop: overlay OID evidence: captured={} changed={}",
+                    self.oid_epoch.is_some(),
+                    trace.oid_attrs_changed,
                 );
             }
             trace.oid_epoch = self.oid_epoch;
