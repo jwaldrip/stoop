@@ -674,18 +674,30 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                     let diagnostics = std::thread::spawn(move || {
                         let script = r#"
 root=$1
-echo 'probe mount begin'
-/sbin/mount | /usr/bin/grep -F -- "$root" || true
-echo 'probe mount end'
-echo 'probe sudo lsof mount begin'
-/usr/bin/perl -e 'alarm shift; exec @ARGV' 8 /usr/bin/sudo -n /usr/sbin/lsof -n -P +f -- "$root"
-echo "probe sudo lsof mount exit=$?"
-echo 'probe sudo lsof all begin'
+stamp() { /usr/bin/perl -MTime::HiRes -e 'printf "%.3f", Time::HiRes::time()'; }
+tmp=$(/usr/bin/mktemp -t stoop-busy-lsof) || exit 1
+trap 'rm -f "$tmp"' EXIT
+echo "probe mount begin unix=$(stamp)"
+/sbin/mount | /usr/bin/grep -F -- "$root" | /usr/bin/sed -E 's/<[^>]*>:[^[:space:]]+/<redacted>/g' || true
+echo "probe nfs client begin unix=$(stamp)"
+/usr/bin/nfsstat -m "$root" 2>&1 | /usr/bin/sed -E 's/<[^>]*>:[^[:space:]]+/<redacted>/g' || true
+echo "probe sudo lsof mount begin unix=$(stamp)"
+/usr/bin/perl -e 'alarm shift; exec @ARGV' 8 /usr/bin/sudo -n /usr/sbin/lsof -n -P +f -- "$root" > "$tmp"
+rc=$?
+/usr/bin/head -n 1 "$tmp"
+/usr/bin/grep -F -- "$root" "$tmp" || true
+echo "probe sudo lsof mount exit=$rc unix=$(stamp)"
+if ! /usr/bin/grep -Fq -- "$root" "$tmp"; then
+  echo "probe sudo lsof recursive begin unix=$(stamp)"
+  /usr/bin/perl -e 'alarm shift; exec @ARGV' 8 /usr/bin/sudo -n /usr/sbin/lsof -n -P +D "$root"
+  echo "probe sudo lsof recursive exit=$? unix=$(stamp)"
+fi
+echo "probe sudo lsof all begin unix=$(stamp)"
 /usr/bin/perl -e 'alarm shift; exec @ARGV' 8 /usr/bin/sudo -n /usr/sbin/lsof -n -P | /usr/bin/grep -F -- "$root"
-echo "probe sudo lsof all grep exit=$?"
-echo 'probe process table begin'
-/bin/ps -axo pid,ppid,user,etime,comm | /usr/bin/grep -Ei '(^[[:space:]]*PID|mds|mdworker|fseventsd|Finder|nfsd|stoop|lsof)' || true
-echo 'probe process table end'
+echo "probe sudo lsof all grep exit=$? unix=$(stamp)"
+echo "probe process table begin unix=$(stamp)"
+/bin/ps -axo pid,ppid,user,etime,comm | /usr/bin/grep -Ei '(^[[:space:]]*PID|mds|mdworker|fseventsd|Finder|nfsd|XProtect|syspolicyd|stoop|lsof)' || true
+echo "probe process table end unix=$(stamp)"
 "#;
                         match Command::new("/bin/sh")
                             .args(["-c", script, "probe"])

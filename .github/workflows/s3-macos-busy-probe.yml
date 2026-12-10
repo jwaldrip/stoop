@@ -35,10 +35,11 @@ jobs:
           export PATH
           T="$(mktemp -d "$RUNNER_TEMP/s3-macos-busy.XXXXXX")"
           trap 'rm -rf -- "$T"' EXIT
-          echo 'PROBE_SPOTLIGHT initial root'
+          volume="$(df -P "$RUNNER_TEMP" | awk 'END { print $NF }')"
+          echo "PROBE_SPOTLIGHT initial volume=$volume root:"
           mdutil -s / 2>&1 || true
-          echo 'PROBE_SPOTLIGHT initial temp-volume'
-          mdutil -s "$RUNNER_TEMP" 2>&1 || true
+          echo 'PROBE_SPOTLIGHT initial sample volume:'
+          mdutil -s "$volume" 2>&1 || true
           run_stoop() {
             local err="$1" script="$2"
             (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
@@ -101,7 +102,7 @@ jobs:
             echo "PROBE_CONTROL_EVIDENCE detached-$hold_seconds end"
           done
           all_failed="$controls_failed"
-          for variant in baseline sleep-0 sleep-2 files-0 files-20 spotlight-off spotlight-on; do
+          for variant in baseline sleep-0 sleep-2 files-0 files-20 marker mount-mdutil spotlight-off spotlight-on; do
             files=200
             pause=15
             samples=20
@@ -118,15 +119,22 @@ jobs:
             echo "PROBE_CONFIG runner=$PLATFORM variant=$variant files=$files sleep=$pause spotlight=$spotlight samples=$samples"
             case "$spotlight" in
               off) sudo -n mdutil -a -i off; change_rc=$? ;;
-              on) sudo -n mdutil -i on "$RUNNER_TEMP"; change_rc=$? ;;
+              on) sudo -n mdutil -i on "$volume"; change_rc=$? ;;
               *) change_rc=0 ;;
             esac
             echo "PROBE_SPOTLIGHT variant=$variant change_rc=$change_rc root:"
             mdutil -s / 2>&1 || true
-            echo "PROBE_SPOTLIGHT variant=$variant temp-volume:"
-            mdutil -s "$RUNNER_TEMP" 2>&1 || true
+            echo "PROBE_SPOTLIGHT variant=$variant sample-volume=$volume:"
+            index_state="$(mdutil -s "$volume" 2>&1)"
+            printf '%s\n' "$index_state"
+            if [ "$spotlight" = off ] && ! printf '%s\n' "$index_state" | grep -qi 'indexing disabled'; then
+              change_rc=1
+            fi
+            if [ "$spotlight" = on ] && ! printf '%s\n' "$index_state" | grep -qi 'indexing enabled'; then
+              change_rc=1
+            fi
             if [ "$change_rc" -ne 0 ]; then
-              echo "PROBE_INVALID variant=$variant requested Spotlight setting failed"
+              echo "PROBE_INVALID variant=$variant requested Spotlight setting not established"
               all_failed=1
               continue
             fi
@@ -134,14 +142,32 @@ jobs:
             skipped=0
             busy=0
             other=0
-            script="i=0; while [ \$i -lt $files ]; do printf x > f\$i; i=\$((i+1)); done; sleep $pause; printf done > result"
+            base_script="i=0; while [ \$i -lt $files ]; do printf x > f\$i; i=\$((i+1)); done; sleep $pause; printf done > result"
             for i in $(seq 1 "$samples"); do
               D="$T/$variant-$i"
               W="$D/work"
               S="$D/store"
               mkdir -p "$W" "$S"
+              if [ "$variant" = marker ]; then
+                touch "$W/.metadata_never_index"
+              fi
+              script="$base_script"
+              if [ "$variant" = mount-mdutil ]; then
+                script="sudo -n mdutil -i off '$W' > '$D/index.log' 2>&1 || exit 97; mdutil -s '$W' >> '$D/index.log' 2>&1; $base_script"
+              fi
               run_stoop "$D/first.err" "$script"
               rc=$?
+              if [ "$variant" = mount-mdutil ]; then
+                echo "PROBE_MOUNT_MDUTIL sample=$i rc=$rc begin"
+                cat "$D/index.log" 2>/dev/null || true
+                echo "PROBE_MOUNT_MDUTIL sample=$i end"
+                if [ "$rc" -eq 97 ] || ! grep -qi 'indexing disabled' "$D/index.log" 2>/dev/null; then
+                  echo 'PROBE_INVALID variant=mount-mdutil mount indexing was not disabled'
+                  cat "$D/first.err"
+                  all_failed=1
+                  break
+                fi
+              fi
               if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != done ]; then
                 state=other
                 other=$((other + 1))
