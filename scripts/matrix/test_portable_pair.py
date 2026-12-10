@@ -36,6 +36,37 @@ class PortablePairTests(unittest.TestCase):
             with patch.dict(os.environ, env), patch.object(sys, "argv", ["portable_pair.py", "sh", "script"]):
                 self.assertEqual(portable_pair.main(), 1)
 
+    def test_parent_leaves_checkout_while_child_keeps_workdir(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            checkout = root / "cases" / "overlay" / "make"
+            checkout.mkdir(parents=True)
+            env = {"MATRIX_BINARY": "/fake/stoop", "MATRIX_MARKER": str(root / "markers" / "overlay-make"),
+                   "GITHUB_ACTION": "overlay_make_record"}
+            prior = os.getcwd()
+            calls = []
+            def fake_run(argv, **options):
+                calls.append((Path.cwd(), Path(options["cwd"])))
+                inside = Path.cwd() == checkout
+                text = "not traced: parent in checkout" if inside else ("stoop: skip fixture" if len(calls) % 2 == 0 else "recorded")
+                return type("Process", (), {"returncode": 0, "stdout": text})()
+            try:
+                os.chdir(checkout)
+                with patch.dict(os.environ, env), patch.object(sys, "argv", ["portable_pair.py", "sh", "script"]), \
+                     patch.object(portable_pair.subprocess, "run", side_effect=fake_run):
+                    with patch.object(portable_pair.os, "chdir"):
+                        portable_pair.main()
+                    broken = json.loads((root / "evidence/pairs/overlay-make.json").read_text())
+                    self.assertFalse(broken["skip"]["skipped"])
+                    portable_pair.main()
+                    fixed = json.loads((root / "evidence/pairs/overlay-make.json").read_text())
+                    self.assertTrue(fixed["skip"]["skipped"])
+                self.assertTrue(all(child == checkout for _, child in calls))
+                self.assertEqual(calls[0][0], checkout)
+                self.assertEqual(calls[2][0], root)
+            finally:
+                os.chdir(prior)
+
 
 if __name__ == "__main__":
     unittest.main()

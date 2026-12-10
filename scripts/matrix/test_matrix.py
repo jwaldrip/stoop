@@ -51,6 +51,27 @@ class GateTests(unittest.TestCase):
             bad['measurements']['build']['auto']['records'][0][field] = value
             self.assertEqual(run_gate(bad).returncode, 1)
 
+    def test_required_platform_needs_overlay_or_valid_untraced_control(self):
+        data = results()
+        data['runner'] = 'macos-latest'
+        self.assertEqual(run_gate(data).returncode, 0)
+        data['measurements']['build']['auto']['records'] = []
+        missing = run_gate(data)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn('macos-latest: no measured overlay row', missing.stdout)
+        data['runner'] = 'ubuntu-slim'
+        data['observations']['untraced-fallback'] = [{
+            'workload': 'make', 'record_exit': 0, 'replay_exit': 0, 'reason': ['unavailable']}]
+        self.assertEqual(run_gate(data).returncode, 0)
+        data['observations']['untraced-fallback'][0]['reason'] = []
+        self.assertEqual(run_gate(data).returncode, 1)
+        data['runner'] = 'windows-2022'
+        data['observations']['windows-unsupported'] = {
+            mode: {'passed': True, 'proof': False, 'job': False} for mode in ('default', 'auto', 'overlay')}
+        self.assertEqual(run_gate(data).returncode, 0)
+        data['observations']['windows-unsupported']['overlay']['proof'] = True
+        self.assertEqual(run_gate(data).returncode, 1)
+
     def test_missing_is_visible_and_optional_until_required(self):
         data = results()
         data['checks']['reuse'] = []

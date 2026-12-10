@@ -28,15 +28,37 @@ def _requested_mode(mode):
     return None, None
 
 
+def _expected_untraced_platform(result):
+    runner = result.get("runner")
+    observations = result.get("observations")
+    if not isinstance(observations, dict):
+        return False
+    if runner == "ubuntu-slim":
+        fallbacks = observations.get("untraced-fallback")
+        return (isinstance(fallbacks, list) and bool(fallbacks)
+                and all(isinstance(item, dict) and item.get("record_exit") == 0
+                        and item.get("replay_exit") == 0 and item.get("reason") for item in fallbacks))
+    if runner == "windows-2022":
+        controls = observations.get("windows-unsupported")
+        return (isinstance(controls, dict)
+                and all(isinstance(controls.get(mode), dict) and controls[mode].get("passed") is True
+                        and controls[mode].get("proof") is False and controls[mode].get("job") is False
+                        for mode in ("default", "auto", "overlay")))
+    return False
+
+
 def _tracer_findings(result):
     measurements = result.get("measurements")
     if measurements is None or measurements == {}:
-        return ["tracer: not measured"], [], True
+        message = f"{result.get('runner', 'unknown platform')}: no measured overlay row"
+        return (["tracer: not measured"], [], True) if _expected_untraced_platform(result) else (
+            ["tracer: not measured", message], [message], True)
     if not isinstance(measurements, dict):
         return ["tracer: invalid measurements"], ["tracer: invalid measurements"], False
     findings, failures = [], []
     missing = False
     seen_tracer = False
+    seen_measured = False
     for workload, modes in sorted(measurements.items()):
         if not isinstance(modes, dict):
             message = f"{workload}: invalid modes"
@@ -63,6 +85,7 @@ def _tracer_findings(result):
                 findings.append(message)
                 failures.append(message)
                 continue
+            seen_measured = True
             observer = data.get("requested_observer")
             tier = data.get("requested_tier")
             mode_observer, mode_tier = _requested_mode(mode)
@@ -108,6 +131,10 @@ def _tracer_findings(result):
     if not seen_tracer:
         findings.append("tracer: not measured")
         missing = True
+    if not seen_measured and not _expected_untraced_platform(result):
+        message = f"{result.get('runner', 'unknown platform')}: no measured overlay row"
+        findings.append(message)
+        failures.append(message)
     return findings, failures, missing
 
 

@@ -64,7 +64,11 @@ class SandboxTests(unittest.TestCase):
                 self.assertTrue(any('expected fuse-userns record' in failure for failure in wrong['failures']))
             artifact = base / 'artifacts' / 'matrix-linux-ubuntu-24.04'
             artifact.mkdir(parents=True)
-            (artifact / 'results.json').write_text(json.dumps({'runner': 'ubuntu-24.04', 'measurements': {}, 'startup': {}, 'observations': {}, 'checks': {'reuse': [], 'file_command': [], 'teardown': []}, 'failures': []}))
+            (artifact / 'results.json').write_text(json.dumps({
+                'runner': 'ubuntu-24.04', 'measurements': {'rmdir-nonempty': {'auto': {
+                    'requested_observer': 'overlay', 'requested_tier': 'auto',
+                    'records': [{'tier': 'fuse-userns', 'tracer': 'overlay-fuse', 'contract': 2}]}}},
+                'startup': {}, 'observations': {}, 'checks': {'reuse': [], 'file_command': [], 'teardown': []}, 'failures': []}))
             evidence = base / 'artifacts' / 'matrix-sandbox-ubuntu-24.04'
             evidence.mkdir()
             (evidence / 'sandbox.json').write_text(json.dumps({'runner': 'ubuntu-24.04', 'phases': [stock, lifted]}))
