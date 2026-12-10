@@ -1,4 +1,4 @@
-name: S3 Windows gate regression probe
+name: S3 Windows file-command regression probe
 
 on:
   push:
@@ -17,12 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build debug observer
-        id: build
         run: cargo build --locked --bin stoop
-      - name: Test native short-name rename
-        if: steps.build.outcome == 'success'
-        run: cargo test --locked --bin stoop overlay::host_windows::tests::windows_short_rename_ -- --nocapture
-      - name: Test short-name rename through overlay
-        if: always() && steps.build.outcome == 'success'
+      - name: Test Actions file-command aliases
         shell: pwsh
-        run: ./tests/overlay_windows_regressions.ps1
+        run: ./tests/overlay_windows_file_commands.ps1
