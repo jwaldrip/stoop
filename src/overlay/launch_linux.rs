@@ -168,6 +168,19 @@ fn launch_request(
     req: Request,
     host: Option<Arc<dyn super::Host>>,
 ) -> Result<ExitStatus, LaunchError> {
+    if uses_sudo(req.userns, unsafe { libc::geteuid() }) {
+        let descriptors =
+            super::launch::inherited_descriptors().map_err(|error| failure(error, false, false))?;
+        if let Some(fd) = descriptors.into_iter().find(|&fd| fd > 2) {
+            return Err(failure(
+                io::Error::other(format!(
+                    "descriptor {fd} would not reach the command through sudo"
+                )),
+                false,
+                false,
+            ));
+        }
+    }
     let mut random = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
         .map_err(|_| failure(io::Error::other("random source unavailable"), false, false))?;

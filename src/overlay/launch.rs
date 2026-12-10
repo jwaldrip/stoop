@@ -68,8 +68,8 @@ pub struct LaunchError {
 /// without trying other overlay tiers.
 pub(crate) const COMMAND_START_FAILED: &str = "command failed to start: ";
 
-/// Eight healthy Linux checks across x86 and ARM on all four tiers measured
-/// 0.34 to 0.66 ms. This limit leaves more than 15,000 times that maximum.
+/// Healthy Linux checks across x86 and ARM on all four tiers measured 0.32 to
+/// 1.51 ms. This limit leaves more than 6,600 times that maximum.
 pub(crate) const MOUNT_CHECK_LIMIT: Duration = Duration::from_millis(10_000);
 
 /// The name looked up under each root by the mount check. Any answer proves the server is
@@ -130,3 +130,97 @@ pub(crate) fn mount_check_result(check: MountCheck) -> io::Result<Duration> {
 /// The prefix of a reason that refuses the proof while the command keeps its status. The
 /// launcher uses it for a refusal it chose, such as a process that outlived the command.
 pub(crate) const NOT_RECORDED: &str = "not recorded: ";
+
+/// File descriptors the command would inherit from this process.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn inherited_descriptors() -> io::Result<Vec<i32>> {
+    #[cfg(target_os = "linux")]
+    let candidates: Vec<i32> = std::fs::read_dir("/proc/self/fd")?
+        .map(|entry| {
+            let name = entry?.file_name();
+            name.to_str()
+                .and_then(|name| name.parse().ok())
+                .ok_or_else(|| io::Error::other("invalid descriptor entry"))
+        })
+        .collect::<io::Result<_>>()?;
+
+    #[cfg(target_os = "macos")]
+    let candidates: Vec<i32> = {
+        let pid = unsafe { libc::getpid() };
+        let bytes =
+            unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+        if bytes <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut capacity = bytes as usize / std::mem::size_of::<libc::proc_fdinfo>() + 32;
+        loop {
+            let mut entries = vec![
+                libc::proc_fdinfo {
+                    proc_fd: 0,
+                    proc_fdtype: 0
+                };
+                capacity
+            ];
+            let bytes = i32::try_from(entries.len() * std::mem::size_of::<libc::proc_fdinfo>())
+                .map_err(|_| io::Error::other("descriptor table too large"))?;
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    entries.as_mut_ptr().cast(),
+                    bytes,
+                )
+            };
+            if got <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if got < bytes {
+                entries.truncate(got as usize / std::mem::size_of::<libc::proc_fdinfo>());
+                break entries.into_iter().map(|entry| entry.proc_fd).collect();
+            }
+            capacity *= 2;
+        }
+    };
+
+    let mut inherited = vec![0, 1, 2];
+    for fd in candidates.into_iter().filter(|&fd| fd > 2) {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+            inherited.push(fd);
+        } else if flags < 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+        }
+    }
+    inherited.sort_unstable();
+    inherited.dedup();
+    Ok(inherited)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::inherited_descriptors;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    #[test]
+    fn inherited_descriptors_distinguish_close_on_exec() {
+        let source = std::fs::File::open("/dev/null").unwrap();
+        let open = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD, 100) };
+        let closed = unsafe { libc::fcntl(source.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 100) };
+        assert!(open >= 0 && closed >= 0);
+        let _open = unsafe { OwnedFd::from_raw_fd(open) };
+        let _closed = unsafe { OwnedFd::from_raw_fd(closed) };
+        let fds = inherited_descriptors().unwrap();
+        assert!(
+            fds.contains(&open),
+            "a descriptor the command inherits was missed"
+        );
+        assert!(
+            !fds.contains(&closed),
+            "a close-on-exec descriptor was included"
+        );
+    }
+}

@@ -2907,6 +2907,67 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     outcome
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn inherited_checkout_descriptor(root: &Path) -> std::io::Result<Option<(i32, PathBuf)>> {
+    let root = std::fs::canonicalize(root)?;
+    for fd in crate::overlay::launch::inherited_descriptors()? {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EBADF) {
+                continue;
+            }
+            return Err(error);
+        }
+        let kind = stat.st_mode & libc::S_IFMT;
+        if kind != libc::S_IFREG && kind != libc::S_IFDIR {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        #[cfg(target_os = "macos")]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = [0u8; libc::PATH_MAX as usize];
+            if unsafe { libc::fcntl(fd, libc::F_GETPATH, bytes.as_mut_ptr()) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let len = bytes
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or_else(|| std::io::Error::other("descriptor path is not NUL terminated"))?;
+            PathBuf::from(OsString::from_vec(bytes[..len].to_vec()))
+        };
+        if path.starts_with(&root) {
+            return Ok(Some((fd, path)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod inherited_descriptor_tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    #[test]
+    fn inherited_checkout_file_is_detected_but_cloexec_file_is_not() {
+        let root = std::env::temp_dir().join(format!("stoop-fd-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = std::fs::File::create(root.join("config")).unwrap();
+        assert!(inherited_checkout_descriptor(&root).unwrap().is_none());
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+        assert!(fd >= 0);
+        let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+        let found = inherited_checkout_descriptor(&root).unwrap().unwrap();
+        assert_eq!(found.0, inherited.as_raw_fd());
+        assert_eq!(found.1, std::fs::canonicalize(root.join("config")).unwrap());
+        drop(inherited);
+        drop(file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let (observer, warning) = resolve_observer(&o, std::env::var_os("STOOP_OBSERVER").as_deref());
     o.observer = observer;
@@ -3279,6 +3340,36 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     set_launch_state(LaunchState::Deciding {
         plain_argv: o.argv.clone(),
     });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if o.observer == Observer::Overlay && !env_switch("STOOP_OFF", true) {
+        let refusal = match inherited_checkout_descriptor(&root) {
+            Ok(Some((fd, path))) => Some(format!(
+                "descriptor {fd} is a file inside the checkout that was opened before the run: {}",
+                path.display()
+            )),
+            Ok(None) => None,
+            Err(error) => Some(format!("cannot inspect inherited descriptors: {error}")),
+        };
+        if let Some(reason) = refusal {
+            if !o.quiet {
+                if explain {
+                    eprintln!("stoop: would run without a proof: {}", safe(&reason));
+                } else {
+                    eprintln!(
+                        "stoop: not traced ({}); running without a proof",
+                        safe(&reason)
+                    );
+                }
+            }
+            return Outcome {
+                status: if explain { 1 } else { plain(&o.argv, &[]) },
+                key,
+                measure: Default::default(),
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
+    }
     #[cfg(feature = "fault-injection")]
     if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("before") {
         if let Some(path) = std::env::var_os("STOOP_TEST_PANIC_WAIT") {

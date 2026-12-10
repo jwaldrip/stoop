@@ -205,6 +205,38 @@ inherited_stdin() {
   finish
 }
 
+# A previously recorded proof without a checkout descriptor cannot be reused when
+# a later invocation receives one, even when its other inputs still match.
+inherited_stdin_reuse_boundary() {
+  begin inherited-stdin-reuse-boundary
+  printf 'from-file\n' > "$W/config"
+  run_stoop "$D/first.err" 120 'cat > result' < /dev/null
+  run_stoop "$D/control.err" 120 'cat > result' < /dev/null
+  if ! has "$D/control.err" '^stoop: skip '; then
+    fail "plain stdin control did not reuse its proof"
+    evidence "$D/control.err"
+  fi
+  run_stoop "$D/file.err" 120 'cat > result' < "$W/config"
+  if [ "$(cat "$W/result" 2>/dev/null)" != from-file ] ||
+     ! has "$D/file.err" 'not traced \(descriptor 0 is a file inside the checkout'; then
+    fail "a proof recorded without the inherited file was reused with it"
+    evidence "$D/file.err"
+  fi
+  finish
+}
+
+inherited_fd63() {
+  begin inherited-fd63-file
+  printf 'from-fd63\n' > "$W/config"
+  run_stoop "$D/run.err" 120 'cat /dev/fd/63 > result' 63< "$W/config"
+  if [ "$(cat "$W/result" 2>/dev/null)" != from-fd63 ] ||
+     ! has "$D/run.err" 'not traced \(descriptor 63 is a file inside the checkout'; then
+    fail "descriptor 63 was not delivered through the untraced path"
+    evidence "$D/run.err"
+  fi
+  finish
+}
+
 control_inherited_stdin() {
   begin control-inherited-stdin-unchanged-skips
   printf 'one\n' > "$W/config"
@@ -792,6 +824,10 @@ inherited_pipe_fd3() {
   elif [ "$rc" -ne "$plain_rc" ] || [ "$(cat "$D/overlay.out")" != payload ]; then
     fail "descriptor 3 pipe was not passed through tier $TIER"
     evidence "$D/overlay.err"
+  elif { [ "$TIER" = fuse-sudo ] || [ "$TIER" = nfs-sudo ]; } &&
+       ! has "$D/overlay.err" "tier=$TIER unavailable: descriptor 3 would not reach the command through sudo"; then
+    fail "the sudo tier did not explain why it could not pass descriptor 3"
+    evidence "$D/overlay.err"
   fi
   finish
 }
@@ -803,11 +839,13 @@ if [ "${STOOP_REVIEW_INPUT_ONLY:-0}" = 1 ]; then
 fi
 
 inherited_stdin
+inherited_stdin_reuse_boundary
 control_inherited_stdin
 inherited_stdout
 control_inherited_stdout
 inherited_fd3
 control_inherited_fd3
+inherited_fd63
 inherited_pipe_fd3
 inherited_directory_stdin
 control_stdin_devnull

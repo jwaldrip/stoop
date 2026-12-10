@@ -1277,9 +1277,10 @@ mod tests {
     #[test]
     fn watched_work_reports_its_result_while_the_owner_lives() {
         let (control, _owner) = UnixStream::pair().unwrap();
-        match run_watched(&control, |_| 7).unwrap() {
+        match run_watched(&control, None, |_| 7).unwrap() {
             Watched::Done(value) => assert_eq!(value, 7),
             Watched::OwnerExited(_) => panic!("owner is alive"),
+            Watched::TimedOut => panic!("no timeout was set"),
         }
     }
 
@@ -1289,7 +1290,7 @@ mod tests {
         let (release, blocked) = mpsc::channel::<()>();
         drop(owner);
         let started = Instant::now();
-        let pending = match run_watched(&control, move |abandoned| {
+        let pending = match run_watched(&control, None, move |abandoned| {
             let _ = blocked.recv();
             abandoned.load(Ordering::SeqCst)
         })
@@ -1297,6 +1298,7 @@ mod tests {
         {
             Watched::OwnerExited(pending) => pending,
             Watched::Done(_) => panic!("work was still blocked"),
+            Watched::TimedOut => panic!("no timeout was set"),
         };
         assert!(started.elapsed() < Duration::from_secs(5));
         // Teardown is what releases the worker. It then learns it was abandoned, and its
