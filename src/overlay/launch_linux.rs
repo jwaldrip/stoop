@@ -841,7 +841,15 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
         writeln!(control, "no_mount {error}")?;
         return Ok(());
     }
-    let devices = setup(&req)?;
+    let devices = match setup(&req) {
+        Ok(devices) => devices,
+        Err(error) => {
+            // A failed unshare creates no mount. Any later mounts exist only in the
+            // helper's private namespace and disappear when the helper exits.
+            writeln!(control, "no_mount {error}")?;
+            return Ok(());
+        }
+    };
     if req.fuse {
         use std::os::fd::AsRawFd;
         writeln!(control, "fds {}", devices.len())?;
