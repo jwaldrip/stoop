@@ -483,3 +483,96 @@ fn external_child_change_after_own_entry_change_is_not_distinguishable() {
     let trace = host.finish();
     assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
 }
+
+#[test]
+fn directory_renames_are_unplannable_with_or_without_a_target() {
+    let fixture = Fixture::new();
+    for dir in ["nested/first", "nested/second", "nested/existing"] {
+        std::fs::create_dir_all(fixture.0.join(dir)).unwrap();
+    }
+    std::fs::write(fixture.0.join("nested/first/file"), b"first").unwrap();
+    std::fs::write(fixture.0.join("nested/second/file"), b"second").unwrap();
+    let host = fixture.host();
+    let dir = lookup_path(&host, "nested");
+    host.rename(dir, OsStr::new("first"), dir, OsStr::new("moved"))
+        .unwrap();
+    host.rename(dir, OsStr::new("second"), dir, OsStr::new("existing"))
+        .unwrap();
+    let trace = host.finish();
+    for reason in [
+        "it renamed the directory nested/first to nested/moved",
+        "it renamed the directory nested/second to nested/existing",
+    ] {
+        assert!(
+            trace.unplannable.iter().any(|actual| actual == reason),
+            "{:?}",
+            trace.unplannable
+        );
+    }
+}
+
+#[test]
+fn nonempty_directory_removal_is_unplannable() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.0.join("nested/dir")).unwrap();
+    std::fs::write(fixture.0.join("nested/dir/child"), b"child").unwrap();
+    let host = fixture.host();
+    let parent = lookup_path(&host, "nested");
+    let error = host.remove(parent, OsStr::new("dir"), true).unwrap_err();
+    #[cfg(unix)]
+    assert!(matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+    ));
+    #[cfg(windows)]
+    assert_eq!(error.raw_os_error(), Some(145));
+    let trace = host.finish();
+    assert!(
+        trace
+            .unplannable
+            .iter()
+            .any(|reason| reason == "it removed the non-empty directory nested/dir"),
+        "{:?}",
+        trace.unplannable
+    );
+}
+
+#[test]
+fn file_rename_and_empty_directory_removal_remain_plannable() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("source"), b"file").unwrap();
+    std::fs::create_dir(fixture.0.join("empty")).unwrap();
+    let host = fixture.host();
+    let root = host.root(0);
+    host.rename(root, OsStr::new("source"), root, OsStr::new("target"))
+        .unwrap();
+    host.remove(root, OsStr::new("empty"), true).unwrap();
+    assert!(host.finish().unplannable.is_empty());
+}
+
+#[test]
+fn cross_export_directory_rename_is_refused_and_unplannable() {
+    let fixture = Fixture::new();
+    let first = fixture.0.join("first");
+    let second = fixture.0.join("second");
+    std::fs::create_dir_all(first.join("source")).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let host = TestHost::new(&[first, second], []).unwrap();
+    assert!(host
+        .rename(
+            host.root(0),
+            OsStr::new("source"),
+            host.root(1),
+            OsStr::new("target")
+        )
+        .is_err());
+    let trace = host.finish();
+    assert!(
+        trace
+            .unplannable
+            .iter()
+            .any(|reason| reason.starts_with("it renamed the directory source to ")),
+        "{:?}",
+        trace.unplannable
+    );
+}
