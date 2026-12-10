@@ -77,7 +77,8 @@ run skip-after-rerun "skip ci"
 printf 'unused-version-two-is-longer\n' > "$W/unused"; sleep 2
 run unread-change-still-skips "skip ci"
 
-# A copied checkout keeps the proof.
+# A copied checkout keeps the proof. PATH changes rerun it for environment
+# reasons, while tool directories stay outside the observed view.
 if cp -a "$W" "$T/moved"; then
   W="$T/moved"
   run copied-checkout "skip ci"
@@ -88,6 +89,19 @@ if cp -a "$W" "$T/moved"; then
   else
     echo "PASS copied checkout skipped the command"
   fi
+  mkdir -p "$T/alternate-tool/bin"
+  PATH="$T/alternate-tool/bin:$PATH" RUNNER_TOOL_CACHE="$T/alternate-tool" \
+    run changed-path 'env `PATH` changed'
+  check changed-path-command "$T/changed-path.out" "cat in > out"
+  check changed-path-recorded "$T/changed-path.out" "stoop: recorded "
+  if grep -qF "view changed" "$T/changed-path.out"; then
+    echo "FAIL a tool directory changed the view"
+    cat "$T/changed-path.out"
+    fail=1
+  else
+    echo "PASS a tool directory did not change the view"
+  fi
+  run restored-path "skip ci"
 else
   echo "FAIL could not copy checkout"
   fail=1
@@ -194,6 +208,28 @@ else
   echo "FAIL noop-zero-checkout-inputs"
   [ ! -f "$T/noop-store/proofs/noop.json" ] || jq '.proofs[0].inputs' "$T/noop-store/proofs/noop.json"
   fail=1
+fi
+
+# A tool the command runs from a PATH directory outside the repository is not an input, so replacing
+# it in place at the same path keeps the proof. This pins a documented limit, not a guarantee.
+mkdir -p "$T/tool/bin"
+printf '#!/bin/sh\nprintf "tool-version-one\\n"\n' > "$T/tool/bin/stoop-proof-helper"
+chmod +x "$T/tool/bin/stoop-proof-helper"
+tool='stoop-proof-helper; cat in > /dev/null; printf "tool-command-executed\n"'
+PATH="$T/tool/bin:$PATH" run_command tool-record "stoop: recorded " \
+  "$W" "$T/tool-store" tool /bin/sh -c "$tool"
+check tool-record-ran-version-one "$T/tool-record.out" "tool-version-one"
+PATH="$T/tool/bin:$PATH" run_command tool-skip "stoop: skip tool:" \
+  "$W" "$T/tool-store" tool /bin/sh -c "$tool"
+printf '#!/bin/sh\nprintf "tool-version-two-is-longer\\n"\n' > "$T/tool/bin/stoop-proof-helper"
+PATH="$T/tool/bin:$PATH" run_command tool-replaced-in-place "stoop: skip tool:" \
+  "$W" "$T/tool-store" tool /bin/sh -c "$tool"
+if grep -qF "tool-command-executed" "$T/tool-replaced-in-place.out"; then
+  echo "FAIL a tool replaced in place ran the command"
+  cat "$T/tool-replaced-in-place.out"
+  fail=1
+else
+  echo "PASS a tool replaced in place kept the proof"
 fi
 
 # Inspect the recorded proof for the tracked input's Git blob ID.
