@@ -3074,6 +3074,38 @@ mod host_tests {
         assert!(host.original_names_of(again).is_empty());
     }
 
+    /// F2N: a command pins a file, the file stops being readable by name, and the command renames it aside and reads
+    /// it through the pin. The rename could not capture what the name held, so the read is refused, naming the name.
+    #[test]
+    fn review_f2n_renamed_aside_without_a_captured_prior_is_refused_naming_the_file() {
+        // Root reads any file by name, so the rename captures the prior and nothing is refused.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let f = Fixture::new();
+        std::fs::write(f.0.join("config"), b"old").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        std::fs::set_permissions(f.0.join("config"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        host.rename(root, OsStr::new("config"), root, OsStr::new("config.old"))
+            .unwrap();
+        let mut bytes = [0u8; 3];
+        host.read(node, 0, &mut bytes).unwrap();
+        host.release(node);
+        assert_eq!(&bytes, b"old");
+        let trace = host.finish();
+        assert!(!trace.priors.contains_key("config"), "{:?}", trace.priors);
+        assert!(
+            trace.unsound.iter().any(|reason| reason.contains("config")
+                && reason.contains("its earlier bytes were not captured")),
+            "{:?}",
+            trace.unsound
+        );
+    }
+
     /// F2N control: a file the run created, renamed and then read binds nothing and is not refused.
     #[test]
     fn review_f2n_control_created_renamed_then_read_binds_nothing() {

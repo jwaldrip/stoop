@@ -11,6 +11,7 @@ on:
       - 'scripts/overlay-parity-proof.sh'
       - 'scripts/overlay-semantics.sh'
       - 'scripts/overlay-review-inputs.sh'
+      - 'scripts/overlay-review-host.sh'
       - 'scripts/overlay-review-launch.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
@@ -25,6 +26,7 @@ on:
       - 'scripts/overlay-parity-proof.sh'
       - 'scripts/overlay-semantics.sh'
       - 'scripts/overlay-review-inputs.sh'
+      - 'scripts/overlay-review-host.sh'
       - 'scripts/overlay-review-launch.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
@@ -156,6 +158,10 @@ jobs:
       - name: Run the inputs review cases
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: bash scripts/overlay-review-inputs.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
+      - name: Run the host review cases
+        # stoop: unwrapped, the cases mount the observer under test and compare each result with a native run.
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/overlay-review-host.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
       - name: Check expected-fault mode rejects a normal build
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
