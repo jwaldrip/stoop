@@ -9,6 +9,7 @@ on:
       - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
+      - 'scripts/overlay-semantics.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -20,6 +21,7 @@ on:
       - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
+      - 'scripts/overlay-semantics.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -76,3 +78,6 @@ jobs:
             fi
           done
           exit "$fail"
+      - name: Run overlay semantics
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/overlay-semantics.sh "$PWD/target/debug/stoop"
