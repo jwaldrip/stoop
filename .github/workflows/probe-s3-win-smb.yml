@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recipe: [observe-ordinary, observe-file, observe-cwd, pile-up, alt-control, alt-preclear, alt-stable, alt-fixed, alt-localhost, alt-ipv6]
+        recipe: [unit-control, unit-preclear, unit-stable, unit-fixed, unit-localhost, unit-ipv6]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -133,7 +133,30 @@ jobs:
             Write-Host "net use: $net"
           }
           $passes = 0; $failures = 0; $invalid = 0
-          if ($env:RECIPE -like 'alt-*') {
+          if ($env:RECIPE -like 'unit-*') {
+            $candidateMode = $env:RECIPE.Substring(5)
+            $pass = 0; $fail = 0; $seedFail = 0
+            $script:stable = $candidateMode -in @('stable', 'fixed')
+            $script:fixedPort = $candidateMode -eq 'fixed'
+            if ($script:stable) { $env:STOOP_PROBE_SECRET = 'probe-constant-secret' }
+            if ($script:fixedPort) { $env:STOOP_PROBE_PORT = '40987' }
+            for ($index = 1; $index -le 20; $index++) {
+              $unitOutput = & cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture 2>&1 | Out-String -Width 4096
+              if ($LASTEXITCODE -ne 0) {
+                $seedFail++
+                Write-Host "UNIT_ALT_SEED_FAIL mode=$candidateMode round=$index output=$unitOutput"
+                Start-Sleep -Seconds 35
+                continue
+              }
+              $script:mode = $candidateMode
+              $answer = Finish-Launch (Start-Launch $short)
+              if ($answer.Ok) { $pass++ } else { $fail++ }
+              Write-Host "UNIT_ALT_RESULT mode=$candidateMode round=$index ok=$($answer.Ok) code=$($answer.Code) exit=$($answer.Exit)"
+              $answer.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_PRECLEAR|listening on|mapping [A-Z]:|mapped [A-Z]:|not traced' } | ForEach-Object { Write-Host "UNIT_ALT_TRACE $_" }
+              if (-not $answer.Ok) { Start-Sleep -Seconds 35 }
+            }
+            Write-Host "UNIT_ALT_SUMMARY mode=$candidateMode passes=$pass failures=$fail seed_failures=$seedFail total=20"
+          } elseif ($env:RECIPE -like 'alt-*') {
             $candidateMode = $env:RECIPE.Substring(4)
             $pass = 0; $fail = 0; $seedFail = 0
             $script:stable = $candidateMode -in @('stable', 'fixed')

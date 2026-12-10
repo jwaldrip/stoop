@@ -132,9 +132,13 @@ mod tests {
             crate::overlay::host_windows::WindowsHost::new(std::slice::from_ref(&root), [])
                 .unwrap(),
         );
+        let chosen_port = std::env::var("STOOP_PROBE_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(0);
         let mut server = SmbServer::start(
             Arc::clone(&host),
-            Bind::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            Bind::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, chosen_port))),
         )
         .unwrap();
         let port = server.endpoint().port.unwrap();
