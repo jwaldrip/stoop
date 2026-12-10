@@ -736,6 +736,7 @@ fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
             .command()
             .env_remove("STOOP_PASS_ENV")
             .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .env("STOOP_DEBUG", "1")
             .process_group(0)
             .stdout(Stdio::null())
             .stderr(File::create(&first_log).unwrap())
@@ -771,6 +772,13 @@ fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
     assert!(fixture.base.join("second-ran").exists());
     fs::write(&go, b"go").unwrap();
     let first_status = finish(&mut first.0, &first_log, "first shell");
+    let captured = fs::read_to_string(&first_log).unwrap();
+    eprintln!("{captured}");
+    let tier = std::env::var("STOOP_OVERLAY_TIERS").unwrap();
+    assert!(
+        captured.contains(&format!("tier={tier}")),
+        "wrong observer tier: {captured}"
+    );
     assert!(
         first_status.success(),
         "{}",
