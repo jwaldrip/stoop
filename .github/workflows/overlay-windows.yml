@@ -126,6 +126,9 @@ jobs:
         if: always() && matrix.runner == 'windows-2025'
         shell: pwsh
         run: ./tests/overlay_windows_file_commands.ps1
+      - name: Verify Windows file-command identities
+        if: always() && matrix.runner == 'windows-2025'
+        run: cargo test --locked --bin stoop run::env_diagnostics_tests::windows_file_command_targets_distinguish_absent_and_unknown -- --exact --nocapture
       - name: Verify Git index failure reasons
         if: always() && matrix.runner == 'windows-2025'
         shell: pwsh
