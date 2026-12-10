@@ -72,7 +72,8 @@ def _values(data, startup, mode):
         _pair(data.get("skip"), "median_s", "max_s"),
         _pair(startup.get(mode), "p50_ms", "p95_ms"),
         ", ".join(map(str, counts)) if counts else "not measured",
-        "; ".join(f"{tier} / {tracer}" for tier, tracer in identities) if identities else "not measured",
+        ("; ".join(f"{tier} / {tracer}" for tier, tracer in identities)
+         + (" (record and replay in one step)" if data.get("paired_same_step") else "")) if identities else "not measured",
         "; ".join(sorted(reasons)) if reasons else "not measured",
     ]
 

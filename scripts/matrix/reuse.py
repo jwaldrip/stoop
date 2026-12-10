@@ -26,7 +26,10 @@ def environment():
         env = {key: os.environ[key] for key in ("SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC", "SYSTEMDRIVE")
                if key in os.environ}
         system_root = env.get("SystemRoot") or env.get("SYSTEMROOT") or env.get("WINDIR", r"C:\Windows")
-        env["PATH"] = os.pathsep.join((str(Path(system_root) / "System32"), system_root))
+        git = shutil.which("git")
+        if git is None:
+            raise RuntimeError("Git is unavailable for the reuse fixture")
+        env["PATH"] = os.pathsep.join((str(Path(system_root) / "System32"), system_root, str(Path(git).parent)))
     else:
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
     env["STOOP_SHIMS"] = "off"

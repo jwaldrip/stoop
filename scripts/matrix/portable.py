@@ -140,6 +140,16 @@ def collect(runner, steps):
             if refused and mode == "overlay":
                 item["reason"] = "overlay unavailable on this Windows build; see windows-unsupported observation"
                 continue
+            if mode != "native":
+                pair_path = evidence / "pairs" / (mode + "-" + workload + ".json")
+                if pair_path.is_file():
+                    pair = json.loads(pair_path.read_text(encoding="utf-8"))
+                    item["paired_seconds"] = {phase: pair[phase]["seconds"] for phase in ("record", "skip")}
+                    item["paired_same_step"] = True
+                    if pair["record"]["exit"] or pair["skip"]["exit"] or not pair["skip"]["skipped"]:
+                        result["failures"].append(f"{workload} {label}: same-step record/replay did not both succeed and skip")
+                else:
+                    result["failures"].append(f"{workload} {label}: same-step pair was not measured")
             expected_executions = 2 if mode == "native" else 1
             if first != "success" or second != "success" or count != expected_executions:
                 result["failures"].append(f"{workload} {label}: outcomes {first}/{second}, executions {count}; expected {expected_executions}")

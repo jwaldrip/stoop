@@ -304,6 +304,13 @@ jobs:
         run: cargo build --locked --release --bin stoop
       - name: Prepare portable fixtures
         run: python scripts/matrix/portable.py prepare
+      - name: Install paired observer shell
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/matrix-pair-shell"
+          cp scripts/matrix/portable-shell.sh "$RUNNER_TEMP/matrix-pair-shell/stoop"
+          chmod +x "$RUNNER_TEMP/matrix-pair-shell/stoop"
+          echo "$RUNNER_TEMP/matrix-pair-shell" >> "$GITHUB_PATH"
       - name: Clean native cargo
         continue-on-error: true
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/cargo
