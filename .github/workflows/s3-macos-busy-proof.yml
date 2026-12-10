@@ -19,13 +19,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: afaaedce7b7c901f209238d81a6a9c235525c707
+          ref: f8f9d73e0ea7ddac5154a3cb5a2c0940e8328133
       - name: Verify checked-out source
         shell: bash
         run: |
           actual="$(git rev-parse HEAD)"
           echo "PROOF_SOURCE_SHA=$actual"
-          test "$actual" = afaaedce7b7c901f209238d81a6a9c235525c707
+          test "$actual" = f8f9d73e0ea7ddac5154a3cb5a2c0940e8328133
       - uses: dtolnay/rust-toolchain@stable
       - name: Build fixed and no-comparison binaries
         shell: bash
@@ -107,7 +107,9 @@ jobs:
               if [ -s "$D/ready" ]; then sudo -n kill "$(cat "$D/ready")" 2>/dev/null || true; fi
               outcome=FAIL
               case "$kind" in
-                descendant|detached-3|detached-30)
+                descendant)
+                  if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: a process started by the command is still running' "$D/run.err" && grep -Eq '^stoop: still running: .+ \(pid [0-9]+\)' "$D/run.err"; then outcome=PASS; fi ;;
+                detached-3|detached-30)
                   if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by: .+ \(pid [0-9]+\)' "$D/run.err"; then outcome=PASS; fi ;;
                 root-30)
                   if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -q '^stoop: held open by a process this user cannot see' "$D/run.err"; then outcome=PASS; fi ;;
