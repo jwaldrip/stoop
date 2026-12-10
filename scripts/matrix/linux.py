@@ -137,7 +137,7 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
     command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", key,
                "--observer", mode, "--", *argv]
     tracked = fixtures.tracked_snapshot(root)
-    cache_states = {"record": workload_cache.snapshot()} if workload_cache else None
+    cache_states = workload_cache.snapshot() if workload_cache else None
     first = run(command, root, run_env, log.with_name(log.name + "-record.log"))
     hang = getattr(first, "hang", None)
     proof, path = (None, None) if hang else proof_at(store, key)
@@ -151,8 +151,6 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
         with sidecar.open("x", encoding="utf-8") as output:
             json.dump(tracked, output, sort_keys=True)
         path = snapshot
-    if cache_states is not None and not hang:
-        cache_states["replay"] = workload_cache.snapshot()
     second = (None, "", 0.0) if hang else run(command, root, run_env, log.with_name(log.name + "-skip.log"))
     hang = hang or getattr(second, "hang", None)
     outer, inner = nested_parts(first[1])
@@ -294,9 +292,8 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                     run_env["MATRIX_INNER_STORE"] = str(evidence / "inner" / f"{workload}-{label}-{repeat}")
                     log = evidence / "logs" / f"{workload}-{label}-{repeat}"
                     if observer == "native":
-                        states = {"record": workload_cache.snapshot()}
+                        states = workload_cache.snapshot()
                         first = execute(argv, root, run_env, log.with_name(log.name + "-record.log"))
-                        states["replay"] = workload_cache.snapshot()
                         second = execute(argv, root, run_env, log.with_name(log.name + "-skip.log"))
                         run = {"record_exit": first[0], "skip_exit": second[0],
                                "command_ran": "MATRIX_WORKLOAD_OK" in first[1], "cache_state": states,

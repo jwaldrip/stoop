@@ -123,15 +123,6 @@ def prepare(source, seed, workloads=WORKLOADS):
     cache_seeds = seed / ".matrix-cache-seeds"
     if "cargo" in workloads:
         _archive(source, seed / "cargo")
-        cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
-        cargo_seed = cache_seeds / "cargo-home"
-        cargo_seed.mkdir(parents=True)
-        for name in ("registry", "git", "config", "config.toml"):
-            source_path = cargo_home / name
-            if source_path.is_dir():
-                shutil.copytree(source_path, cargo_seed / name)
-            elif source_path.is_file():
-                shutil.copy2(source_path, cargo_seed / name)
     if "npm" in workloads:
         npm = seed / "npm"
         (npm / "src").mkdir(parents=True)

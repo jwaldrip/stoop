@@ -188,7 +188,7 @@ class FixtureTests(unittest.TestCase):
             proof = {"provenance": {"tracer": "overlay-fuse", "contract": 2}, "inputs": []}
             control = {"read_recorded": True, "write_recorded": True, "input_change_reran": True,
                        "output_reflects_change": True}
-            def observed(_binary, label, _argv, _root, _env, _store, _log, observer, _tier):
+            def observed(_binary, label, _argv, _root, _env, _store, _log, observer, _tier, workload_cache=None):
                 run = {"record_exit": 0, "skip_exit": 0, "command_ran": True, "skipped": observer == "overlay",
                        "record_seconds": 0.1, "skip_seconds": 0.1,
                        "tier": "fuse-sudo" if observer == "overlay" else None,
@@ -303,7 +303,7 @@ class FixtureTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
             missing = [False]
-            def observe(_binary, _label, _argv, root, _env, _store, _log, observer, _tier):
+            def observe(_binary, _label, _argv, root, _env, _store, _log, observer, _tier, workload_cache=None):
                 snapshot = {"version": 1, "root": str(root), "git": True, "files": ["src/input.txt"],
                             "nested": [], "folds": False}
                 run = {"record_exit": 0, "skip_exit": 0, "command_ran": True, "skipped": True,

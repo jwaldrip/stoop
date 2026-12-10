@@ -6,6 +6,6 @@
 
 ### Dominance
 
-| Check | Violations | Compared | Untracked tracer paths (overlay) | Listing ids not compared |
-| --- | --- | --- | --- | --- |
-| build / fuse-userns | 0 | not measured | not measured | not measured |
+| Check | Violations | Compared | Untracked tracer paths (overlay) | Listing ids not compared | Cache state |
+| --- | --- | --- | --- | --- | --- |
+| build / fuse-userns | 0 | not measured | not measured | not measured | not measured |

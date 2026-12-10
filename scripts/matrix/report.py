@@ -22,18 +22,11 @@ def _number(value):
     return f"{value:.6f}"
 
 def _cache_state(value):
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or value.get("equal") is None:
         return "not measured"
-    parts = []
-    for stage in ("record", "replay"):
-        item = value.get(stage, {})
-        equal = item.get("equal")
-        verdict = "equal" if equal is True else "different" if equal is False else "not measured"
-        snapshots = item.get("ptrace") if equal is True else {
-            "ptrace": item.get("ptrace"), "overlay": item.get("overlay")
-        } if equal is False else None
-        parts.append(f"{stage}: {verdict}" + (f" {json.dumps(snapshots, sort_keys=True)}" if snapshots else ""))
-    return "; ".join(parts)
+    if value["equal"]:
+        return "equal " + json.dumps(value.get("ptrace"), sort_keys=True)
+    return "different " + json.dumps({"ptrace": value.get("ptrace"), "overlay": value.get("overlay")}, sort_keys=True)
 
 
 
