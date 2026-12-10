@@ -48,6 +48,7 @@ if [ "$mode" = stock ]; then
   if grep -E 'overlay tier=fuse-sudo unavailable:.*NFS helper' "$base/out"; then
     fail 'FUSE sudo called its helper NFS'
   fi
+  awk '/^stoop: overlay tier=.* unavailable:/ {print}' "$base/out"
   echo 'PASS unavailable overlay preserves exit 7 and reports all tier reasons'
 
   # ptrace is the independent observer control until the tracer is removed.

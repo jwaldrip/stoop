@@ -322,6 +322,26 @@ fn stale_kernel_reply_is_dropped_and_the_next_reply_can_be_written() {
 }
 
 #[test]
+fn reply_write_retries_transient_errors_and_rejects_short_writes() {
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    for code in [libc::EINTR, libc::EAGAIN] {
+        let mut attempts = 0;
+        super::server::write_response_with(-1, b"reply", &stop, |_, bytes| {
+            attempts += 1;
+            if attempts == 1 {
+                Err(io::Error::from_raw_os_error(code))
+            } else {
+                Ok(bytes.len())
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+    let error = super::server::write_response_with(-1, b"reply", &stop, |_, _| Ok(1)).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+}
+
+#[test]
 fn separate_devices_serve_their_own_exports() {
     let first = Fixture::new();
     let second = Fixture::new();
