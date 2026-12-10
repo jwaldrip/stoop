@@ -33,6 +33,25 @@ PY
   exit 1
 }
 
+# A resource this script just created may not be readable for some seconds (a new service
+# account answered NOT_FOUND to the read that followed its creation). Retry the read for about a
+# minute, then stop. A failed read is never treated as absence here.
+read_created() {
+  local output=$1 attempt
+  shift
+  for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    if "$@" --format=json > "$output" 2> "$tmp/error"; then return 0; fi
+    sleep "${STOOP_DNS_BOOTSTRAP_RETRY_SECONDS:-5}"
+  done
+  printf 'A resource created by this run is still not readable; stop and run again later:\n' >&2
+  python3 - "$tmp/error" <<'PY'
+from pathlib import Path
+import sys
+sys.stderr.write(Path(sys.argv[1]).read_text())
+PY
+  exit 1
+}
+
 # Exit 0: the exact unconditional binding exists. Exit 3: it is absent. Exit 4: a conditional
 # binding already grants this role to this member, so an unconditional grant would broaden it.
 binding_state() {
@@ -72,8 +91,8 @@ PY
 # interrupted run leaves one behind, and the pinned provider is then created.
 pool_providers_guard() {
   local pool=$1
-  gcloud iam workload-identity-pools providers list --project="$PROJECT" --account="$ACCOUNT" \
-    --location=global --workload-identity-pool="$pool" --format=json > "$tmp/providers-$pool.json"
+  read_created "$tmp/providers-$pool.json" gcloud iam workload-identity-pools providers list --project="$PROJECT" --account="$ACCOUNT" \
+    --location=global --workload-identity-pool="$pool"
   python3 - "$tmp/providers-$pool.json" "$pool" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding='utf-8') as f: providers=json.load(f)
@@ -100,7 +119,7 @@ done
 if ! exists "$tmp/bucket.json" gcloud storage buckets describe "gs://$BUCKET" --raw --project="$PROJECT" --account="$ACCOUNT"; then
   gcloud storage buckets create "gs://$BUCKET" --project="$PROJECT" --account="$ACCOUNT" \
     --location=us-central1 --uniform-bucket-level-access --public-access-prevention
-  gcloud storage buckets describe "gs://$BUCKET" --raw --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/bucket.json"
+  read_created "$tmp/bucket.json" gcloud storage buckets describe "gs://$BUCKET" --raw --project="$PROJECT" --account="$ACCOUNT"
 fi
 python3 - "$tmp/bucket.json" "$number" <<'PY'
 import json, sys
@@ -165,7 +184,7 @@ for id in stoop-dns-plan stoop-dns-apply; do
   email="$id@$PROJECT.iam.gserviceaccount.com"
   if ! exists "$tmp/account.json" gcloud iam service-accounts describe "$email" --project="$PROJECT" --account="$ACCOUNT"; then
     gcloud iam service-accounts create "$id" --project="$PROJECT" --account="$ACCOUNT" --display-name="$id"
-    gcloud iam service-accounts describe "$email" --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/account.json"
+    read_created "$tmp/account.json" gcloud iam service-accounts describe "$email" --project="$PROJECT" --account="$ACCOUNT"
   fi
   python3 - "$tmp/account.json" "$email" "$PROJECT" <<'PY'
 import json, sys
@@ -175,7 +194,7 @@ if a.get('email') != sys.argv[2] or a.get('projectId') != sys.argv[3] or a.get('
 PY
   if ! exists "$tmp/pool.json" gcloud iam workload-identity-pools describe "$id" --project="$PROJECT" --account="$ACCOUNT" --location=global; then
     gcloud iam workload-identity-pools create "$id" --project="$PROJECT" --account="$ACCOUNT" --location=global --display-name="$id"
-    gcloud iam workload-identity-pools describe "$id" --project="$PROJECT" --account="$ACCOUNT" --location=global --format=json > "$tmp/pool.json"
+    read_created "$tmp/pool.json" gcloud iam workload-identity-pools describe "$id" --project="$PROJECT" --account="$ACCOUNT" --location=global
   fi
   python3 - "$tmp/pool.json" <<'PY'
 import json, sys
@@ -197,8 +216,8 @@ for id in plan apply; do
       --issuer-uri='https://token.actions.githubusercontent.com' \
       --attribute-mapping='google.subject=assertion.sub,attribute.repository=assertion.repository' \
       --attribute-condition="$condition"
-    gcloud iam workload-identity-pools providers describe github --project="$PROJECT" --account="$ACCOUNT" \
-      --location=global --workload-identity-pool="$pool" --format=json > "$tmp/provider.json"
+    read_created "$tmp/provider.json" gcloud iam workload-identity-pools providers describe github --project="$PROJECT" --account="$ACCOUNT" \
+      --location=global --workload-identity-pool="$pool"
   fi
   python3 - "$tmp/provider.json" "$condition" <<'PY'
 import json, sys
@@ -211,7 +230,7 @@ if (p.get('attributeCondition') != sys.argv[2] or p.get('attributeMapping') !=
 PY
   email="$pool@$PROJECT.iam.gserviceaccount.com"
   member="principalSet://iam.googleapis.com/projects/$number/locations/global/workloadIdentityPools/$pool/attribute.repository/$REPO"
-  gcloud iam service-accounts get-iam-policy "$email" --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/account-policy.json"
+  read_created "$tmp/account-policy.json" gcloud iam service-accounts get-iam-policy "$email" --project="$PROJECT" --account="$ACCOUNT"
   account_policy_guard "$tmp/account-policy.json" "$member"
   pool_providers_guard "$pool"
   binding_status=0
@@ -235,7 +254,7 @@ permissions='dns.managedZones.get,dns.resourceRecordSets.get,dns.resourceRecordS
 if ! exists "$tmp/role.json" gcloud iam roles describe stoopDnsRecordWriter --project="$PROJECT" --account="$ACCOUNT"; then
   gcloud iam roles create stoopDnsRecordWriter --project="$PROJECT" --account="$ACCOUNT" \
     --title='stoop DNS record writer' --stage=GA --permissions="$permissions"
-  gcloud iam roles describe stoopDnsRecordWriter --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/role.json"
+  read_created "$tmp/role.json" gcloud iam roles describe stoopDnsRecordWriter --project="$PROJECT" --account="$ACCOUNT"
 fi
 python3 - "$tmp/role.json" "$permissions" <<'PY'
 import json, sys
