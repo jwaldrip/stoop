@@ -30,6 +30,26 @@ def compare(trace, overlay, roots=(CHECKOUT,), checkout=CHECKOUT, trace_checkout
 
 
 class DominanceTests(unittest.TestCase):
+    def test_untracked_input_must_be_held_by_input_ancestor_or_prior(self):
+        snapshot = {"version": 1, "root": CHECKOUT, "git": True, "files": ["src/tracked"], "nested": [], "folds": False}
+        trace = proof("ptrace-seccomp", [entry("build/out.txt", "f:generated")])
+        overlay = proof("overlay-nfs", [])
+        result = dominance.assess(trace, overlay, [CHECKOUT], CHECKOUT,
+                                  trace_tracked=snapshot, overlay_tracked=snapshot)
+        self.assertEqual([item["kind"] for item in result["violations"]], ["untracked-not-held"])
+        self.assertEqual(result["violations"][0]["key"], "build/out.txt")
+        for inputs, priors, held in (
+            ([entry("build/out.txt", "a")], [], "input"),
+            ([entry("build", "a")], [], "ancestor"),
+            ([], [entry("build/out.txt", "a")], "prior"),
+        ):
+            with self.subTest(held=held):
+                control = proof("overlay-nfs", inputs, priors=priors)
+                result = dominance.assess(trace, control, [CHECKOUT], CHECKOUT,
+                                          trace_tracked=snapshot, overlay_tracked=snapshot)
+                self.assertEqual(result["violations"], [])
+                self.assertEqual(result["untracked"][0]["held"], held)
+
     def test_snapshot_pair_is_bound_to_checkout_and_index(self):
         trace = proof("ptrace-seccomp", [entry("src/input", "f:one")])
         overlay = proof("overlay-nfs", [entry("src/input", "f:one")])

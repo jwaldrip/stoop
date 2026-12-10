@@ -197,6 +197,8 @@ def assess(trace, overlay, roots, checkout, trace_checkout=None, *, case=None,
                         "ancestor" if _absent_ancestor(path, inputs, roots) else
                         "prior" if "a" in priors.get(path, set()) else None)
                 result["untracked"].append({**details, "held": held})
+                if scope == "untracked" and held is None:
+                    result["violations"].append({**details, "kind": "untracked-not-held"})
                 continue
             result["compared"] += 1
             if scope == "tracked" and identity.startswith("dl:"):
