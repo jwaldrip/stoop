@@ -1161,11 +1161,19 @@ mod env_diagnostics_tests {
             } else {
                 vec!["/usr/bin/false".into()]
             };
+            let proof_argv: Vec<String> = argv
+                .iter()
+                .map(|arg| arg.to_str().expect("fixture argv must be UTF-8").to_owned())
+                .collect();
             let proof: Proof = serde_json::from_value(serde_json::json!({
-                "created": 1, "argv": [], "env": {}, "inputs": []
+                "created": 1, "argv": proof_argv, "env": {}, "inputs": []
             }))
             .unwrap();
             store.save("failed", proof).unwrap();
+            assert!(
+                !store.load_checked("failed").unwrap().is_empty(),
+                "the prior proof must be readable before the failed run"
+            );
             let outcome = run_internal(
                 Opts {
                     key: Some("failed".into()),
