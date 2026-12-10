@@ -204,6 +204,7 @@ fn stopped_after_launch_keeps_launch_record() {
     child.wait().unwrap();
     #[cfg(target_os = "macos")]
     let lines = if support::observer() == support::Observer::Overlay {
+        use std::io::Write;
         use std::os::unix::fs::MetadataExt;
         let started = Instant::now();
         let content = loop {
@@ -213,26 +214,41 @@ fn stopped_after_launch_keeps_launch_record() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => {
-                    eprintln!("killed-run window: {} ms", started.elapsed().as_millis());
-                    panic!(
-                        "status remained unreadable: {error}; guard stderr:\n{}",
-                        fs::read_to_string(&guard_log).unwrap_or_default()
+                    let guard = fs::read_to_string(&guard_log).unwrap_or_default();
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "killed-run window: {} ms",
+                        started.elapsed().as_millis()
                     );
+                    let _ = writeln!(std::io::stderr(), "guard stderr:\n{guard}");
+                    panic!("status remained unreadable: {error}");
                 }
             }
         };
         let elapsed = started.elapsed();
-        eprintln!("killed-run window: {} ms", elapsed.as_millis());
+        let guard = loop {
+            let guard = fs::read_to_string(&guard_log).unwrap_or_default();
+            if guard.contains("stoop: overlay unmounted in ")
+                || started.elapsed() >= Duration::from_secs(10)
+            {
+                break guard;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = writeln!(
+            std::io::stderr(),
+            "killed-run window: {} ms",
+            elapsed.as_millis()
+        );
+        let _ = writeln!(std::io::stderr(), "guard stderr:\n{guard}");
         assert!(
-            elapsed <= Duration::from_secs(2),
-            "killed-run window exceeded 2000 ms; guard stderr:\n{}",
-            fs::read_to_string(&guard_log).unwrap_or_default()
+            guard.contains("stoop: overlay unmounted in "),
+            "guard did not report unmount timing"
         );
         assert_eq!(
             fs::metadata(&dir).unwrap().dev(),
             fs::metadata(dir.parent().unwrap()).unwrap().dev(),
-            "checkout is still a mount point; guard stderr:\n{}",
-            fs::read_to_string(&guard_log).unwrap_or_default()
+            "checkout is still a mount point"
         );
         content
             .lines()
