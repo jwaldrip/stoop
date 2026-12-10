@@ -2,7 +2,7 @@ name: S3 Z2 commit and macOS proof
 
 on:
   push:
-    branches: [probe/s3z2-commits]
+    branches: [probe/s3z2-full]
 
 permissions:
   contents: read
