@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recipe: [observe-file]
+        recipe: [alias-second, alias-pile, alias-case, alias-dot, simultaneous, nested]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -44,6 +44,7 @@ jobs:
           $script:observe = $false
           $script:stable = $false
           $script:fixedPort = $false
+          $script:probeName = '--1.ipv6-literal.net'
           function Start-Launch([string] $command, [string] $signal = '', [string] $release = '') {
             $script:seq++
             $start = [Diagnostics.ProcessStartInfo]::new()
@@ -82,6 +83,13 @@ jobs:
               $start.Environment['STOOP_PROBE_ADDRESS'] = '::1'
               $start.Environment['STOOP_PROBE_NAME'] = '--1.ipv6-literal.net'
               $start.Environment['STOOP_PROBE_ALLOW_ALIAS'] = '1'
+            }
+            if ($script:mode -eq 'named6') {
+              $start.Environment['STOOP_PROBE_ADDRESS'] = '::1'
+              $start.Environment['STOOP_PROBE_NAME'] = $script:probeName
+            }
+            if ($script:mode -eq 'nameddot') {
+              $start.Environment['STOOP_PROBE_NAME'] = $script:probeName
             }
             if ($script:stable) { $start.Environment['STOOP_PROBE_SECRET'] = 'probe-constant-secret' }
             if ($script:fixedPort) { $start.Environment['STOOP_PROBE_PORT'] = '40987' }
@@ -133,7 +141,71 @@ jobs:
             Write-Host "net use: $net"
           }
           $passes = 0; $failures = 0; $invalid = 0
-          if ($env:RECIPE -like 'unit-*') {
+          if ($env:RECIPE -eq 'simultaneous') {
+            $signal = Join-Path $base 'sim-signal'
+            $release = Join-Path $base 'sim-release'
+            $first = Start-Launch $gated $signal $release
+            Wait-Condition { (Test-Path -LiteralPath $signal) -or $first.Process.HasExited } 30 'simultaneous first launch'
+            if ($first.Process.HasExited) { $failed = Finish-Launch $first; throw "SIM_FIRST_FAILED $($failed.Err)" }
+            $secondCheckout = Join-Path $base 'second-checkout'
+            New-Item -ItemType Directory -Path $secondCheckout -Force | Out-Null
+            [IO.File]::WriteAllText((Join-Path $secondCheckout 'source.txt'), 'second')
+            $savedCheckout = $checkout
+            $checkout = $secondCheckout
+            $second = Finish-Launch (Start-Launch $short)
+            Write-Host "SIM_SECOND ok=$($second.Ok) code=$($second.Code) out=$($second.Out) err=$($second.Err)"
+            $checkout = $savedCheckout
+            [IO.File]::WriteAllText($release, 'exit')
+            $firstResult = Finish-Launch $first
+            Write-Host "SIM_FIRST ok=$($firstResult.Ok) out=$($firstResult.Out) err=$($firstResult.Err)"
+          } elseif ($env:RECIPE -eq 'nested') {
+            $nested = @'
+          $args = @('run', '--observer', 'overlay', '--root', (Get-Location).Path, '--store', $env:PROBE_NESTED_STORE, '--key', 'inner', '--allow-network', '--', 'cmd.exe', '/c', 'cd')
+          & $env:PROBE_NESTED_BIN @args
+          Write-Output ("INNER_EXIT=" + $LASTEXITCODE)
+          Write-Output ("PROBE_COMMAND_MAPPED=" + (Get-Location).Path)
+          '@
+            $env:PROBE_NESTED_BIN = $binary
+            $env:PROBE_NESTED_STORE = Join-Path $base 'nested-store'
+            $nestedResult = Finish-Launch (Start-Launch $nested)
+            Write-Host "NESTED_RESULT ok=$($nestedResult.Ok) out=$($nestedResult.Out) err=$($nestedResult.Err)"
+          } elseif ($env:RECIPE -like 'alias-*') {
+            $names = @('--1.ipv6-literal.net', '0--1.ipv6-literal.net', '--0001.ipv6-literal.net', '0-0-0-0-0-0-0-1.ipv6-literal.net', '0000-0000-0000-0000-0000-0000-0000-0001.ipv6-literal.net')
+            $target = switch ($env:RECIPE) {
+              'alias-second' { $names[1] }
+              'alias-pile' { $names[4] }
+              'alias-case' { '--1.IPV6-LITERAL.NET' }
+              'alias-dot' { 'localhost.' }
+            }
+            $passes = 0; $failures = 0
+            for ($round = 1; $round -le 20; $round++) {
+              $holders = [Collections.Generic.List[System.IO.FileStream]]::new()
+              $count = if ($env:RECIPE -eq 'alias-pile') { 4 } else { 1 }
+              for ($i = 0; $i -lt $count; $i++) {
+                $script:mode = if ($env:RECIPE -eq 'alias-dot') { 'localhost' } else { 'named6' }
+                $script:probeName = $names[$i]
+                $signal = Join-Path $base "alias-signal-$round-$i"
+                $release = Join-Path $base "alias-release-$round-$i"
+                $seed = Start-Launch $gated $signal $release
+                Wait-Condition { (Test-Path -LiteralPath $signal) -or $seed.Process.HasExited } 30 'alias seed'
+                if ($seed.Process.HasExited) { $failed = Finish-Launch $seed; throw "ALIAS_SEED_FAIL round=$round i=$i code=$($failed.Code) err=$($failed.Err)" }
+                $holder = [IO.File]::Open([IO.File]::ReadAllText($signal), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                $holders.Add($holder)
+                [IO.File]::WriteAllText($release, 'exit')
+                $seedResult = Finish-Launch $seed
+                if (-not $seedResult.Ok) { throw "ALIAS_SEED_FAIL round=$round i=$i code=$($seedResult.Code) err=$($seedResult.Err)" }
+              }
+              $script:mode = if ($env:RECIPE -eq 'alias-dot') { 'nameddot' } else { 'named6' }
+              $script:probeName = $target
+              $answer = Finish-Launch (Start-Launch $short)
+              if ($answer.Ok) { $passes++ } else { $failures++ }
+              Write-Host "ALIAS_RESULT recipe=$env:RECIPE round=$round held=$count target=$target ok=$($answer.Ok) code=$($answer.Code) err=$($answer.Err)"
+              try { $value = $holders[0].ReadByte(); Write-Host "ALIAS_OLD_READ round=$round byte=$value" }
+              catch { Write-Host "ALIAS_OLD_READ round=$round error=$($_.Exception.InnerException.Message)" }
+              foreach ($holder in $holders) { try { $holder.Dispose() } catch { Write-Host "ALIAS_DISPOSE $($_.Exception.Message)" } }
+            }
+            Write-Host "ALIAS_SUMMARY recipe=$env:RECIPE passes=$passes failures=$failures total=20"
+          } elseif ($env:RECIPE -like 'unit-*') {
             $candidateMode = $env:RECIPE.Substring(5)
             $pass = 0; $fail = 0; $seedFail = 0
             $script:stable = $candidateMode -in @('stable', 'fixed')

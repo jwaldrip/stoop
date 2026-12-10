@@ -87,9 +87,9 @@ pub(super) fn restore(root: &Path, owner_is_dead: bool) -> io::Result<()> {
         || !drive.as_bytes()[0].is_ascii_alphabetic()
         || !drive.ends_with(':')
         || !(remote.starts_with("\\\\127.")
-            || (std::env::var_os("STOOP_PROBE_ALLOW_ALIAS").is_some()
-                && (remote.starts_with("\\\\localhost\\")
-                    || remote.starts_with("\\\\--1.ipv6-literal.net\\"))))
+            || std::env::var("STOOP_PROBE_NAME")
+                .ok()
+                .is_some_and(|name| remote.starts_with(&format!(r"\\{}\", name))))
     {
         return Err(invalid());
     }
