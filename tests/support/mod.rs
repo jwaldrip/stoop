@@ -140,6 +140,11 @@ pub fn observer() -> Observer {
     )
 }
 
+pub fn forced_nfs_tier() -> bool {
+    // Only a forced tier is known here; hosted runners choose FUSE when it is unset.
+    std::env::var("STOOP_OVERLAY_TIERS").as_deref() == Ok("nfs-sudo")
+}
+
 thread_local! {
     static TRACER_PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }

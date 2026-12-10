@@ -1631,8 +1631,8 @@ fn an_inode_metadata_attempt_before_rename_keeps_legacy_recording() {
     );
 }
 
-/// The recorder must not open an editor's write-leased temporary file. The lease stays intact,
-/// no SIGIO arrives, and the successful stat-only replacement still promotes the old input.
+/// FUSE preserves an editor's write lease; the forced NFS tier rejects it with EINVAL.
+/// Both must complete the replacement and record the original input.
 #[test]
 fn a_write_lease_on_the_rename_source_is_not_broken_by_the_recorder() {
     let case = Case::new("lease");
@@ -1640,22 +1640,35 @@ fn a_write_lease_on_the_rename_source_is_not_broken_by_the_recorder() {
     age();
     // `exec` makes the editor the only traced task, which permits the rename witness.
     let script = r#"exec python3 -c '
-import fcntl, os, signal
+import errno, fcntl, os, signal
+expect_nfs = os.environ["EXPECT_NFS_LEASE"] == "1"
 signals = []
 signal.signal(signal.SIGIO, lambda *_: signals.append("SIGIO"))
 with open("f", "rb") as read:
     read.read()
 fd = os.open("t", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o644)
-fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-fcntl.fcntl(fd, fcntl.F_SETOWN, os.getpid())
-fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_ASYNC)
+try:
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+except OSError as error:
+    assert expect_nfs and error.errno == errno.EINVAL, f"unexpected lease error: {error!r}"
+else:
+    assert not expect_nfs, "forced NFS tier unexpectedly supports write leases"
+    fcntl.fcntl(fd, fcntl.F_SETOWN, os.getpid())
+    fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_ASYNC)
 os.write(fd, b"new contents\n")
 os.rename("t", "f")
-assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK, "write lease was broken"
+if not expect_nfs:
+    assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK, "write lease was broken"
 assert not signals, f"lease signal received: {signals}"
 os.close(fd)
 ' "#;
-    let out = run(&case, "lease", script, &[]);
+    let expected_nfs = if support::forced_nfs_tier() { "1" } else { "0" };
+    let out = run(
+        &case,
+        "lease",
+        script,
+        &[("EXPECT_NFS_LEASE", Path::new(expected_nfs))],
+    );
     assert!(
         out.status.success(),
         "the recorder broke the editor's write lease:\n{}",
