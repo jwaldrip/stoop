@@ -1,0 +1,332 @@
+name: Probe overlay tiers on ubuntu-26.04
+
+# Measurement only. It runs on a push to probe/s3-ubuntu-2604 and nowhere else,
+# and no pull request carries it. Every step that runs on ubuntu-26.04 also
+# runs, unchanged, on ubuntu-24.04: that job is the control and must pass.
+#
+# The copied steps come from overlay-cli.yml (job cli) and overlay-linux.yml
+# (job conformance) at f693a77c. Their commands are byte-identical to the
+# originals. Steps that only print are named "Print ..." and cannot fail.
+on:
+  push:
+    branches: [probe/s3-ubuntu-2604]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: probe-ubuntu-2604-${{ github.ref }}
+  cancel-in-progress: true
+
+# stoop: exempt -- the workflow measures the observer itself on a new runner image
+jobs:
+  # What a user gets: nothing installed with apt, no sysctl changed.
+  stock:
+    name: stock image (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - &write_report
+        name: Write the report script
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/probe-report.sh" <<'PROBE_REPORT'
+          #!/usr/bin/env bash
+          # Observation only: no command here may fail the step.
+          set +e
+          section() { printf '\n=== %s\n' "$*"; }
+
+          leftovers() {
+            section "overlay mounts present (fuse, nfs, 127.0.0.1)"
+            grep -E ' - (fuse|nfs)[^ ]* |127\.0\.0\.1' /proc/self/mountinfo | grep -v ' - fusectl ' || echo none
+            section "stoop processes present"
+            pgrep -a -f 'target/debug/stoop' || echo none
+          }
+
+          kernel() {
+            section "kernel messages: AppArmor denials and audits, FUSE, NFS (last 80)"
+            messages="$(sudo -n dmesg 2>&1 | grep -i -E 'apparmor="(DENIED|AUDIT)"|fuse|nfs' | tail -n 80)"
+            if [ -n "$messages" ]; then printf '%s\n' "$messages"; else echo none; fi
+          }
+
+          environment() {
+            section "identity"
+            echo "ImageOS=${ImageOS:-} ImageVersion=${ImageVersion:-} RUNNER_OS=${RUNNER_OS:-} RUNNER_ARCH=${RUNNER_ARCH:-}"
+            echo "GITHUB_REF=${GITHUB_REF:-} GITHUB_SHA=${GITHUB_SHA:-}"
+            echo "checked out $(git rev-parse HEAD)"
+            section "cat /etc/os-release"
+            cat /etc/os-release
+            section "uname -r"
+            uname -r
+            uname -m
+            section "fusermount3 --version"
+            fusermount3 --version || true
+            section "sysctl"
+            sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone 2>&1 || true
+            sysctl user.max_user_namespaces kernel.apparmor_restrict_unprivileged_unconfined 2>&1 || true
+            section "tools"
+            echo "PATH=$PATH"
+            for tool in sudo mount umount mount.nfs umount.nfs fusermount3 fusermount unshare jq make git \
+              python3 pgrep pkill timeout cc cargo rustc rustup zsh fish dash busybox zstd curl shellcheck musl-gcc; do
+              printf '%-12s %s\n' "$tool" "$(command -v "$tool" || echo MISSING)"
+            done
+            ls -l /dev/fuse /usr/bin/fusermount3 /usr/sbin/mount.nfs /sbin/mount.nfs /usr/bin/python3 2>&1
+            section "toolchain the image ships"
+            rustc -Vv 2>&1
+            cargo -V 2>&1
+            section "privilege"
+            id
+            if sudo -n true 2>/dev/null; then echo "sudo -n true: allowed"; else echo "sudo -n true: refused"; fi
+            if unshare -Ur true 2>/dev/null; then echo "unshare -Ur true: allowed"; else echo "unshare -Ur true: refused"; fi
+            section "fuse and nfs in the kernel"
+            grep -E 'fuse|nfs' /proc/filesystems || echo "none in /proc/filesystems"
+            ls /sys/module 2>/dev/null | grep -E '^(fuse|nfs|nfsv3|nfsv4|sunrpc|lockd)$' || echo "no fuse or nfs module loaded"
+            find "/lib/modules/$(uname -r)" \( -name 'fuse.ko*' -o -name 'nfs.ko*' -o -name 'nfsv3.ko*' -o -name 'sunrpc.ko*' \) 2>/dev/null
+            section "/etc/fuse.conf"
+            cat /etc/fuse.conf 2>&1
+            section "where temporary files live"
+            echo "TMPDIR=${TMPDIR:-} RUNNER_TEMP=${RUNNER_TEMP:-} GITHUB_WORKSPACE=${GITHUB_WORKSPACE:-}"
+            df -hT /tmp "${RUNNER_TEMP:-/tmp}" "${GITHUB_WORKSPACE:-/tmp}" 2>&1
+            section "AppArmor"
+            ls /etc/apparmor.d 2>/dev/null | grep -i -E 'fuse|unshare|userns|unpriv' || echo "no matching profile file"
+            sudo -n aa-status 2>/dev/null | grep -E 'profiles are loaded|profiles are in enforce mode|fusermount3|unprivileged_userns|unshare' || echo "aa-status printed no matching line"
+            if [ -f /etc/apparmor.d/fusermount3 ]; then
+              echo "--- /etc/apparmor.d/fusermount3"
+              sed -n '1,80p' /etc/apparmor.d/fusermount3
+            fi
+            section "ls /etc/apt/sources.list.d/"
+            ls /etc/apt/sources.list.d/ 2>&1
+            ls -l /etc/apt/sources.list 2>&1
+            for file in /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt-mirrors.txt; do
+              [ -f "$file" ] || continue
+              printf -- '--- %s\n' "$file"
+              sed -n '1,40p' "$file"
+            done
+            section "apt lists on disk"
+            ls /var/lib/apt/lists 2>&1 | sed -n '1,60p'
+            section "apt-cache policy (sources apt knows)"
+            apt-cache policy 2>&1 | sed -n '1,80p'
+            section "apt-cache policy (every package a workflow installs)"
+            apt-cache policy zstd zsh fish dash fuse3 nfs-common make musl-tools jq python3 curl shellcheck bash busybox 2>&1
+            section "apt-get --simulate install, one line per install command in .github/workflows (rc 0: every package has a candidate)"
+            for packages in \
+              'zstd' \
+              'zsh fish dash fuse3 nfs-common' \
+              'nfs-common fuse3 make' \
+              'musl-tools nfs-common' \
+              'nfs-common' \
+              'nfs-common fuse3' \
+              'nfs-common make zsh fish dash jq' \
+              'musl-tools' \
+              'zsh fish dash' \
+              'dash bash zsh busybox'; do
+              # shellcheck disable=SC2086 # the package list is split on purpose
+              apt-get --simulate install -y $packages > "$RUNNER_TEMP/probe-apt-simulate.log" 2>&1
+              printf 'simulate rc=%s: %s\n' "$?" "$packages"
+              grep -E '^[EW]:' "$RUNNER_TEMP/probe-apt-simulate.log"
+            done
+          }
+
+          case "${1:-environment}" in
+            environment) environment ;;
+            leftovers) leftovers ;;
+            kernel) leftovers; kernel ;;
+            *) echo "unknown mode: $1" >&2 ;;
+          esac
+          exit 0
+          PROBE_REPORT
+      - name: Print the environment of the stock image
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" environment
+      - &toolchain
+        uses: dtolnay/rust-toolchain@stable
+        if: ${{ !cancelled() }}
+      - name: Build stoop
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --bin stoop
+      - &unforced
+        name: Run stoop twice with no tier forced
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          # The runner starts bash with -e. A run that exits non-zero must still print its output.
+          set +e
+          set -uo pipefail
+          stoop="$GITHUB_WORKSPACE/target/debug/stoop"
+          scratch="$(mktemp -d "$RUNNER_TEMP/unforced.XXXXXX")"
+          mkdir "$scratch/checkout"
+          printf 'unforced input\n' > "$scratch/checkout/in"
+          sleep 2
+          cd "$scratch/checkout"
+          for pass in first second; do
+            env -u STOOP_OVERLAY_TIERS STOOP_DEBUG=1 STOOP_REPORT=off STOOP_STORE="$scratch/store" \
+              "$stoop" run --root "$scratch/checkout" --key unforced -- /bin/cat in > "$scratch/$pass.out" 2>&1
+            echo "--- unforced $pass exit=$?"
+            cat "$scratch/$pass.out"
+          done
+          fail=0
+          if tier="$(grep -E '^stoop: overlay frontend=(fuse|nfs) tier=' "$scratch/first.out")"; then
+            echo "UNFORCED CHOICE: $tier"
+          else
+            echo 'UNFORCED CHOICE: no overlay tier started'
+            fail=1
+          fi
+          grep -E '^stoop: overlay tier=[a-z-]+ unavailable: ' "$scratch/first.out" | sed 's/^/UNFORCED PASSED OVER: /' || true
+          if grep -qF 'stoop: recorded ' "$scratch/first.out"; then
+            echo 'PASS unforced first run recorded'
+          else
+            echo 'FAIL unforced first run did not record'
+            fail=1
+          fi
+          if grep -qF 'stoop: skip unforced:' "$scratch/second.out"; then
+            echo 'PASS unforced second run skipped'
+          else
+            echo 'FAIL unforced second run did not skip'
+            fail=1
+          fi
+          exit "$fail"
+      - name: Print mounts left after the unforced runs
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" leftovers
+      # Copied from overlay-cli.yml, job cli. The original runs it on
+      # (ubuntu-24.04, fuse-sudo) only.
+      - &doctor_across_tiers
+        name: Check doctor across tiers and a blocked user namespace
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          STOOP_OVERLAY_TIERS=fuse-userns,fuse-sudo,nfs-sudo,fuse-host "$PWD/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor-all.log"
+          for tier in fuse-userns fuse-sudo nfs-sudo fuse-host; do
+            grep -F "stoop: overlay $tier:" "$RUNNER_TEMP/doctor-all.log"
+          done
+          if unshare -Ur true >/dev/null 2>&1; then
+            echo 'User namespaces are available; no blocked-tier control on this runner.'
+          else
+            set +e
+            STOOP_OVERLAY_TIERS=fuse-userns "$PWD/target/debug/stoop" doctor >"$RUNNER_TEMP/doctor-blocked.log" 2>&1
+            rc=$?
+            set -e
+            cat "$RUNNER_TEMP/doctor-blocked.log"
+            test "$rc" -eq 1
+            grep -F 'stoop: overlay fuse-userns: unavailable (' "$RUNNER_TEMP/doctor-blocked.log"
+          fi
+      - name: Print mounts and kernel messages at the end
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" kernel
+
+  # One job per runner and tier. The order follows overlay-cli.yml, job cli:
+  # install, allow user namespaces for the rootless tier, build, doctor, proof.
+  tier:
+    name: tier (${{ matrix.runner }}, ${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-24.04]
+        tier: [fuse-userns, fuse-sudo, nfs-sudo, fuse-host]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+    steps:
+      - uses: actions/checkout@v4
+      - *write_report
+      - name: Print the environment before any install
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" environment
+      # Copied from overlay-linux.yml, job conformance.
+      - name: Install overlay dependencies (as overlay-linux.yml conformance does)
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
+      # Copied from overlay-cli.yml, job cli.
+      - name: Install overlay dependencies (as overlay-cli.yml cli does)
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      # Copied from overlay-cli.yml, job cli.
+      - name: Allow unprivileged user namespaces for the rootless tier
+        if: ${{ !cancelled() && matrix.tier == 'fuse-userns' }}
+        run: |
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 0
+      - name: Print the environment after the install steps
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" environment
+      - *toolchain
+      # Copied from overlay-cli.yml, job cli (overlay-linux.yml uses the same command).
+      - name: Build stoop
+        id: build
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --bin stoop
+      # Copied from overlay-cli.yml, job cli.
+      - name: Check overlay doctor
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PWD/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor.log"
+          grep -Fx "stoop: overlay $STOOP_OVERLAY_TIERS: available (probe content recorded)" "$RUNNER_TEMP/doctor.log"
+      - *doctor_across_tiers
+      - name: Print mounts left after the doctor steps
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" leftovers
+      # Copied from overlay-cli.yml, job cli. The original runs it on
+      # (ubuntu-24.04, fuse-sudo) only. It shows the proof script can fail.
+      - name: Prove an unavailable tier fails
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        run: |
+          log="$RUNNER_TEMP/unavailable-tier.log"
+          if bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" unavailable-control >"$log" 2>&1; then
+            cat "$log"
+            echo "FAIL unavailable tier was accepted"
+            exit 1
+          fi
+          cat "$log"
+          grep -qF 'FAIL requested tier unavailable-control did not start' "$log"
+          echo "PASS unavailable tier was rejected"
+      # Copied from overlay-cli.yml, job cli.
+      - name: Run the CLI proof on the selected tier
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
+      - name: Print mounts left after the CLI proof
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" leftovers
+      # Copied from overlay-linux.yml, job conformance. The test refuses
+      # fuse-userns (src/overlay/nfs/tests.rs, "unsupported conformance tier"),
+      # and the original matrix has no fuse-userns row, so that tier skips it.
+      - name: Compare the selected overlay with native filesystem behavior
+        if: ${{ !cancelled() && matrix.tier != 'fuse-userns' }}
+        timeout-minutes: 10
+        env:
+          STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+          STOOP_CONFORMANCE_BIN: ${{ github.workspace }}/target/debug/stoop
+        run: cargo test --locked --bin stoop overlay::nfs::tests::linux_mount_conformance -- --ignored --exact --nocapture
+      - name: Print mounts left after the conformance test
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" leftovers
+      - *unforced
+      - name: Print mounts and kernel messages at the end
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" kernel
+
+  # Shows whether the ubuntu-26.04-arm label gets a runner. The arm rows join
+  # the matrices only after this job has run.
+  arm-label:
+    name: arm label canary (ubuntu-26.04-arm)
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Print the image
+        run: |
+          echo "ImageOS=${ImageOS:-} ImageVersion=${ImageVersion:-}"
+          cat /etc/os-release
+          uname -rm
