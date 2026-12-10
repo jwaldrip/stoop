@@ -1,4 +1,4 @@
-//! Linux NFS launcher. The privileged helper owns a private mount and PID namespace.
+//! Linux overlay launcher. The helper owns a private mount and PID namespace.
 
 use std::ffi::{CString, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -26,6 +26,7 @@ struct Request {
     port: u16,
     secret: String,
     fuse: bool,
+    userns: bool,
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
@@ -41,6 +42,10 @@ fn failure(error: impl Into<io::Error>, started: bool, teardown: bool) -> Launch
         teardown_failed: teardown,
         status: None,
     }
+}
+
+fn stage_error(stage: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{stage}: {error}"))
 }
 
 fn request(spec: &LaunchSpec, server: Option<&dyn Running>) -> io::Result<Request> {
@@ -91,6 +96,7 @@ fn request(spec: &LaunchSpec, server: Option<&dyn Running>) -> io::Result<Reques
         port,
         secret,
         fuse: server.is_none(),
+        userns: false,
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         groups,
@@ -142,6 +148,19 @@ pub(crate) fn launch_fuse(
     launch_request(req, Some(host))
 }
 
+pub(crate) fn launch_fuse_userns(
+    spec: &LaunchSpec,
+    host: Arc<dyn super::Host>,
+) -> Result<ExitStatus, LaunchError> {
+    let mut req = request(spec, None).map_err(|e| failure(e, false, false))?;
+    req.userns = true;
+    launch_request(req, Some(host))
+}
+
+fn uses_sudo(userns: bool, euid: u32) -> bool {
+    !userns && euid != 0
+}
+
 fn launch_request(
     req: Request,
     host: Option<Arc<dyn super::Host>>,
@@ -167,15 +186,15 @@ fn launch_request(
         "STOOP_LINUX_HELPER_PATH={}",
         dir.0.join("control").display()
     );
-    let mut command = if unsafe { libc::geteuid() } == 0 {
-        Command::new(&exe)
-    } else {
+    let mut command = if uses_sudo(req.userns, unsafe { libc::geteuid() }) {
         let mut c = Command::new("sudo");
         c.arg("-n");
         #[cfg(test)]
         c.arg("env").arg(helper_env);
         c.arg(&exe);
         c
+    } else {
+        Command::new(&exe)
     };
     #[cfg(test)]
     command
@@ -244,7 +263,12 @@ fn launch_request(
         match setup {
             Ok(server) => {
                 if std::env::var_os("STOOP_DEBUG").is_some() {
-                    eprintln!("stoop: overlay frontend=fuse tier=fuse-sudo");
+                    let tier = if req.userns {
+                        "fuse-userns"
+                    } else {
+                        "fuse-sudo"
+                    };
+                    eprintln!("stoop: overlay frontend=fuse tier={tier}");
                 }
                 Some(server)
             }
@@ -357,11 +381,45 @@ fn mount_fs(
     }
 }
 
-fn setup(req: &Request) -> io::Result<Vec<std::fs::File>> {
-    if unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) } != 0 {
-        return Err(io::Error::last_os_error());
+fn identity_map(id: u32) -> String {
+    format!("{id} {id} 1\n")
+}
+
+fn setup_userns(req: &Request) -> io::Result<()> {
+    if unsafe { libc::unshare(libc::CLONE_NEWUSER) } != 0 {
+        return Err(stage_error(
+            "unshare user namespace",
+            io::Error::last_os_error(),
+        ));
     }
-    mount_fs("none", b"/", "", libc::MS_REC | libc::MS_PRIVATE, "")?;
+    std::fs::write("/proc/self/uid_map", identity_map(req.uid))
+        .map_err(|error| stage_error("uid_map", error))?;
+    std::fs::write("/proc/self/setgroups", "deny")
+        .map_err(|error| stage_error("deny setgroups", error))?;
+    std::fs::write("/proc/self/gid_map", identity_map(req.gid))
+        .map_err(|error| stage_error("gid_map", error))?;
+    Ok(())
+}
+
+fn fuse_mount_options(device: i32, uid: u32, gid: u32, userns: bool) -> String {
+    let allow_other = if userns { "" } else { ",allow_other" };
+    format!(
+        "fd={device},rootmode=40000,user_id={uid},group_id={gid}{allow_other},default_permissions,max_read=1048576"
+    )
+}
+
+fn setup(req: &Request) -> io::Result<Vec<std::fs::File>> {
+    if req.userns {
+        setup_userns(req)?;
+    }
+    if unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) } != 0 {
+        return Err(stage_error(
+            "unshare mount and PID namespaces",
+            io::Error::last_os_error(),
+        ));
+    }
+    mount_fs("none", b"/", "", libc::MS_REC | libc::MS_PRIVATE, "")
+        .map_err(|error| stage_error("make mounts private", error))?;
     if req.fuse {
         use std::os::fd::AsRawFd;
         let mut devices = Vec::with_capacity(req.roots.len());
@@ -369,18 +427,17 @@ fn setup(req: &Request) -> io::Result<Vec<std::fs::File>> {
             let device = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
-                .open("/dev/fuse")?;
-            let options = format!(
-                "fd={},rootmode=40000,user_id={},group_id={},allow_other,default_permissions,max_read=1048576",
-                device.as_raw_fd(), req.uid, req.gid
-            );
+                .open("/dev/fuse")
+                .map_err(|error| stage_error("open /dev/fuse", error))?;
+            let options = fuse_mount_options(device.as_raw_fd(), req.uid, req.gid, req.userns);
             mount_fs(
                 "stoop",
                 root,
                 "fuse.stoop",
                 libc::MS_NOSUID | libc::MS_NODEV,
                 &options,
-            )?;
+            )
+            .map_err(|error| stage_error("mount FUSE", error))?;
             devices.push(device);
         }
         return Ok(devices);
@@ -437,7 +494,8 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         "proc",
         libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
         "",
-    )?;
+    )
+    .map_err(|error| stage_error("mount proc", error))?;
     let mut child = Command::new(OsString::from_vec(req.argv[0].clone()));
     child.args(req.argv[1..].iter().cloned().map(OsString::from_vec));
     child.env_clear();
@@ -460,10 +518,13 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
     let uid = req.uid;
     let gid = req.gid;
     let groups = req.groups.clone();
+    let userns = req.userns;
     unsafe {
         child.pre_exec(move || {
-            if libc::setgroups(groups.len(), groups.as_ptr()) != 0
-                || libc::setgid(gid) != 0
+            if !userns && libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::setgid(gid) != 0
                 || libc::setuid(uid) != 0
                 || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
                 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0
@@ -610,6 +671,29 @@ mod tests {
     use crate::overlay::nfs::NfsServer;
     use crate::overlay::{Bind, Server};
     use std::sync::Arc;
+
+    #[test]
+    fn userns_identity_maps_preserve_caller_ids() {
+        assert_eq!(identity_map(0), "0 0 1\n");
+        assert_eq!(identity_map(1001), "1001 1001 1\n");
+        assert_eq!(identity_map(4_294_967_294), "4294967294 4294967294 1\n");
+    }
+
+    #[test]
+    fn userns_uses_direct_helper_and_private_fuse_permissions() {
+        assert!(!uses_sudo(true, 1001));
+        assert!(!uses_sudo(true, 0));
+        assert!(uses_sudo(false, 1001));
+        assert!(!uses_sudo(false, 0));
+        assert_eq!(
+            fuse_mount_options(7, 1001, 1002, true),
+            "fd=7,rootmode=40000,user_id=1001,group_id=1002,default_permissions,max_read=1048576"
+        );
+        assert_eq!(
+            fuse_mount_options(7, 1001, 1002, false),
+            "fd=7,rootmode=40000,user_id=1001,group_id=1002,allow_other,default_permissions,max_read=1048576"
+        );
+    }
 
     #[test]
     fn helper_entry() {
