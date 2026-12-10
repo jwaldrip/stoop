@@ -30,6 +30,10 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
 
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('overlay-windows-pr-{0}', github.ref) || format('overlay-windows-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   windows-overlay:
     strategy:
