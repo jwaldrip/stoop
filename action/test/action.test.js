@@ -179,7 +179,7 @@ test('exports the required environment for each mode and role', async () => {
   }
 });
 
-test('scope overrides, lookup timeout and dtrace inputs are exported and validated', async () => {
+test('scope overrides and lookup timeout are applied; dtrace is ignored', async () => {
   for (const [scope, mode] of [['e1-a', 'off'], ['e1-b', 'on']]) {
     const ctx = await context({GITHUB_JOB: 'same-job'});
     ctx.inputScope = scope;
@@ -189,16 +189,18 @@ test('scope overrides, lookup timeout and dtrace inputs are exported and validat
     assert.equal(ctx.coreApi.vars.STOOP_SCOPE, scope);
     assert.equal(ctx.coreApi.vars.STOOP_OFF, mode === 'off' ? '1' : undefined);
   }
-  for (const [osName, dtrace, expected] of [['macOS', 'list', 'list'], ['macOS', 'raw', 'raw'], ['Linux', 'off', '0']]) {
+  for (const [osName, dtrace] of [['macOS', 'list'], ['macOS', 'raw'], ['Linux', 'off'], ['Linux', 'raw'], ['Windows', 'unknown']]) {
     const ctx = await context({RUNNER_OS: osName});
     ctx.inputLookupTimeout = '30';
     ctx.inputDtrace = dtrace;
-    await setup(ctx);
+    const state = await setup(ctx);
+    assert.equal(state.mode, 'on');
     assert.equal(ctx.coreApi.vars.STOOP_LOOKUP_TIMEOUT, '30s');
-    assert.equal(ctx.coreApi.vars.STOOP_DTRACE_DIAGNOSTIC, expected);
+    assert.equal(ctx.coreApi.vars.STOOP_DTRACE_DIAGNOSTIC, undefined);
+    assert.deepEqual(ctx.coreApi.notices, dtrace === 'off' ? [] : ['stoop: the dtrace input is ignored']);
   }
   for (const [field, value] of [['inputLookupTimeout', '0'], ['inputLookupTimeout', '301'],
-    ['inputLookupTimeout', '1.5'], ['inputLookupTimeout', '1s'], ['inputDtrace', 'raw'], ['inputDtrace', 'unknown']]) {
+    ['inputLookupTimeout', '1.5'], ['inputLookupTimeout', '1s']]) {
     const ctx = await context({RUNNER_OS: 'Linux'});
     ctx[field] = value;
     const state = await setup(ctx);
