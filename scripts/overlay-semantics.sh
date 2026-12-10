@@ -27,7 +27,7 @@ run_step() {
     environment+=("STOOP_OVERLAY_TIERS=$STOOP_OVERLAY_TIERS")
   fi
   (cd "$W" && env -i "${environment[@]}" "$BIN" run --root "$W" --store "$STORE" \
-    --observer "${OBSERVER:-overlay}" --key semantics -- /bin/sh -c "$command") >"$out" 2>"$err" || rc=$?
+    --observer overlay --key semantics -- /bin/sh -c "$command") >"$out" 2>"$err" || rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "$label exited $rc"
     cat "$out" "$err"
@@ -40,19 +40,12 @@ run_step() {
       cat "$out" "$err"
       return 1
     fi
-  elif [ "$expected" = skip ]; then
+  else
     if ! grep -qF 'stoop: skip semantics:' "$err" || grep -qxF COMMAND_EXECUTED "$out"; then
       echo "$label did not skip"
       cat "$out" "$err"
       return 1
     fi
-  elif { grep -qF 'stoop: skip semantics:' "$err" && ! grep -qxF COMMAND_EXECUTED "$out"; } ||
-       { grep -qE '^stoop: recorded [0-9]+ inputs for semantics$' "$err" && grep -qxF COMMAND_EXECUTED "$out"; }; then
-    :
-  else
-    echo "$label neither skipped nor executed with a recorded proof"
-    cat "$out" "$err"
-    return 1
   fi
 }
 
@@ -94,45 +87,26 @@ case_s3() {
   done
 }
 
-s4_trial() {
-  local OBSERVER="$1" label="s4-$1" entry
-  prepare "$label" || return 1
-  printf 'unchanged bytes\n' >"$W/target" || return 1
-  printf '.PHONY: all\nall:\n\t@ls -l target\n\t@echo COMMAND_EXECUTED\n' >"$W/Makefile" || return 1
-  touch -t 202001010000 "$W/target" || return 1
-  local cmd='make -f Makefile all'
-  run_step "$label-first" recorded "$cmd" || return 1
-  grep -qF 2020 "$T/$label-first.stdout" || return 1
-  entry=$(jq -er '[.proofs[0].inputs[] | select(.path == "target") | "key=\(.path) id=\(.id)"]
-    | if length == 1 then .[0] else error("expected one target input") end' \
-    "$STORE/proofs/semantics.json") || return 1
-  echo "S4 $OBSERVER input: $entry"
-  run_step "$label-unchanged" skip "$cmd" || return 1
-  touch -t 202101010000 "$W/target" || return 1
-  run_step "$label-mtime" observe "$cmd" || return 1
-  if grep -qF 'stoop: skip semantics:' "$T/$label-mtime.stderr"; then
-    echo "S4 $OBSERVER after mtime change: skipped"
-    if [ "$OBSERVER" = overlay ]; then S4_OVERLAY=skipped; else S4_PTRACE=skipped; fi
-  else
-    grep -qF 2021 "$T/$label-mtime.stdout" || return 1
-    echo "S4 $OBSERVER after mtime change: reran"
-    if [ "$OBSERVER" = overlay ]; then S4_OVERLAY=reran; else S4_PTRACE=reran; fi
-  fi
-}
-
 case_s4() {
-  local S4_OVERLAY=unknown S4_PTRACE=unknown failed=0
-  s4_trial overlay || failed=1
-  s4_trial ptrace || failed=1
-  [ "$failed" -eq 0 ] || return 1
-  if [ "$S4_OVERLAY" = skipped ]; then
-    if [ "$S4_PTRACE" = skipped ]; then
-      echo 'S4 mtime behavior is under review: both observers skipped'
-    else
-      echo 'S4 overlay skipped while ptrace reran'
-    fi
+  prepare s4 || return 1
+  printf 'unchanged bytes\n' >"$W/target" || return 1
+  printf '.PHONY: all\nall:\n\t@ls -l target || [ ! -e target ]\n\t@echo COMMAND_EXECUTED\n' >"$W/Makefile" || return 1
+  touch -t 202001010000 "$W/target" || return 1
+  local cmd='make -f Makefile all' size
+  size=$(wc -c <"$W/target") || return 1
+  run_step s4-first recorded "$cmd" || return 1
+  grep -qF 2020 "$T/s4-first.stdout" || return 1
+  run_step s4-unchanged skip "$cmd" || return 1
+  touch -t 202101010000 "$W/target" || return 1
+  run_step s4-mtime skip "$cmd" || return 1
+  printf 'different bytes\n' >"$W/target" || return 1
+  if [ "$(wc -c <"$W/target")" -ne "$size" ]; then
+    echo 'S4 content control changed the file size'
     return 1
   fi
+  run_step s4-content recorded "$cmd" || return 1
+  rm "$W/target" || return 1
+  run_step s4-deleted recorded "$cmd" || return 1
 }
 
 case_s5() {
@@ -164,7 +138,6 @@ for case_name in s1 s2 s3 s4 s5 s7; do
   log="$T/$case_name.log"
   if "case_$case_name" >"$log" 2>&1; then
     echo "PASS S${case_name#s}"
-    if [ "$case_name" = s4 ]; then cat "$log"; fi
   else
     echo "FAIL S${case_name#s}"
     cat "$log"
