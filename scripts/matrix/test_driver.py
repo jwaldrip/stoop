@@ -53,10 +53,17 @@ class WorkflowDependencyTests(unittest.TestCase):
                     found.add(item)
                     pending.extend(jobs[item].get("needs", []))
             return found
-        for name in ("linux_x86", "linux_arm", "slim", "portable_windows", "startup_windows",
-                     "reuse_seed_windows", "reuse_read_windows"):
-            with self.subTest(job=name):
-                self.assertTrue(dependencies(name).isdisjoint({"build_mac_arm", "build_mac_x86"}))
+        platform_jobs = {
+            "build_linux_x86": ("linux_x86", "slim", "reuse_seed_linux_x86", "reuse_read_linux_x86"),
+            "build_linux_arm": ("linux_arm", "reuse_seed_linux_arm", "reuse_read_linux_arm"),
+            "build_mac_arm": ("portable_mac_arm", "startup_mac_arm", "reuse_seed_mac_arm", "reuse_read_mac_arm"),
+            "build_mac_x86": ("portable_mac_x86", "startup_mac_x86"),
+            "build_windows": ("portable_windows", "startup_windows", "reuse_seed_windows", "reuse_read_windows"),
+        }
+        for build, names in platform_jobs.items():
+            for name in names:
+                with self.subTest(job=name):
+                    self.assertEqual(dependencies(name).intersection(platform_jobs), {build})
         jobs["linux_x86"]["needs"].append("build_mac_arm")
         self.assertIn("build_mac_arm", dependencies("linux_x86"))
 
