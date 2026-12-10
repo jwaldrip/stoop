@@ -1,0 +1,39 @@
+name: Temporary overlay input review probe
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/overlay-review-inputs.sh'
+      - '.github/workflows/overlay-review-inputs-probe.yml'
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: overlay-review-inputs-probe-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  inputs:
+    name: Overlay inputs (${{ matrix.tier }}, ${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tier: [fuse-sudo, nfs-sudo]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the NFS client and jq
+        run: sudo apt-get update && sudo apt-get install -y nfs-common jq
+      - name: Build the proof binary
+        # stoop: unwrapped -- the binary being built is the observer under test
+        run: cargo build --locked --bin stoop
+      - name: Exercise the input cases on the tier
+        # stoop: unwrapped -- the proof exercises the observer and its signal handling
+        run: bash scripts/overlay-review-inputs.sh "$PWD/target/debug/stoop" "${{ matrix.tier }}"

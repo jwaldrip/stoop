@@ -634,3 +634,431 @@ fn listing_verification_exempts_the_runs_own_entry_changes() {
     recorder.verify_listing_before_change(&path, &seen, &[OsStr::new("own").to_owned()]);
     assert!(recorder.finish().unsound.is_empty());
 }
+
+// Overlay review, inputs (stage 1). Each `review_` test states one reviewer finding and must fail on
+// the base it was written against. Each `control_` test must pass there and keeps its check honest.
+
+fn input_paths(inputs: &[crate::input::Input]) -> Vec<&str> {
+    let mut paths: Vec<&str> = inputs.iter().map(|input| input.path.as_str()).collect();
+    paths.sort_unstable();
+    paths
+}
+
+#[test]
+fn review_f3_empty_file_written_without_a_read_binds_its_prior() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("counter");
+    std::fs::write(&path, b"").unwrap();
+    let prior = crate::input::identify(&path, true, false).unwrap();
+    let host = fixture.host();
+    let (file, _) = host.lookup(host.root(0), OsStr::new("counter")).unwrap();
+    host.write(file, 0, b"X").unwrap();
+    let proof = assemble(&fixture, &host.finish());
+    assert!(
+        proof
+            .inputs
+            .iter()
+            .any(|input| input.path == "counter" && input.id == prior),
+        "the empty prior of a file written without a read is not an input: {:?}",
+        input_paths(&proof.inputs)
+    );
+}
+
+#[test]
+fn control_f3_empty_file_read_then_written_binds_its_prior() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("counter");
+    std::fs::write(&path, b"").unwrap();
+    let prior = crate::input::identify(&path, true, false).unwrap();
+    let host = fixture.host();
+    let (file, _) = host.lookup(host.root(0), OsStr::new("counter")).unwrap();
+    let mut bytes = [0; 1];
+    assert_eq!(host.read(file, 0, &mut bytes).unwrap().0, 0);
+    host.write(file, 0, b"X").unwrap();
+    let proof = assemble(&fixture, &host.finish());
+    assert!(
+        proof
+            .inputs
+            .iter()
+            .any(|input| input.path == "counter" && input.id == prior),
+        "{:?}",
+        input_paths(&proof.inputs)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn review_f2_file_replaced_then_read_through_its_open_descriptor() {
+    let fixture = Fixture::new();
+    let config = fixture.0.join("config");
+    std::fs::write(&config, b"old").unwrap();
+    let old = crate::input::identify(&config, true, false).unwrap();
+    let host = fixture.host();
+    let root = host.root(0);
+    let (node, _) = host.lookup(root, OsStr::new("config")).unwrap();
+    let (tmp, _) = host
+        .create(
+            root,
+            OsStr::new("tmp"),
+            crate::overlay::NewKind::File { mode: 0o644 },
+            false,
+        )
+        .unwrap();
+    host.write(tmp, 0, b"new").unwrap();
+    host.rename(root, OsStr::new("tmp"), root, OsStr::new("config"))
+        .unwrap();
+    let mut bytes = [0; 3];
+    let (count, _) = host.read(node, 0, &mut bytes).unwrap();
+    assert_eq!(
+        &bytes[..count],
+        b"old",
+        "the open descriptor must still read the old bytes"
+    );
+    let trace = host.finish();
+    match crate::run::assemble(&fixture.0, &fixture.0, &trace, &Ignore::new(&[], None, &[])) {
+        Err(_) => {}
+        Ok(proof) => assert!(
+            proof
+                .inputs
+                .iter()
+                .any(|input| input.path == "config" && input.id == old),
+            "the old bytes were read after the replacement, but the proof neither refuses nor binds them: {:?}",
+            input_paths(&proof.inputs)
+        ),
+    }
+}
+
+#[test]
+fn review_f4_rewritten_file_in_an_additional_root_keeps_its_read_prior() {
+    let fixture = Fixture::new();
+    let extra = Fixture::new();
+    let config = extra.0.join("config.toml");
+    std::fs::write(&config, b"old").unwrap();
+    let old = crate::input::identify(&config, true, false).unwrap();
+    let host = TestHost::new(&[fixture.0.clone(), extra.0.clone()], []).unwrap();
+    let (node, _) = host
+        .lookup(host.root(1), OsStr::new("config.toml"))
+        .unwrap();
+    let mut bytes = [0; 3];
+    host.read(node, 0, &mut bytes).unwrap();
+    host.write(node, 0, b"new").unwrap();
+    let proof = assemble(&fixture, &host.finish());
+    let path = config.to_string_lossy().into_owned();
+    assert!(
+        proof
+            .inputs
+            .iter()
+            .any(|input| input.path == path && input.id == old),
+        "a file read and rewritten under an additional root keeps no read prior: {:?}",
+        input_paths(&proof.inputs)
+    );
+}
+
+#[test]
+fn review_e7_absent_name_under_an_additional_root_is_an_input() {
+    let fixture = Fixture::new();
+    let tools = Fixture::new();
+    std::fs::create_dir(tools.0.join("bin")).unwrap();
+    let host = TestHost::new(&[fixture.0.clone(), tools.0.clone()], []).unwrap();
+    let (bin, _) = host.lookup(host.root(1), OsStr::new("bin")).unwrap();
+    assert!(host.lookup(bin, OsStr::new("config")).is_err());
+    let proof = assemble(&fixture, &host.finish());
+    let path = tools.0.join("bin/config").to_string_lossy().into_owned();
+    assert!(
+        proof
+            .inputs
+            .iter()
+            .any(|input| input.path == path && input.id == "a"),
+        "an absence under an additional root is not an input: {:?}",
+        input_paths(&proof.inputs)
+    );
+}
+
+#[test]
+fn control_e7_absent_name_in_the_checkout_is_an_input() {
+    let fixture = Fixture::new();
+    let host = fixture.host();
+    assert!(host.lookup(host.root(0), OsStr::new("config")).is_err());
+    let proof = assemble(&fixture, &host.finish());
+    assert!(proof
+        .inputs
+        .iter()
+        .any(|input| input.path == "config" && input.id == "a"));
+}
+
+#[test]
+fn review_e5_env_named_program_read_outside_path_counts_as_a_dump() {
+    let fixture = Fixture::new();
+    let program = fixture.0.join("tools/printenv");
+    std::fs::create_dir(fixture.0.join("tools")).unwrap();
+    std::fs::write(&program, b"program").unwrap();
+    let recorder = Recorder::with_path_dirs(fixture.0.clone(), [fixture.0.join("bin")]);
+    let metadata = std::fs::metadata(&program).unwrap();
+    let seen = Seen::File(identity::file_stat(&metadata), ReadHash::NotNeeded);
+    recorder.touch(&program, seen, true);
+    assert!(recorder.finish().reads_full_environment);
+}
+
+#[test]
+fn control_e5_stat_of_env_named_program_outside_path_is_not_a_dump() {
+    let fixture = Fixture::new();
+    let program = fixture.0.join("tools/printenv");
+    std::fs::create_dir(fixture.0.join("tools")).unwrap();
+    std::fs::write(&program, b"program").unwrap();
+    let recorder = Recorder::with_path_dirs(fixture.0.clone(), [fixture.0.join("bin")]);
+    let metadata = std::fs::metadata(&program).unwrap();
+    let seen = Seen::File(identity::file_stat(&metadata), ReadHash::NotNeeded);
+    recorder.touch(&program, seen, false);
+    assert!(!recorder.finish().reads_full_environment);
+}
+
+#[cfg(unix)]
+#[test]
+fn review_item8_readlink_records_the_link_and_not_its_target() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("target"), b"target").unwrap();
+    std::os::unix::fs::symlink("target", fixture.0.join("link")).unwrap();
+    let host = fixture.host();
+    let (link, _) = host.lookup(host.root(0), OsStr::new("link")).unwrap();
+    host.readlink(link).unwrap();
+    let proof = assemble(&fixture, &host.finish());
+    assert_eq!(
+        input_paths(&proof.inputs),
+        ["link"],
+        "a readlink reads the link and never its target"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn control_item8_following_a_link_records_the_link_and_its_target() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("target"), b"target").unwrap();
+    std::os::unix::fs::symlink("target", fixture.0.join("link")).unwrap();
+    let host = fixture.host();
+    let (link, _) = host.lookup(host.root(0), OsStr::new("link")).unwrap();
+    host.readlink(link).unwrap();
+    let (target, _) = host.lookup(host.root(0), OsStr::new("target")).unwrap();
+    let mut bytes = [0; 6];
+    host.read(target, 0, &mut bytes).unwrap();
+    let proof = assemble(&fixture, &host.finish());
+    assert_eq!(input_paths(&proof.inputs), ["link", "target"]);
+}
+
+#[test]
+fn control_item8_a_run_that_touches_nothing_records_no_inputs() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("untouched"), b"bytes").unwrap();
+    let proof = assemble(&fixture, &fixture.host().finish());
+    assert!(proof.inputs.is_empty(), "{:?}", input_paths(&proof.inputs));
+}
+
+#[test]
+fn control_e1_a_read_of_an_observed_event_payload_is_an_absolute_input() {
+    let fixture = Fixture::new();
+    let runner = Fixture::new();
+    let payload = runner.0.join("event.json");
+    std::fs::write(&payload, br#"{"sel":"a"}"#).unwrap();
+    let host = TestHost::new(&[fixture.0.clone(), runner.0.clone()], []).unwrap();
+    let (node, _) = host.lookup(host.root(1), OsStr::new("event.json")).unwrap();
+    let mut bytes = [0; 64];
+    host.read(node, 0, &mut bytes).unwrap();
+    let proof = assemble(&fixture, &host.finish());
+    let path = payload.to_string_lossy().into_owned();
+    let id = crate::input::identify(&payload, true, false).unwrap();
+    assert!(
+        proof
+            .inputs
+            .iter()
+            .any(|input| input.path == path && input.id == id),
+        "{:?}",
+        input_paths(&proof.inputs)
+    );
+}
+
+// Overlay review, owner item 1: a listed directory's identity counts only names git tracks in the
+// checkout's index, and not names the ignore filter excludes. Every expected identity is built from
+// `git ls-files` (or from `read_dir` outside a repository), never from the code under test.
+
+#[cfg(unix)]
+fn git_ok(root: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env("HOME", root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The names git tracks directly under `dir`, sorted. A subdirectory counts once, for any tracked
+/// path below it.
+#[cfg(unix)]
+fn tracked_names(root: &Path, dir: &str) -> Vec<Vec<u8>> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .env("HOME", root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["ls-files", "-z", "--cached", "--", dir])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let prefix = format!("{dir}/");
+    let mut names: Vec<Vec<u8>> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter_map(|path| path.strip_prefix(prefix.as_bytes()))
+        .map(|rest| {
+            rest.split(|byte| *byte == b'/')
+                .next()
+                .unwrap_or_default()
+                .to_vec()
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+#[cfg(unix)]
+fn listing_id(mut names: Vec<Vec<u8>>) -> String {
+    format!("dl:{}", crate::input::list_hash_of_names(&mut names))
+}
+
+/// The identity recorded for the listed directory `d`, from one names-only listing of it.
+#[cfg(unix)]
+fn recorded_listing(fixture: &Fixture, ignore: &Ignore) -> Option<String> {
+    let host = fixture.host();
+    let (dir, _) = host.lookup(host.root(0), OsStr::new("d")).unwrap();
+    host.list(dir, false).unwrap();
+    let proof = crate::run::assemble(&fixture.0, &fixture.0, &host.finish(), ignore).unwrap();
+    proof
+        .inputs
+        .iter()
+        .find(|input| input.path == "d")
+        .map(|input| input.id.clone())
+}
+
+/// A checkout with an empty directory `d` and an index, and no commit.
+#[cfg(unix)]
+fn checkout_with_listed_dir() -> Fixture {
+    let fixture = Fixture::new();
+    git_ok(&fixture.0, &["init", "-q"]);
+    std::fs::create_dir(fixture.0.join("d")).unwrap();
+    fixture
+}
+
+#[cfg(unix)]
+#[test]
+fn review_item1_untracked_file_is_not_part_of_a_listed_directory() {
+    let fixture = checkout_with_listed_dir();
+    std::fs::write(fixture.0.join("d/a"), b"tracked").unwrap();
+    std::fs::write(fixture.0.join("d/b"), b"untracked").unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/a"]);
+    let expected = listing_id(tracked_names(&fixture.0, "d"));
+    let ignore = Ignore::new(&[], None, &[]);
+    assert_eq!(
+        recorded_listing(&fixture, &ignore).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn control_item1_tracked_file_is_the_listing() {
+    let fixture = checkout_with_listed_dir();
+    std::fs::write(fixture.0.join("d/a"), b"tracked").unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/a"]);
+    let expected = listing_id(tracked_names(&fixture.0, "d"));
+    let ignore = Ignore::new(&[], None, &[]);
+    assert_eq!(
+        recorded_listing(&fixture, &ignore).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn review_item1_ignored_name_is_not_part_of_a_listed_directory() {
+    let fixture = checkout_with_listed_dir();
+    std::fs::write(fixture.0.join("d/keep"), b"keep").unwrap();
+    std::fs::write(fixture.0.join("d/build.log"), b"log").unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/keep", "d/build.log"]);
+    let mut names = tracked_names(&fixture.0, "d");
+    names.retain(|name| !name.ends_with(&b".log"[..]));
+    let expected = listing_id(names);
+    let ignore = Ignore::new(&["*.log".to_owned()], None, &[]);
+    assert_eq!(
+        recorded_listing(&fixture, &ignore).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn control_item1_subdirectory_with_a_tracked_path_is_a_name() {
+    let fixture = checkout_with_listed_dir();
+    std::fs::create_dir_all(fixture.0.join("d/sub")).unwrap();
+    std::fs::write(fixture.0.join("d/sub/x"), b"x").unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/sub/x"]);
+    let expected = listing_id(tracked_names(&fixture.0, "d"));
+    let ignore = Ignore::new(&[], None, &[]);
+    assert_eq!(
+        recorded_listing(&fixture, &ignore).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn review_item1_untracked_subdirectory_is_not_a_name() {
+    let fixture = checkout_with_listed_dir();
+    std::fs::create_dir_all(fixture.0.join("d/sub")).unwrap();
+    std::fs::write(fixture.0.join("d/sub/x"), b"x").unwrap();
+    std::fs::create_dir_all(fixture.0.join("d/other")).unwrap();
+    std::fs::write(fixture.0.join("d/other/y"), b"y").unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/sub/x"]);
+    let expected = listing_id(tracked_names(&fixture.0, "d"));
+    let ignore = Ignore::new(&[], None, &[]);
+    assert_eq!(
+        recorded_listing(&fixture, &ignore).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn control_item1_staged_name_counts_without_a_commit() {
+    // No commit exists, so only the index can name this file.
+    let fixture = checkout_with_listed_dir();
+    std::fs::write(fixture.0.join("d/new"), b"staged").unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/new"]);
+    let expected = listing_id(tracked_names(&fixture.0, "d"));
+    let ignore = Ignore::new(&[], None, &[]);
+    assert_eq!(
+        recorded_listing(&fixture, &ignore).as_deref(),
+        Some(expected.as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn control_item1_listing_outside_a_repository_keeps_every_name() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.0.join("d")).unwrap();
+    std::fs::write(fixture.0.join("d/a"), b"a").unwrap();
+    std::fs::write(fixture.0.join("d/b"), b"b").unwrap();
+    let expected = listing_id(vec![b"a".to_vec(), b"b".to_vec()]);
+    let ignore = Ignore::new(&[], None, &[]);
+    assert_eq!(
+        recorded_listing(&fixture, &ignore).as_deref(),
+        Some(expected.as_str())
+    );
+}

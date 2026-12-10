@@ -2653,6 +2653,17 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
     #[test]
+    fn listing_that_names_an_untracked_file_is_refused() {
+        let mut f = Fixture::new();
+        fs::write(f.root.join("dir/untracked"), b"not in git").unwrap();
+        // The identity a recorder gives the listed directory when it counts every name on disk.
+        let mut names = vec![b"a".to_vec(), b"untracked".to_vec()];
+        let id = format!("dl:{}", crate::input::list_hash_of_names(&mut names));
+        f.install(vec![proof(vec![input("dir", &id)])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
     fn newest_failure_is_reported() {
         let mut f = Fixture::new();
         f.install(vec![proof(vec![input("dir/a", &file_id(b"old"))])]);
