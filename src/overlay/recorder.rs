@@ -15,6 +15,8 @@ pub(crate) struct Recorder {
     path_dirs: Vec<PathBuf>,
     ignore: Option<Ignore>,
     prior_bytes: Mutex<u64>,
+    /// Folders the run renamed away from, in the order they moved.
+    renamed: Mutex<Vec<PathBuf>>,
 }
 
 /// Whether a prior identity names an empty regular file, executable or not.
@@ -60,6 +62,7 @@ impl Recorder {
             path_dirs,
             ignore: None,
             prior_bytes: Mutex::new(0),
+            renamed: Mutex::new(Vec::new()),
         }
     }
 
@@ -126,45 +129,48 @@ impl Recorder {
         trace.reads_full_environment |= reads_environment;
     }
 
-    /// Binds the prior of a name the command read through a descriptor after none of the inode's names was
-    /// one it had before the run: an NFS client renamed the open file aside, a folder above the name moved, or
-    /// the name was replaced or removed. A prior captured when the run changed the name binds as it was. Failing
-    /// that, `capture` takes the prior from the descriptor the command read through, and a name the run wrote has
-    /// no prior this read can bind. Every refusal names the path.
-    pub(crate) fn bind_displaced(
-        &self,
-        path: &Path,
-        capture: impl FnOnce() -> Result<String, String>,
-    ) -> bool {
-        let Some(key) = self.proof_key(path) else {
-            return true;
-        };
-        let known = self.trace.lock().unwrap().priors.contains_key(&key);
-        if !known {
-            if self.trace.lock().unwrap().written.contains(path) {
-                self.veto(format!(
-                    "a command read {} after the run had written it, so the bytes it had before are unknown",
-                    path.display()
-                ));
-                return false;
-            }
-            match capture() {
-                Ok(prior) => {
-                    self.trace.lock().unwrap().priors.insert(key.clone(), prior);
-                }
-                Err(reason) => {
-                    self.veto(format!("{reason}: {}", path.display()));
-                    return false;
-                }
-            }
+    /// The prior stored for a name the run tracks, if the run captured one when it changed the name.
+    pub(crate) fn stored_prior(&self, path: &Path) -> Option<String> {
+        let key = self.proof_key(path)?;
+        self.trace.lock().unwrap().priors.get(&key).cloned()
+    }
+
+    /// Whether the run tracks this name. An ignored or git name binds nothing.
+    pub(crate) fn tracks(&self, path: &Path) -> bool {
+        self.proof_key(path).is_some()
+    }
+
+    /// Whether a folder the run renamed away from sits above this name.
+    pub(crate) fn under_renamed(&self, path: &Path) -> bool {
+        self.renamed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|from| path.starts_with(from))
+    }
+
+    /// Records a folder the run renamed away from, so the names under it are not taken as unmoved.
+    fn note_renamed(&self, from: &Path) {
+        let mut renamed = self.renamed.lock().unwrap();
+        if !renamed.iter().any(|known| known == from) {
+            renamed.push(from.to_path_buf());
         }
+    }
+
+    /// Binds the prior of an original name whose inode the command read after the name moved, as a read before the
+    /// change would have. The prior replaces any stored for the name: a prior captured under a folder the run moved
+    /// describes the state after the move, not the state before the run.
+    pub(crate) fn bind_original(&self, path: &Path, prior: String) {
+        let Some(key) = self.proof_key(path) else {
+            return;
+        };
         let mut trace = self.trace.lock().unwrap();
         trace.keys.insert(path.to_path_buf(), key.clone());
+        trace.priors.insert(key.clone(), prior);
         let touch = trace.touched.entry(path.to_path_buf()).or_default();
         touch.read = true;
         touch.content = true;
         trace.bound_priors.insert(key);
-        true
     }
 
     /// The overlay read this link with readlink, which does not follow it.
@@ -300,6 +306,7 @@ impl Recorder {
     }
 
     pub(crate) fn directory_rename(&self, from: &Path, to: &Path) {
+        self.note_renamed(from);
         let from_key = self.proof_key(from);
         let to_key = self.proof_key(to);
         if from_key.is_none() && to_key.is_none() {
