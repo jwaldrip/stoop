@@ -605,7 +605,8 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         while !path.exists() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+        eprintln!("stoop: test fault exiting namespace init after spawn");
+        unsafe { libc::_exit(99) };
     }
     writeln!(control, "started")?;
     let status = child.wait()?;

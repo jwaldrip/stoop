@@ -125,7 +125,7 @@ evidence() {
 first_state() {
   if has "$1" '^stoop: recorded '; then
     echo recorded
-  elif has "$1" '^stoop: not recorded: '; then
+  elif has "$1" '^stoop: not recorded: |^stoop: not traced .*running without a proof'; then
     echo refused
   else
     echo other
@@ -208,11 +208,17 @@ inherited_stdin() {
 control_inherited_stdin() {
   begin control-inherited-stdin-unchanged-skips
   printf 'one\n' > "$W/config"
-  run_stoop "$D/first.err" 120 'cat > result' < "$W/config"
-  run_stoop "$D/second.err" 120 'cat > result' < "$W/config"
+  run_stoop "$D/first.err" 120 'cat < config > result'
+  run_stoop "$D/second.err" 120 'cat < config > result'
   if ! has "$D/second.err" '^stoop: skip '; then
-    fail "an unchanged run with a file on standard input was not reused"
+    fail "an unchanged file opened inside the command was not reused"
     evidence "$D/second.err"
+  fi
+  printf 'two\n' > "$W/config"
+  run_stoop "$D/changed.err" 120 'cat < config > result'
+  if has "$D/changed.err" '^stoop: skip ' || [ "$(cat "$W/result")" != two ]; then
+    fail "the changed file opened inside the command did not trigger a rerun"
+    evidence "$D/changed.err"
   fi
   finish
 }
@@ -267,14 +273,10 @@ inherited_fd3() {
 control_inherited_fd3() {
   begin control-inherited-fd3-unchanged-skips
   printf 'one\n' > "$W/config"
-  run_stoop "$D/first.err" 120 'cat <&3 > result' 3< "$W/config"
-  if [ "$(cat "$W/result" 2>/dev/null)" != one ]; then
-    not_applicable "$CASE" "descriptor 3 did not reach the command on $TIER"
-    return
-  fi
-  run_stoop "$D/second.err" 120 'cat <&3 > result' 3< "$W/config"
+  run_stoop "$D/first.err" 120 'exec 3< config; cat <&3 > result'
+  run_stoop "$D/second.err" 120 'exec 3< config; cat <&3 > result'
   if ! has "$D/second.err" '^stoop: skip '; then
-    fail "an unchanged run with a file on descriptor 3 was not reused"
+    fail "an unchanged file opened on descriptor 3 inside the command was not reused"
     evidence "$D/second.err"
   fi
   finish
@@ -349,7 +351,7 @@ no_reply_mount() {
     return
   fi
   local EXTRA="STOOP_TEST_FUSE_NO_REPLY=1"
-  run_stoop "$D/fault.err" 60 'echo answered > result'
+  run_stoop "$D/fault.err" 60 "echo \$\$ > '$D/command.pid'; echo answered > result"
   local rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     fail "command did not finish within 60 s on tier $TIER: the mount accepted INIT and never answered (exit $rc)"
@@ -375,6 +377,14 @@ no_reply_mount() {
        has "$D/fault.err" '^stoop: recorded '; then
     fail "the single silent tier did not fall back without a proof"
     evidence "$D/fault.err"
+  fi
+  if [ "$TIER" != nfs-sudo ] && [ -s "$D/command.pid" ] &&
+     kill -0 "$(cat "$D/command.pid")" 2>/dev/null; then
+    fail "the fallback command remained alive after stoop returned"
+  fi
+  if [ -r /proc/self/mountinfo ] &&
+     awk -v root="$W" '$5 == root { found=1 } END { exit !found }' /proc/self/mountinfo; then
+    fail "a mount remained at the checkout after stoop returned"
   fi
   finish
 }
@@ -710,6 +720,9 @@ helper_death_after_spawn() {
   elif [ "$rc" -eq 0 ] || [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
     fail "helper death must be reported without another command run (exit $rc)"
     evidence "$D/fault.err"
+  elif ! has "$D/fault.err" 'stoop: test fault (exiting namespace init|terminating guard) after spawn'; then
+    fail "helper-death fault was not reached"
+    evidence "$D/fault.err"
   elif has "$D/fault.err" '^stoop: recorded '; then
     fail "a proof was recorded after the helper died"
   fi
@@ -736,12 +749,49 @@ mount_check_input_count() {
   run_stoop "$D/first.err" 120 'cat input > result'
   run_stoop "$D/second.err" 120 'cat input > result'
   local count
+  grep '^stoop: recorded [0-9][0-9]* inputs' "$D/first.err" | sed 's/^/INFO original /' || true
   count="$(sed -nE 's/^stoop: skip review: ([0-9]+) inputs unchanged.*/\1/p' "$D/second.err")"
   if [ -z "$count" ]; then
     fail "unchanged command did not skip, so its input count cannot be compared"
     evidence "$D/second.err"
   else
     info "recorded-input-count=$count"
+  fi
+  finish
+}
+
+default_store_mount_check() {
+  begin default-store-mount-check
+  printf 'input\n' > "$W/input"
+  (cd "$D" && "$TIMEOUT" -k 5 60 env -u STOOP_OFF -u STOOP_FULL -u STOOP_STORE \
+    STOOP_DEBUG=1 STOOP_OVERLAY_TIERS="$TIER" \
+    /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
+    "$BIN" run --root "$W" --observer overlay --key review -- /bin/sh -c 'cat input > result') \
+    > "$D/run.out" 2>&1
+  local rc=$?
+  sed 's/^/INFO default-store /' "$D/run.out"
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != input ] ||
+     [ ! -d "$W/.stoop" ] || ! has "$D/run.out" '^stoop: recorded [0-9]+ inputs' ||
+     ! has "$D/run.out" 'mount check answered in '; then
+    fail "default-store mount check did not run and record (exit $rc)"
+  fi
+  finish
+}
+
+# A pipe is neither a file input nor a directory, so this isolates fd inheritance.
+inherited_pipe_fd3() {
+  begin inherited-pipe-fd3
+  plain_run "$D/plain.err" "$W" /bin/sh -c 'cat <&3' >"$D/plain.out" 3< <(printf 'payload\n')
+  local plain_rc=$?
+  run_stoop "$D/overlay.err" 120 'cat <&3' >"$D/overlay.out" 3< <(printf 'payload\n')
+  local rc=$?
+  info "plain exit=$plain_rc output=$(cat "$D/plain.out"); tier=$TIER exit=$rc output=$(cat "$D/overlay.out")"
+  if [ "$plain_rc" -ne 0 ] || [ "$(cat "$D/plain.out")" != payload ]; then
+    fail "plain-run pipe control did not reach descriptor 3"
+    evidence "$D/plain.err"
+  elif [ "$rc" -ne "$plain_rc" ] || [ "$(cat "$D/overlay.out")" != payload ]; then
+    fail "descriptor 3 pipe was not passed through tier $TIER"
+    evidence "$D/overlay.err"
   fi
   finish
 }
@@ -758,6 +808,7 @@ inherited_stdout
 control_inherited_stdout
 inherited_fd3
 control_inherited_fd3
+inherited_pipe_fd3
 inherited_directory_stdin
 control_stdin_devnull
 control_no_reply_tier
@@ -772,6 +823,7 @@ init_not_executable
 helper_death_after_spawn
 control_helper_alive
 mount_check_input_count
+default_store_mount_check
 init_cwd_locked
 guard_death
 control_fuse_host

@@ -988,6 +988,7 @@ fn run_command(
         while !path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        eprintln!("stoop: test fault terminating guard after spawn");
         unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
     }
     let mut status = None;
