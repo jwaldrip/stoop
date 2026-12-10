@@ -124,11 +124,12 @@ fn a_missing_command_still_exits_127_with_the_same_output() {
 #[test]
 fn shell_steps_in_different_working_directories_do_not_share_proofs() {
     let w = Ws::new("shell-cwd");
-    fs::create_dir(w.root.join(".git")).unwrap();
+    git(&w.root, &["init", "-q"]);
     w.write("a/input", "same");
     w.write("b/input", "same");
     let script = w.root.join("script.sh");
     fs::write(&script, "cat input >/dev/null\n").unwrap();
+    git(&w.root, &["add", "--", "a/input", "b/input", "script.sh"]);
     let run = |directory: &str| {
         let output = support::stoop()
             .args(["sh", script.to_str().unwrap()])
@@ -1091,11 +1092,30 @@ fn reading_git_state_is_recorded_and_skips_after_a_new_commit() {
 #[test]
 fn ignoring_git_makes_it_skippable() {
     let w = Ws::new("gitignore");
-    w.write(".git/HEAD", "ref: refs/heads/main");
+    git(&w.root, &["init", "-q"]);
+    git(&w.root, &["add", "--", "in.txt"]);
     w.write(".stoopignore", ".git\n");
     let script = "cat .git/HEAD in.txt > /dev/null";
     w.sh(script);
     assert!(skipped(&w.sh(script).1));
+}
+
+#[test]
+fn unreadable_git_index_runs_without_recording() {
+    let w = Ws::new("unreadable-index");
+    fs::create_dir(w.root.join(".git")).unwrap();
+    let (code, stderr) = w.sh("cat in.txt >/dev/null; printf ran > marker");
+    assert_eq!(code, 0, "{stderr}");
+    assert_eq!(fs::read_to_string(w.root.join("marker")).unwrap(), "ran");
+    assert!(
+        stderr.contains("not recorded: cannot list the Git index"),
+        "{stderr}"
+    );
+    let store = w.root.with_file_name(format!(
+        "{}-store",
+        w.root.file_name().unwrap().to_string_lossy()
+    ));
+    assert!(!store.join("proofs/t.json").exists(), "{stderr}");
 }
 
 /// Run with FOO set to `v` and extra args before `--`.

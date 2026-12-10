@@ -34,7 +34,7 @@ impl Workspace {
 
     fn repo(&self, path: &str) -> PathBuf {
         let dir = self.dir(path);
-        fs::create_dir(dir.join(".git")).unwrap();
+        support::git(&dir, &["init", "-q"]);
         dir
     }
 }
@@ -448,6 +448,10 @@ mod traced {
             fs::write(root.join("data.txt"), "root").unwrap();
             fs::write(a.join("data.txt"), "a").unwrap();
             fs::write(b.join("data.txt"), "b").unwrap();
+            support::git(
+                &root,
+                &["add", "--", "data.txt", "a/data.txt", "b/data.txt"],
+            );
             let (first, second) = if reverse { (&b, &a) } else { (&a, &b) };
             let one = run(first, None);
             let two = run(second, None);
@@ -473,6 +477,7 @@ mod traced {
         let root = w.repo("repo");
         let sub = w.dir("repo/sub");
         fs::write(sub.join("data.txt"), "same").unwrap();
+        support::git(&root, &["add", "--", "sub/data.txt"]);
         let first = run(&sub, None);
         recorded(&first);
         let proof = fs::read_to_string(
@@ -506,6 +511,7 @@ mod traced {
         let b = w.repo("b");
         for dir in [&a, &b] {
             fs::write(dir.join("data.txt"), "same").unwrap();
+            support::git(dir, &["add", "--", "data.txt"]);
         }
         let first = run(&a, Some(&store));
         let second = run(&b, Some(&store));
@@ -535,6 +541,8 @@ mod traced {
         for dir in [&a, &b, &c] {
             fs::write(dir.join("data.txt"), "same").unwrap();
         }
+        support::git(&root, &["add", "--", "a/data.txt", "b/data.txt"]);
+        support::git(&other, &["add", "--", "a/data.txt"]);
         let run = |cwd: &Path| {
             stoop(
                 cwd,

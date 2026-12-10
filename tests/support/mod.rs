@@ -38,6 +38,19 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     isolate(&mut command);
     command
 }
+pub fn git(root: &std::path::Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 pub fn stoop() -> Command {
     let mut result = command(env!("CARGO_BIN_EXE_stoop"));

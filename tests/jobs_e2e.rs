@@ -2290,9 +2290,11 @@ fn a_write_to_a_git_attribute_file_drops_blob_ids() {
         assert!(result.status.success());
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(stderr.contains("stoop: recorded"), "{stderr}");
-        let proof_file = store
-            .join("proofs")
-            .join(format!("{}.json", shell_key(script, None)));
+        let records = w.records();
+        let key = records[0]["records"][0]["steps"][0]["key"]
+            .as_str()
+            .unwrap();
+        let proof_file = store.join("proofs").join(format!("{key}.json"));
         let file: Value = serde_json::from_slice(&fs::read(proof_file).unwrap()).unwrap();
         let inputs = file["proofs"][0]["inputs"].as_array().unwrap();
         let input = inputs.iter().find(|item| item["path"] == "in.txt").unwrap();

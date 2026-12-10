@@ -18,8 +18,10 @@ impl Ws {
         let root =
             std::env::temp_dir().join(format!("stoop-volatile-e2e-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("repo/.git")).unwrap();
+        fs::create_dir_all(root.join("repo")).unwrap();
+        support::git(&root.join("repo"), &["init", "-q"]);
         fs::write(root.join("repo/in.txt"), "one").unwrap();
+        support::git(&root.join("repo"), &["add", "--", "in.txt"]);
         Ws { root }
     }
 
