@@ -40,6 +40,18 @@ struct ExtendedLimits {
     peak_job_memory: usize,
 }
 
+#[repr(C)]
+struct BasicAccounting {
+    total_user: i64,
+    total_kernel: i64,
+    period_user: i64,
+    period_kernel: i64,
+    page_faults: u32,
+    total_processes: u32,
+    active_processes: u32,
+    terminated_processes: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> *mut c_void;
@@ -50,6 +62,14 @@ extern "system" {
         length: u32,
     ) -> i32;
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    fn QueryInformationJobObject(
+        job: *mut c_void,
+        class: i32,
+        info: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+    fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 #[link(name = "ntdll")]
@@ -86,13 +106,57 @@ impl Job {
         }
         Ok(job)
     }
+
+    fn active_processes(&self) -> io::Result<u32> {
+        let mut accounting: BasicAccounting = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.0,
+                1,
+                (&mut accounting as *mut BasicAccounting).cast(),
+                size_of::<BasicAccounting>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(accounting.active_processes)
+        }
+    }
+
+    fn stop_descendants(&self) -> io::Result<()> {
+        if self.active_processes()? == 0 {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        if unsafe { TerminateJobObject(self.0, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        while self.active_processes()? != 0 {
+            if started.elapsed() >= Duration::from_secs(5) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the command's own processes did not stop in time",
+                ));
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            eprintln!(
+                "stoop: windows overlay: job processes stopped in {} ms",
+                started.elapsed().as_millis()
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Start suspended so no descendant can escape the job before assignment.
 pub(super) fn run(
     command: &mut Command,
     guard: &mut Child,
-) -> Result<ExitStatus, (io::Error, bool)> {
+) -> Result<(ExitStatus, Option<io::Error>), (io::Error, bool)> {
     let job = Job::new().map_err(|error| (error, false))?;
     command.creation_flags(0x0000_0004);
     let mut child = command.spawn().map_err(|error| (error, false))?;
@@ -112,7 +176,7 @@ pub(super) fn run(
     }
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
+            Ok(Some(status)) => return Ok((status, job.stop_descendants().err())),
             Ok(None) => {}
             Err(error) => return Err((error, true)),
         }

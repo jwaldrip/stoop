@@ -350,6 +350,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
         unreachable!("at least one SMB name is attempted")
     })();
     let mut child_started = false;
+    let mut process_refusal = None;
     let result = match setup {
         Err(e) => Err(e),
         Ok(()) => {
@@ -372,8 +373,15 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
                 }
             }
             match process::run(&mut command, &mut guard) {
-                Ok(status) => {
+                Ok((status, cleanup_error)) => {
                     child_started = true;
+                    process_refusal = cleanup_error.map(|error| {
+                        if error.kind() == io::ErrorKind::TimedOut {
+                            "the command's own processes did not stop in time".to_owned()
+                        } else {
+                            format!("cannot determine whether the command's own processes stopped: {error}")
+                        }
+                    });
                     Ok(status)
                 }
                 Err((e, started)) => {
@@ -383,7 +391,7 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             }
         }
     };
-    let mut refusal = None;
+    let mut refusal = process_refusal;
     if child_started && result.is_ok() {
         for (drive, remote) in drives.iter().zip(&mapped_remotes).rev() {
             let clean = mapping::disconnect_clean(OsStr::new(drive), OsStr::new(remote));
