@@ -84,7 +84,7 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dt id="opt-key">--key NAME</dt>
   <dd>Name the proof yourself. The default is the program name plus a hash of the arguments and the working directory, like <code>cargo-46fcb2881638d3cc</code>. A named proof must still match the working directory and repository identity.</dd>
   <dt id="opt-observer">--observer auto|overlay|ptrace|dtrace</dt>
-  <dd>Since 0.8.0, explicitly select the overlay observer or an available platform tracer. The default, <code>auto</code>, keeps the platform tracer selection. The overlay observes reads through the checkout, not external paths or network traffic.</dd>
+  <dd>Since 0.8.0, explicitly select the overlay observer or an available platform tracer. The default, <code>auto</code>, keeps the platform tracer selection. The overlay observes the checkout and, when enabled, the runtime-hook home. Changes to untracked file contents can be missed; external paths and network traffic are not tracked.</dd>
   <dt id="opt-root">--root DIR</dt>
   <dd>The repository root. Defaults to the nearest directory containing a <code>.git</code> directory or file; a nested repository uses the inner root. Without <code>.git</code>, the working directory is the root. Paths inside the root are stored relative to it, and only reads inside it can be recorded as absent.</dd>
   <dt id="opt-store">--store DIR</dt>

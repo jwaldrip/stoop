@@ -44,7 +44,7 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 ## How it works
 
 1. Watch: By default, the command runs under a system-call tracer (ptrace and seccomp on Linux, opt-in DTrace on macOS). With `--observer overlay`, it runs through an overlay filesystem that records reads through its observed roots.
-   The observed view is the checkout. Reads outside it, network traffic, time, and randomness are not tracked.
+   The observed view includes the checkout and, when runtime hooks are enabled, their install home. In a Git checkout, changes to untracked file contents can be missed. Other tool directories, network traffic, time, and randomness are not tracked. A command that renames a folder and then reads a file from it can produce a stale skip ([issue #330](https://github.com/jwaldrip/stoop/issues/330)).
 2. Record: When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
 3. Compare: Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
 4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network makes the command run without recording a proof under the syscall tracer. The overlay does not track network use.
