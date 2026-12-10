@@ -127,12 +127,17 @@ try {
         New-Fixture 's4'
         $path = Join-Path $script:work 'target'
         [IO.File]::WriteAllText($path, "unchanged bytes`n")
+        $other = Join-Path $script:work 'other'
+        New-Item -ItemType Directory -Path $other -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $other 'file'), "unread`n")
         [IO.File]::SetLastWriteTimeUtc($path, [datetime]::SpecifyKind([datetime]'2020-01-01', [DateTimeKind]::Utc))
         $size = ([IO.FileInfo]::new($path)).Length
         $cmd = 'if ([IO.File]::Exists("target")) { [IO.File]::GetLastWriteTimeUtc("target").Year } else { "MISSING" }; "COMMAND_EXECUTED"'
         $first = Invoke-Step 's4-first' 'recorded' $cmd
         if ($first.Out -notmatch '(?m)^2020\r?$') { throw 'initial metadata was not observed' }
         $null = Invoke-Step 's4-unchanged' 'skip' $cmd
+        [IO.File]::WriteAllText((Join-Path $other 'file'), "different unread content`n")
+        $null = Invoke-Step 's4-unread' 'skip' $cmd
         [IO.File]::SetLastWriteTimeUtc($path, [datetime]::SpecifyKind([datetime]'2021-01-01', [DateTimeKind]::Utc))
         $null = Invoke-Step 's4-mtime' 'skip' $cmd
         [IO.File]::WriteAllText($path, "different bytes`n")
@@ -148,6 +153,9 @@ try {
         $dir = Join-Path $script:work 'files'
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
         [IO.File]::WriteAllText((Join-Path $dir 'alpha'), "first`n")
+        $other = Join-Path $script:work 'other'
+        New-Item -ItemType Directory -Path $other -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $other 'file'), "unread`n")
         & git -C $script:work add -- files/alpha
         if ($LASTEXITCODE -ne 0) { throw 'could not stage alpha' }
         $cmd = '[IO.Directory]::GetFileSystemEntries("files") | ForEach-Object { [IO.Path]::GetFileName($_) }; "COMMAND_EXECUTED"'
@@ -155,7 +163,10 @@ try {
         if ($first.Out -notmatch '(?m)^alpha\r?$') { throw 'alpha missing from listing' }
         $null = Invoke-Step 's5-unchanged' 'skip' $cmd
         [IO.File]::WriteAllText((Join-Path $dir 'alpha'), "different unread content`n")
-        $null = Invoke-Step 's5-content' 'skip' $cmd
+        $null = Invoke-Step 's5-content-attributes' 'recorded' $cmd
+        [IO.File]::WriteAllText((Join-Path $other 'file'), "different unread content`n")
+        $null = Invoke-Step 's5-unenumerated' 'skip' $cmd
+        Write-Host 'PASS S5 attributes: enumerated content reran; unenumerated content skipped'
         [IO.File]::WriteAllText((Join-Path $dir 'beta'), "new`n")
         & git -C $script:work add -- files/beta
         if ($LASTEXITCODE -ne 0) { throw 'could not stage beta' }

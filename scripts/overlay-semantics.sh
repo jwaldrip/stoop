@@ -122,6 +122,7 @@ case_s3() {
 case_s4() {
   prepare s4 || return 1
   printf 'unchanged bytes\n' >"$W/target" || return 1
+  mkdir -p "$W/other" && printf 'unread\n' >"$W/other/file" || return 1
   printf '.PHONY: all\nall:\n\t@ls -l target || [ ! -e target ]\n\t@echo COMMAND_EXECUTED\n' >"$W/Makefile" || return 1
   touch -t 202001010000 "$W/target" || return 1
   local cmd='make -f Makefile all' size
@@ -129,6 +130,8 @@ case_s4() {
   run_step s4-first recorded "$cmd" || return 1
   grep -qF 2020 "$T/s4-first.stdout" || return 1
   run_step s4-unchanged skip "$cmd" || return 1
+  printf 'different unread content\n' >"$W/other/file" || return 1
+  run_step s4-unread skip "$cmd" || return 1
   touch -t 202101010000 "$W/target" || return 1
   run_step s4-mtime skip "$cmd" || return 1
   printf 'different bytes\n' >"$W/target" || return 1
@@ -145,7 +148,7 @@ case_s5() {
   prepare s5 || return 1
   mkdir -p "$W/files" && printf 'first\n' >"$W/files/alpha" || return 1
   git -C "$W" add -- files/alpha || return 1
-  local cmd='ls -1 files; echo COMMAND_EXECUTED'
+  local cmd='perl -e '\''opendir(my $d, "files") or die $!; for (sort readdir($d)) { next if $_ eq "." or $_ eq ".."; print "$_\n"; } print "COMMAND_EXECUTED\n";'\'''
   run_step s5-first recorded "$cmd" || return 1
   grep -qxF alpha "$T/s5-first.stdout" || return 1
   run_step s5-unchanged skip "$cmd" || return 1
