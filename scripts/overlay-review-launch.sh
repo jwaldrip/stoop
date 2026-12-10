@@ -140,8 +140,10 @@ first_state() {
 # exec stoop, which is then the only process there.
 run_stoop() {
   local err="$1" limit="$2" script="$3"
+  local debug="STOOP_DEBUG=1"
+  [ "${NO_DEBUG:-0}" = 1 ] && debug="-u STOOP_DEBUG"
   # shellcheck disable=SC2086
-  (cd "$D" && "$TIMEOUT" -k 5 "$limit" env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
+  (cd "$D" && "$TIMEOUT" -k 5 "$limit" env -u STOOP_OFF -u STOOP_FULL $debug \
     STOOP_OVERLAY_TIERS="$TIERS" $EXTRA /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
     "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$err"
 }
@@ -689,9 +691,9 @@ descendant_outlives_macos() {
   fi
   local script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
   run_stoop "$D/first.err" 120 "$script"
-  if [ "$(first_state "$D/first.err")" = other ]; then
-    not_applicable "$CASE" "first run neither recorded nor refused: $(tail -n 1 "$D/first.err" | cut -c1-120)"
-    return
+  if ! has "$D/first.err" '^stoop: not recorded: a process started by the command is still running'; then
+    fail "a live command-group descendant did not produce its refusal"
+    evidence "$D/first.err"
   fi
   run_stoop "$D/second.err" 120 "$script"
   if has "$D/second.err" '^stoop: skip '; then
@@ -704,7 +706,12 @@ descendant_outlives_macos() {
 # A detached process leaves the command's group but still holds an overlay file.
 # The kernel's ordinary unmount must report it busy before forced teardown.
 detached_open_file_macos() {
-  begin detached-open-file-refused
+  local NO_DEBUG="${1:-0}"
+  if [ "$NO_DEBUG" = 1 ]; then
+    begin detached-open-file-refused-without-debug
+  else
+    begin detached-open-file-refused
+  fi
   if [ "$TIER" != macos ]; then
     not_applicable "$CASE" "macOS only"
     return
@@ -725,12 +732,20 @@ PERL
   local script="perl '$D/hold.pl' '$W/config' '$D/ready' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .1; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result"
   run_stoop "$D/run.err" 45 "$script"
   local rc=$?
-  grep -E '^stoop: (privileged )?busy holder:' "$D/run.err" | sed 's/^/INFO detached /' || true
+  grep '^stoop: busy holder:' "$D/run.err" | sed 's/^/INFO detached /' || true
   if [ -s "$D/ready" ]; then kill "$(cat "$D/ready")" 2>/dev/null || true; fi
   if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != first ] ||
-     ! has "$D/run.err" '^stoop: not recorded: a process started by the command is still running'; then
+     ! has "$D/run.err" '^stoop: not recorded: the checkout is still in use after the command ended'; then
     fail "a detached process holding an overlay file did not refuse the proof (exit $rc)"
     evidence "$D/run.err"
+  fi
+  if [ "$NO_DEBUG" = 1 ]; then
+    if ! awk '/^stoop: not recorded: the checkout is still in use after the command ended$/ { getline; if ($0 == "stoop: set STOOP_DEBUG=1 to list the processes holding it") found=1 } END { exit !found }' "$D/run.err"; then
+      fail "the no-debug holder hint was missing or not on the next line"
+      evidence "$D/run.err"
+    fi
+  elif has "$D/run.err" '^stoop: set STOOP_DEBUG=1 to list the processes holding it$'; then
+    fail "the no-debug hint was printed with STOOP_DEBUG set"
   fi
   finish
 }
@@ -979,7 +994,7 @@ macos_clean_unmount_samples() {
     elif has "$D/first-$i.err" '^stoop: not recorded: '; then
       refused=$((refused + 1))
       info "sample=$i state=refused"
-      grep -E '^stoop: (privileged )?busy holder:' "$D/first-$i.err" | sed "s/^/INFO sample=$i /" || true
+      grep '^stoop: busy holder:' "$D/first-$i.err" | sed "s/^/INFO sample=$i /" || true
       evidence "$D/first-$i.err"
     else
       other=$((other + 1))
@@ -1015,7 +1030,7 @@ macos_long_unmount_samples() {
     elif has "$D/first-$i.err" '^stoop: not recorded: '; then
       refused=$((refused + 1))
       info "sample=$i state=refused"
-      grep -E '^stoop: (privileged )?busy holder:' "$D/first-$i.err" | sed "s/^/INFO long-sample=$i /" || true
+      grep '^stoop: busy holder:' "$D/first-$i.err" | sed "s/^/INFO long-sample=$i /" || true
       evidence "$D/first-$i.err"
     else
       other=$((other + 1))
@@ -1129,6 +1144,7 @@ control_fuse_host
 descendant_outlives_linux
 descendant_outlives_macos
 detached_open_file_macos
+detached_open_file_macos 1
 control_descendant_free
 
 echo "overall: $([ "$failed" -eq 0 ] && echo PASS || echo FAIL) tier=$TIER"

@@ -678,35 +678,9 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                             }
                             Err(error) => eprintln!("stoop: busy holder: cannot run lsof: {error}"),
                         }
-                        if std::env::var_os("GITHUB_ACTIONS").is_some() {
-                            match Command::new("/usr/bin/sudo")
-                                .args(["-n", "/usr/sbin/lsof", "-n", "-P"])
-                                .current_dir("/")
-                                .arg(root)
-                                .output()
-                            {
-                                Ok(output) => {
-                                    for line in String::from_utf8_lossy(&output.stdout).lines() {
-                                        eprintln!("stoop: privileged busy holder: {line}");
-                                    }
-                                    for line in String::from_utf8_lossy(&output.stderr).lines() {
-                                        eprintln!("stoop: privileged busy holder: {line}");
-                                    }
-                                    eprintln!(
-                                        "stoop: privileged busy holder: lsof exit {}",
-                                        output.status
-                                    );
-                                }
-                                Err(error) => {
-                                    eprintln!(
-                                        "stoop: privileged busy holder: cannot run lsof: {error}"
-                                    );
-                                }
-                            }
-                        }
                     }
                     failure.get_or_insert_with(|| {
-                        format!("{NOT_RECORDED}a process started by the command is still running")
+                        format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY)
                     });
                 }
                 Err(error) => {

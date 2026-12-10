@@ -6556,10 +6556,16 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
         Err(why) => {
             if !o.quiet {
+                let reason = why.to_string();
                 eprintln!(
                     "stoop: not recorded: {}",
-                    crate::shim::events::refusal_for_display(&why.to_string(), redact_paths())
+                    crate::shim::events::refusal_for_display(&reason, redact_paths())
                 );
+                if reason == crate::overlay::launch::CHECKOUT_BUSY
+                    && std::env::var_os("STOOP_DEBUG").is_none()
+                {
+                    eprintln!("stoop: set STOOP_DEBUG=1 to list the processes holding it");
+                }
             }
         }
     }

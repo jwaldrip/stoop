@@ -130,6 +130,7 @@ pub(crate) fn mount_check_result(check: MountCheck) -> io::Result<Duration> {
 /// The prefix of a reason that refuses the proof while the command keeps its status. The
 /// launcher uses it for a refusal it chose, such as a process that outlived the command.
 pub(crate) const NOT_RECORDED: &str = "not recorded: ";
+pub(crate) const CHECKOUT_BUSY: &str = "the checkout is still in use after the command ended";
 
 /// File descriptors the command would inherit from this process.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
