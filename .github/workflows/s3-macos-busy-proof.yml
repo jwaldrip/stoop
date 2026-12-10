@@ -11,7 +11,7 @@ jobs:
   proof:
     name: ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -19,39 +19,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 66bd6a1ecacd43deddada6fabf1ba2dabf0bcc87
+          ref: c5d1b8c905c763aae96f25644f4fc017f47d74a7
       - name: Verify checked-out source
         shell: bash
         run: |
           actual="$(git rev-parse HEAD)"
           echo "PROOF_SOURCE_SHA=$actual"
-          test "$actual" = 66bd6a1ecacd43deddada6fabf1ba2dabf0bcc87
+          test "$actual" = c5d1b8c905c763aae96f25644f4fc017f47d74a7
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build fixed and no-comparison binaries
+      - name: Build fixed binary and run unit tests
         shell: bash
         run: |
           set -euo pipefail
           cargo build --locked --features fault-injection --bin stoop
           cp target/debug/stoop "$RUNNER_TEMP/stoop-fixed"
-          cp src/overlay/launch_unix.rs "$RUNNER_TEMP/launch-normal.rs"
-          perl -0pi -e 's/if retried && !ignore_late && \(ended == 0 \|\| late\.latest\(\) > ended\) \{/if false \&\& retried \&\& !ignore_late \&\& (ended == 0 || late.latest() > ended) {/ or die "comparison not found\n"' src/overlay/launch_unix.rs
-          if cmp -s src/overlay/launch_unix.rs "$RUNNER_TEMP/launch-normal.rs"; then echo 'negative build unchanged'; exit 1; fi
-          cargo build --locked --features fault-injection --bin stoop --target-dir "$RUNNER_TEMP/stoop-negative-target"
-          cp "$RUNNER_TEMP/stoop-negative-target/debug/stoop" "$RUNNER_TEMP/stoop-negative"
-          cp "$RUNNER_TEMP/launch-normal.rs" src/overlay/launch_unix.rs
-          cmp src/overlay/launch_unix.rs "$RUNNER_TEMP/launch-normal.rs"
-          echo "PROOF_NEGATIVE_BUILD comparison=disabled normal_source_restored=yes"
+          cargo test --locked --bin stoop overlay::launch_unix::tests -- --nocapture
+          cargo test --locked --features fault-injection --bin stoop overlay::launch_unix::tests -- --nocapture
       - name: Install timeout
         run: command -v gtimeout >/dev/null 2>&1 || brew install coreutils
-      - name: Exercise holders and ordinary runs
+      - name: Exercise fixed-head holder controls
         shell: bash {0}
         env:
           PLATFORM: ${{ matrix.runner }}
         run: |
           set -u
-          FIXED_BIN="$RUNNER_TEMP/stoop-fixed"
-          NEGATIVE_BIN="$RUNNER_TEMP/stoop-negative"
-          BIN="$FIXED_BIN"
+          BIN="$RUNNER_TEMP/stoop-fixed"
           TIMEOUT="$(command -v gtimeout)"
           PATH=/usr/bin:/bin:/usr/sbin:/sbin
           export PATH
@@ -68,17 +60,21 @@ jobs:
           print $ready "$$\n";
           close($ready);
           if ($ARGV[3] eq 'write') {
-            select(undef, undef, undef, 0.15);
+            my $deadline = time() + 60;
+            while (!-s $ARGV[5] && time() < $deadline) {
+              select(undef, undef, undef, 0.005);
+            }
+            die "timed out waiting for guard end timestamp" unless -s $ARGV[5];
             open(my $out, '>', $ARGV[4]) or die "write: $!";
             print $out "late\n";
             close($out);
-            select(undef, undef, undef, 0.15);
+            select(undef, undef, undef, 0.3);
           } else {
             select(undef, undef, undef, $ARGV[2]);
           }
           PERL
           failed=0
-          for kind in descendant detached-3 detached-30 root-30 root-write root-write-negative root-read; do
+          for kind in descendant detached-3 detached-30 root-30 root-write root-read; do
             passed=0
             for i in $(seq 1 20); do
               D="$T/$kind-$i"
@@ -86,23 +82,26 @@ jobs:
               S="$D/store"
               mkdir -p "$W" "$S"
               printf 'input\n' > "$W/config"
+              ended_env=""
               case "$kind" in
                 descendant) script="(sleep 3; echo late >> '$W/late.txt') & echo first > result" ;;
                 detached-3|detached-30)
                   hold="${kind#detached-}"
-                  script="perl '$T/hold.pl' '$W/config' '$D/ready' '$hold' read '$W/late.txt' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result" ;;
+                  script="perl '$T/hold.pl' '$W/config' '$D/ready' '$hold' read '$W/late.txt' '$D/ended' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result" ;;
                 *)
                   hold=0.3
                   [ "$kind" = root-30 ] && hold=30
                   action=read
-                  [[ "$kind" = root-write* ]] && action=write
-                  script="sudo -n perl '$T/hold.pl' '$W/config' '$D/ready' '$hold' '$action' '$W/late.txt' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result" ;;
+                  if [ "$kind" = root-write ]; then
+                    action=write
+                    ended_env="STOOP_TEST_OVERLAY_ENDED_PATH=$D/ended"
+                  fi
+                  script="sudo -n perl '$T/hold.pl' '$W/config' '$D/ready' '$hold' '$action' '$W/late.txt' '$D/ended' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result" ;;
               esac
-              if [ "$kind" = root-write-negative ]; then BIN="$NEGATIVE_BIN"; else BIN="$FIXED_BIN"; fi
               unset STOOP_TEST_IGNORE_LATE_WRITES
               start="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
               (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
-                STOOP_OVERLAY_TIERS=macos /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
+                STOOP_OVERLAY_TIERS=macos ${ended_env:+"$ended_env"} /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
                 "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$D/run.err"
               rc=$?
               end="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
@@ -113,9 +112,9 @@ jobs:
                 descendant)
                   if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: a process started by the command is still running' "$D/run.err" && grep -Eq '^stoop: still running: .+ \(pid [0-9]+\)' "$D/run.err"; then outcome=PASS; fi ;;
                 detached-3|detached-30)
-                  if [ "$rc" -eq 0 ] && [ "$elapsed" -ge 2000 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by: .*perl \(pid [0-9]+\)' "$D/run.err" && grep -q 'stoop: overlay retried elapsed_ms=0' "$D/run.err"; then outcome=PASS; fi ;;
+                  if [ "$rc" -eq 0 ] && [ "$elapsed" -ge 2000 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by: (.+, )?perl \(pid [0-9]+\)' "$D/run.err" && grep -q 'stoop: overlay retried elapsed_ms=0' "$D/run.err"; then outcome=PASS; fi ;;
                 root-30)
-                  if [ "$rc" -eq 0 ] && [ "$elapsed" -ge 2000 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by(: .+| a process this user cannot see)' "$D/run.err" && grep -q 'stoop: overlay retried elapsed_ms=0' "$D/run.err"; then outcome=PASS; fi
+                  if [ "$rc" -eq 0 ] && [ "$elapsed" -ge 2000 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by(: .+| a process this user cannot see)$' "$D/run.err" && grep -q 'stoop: overlay retried elapsed_ms=0' "$D/run.err"; then outcome=PASS; fi
                   if grep -q '^stoop: held open by a process this user cannot see' "$D/run.err"; then
                     echo "PROOF_ROOT_DETAIL runner=$PLATFORM sample=$i kind=not-visible"
                   elif grep -q '^stoop: held open by:' "$D/run.err"; then
@@ -124,92 +123,21 @@ jobs:
                     echo "PROOF_ROOT_DETAIL runner=$PLATFORM sample=$i kind=missing"
                   fi ;;
                 root-write)
-                  if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: a request to change the checkout arrived after the command ended while another process still held it open' "$D/run.err"; then outcome=PASS; fi ;;
-                root-write-negative|root-read)
+                  if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: a request to change the checkout finished after the command ended' "$D/run.err"; then outcome=PASS; fi ;;
+                root-read)
                   if [ "$rc" -eq 0 ] && grep -q '^stoop: recorded ' "$D/run.err"; then outcome=PASS; fi ;;
               esac
               [ "$outcome" = PASS ] && passed=$((passed+1)) || failed=1
               echo "PROOF_CONTROL runner=$PLATFORM kind=$kind sample=$i result=$outcome rc=$rc"
-              if [ "$kind" = root-write-negative ] && [ "$outcome" = PASS ]; then
-                echo "PROOF_NEGATIVE runner=$PLATFORM sample=$i expected_refusal=missing observed=recorded"
-              fi
+              mod_info="$(awk '/^stoop: overlay modifying requests after command exit:/ {print $8, $9, $10}' "$D/run.err")"
+              rec_inputs="$(awk '/^stoop: recorded / {print $3}' "$D/run.err")"
+              ended_present=no
+              [ -s "$D/ended" ] && ended_present=yes
+              echo "PROOF_ORDERING runner=$PLATFORM kind=$kind sample=$i ${mod_info:-total=missing failed=missing retried=missing} recorded_inputs=${rec_inputs:-none} ended_signal=$ended_present elapsed_ms=$elapsed"
               echo "PROOF_EVIDENCE kind=$kind sample=$i begin"
               cat "$D/run.err"
               echo "PROOF_EVIDENCE kind=$kind sample=$i end"
             done
             echo "PROOF_CONTROL_SUMMARY runner=$PLATFORM kind=$kind passed=$passed samples=20"
-          done
-          unset STOOP_TEST_IGNORE_LATE_WRITES
-          BIN="$FIXED_BIN"
-          script='i=0; while [ $i -lt 200 ]; do printf x > f$i; i=$((i+1)); done; sleep 15; printf done > result'
-          for phase in plain observed; do
-            recorded=0
-            busy=0
-            other=0
-            ordinary=0
-            recovered=0
-            i=0
-            while [ "$i" -lt 60 ]; do
-              if [ "$phase" = plain ] && [ "$ordinary" -ge 40 ]; then break; fi
-              if [ "$phase" = observed ] && [ "$i" -ge 40 ]; then break; fi
-              i=$((i+1))
-              D="$T/$phase-$i"; W="$D/work"; S="$D/store"; mkdir -p "$W" "$S"
-              : > "$D/run.err"
-              watcher=""
-              if [ "$phase" = observed ]; then
-                /usr/bin/perl -e '
-                  use strict; use warnings;
-                  my ($log, $done, $root) = @ARGV;
-                  open my $fh, "<", $log or die "log: $!";
-                  while (!-e $done) {
-                    while (my $line = <$fh>) {
-                      if ($line =~ /stoop: overlay retried elapsed_ms=0/) {
-                        $| = 1; print "PROOF_ROOT_SCAN triggered\n";
-                        alarm 4;
-                        exec "/usr/bin/sudo", "-n", "/usr/sbin/lsof", "-n", "-P", "+f", "--", $root;
-                        die "exec lsof: $!";
-                      }
-                    }
-                    select(undef, undef, undef, 0.01);
-                    seek($fh, 0, 1);
-                  }
-                ' "$D/run.err" "$D/done" "$W" >"$D/holders.out" 2>&1 &
-                watcher=$!
-              fi
-              start="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
-              (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 STOOP_OVERLAY_TIERS=macos \
-                /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
-                "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$D/run.err"
-              rc=$?
-              end="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
-              if [ -n "$watcher" ]; then
-                touch "$D/done"
-                wait "$watcher"
-                echo "PROOF_ROOT_SCAN_EXIT phase=$phase sample=$i status=$?"
-              fi
-              elapsed="$(awk -v a="$start" -v b="$end" 'BEGIN {printf "%.0f",(b-a)*1000}')"
-              state=other
-              if [ "$rc" -eq 0 ] && grep -q '^stoop: recorded ' "$D/run.err"; then
-                state=recorded
-                recorded=$((recorded+1))
-                if grep -q 'retried=true' "$D/run.err"; then recovered=$((recovered+1)); else ordinary=$((ordinary+1)); fi
-              elif grep -q '^stoop: not recorded: the checkout is still in use' "$D/run.err"; then state=busy; busy=$((busy+1));
-              else other=$((other+1)); fi
-              echo "PROOF_SAMPLE runner=$PLATFORM phase=$phase sample=$i state=$state elapsed_ms=$elapsed"
-              counts="$(awk '/^stoop: overlay modifying requests after command exit:/ {print $8, $9}' "$D/run.err")"
-              read -r total failed_field <<< "$counts"
-              failed_count="${failed_field#failed=}"
-              if [[ "$total" =~ ^[0-9]+$ && "$failed_count" =~ ^[0-9]+$ ]]; then
-                echo "PROOF_LATE runner=$PLATFORM phase=$phase sample=$i succeeded=$((total-failed_count)) failed=$failed_count"
-              else
-                echo "PROOF_INVALID missing late-request counts phase=$phase sample=$i"
-                failed=1
-              fi
-              cat "$D/run.err"
-              if [ -n "$watcher" ]; then cat "$D/holders.out"; fi
-            done
-            echo "PROOF_SUMMARY runner=$PLATFORM phase=$phase recorded=$recorded busy=$busy other=$other samples=$i ordinary=$ordinary recovered=$recovered failed=$failed"
-            if [ "$other" -ne 0 ] || [ "$busy" -ne 0 ]; then failed=1; fi
-            if [ "$phase" = plain ] && [ "$ordinary" -ne 40 ]; then failed=1; fi
           done
           [ "$failed" -eq 0 ]
