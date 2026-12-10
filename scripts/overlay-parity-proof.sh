@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Exercise overlay parity on Linux without changing a shared system.
+# Usage: overlay-parity-proof.sh <stoop-binary>
+set -u
+
+BIN="$1"
+T="$(mktemp -d "${RUNNER_TEMP:-/tmp}/overlay-parity.XXXXXX")"
+fail=0
+case_fail=0
+noise=0
+race_pid=
+
+cleanup() {
+  if [ -n "$race_pid" ] && kill -0 "$race_pid" 2>/dev/null; then
+    kill "$race_pid" 2>/dev/null || true
+    wait "$race_pid" 2>/dev/null || true
+  fi
+  rm -rf -- "$T"
+}
+trap cleanup EXIT
+
+bad() {
+  echo "FAIL $1"
+  fail=1
+  case_fail=1
+  if [ "${2:-}" ] && [ -f "$2" ]; then cat "$2"; fi
+}
+
+check_log() {
+  if ! grep -Eq "$3" "$2"; then
+    bad "$1 (expected: $3)" "$2"
+  fi
+}
+
+check_noise() {
+  if grep -qF 'mounted NFS' "$1"; then
+    bad "unexpected mount message in $1" "$1"
+    noise=1
+  fi
+}
+
+end_case() {
+  if [ "$case_fail" -eq 0 ]; then echo "PASS $1"; fi
+  case_fail=0
+}
+
+run_once() {
+  local name="$1" iteration="$2" command="$3"
+  local base="$T/$name" output="$T/$name/$iteration"
+  (cd "$base/work" && env -u STOOP_DEBUG -u STOOP_OFF -u STOOP_FULL \
+    "$BIN" run --root "$base/work" --store "$base/store" --observer overlay \
+    --key parity -- /bin/sh -c "$command") >"$output.stdout" 2>"$output.stderr"
+  local rc=$?
+  if [ "$rc" -ne 0 ]; then bad "$name run $iteration exited $rc" "$output.stderr"; fi
+  check_noise "$output.stderr"
+}
+
+for name in symlink tar child-chmod remove ignored chmod external; do
+  mkdir -p "$T/$name/work" "$T/$name/store"
+done
+printf 'old\n' > "$T/symlink/work/target"
+ln -s target "$T/symlink/work/link"
+mkdir -p "$T/tar/work/source/sub" "$T/tar/work/existing"
+printf 'archive input\n' > "$T/tar/work/source/sub/file"
+tar -cf "$T/tar/work/a.tar" -C "$T/tar/work/source" . || bad 'prepare archive'
+mkdir -p "$T/child-chmod/work/out" "$T/chmod/work/out"
+mkdir -p "$T/remove/work/existing_tree/sub"
+printf 'old\n' > "$T/remove/work/existing_tree/sub/file"
+printf 'report.xml\n' > "$T/ignored/work/.stoopignore"
+# Let the initial directory identities age before recording.
+sleep 2
+
+run_once symlink 1 'echo x > link'
+check_log 'symlink first run recorded' "$T/symlink/1.stderr" '^stoop: recorded '
+run_once symlink 2 'echo x > link'
+check_log 'symlink second run recorded or skipped' "$T/symlink/2.stderr" '^stoop: (recorded |skip parity:)'
+if [ "$(cat "$T/symlink/work/target")" != x ]; then bad 'symlink target content'; fi
+end_case 'existing symlink CREATE'
+
+run_once tar 1 'tar -xf a.tar -C existing'
+check_log 'tar first run recorded' "$T/tar/1.stderr" '^stoop: recorded '
+run_once tar 2 'tar -xf a.tar -C existing'
+check_log 'tar second run skipped' "$T/tar/2.stderr" '^stoop: skip parity:'
+if [ "$(cat "$T/tar/work/existing/sub/file" 2>/dev/null)" != 'archive input' ]; then bad 'tar extracted content'; fi
+end_case 'tar extraction into existing directory'
+
+run_once child-chmod 1 'echo x > out/f && chmod 750 out'
+check_log 'child-chmod first run recorded' "$T/child-chmod/1.stderr" '^stoop: recorded '
+run_once child-chmod 2 'echo x > out/f && chmod 750 out'
+check_log 'child-chmod second run recorded or skipped' "$T/child-chmod/2.stderr" '^stoop: (recorded |skip parity:)'
+end_case 'create child then chmod directory'
+
+run_once remove 1 'rm -rf existing_tree'
+check_log 'remove first run recorded' "$T/remove/1.stderr" '^stoop: recorded '
+run_once remove 2 'rm -rf existing_tree'
+check_log 'remove second run skipped' "$T/remove/2.stderr" '^stoop: skip parity:'
+if [ -e "$T/remove/work/existing_tree" ]; then bad 'removed tree still exists'; fi
+end_case 'remove existing tree'
+
+run_once ignored 1 'echo ignored > report.xml'
+check_log 'ignored first run recorded' "$T/ignored/1.stderr" '^stoop: recorded '
+rm -f "$T/ignored/work/report.xml"
+run_once ignored 2 'echo ignored > report.xml'
+check_log 'ignored second run skipped' "$T/ignored/2.stderr" '^stoop: skip parity:'
+if [ -e "$T/ignored/work/report.xml" ]; then bad 'ignored output was recreated'; fi
+end_case 'ignored output stays omitted'
+
+run_once chmod 1 'chmod 750 out'
+check_log 'chmod first run recorded' "$T/chmod/1.stderr" '^stoop: recorded '
+run_once chmod 2 'chmod 750 out'
+check_log 'chmod second run skipped' "$T/chmod/2.stderr" '^stoop: skip parity:'
+end_case 'chmod-only control'
+
+for iteration in 1 2; do
+  base="$T/external"
+  ready="$base/ready-$iteration"
+  done_file="$base/done-$iteration"
+  output="$base/$iteration"
+  printf 'initial\n' > "$base/work/input"
+  (cd "$base/work" && exec env -u STOOP_DEBUG -u STOOP_OFF -u STOOP_FULL \
+    STOOP_PARITY_READY="$ready" STOOP_PARITY_DONE="$done_file" \
+    "$BIN" run --root "$base/work" --store "$base/store" --observer overlay \
+    --key parity -- /bin/sh -c 'cat input >/dev/null; : > "$STOOP_PARITY_READY"; while [ ! -e "$STOOP_PARITY_DONE" ]; do sleep 0.05; done; printf "inside\n" > input') \
+    >"$output.stdout" 2>"$output.stderr" &
+  race_pid=$!
+  for _ in $(seq 1 400); do
+    [ -e "$ready" ] && break
+    kill -0 "$race_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  if [ ! -e "$ready" ]; then
+    bad "external control run $iteration did not reach the read barrier" "$output.stderr"
+    kill "$race_pid" 2>/dev/null || true
+  else
+    printf 'outside change with a different size\n' > "$base/work/input"
+    : > "$done_file"
+  fi
+  wait "$race_pid"
+  rc=$?
+  race_pid=
+  if [ "$rc" -ne 0 ]; then bad "external control run $iteration exited $rc" "$output.stderr"; fi
+  check_noise "$output.stderr"
+  check_log "external control run $iteration refused" "$output.stderr" '^stoop: not recorded:'
+  check_log "external control run $iteration reason" "$output.stderr" 'overlay input changed before write|changed while the command ran'
+  if grep -Eq 'overlay input changed before write|changed while the command ran' "$output.stderr"; then
+    grep -Em1 'overlay input changed before write|changed while the command ran' "$output.stderr"
+  fi
+done
+end_case 'outside change before write is refused'
+
+if [ "$noise" -eq 0 ]; then echo 'PASS no mounted NFS message without STOOP_DEBUG'; fi
+echo "overall: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL)"
+exit "$fail"

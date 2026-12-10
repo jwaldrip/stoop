@@ -8,6 +8,7 @@ on:
       - 'src/main.rs'
       - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
+      - 'scripts/overlay-parity-proof.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -18,6 +19,7 @@ on:
       - 'src/main.rs'
       - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
+      - 'scripts/overlay-parity-proof.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -34,6 +36,40 @@ jobs:
       - name: Install NFS client utilities
         run: sudo apt-get update && sudo apt-get install -y nfs-common make
       - name: Build stoop
+        id: build
         run: cargo build --bin stoop
       - name: Run the CLI proof through sudo helper
         run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop"
+      - name: Run overlay parity proof
+        run: bash scripts/overlay-parity-proof.sh "$PWD/target/debug/stoop"
+      - name: Run overlay regression tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail=0
+          cases=(
+            'e2e retargeting_a_written_through_link_reruns'
+            'e2e ignored_outputs_do_not_block_a_skip'
+            'e2e tar_extract_records_and_invalidates_an_archive_change'
+            'record_e2e reading_a_link_after_writing_through_it_keeps_the_link_as_an_input'
+            'record_e2e removing_a_tree_names_every_entry_it_removed'
+            'record_e2e replacing_an_ignored_directory_invalidates_cached_parents'
+            'record_e2e coincident_parent_and_replaced_directory_reads_keep_call_time_targets'
+            'record_e2e writes_under_an_ignored_directory_cost_nothing'
+            'restore_e2e ignored_outputs_are_captured_without_becoming_proof_outputs'
+          )
+          for entry in "${cases[@]}"; do
+            target="${entry%% *}"
+            test_name="${entry#* }"
+            log="$RUNNER_TEMP/overlay-regression-$test_name.log"
+            if STOOP_OBSERVER=overlay cargo test --locked --test "$target" "$test_name" -- --exact --nocapture >"$log" 2>&1 &&
+              grep -qE '^test result: ok\. 1 passed; 0 failed;' "$log"; then
+              echo "PASS $target::$test_name"
+            else
+              echo "FAIL $target::$test_name"
+              cat "$log"
+              fail=1
+            fi
+          done
+          exit "$fail"
