@@ -5,11 +5,16 @@ $script = @'
 [IO.File]::WriteAllText('result.txt', 'result')
 Write-Output 'FILE_COMMAND_EXECUTED'
 '@
-$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+$transientScript = @'
+[IO.File]::WriteAllText('result.txt', 'result')
+[IO.File]::WriteAllText('scratch.tmp', 'scratch')
+Remove-Item -LiteralPath 'scratch.tmp'
+Write-Output 'FILE_COMMAND_EXECUTED'
+'@
 $commandNames = @('GITHUB_OUTPUT', 'GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY')
 New-Item -ItemType Directory -Path $base -Force | Out-Null
 
-function Run-Observed([string] $Root, [string] $Store, [hashtable] $Destinations, [bool] $Restore) {
+function Run-Observed([string] $Root, [string] $Store, [hashtable] $Destinations) {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $binary
     $start.WorkingDirectory = $Root
@@ -18,7 +23,6 @@ function Run-Observed([string] $Root, [string] $Store, [hashtable] $Destinations
     $start.RedirectStandardError = $true
     $arguments = @('run', '--root', $Root, '--store', $Store, '--key', 'file-command',
         '--observer', 'overlay')
-    if ($Restore) { $arguments += @('--restore', 'result.txt') }
     $arguments += @('--', (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile',
         '-NonInteractive', '-EncodedCommand', $encoded)
     foreach ($arg in $arguments) {
@@ -42,7 +46,7 @@ function Run-Observed([string] $Root, [string] $Store, [hashtable] $Destinations
 }
 
 $failures = [Collections.Generic.List[string]]::new()
-foreach ($case in @('ordinary', 'fresh', 'hardlink', 'case', 'junction', 'missing', 'unreadable')) {
+foreach ($case in @('ordinary', 'transient', 'hardlink', 'case', 'junction', 'missing', 'unreadable')) {
     try {
         $caseBase = Join-Path $base $case
         $root = Join-Path $caseBase 'checkout'
@@ -55,13 +59,21 @@ foreach ($case in @('ordinary', 'fresh', 'hardlink', 'case', 'junction', 'missin
             [IO.File]::WriteAllText($path, '')
             $destinations[$name] = $path
         }
+        $body = if ($case -eq 'transient') { $transientScript } else { $script }
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($body))
         Write-Host "FILE_COMMAND_CASE $case first"
-        $first = Run-Observed $root $store $destinations ($case -eq 'fresh')
+        $first = Run-Observed $root $store $destinations
         if ($first.Exit -ne 0 -or $first.Output -notmatch 'FILE_COMMAND_EXECUTED' -or
             $first.Errors -notmatch 'stoop: recorded') { throw 'first run did not record' }
+        if ($case -eq 'transient') {
+            $proof = (Get-Content -LiteralPath (Join-Path $store 'proofs\file-command.json') -Raw | ConvertFrom-Json).proofs[0]
+            if (@($proof.env_relevance.write_targets) -notcontains 'scratch.tmp' -or
+                @($proof.outputs | Where-Object { $_.path -eq 'scratch.tmp' }).Count -ne 0) {
+                throw 'transient write target was not recorded separately from outputs'
+            }
+        }
         $target = Join-Path $root 'result.txt'
         switch ($case) {
-            'fresh' { Remove-Item -LiteralPath $target }
             'hardlink' {
                 $alias = Join-Path $caseBase 'hardlink.txt'
                 New-Item -ItemType HardLink -Path $alias -Target $target | Out-Null
@@ -89,14 +101,11 @@ foreach ($case in @('ordinary', 'fresh', 'hardlink', 'case', 'junction', 'missin
             }
         }
         Write-Host "FILE_COMMAND_CASE $case second"
-        $second = Run-Observed $root $store $destinations ($case -eq 'fresh')
+        $second = Run-Observed $root $store $destinations
         if ($second.Exit -ne 0) { throw 'second run failed' }
-        if ($case -in @('ordinary', 'fresh')) {
+        if ($case -in @('ordinary', 'transient')) {
             if ($second.Errors -notmatch 'stoop: skip' -or $second.Output -match 'FILE_COMMAND_EXECUTED') {
                 throw "$case output was not skipped"
-            }
-            if ($case -eq 'fresh' -and [IO.File]::ReadAllText($target) -ne 'result') {
-                throw 'fresh output was not restored'
             }
         } elseif ($second.Errors -match 'stoop: skip' -or $second.Output -notmatch 'FILE_COMMAND_EXECUTED') {
             throw 'file-command alias or unknown destination was skipped'
