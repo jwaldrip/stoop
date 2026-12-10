@@ -1338,6 +1338,14 @@ fn changes_to_git_sources_drop_every_blob_id_in_the_run() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     if support::observer() == support::Observer::Overlay {
+        let (zero_byte, zero_byte_oid) = seeded_run(
+            "oid-index-open-without-write",
+            &[],
+            |_| {},
+            "cat in.txt >/dev/null; : >> .git/index",
+        );
+        assert_blob_oid(&zero_byte, "inputs", "in.txt", &zero_byte_oid);
+
         let entries = [
             ("R:sub/.gitattributes", Some("* -text\n")),
             ("R:sub/x.txt", Some("x\n")),
