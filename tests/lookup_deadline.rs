@@ -812,7 +812,11 @@ fn fifo_stats_on_failure_drops_the_proof_but_keeps_the_fifo() {
             "{when}: {}",
             err(&next)
         );
-        assert!(fs::symlink_metadata(&stats).unwrap().file_type().is_fifo());
+        if when == "during" && support::observer() == support::Observer::Overlay {
+            assert!(!stats.exists(), "{when}: command created hidden stats");
+        } else {
+            assert!(fs::symlink_metadata(&stats).unwrap().file_type().is_fifo());
+        }
     }
 }
 

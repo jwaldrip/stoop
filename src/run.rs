@@ -3350,7 +3350,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         plain_argv: o.argv.clone(),
     });
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if o.observer == Observer::Overlay && !env_switch("STOOP_OFF", true) {
+    if overlay_requested(&o) && !env_switch("STOOP_OFF", true) {
         let refusal = match inherited_checkout_descriptor(&root) {
             Ok(Some((fd, path))) => Some(format!(
                 "descriptor {fd} is a file inside the checkout that was opened before the run: {}",
