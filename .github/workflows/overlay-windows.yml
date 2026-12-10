@@ -64,6 +64,7 @@ jobs:
           } else {
             if ($code -ne 0 -or -not ($output -match 'overlay: available \(probe content recorded\)')) { throw "Doctor did not record the probe: $code" }
           }
+          exit 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
