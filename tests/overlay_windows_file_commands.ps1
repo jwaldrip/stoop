@@ -9,16 +9,19 @@ $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
 $commandNames = @('GITHUB_OUTPUT', 'GITHUB_ENV', 'GITHUB_PATH', 'GITHUB_STATE', 'GITHUB_STEP_SUMMARY')
 New-Item -ItemType Directory -Path $base -Force | Out-Null
 
-function Run-Observed([string] $Root, [string] $Store, [hashtable] $Destinations) {
+function Run-Observed([string] $Root, [string] $Store, [hashtable] $Destinations, [bool] $Restore) {
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = $binary
     $start.WorkingDirectory = $Root
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
-    foreach ($arg in @('run', '--root', $Root, '--store', $Store, '--key', 'file-command',
-            '--observer', 'overlay', '--', (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile',
-            '-NonInteractive', '-EncodedCommand', $encoded)) {
+    $arguments = @('run', '--root', $Root, '--store', $Store, '--key', 'file-command',
+        '--observer', 'overlay')
+    if ($Restore) { $arguments += @('--restore', 'result.txt') }
+    $arguments += @('--', (Join-Path $PSHOME 'pwsh.exe'), '-NoProfile',
+        '-NonInteractive', '-EncodedCommand', $encoded)
+    foreach ($arg in $arguments) {
         $start.ArgumentList.Add($arg)
     }
     foreach ($name in $commandNames) { $start.Environment[$name] = $Destinations[$name] }
@@ -53,7 +56,7 @@ foreach ($case in @('ordinary', 'fresh', 'hardlink', 'case', 'junction', 'missin
             $destinations[$name] = $path
         }
         Write-Host "FILE_COMMAND_CASE $case first"
-        $first = Run-Observed $root $store $destinations
+        $first = Run-Observed $root $store $destinations ($case -eq 'fresh')
         if ($first.Exit -ne 0 -or $first.Output -notmatch 'FILE_COMMAND_EXECUTED' -or
             $first.Errors -notmatch 'stoop: recorded') { throw 'first run did not record' }
         $target = Join-Path $root 'result.txt'
@@ -86,11 +89,14 @@ foreach ($case in @('ordinary', 'fresh', 'hardlink', 'case', 'junction', 'missin
             }
         }
         Write-Host "FILE_COMMAND_CASE $case second"
-        $second = Run-Observed $root $store $destinations
+        $second = Run-Observed $root $store $destinations ($case -eq 'fresh')
         if ($second.Exit -ne 0) { throw 'second run failed' }
         if ($case -in @('ordinary', 'fresh')) {
             if ($second.Errors -notmatch 'stoop: skip' -or $second.Output -match 'FILE_COMMAND_EXECUTED') {
                 throw "$case output was not skipped"
+            }
+            if ($case -eq 'fresh' -and [IO.File]::ReadAllText($target) -ne 'result') {
+                throw 'fresh output was not restored'
             }
         } elseif ($second.Errors -match 'stoop: skip' -or $second.Output -notmatch 'FILE_COMMAND_EXECUTED') {
             throw 'file-command alias or unknown destination was skipped'
