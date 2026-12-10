@@ -141,11 +141,7 @@ fn settle_disconnect(
         let next = disconnect();
         if next.is_ok() {
             let took = elapsed();
-            return if took <= limit {
-                (next, Some(took))
-            } else {
-                (result, None)
-            };
+            return (next, Some(took));
         }
         let busy = next
             .as_ref()
@@ -373,10 +369,10 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
                     debug(format_args!("mapping {} to {remote}", drives[index]));
                     #[cfg(feature = "fault-injection")]
                     if attempt == 1
-                        && index == 1
-                        && std::env::var_os("STOOP_TEST_SMB_SECOND_ROOT_CONFLICT").is_some()
+                        && index == 0
+                        && std::env::var_os("STOOP_TEST_SMB_NAME_CONFLICT").is_some()
                     {
-                        debug(format_args!("injecting second-root SMB name conflict"));
+                        debug(format_args!("injecting first-root SMB name conflict"));
                         return Err(io::Error::from_raw_os_error(1219));
                     }
                     mapping::connect(
@@ -670,6 +666,26 @@ mod tests {
             assert_eq!(waited, None);
             assert_eq!(clock.get(), Duration::from_millis(250));
         }
+
+        clock.set(Duration::ZERO);
+        calls.set(0);
+        let (result, waited) = settle_disconnect(
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 1 {
+                    Err(io::Error::from_raw_os_error(2401))
+                } else {
+                    assert!(clock.get() < Duration::from_millis(250));
+                    clock.set(Duration::from_millis(300));
+                    Ok(())
+                }
+            },
+            || clock.get(),
+            |duration| clock.set(clock.get() + duration),
+        );
+        assert!(result.is_ok());
+        assert_eq!(waited, Some(Duration::from_millis(300)));
+        assert_eq!(calls.get(), 2);
 
         clock.set(Duration::ZERO);
         calls.set(0);
