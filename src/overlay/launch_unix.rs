@@ -651,6 +651,24 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             match try_unmount_clean(root, &socket, &control) {
                 Ok(()) => continue,
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+                    if debug {
+                        match Command::new("/usr/sbin/lsof")
+                            .args(["-n", "-P"])
+                            .arg(root)
+                            .output()
+                        {
+                            Ok(output) => {
+                                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                    eprintln!("stoop: busy holder: {line}");
+                                }
+                                for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                    eprintln!("stoop: busy holder: {line}");
+                                }
+                                eprintln!("stoop: busy holder: lsof exit {}", output.status);
+                            }
+                            Err(error) => eprintln!("stoop: busy holder: cannot run lsof: {error}"),
+                        }
+                    }
                     failure.get_or_insert_with(|| {
                         format!("{NOT_RECORDED}a process started by the command is still running")
                     });

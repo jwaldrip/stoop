@@ -725,6 +725,7 @@ PERL
   local script="perl '$D/hold.pl' '$W/config' '$D/ready' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .1; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result"
   run_stoop "$D/run.err" 45 "$script"
   local rc=$?
+  grep '^stoop: busy holder:' "$D/run.err" | sed 's/^/INFO detached /' || true
   if [ -s "$D/ready" ]; then kill "$(cat "$D/ready")" 2>/dev/null || true; fi
   if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != first ] ||
      ! has "$D/run.err" '^stoop: not recorded: a process started by the command is still running'; then
@@ -970,13 +971,17 @@ macos_clean_unmount_samples() {
     run_stoop "$D/first-$i.err" 120 "$script"
     if has "$D/first-$i.err" '^stoop: recorded '; then
       recorded=$((recorded + 1))
+      info "sample=$i state=recorded"
       run_stoop "$D/second-$i.err" 120 "$script"
       if has "$D/second-$i.err" '^stoop: skip '; then skipped=$((skipped + 1)); fi
     elif has "$D/first-$i.err" '^stoop: not recorded: '; then
       refused=$((refused + 1))
+      info "sample=$i state=refused"
+      grep '^stoop: busy holder:' "$D/first-$i.err" | sed "s/^/INFO sample=$i /" || true
       evidence "$D/first-$i.err"
     else
       other=$((other + 1))
+      info "sample=$i state=other"
       evidence "$D/first-$i.err"
     fi
   done
