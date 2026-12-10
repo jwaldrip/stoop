@@ -305,7 +305,7 @@ pub(super) fn disconnect(drive: &OsStr, expected_remote: &OsStr) -> io::Result<(
             if code == 0 {
                 return Ok(());
             }
-            if attempt == 100 {
+            if attempt == 100 || std::env::var_os("STOOP_PROBE_FIRST_ONLY").is_some() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
