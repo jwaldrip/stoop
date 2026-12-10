@@ -1,0 +1,47 @@
+name: S3 Windows paired shell probe
+on:
+  push:
+    branches:
+      - 'probe/s3-pair-*'
+permissions:
+  actions: read
+  contents: read
+jobs:
+  paired:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: matrix-bin-windows-x86_64
+          path: ${{ runner.temp }}/matrix-bin
+          run-id: 48521366422
+          github-token: ${{ github.token }}
+      - name: Install paired shell
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/matrix-pair-shell"
+          cp scripts/matrix/portable-shell.cmd "$RUNNER_TEMP/matrix-pair-shell/matrix-pair-shell.cmd"
+          echo "$RUNNER_TEMP/matrix-pair-shell" >> "$GITHUB_PATH"
+          echo "MATRIX_BINARY=$RUNNER_TEMP/matrix-bin/stoop.exe" >> "$GITHUB_ENV"
+      - name: Paired record
+        id: overlay_smoke_record
+        shell: matrix-pair-shell sh --observer overlay {0}
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-pair-probe/markers/overlay-smoke
+          STOOP_STORE: ${{ runner.temp }}/matrix-pair-probe/store
+          STOOP_SHIMS: 'off'
+        run: echo PAIR_SHELL_EXECUTED
+      - name: Paired replay marker
+        id: overlay_smoke_skip
+        shell: matrix-pair-shell sh --observer overlay {0}
+        env:
+          MATRIX_MARKER: ${{ runner.temp }}/matrix-pair-probe/markers/overlay-smoke
+          STOOP_STORE: ${{ runner.temp }}/matrix-pair-probe/store
+          STOOP_SHIMS: 'off'
+        run: echo PAIR_SHELL_EXECUTED
