@@ -1,0 +1,79 @@
+name: Probe outside writer, FUSE tiers (never merge)
+
+# One-off measurement on the FUSE branch: what a command observed through the overlay sees
+# when a process outside the run changes the checkout, per tier and per kernel cache
+# lifetime, and what each costs. Runs only on its own probe branch.
+on:
+  push:
+    branches: [probe/s3-outside-writer-fuse]
+
+permissions:
+  contents: read
+
+env:
+  STOOP_REPORT: "off"
+
+jobs:
+  build:
+    name: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build stoop (release, with the zero-cache switch)
+        run: cargo build --locked --release --features fault-injection --bin stoop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stoop-bin
+          path: target/release/stoop
+          retention-days: 1
+
+  probe:
+    name: outside writer (${{ matrix.config.name }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - { name: fuse-sudo-cached, tier: fuse-sudo, zero: "" }
+          - { name: fuse-sudo-zero, tier: fuse-sudo, zero: "1" }
+          - { name: fuse-userns-cached, tier: fuse-userns, zero: "" }
+          - { name: fuse-userns-zero, tier: fuse-userns, zero: "1" }
+          - { name: nfs-sudo-default, tier: nfs-sudo, zero: "" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: stoop-bin
+          path: bin
+      - name: Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y nfs-common
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Probe
+        env:
+          STOOP_OVERLAY_TIERS: ${{ matrix.config.tier }}
+          ZERO: ${{ matrix.config.zero }}
+        run: |
+          set +e
+          chmod +x bin/stoop
+          echo "kernel: $(uname -r)"
+          echo "tier: $STOOP_OVERLAY_TIERS  zero cache: ${ZERO:-no}"
+          if [ -n "$ZERO" ]; then export STOOP_FUSE_ZERO_CACHE=1; fi
+          echo "::group::which tier and validity actually started"
+          mkdir -p "$RUNNER_TEMP/check/w" && ( cd "$RUNNER_TEMP/check/w" && git init -q . && echo x > f \
+            && STOOP_DEBUG=1 STOOP_STORE="$RUNNER_TEMP/check/store" "$GITHUB_WORKSPACE/bin/stoop" run --root . --observer overlay --key t -- \
+               sh -c 'awk -v r="$PWD" "\$5==r {print \"MOUNT\", \$0}" /proc/self/mountinfo; cat f' 2>&1 | grep -E 'MOUNT|validity|tier|mounted|not recorded|recorded|without' )
+          echo "::endgroup::"
+          echo "::group::control without stoop"
+          bash scripts/probe-outside-writer.sh "$PWD/bin/stoop" plain
+          echo "::endgroup::"
+          echo "::group::under the overlay"
+          bash scripts/probe-outside-writer.sh "$PWD/bin/stoop" overlay
+          echo "::endgroup::"
+          echo "::group::cost"
+          bash scripts/probe-bench.sh "$PWD/bin/stoop"
+          echo "::endgroup::"
+          echo "mounts left: $(grep -cE ' - (nfs|fuse\.stoop|fuse) ' /proc/self/mountinfo || true)"
