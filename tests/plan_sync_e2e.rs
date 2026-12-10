@@ -791,6 +791,7 @@ fn sync_errors_do_not_expose_remote_url_credentials() {
                     Err(e) => panic!("local test server did not accept a request: {e}"),
                 }
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
