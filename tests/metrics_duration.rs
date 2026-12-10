@@ -28,7 +28,8 @@ impl Workspace {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        support::git(&root, &["init", "-q"]);
         Self(root)
     }
 

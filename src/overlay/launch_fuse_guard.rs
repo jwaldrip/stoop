@@ -947,6 +947,24 @@ fn run_command(
     }
     if pid == 0 {
         drop(read_end);
+        // The guard is the command's parent. Arm the death signal before exec and
+        // close the race where the guard died before the signal was installed.
+        let armed = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        if armed != 0 || unsafe { libc::getppid() } != guard {
+            let errno = if armed != 0 {
+                unsafe { *libc::__errno_location() }
+            } else {
+                libc::ESRCH
+            };
+            unsafe {
+                libc::write(
+                    write_end.as_raw_fd(),
+                    (&errno as *const i32).cast(),
+                    std::mem::size_of::<i32>(),
+                );
+                libc::_exit(127);
+            }
+        }
         for signal in super::FORWARDED_SIGNALS {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = libc::SIG_DFL;
@@ -986,6 +1004,20 @@ fn run_command(
         }
     }
     drop(write_end);
+    #[cfg(feature = "fault-injection")]
+    if let Some((_, path)) = req
+        .env
+        .iter()
+        .find(|(key, _)| key == b"STOOP_TEST_KILL_HELPER_AFTER_SPAWN")
+    {
+        let path = PathBuf::from(OsString::from_vec(path.clone()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("stoop: test fault terminating guard after spawn");
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
     let mut status = None;
     let mut error = None;
     let mut abandoned = false;
@@ -999,7 +1031,11 @@ fn run_command(
             )
         };
         if n == exec_error.len() as isize {
-            error = Some(io::Error::from_raw_os_error(i32::from_ne_bytes(exec_error)).to_string());
+            error = Some(format!(
+                "{}{}",
+                crate::overlay::launch::COMMAND_START_FAILED,
+                io::Error::from_raw_os_error(i32::from_ne_bytes(exec_error))
+            ));
         }
         if owner_state(control, false).is_err() {
             abandoned = true;
@@ -1099,6 +1135,19 @@ fn guard(mut control: UnixStream) -> i32 {
         }
         control.write_all(b"G")?;
         owner_ack(&mut control, b'R')?;
+        // The server answers from here on. Check the roots before the command can reach them,
+        // so a mount that accepts the handshake and never answers cannot hang the command.
+        let elapsed =
+            crate::overlay::launch::mount_check_result(crate::overlay::launch::check_mounts(
+                roots.clone(),
+                crate::overlay::launch::MOUNT_CHECK_LIMIT,
+            ))?;
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            eprintln!(
+                "stoop: mount check answered in {:.2} ms",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
         owner_state(&control, false)?;
         started = true;
         let (raw, command_error, abandoned) = run_command(&control, &req, &mut mounts);

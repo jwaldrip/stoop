@@ -275,6 +275,8 @@ fn doctor_command(args: &[OsString]) -> i32 {
 
 fn main() {
     #[cfg(target_os = "linux")]
+    let _ = overlay::launch::startup_descriptors();
+    #[cfg(target_os = "linux")]
     {
         let command = std::env::args_os().nth(1);
         if command.as_deref() == Some(std::ffi::OsStr::new("__fuse_guard")) {

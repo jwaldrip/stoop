@@ -176,6 +176,7 @@ fn node_read_esm_events() {
 #[cfg(debug_assertions)]
 #[test]
 fn node_read_recorded_and_esm_exports() {
+    let _tracer = support::pin_tracer();
     check_node_read_recorded_and_esm_exports(true);
 }
 
@@ -238,12 +239,14 @@ fn node_dynamic_env_events() {
 #[cfg(debug_assertions)]
 #[test]
 fn node_dynamic_env_diagnostic_and_recording() {
+    let _tracer = support::pin_tracer();
     check_node_dynamic_env_diagnostic_and_recording(true);
 }
 
 #[cfg(debug_assertions)]
 #[test]
 fn node_enabling_hook_must_not_reuse_uninstrumented_proof() {
+    let _tracer = support::pin_tracer();
     let Some(node) = node() else { return };
     if !tracer() {
         return;
@@ -281,6 +284,7 @@ fn node_enabling_hook_must_not_reuse_uninstrumented_proof() {
 #[cfg(debug_assertions)]
 #[test]
 fn node_spec_end_to_end_steps_one_to_three() {
+    let _tracer = support::pin_tracer();
     let Some(node) = node() else { return };
     let argv = [node.to_str().unwrap(), "read.mjs"];
     let fixture = ShimFixture::new("node-spec-e2e");
@@ -395,6 +399,7 @@ fn node_enum_and_spawn_events() {
 #[cfg(debug_assertions)]
 #[test]
 fn node_enum_and_spawn_suppression() {
+    let _tracer = support::pin_tracer();
     check_node_enum_and_spawn_suppression(true);
 }
 
@@ -477,6 +482,7 @@ fn node_tracer_miss_refuses() {
 #[cfg(all(debug_assertions, unix))]
 #[test]
 fn node_bypass_covered_by_tracer() {
+    let _tracer = support::pin_tracer();
     let Some(node) = node() else { return };
     let fixture = ShimFixture::new("node-child-native-read");
     fixture.write("input.txt", "read by native child\n");
