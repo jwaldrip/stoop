@@ -55,6 +55,9 @@ jobs:
           mkdir -p "$W" "$S"
           if [ "$control_variant" = marker ]; then touch "$W/.metadata_never_index"; fi
           script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
+          if [ "$control_variant" = mount-mdutil ]; then
+            script="sudo -n mdutil -i off '$W' >/dev/null 2>&1 || exit 97; $script"
+          fi
           run_stoop "$D/first.err" "$script"
           rc=$?
           if [ "$rc" -ne 0 ] || ! grep -Fq 'stoop: not recorded: a process started by the command is still running' "$D/first.err"; then
@@ -92,6 +95,9 @@ jobs:
           sleep $ARGV[2];
           PERL
             script="perl '$D/hold.pl' '$W/config' '$D/ready' '$hold_seconds' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .1; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result"
+            if [ "$control_variant" = mount-mdutil ]; then
+              script="sudo -n mdutil -i off '$W' >/dev/null 2>&1 || exit 97; $script"
+            fi
             run_stoop "$D/run.err" "$script"
             rc=$?
             if [ -s "$D/ready" ]; then kill "$(cat "$D/ready")" 2>/dev/null || true; fi
@@ -107,7 +113,7 @@ jobs:
           done
           }
           all_failed="$controls_failed"
-          for variant in baseline sleep-0 sleep-2 files-0 files-20 marker mount-mdutil spotlight-off spotlight-on; do
+          for variant in baseline mount-mdutil; do
             files=200
             pause=15
             samples=20
@@ -144,7 +150,7 @@ jobs:
               continue
             fi
             case "$variant" in
-              baseline|marker|spotlight-off|spotlight-on)
+              baseline|marker|mount-mdutil|spotlight-off|spotlight-on)
                 echo "PROBE_CONTROL_SET variant=$variant begin"
                 safety_controls "$variant"
                 echo "PROBE_CONTROL_SET variant=$variant end"
@@ -173,7 +179,7 @@ jobs:
                 echo "PROBE_MOUNT_MDUTIL sample=$i rc=$rc begin"
                 cat "$D/index.log" 2>/dev/null || true
                 echo "PROBE_MOUNT_MDUTIL sample=$i end"
-                if [ "$rc" -eq 97 ] || ! grep -qi 'indexing disabled' "$D/index.log" 2>/dev/null; then
+                if [ "$rc" -eq 97 ] || ! grep -Eqi 'indexing( and searching)? disabled' "$D/index.log" 2>/dev/null; then
                   echo 'PROBE_INVALID variant=mount-mdutil mount indexing was not disabled'
                   cat "$D/first.err"
                   all_failed=1
