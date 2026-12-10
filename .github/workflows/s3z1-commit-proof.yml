@@ -24,7 +24,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for sha in 444eb979e364414f7680ebe160394e6408985e5d dc65a22ccdcc15ad50921964fa5d17599e686fd1 22698d3f49f74222d9db43dd27f3ee90f282c444 7f08c13ad4fc7225fb9e872dfa110023f4173930 7b0349aad07bb4abc400977c31205ad43bb70f2c a613b79d5e7e47560e6dba32d2477fe19fd61570 08ae0d1d09e02438bcddf23a1d1aa01505e5ddd5 a5d889da01432fecc1d732ab19e7b830fbe5f57c 8bf4a67aa7dcace8d4c89e7354f8698de303802b 1f5b5b73e30c6e7bc2b72ded0fe03c4cda672f09 17a6799393698e0d6eee90acb491c35c46c09168 fc49a5cd7f9b340c15e3ce7a7f756d8884c00433 03a8a1acbab05b27fe10fbca0287b7f4de26c8e7 8acb119c9865dfdbe19bddd4bcd30100477c228e a6944245574fa8ae74858b7a05069ae61459f51f 20e87bdc0e7a1d0e06d1d16a849d2b704598ca5e d91f0539dc67c03ba4ff793850cc769e256f820c d9012b7dc2f71204eedf04e66e4afc788e64a8b4; do
+          for sha in 444eb979e364414f7680ebe160394e6408985e5d dc65a22ccdcc15ad50921964fa5d17599e686fd1 22698d3f49f74222d9db43dd27f3ee90f282c444 7f08c13ad4fc7225fb9e872dfa110023f4173930 7b0349aad07bb4abc400977c31205ad43bb70f2c a613b79d5e7e47560e6dba32d2477fe19fd61570 08ae0d1d09e02438bcddf23a1d1aa01505e5ddd5 a5d889da01432fecc1d732ab19e7b830fbe5f57c 8bf4a67aa7dcace8d4c89e7354f8698de303802b 1f5b5b73e30c6e7bc2b72ded0fe03c4cda672f09 17a6799393698e0d6eee90acb491c35c46c09168 fc49a5cd7f9b340c15e3ce7a7f756d8884c00433 03a8a1acbab05b27fe10fbca0287b7f4de26c8e7 8acb119c9865dfdbe19bddd4bcd30100477c228e a6944245574fa8ae74858b7a05069ae61459f51f 20e87bdc0e7a1d0e06d1d16a849d2b704598ca5e d91f0539dc67c03ba4ff793850cc769e256f820c d9012b7dc2f71204eedf04e66e4afc788e64a8b4 0fbf0c73f84a5b76b3a64b1ae4e3e1483138e016; do
             git switch --detach "$sha"
             echo "CHECKING_COMMIT $sha"
             cargo check --locked --all-targets
@@ -43,12 +43,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d9012b7dc2f71204eedf04e66e4afc788e64a8b4
+          ref: 0fbf0c73f84a5b76b3a64b1ae4e3e1483138e016
       - uses: dtolnay/rust-toolchain@stable
       - run: sudo apt-get update && sudo apt-get install -y fuse3 nfs-common
       - name: Run affected integration paths
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           failed=0
           run_case() {
@@ -82,11 +83,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d9012b7dc2f71204eedf04e66e4afc788e64a8b4
+          ref: 0fbf0c73f84a5b76b3a64b1ae4e3e1483138e016
       - uses: dtolnay/rust-toolchain@stable
       - name: Assert an old proof is not already an overlay proof
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           sed -i '/let old_proof = fs::read(&proof_path).unwrap();/a\    assert!(String::from_utf8_lossy(\&old_proof).contains("overlay-"), "negative control: old proof has no overlay provenance");' tests/provenance.rs
           cargo test --locked --test provenance old_tracer_proof_is_replaced_by_reusable_overlay_proof -- --exact --nocapture > "$RUNNER_TEMP/negative.log" 2>&1
@@ -104,11 +106,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d9012b7dc2f71204eedf04e66e4afc788e64a8b4
+          ref: 0fbf0c73f84a5b76b3a64b1ae4e3e1483138e016
       - uses: dtolnay/rust-toolchain@stable
       - name: Run full suite
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           log="$RUNNER_TEMP/s3z1-macos-suite.log"
           cargo test --locked --no-fail-fast > "$log" 2>&1
@@ -124,6 +127,7 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           mkdir -p "$RUNNER_TEMP/s3z1-macos-ignored"
           for target in roles_e2e shared_pass_e2e relay_shared_e2e; do
@@ -164,7 +168,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d9012b7dc2f71204eedf04e66e4afc788e64a8b4
+          ref: 0fbf0c73f84a5b76b3a64b1ae4e3e1483138e016
       - uses: dtolnay/rust-toolchain@stable
       - name: Require guard to fail on supported Windows
         shell: pwsh
@@ -180,3 +184,4 @@ jobs:
             throw "Guard did not reject supported Windows, cargo exit $code"
           }
           Write-Host 'UNSUPPORTED_WINDOWS_GUARD_REJECTED_SUPPORTED_BUILD'
+          exit 0
