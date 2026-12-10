@@ -495,6 +495,11 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     for (export, root) in &roots {
         if debug {
             eprintln!("stoop: overlay mounting {}", root.display());
+            crate::overlay::probe_log(&format!(
+                "MACGIT mount_begin epoch_us={} root={}",
+                crate::overlay::probe_epoch_us(),
+                root.display()
+            ));
         }
         let source = format!("<{}>:{}{}{}", socket.display(), secret, "/", export);
         let options = format!("vers=3,port={},mountport={},locallocks,nobrowse,nordirplus,intr,rwsize=1048576,noatime", socket.display(), socket.display());
@@ -514,6 +519,13 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         let result = wait_child(&mut child, &control, Duration::from_secs(15), false);
         if debug {
             eprintln!("stoop: overlay mount helper returned");
+        }
+        if debug {
+            crate::overlay::probe_log(&format!(
+                "MACGIT mount_done epoch_us={} root={}",
+                crate::overlay::probe_epoch_us(),
+                root.display()
+            ));
         }
         // A mount may have succeeded even when the helper died before reporting it.
         let reported_mounted = matches!(&result, Ok(Some(status)) if status.success());
@@ -578,30 +590,37 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                 command.spawn()
             };
             if debug {
-                let (_, micros) = crate::overlay::nfs::probe_context();
-                eprintln!(
-                    "MACGIT phase=command_spawn epoch_us={micros} guard_pid={}",
-                    std::process::id()
-                );
+                eprintln!("stoop: overlay starting command");
+            }
+            if debug {
+                crate::overlay::probe_log(&format!(
+                    "MACGIT command_spawn epoch_us={} mounted={}",
+                    crate::overlay::probe_epoch_us(),
+                    mounted
+                        .iter()
+                        .map(|(root, _)| root.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ));
             }
             match run_watched(&control, start) {
                 Ok(Watched::Done(Ok(mut child))) => {
                     if debug {
-                        let (_, micros) = crate::overlay::nfs::probe_context();
-                        eprintln!(
-                            "MACGIT phase=command_started epoch_us={micros} pid={}",
+                        crate::overlay::probe_log(&format!(
+                            "MACGIT command_started epoch_us={} pid={}",
+                            crate::overlay::probe_epoch_us(),
                             child.id()
-                        );
+                        ));
                     }
                     let _ = writeln!(control, "pid {}", child.id());
                     match wait_child(&mut child, &control, Duration::MAX, true) {
                         Ok(Some(status)) => {
                             if debug {
-                                let (_, micros) = crate::overlay::nfs::probe_context();
-                                eprintln!(
-                                    "MACGIT phase=command_exited epoch_us={micros} pid={}",
+                                crate::overlay::probe_log(&format!(
+                                    "MACGIT command_exited epoch_us={} pid={}",
+                                    crate::overlay::probe_epoch_us(),
                                     child.id()
-                                );
+                                ));
                             }
                             command_status = Some(status);
                             let _ = writeln!(control, "status {}", status.into_raw());
@@ -627,6 +646,10 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     }
     if debug {
         eprintln!("stoop: overlay unmounting");
+        crate::overlay::probe_log(&format!(
+            "MACGIT unmount_begin epoch_us={}",
+            crate::overlay::probe_epoch_us()
+        ));
     }
     let mut teardown_failed = false;
     for (root, reported_mounted) in mounted.iter().rev() {

@@ -236,3 +236,25 @@ mod recorder;
 mod smb;
 #[cfg(unix)]
 pub(crate) mod trace_adapter;
+
+/// Probe only: append one line to a fixed file, so its output survives the suite's temporary directory.
+#[allow(dead_code)]
+pub(crate) fn probe_log(line: &str) {
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/macgit-probe.log")
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// Probe only: wall-clock microseconds since the Unix epoch.
+#[allow(dead_code)]
+pub(crate) fn probe_epoch_us() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+}

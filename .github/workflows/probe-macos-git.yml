@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 jobs:
-  probe:
-    name: Git-touch attribution (${{ matrix.runner }})
+  semantics:
+    name: Semantics under attribution (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Build instrumented revision
-        run: cargo build --locked --bin stoop --features fault-injection
-      - name: Capture NFS and filesystem attribution
+      - name: Build the revision under test
+        run: cargo build --locked --bin stoop
+      - name: Run the semantics suite under file-system attribution
         run: /bin/bash scripts/probe-macos-git.sh "$GITHUB_WORKSPACE/target/debug/stoop"
