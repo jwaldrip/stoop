@@ -68,7 +68,7 @@ fn stderr(output: &Output) -> String {
 fn assert_recorded(output: &Output) {
     assert!(output.status.success(), "{}", stderr(output));
     assert!(
-        stderr(output).contains("recorded"),
+        stderr(output).contains("stoop: recorded "),
         "not recorded: {}",
         stderr(output)
     );

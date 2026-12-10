@@ -39,18 +39,18 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
   <img src="assets/demo-terminal-dark.png#gh-dark-mode-only" alt="Terminal: stoop records a tracked file, skips an unchanged run, then explains that an edit makes the command run." width="760">
 </p>
 
-<p align="center"><sub>Captured from the overlay on Linux x86-64 at integration commit <code>f693a77c</code>. Environment diagnostics are omitted from the explanation.</sub></p>
+<p align="center"><sub>Captured from the overlay on Linux x86-64. Environment diagnostics are omitted from the explanation.</sub></p>
 
 ## How it works
 
 1. Watch: stoop serves the repository through a filesystem overlay and observes the command's requests through that mount.
 2. Record: A passing run can record the contents of tracked files, absent names, directory listings, relevant environment, and outputs inside the repository.
 3. Compare: Next time stoop checks those inputs, the effective ignore rules, outputs, and any probe results. If they match, the command is skipped.
-4. When unsure, run: A missing proof or an unavailable overlay makes the command run. Unsafe observations prevent a proof from being recorded.
+4. When unsure, run: A missing proof or clean pre-mount refusal runs the command once without a proof. Unsafe observations prevent recording, and if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.
 
 In a Git repository only tracked files count by content. A file Git does not track never counts by content, even when the command reads it, and nothing under a directory that holds no tracked file counts by content, such as `node_modules`, `dist` or `target`. An observed untracked path outside `.git` and the ignore rules can be held as absent from Git at its topmost untracked prefix. Adding that prefix or a path below it makes a matching proof run again. A tracked file counts by content when the command opens it, and also when the command gets its attributes through a stat or an attribute-bearing listing. A names-only directory listing counts the tracked names in that directory, except at the repository root, whose listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.
 
-The overlay does not observe files outside the repository, network activity, the clock, or randomness. Files Git does not track are served through the mount, but their content never counts. A toolchain updated in place outside the repository is not detected.
+The overlay does not observe files outside the repository, network activity, the clock, or randomness. Files Git does not track are served through the mount, but their content never counts. A toolchain updated in place outside the repository is not detected. A command that renames an existing folder and then reads a file inside it can miss that file's prior bytes and produce a stale skip ([issue #330](https://github.com/jwaldrip/stoop/issues/330)).
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
@@ -147,12 +147,12 @@ The SHA-256 check detects corruption and a tampered mirror, but a compromised re
 
 Linux tries four mount tiers in order: `fuse-userns`, `fuse-sudo`, `nfs-sudo`, then `fuse-host`. The first three use private namespaces; the last is visible host-wide. `STOOP_OVERLAY_TIERS` selects or reorders tiers for diagnosis.
 
-<!-- TODO-MAIN G-C: speed rows from the PR #301 gate run -->
+<!-- TODO-MAIN G-C: speed summary from the matrix run -->
 See the [overlay measurements](docs/overlay-measurements.md).
 
 macOS uses a loopback NFS mount. If `mount_nfs` is refused, check the Network Volumes privacy permission. A process working in the repository root can prevent recording; see the [macOS limits](https://stoop.build/docs/blind-spots.html#macos-busy).
 
-Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when no mount starts, the command runs without a proof and returns its own exit status. Run `stoop doctor` to check the host.
+Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when a mount refuses cleanly before the command starts, the command runs once without a proof and returns its own exit status. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof. Run `stoop doctor` to check the host.
 
 There is no Windows installer yet: build it with `cargo build --release`. On Windows, `stoop mcp`, `stoop plan` and `--status-fd` are not available, and `stoop sh` needs Git for Windows' `bash` on `PATH`: it skips the WSL launcher in System32 when it finds another `bash.exe` on an absolute `PATH` entry, and uses the bare name otherwise, which Windows can resolve to that launcher.
 
@@ -160,7 +160,7 @@ There is no Windows installer yet: build it with `cargo build --release`. On Win
 
 On Unix, `stoop run --status-fd N -- command ...` writes JSON lines to an inherited writable descriptor numbered 3 or higher. Use a private pipe inaccessible to the command, drain it concurrently, and preserve the complete stream through EOF. Close all aliases visible to the child. Close-on-exec prevents direct inheritance, but does not protect a reachable file or another process's descriptor from same-user access. Windows does not support this option.
 
-`{"event":"launched"}` precedes an attempt to start the command; it can also precede a failed spawn. A final `event: "result"` object contains `decision` (`ran`, `skipped`, `refused`, or `error`), `how`, `key`, `traced`, `exit`, and `started`. A restore can add `restored` with `entries` and `bytes`. `started` means the launch event was written, not that spawn succeeded. A command exiting 2 reports `exit: 2` and `started: true`. Exit status semantics are unchanged. `how` is recorded, unrecorded, failed, untraced, units, skipped, or refused. The key can be empty or null when no proof was selected. The `traced` field reflects the recording disposition and can misclassify unrecorded plain runs and diagnostics.
+`{"event":"launched"}` precedes an attempt to start the command; it can also precede a failed spawn. A final `event: "result"` object contains `decision` (`ran`, `skipped`, `refused`, or `error`), `how`, `key`, `traced`, `exit`, and `started`. A restore can add `restored` with `entries` and `bytes`. `started` means the launch event was written, not that spawn succeeded. A command exiting 2 reports `exit: 2` and `started: true`. Exit status semantics are unchanged. `how` is recorded, unrecorded, failed, untraced, skipped, or refused. The key can be empty or null when no proof was selected. The `traced` field reflects the recording disposition and can misclassify unrecorded plain runs and diagnostics.
 
 After stoop exits and the complete, intact stream has been read, a wrapper may retry only on a trusted `result` with `decision: "refused"` and `retry_safe: true`, with no launch event. Empty, malformed, truncated, or inaccessible streams are unknown and never authorize a retry. A launch without a result is also unknown, including when panic recovery replaces stoop with the command and exits normally. A skipped result is success and must not be rerun. The retry guarantee concerns the wrapped command and output restoration; helpers and metrics can have side effects.
 
@@ -171,7 +171,7 @@ After stoop exits and the complete, intact stream has been read, a wrapper may r
 | Other hook refusal, invalid restore or store route | Error result; no automatic retry |
 | Unusable proof store | May run without recording; launch event before command |
 | Expanded or ambiguous hook shapes | Runs the recovered full form or the typed argv; launch event before command |
-| `STOOP_OFF`, or an overlay that cannot start | Launch event before command, then result |
+| `STOOP_OFF`, or a clean pre-mount overlay refusal | Launch event before command, then result |
 | Stoop killed or crashes after launch | Launch event remains; result may be absent, so outcome is unknown |
 | Valid proof skip | Skipped result, no launch event; do not rerun |
 

@@ -4,7 +4,7 @@
 <p>macOS uses loopback NFS and has a <a href="blind-spots.html#macos-busy">repository-root process limit</a>. Windows source builds use a built-in SMB server and need build 26100 or later; no Windows release binary is available yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive.</p>
 <p>Only tracked files count by content in a Git repository. An observed untracked path outside <code>.git</code> and the ignore rules can be held as absent from Git at its topmost untracked prefix. A tracked file counts by content when the command opens it, and also when it receives the file's attributes, through a stat or an attribute-bearing listing. A names-only listing counts tracked names after ignore rules; the repository root's listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.</p>
 <p>Windows directory enumerations carry attributes; on Linux and macOS this depends on the tool. Files outside the repository, including toolchains, are not observed.</p>
-<p>If no mount starts, stoop runs the command without a proof and returns its exit status. See <a href="blind-spots.html">the limits</a> before relying on a skip.</p>
+<p>If a mount refuses cleanly before the command starts, stoop runs the command once without a proof and returns its exit status; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof. See <a href="blind-spots.html">the limits</a> before relying on a skip.</p>
 <p>See the <a href="https://github.com/jwaldrip/stoop/blob/main/docs/overlay-measurements.md">overlay measurements</a>.</p>
 
 <h2 id="proof">The proof</h2>
@@ -68,7 +68,7 @@
   <tbody>
     <tr><td>No matching proof, an expired proof, or <code>STOOP_FULL=1</code></td><td>Runs; an eligible passing run records a proof.</td></tr>
     <tr><td>The command fails</td><td>Returns its code; not recorded.</td></tr>
-    <tr><td>The overlay cannot start</td><td>Runs without a proof and returns the command's code. The message gives the reason.</td></tr>
+    <tr><td>The mount refuses cleanly before launch</td><td>Runs once without a proof and returns the command's code. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</td></tr>
     <tr><td>A path the command accesses, or a symbolic link target, is not valid UTF-8</td><td>Not recorded.</td></tr>
     <tr><td>A file differs from an earlier recorded read of this step while its size and whole-second modification time match</td><td>Not recorded when the earlier proof and witness are in the same store. See <a href="blind-spots.html#metadata">the limits</a>.</td></tr>
     <tr><td>The command writes a GitHub Actions file command</td><td>Not recorded.</td></tr>

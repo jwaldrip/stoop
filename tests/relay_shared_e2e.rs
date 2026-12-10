@@ -624,7 +624,6 @@ fn flush_prints_service_cap_reason_without_losing_the_pass_count() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
     let service = FakeService::start();
     let fixture = Fixture::start(&service.origin);
@@ -641,7 +640,7 @@ fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
         String::from_utf8_lossy(&first.stderr)
     );
     assert_eq!(first.stdout, b"ran");
-    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    assert!(String::from_utf8_lossy(&first.stderr).contains("stoop: recorded "));
     let flushed = fixture
         .cli()
         .args(["relay", "flush", "--deadline-ms", "10000"])

@@ -6161,12 +6161,20 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     }
                     _ => (reason.as_str(), None),
                 };
-                eprintln!("stoop: not recorded: {}", safe(display));
+                #[cfg(target_os = "macos")]
+                let (reason_line, detail) = display.split_once('\n').unwrap_or((display, ""));
+                #[cfg(not(target_os = "macos"))]
+                let reason_line = display;
+                eprintln!("stoop: not recorded: {}", safe(reason_line));
+                #[cfg(target_os = "macos")]
+                if !detail.is_empty() {
+                    eprintln!("stoop: {}", safe(detail));
+                }
                 if let Some(paths) = paths {
                     let (count, paths) = paths.split_once('\0').unwrap_or(("0", ""));
                     let count = count.parse::<usize>().unwrap_or(0);
                     eprintln!("{}", still_open_paths_line(count, paths, redact_paths()));
-                } else if display == crate::overlay::launch::CHECKOUT_BUSY
+                } else if reason == crate::overlay::launch::CHECKOUT_BUSY
                     && std::env::var_os("STOOP_DEBUG").is_none()
                 {
                     eprintln!("stoop: set STOOP_DEBUG=1 to list the processes holding it");
@@ -7049,7 +7057,7 @@ fn launch_overlay(
     use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
     use crate::overlay::Host;
     #[cfg(target_os = "macos")]
-    use crate::overlay::{launch::Launcher, Bind, Server};
+    use crate::overlay::{launch::Launcher, Bind};
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::process::ExitStatusExt;
 
@@ -7115,12 +7123,17 @@ fn launch_overlay(
     };
     #[cfg(target_os = "macos")]
     let (result, shutdown) = {
-        let mut server =
-            crate::overlay::nfs::NfsServer::start(host_for_server, Bind::UnixSocket(socket))?;
-        let result = crate::overlay::launch_unix::MacLauncher.launch(&spec, server.as_mut());
+        let late = Arc::new(crate::overlay::nfs::LateWrites::default());
+        let mut server = crate::overlay::nfs::NfsServer::start_counting(
+            host_for_server,
+            Bind::UnixSocket(socket),
+            Arc::clone(&late),
+        )?;
+        let launcher = crate::overlay::launch_unix::MacLauncher::default();
+        let result = launcher.launch(&spec, server.as_mut());
         let shutdown = server.shutdown();
         drop(server);
-        (result, shutdown)
+        (launcher.settle(result, &late), shutdown)
     };
     #[cfg(target_os = "linux")]
     let (result, shutdown, overlay_frontend) = launch_linux_overlay(&spec, host_for_server);

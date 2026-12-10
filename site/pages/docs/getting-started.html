@@ -8,7 +8,7 @@
 <pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
 <span class="p">$</span> cargo build --release      <span class="c"># binary at target/release/stoop</span></code></pre>
 <div class="note">
-  <p><strong>stoop uses a filesystem overlay.</strong> Linux uses FUSE or NFS, and macOS uses NFS. A process working in the macOS repository root can prevent recording; see the <a href="blind-spots.html#macos-busy">macOS limits</a>. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount cannot start, the command runs without a proof.</p>
+  <p><strong>stoop uses a filesystem overlay.</strong> Linux uses FUSE or NFS, and macOS uses NFS. A process working in the macOS repository root can prevent recording; see the <a href="blind-spots.html#macos-busy">macOS limits</a>. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount refuses cleanly before the command starts, the command runs once without a proof; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</p>
 </div>
 
 <h2 id="first-run">Wrap a command</h2>
@@ -31,7 +31,7 @@ stoop: dir "."
 proof 1 (0s ago):
   changed: sample.txt
 stoop: would run demo: input sample.txt changed</code></pre>
-<p>The run, skip and explanation are excerpts captured from the overlay on Linux x86-64 at integration commit <code>f693a77c</code>. The explanation omits environment diagnostics.</p>
+<p>The run, skip and explanation are excerpts captured from the overlay on Linux x86-64. The explanation omits environment diagnostics.</p>
 
 <h2 id="manage">Look at what it kept</h2>
 <pre><code><span class="p">$</span> stoop ls
@@ -47,7 +47,7 @@ demo	1 proofs	1 inputs	created 1796927697	dir "."	platform "linux/x86_64 overlay
 <p>Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext, so anyone who can restore a shared cache can read them. See the <a href="cli.html#opt-restore">restore options and limits</a>.</p>
 
 <h2 id="not-recorded">When it refuses to record</h2>
-<p>When the overlay cannot start, stoop runs the command without a proof and returns its exit status. It also declines to record an unsafe observation, such as a changed probe or a file that differs from an earlier recorded read while keeping its size and whole-second modification time. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
+<p>When a mount refuses cleanly before the command starts, stoop runs the command once without a proof and returns its exit status; if a launch or teardown failure leaves command start or cleanup uncertain, it does not retry and can exit 1 without a proof. It also declines to record an unsafe observation, such as a changed probe or a file that differs from an earlier recorded read while keeping its size and whole-second modification time. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
 
 <h2 id="ci">Then put it in CI</h2>
 <p>In GitHub Actions, add the action after checkout and use <code>stoop sh</code> as the job's shell. The <code>run:</code> lines stay plain:</p>
@@ -68,4 +68,4 @@ demo	1 proofs	1 inputs	created 1796927697	dir "."	platform "linux/x86_64 overlay
       - <span class="k">run</span>: cargo test</code></pre>
 <p>The action hashes and attests the recording job's scoped store, then verifies it before check jobs use it. Without a trusted attestation, check jobs run cold. The recipe covers the trust limits and other providers.</p>
 <p><a href="ci.html">CI recipes</a> has the full workflow, plus GitLab CI, CircleCI and Buildkite.</p>
-<p>Runner limits, including the sandbox step, are in <a href="ci.html#runner-mounts">the runner notes</a>.</p>
+<p>Runner and platform limits are in <a href="ci.html#runner-mounts">the runner notes</a>.</p>

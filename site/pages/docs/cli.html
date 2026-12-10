@@ -45,7 +45,7 @@
 
 <h2 id="changed-hook">Changed-unit hook</h2>
 <p>Existing commands can still pass a quoted <code>'{changed}'</code> placeholder or <code>'$STOOP_CHANGED'</code>. On a miss, stoop removes the placeholder and its owning option before running the full command. It prints the removed arguments; a whole-command proof can still skip an unchanged run. <code>--literal</code> passes the placeholder unchanged.</p>
-<p>Unit mode has been removed. Legacy <code>.stoop.toml</code> unit settings produce a warning, while matching option arity declarations still guide placeholder removal.</p>
+<p>Unit mode was removed in 0.8.0. Legacy <code>.stoop.toml</code> unit settings produce a warning, while matching option arity declarations still guide placeholder removal.</p>
 <p>Stoop detects common quoting mistakes and exits 2 before anything runs: a comma inside braces, a <code>|</code> or <code>;</code> outside quotes, a cut-off placeholder, a brace-expanded word such as <code>changed:*.t</code>, or a placeholder in shell code or a shell command's <code>$0</code>. An undeclared option with an ambiguous value extent is refused. Attach the placeholder, put it immediately after its option or after <code>--</code>, or declare the option in <code>.stoop.toml</code>.</p>
 <p>On the first run of a placeholder argv, stoop records that argv before running it, whatever the result. The record is not a proof and never causes a skip. If a later invocation has the placeholder removed or emptied, stoop recovers its full form only when the recorded form and configuration still agree. Changed configuration and conflicting configured forms are refused with exit 2. To refresh a stale record after changing configuration, run the same command again with the placeholder quoted. Multiple unconfigured legacy matches run as typed without a skip.</p>
 <h3 id="quoting">Quoting</h3>
@@ -106,7 +106,7 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dt id="opt-allow-network">--allow-network</dt>
   <dd>Accepted for compatibility and has no effect. The overlay does not observe network activity.</dd>
   <dt id="opt-observer">--observer auto|overlay</dt>
-  <dd>Both values use the overlay. If it cannot start, the command runs without a proof.</dd>
+  <dd>Added in 0.8.0; in this release both values select the overlay. A clean pre-mount refusal runs the command once without a proof and returns its exit status; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</dd>
   <dt id="opt-max-age">--max-age DUR</dt>
   <dd>A proof stops counting after DUR: <code>90s</code>, <code>30m</code>, <code>12h</code>, <code>7d</code>, or a bare number of seconds. Default <code>7d</code>; <code>0</code> means never expire.</dd>
   <dt id="opt-max-size">--max-size SIZE</dt>
@@ -141,7 +141,7 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
 <tr><td>Other hook refusal, invalid restore or store route</td><td>Error result; no automatic retry</td></tr>
 <tr><td>Unusable proof store</td><td>May run without recording; launch event before command</td></tr>
 <tr><td>Expanded or ambiguous hook shapes</td><td>Runs the recovered full form or typed argv; launch event before command</td></tr>
-<tr><td>STOOP_OFF, or an overlay that cannot start</td><td>Launch event before command, then result</td></tr>
+<tr><td>STOOP_OFF, or a clean pre-mount overlay refusal</td><td>Launch event before command, then result</td></tr>
 <tr><td>Stoop killed or crashes after launch</td><td>Launch event remains; a missing result means unknown outcome</td></tr>
 <tr><td>Valid proof skip</td><td>Skipped result, no launch event; do not rerun</td></tr>
 </tbody></table>
@@ -184,7 +184,7 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
 <p class="note">These are switches. A variable that is empty, or set to <code>0</code>, <code>false</code>, <code>no</code> or <code>off</code>, is off; anything else is on. That makes the common CI idiom <code>STOOP_SYNC_WRITE: ${{ github.ref == 'refs/heads/main' &amp;&amp; '1' || '' }}</code> safe: the empty string on a pull request does not turn publishing on. An empty <code>STOOP_SYNC</code> or <code>STOOP_STORE</code> counts as unset.</p>
 
 <h2 id="split">Unit mode</h2>
-<p>Unit mode has been removed. Legacy placeholders run the full command on a miss, and <code>stoop forget --units</code> is no longer supported.</p>
+<p>Unit mode was removed in 0.8.0. Legacy placeholders run the full command on a miss, and <code>stoop forget --units</code> is no longer supported.</p>
 
 <h2 id="exit-codes">Exit codes</h2>
 <table>
@@ -217,7 +217,7 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dt>stoop: not recorded: REASON</dt>
   <dd>The run passed but couldn't be vouched for. See <a href="how-it-works.html#fails-wide">when it runs anyway</a>.</dd>
   <dt>stoop: not traced (overlay could not start: &lt;reasons&gt;); running without a proof</dt>
-  <dd>The mount could not start. The command runs and its exit status is returned. On Linux, the reasons name each attempted tier.</dd>
+  <dd>The mount refused cleanly before the command started. The command runs once without a proof and its exit status is returned. On Linux, the reasons name each attempted tier. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</dd>
   <dt>stoop: not recorded: PATH changed but kept its size and modification time, so a cache keyed on them may be stale; touch it to record</dt>
   <dd>A file differs from what an earlier recorded run of this step read, while its size and whole-second modification time match. The check needs the earlier proof and witness in the same store. No proof is saved, and the command keeps its exit status. See <a href="blind-spots.html#metadata">the limits</a>.</dd>
 </dl>

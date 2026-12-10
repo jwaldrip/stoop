@@ -70,7 +70,7 @@
 
     <figure class="shot">
       <div class="photo"><img src="images/01-stoop.webp" srcset="images/01-stoop-800.webp 800w, images/01-stoop.webp 1024w" sizes="(max-width: 900px) 100vw, 40vw" width="1024" height="1536" alt="A peregrine falcon in its stoop, wings folded, plunging head first through a cold morning sky above a limestone valley." fetchpriority="high"></div>
-      <div class="term" data-title="linux x86-64, overlay f693a77c" role="img" aria-label="Terminal session: stoop records a tracked file, skips an unchanged run, then explains why an edit makes the command run.">
+      <div class="term" data-title="linux x86-64, overlay" role="img" aria-label="Terminal session: stoop records a tracked file, skips an unchanged run, then explains why an edit makes the command run.">
         <div class="cmd">stoop run --key demo -- cat sample.txt</div>
         <div class="out">stoop: run demo: no proof yet</div>
         <div class="out">hello overlay</div>
@@ -85,7 +85,7 @@ proof 1 (0s ago):
         <div class="elide">Environment diagnostics omitted</div>
         <div class="out run">stoop: would run demo: input sample.txt changed</div>
       </div>
-      <figcaption>Captured from the overlay on Linux x86-64 at integration commit <code>f693a77c</code>. Environment diagnostics are omitted.</figcaption>
+      <figcaption>Captured from the overlay on Linux x86-64. Environment diagnostics are omitted.</figcaption>
     </figure>
   </div>
 </header>
@@ -169,7 +169,7 @@ proof 1 (0s ago):
       </div>
       <div class="panel" role="tabpanel" id="q4" aria-labelledby="b4">
         <h3 class="vh">When unsure, run</h3>
-        <p>A missing or expired proof makes the command run. An unavailable overlay runs the command without a proof, and an unsafe observation prevents recording.</p>
+        <p>A missing or expired proof makes the command run. A clean pre-mount refusal runs the command once without a proof, unsafe observations prevent recording, and an uncertain launch or teardown failure does not retry and can return 1 without a proof.</p>
         <p>Network activity is outside the overlay. A network-dependent command can still be recorded and skipped, so use a probe when its result depends on external state.</p>
         <p><a href="docs/blind-spots.html">Blind spots and how to cover them</a></p>
       </div>

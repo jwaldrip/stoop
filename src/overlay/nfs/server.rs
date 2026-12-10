@@ -120,6 +120,30 @@ impl Drop for Active {
 
 impl Server for NfsServer {
     fn start(host: Arc<dyn Host>, bind: Bind) -> io::Result<Box<dyn Running>> {
+        Self::start_inner(
+            host,
+            bind,
+            #[cfg(target_os = "macos")]
+            None,
+        )
+    }
+}
+
+impl NfsServer {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn start_counting(
+        host: Arc<dyn Host>,
+        bind: Bind,
+        late: Arc<super::LateWrites>,
+    ) -> io::Result<Box<dyn Running>> {
+        Self::start_inner(host, bind, Some(late))
+    }
+
+    fn start_inner(
+        host: Arc<dyn Host>,
+        bind: Bind,
+        #[cfg(target_os = "macos")] late: Option<Arc<super::LateWrites>>,
+    ) -> io::Result<Box<dyn Running>> {
         let mut random = [0u8; 16];
         SystemRandom::new()
             .fill(&mut random)
@@ -167,6 +191,12 @@ impl Server for NfsServer {
         let sockets: Arc<Mutex<std::collections::HashMap<u64, Box<dyn Connection>>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         host.set_no_opens(true);
+        #[cfg(target_os = "macos")]
+        let served = Arc::new(match late {
+            Some(late) => super::virtual_host::VirtualHost::counting(Arc::clone(&host), late),
+            None => super::virtual_host::VirtualHost::new(Arc::clone(&host)),
+        });
+        #[cfg(not(target_os = "macos"))]
         let served = Arc::new(super::virtual_host::VirtualHost::new(Arc::clone(&host)));
         let shared = match super::protocol::State::new(served, endpoint.secret.clone()) {
             Ok(shared) => Arc::new(shared),

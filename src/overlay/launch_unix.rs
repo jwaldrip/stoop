@@ -70,7 +70,56 @@ use super::launch::{
 };
 use super::{Bind, Running};
 
-pub(crate) struct MacLauncher;
+#[derive(Default)]
+pub(crate) struct MacLauncher {
+    ended: std::sync::atomic::AtomicU64,
+    retried: AtomicBool,
+}
+
+impl MacLauncher {
+    pub(crate) fn settle(
+        &self,
+        result: Result<ExitStatus, LaunchError>,
+        late: &super::nfs::LateWrites,
+    ) -> Result<ExitStatus, LaunchError> {
+        let ended = self.ended.load(Ordering::SeqCst);
+        let retried = self.retried.load(Ordering::SeqCst);
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            let (total, failed) = late.counts_after(ended);
+            eprintln!(
+                "stoop: overlay modifying requests after command exit: {total} failed={failed} retried={retried}"
+            );
+        }
+        #[cfg(feature = "fault-injection")]
+        let ignore_late = std::env::var_os("STOOP_TEST_IGNORE_LATE_WRITES").is_some();
+        #[cfg(not(feature = "fault-injection"))]
+        let ignore_late = false;
+        let Ok(status) = result else {
+            return result;
+        };
+        if ended == 0 {
+            return Err(LaunchError {
+                source: io::Error::other(format!(
+                    "{NOT_RECORDED}overlay watchdog omitted command end timestamp"
+                )),
+                child_started: true,
+                teardown_failed: false,
+                status: Some(status),
+            });
+        }
+        if !ignore_late && late.latest() > ended {
+            return Err(LaunchError {
+                source: io::Error::other(format!(
+                    "{NOT_RECORDED}a request to change the checkout finished after the command ended"
+                )),
+                child_started: true,
+                teardown_failed: false,
+                status: Some(status),
+            });
+        }
+        Ok(status)
+    }
+}
 
 // Lock files must remain in place: unlinking a locked inode lets another process
 // create and lock a different inode for the same root.
@@ -237,6 +286,7 @@ impl Launcher for MacLauncher {
         let mut line = String::new();
         let mut started = false;
         let mut status = None;
+        let mut detail = None;
         loop {
             line.clear();
             match reader.read_line(&mut line) {
@@ -278,7 +328,27 @@ impl Launcher for MacLauncher {
                 continue;
             }
             if let Some(raw) = line.strip_prefix("status ") {
-                status = raw.trim().parse::<i32>().ok().map(ExitStatus::from_raw);
+                let mut fields = raw.split_whitespace();
+                status = fields
+                    .next()
+                    .and_then(|raw| raw.parse::<i32>().ok())
+                    .map(ExitStatus::from_raw);
+                let ended = fields
+                    .next()
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .unwrap_or(0);
+                self.ended.store(ended, Ordering::SeqCst);
+                continue;
+            }
+            if line.starts_with("retried ") {
+                self.retried.store(true, Ordering::SeqCst);
+                if std::env::var_os("STOOP_DEBUG").is_some() {
+                    eprintln!("stoop: overlay {}", line.trim_end());
+                }
+                continue;
+            }
+            if let Some(note) = line.strip_prefix("detail ") {
+                detail = Some(note.trim_end().to_owned());
                 continue;
             }
             if line == "done\n" {
@@ -295,12 +365,12 @@ impl Launcher for MacLauncher {
                 });
             }
             if let Some(reason) = line.strip_prefix("error ") {
-                return Err(fail(
-                    io::Error::other(reason.trim().to_owned()),
-                    started,
-                    false,
-                    status,
-                ));
+                let mut reason = reason.trim().to_owned();
+                if let Some(detail) = detail.take() {
+                    reason.push('\n');
+                    reason.push_str(&detail);
+                }
+                return Err(fail(io::Error::other(reason), started, false, status));
             }
             if let Some(reason) = line.strip_prefix("teardown ") {
                 return Err(fail(
@@ -411,6 +481,114 @@ fn working_in(roots: &[PathBuf], ours: &[i32]) -> io::Result<Vec<Occupant>> {
         });
     }
     Ok(occupants)
+}
+
+fn holder_detail(holders: &[(String, i32)]) -> String {
+    let names = holders
+        .iter()
+        .take(3)
+        .map(|(name, pid)| format!("{name} (pid {pid})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if holders.len() > 3 {
+        format!(" and {} more", holders.len() - 3)
+    } else {
+        String::new()
+    };
+    format!("held open by: {names}{more}")
+}
+
+fn bounded_holder_detail(scan: io::Result<Vec<(String, i32)>>) -> Option<String> {
+    match scan {
+        Ok(holders) if holders.is_empty() => {
+            Some("held open by a process this user cannot see".to_owned())
+        }
+        Ok(holders) => Some(holder_detail(&holders)),
+        Err(_) => None,
+    }
+}
+
+fn scan_holders(
+    root: &Path,
+    control: &UnixStream,
+    ours: &[i32],
+    debug: bool,
+) -> io::Result<Vec<(String, i32)>> {
+    let root = root.to_path_buf();
+    let output = match run_watched(control, Some(Duration::from_secs(3)), move |_| {
+        Command::new("/usr/sbin/lsof")
+            .args(["-n", "-P", "-w", "+c", "0", "-Fpc", "+f", "--"])
+            .current_dir("/")
+            .arg(root)
+            .output()
+    })? {
+        Watched::Done(output) => output?,
+        Watched::TimedOut => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "holder scan timed out",
+            ))
+        }
+        Watched::OwnerExited(_) => return Err(io::Error::other("owner exited during holder scan")),
+    };
+    if debug {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            eprintln!("stoop: busy holder: {line}");
+        }
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            eprintln!("stoop: busy holder: {line}");
+        }
+        eprintln!("stoop: busy holder: lsof exit {}", output.status);
+    }
+    if !output.status.success()
+        && !(output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && output.stderr.is_empty())
+    {
+        return Err(io::Error::other("holder scan failed"));
+    }
+    let mut holders = Vec::new();
+    let mut pid = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(raw) = line.strip_prefix('p') {
+            pid = raw.parse::<i32>().ok();
+        } else if let (Some(name), Some(pid)) = (line.strip_prefix('c'), pid) {
+            if !ours.contains(&pid) && !holders.iter().any(|(_, p)| *p == pid) {
+                let name: String = name.chars().filter(|c| !c.is_control()).collect();
+                let name = Path::new(&name)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                holders.push((name, pid));
+            }
+        }
+    }
+    Ok(holders)
+}
+
+fn retry_clean_unmount(
+    limit: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut attempt: impl FnMut(Duration) -> io::Result<()>,
+) -> io::Result<bool> {
+    loop {
+        let remaining = limit.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        sleep(Duration::from_millis(50).min(remaining));
+        let remaining = limit.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        match attempt(MOUNT_CHECK_LIMIT) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn guard(args: &[OsString]) -> io::Result<()> {
@@ -612,12 +790,24 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                     match wait_child(&mut child, &control, Duration::MAX, true) {
                         Ok(Some(status)) => {
                             command_status = Some(status);
-                            let _ = writeln!(control, "status {}", status.into_raw());
+                            let ended = super::nfs::monotonic_nanos().unwrap_or(0);
+                            let _ = writeln!(control, "status {} {ended}", status.into_raw());
+                            #[cfg(feature = "fault-injection")]
+                            if let Some(path) = std::env::var_os("STOOP_TEST_OVERLAY_ENDED_PATH") {
+                                let _ = std::fs::write(path, format!("{ended}\n"));
+                            }
                             // The unmount would leave a process the command started working in the
                             // backing tree, so the proof is refused while one of them still runs.
-                            match live_descendants(child.id() as i32) {
-                                Ok(0) => {}
-                                Ok(_) => {
+                            match &live_descendants(child.id() as i32) {
+                                Ok(holders) if holders.is_empty() => {}
+                                Ok(holders) => {
+                                    let names = holders.iter().take(3)
+                                        .map(|(name, pid)| format!("{name} (pid {pid})"))
+                                        .collect::<Vec<_>>().join(", ");
+                                    let more = if holders.len() > 3 {
+                                        format!(" and {} more", holders.len() - 3)
+                                    } else { String::new() };
+                                    let _ = writeln!(control, "detail still running: {names}{more}");
                                     failure = Some(format!(
                                         "{NOT_RECORDED}a process started by the command is still running"
                                     ))
@@ -659,26 +849,44 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     let mut teardown_failed = false;
     for (root, reported_mounted) in mounted.iter().rev() {
         if command_status.is_some() && *reported_mounted {
-            match try_unmount_clean(root, &socket, &control) {
+            match try_unmount_clean(root, &socket, &control, MOUNT_CHECK_LIMIT) {
                 Ok(()) => continue,
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-                    if debug {
-                        match Command::new("/usr/sbin/lsof")
-                            .args(["-n", "-P"])
-                            .current_dir("/")
-                            .arg(root)
-                            .output()
-                        {
-                            Ok(output) => {
-                                for line in String::from_utf8_lossy(&output.stdout).lines() {
-                                    eprintln!("stoop: busy holder: {line}");
-                                }
-                                for line in String::from_utf8_lossy(&output.stderr).lines() {
-                                    eprintln!("stoop: busy holder: {line}");
-                                }
-                                eprintln!("stoop: busy holder: lsof exit {}", output.status);
+                    // Measured natural mds clears across 49 events: 100 to 869 ms (27 prior
+                    // events: 189 to 869 ms; 22 later events: 100 to 314 ms). The 2,000 ms
+                    // start bound is 2.30x the 869 ms maximum. It limits attempt starts only;
+                    // a started attempt runs under MOUNT_CHECK_LIMIT, so worst-case wait on a
+                    // silent server is 2 s plus MOUNT_CHECK_LIMIT.
+                    let started = Instant::now();
+                    let limit = Duration::from_secs(2);
+                    if failure.is_none() {
+                        let _ = writeln!(control, "retried elapsed_ms=0");
+                        match retry_clean_unmount(
+                            limit,
+                            || started.elapsed(),
+                            std::thread::sleep,
+                            |remaining| try_unmount_clean(root, &socket, &control, remaining),
+                        ) {
+                            Ok(true) => {
+                                let _ = writeln!(
+                                    control,
+                                    "retried elapsed_ms={}",
+                                    started.elapsed().as_millis()
+                                );
+                                continue;
                             }
-                            Err(error) => eprintln!("stoop: busy holder: cannot run lsof: {error}"),
+                            Ok(false) => {
+                                if let Some(detail) = bounded_holder_detail(scan_holders(
+                                    root, &control, &ours, debug,
+                                )) {
+                                    let _ = writeln!(control, "detail {detail}");
+                                }
+                            }
+                            Err(error) => {
+                                failure = Some(format!(
+                                    "{NOT_RECORDED}cannot determine whether the overlay mount is busy: {error}"
+                                ));
+                            }
                         }
                     }
                     failure.get_or_insert_with(|| {
@@ -867,7 +1075,7 @@ fn process_ids() -> io::Result<Vec<i32>> {
 
 /// Processes the command started that are still running: members of its process group, and
 /// processes started by those members. A process that leaves the group is not seen here.
-fn live_descendants(command: i32) -> io::Result<usize> {
+fn live_descendants(command: i32) -> io::Result<Vec<(String, i32)>> {
     let mut table = Vec::new();
     for pid in process_ids()? {
         if pid <= 0 {
@@ -903,7 +1111,19 @@ fn live_descendants(command: i32) -> io::Result<usize> {
         }
     }
     members.remove(&command);
-    Ok(members.len())
+    let mut holders = Vec::with_capacity(members.len());
+    for pid in members {
+        let mut name = [0u8; 64];
+        let length = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+        let name = String::from_utf8_lossy(&name[..length.clamp(0, 64) as usize]);
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control() && *c != '/')
+            .collect();
+        holders.push((name, pid));
+    }
+    holders.sort_by_key(|(_, pid)| *pid);
+    Ok(holders)
 }
 
 /// Every mounted root must open, and a lookup under it must be answered, before the command
@@ -997,7 +1217,12 @@ fn mount_position(entries: &[libc::statfs], root: &Path, socket: &Path) -> Mount
 
 /// Ask the kernel whether the mount is busy before forced teardown. Do not let
 /// a silent NFS server block the guard indefinitely.
-fn try_unmount_clean(root: &Path, socket: &Path, control: &UnixStream) -> io::Result<()> {
+fn try_unmount_clean(
+    root: &Path,
+    socket: &Path,
+    control: &UnixStream,
+    limit: Duration,
+) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     match mount_position(&mount_table()?, root, socket) {
@@ -1007,7 +1232,7 @@ fn try_unmount_clean(root: &Path, socket: &Path, control: &UnixStream) -> io::Re
     }
     let path = std::ffi::CString::new(root.as_os_str().as_bytes())
         .map_err(|_| io::Error::other("NUL in mount path"))?;
-    match run_watched(control, Some(MOUNT_CHECK_LIMIT), move |_| {
+    match run_watched(control, Some(limit), move |_| {
         if unsafe { libc::unmount(path.as_ptr(), 0) } == 0 {
             Ok(())
         } else {
@@ -1272,6 +1497,140 @@ fn covers(roots: &[PathBuf], path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    fn simulated_retry(
+        outcomes: &[u8],
+        initial: Duration,
+        attempt_time: Duration,
+    ) -> (io::Result<bool>, usize, Duration) {
+        use std::cell::Cell;
+        let elapsed = Cell::new(initial);
+        let attempts = Cell::new(0);
+        let result = retry_clean_unmount(
+            Duration::from_millis(200),
+            || elapsed.get(),
+            |delay| elapsed.set(elapsed.get() + delay),
+            |_| {
+                let index = attempts.get();
+                attempts.set(index + 1);
+                elapsed.set(elapsed.get() + attempt_time);
+                match outcomes.get(index).copied().unwrap_or(1) {
+                    0 => Ok(()),
+                    1 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                    2 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                    3 => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                    _ => unreachable!(),
+                }
+            },
+        );
+        (result, attempts.get(), elapsed.get())
+    }
+
+    #[test]
+    fn busy_retry_unit_succeeds_on_first_attempt() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[0], Duration::ZERO, Duration::from_millis(10));
+        assert!(result.unwrap());
+        assert_eq!(attempts, 1);
+        assert_eq!(elapsed, Duration::from_millis(60));
+    }
+
+    #[test]
+    fn busy_retry_unit_succeeds_after_busy_attempts() {
+        let (result, attempts, _) =
+            simulated_retry(&[1, 1, 0], Duration::ZERO, Duration::from_millis(10));
+        assert!(result.unwrap());
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn busy_retry_unit_stops_when_busy_at_bound() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[], Duration::ZERO, Duration::from_millis(10));
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 3);
+        assert_eq!(elapsed, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn busy_retry_unit_preserves_non_busy_error() {
+        let (result, attempts, _) =
+            simulated_retry(&[2], Duration::ZERO, Duration::from_millis(10));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn busy_retry_unit_preserves_watchdog_timeout() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[3], Duration::ZERO, Duration::from_millis(150));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(attempts, 1);
+        assert_eq!(elapsed, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn busy_retry_unit_exceeds_bound_by_at_most_one_attempt() {
+        let attempt_time = Duration::from_millis(500);
+        let (result, attempts, elapsed) = simulated_retry(&[1], Duration::ZERO, attempt_time);
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 1);
+        assert!(elapsed <= Duration::from_millis(200) + attempt_time);
+    }
+
+    #[test]
+    fn busy_retry_unit_late_success_is_success() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[0], Duration::ZERO, Duration::from_millis(500));
+        assert!(result.unwrap());
+        assert_eq!(attempts, 1);
+        assert_eq!(elapsed, Duration::from_millis(550));
+    }
+
+    #[test]
+    fn busy_retry_unit_no_attempt_starts_at_bound() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[0], Duration::from_millis(200), Duration::ZERO);
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 0);
+        assert_eq!(elapsed, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn busy_retry_unit_each_attempt_gets_full_watchdog() {
+        use std::cell::Cell;
+        let elapsed = Cell::new(Duration::ZERO);
+        let attempts = Cell::new(0);
+        let result = retry_clean_unmount(
+            Duration::from_millis(200),
+            || elapsed.get(),
+            |delay| elapsed.set(elapsed.get() + delay),
+            |watchdog| {
+                assert_eq!(watchdog, MOUNT_CHECK_LIMIT);
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    Err(io::Error::from_raw_os_error(libc::EBUSY))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.unwrap());
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn busy_retry_unit_bounded_holder_detail_requires_a_successful_scan() {
+        assert_eq!(
+            bounded_holder_detail(Ok(vec![])).as_deref(),
+            Some("held open by a process this user cannot see")
+        );
+        assert_eq!(
+            bounded_holder_detail(Ok(vec![("reader".into(), 12)])).as_deref(),
+            Some("held open by: reader (pid 12)")
+        );
+        assert_eq!(bounded_holder_detail(Err(io::Error::other("scan"))), None);
+    }
+
     fn entry(target: &str, source: &str) -> libc::statfs {
         let mut entry: libc::statfs = unsafe { std::mem::zeroed() };
         for (slot, byte) in entry.f_mntonname.iter_mut().zip(target.bytes()) {
@@ -1467,5 +1826,123 @@ mod tests {
         assert_eq!(found[0].name, "sleep");
         assert_eq!(found[0].folder, folder);
         assert!(excluded.unwrap().is_empty());
+    }
+
+    #[test]
+    fn settle_refuses_late_write_without_retry() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for retried in [false, true] {
+            let launcher = MacLauncher::default();
+            launcher.ended.store(100, Ordering::SeqCst);
+            launcher.retried.store(retried, Ordering::SeqCst);
+            let late = crate::overlay::nfs::LateWrites::default();
+            late.set_latest_for_test(101);
+            let err = launcher
+                .settle(Ok(ExitStatus::from_raw(7 << 8)), &late)
+                .unwrap_err();
+            assert!(err.child_started);
+            assert!(!err.teardown_failed);
+            assert_eq!(err.status, Some(ExitStatus::from_raw(7 << 8)));
+            assert_eq!(
+                err.source.to_string(),
+                format!(
+                    "{NOT_RECORDED}a request to change the checkout finished after the command ended"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn settle_allows_mutations_at_or_before_command_end() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for retried in [false, true] {
+            for when in [0, 99, 100] {
+                let launcher = MacLauncher::default();
+                launcher.ended.store(100, Ordering::SeqCst);
+                launcher.retried.store(retried, Ordering::SeqCst);
+                let late = crate::overlay::nfs::LateWrites::default();
+                late.set_latest_for_test(when);
+                let status = launcher
+                    .settle(Ok(ExitStatus::from_raw(5 << 8)), &late)
+                    .unwrap();
+                assert_eq!(status, ExitStatus::from_raw(5 << 8));
+            }
+        }
+    }
+
+    #[test]
+    fn settle_refuses_missing_end_timestamp_separately() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for (retried, when) in [(false, 0), (false, 50), (true, 0), (true, 50)] {
+            let launcher = MacLauncher::default();
+            launcher.retried.store(retried, Ordering::SeqCst);
+            let late = crate::overlay::nfs::LateWrites::default();
+            late.set_latest_for_test(when);
+            let err = launcher
+                .settle(Ok(ExitStatus::from_raw(3 << 8)), &late)
+                .unwrap_err();
+            assert!(err.child_started);
+            assert!(!err.teardown_failed);
+            assert_eq!(err.status, Some(ExitStatus::from_raw(3 << 8)));
+            assert_eq!(
+                err.source.to_string(),
+                format!("{NOT_RECORDED}overlay watchdog omitted command end timestamp")
+            );
+        }
+    }
+
+    #[test]
+    fn settle_preserves_existing_launch_or_teardown_error() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let teardown_err = LaunchError {
+            source: io::Error::other("teardown failed"),
+            child_started: true,
+            teardown_failed: true,
+            status: Some(ExitStatus::from_raw(9 << 8)),
+        };
+        let launcher = MacLauncher::default();
+        launcher.retried.store(true, Ordering::SeqCst);
+        let late = crate::overlay::nfs::LateWrites::default();
+        late.set_latest_for_test(500);
+        let err = launcher.settle(Err(teardown_err), &late).unwrap_err();
+        assert!(err.child_started);
+        assert!(err.teardown_failed);
+        assert_eq!(err.status, Some(ExitStatus::from_raw(9 << 8)));
+        assert_eq!(err.source.to_string(), "teardown failed");
+
+        let start_err = LaunchError {
+            source: io::Error::other("owner exited before command"),
+            child_started: false,
+            teardown_failed: false,
+            status: None,
+        };
+        let err = MacLauncher::default()
+            .settle(Err(start_err), &late)
+            .unwrap_err();
+        assert!(!err.child_started);
+        assert!(!err.teardown_failed);
+        assert_eq!(err.status, None);
+        assert_eq!(err.source.to_string(), "owner exited before command");
+
+        let busy_err = LaunchError {
+            source: io::Error::other(format!(
+                "{NOT_RECORDED}{}",
+                crate::overlay::launch::CHECKOUT_BUSY
+            )),
+            child_started: true,
+            teardown_failed: false,
+            status: Some(ExitStatus::from_raw(0)),
+        };
+        launcher.ended.store(100, Ordering::SeqCst);
+        let err = launcher.settle(Err(busy_err), &late).unwrap_err();
+        assert_eq!(err.status, Some(ExitStatus::from_raw(0)));
+        assert_eq!(
+            err.source.to_string(),
+            format!("{NOT_RECORDED}{}", crate::overlay::launch::CHECKOUT_BUSY)
+        );
     }
 }
