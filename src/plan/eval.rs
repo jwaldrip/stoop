@@ -463,17 +463,15 @@ fn declared_platform(runs_on: &serde_json::Value) -> Option<(&'static str, &'sta
 
 fn proof_platform(proof: &Proof, spec: &JobSpec, record: &JobRecord) -> Result<(), &'static str> {
     let p = proof.provenance.as_ref().ok_or("proof lacks provenance")?;
-    let overlay = p.tracer.starts_with("overlay-");
-    let floor = MIN_PLANNABLE_OVERLAY_VERSION;
-    if p.version < floor {
-        return Err("recorder too old: re-record");
-    }
     if p.os != "linux"
-        || !overlay
+        || !p.tracer.starts_with("overlay-")
         || p.contract != Some(2)
         || !matches!(p.arch.as_str(), "x86_64" | "aarch64")
     {
         return Err("proof uses an unsupported platform or tracer");
+    }
+    if p.version < MIN_PLANNABLE_OVERLAY_VERSION {
+        return Err("recorder too old: re-record");
     }
     if let Some((os, arch)) = declared_platform(&spec.runs_on) {
         if p.os != os || p.arch != arch {

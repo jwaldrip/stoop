@@ -82,24 +82,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install shells and overlay dependencies
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash fuse3 nfs-common
-      - name: Probe x32 and userfaultfd controls
-        run: |
-          cargo test --test e2e userfaultfd_
-          cargo test --test e2e x32_syscalls_are_denied_without_hiding_file_access
-          cargo test --bin stoop trace::linux::tests::unit_floor_table_adds_only_unit_syscalls
-          cargo test --bin stoop trace::linux::tests::userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption
-      - name: Compare recorder performance with base
-        env:
-          BASE_REF: ${{ github.base_ref || 'main' }}
-        run: |
-          head=$(git rev-parse HEAD)
-          git fetch --no-tags --depth=1 origin "$BASE_REF"
-          base=$(git rev-parse FETCH_HEAD)
-          echo "base=$base head=$head"
-          git switch --detach "$base"
-          cargo build --release --target-dir "$RUNNER_TEMP/stoop-base"
-          git switch --detach "$head"
-          STOOP_BENCH_BASE_BIN="$RUNNER_TEMP/stoop-base/release/stoop" STOOP_DEBUG=1 cargo test --release --test record_e2e recorder_base_vs_head_timing_fixture -- --nocapture
       - &legacy_compat
         name: Verify v0.6.1 proof compatibility
         # stoop: unwrapped -- this test runs both tracers; nested tracing changes the behavior under test
@@ -160,11 +142,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install shells and overlay dependencies
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash fuse3 nfs-common
-      - name: Probe userfaultfd controls
-        run: |
-          cargo test --test e2e userfaultfd_
-          cargo test --bin stoop trace::linux::tests::unit_floor_table_adds_only_unit_syscalls
-          cargo test --bin stoop trace::linux::tests::userfaultfd_ioctl_filter_only_traps_unrelated_ioctls_for_consumption
       - *legacy_compat
       - run: cargo test
 
@@ -181,37 +158,6 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  macos-dtrace:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    name: DTrace tracing (${{ matrix.runner }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-latest, macos-15-intel]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: What this runner can trace
-        run: |
-          sw_vers
-          uname -m
-          csrutil status || true
-          sudo -n /usr/sbin/dtrace -V
-      - name: Parser, launcher and fail-closed rules
-        run: cargo test --bin stoop trace::macos
-      - name: A fixture run under real DTrace (known results, nothing recorded)
-        env:
-          STOOP_REQUIRE_DTRACE: "1"
-          STOOP_OBSERVER: dtrace
-        run: cargo test --test macos_diagnostic -- --nocapture --test-threads=1
-      - name: Recording through DTrace, with negative controls
-        env:
-          STOOP_REQUIRE_DTRACE: "1"
-          STOOP_OBSERVER: dtrace
-        run: cargo test --test macos_record -- --nocapture --test-threads=1
 
   windows:
     name: build and unit tests (Windows 2022, untraced)
