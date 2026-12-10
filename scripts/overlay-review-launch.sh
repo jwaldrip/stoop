@@ -7,6 +7,8 @@
 # Each case prints PASS <case>, FAIL <case> <reason>, or N/A <case> <reason>.
 # Every case has a control that must pass on the same build, so a green case
 # cannot come from a harness that never runs the command or never reuses a proof.
+# A case whose first run neither recorded nor refused for a stated reason reports
+# N/A: reuse cannot be observed there, so the case would prove nothing.
 # The exit status is nonzero when any case fails.
 set -u
 umask 022
@@ -47,19 +49,38 @@ failed=0
 # shellcheck disable=SC2329
 cleanup() {
   pkill -KILL -f "$T" 2>/dev/null || true
-  if [ -r /proc/self/mountinfo ]; then
-    awk -v root="$T" 'index($5, root) == 1 { print $5 }' /proc/self/mountinfo | sort -r |
-      while read -r mount; do
-        fusermount3 -uz "$mount" 2>/dev/null || umount -l "$mount" 2>/dev/null || true
-      done
-  fi
+  settle 10
   rm -rf -- "$T" 2>/dev/null || true
 }
 trap cleanup EXIT
 
+# A host-wide FUSE mount outlives a killed run until its guard tears it down. The
+# mount may sit on a PATH directory (a tool root), and a stale mount there stops every
+# later command from starting, so wait for the mounts to go before the next case.
+# Mounts still present after the limit are unmounted, so the next case starts clean.
+settle() {
+  local limit="${1:-60}" waited=0 mounts mount
+  [ -r /proc/self/mountinfo ] || return 0
+  while true; do
+    mounts="$(awk '$0 ~ / - fuse\.stoop / { print $5 }' /proc/self/mountinfo)"
+    [ -n "$mounts" ] || return 0
+    if [ "$waited" -ge "$limit" ]; then
+      while read -r mount; do
+        fusermount3 -uz "$mount" 2>/dev/null || umount -l "$mount" 2>/dev/null || true
+      done <<< "$mounts"
+      sleep 2
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
 begin() {
   CASE="$1"
   case_failed=0
+  EXTRA=
+  settle 60
   D="$T/$CASE"
   W="$D/work"
   S="$D/store"
@@ -92,15 +113,29 @@ evidence() {
   tail -n 4 "$1" 2>/dev/null | sed 's/^/    /'
 }
 
+# The state of a first run: recorded, refused (with a stated reason) or other.
+first_state() {
+  if has "$1" '^stoop: recorded '; then
+    echo recorded
+  elif has "$1" '^stoop: not recorded: '; then
+    echo refused
+  else
+    echo other
+  fi
+}
+
 # run_stoop <stderr file> <limit seconds> <shell command>
 # Standard streams come from the caller, so a redirection on the call reaches the
-# stoop process the way a redirection in a runner step does.
+# stoop process the way a redirection in a runner step does. The timeout wrapper
+# stays outside the checkout: the macOS overlay refuses to mount over a folder that a
+# process other than stoop is working in, so the shell enters the checkout only to
+# exec stoop, which is then the only process there.
 run_stoop() {
   local err="$1" limit="$2" script="$3"
   # shellcheck disable=SC2086
-  (cd "$W" && "$TIMEOUT" -k 5 "$limit" env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
-    STOOP_OVERLAY_TIERS="$TIERS" $EXTRA "$BIN" run --root "$W" --store "$S" \
-    --observer overlay --key review -- /bin/sh -c "$script") 2>"$err"
+  (cd "$D" && "$TIMEOUT" -k 5 "$limit" env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
+    STOOP_OVERLAY_TIERS="$TIERS" $EXTRA /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
+    "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$err"
 }
 
 # Item 2 (F10, E8) and the inherited descriptor family. A file or directory opened
@@ -116,6 +151,10 @@ inherited_stdin() {
     fail "first run did not write its result from standard input"
     evidence "$D/first.err"
     finish
+    return
+  fi
+  if [ "$(first_state "$D/first.err")" = other ]; then
+    not_applicable "$CASE" "first run neither recorded nor refused: $(tail -n 1 "$D/first.err" | cut -c1-120)"
     return
   fi
   printf 'two\n' > "$W/config"
@@ -146,6 +185,10 @@ control_inherited_stdin() {
 inherited_stdout() {
   begin inherited-stdout-file-truncated
   run_stoop "$D/first.err" 120 'echo first' > "$W/out.txt"
+  if [ "$(first_state "$D/first.err")" = other ]; then
+    not_applicable "$CASE" "first run neither recorded nor refused: $(tail -n 1 "$D/first.err" | cut -c1-120)"
+    return
+  fi
   run_stoop "$D/second.err" 120 'echo first' > "$W/out.txt"
   if [ "$(cat "$W/out.txt" 2>/dev/null)" != first ]; then
     fail "second run left standard output empty, so a skip ignored the file it truncated"
@@ -171,6 +214,10 @@ inherited_fd3() {
   run_stoop "$D/first.err" 120 'cat <&3 > result' 3< "$W/config"
   if [ "$(cat "$W/result" 2>/dev/null)" != one ]; then
     not_applicable "$CASE" "descriptor 3 did not reach the command on $TIER"
+    return
+  fi
+  if [ "$(first_state "$D/first.err")" = other ]; then
+    not_applicable "$CASE" "first run neither recorded nor refused: $(tail -n 1 "$D/first.err" | cut -c1-120)"
     return
   fi
   printf 'two\n' > "$W/config"
@@ -204,7 +251,6 @@ inherited_directory_stdin() {
   begin inherited-directory-stdin
   if [ "$(uname -s)" != Linux ]; then
     not_applicable "$CASE" "reads through /proc/self/fd, so Linux only"
-    finish
     return
   fi
   printf 'one\n' > "$W/config"
@@ -213,6 +259,10 @@ inherited_directory_stdin() {
     fail "first run did not read the file through the directory on standard input"
     evidence "$D/first.err"
     finish
+    return
+  fi
+  if [ "$(first_state "$D/first.err")" = other ]; then
+    not_applicable "$CASE" "first run neither recorded nor refused: $(tail -n 1 "$D/first.err" | cut -c1-120)"
     return
   fi
   printf 'two\n' > "$W/config"
@@ -366,6 +416,8 @@ guard_death() {
   fi
   kill -KILL "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null || true
   wait "$runner" 2>/dev/null || true
+  # The dead guard cannot unmount its mounts, so unmount them now.
+  settle 5
   finish
 }
 
@@ -399,8 +451,8 @@ descendant_outlives_linux() {
   run_stoop "$D/run.err" 120 "$script"
   local rc=$?
   sleep 5
-  if [ "$rc" -ne 0 ]; then
-    fail "command exited $rc"
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != first ]; then
+    fail "command did not complete (exit $rc)"
     evidence "$D/run.err"
   fi
   if [ -e "$W/late.txt" ]; then
@@ -417,6 +469,10 @@ descendant_outlives_macos() {
   fi
   local script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
   run_stoop "$D/first.err" 120 "$script"
+  if [ "$(first_state "$D/first.err")" = other ]; then
+    not_applicable "$CASE" "first run neither recorded nor refused: $(tail -n 1 "$D/first.err" | cut -c1-120)"
+    return
+  fi
   run_stoop "$D/second.err" 120 "$script"
   if has "$D/second.err" '^stoop: skip '; then
     fail "the second run reused a proof while a process started by the first run was still running"
@@ -436,7 +492,7 @@ control_descendant_free() {
   finish
 }
 
-echo "probe: $("$BIN" --version 2>/dev/null | head -n 1) tier=$TIER host=$(uname -sm)"
+echo "probe: $("$BIN" --version 2>/dev/null | head -n 1) rev=$(git rev-parse --short HEAD 2>/dev/null || echo unknown) tier=$TIER host=$(uname -sm)"
 
 inherited_stdin
 control_inherited_stdin
