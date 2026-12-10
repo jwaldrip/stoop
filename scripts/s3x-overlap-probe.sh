@@ -6,9 +6,9 @@ seconds=${STOOP_PROBE_TIMEOUT:-180}
 test_name=overlapping_shell_blocks_the_active_publish_before_either_finishes
 
 probe() {
-  local tier=$1 zero=$2 label="$1-zero-$2" log="$RUNNER_TEMP/overlap-$1-zero-$2.log" pid result=0 timed_out=0 fixture
+  local tier=$1 zero=$2 observe=$3 label="$1-zero-$2-observe-$3" log="$RUNNER_TEMP/overlap-$1-zero-$2-observe-$3.log" pid result=0 timed_out=0 fixture
   printf '\n=== %s: starting overlap test ===\n' "$label"
-  STOOP_OBSERVER=overlay STOOP_OVERLAY_TIERS="$tier" STOOP_DEBUG=1 STOOP_FUSE_ZERO_CACHE="$zero" \
+  STOOP_OBSERVER=overlay STOOP_OVERLAY_TIERS="$tier" STOOP_DEBUG=1 STOOP_FUSE_ZERO_CACHE="$zero" STOOP_PROBE_OBSERVE_SIBLING="$observe" \
     setsid "$exe" "$test_name" --exact --nocapture >"$log" 2>&1 &
   pid=$!
   for ((i=0; i<seconds; i++)); do
@@ -47,12 +47,16 @@ probe() {
   return "$result"
 }
 
-# Run the NFS and zero-cache controls before the potentially hung case.
-probe nfs-sudo 0
+# Run the controls and sibling-visibility measurements before the potentially hung case.
+probe nfs-sudo 0 0
 nfs=$?
-probe fuse-sudo 1
+probe fuse-sudo 1 0
 zero=$?
-probe fuse-sudo 0
+probe nfs-sudo 0 1
+nfs_observe=$?
+probe fuse-sudo 0 1
+fuse_observe=$?
+probe fuse-sudo 0 0
 fuse=$?
-printf '\ncontrol nfs-sudo=%s fuse-zero=%s fuse-cached=%s\n' "$nfs" "$zero" "$fuse"
-(( nfs == 0 && zero == 0 && fuse == 0 ))
+printf '\ncontrol nfs=%s fuse-zero=%s nfs-observe=%s fuse-observe=%s fuse-cached=%s\n' "$nfs" "$zero" "$nfs_observe" "$fuse_observe" "$fuse"
+(( nfs == 0 && zero == 0 && nfs_observe == 0 && fuse_observe == 0 && fuse == 0 ))

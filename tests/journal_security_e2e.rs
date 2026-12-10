@@ -679,9 +679,34 @@ fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
 
     let fixture = Fixture::new();
     eprintln!("overlap probe fixture: {}", fixture.base.display());
-    let script = b"if [ \"${SECOND:-}\" = 1 ]; then\n  test -f \"$RUNNER_TEMP/stoop/journal.blocked\"\n  printf ran > second-ran\nelse\n  printf ready > first-ready\n  while [ ! -f first-go ]; do sleep 0.01; done\nfi\n";
-    fs::write(&fixture.script, script).unwrap();
-    seed_journal(&fixture, script);
+    let observe_sibling = std::env::var("STOOP_PROBE_OBSERVE_SIBLING").as_deref() == Ok("1");
+    let signal_dir = fixture.base.with_extension("signal");
+    let go = if observe_sibling {
+        fs::create_dir(&signal_dir).unwrap();
+        signal_dir.join("first-go")
+    } else {
+        fixture.base.join("first-go")
+    };
+    let go_for_script = if observe_sibling {
+        format!("'{}'", go.display().to_string().replace('\'', "'\\''"))
+    } else {
+        "first-go".into()
+    };
+    let before = if observe_sibling {
+        "if [ -f second-ran ]; then echo sibling-before=seen >&2; else echo sibling-before=absent >&2; fi\n"
+    } else {
+        ""
+    };
+    let after = if observe_sibling {
+        "if [ -f second-ran ]; then echo sibling-after=seen >&2; else echo sibling-after=absent >&2; fi\n"
+    } else {
+        ""
+    };
+    let script = format!(
+        "if [ \"${{SECOND:-}}\" = 1 ]; then\n  test -f \"$RUNNER_TEMP/stoop/journal.blocked\"\n  printf ran > second-ran\nelse\n  {before}  printf ready > first-ready\n  while [ ! -f {go_for_script} ]; do sleep 0.01; done\n  {after}fi\n"
+    );
+    fs::write(&fixture.script, &script).unwrap();
+    seed_journal(&fixture, script.as_bytes());
     let mut first = fixture
         .command()
         .env_remove("STOOP_PASS_ENV")
@@ -721,8 +746,11 @@ fn overlapping_shell_blocks_the_active_publish_before_either_finishes() {
     );
     assert!(fixture.dir().join("journal.blocked").is_file());
     assert!(fixture.base.join("second-ran").exists());
-    fs::write(fixture.base.join("first-go"), b"go").unwrap();
+    fs::write(&go, b"go").unwrap();
     let first = first.wait_with_output().unwrap();
+    if observe_sibling {
+        let _ = fs::remove_dir_all(&signal_dir);
+    }
     assert!(
         first.status.success(),
         "{}",
