@@ -1197,7 +1197,7 @@ impl Host for UnixHost {
         {
             // None of the inode's current names is one it had before the run. A stored prior for an original name binds.
             // Otherwise a name under a folder the run renamed is left alone: the shared comparison decides names under a
-            // folder the run renamed, and this PR does not change it. Any other name is refused, naming it.
+            // folder the run renamed (issue #330). Any other name is refused, naming it.
             for path in entry.original.clone() {
                 if !self.recorder.tracks(&path) {
                     continue;
@@ -1206,7 +1206,7 @@ impl Host for UnixHost {
                     continue;
                 }
                 self.recorder.veto(format!(
-                    "a command read {} through its inode after the name moved, and the bytes it held before the run are unknown",
+                    "a command read {} after that name was moved or removed, and its earlier bytes were not captured",
                     path.display()
                 ));
             }
@@ -2595,7 +2595,6 @@ mod host_tests {
         let listing = host.list(dir, false).unwrap();
         let after = review_open_descriptors(&f.0);
         assert_eq!(listing.entries.len(), 300);
-        eprintln!("R2 names-only before={before} after={after}");
         assert_eq!(
             after,
             before,
@@ -2868,7 +2867,6 @@ mod host_tests {
             assert_eq!(host.read(file, 0, &mut byte).unwrap().0, 1);
         }
         let after = review_open_descriptors(&f.0);
-        eprintln!("R2 f14r before={before} after={after}");
         assert_eq!(
             after,
             before,
@@ -2937,8 +2935,7 @@ mod host_tests {
     }
 
     /// F2N: a file read through a folder the run renamed, after the lookup that observed it, binds nothing, hashes
-    /// nothing and is not refused. The shared comparison decides names under a folder the run renamed; this PR does not
-    /// change it.
+    /// nothing and is not refused. The shared comparison decides names under a folder the run renamed (issue #330).
     #[test]
     fn review_f2n_lookup_then_folder_rename_then_read_binds_nothing() {
         let f = Fixture::new();
