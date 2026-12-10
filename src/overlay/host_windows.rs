@@ -1405,7 +1405,13 @@ impl Host for WindowsHost {
             }
         }
         if set.mode.is_some() || set.atime.is_some() || set.mtime.is_some() {
-            let mut basic = [0u8; 40];
+            let mut basic = FileBasicInfo {
+                creation_time: 0,
+                last_access_time: 0,
+                last_write_time: 0,
+                change_time: 0,
+                attributes: 0,
+            };
             let timestamp = |time: std::time::SystemTime| -> io::Result<i64> {
                 let ns = match time.duration_since(UNIX_EPOCH) {
                     Ok(value) => value.as_nanos() as i128,
@@ -1415,10 +1421,10 @@ impl Host for WindowsHost {
                     .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
             };
             if let Some(time) = set.atime {
-                basic[8..16].copy_from_slice(&timestamp(time)?.to_ne_bytes());
+                basic.last_access_time = timestamp(time)?;
             }
             if let Some(time) = set.mtime {
-                basic[16..24].copy_from_slice(&timestamp(time)?.to_ne_bytes());
+                basic.last_write_time = timestamp(time)?;
             }
             if let Some(mode) = set.mode {
                 let mut attrs = writer.metadata()?.file_attributes();
@@ -1427,9 +1433,19 @@ impl Host for WindowsHost {
                 } else {
                     attrs &= !1;
                 }
-                basic[32..36].copy_from_slice(&attrs.to_ne_bytes());
+                basic.attributes = attrs;
             }
-            set_info(&writer, 0, &basic)?;
+            if unsafe {
+                SetFileInformationByHandle(
+                    writer.as_raw_handle(),
+                    0,
+                    (&basic as *const FileBasicInfo).cast(),
+                    size_of::<FileBasicInfo>() as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             for change in changes.drain(..) {
                 self.commit_change(change);
             }

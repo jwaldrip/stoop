@@ -427,6 +427,50 @@ mod create_tests {
         assert_eq!(metadata.modified().unwrap(), modified);
         assert_eq!(fs::read(&path).unwrap(), b"original");
     }
+
+    #[test]
+    fn unchecked_create_ignores_existing_file_owner_and_group() {
+        use std::os::unix::fs::MetadataExt;
+        let mut fixture = RpcFixture::new();
+        let path = fixture.root.join("file");
+        let before = fs::metadata(&path).unwrap();
+        let mut args = fixture.args("file");
+        args.u32(0);
+        args.u32(0);
+        args.u32(1);
+        args.u32(u32::MAX - 1);
+        args.u32(1);
+        args.u32(u32::MAX - 1);
+        args.u32(0);
+        args.u32(0);
+        args.u32(0);
+        assert_eq!(fixture.status(8, args), 0);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    }
+
+    #[test]
+    fn unchecked_create_new_file_applies_mode_and_size() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = RpcFixture::new();
+        let mut args = fixture.args("new");
+        args.u32(0);
+        args.u32(1);
+        args.u32(0o600);
+        args.u32(0);
+        args.u32(0);
+        args.u32(1);
+        args.u64(2);
+        args.u32(0);
+        args.u32(0);
+        assert_eq!(fixture.status(8, args), 0);
+        let path = fixture.root.join("new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&path).unwrap(), [0, 0]);
+    }
 }
 
 fn timed(command: &mut Command, deadline: Duration) -> io::Result<Output> {
