@@ -159,6 +159,20 @@ fn set_fd_mode(file: &File, mode: u32) -> io::Result<()> {
     syscall_result(unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) })
 }
 
+/// The access mode a descriptor was opened with, or None when the kernel will not say.
+fn access_of(file: &File) -> Option<i32> {
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    (flags >= 0).then_some(flags & libc::O_ACCMODE)
+}
+
+/// Whether a descriptor opened with access `held` serves a request for `access`. A read needs a
+/// descriptor that is not write-only, and a write needs one that is not read-only.
+fn serves(held: i32, access: i32) -> bool {
+    let (reads, writes) = (held != libc::O_WRONLY, held != libc::O_RDONLY);
+    let (need_read, need_write) = (access != libc::O_WRONLY, access != libc::O_RDONLY);
+    (!need_read || reads) && (!need_write || writes)
+}
+
 /// Flags for a directory opened without read permission: search only, so names beneath it
 /// still resolve, as native lookup does.
 #[cfg(target_os = "linux")]
@@ -728,6 +742,22 @@ impl UnixHost {
         Ok(file)
     }
 
+    /// Opens the file for an access request when the node holds no pin. A write-only request may fall
+    /// back to O_WRONLY on EACCES. No other request does, so a read never gets a write-only descriptor.
+    fn open_for_access(&self, entry: &Entry, access: i32) -> io::Result<File> {
+        match access {
+            libc::O_RDONLY => self.open_current(entry, libc::O_RDONLY),
+            libc::O_WRONLY => match self.open_current(entry, libc::O_RDWR) {
+                Ok(file) => Ok(file),
+                Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+                    self.open_current(entry, libc::O_WRONLY)
+                }
+                Err(err) => Err(err),
+            },
+            _ => self.open_current(entry, libc::O_RDWR),
+        }
+    }
+
     /// Reopens a pinned file with `flags` on the same inode. The name is tried first. When the name is
     /// gone or names another inode (ENOENT, ESTALE), the pinned descriptor's own /proc path reaches the
     /// inode on Linux, and that open's failure is returned as its own error. Any other failure of the
@@ -1138,43 +1168,21 @@ impl Host for UnixHost {
             return Ok(());
         }
         let access = flags as i32 & libc::O_ACCMODE;
-        let writing = access != libc::O_RDONLY;
-        // The pin asks for what the command asked for and no more. A read-only open never gets a
-        // writable descriptor: O_RDWR on a running binary is ETXTBSY and on a read-only mount is
-        // EROFS, and the command only wanted to read.
-        let pinned_writable = match &entry.handle {
-            None => None,
-            Some(handle) => {
-                let mode = unsafe { libc::fcntl(handle.as_raw_fd(), libc::F_GETFL) };
-                (mode >= 0).then_some((mode & libc::O_ACCMODE) != libc::O_RDONLY)
-            }
-        };
-        match (entry.handle.is_some(), writing, pinned_writable) {
-            // Already pinned, and the pin already serves this request.
-            (true, false, _) | (true, true, Some(true)) => {}
-            // A writing open on a read-only pin upgrades it to a writable descriptor for the same
-            // inode. The upgrade goes through the name, then through the pinned descriptor's
-            // /proc path, so it works after the name was unlinked or replaced.
-            (true, true, _) => {
+        // The pin serves the request when it holds each access the request needs. A pin that lacks
+        // one is upgraded to O_RDWR on the same inode, and the upgrade's error is the open's error.
+        // A read open of a file the host may not read fails here, as a native open does.
+        let serving = entry
+            .handle
+            .as_ref()
+            .map(|pin| access_of(pin).is_some_and(|held| serves(held, access)));
+        match serving {
+            Some(true) => {}
+            Some(false) => {
                 let file = self.upgrade_pin(entry, libc::O_RDWR)?;
                 entry.handle = Some(Arc::new(file));
             }
-            (false, false, _) => {
-                let file = self.checked(self.open_current(entry, libc::O_RDONLY))?;
-                entry.handle = Some(Arc::new(file));
-            }
-            (false, true, _) => {
-                let file = match self.open_current(entry, libc::O_RDWR) {
-                    Ok(file) => file,
-                    // A write-only request may fall back to O_WRONLY. Nothing else does: a read
-                    // request never reaches this branch, so it never gets a writable descriptor.
-                    Err(err)
-                        if access == libc::O_WRONLY && err.raw_os_error() == Some(libc::EACCES) =>
-                    {
-                        self.open_current(entry, libc::O_WRONLY)?
-                    }
-                    Err(err) => return Err(err),
-                };
+            None => {
+                let file = self.open_for_access(entry, access)?;
                 entry.handle = Some(Arc::new(file));
             }
         }
