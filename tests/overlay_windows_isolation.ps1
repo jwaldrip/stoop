@@ -3,7 +3,9 @@ param(
     [ValidateSet('held-file', 'held-cwd', 'simultaneous')]
     [string] $Case,
     [ValidateRange(1, 100)]
-    [int] $Rounds = 1
+    [int] $Rounds = 1,
+    [ValidateSet('idle', 'read', 'open')]
+    [string] $HolderState = 'read'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,7 +59,7 @@ if (-not (Test-Path -LiteralPath $env:STOOP_ISOLATION_RELEASE)) { throw 'Release
     return @{ Process = $process; Out = $process.StandardOutput.ReadToEndAsync(); Err = $process.StandardError.ReadToEndAsync() }
 }
 
-function Finish-Run($run, [string] $label, [bool] $expectBusy = $false) {
+function Finish-Run($run, [string] $label, [string] $expected = 'recorded') {
     if (-not $run.Process.WaitForExit(30000)) {
         $run.Process.Kill()
         throw "$label timed out"
@@ -69,10 +71,21 @@ function Finish-Run($run, [string] $label, [bool] $expectBusy = $false) {
     if ($run.Process.ExitCode -ne 0 -or $out -notmatch 'MAPPED_CWD=[A-Z]:\\') {
         throw "$label did not run from its mapped drive"
     }
-    if ($expectBusy) {
+    if ($expected -eq 'measured') {
+        $status = [regex]::Match($err, 'WNetCancelConnection clean [A-Z]: status=(\d+)')
+        if (-not $status.Success) { throw "$label did not report its unforced disconnect status" }
+        $code = [int]$status.Groups[1].Value
+        Write-Host "UNFORCED_RESULT label=$label state=$HolderState status=$code"
+        $expected = if ($code -eq 0) { 'recorded' } elseif ($code -in @(2401, 2404)) { 'busy' } else { 'unknown' }
+    }
+    if ($expected -eq 'busy') {
         if ($err -notmatch 'stoop: not recorded: the checkout is still in use after the command ended' -or
             $err -notmatch 'stoop: still-open paths:' -or $err -match 'stoop: recorded') {
             throw "$label did not refuse the busy checkout"
+        }
+    } elseif ($expected -eq 'unknown') {
+        if ($err -notmatch 'stoop: not recorded: cannot determine whether the drive is still in use:' -or $err -match 'stoop: recorded') {
+            throw "$label did not refuse the unknown disconnect status"
         }
     } elseif ($err -notmatch 'stoop: recorded') {
         throw "$label did not record"
@@ -95,6 +108,7 @@ try {
         $holderSignal = Join-Path $caseRoot 'holder-signal'
         $holderRelease = Join-Path $caseRoot 'holder-release'
         $holderResult = Join-Path $caseRoot 'holder-result'
+        $holderStop = Join-Path $caseRoot 'holder-stop'
         $first = Start-Run $firstRoot $store "first-$round" $firstSignal $firstRelease
         $second = $null
         $holder = $null
@@ -109,8 +123,20 @@ try {
 [IO.File]::WriteAllText($env:STOOP_HOLDER_SIGNAL, $PID)
 $deadline = [DateTime]::UtcNow.AddSeconds(30)
 while (-not (Test-Path -LiteralPath $env:STOOP_HOLDER_RELEASE) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
-try { [IO.File]::WriteAllText($env:STOOP_HOLDER_RESULT, 'read=' + [IO.File]::ReadAllText('source.txt')) }
-catch { [IO.File]::WriteAllText($env:STOOP_HOLDER_RESULT, 'error=' + $_.Exception.Message) }
+$held = $null
+try {
+    if ($env:STOOP_HOLDER_STATE -eq 'open') {
+        $held = [IO.File]::Open('source.txt', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        $result = 'open'
+    } elseif ($env:STOOP_HOLDER_STATE -eq 'read') {
+        $result = 'read=' + [IO.File]::ReadAllText('source.txt')
+    } else {
+        $result = 'idle'
+    }
+} catch { $result = 'error=' + $_.Exception.Message }
+[IO.File]::WriteAllText($env:STOOP_HOLDER_RESULT, $result)
+while (-not (Test-Path -LiteralPath $env:STOOP_HOLDER_STOP) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 25 }
+if ($held) { try { $held.Dispose() } catch {} }
 '@
                 $holderStart = [Diagnostics.ProcessStartInfo]::new()
                 $holderStart.FileName = Join-Path $PSHOME 'pwsh.exe'
@@ -123,13 +149,15 @@ catch { [IO.File]::WriteAllText($env:STOOP_HOLDER_RESULT, 'error=' + $_.Exceptio
                 $holderStart.Environment['STOOP_HOLDER_SIGNAL'] = $holderSignal
                 $holderStart.Environment['STOOP_HOLDER_RELEASE'] = $holderRelease
                 $holderStart.Environment['STOOP_HOLDER_RESULT'] = $holderResult
+                $holderStart.Environment['STOOP_HOLDER_STOP'] = $holderStop
+                $holderStart.Environment['STOOP_HOLDER_STATE'] = $HolderState
                 $holder = [Diagnostics.Process]::Start($holderStart)
                 Wait-Until { (Test-Path -LiteralPath $holderSignal) -or $holder.HasExited } 'current-directory holder'
                 if ($holder.HasExited) { throw 'Current-directory holder exited early' }
             }
             if ($Case -ne 'simultaneous') {
                 [IO.File]::WriteAllText($firstRelease, 'exit')
-                Finish-Run $first 'first' $true
+                Finish-Run $first 'first' 'busy'
             }
             $second = Start-Run $secondRoot $store "second-$round" $secondSignal $secondRelease
             Wait-Until { (Test-Path -LiteralPath $secondSignal) -or $second.Process.HasExited } 'second mapped command'
@@ -148,14 +176,19 @@ catch { [IO.File]::WriteAllText($env:STOOP_HOLDER_RESULT, 'error=' + $_.Exceptio
                 } else { throw 'Current-directory holder exited without a read result' }
             }
             [IO.File]::WriteAllText($secondRelease, 'exit')
-            Finish-Run $second 'second'
+            if ($Case -eq 'held-cwd') {
+                if ($holder.HasExited) { throw 'Old current-directory holder exited before second teardown' }
+                Finish-Run $second 'second' 'measured'
+            } else {
+                Finish-Run $second 'second'
+            }
             if ($Case -eq 'simultaneous') {
                 [IO.File]::WriteAllText($firstRelease, 'exit')
                 Finish-Run $first 'first'
             }
             Write-Host "WINDOWS_SMB_ISOLATION_OK case=$Case round=$round"
         } finally {
-            foreach ($file in @($firstRelease, $secondRelease, $holderRelease)) {
+            foreach ($file in @($firstRelease, $secondRelease, $holderRelease, $holderStop)) {
                 if (-not (Test-Path -LiteralPath $file)) { [IO.File]::WriteAllText($file, 'cleanup') }
             }
             if ($holder -is [Diagnostics.Process]) {
