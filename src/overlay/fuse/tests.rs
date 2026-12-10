@@ -685,7 +685,9 @@ fn unexpected_transport_exit_vetoes_shutdown() {
     loop {
         match kernel.socket.send(&[]) {
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == Some(libc::ENOBUFS) => {}
             Err(error)
                 if matches!(
                     error.raw_os_error(),

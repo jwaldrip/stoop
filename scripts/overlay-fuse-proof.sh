@@ -422,14 +422,14 @@ def signal_case(name, sig, before):
             started = time.monotonic()
             deadline = started + 30
             while True:
-                proc.poll()
+                exit_code = proc.poll()
                 table = process_table()
                 live = sorted(pid for pid, start in tracked.items()
                               if pid in table and table[pid][0] != 'Z' and table[pid][2] == start)
                 marked = sorted(pid for pid in marked_pids(marker)
                                 if pid in table and table[pid][0] != 'Z')
                 mounts = host_mounts()
-                if not live and not marked and not mounts:
+                if exit_code is not None and not live and not marked and not mounts:
                     break
                 if time.monotonic() >= deadline:
                     fail(name, f'teardown timed out; live={live}, marked={marked}, mounts={mounts}')
