@@ -256,7 +256,7 @@ struct Entry {
     /// read after none of the current names is an original binds the prior of each original name.
     original: Vec<PathBuf>,
     /// The run created this inode, so no lookup gives it an original name.
-    created: std::cell::Cell<bool>,
+    created: bool,
 }
 
 impl Entry {
@@ -539,7 +539,7 @@ impl Table {
             if !entry.aliases.iter().any(|a| a.path == alias.path) {
                 entry.aliases.push(alias);
             }
-            if !entry.created.get() {
+            if !entry.created {
                 for path in original {
                     if !entry.original.contains(&path) {
                         entry.original.push(path);
@@ -565,7 +565,7 @@ impl Table {
                 export,
                 content_read: false,
                 opens: 0,
-                created: std::cell::Cell::new(false),
+                created: false,
             },
         );
         Ok(node)
@@ -1196,20 +1196,19 @@ impl Host for UnixHost {
                 .any(|alias| entry.original.contains(&alias.path))
         {
             // None of the inode's current names is one it had before the run. A stored prior for an original name binds.
-            // A name whose folder the run moved, with no stored prior, has nothing to bind: the observation made at lookup
-            // decides the proof. Any other name is refused, naming it.
+            // Otherwise a name under a folder the run renamed is left alone: the shared comparison decides names under a
+            // folder the run renamed, and this PR does not change it. Any other name is refused, naming it.
             for path in entry.original.clone() {
                 if !self.recorder.tracks(&path) {
                     continue;
                 }
-                if self.recorder.stored_prior(&path).is_some() {
-                    self.recorder.bind_stored(&path);
-                } else if !self.recorder.under_renamed(&path) {
-                    self.recorder.veto(format!(
-                        "a command read {} through its inode after the name moved, and the bytes it held before the run are unknown",
-                        path.display()
-                    ));
+                if self.recorder.bind_stored_prior(&path) || self.recorder.under_renamed(&path) {
+                    continue;
                 }
+                self.recorder.veto(format!(
+                    "a command read {} through its inode after the name moved, and the bytes it held before the run are unknown",
+                    path.display()
+                ));
             }
         }
         self.record(entry, &stat, true);
@@ -2938,7 +2937,8 @@ mod host_tests {
     }
 
     /// F2N: a file read through a folder the run renamed, after the lookup that observed it, binds nothing, hashes
-    /// nothing and is not refused. The observation made at lookup decides the proof.
+    /// nothing and is not refused. The shared comparison decides names under a folder the run renamed; this PR does not
+    /// change it.
     #[test]
     fn review_f2n_lookup_then_folder_rename_then_read_binds_nothing() {
         let f = Fixture::new();
@@ -2985,8 +2985,8 @@ mod host_tests {
     }
 
     /// F2N: a command holds a file, moves its folder away, creates a file of the same name with other bytes, and reads
-    /// the held file. The creation changed a name the run had observed, so the existing changed-input check refuses the
-    /// proof, and that refusal is the only one.
+    /// the held file. The creation changed a name the run had observed, so verify_before_change refuses the proof, and
+    /// that refusal is the only one.
     #[test]
     fn review_f2n_recreated_name_under_a_moved_folder_is_refused_as_changed_before_write() {
         let f = Fixture::new();

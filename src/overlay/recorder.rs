@@ -129,12 +129,6 @@ impl Recorder {
         trace.reads_full_environment |= reads_environment;
     }
 
-    /// The prior stored for a name the run tracks, if the run captured one when it changed the name.
-    pub(crate) fn stored_prior(&self, path: &Path) -> Option<String> {
-        let key = self.proof_key(path)?;
-        self.trace.lock().unwrap().priors.get(&key).cloned()
-    }
-
     /// Whether the run tracks this name. An ignored or git name binds nothing.
     pub(crate) fn tracks(&self, path: &Path) -> bool {
         self.proof_key(path).is_some()
@@ -158,17 +152,22 @@ impl Recorder {
     }
 
     /// Binds the prior the run stored for an original name whose inode the command read after the name moved. The stored
-    /// prior is the one captured when the run changed the name, and it binds as it was captured.
-    pub(crate) fn bind_stored(&self, path: &Path) {
+    /// prior is the one captured when the run changed the name, and it binds as it was captured. Returns whether the run
+    /// stored one, so a caller knows whether the name is bound.
+    pub(crate) fn bind_stored_prior(&self, path: &Path) -> bool {
         let Some(key) = self.proof_key(path) else {
-            return;
+            return false;
         };
         let mut trace = self.trace.lock().unwrap();
+        if !trace.priors.contains_key(&key) {
+            return false;
+        }
         trace.keys.insert(path.to_path_buf(), key.clone());
         let touch = trace.touched.entry(path.to_path_buf()).or_default();
         touch.read = true;
         touch.content = true;
         trace.bound_priors.insert(key);
+        true
     }
 
     /// The overlay read this link with readlink, which does not follow it.

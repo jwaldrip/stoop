@@ -162,8 +162,8 @@ case_f2n_renamed_aside_then_read() {
 }
 
 # F2N defect, refused: a file held open, its folder moved away, the name created again with other bytes, then read
-# through the held descriptor. The creation changed a name the run had observed, so the existing changed-input check
-# refuses the proof: run 1 is not recorded and its reason names dir/file. Run 2 must execute, not skip.
+# through the held descriptor. The creation changed a name the run had observed, so verify_before_change refuses the
+# proof: run 1 is not recorded and its reason names dir/file. Run 2 must execute, not skip.
 case_f2n_folder_recreated_then_read() {
   local n=f2n-folder-recreated-then-read
   new_case "$n"
