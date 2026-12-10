@@ -1,0 +1,135 @@
+name: S3 macOS busy proof
+
+on:
+  push:
+    branches: [probe/s3-macos-busy-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build fault-injection binary
+        run: cargo build --locked --features fault-injection --bin stoop
+      - name: Install timeout
+        run: command -v gtimeout >/dev/null 2>&1 || brew install coreutils
+      - name: Exercise holders and ordinary runs
+        shell: bash {0}
+        env:
+          PLATFORM: ${{ matrix.runner }}
+        run: |
+          set -u
+          BIN="$GITHUB_WORKSPACE/target/debug/stoop"
+          TIMEOUT="$(command -v gtimeout)"
+          PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          export PATH
+          T="$(mktemp -d "$RUNNER_TEMP/s3-macos-proof.XXXXXX")"
+          trap 'rm -rf -- "$T"' EXIT
+          run_stoop() {
+            local err="$1" script="$2" ignore="$3"
+            (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
+              STOOP_TEST_IGNORE_LATE_WRITES="$ignore" STOOP_OVERLAY_TIERS=macos \
+              /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
+              "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$err"
+          }
+          cat > "$T/hold.pl" <<'PERL'
+          use strict;
+          use warnings;
+          use POSIX qw(setsid);
+          setsid() >= 0 or die "setsid: $!";
+          open(my $held, '<', $ARGV[0]) or die "open: $!";
+          chdir('/') or die "chdir: $!";
+          open(my $ready, '>', $ARGV[1]) or die "ready: $!";
+          print $ready "$$\n";
+          close($ready);
+          if ($ARGV[3] eq 'write') {
+            select(undef, undef, undef, 0.15);
+            open(my $out, '>', $ARGV[4]) or die "write: $!";
+            print $out "late\n";
+            close($out);
+            select(undef, undef, undef, 0.15);
+          } else {
+            select(undef, undef, undef, $ARGV[2]);
+          }
+          PERL
+          failed=0
+          for kind in descendant detached-3 detached-30 root-30 root-write root-write-negative root-read; do
+            passed=0
+            for i in $(seq 1 20); do
+              D="$T/$kind-$i"
+              W="$D/work"
+              S="$D/store"
+              mkdir -p "$W" "$S"
+              printf 'input\n' > "$W/config"
+              ignore=""
+              case "$kind" in
+                descendant) script="(sleep 3; echo late >> '$W/late.txt') & echo first > result" ;;
+                detached-3|detached-30)
+                  hold="${kind#detached-}"
+                  script="perl '$T/hold.pl' '$W/config' '$D/ready' '$hold' read '$W/late.txt' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result" ;;
+                *)
+                  hold=0.3
+                  [ "$kind" = root-30 ] && hold=30
+                  action=read
+                  [[ "$kind" = root-write* ]] && action=write
+                  [ "$kind" = root-write-negative ] && ignore=1
+                  script="sudo -n perl '$T/hold.pl' '$W/config' '$D/ready' '$hold' '$action' '$W/late.txt' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result" ;;
+              esac
+              if [ -z "$ignore" ]; then unset STOOP_TEST_IGNORE_LATE_WRITES; else export STOOP_TEST_IGNORE_LATE_WRITES=1; fi
+              (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
+                STOOP_OVERLAY_TIERS=macos /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
+                "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$D/run.err"
+              rc=$?
+              if [ -s "$D/ready" ]; then sudo -n kill "$(cat "$D/ready")" 2>/dev/null || true; fi
+              outcome=FAIL
+              case "$kind" in
+                descendant|detached-3|detached-30)
+                  if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq '^stoop: held open by: .+ \(pid [0-9]+\)' "$D/run.err"; then outcome=PASS; fi ;;
+                root-30)
+                  if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -q '^stoop: held open by a process this user cannot see' "$D/run.err"; then outcome=PASS; fi ;;
+                root-write)
+                  if [ "$rc" -eq 0 ] && grep -q '^stoop: not recorded: the checkout was written to after the command ended while another process still held it open' "$D/run.err"; then outcome=PASS; fi ;;
+                root-write-negative|root-read)
+                  if [ "$rc" -eq 0 ] && grep -q '^stoop: recorded ' "$D/run.err"; then outcome=PASS; fi ;;
+              esac
+              [ "$outcome" = PASS ] && passed=$((passed+1)) || failed=1
+              echo "PROOF_CONTROL runner=$PLATFORM kind=$kind sample=$i result=$outcome rc=$rc"
+              echo "PROOF_EVIDENCE kind=$kind sample=$i begin"
+              cat "$D/run.err"
+              echo "PROOF_EVIDENCE kind=$kind sample=$i end"
+            done
+            echo "PROOF_CONTROL_SUMMARY runner=$PLATFORM kind=$kind passed=$passed samples=20"
+          done
+          unset STOOP_TEST_IGNORE_LATE_WRITES
+          recorded=0
+          busy=0
+          other=0
+          script='i=0; while [ $i -lt 200 ]; do printf x > f$i; i=$((i+1)); done; sleep 15; printf done > result'
+          for i in $(seq 1 40); do
+            D="$T/ordinary-$i"; W="$D/work"; S="$D/store"; mkdir -p "$W" "$S"
+            start="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
+            (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 STOOP_OVERLAY_TIERS=macos \
+              /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
+              "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$D/run.err"
+            rc=$?
+            end="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
+            elapsed="$(awk -v a="$start" -v b="$end" 'BEGIN {printf "%.0f",(b-a)*1000}')"
+            state=other
+            if [ "$rc" -eq 0 ] && grep -q '^stoop: recorded ' "$D/run.err"; then state=recorded; recorded=$((recorded+1));
+            elif grep -q '^stoop: not recorded: the checkout is still in use' "$D/run.err"; then state=busy; busy=$((busy+1));
+            else other=$((other+1)); fi
+            echo "PROOF_SAMPLE runner=$PLATFORM sample=$i state=$state elapsed_ms=$elapsed"
+            cat "$D/run.err"
+          done
+          echo "PROOF_SUMMARY runner=$PLATFORM recorded=$recorded busy=$busy other=$other samples=40 failed=$failed"
+          [ "$failed" -eq 0 ] && [ "$other" -eq 0 ] && [ "$busy" -eq 0 ]
