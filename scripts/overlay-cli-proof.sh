@@ -13,6 +13,10 @@ export STOOP_OVERLAY_TIERS="$TIER" STOOP_DEBUG=1
 T="$(mktemp -d "${RUNNER_TEMP:-/tmp}/overlay-cli.XXXXXX")"
 W="$T/work"
 mkdir -p "$W"
+I="$T/interchange"
+NOOP="$T/noop"
+mkdir -p "$I" "$NOOP"
+printf 'interchange input\n' > "$I/in"
 printf 'input-version-one\n' > "$W/in"
 printf 'unused-version-one\n' > "$W/unused"
 printf 'all:\n\tcat in > out\n' > "$W/Makefile"
@@ -130,6 +134,48 @@ if [ "$(cat "$T/unrelated" 2>/dev/null)" = x ]; then
   echo "PASS external-write-executed-once"
 else
   echo "FAIL external-write-executed-once"
+  fail=1
+fi
+
+# The selected frontend must be recorded, and both frontends must reuse each
+# other's proofs without launching the command again.
+fuse_tier="$TIER"
+if [ "$fuse_tier" = nfs-sudo ]; then fuse_tier=fuse-sudo; fi
+STOOP_OVERLAY_TIERS="$fuse_tier" \
+  run_command fuse-record "stoop: recorded " "$I" "$T/fuse-store" interchange \
+  /bin/sh -c 'cat in >/dev/null'
+if jq -e '.proofs[0].provenance.tracer == "overlay-fuse"' \
+  "$T/fuse-store/proofs/interchange.json" >/dev/null; then
+  echo "PASS fuse-proof-tracer overlay-fuse"
+else
+  echo "FAIL fuse-proof-tracer"
+  fail=1
+fi
+STOOP_OVERLAY_TIERS=nfs-sudo \
+  run_command nfs-reuses-fuse "stoop: skip interchange:" "$I" "$T/fuse-store" interchange \
+  /bin/sh -c 'cat in >/dev/null'
+
+STOOP_OVERLAY_TIERS=nfs-sudo \
+  run_command nfs-record "stoop: recorded " "$I" "$T/nfs-store" interchange \
+  /bin/sh -c 'cat in >/dev/null'
+if jq -e '.proofs[0].provenance.tracer == "overlay-nfs"' \
+  "$T/nfs-store/proofs/interchange.json" >/dev/null; then
+  echo "PASS nfs-proof-tracer overlay-nfs"
+else
+  echo "FAIL nfs-proof-tracer"
+  fail=1
+fi
+STOOP_OVERLAY_TIERS="$fuse_tier" \
+  run_command fuse-reuses-nfs "stoop: skip interchange:" "$I" "$T/nfs-store" interchange \
+  /bin/sh -c 'cat in >/dev/null'
+
+# The empty checkout has no inputs for an executable outside the checkout.
+run_command noop-record "stoop: recorded " "$NOOP" "$T/noop-store" noop /bin/true
+if jq -e '.proofs[0].inputs == []' "$T/noop-store/proofs/noop.json" >/dev/null; then
+  echo "PASS noop-zero-checkout-inputs"
+else
+  echo "FAIL noop-zero-checkout-inputs"
+  [ ! -f "$T/noop-store/proofs/noop.json" ] || jq '.proofs[0].inputs' "$T/noop-store/proofs/noop.json"
   fail=1
 fi
 
