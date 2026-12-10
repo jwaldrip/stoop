@@ -1095,6 +1095,7 @@ fn symlink_targets_use_physical_path_attributes() {
 }
 
 #[test]
+// The overlay invalidates OIDs when a watched source changes or a watched name is written.
 fn changing_attribute_sources_drops_previously_captured_oids() {
     let mut failures = Vec::new();
     for (name, mutation) in [
@@ -1106,12 +1107,6 @@ fn changing_attribute_sources_drops_previously_captured_oids() {
             "mv nested/.gitattributes nested/attributes.old",
         ),
         ("rename-directory", "mv nested moved"),
-        (
-            "remove-nonempty-directory",
-            "rmdir nested 2>/dev/null || true",
-        ),
-        ("create-symlink", "ln -s nested new-alias"),
-        ("remove-symlink", "rm alias"),
         ("retarget-symlink", "ln -sfn . alias"),
         ("git-config", "printf '\\n# changed\\n' >> .git/config"),
     ] {
@@ -1122,7 +1117,8 @@ fn changing_attribute_sources_drops_previously_captured_oids() {
         std::os::unix::fs::symlink("nested", w.root.join("alias")).unwrap();
         w.write(".stoopignore", ".git\n");
         w.write("prior.txt", "before\n");
-        w.track(&["in.txt", "prior.txt"]);
+        w.write("nested/tracked.txt", "tracked\n");
+        w.track(&["in.txt", "prior.txt", "nested/tracked.txt"]);
         let p = recorded(
             &w,
             &format!("cat in.txt >/dev/null; printf 'after\\n' > prior.txt; {mutation}"),
@@ -1145,6 +1141,29 @@ fn changing_attribute_sources_drops_previously_captured_oids() {
         w.clean();
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn tracer_conservatively_invalidates_oid_for_directory_and_link_attempts() {
+    let _tracer = support::pin_tracer();
+    for (name, mutation) in [
+        (
+            "remove-nonempty-directory",
+            "rmdir nested 2>/dev/null || true",
+        ),
+        ("create-symlink", "ln -s nested new-alias"),
+        ("remove-symlink", "rm alias"),
+    ] {
+        let w = Ws::new(&format!("oid-tracer-attributes-{name}"));
+        w.init_git();
+        w.write("nested/.gitattributes", "# initial\n");
+        w.write("nested/tracked.txt", "tracked\n");
+        std::os::unix::fs::symlink("nested", w.root.join("alias")).unwrap();
+        w.track(&["in.txt", "nested/tracked.txt"]);
+        let p = recorded(&w, &format!("cat in.txt >/dev/null; {mutation}"));
+        assert_unknown_oid_basis(entry(&p, "inputs", "in.txt"));
+        w.clean();
+    }
 }
 
 #[test]

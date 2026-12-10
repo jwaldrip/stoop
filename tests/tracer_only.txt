@@ -42,6 +42,7 @@ tests/record_e2e.rs::open_by_handle_attempt_is_not_recorded  Z1
 tests/record_e2e.rs::socket_absence_refuses_a_rebound_checkout_root  Z1
 tests/record_e2e.rs::socket_proof_carries_option_identity_and_a_pre_option_copy_is_cold  Z1
 tests/record_e2e.rs::socket_proof_from_another_checkout_cannot_skip  Z1
+tests/record_e2e.rs::tracer_conservatively_invalidates_oid_for_directory_and_link_attempts  Z1
 tests/record_e2e.rs::unresolved_numeric_process_alias_refuses_recording  Z1
 tests/shim_core.rs::enabling_runtime_hooks_requires_a_hooked_proof  Z2  tracer
 tests/shim_core.rs::enumeration_respects_ignored_and_included_names  Z2  tracer
