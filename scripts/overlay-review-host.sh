@@ -107,7 +107,7 @@ native() {
 stoop_run() {
   local iteration="$1" tier="$2" command="$3" soft="${4:-}" hard="${5:-}"
   local out="$T/$case_name/$iteration" guard=
-  if [ -n "$hard" ]; then guard="ulimit -Hn $hard && "; fi
+  if [ -n "$hard" ]; then guard="ulimit -S -n $hard && ulimit -H -n $hard && "; fi
   if [ -n "$soft" ]; then guard="${guard}ulimit -n $soft && "; fi
   (cd "$W" && env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 STOOP_OVERLAY_TIERS="$tier" \
     sh -c "${guard}exec \"\$0\" run --root \"\$1\" --store \"\$2\" --observer overlay --key review-$case_name -- /bin/sh -c \"\$3\"" \
@@ -445,7 +445,8 @@ case_f14r_limit() {
 }
 
 # F14R-2: a pinned descriptor serves the command the way a native descriptor does. Each case runs
-# the same shell command natively and under the overlay, and the results must match. The FUSE
+# the same shell command natively and under the overlay, and the results must match. Each case
+# rebuilds its inputs after the native run, since the native run may have changed them. The FUSE
 # tiers are the subject; the NFS tiers, which keep no descriptor, are the control.
 case_f14r2_unlink_read() {
   begin f14r2-unlink-read
@@ -453,6 +454,7 @@ case_f14r2_unlink_read() {
   local command='exec 3<kept && rm kept && cat <&3 > result'
   native before "$command"
   clean result
+  printf 'old\n' >"$W/kept"
   stoop_run 1 "$TIER" "$command"
   expect_tier 1 "$TIER"
   expect_recorded 1
@@ -467,7 +469,8 @@ case_f14r2_replace_then_write() {
   printf 'old\n' >"$W/kept"
   local command='exec 3>>kept && printf new > tmp && mv tmp kept && printf more >&3 && cat kept > result'
   native before "$command"
-  clean result
+  clean result tmp
+  printf 'old\n' >"$W/kept"
   stoop_run 1 "$TIER" "$command"
   expect_tier 1 "$TIER"
   expect_recorded 1
@@ -476,10 +479,11 @@ case_f14r2_replace_then_write() {
 }
 
 # A file created with mode 0444 takes its writes from the descriptor that created it, and git
-# writes its objects this way. The commit must go through inside the run.
+# writes its objects this way. The commit must go through inside the run. The command reads .git,
+# so stoop declines to record it; that refusal is correct, and the proof is the bytes and the commit.
 case_f14r2_create_0444_commit() {
   begin f14r2-create-0444
-  git -C "$W" init -q . 2>/dev/null
+  git -C "$W" init -q .
   git -C "$W" config user.email proof@example.invalid
   git -C "$W" config user.name proof
   local command='(umask 222; exec 3>obj; printf abc >&3; exec 3>&-) && git add obj && git -c commit.gpgsign=false commit -q -m proof && git log --oneline -1 > result'
@@ -491,34 +495,40 @@ case_f14r2_create_0444_commit() {
   clean result obj
   stoop_run 1 "$TIER" "$command"
   expect_tier 1 "$TIER"
-  expect_recorded 1
   if [ "$(cat -- "$W/obj" 2>/dev/null)" != abc ]; then
     bad "the 0444 file did not take the write through its creating descriptor"
+  fi
+  if ! grep -q proof "$T/$case_name/1.result" 2>/dev/null; then
+    bad "the commit did not go through inside the run"
   fi
   finish
 }
 
-# A read-only open of the running stoop binary. O_RDWR on a running executable is ETXTBSY, so
-# the read must succeed through a read-only pin.
+# A running executable read read-only. The stoop binary sits in the checkout's target directory,
+# outside the work tree the observer watches, so the case runs a copy of a running executable
+# inside the work tree instead. An O_RDWR open of a running executable fails with ETXTBSY; the
+# read-only pin must let cmp read it while it runs.
 case_f14r2_running_binary() {
   begin f14r2-running-binary
-  local command="cmp \"$BIN\" \"$BIN\" && echo same > result"
-  clean result
+  local command='rm -f sleepbin && cp /bin/sleep sleepbin && chmod 0755 sleepbin; ./sleepbin 3 & pid=$!; cmp sleepbin sleepbin && wait "$pid" && echo same > result'
+  clean result sleepbin
   stoop_run 1 "$TIER" "$command"
   expect_tier 1 "$TIER"
   if [ "$(cat -- "$T/$case_name/1.result" 2>/dev/null)" != same ]; then
-    bad "cmp of the running binary failed under the overlay"
+    bad "cmp of the running executable failed under the overlay"
   fi
   finish
 }
 
 # Five thousand creates, one after another, with the HARD limit at 1024: a create that holds its
-# descriptor until release would exhaust it. The command cannot raise the hard limit.
+# descriptor until release would exhaust it. The command cannot raise the hard limit. The native
+# run leaves its files behind, so they are removed before the overlay run creates them again.
 case_f14r2_create_hard_limit() {
   begin f14r2-create-hard-limit
-  local command='i=0; while [ $i -lt 5000 ]; do printf x > f$i; i=$((i+1)); done; ls | wc -l > result'
+  local command='i=0; while [ $i -lt 5000 ]; do printf x > f$i; i=$((i+1)); done; ls f* | wc -l > result'
   native before "$command"
   clean result
+  rm -f -- "$W"/f[0-9]*
   stoop_run 1 "$TIER" "$command" "" 1024
   expect_tier 1 "$TIER"
   expect_recorded 1
