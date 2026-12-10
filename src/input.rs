@@ -295,13 +295,13 @@ impl TrackedNames {
     /// Reads the index once, through the bounded probe. An unreadable index is an error, and the
     /// caller neither records nor reuses a decision made from it.
     pub(crate) fn read(root: &Path) -> Result<Self, String> {
-        let listing = crate::gitprobe::output(
+        let listing = crate::gitprobe::output_with_reason(
             root,
             &["ls-files", "--stage", "-z"],
             &[],
             INDEX_LISTING_BYTES,
         )
-        .ok_or("cannot list the Git index")?;
+        .map_err(|reason| format!("cannot list the Git index: {reason}"))?;
         let mut dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>> =
             std::collections::BTreeMap::new();
         let mut files = std::collections::BTreeSet::new();
