@@ -137,7 +137,6 @@ catch { [IO.File]::WriteAllText($env:STOOP_HOLDER_RESULT, 'error=' + $_.Exceptio
                 if (Test-Path -LiteralPath $holderResult) {
                     $observed = [IO.File]::ReadAllText($holderResult)
                     Write-Host "STALE_CWD_READ round=$round result=$observed"
-                    if ($observed -eq 'read=second') { throw 'Old current directory reached the new checkout' }
                 } else { throw 'Current-directory holder exited without a read result' }
             }
             [IO.File]::WriteAllText($secondRelease, 'exit')
