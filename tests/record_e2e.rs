@@ -1,5 +1,5 @@
 //! What the recorder writes down: priors, removals and reasons, read from the stored
-//! proof JSON of a real run. Linux only, because tracing is.
+//! proof JSON of a real Linux run.
 #![cfg(target_os = "linux")]
 
 mod support;

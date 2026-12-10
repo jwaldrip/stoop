@@ -52,6 +52,8 @@ In a Git repository only tracked files count by content. A file Git does not tra
 
 The overlay does not observe files outside the repository, network activity, the clock, or randomness. Files Git does not track are served through the mount, but their content never counts. A toolchain updated in place outside the repository is not detected. A command that renames an existing folder and then reads a file inside it can miss that file's prior bytes and produce a stale skip ([issue #330](https://github.com/jwaldrip/stoop/issues/330)).
 
+See the [overlay measurements](docs/overlay-measurements.md) for workload timings across hosted runners.
+
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
 Proofs live in `<root>/.stoop` unless `--store DIR` or `STOOP_STORE` chooses another store. A store inside the checkout is hidden from the command. A run without a proof may still create the store for local metrics or environment-learning records; `STOOP_OFF=1` disables recording and local metrics. An external store includes the Git origin URL in automatic keys, keeping different repositories apart while allowing checkouts of the same origin to share proofs. Without an origin, stoop uses the root's absolute path, so moving that root gives it a cold cache in an external store. Explicit `--key` names remain unchanged, but a proof still has to match the working directory and repository scope.
@@ -147,7 +149,6 @@ The SHA-256 check detects corruption and a tampered mirror, but a compromised re
 
 Linux tries four mount tiers in order: `fuse-userns`, `fuse-sudo`, `nfs-sudo`, then `fuse-host`. The first three use private namespaces; the last is visible host-wide. `STOOP_OVERLAY_TIERS` selects or reorders tiers for diagnosis.
 
-<!-- TODO-MAIN G-C: speed summary from the matrix run -->
 See the [overlay measurements](docs/overlay-measurements.md).
 
 macOS uses a loopback NFS mount. If `mount_nfs` is refused, check the Network Volumes privacy permission. A process working in the repository root can prevent recording; see the [macOS limits](https://stoop.build/docs/blind-spots.html#macos-busy).
