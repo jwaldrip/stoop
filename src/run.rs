@@ -8278,6 +8278,10 @@ fn build_inputs_with(
     } else {
         None
     };
+    // A candidate the tracked rule drops is held through its top-most untracked prefix, so a later `git
+    // add` of it changes the proof (T7). Nothing under `.git` gets a marker (G1), and neither does an
+    // ignored path.
+    let mut markers: BTreeSet<String> = BTreeSet::new();
     if let Some(names) = &names {
         cands.retain(|(path, key, inside, listed, physical_key, _)| {
             if !*inside || !crate::input::tracked_listing_applies(root, path) {
@@ -8294,7 +8298,19 @@ fn build_inputs_with(
                 Some(physical) => real_root.join(physical),
                 None => path.clone(),
             };
-            crate::input::counts_as_tracked(names, rel, &abs, *listed)
+            if crate::input::counts_as_tracked(names, rel, &abs, *listed) {
+                return true;
+            }
+            let base = if physical_key.is_some() {
+                real_root.as_path()
+            } else {
+                root
+            };
+            let marker = crate::input::untracked_marker(names, base, rel);
+            if !ignore.is_ignored(&marker) {
+                markers.insert(marker);
+            }
+            false
         });
     }
     // A listed directory inside this checkout's own repository is identified by the names Git tracks
@@ -8388,6 +8404,16 @@ fn build_inputs_with(
                     oid_basis,
                 });
             }
+        }
+    }
+    for marker in markers {
+        if seen.insert(marker.clone()) {
+            out.push(Input {
+                path: marker,
+                id: "a".to_owned(),
+                oid: None,
+                oid_basis: None,
+            });
         }
     }
     if debug {

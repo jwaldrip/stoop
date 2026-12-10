@@ -462,6 +462,24 @@ pub(crate) fn counts_as_tracked(names: &TrackedNames, rel: &str, abs: &Path, lis
     }
 }
 
+/// Whether git tracks `rel`: as an indexed file, or as a directory with indexed names beneath it. The
+/// same test applies to each prefix of a candidate when its marker is chosen (T7).
+pub(crate) fn tracks_path(names: &TrackedNames, rel: &str, abs: &Path) -> bool {
+    names.tracks_file(rel, abs) || names.tracks_dir(rel, abs)
+}
+
+/// The path a candidate the tracked rule drops is held under: its top-most prefix that git does not
+/// track. Once the candidate is tracked, that prefix is too, so the proof's verdict changes (T7). A
+/// candidate with no untracked prefix is its own marker.
+pub(crate) fn untracked_marker(names: &TrackedNames, root: &Path, rel: &str) -> String {
+    rel.match_indices('/')
+        .map(|(end, _)| &rel[..end])
+        .chain(std::iter::once(rel))
+        .find(|prefix| !tracks_path(names, prefix, &root.join(prefix)))
+        .unwrap_or(rel)
+        .to_owned()
+}
+
 /// The identity an input recorded as absent has now. A name that exists but git does not track is
 /// still absent for the proof (T1 and T3). A name git tracks is present. Outside the tracked rule
 /// (T5) the identity is unchanged.
