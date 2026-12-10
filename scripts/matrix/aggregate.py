@@ -43,12 +43,11 @@ def step_seconds(job, name):
     parse = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00"))
     return (parse(step["completed_at"]) - parse(step["started_at"])).total_seconds()
 
-
-def stats(samples):
+def stats(samples, source="GitHub Actions jobs API, 1 s resolution"):
     if not samples:
         return None
     return {"median_s": statistics.median(samples), "max_s": max(samples), "samples_s": samples,
-            "source": "GitHub Actions jobs API, 1 s resolution"}
+            "source": source}
 
 
 def _load(path):
@@ -146,7 +145,8 @@ def combine(artifacts, expected, jobs):
                             record["proof_artifact"] = artifact.parent.name
                             target["records"].append(record)
                         for phase in ("record", "skip"):
-                            seconds = step_seconds(job, data.get("step_names", {}).get(phase))
+                            seconds = (data["paired_seconds"].get(phase) if data.get("paired_same_step")
+                                       else step_seconds(job, data.get("step_names", {}).get(phase)))
                             if seconds is None:
                                 result.setdefault("measurement_warnings", []).append(
                                     f"{job_name}: {mode} {workload} {phase} timing not measured")
@@ -155,7 +155,8 @@ def combine(artifacts, expected, jobs):
             for modes in result["measurements"].values():
                 for data in modes.values():
                     for phase in ("record", "skip"):
-                        data[phase] = stats(data.pop(phase + "_samples"))
+                        source = "paired process time.perf_counter" if data.get("paired_same_step") else "GitHub Actions jobs API, 1 s resolution"
+                        data[phase] = stats(data.pop(phase + "_samples"), source)
         result["checks"]["reuse"].extend(reuses.get(runner, []))
         if runner in startups:
             artifact, startup = startups[runner]

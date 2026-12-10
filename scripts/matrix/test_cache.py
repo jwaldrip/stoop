@@ -20,6 +20,8 @@ class CacheIsolationTests(unittest.TestCase):
             try:
                 self.assertNotEqual(left.env["TMPDIR"], right.env["TMPDIR"])
                 self.assertNotEqual(left.env["npm_config_cache"], right.env["npm_config_cache"])
+                self.assertEqual(left.env["npm_config_offline"], "true")
+                self.assertEqual(right.env["npm_config_offline"], "true")
                 self.assertTrue(cache.comparison(left.snapshot(), right.snapshot())["equal"])
                 (Path(left.env["TMPDIR"]) / "jest-cache").write_text("warm")
                 (Path(left.env["npm_config_cache"]) / "package").write_text("changed")

@@ -34,6 +34,14 @@ class ReuseFixtureTests(unittest.TestCase):
         self.assertNotIn("MATRIX_RUNNER", first)
         self.assertNotIn("Fabric_Id", first)
 
+    def test_windows_reduced_path_keeps_discovered_git(self):
+        from types import SimpleNamespace
+        fake_os = SimpleNamespace(name="nt", pathsep=";", environ={"SystemRoot": "C:/Windows"})
+        with patch.object(reuse, "os", fake_os), patch.object(reuse.shutil, "which", return_value="C:/Git/cmd/git.exe"):
+            env = reuse.environment()
+        self.assertEqual(env["PATH"].split(";"), ["C:/Windows/System32", "C:/Windows", "C:/Git/cmd"])
+
+
     @unittest.skipUnless(shutil.which("cc") and shutil.which("git"), "C compiler or Git is unavailable")
     def test_seed_and_three_replay_shapes_with_fake_observers(self):
         with tempfile.TemporaryDirectory() as temp:
