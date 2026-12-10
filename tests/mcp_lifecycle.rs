@@ -13,10 +13,52 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-/// Start a run that writes its pid to `pidfile` and then sleeps for a minute. `exec` keeps the pid.
-/// Returns the pid once the command has started.
+// Resolve the host PID by the unique shell argv, not a PID printed inside a namespace.
+fn host_pid(marker: &str) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "comm=", "-o", "command="])
+            .output()
+            .expect("ps runs");
+        assert!(output.status.success());
+        let suffix = format!(" {marker}");
+        let matches: Vec<u32> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.ends_with(&suffix))
+            .filter_map(|line| {
+                let mut columns = line.split_whitespace();
+                let pid = columns.next()?.parse().ok()?;
+                let executable = columns.next()?;
+                (executable.rsplit('/').next() == Some("sh")).then_some(pid)
+            })
+            .collect();
+        if let [pid] = matches.as_slice() {
+            return *pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cannot identify process {marker}: {matches:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn start_sleeping_run(m: &mut Mcp, id: i64, pidfile: &Path) -> u32 {
-    let script = format!("echo $$ > {}; exec sleep 60", pidfile.display());
+    let marker = format!(
+        "stoop-mcp-{}-{id}-{}",
+        std::process::id(),
+        pidfile
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+    );
+    let script = format!(
+        "echo started > {}; exec sh -c 'while :; do sleep 60; done' {marker}",
+        pidfile.display()
+    );
     m.send(&json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -26,8 +68,8 @@ fn start_sleeping_run(m: &mut Mcp, id: i64, pidfile: &Path) -> u32 {
             json!({"argv": ["sh", "-c", script], "timeout_s": 120}),
         )),
     }));
-    let text = wait_for_file(pidfile, Duration::from_secs(20)).expect("the command started");
-    text.trim().parse().expect("the command wrote its pid")
+    wait_for_file(pidfile, Duration::from_secs(20)).expect("the command started");
+    host_pid(&marker)
 }
 
 #[test]
@@ -109,8 +151,12 @@ fn cancelling_a_run_kills_the_commands_whole_process_group() {
     let dir = temp_dir("life-group");
     let childfile = dir.join("child.txt");
     let mut m = Mcp::spawn(&["--allow-run"], &dir);
-    // The command starts a background sleep in its own group and waits for it.
-    let script = format!("sleep 60 & echo $! > {}; wait", childfile.display());
+    // The uniquely named background shell allows the host to find it across PID namespaces.
+    let marker = format!("stoop-mcp-group-{}", std::process::id());
+    let script = format!(
+        "sh -c 'echo started > {}; while :; do sleep 60; done' {marker} & wait",
+        childfile.display()
+    );
     m.send(&json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -120,11 +166,8 @@ fn cancelling_a_run_kills_the_commands_whole_process_group() {
             json!({"argv": ["sh", "-c", script], "timeout_s": 120}),
         )),
     }));
-    let child: u32 = wait_for_file(&childfile, Duration::from_secs(20))
-        .expect("the background process started")
-        .trim()
-        .parse()
-        .expect("its pid");
+    wait_for_file(&childfile, Duration::from_secs(20)).expect("the background process started");
+    let child = host_pid(&marker);
     m.notify(
         "notifications/cancelled",
         json!({"requestId": 1, "reason": "test"}),

@@ -22,6 +22,8 @@ struct RecordedProvenance {
     arch: String,
     tracer: String,
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contract: Option<u32>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -1863,6 +1865,9 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    if overlay_planner_refuses_v1(&result) {
+        return;
+    }
     assert_eq!(result["jobs"][0]["code"], "proved", "{result}");
     fs::write(&jwks, r#"{"keys":[]}"#).unwrap();
     let output = plan.output().unwrap();
@@ -1876,6 +1881,24 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
 /// planner's verifier. `files` are committed beside the workflow. Returns the plan JSON.
 fn plan_recorded_step(name: &str, script: &str, files: &[(&str, &str)]) -> Value {
     plan_recorded_step_with_runner(name, script, files, "github-hosted", "true")
+}
+
+// Slice X raises the overlay recorder to v2; replace this with the planner assertions then.
+fn overlay_planner_refuses_v1(result: &Value) -> bool {
+    if support::observer() != support::Observer::Overlay {
+        return false;
+    }
+    let job = &result["jobs"][0];
+    assert_eq!(job["code"], "proof-platform", "{result}");
+    assert_eq!(job["decision"], "run", "{result}");
+    assert!(
+        job["detail"]
+            .as_str()
+            .unwrap()
+            .contains("recorder too old: re-record"),
+        "{result}"
+    );
+    true
 }
 
 fn plan_recorded_step_with_runner(
@@ -2024,6 +2047,9 @@ fn plan_proves_self_hosted_record_from_protected_branch() {
         "self-hosted",
         "true",
     );
+    if overlay_planner_refuses_v1(&result) {
+        return;
+    }
     assert_eq!(result["jobs"][0]["code"], "proved", "{result}");
     assert_eq!(result["jobs"][0]["decision"], "skip", "{result}");
     assert_eq!(result["skip"], serde_json::json!(["test"]), "{result}");
@@ -2038,6 +2064,9 @@ fn plan_runs_self_hosted_record_from_unprotected_branch() {
         "self-hosted",
         "false",
     );
+    if overlay_planner_refuses_v1(&result) {
+        return;
+    }
     assert_eq!(result["jobs"][0]["code"], "unattested", "{result}");
     assert_eq!(result["jobs"][0]["decision"], "run", "{result}");
     assert!(
@@ -2195,6 +2224,9 @@ fn learned_runner_marker_transition_keeps_the_proof_reusable() {
 #[test]
 fn a_clean_step_records_blob_ids_the_planner_matches() {
     let result = plan_recorded_step("clean-blob-ids", "cat a.txt\n", &[("a.txt", "a\n")]);
+    if overlay_planner_refuses_v1(&result) {
+        return;
+    }
     let job = &result["jobs"][0];
     assert_eq!(job["code"], "proved", "{result}");
     assert_eq!(job["legs"][0]["checked"]["by_oid"], 1, "{result}");
@@ -2212,6 +2244,9 @@ fn a_write_outside_the_repository_keeps_blob_ids() {
         "cat a.txt; printf x > \"$RUNNER_TEMP/outside\"; mkdir -p \"$RUNNER_TEMP/cache\" && printf x > \"$RUNNER_TEMP/cache/x\"\n",
         &[("a.txt", "a\n")],
     );
+    if overlay_planner_refuses_v1(&result) {
+        return;
+    }
     let job = &result["jobs"][0];
     assert_eq!(job["code"], "proved", "{result}");
     assert_eq!(job["legs"][0]["checked"]["by_oid"], 1, "{result}");
@@ -2222,6 +2257,21 @@ fn a_write_outside_the_repository_keeps_blob_ids() {
 /// drops every blob id in the run, and the step is still proved, by hashing.
 #[test]
 fn a_write_to_a_git_attribute_file_drops_blob_ids() {
+    if support::observer() == support::Observer::Overlay {
+        let script = "cat in.txt; printf '# x\\n' >> .git/info/attributes\n";
+        let w = Ws::new("overlay-git-attributes", &[script]);
+        let store = w.temp.join("proof-store");
+        let result = w
+            .command(script, "1")
+            .env("STOOP_STORE", &store)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("not recorded: it reads .git"), "{stderr}");
+        assert!(!store.join("proofs").exists(), "{stderr}");
+        return;
+    }
     let result = plan_recorded_step(
         "watched-blob-ids",
         "cat a.txt; printf x > \"$RUNNER_TEMP/outside\"; printf '# x\\n' >> .git/info/attributes\n",
@@ -2241,6 +2291,9 @@ fn a_write_to_dev_null_keeps_blob_ids() {
         "cat a.txt > /dev/null\n",
         &[("a.txt", "a\n")],
     );
+    if overlay_planner_refuses_v1(&result) {
+        return;
+    }
     let job = &result["jobs"][0];
     assert_eq!(job["code"], "proved", "{result}");
     assert_eq!(job["legs"][0]["checked"]["by_oid"], 1, "{result}");

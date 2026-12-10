@@ -64,6 +64,7 @@ tests/shim_core.rs::linux_anonymous_file_linked_to_an_unresolvable_destination_r
 tests/shim_core.rs::linux_anonymous_temporary_files_keep_a_hooked_recording  Z2  tracer
 tests/shim_core.rs::linux_complete_prefix_truncation_refuses_recording  Z2  tracer
 tests/shim_core.rs::linux_failed_tmpfile_opens_keep_a_hooked_recording  Z2  tracer
+tests/shim_core.rs::linux_ftruncate_through_external_hard_link_refuses_recording  Z2  tracer
 tests/shim_core.rs::linux_scratch_destructive_operations_refuse_recording  Z2  tracer
 tests/shim_core.rs::nested_seccomp_filters_refuse_hook_recording  Z2  tracer
 tests/shim_core.rs::ordinary_file_linked_from_run_folder_remains_an_input  Z2  tracer

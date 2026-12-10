@@ -1,0 +1,64 @@
+name: S3-T overlay test probe
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  overlay-tests:
+    if: github.head_ref == 'feat/s3t-tests-under-overlay'
+    name: overlay tests ${{ matrix.tier }} shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        tier: [nfs-sudo, fuse-sudo]
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y nfs-common make zsh fish dash jq
+      - name: Build test targets
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin stoop
+          cargo test --locked --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name)\t\(.executable)"' "$RUNNER_TEMP/build.json" | sort > "$RUNNER_TEMP/targets.tsv"
+      - name: Run test targets under overlay
+        env:
+          STOOP_OBSERVER: overlay
+          STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set +e
+          set -u
+          export CARGO_MANIFEST_DIR="$PWD"
+          export CARGO="$(rustup which cargo)"
+          mkdir -p "$RUNNER_TEMP/logs"
+          index=0
+          failed=0
+          while IFS=$'\t' read -r name exe; do
+            mine=$(( index % 4 ))
+            index=$(( index + 1 ))
+            [ "$mine" -eq "$SHARD" ] || continue
+            log="$RUNNER_TEMP/logs/$name.log"
+            timeout --kill-after=30 1500 "$exe" > "$log" 2>&1 < /dev/null
+            rc=$?
+            echo "TARGET $name exit=$rc $(grep -E '^test result:' "$log" | tail -1)"
+            grep -E '^test .* \.\.\. FAILED$|has been running for over' "$log" | sed "s/^/  [$name] /" || true
+            if [ "$rc" -ne 0 ]; then failed=1; fi
+          done < "$RUNNER_TEMP/targets.tsv"
+          exit "$failed"
+      - name: Upload per-target logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: s3t-overlay-logs-${{ matrix.tier }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/logs
+          retention-days: 3

@@ -880,6 +880,7 @@ print("EXERCISED=" + case)
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_ftruncate_through_external_hard_link_refuses_recording() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("outside-hard-link-truncate");
     let alias = fixture.root.join("outside-alias");
