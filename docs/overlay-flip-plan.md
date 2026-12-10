@@ -6,7 +6,7 @@ This plan carries the decisions and requirements from the amended S3 specificati
 
 ## Sequence
 
-1. Finish the wave 3 correctness work, including the tracked-name listing policy, event payload handling, launcher fixes and permanent semantics checks. Resolve the open macOS git-checkout refusal and rootless sandbox hang, or document a specific failure and its containment before relying on either path.
+1. Finish the wave 3 correctness work, including the tracked-name listing policy, event payload handling, launcher fixes and the permanent semantics suite. The owner's gate requires that suite to pass on all three operating systems on main before Z1. On 2026-12-10 it did not pass on macOS: cases S3, S4 and S5 were refused with `it reads .git`. The rootless sandbox hang is unresolved and must be settled, or the owner must change the gate, before the release matrix can pass.
 2. Run the release-build matrix on the tree to be flipped. Pass its correctness gate and archive its results. Generate the measurements rather than entering performance figures by hand.
 3. Land X, the default switch, without a release version bump.
 4. Prepare Z1 and Z2 in that order. Land the two deletion pull requests through one integration merge, so main never holds the state between them.
@@ -18,7 +18,7 @@ Each Z1 and Z2 commit must compile on Linux, macOS and Windows. Before X lands, 
 
 Observe the checkout, not tool directories outside it. The proof covers operations received through the served view; it does not cover network traffic, time, randomness or native paths that bypass the view. Treat a toolchain updated in place outside the checkout as unobserved.
 
-- Record an opened checkout file by content whether or not git tracks it. Record absent lookups and attributes the command receives.
+- Record an opened checkout file by content whether or not git tracks it, subject to `.stoopignore` and the rule for reading the run's own output. Record absent lookups and attributes the command receives.
 - For names-only directory listings inside a git repository, record git-index names subject to ignore rules. Exclude untracked and generated names from that listing until git tracks them. Keep all names outside git and in nested repositories. Never record the checkout root listing. Do not guess glob patterns.
 - Apply the existing environment relevance rule, including the event payload when `GITHUB_EVENT_PATH` is relevant.
 - Bind a read file's prior content when the command changes it. Verify changed GitHub Actions file commands and refuse a proof when their contents differ or cannot be verified.
@@ -57,7 +57,7 @@ On Linux, try `fuse-userns`, `fuse-sudo`, `nfs-sudo`, then `fuse-host`; let `STO
 
 ### Release surface
 
-Update the README, site and Action descriptions with the release behavior; update the CLI usage and MCP tool descriptions in the same work. Explain the one-time re-recording, removed observers, network and probe behavior, loss of overlay skips on `ubuntu-slim`, and rollback by pinning the previous binary and Action release. Generate `docs/overlay-measurements.md` from the release gate and link it from the README and how-it-works page. Keep action examples on published release tags until the release session updates them.
+Update the README, site and Action descriptions with the release behavior; update the CLI usage and MCP tool descriptions in the same work. Land the release-state documentation through the same integration merge as Z1 and Z2, not with X alone. Explain the one-time re-recording, removed observers, network and probe behavior, loss of overlay skips on `ubuntu-slim`, and rollback by pinning the previous binary and Action release. Generate `docs/overlay-measurements.md` from the release gate and link it from the README and how-it-works page. Keep action examples on published release tags until the release session updates them.
 
 Do not claim a Windows Action release exists until its release build and Action target are actually available. [Issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native checkout paths that bypass the mapped drive.
 
