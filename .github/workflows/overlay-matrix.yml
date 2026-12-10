@@ -304,6 +304,17 @@ jobs:
         run: cargo build --locked --release --bin stoop
       - name: Prepare portable fixtures
         run: python scripts/matrix/portable.py prepare
+      - name: Install paired observer shell
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/matrix-pair-shell"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp scripts/matrix/portable-shell.cmd "$RUNNER_TEMP/matrix-pair-shell/matrix-pair-shell.cmd"
+          else
+            cp scripts/matrix/portable-shell.sh "$RUNNER_TEMP/matrix-pair-shell/matrix-pair-shell"
+            chmod +x "$RUNNER_TEMP/matrix-pair-shell/matrix-pair-shell"
+          fi
+          echo "$RUNNER_TEMP/matrix-pair-shell" >> "$GITHUB_PATH"
       - name: Clean native cargo
         continue-on-error: true
         working-directory: ${{ runner.temp }}/matrix-portable/cases/native/cargo
@@ -573,7 +584,7 @@ jobs:
         id: dtrace_cargo_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/cargo
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-cargo
@@ -589,7 +600,7 @@ jobs:
         id: dtrace_cargo_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/cargo
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-cargo
@@ -605,7 +616,7 @@ jobs:
         id: dtrace_npm_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/npm
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-npm
@@ -623,7 +634,7 @@ jobs:
         id: dtrace_npm_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/npm
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-npm
@@ -641,7 +652,7 @@ jobs:
         id: dtrace_pytest_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/pytest
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-pytest
@@ -657,7 +668,7 @@ jobs:
         id: dtrace_pytest_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/pytest
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-pytest
@@ -673,7 +684,7 @@ jobs:
         id: dtrace_make_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/make
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-make
@@ -689,7 +700,7 @@ jobs:
         id: dtrace_make_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/make
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-make
@@ -705,7 +716,7 @@ jobs:
         id: dtrace_walk_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/walk
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-walk
@@ -721,7 +732,7 @@ jobs:
         id: dtrace_walk_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/walk
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-walk
@@ -737,7 +748,7 @@ jobs:
         id: dtrace_nested_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/nested
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-nested
@@ -753,7 +764,7 @@ jobs:
         id: dtrace_nested_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/nested
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-nested
@@ -769,7 +780,7 @@ jobs:
         id: dtrace_nested_overlay_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/nested_overlay
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-nested_overlay
@@ -785,7 +796,7 @@ jobs:
         id: dtrace_nested_overlay_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/nested_overlay
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-nested_overlay
@@ -801,7 +812,7 @@ jobs:
         id: dtrace_dir_rename_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/dir-rename
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-dir-rename
@@ -817,7 +828,7 @@ jobs:
         id: dtrace_dir_rename_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/dir-rename
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-dir-rename
@@ -833,7 +844,7 @@ jobs:
         id: dtrace_rmdir_nonempty_record
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/rmdir-nonempty
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-rmdir-nonempty
@@ -849,7 +860,7 @@ jobs:
         id: dtrace_rmdir_nonempty_skip
         if: ${{ runner.os == 'macOS' && steps.dtrace_probe.outputs.available == 'true' }}
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer dtrace {0}
+        shell: matrix-pair-shell sh --observer dtrace {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/dtrace/rmdir-nonempty
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/dtrace-rmdir-nonempty
@@ -868,7 +879,7 @@ jobs:
       - name: overlay cargo record
         id: overlay_cargo_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-cargo
@@ -882,7 +893,7 @@ jobs:
       - name: overlay cargo skip
         id: overlay_cargo_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/cargo
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-cargo
@@ -896,7 +907,7 @@ jobs:
       - name: overlay npm record
         id: overlay_npm_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/npm
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-npm
@@ -912,7 +923,7 @@ jobs:
       - name: overlay npm skip
         id: overlay_npm_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/npm
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-npm
@@ -928,7 +939,7 @@ jobs:
       - name: overlay pytest record
         id: overlay_pytest_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/pytest
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-pytest
@@ -942,7 +953,7 @@ jobs:
       - name: overlay pytest skip
         id: overlay_pytest_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/pytest
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-pytest
@@ -956,7 +967,7 @@ jobs:
       - name: overlay make record
         id: overlay_make_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/make
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-make
@@ -970,7 +981,7 @@ jobs:
       - name: overlay make skip
         id: overlay_make_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/make
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-make
@@ -984,7 +995,7 @@ jobs:
       - name: overlay walk record
         id: overlay_walk_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/walk
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-walk
@@ -998,7 +1009,7 @@ jobs:
       - name: overlay walk skip
         id: overlay_walk_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/walk
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-walk
@@ -1012,7 +1023,7 @@ jobs:
       - name: overlay nested record
         id: overlay_nested_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-nested
@@ -1026,7 +1037,7 @@ jobs:
       - name: overlay nested skip
         id: overlay_nested_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-nested
@@ -1040,7 +1051,7 @@ jobs:
       - name: overlay nested_overlay record
         id: overlay_nested_overlay_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested_overlay
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-nested_overlay
@@ -1054,7 +1065,7 @@ jobs:
       - name: overlay nested_overlay skip
         id: overlay_nested_overlay_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/nested_overlay
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-nested_overlay
@@ -1068,7 +1079,7 @@ jobs:
       - name: overlay dir-rename record
         id: overlay_dir_rename_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/dir-rename
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-dir-rename
@@ -1082,7 +1093,7 @@ jobs:
       - name: overlay dir-rename skip
         id: overlay_dir_rename_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/dir-rename
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-dir-rename
@@ -1096,7 +1107,7 @@ jobs:
       - name: overlay rmdir-nonempty record
         id: overlay_rmdir_nonempty_record
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/rmdir-nonempty
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-rmdir-nonempty
@@ -1110,7 +1121,7 @@ jobs:
       - name: overlay rmdir-nonempty skip
         id: overlay_rmdir_nonempty_skip
         continue-on-error: true
-        shell: bash ${{ github.workspace }}/scripts/matrix/portable-shell.sh sh --observer overlay {0}
+        shell: matrix-pair-shell sh --observer overlay {0}
         working-directory: ${{ runner.temp }}/matrix-portable/cases/overlay/rmdir-nonempty
         env:
           MATRIX_MARKER: ${{ runner.temp }}/matrix-portable/markers/overlay-rmdir-nonempty

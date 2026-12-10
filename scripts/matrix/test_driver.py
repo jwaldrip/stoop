@@ -67,6 +67,13 @@ class WorkflowDependencyTests(unittest.TestCase):
                     self.assertEqual(dependencies(name).intersection(platform_jobs), {build})
         jobs["linux_x86"]["needs"].append("build_mac_arm")
         self.assertIn("build_mac_arm", dependencies("linux_x86"))
+        paired = [step for step in jobs["portable_windows"]["steps"]
+                  if step.get("id", "").startswith(("dtrace_", "overlay_"))
+                  and step.get("id", "").endswith(("_record", "_skip"))]
+        self.assertEqual(len(paired), 36)
+        for step in paired:
+            self.assertTrue(step["shell"].startswith("matrix-pair-shell sh --observer "))
+            self.assertNotIn("${{", step["shell"])
 
 
 class RunnerReportTests(unittest.TestCase):
