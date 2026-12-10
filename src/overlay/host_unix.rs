@@ -749,6 +749,7 @@ impl Host for UnixHost {
         }
         let (stat, alias) = self.current(entry)?;
         self.record(entry, &stat, false);
+        self.recorder.mark_readlinked(&alias.path);
         read_link_at(&alias.parent, &alias.name)
     }
 
@@ -764,6 +765,13 @@ impl Host for UnixHost {
         let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
         let stat = stat_fd(fd)?;
         entry.content_read = true;
+        if entry.aliases.is_empty() {
+            // A rename or unlink removed every name of this inode while the command held it open, so
+            // these bytes belong to a file that no path names. The proof cannot bind them: refuse.
+            self.recorder.veto(
+                "a command read a file through a descriptor after the file was replaced or removed",
+            );
+        }
         self.record(entry, &stat, true);
         let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
         let count = unsafe {
@@ -1153,12 +1161,18 @@ impl Host for UnixHost {
                 Ok((source, Self::alias(parent, path, to)?))
             });
             if let Ok((source, target)) = aliases {
-                if !self.is_hidden(&source.path)
-                    && !self.is_hidden(&target.path)
-                    && stat_at(&source.parent, &source.name)
+                if !self.is_hidden(&source.path) && !self.is_hidden(&target.path) {
+                    if stat_at(&source.parent, &source.name)
                         .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
-                {
-                    self.recorder.directory_rename(&source.path, &target.path);
+                    {
+                        self.recorder.directory_rename(&source.path, &target.path);
+                    }
+                    if flags & 2 != 0
+                        && stat_at(&target.parent, &target.name)
+                            .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+                    {
+                        self.recorder.directory_rename(&target.path, &source.path);
+                    }
                 }
             }
             return Err(errno(libc::EXDEV));
@@ -1179,6 +1193,13 @@ impl Host for UnixHost {
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
             Err(err) => return Err(err),
         };
+        if flags & 2 != 0
+            && target_stat
+                .as_ref()
+                .is_some_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+        {
+            self.recorder.directory_rename(&target.path, &source.path);
+        }
         let source_change = self.before_change(
             &source,
             Some(&source_stat),
@@ -1558,6 +1579,120 @@ mod host_tests {
         assert_eq!(trace.priors["right"], "d");
         assert!(trace.file_command_writes.contains(&f.0.join("left")));
         assert!(trace.file_command_writes.contains(&f.0.join("right")));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn atomic_exchange_marks_each_directory_without_following_symlinks() {
+        for case in [
+            "file-directory",
+            "directory-file",
+            "directories",
+            "files",
+            "symlinks",
+        ] {
+            let f = Fixture::new();
+            let left = f.0.join("left");
+            let right = f.0.join("right");
+            let expected = match case {
+                "file-directory" => {
+                    std::fs::write(&left, b"left").unwrap();
+                    std::fs::create_dir(&right).unwrap();
+                    vec!["it renamed the directory right to left"]
+                }
+                "directory-file" => {
+                    std::fs::create_dir(&left).unwrap();
+                    std::fs::write(&right, b"right").unwrap();
+                    vec!["it renamed the directory left to right"]
+                }
+                "directories" => {
+                    std::fs::create_dir(&left).unwrap();
+                    std::fs::create_dir(&right).unwrap();
+                    vec![
+                        "it renamed the directory left to right",
+                        "it renamed the directory right to left",
+                    ]
+                }
+                "files" => {
+                    std::fs::write(&left, b"left").unwrap();
+                    std::fs::write(&right, b"right").unwrap();
+                    vec![]
+                }
+                "symlinks" => {
+                    std::fs::create_dir(f.0.join("target-dir")).unwrap();
+                    std::fs::write(f.0.join("target-file"), b"target").unwrap();
+                    symlink("target-dir", &left).unwrap();
+                    symlink("target-file", &right).unwrap();
+                    vec![]
+                }
+                _ => unreachable!(),
+            };
+            let left_prior = crate::input::identify(&left, true, false).unwrap();
+            let right_prior = crate::input::identify(&right, true, false).unwrap();
+            let host = f.host();
+            let root = host.root(0);
+            host.rename_flags(root, OsStr::new("left"), root, OsStr::new("right"), 2)
+                .unwrap();
+            let trace = host.finish();
+            assert_eq!(trace.priors["left"], left_prior, "{case}");
+            assert_eq!(trace.priors["right"], right_prior, "{case}");
+            assert_eq!(trace.unplannable, expected, "{case}");
+            assert_eq!(
+                crate::input::identify(&left, true, false).unwrap(),
+                right_prior,
+                "{case}"
+            );
+            assert_eq!(
+                crate::input::identify(&right, true, false).unwrap(),
+                left_prior,
+                "{case}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn no_replace_directory_rename_is_unplannable() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("old")).unwrap();
+        std::fs::write(f.0.join("occupied"), b"target").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let err = host
+            .rename_flags(root, OsStr::new("old"), root, OsStr::new("occupied"), 1)
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+        host.rename_flags(root, OsStr::new("old"), root, OsStr::new("new"), 1)
+            .unwrap();
+        assert_eq!(
+            host.finish().unplannable,
+            [
+                "it renamed the directory old to occupied",
+                "it renamed the directory old to new",
+            ]
+        );
+    }
+
+    #[test]
+    fn cross_export_exchange_marks_target_directory() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"file").unwrap();
+        std::fs::create_dir_all(f.0.join("sub/directory")).unwrap();
+        let host = UnixHost::new(&[f.0.clone(), f.0.join("sub")], []).unwrap();
+        let err = host
+            .rename_flags(
+                host.root(0),
+                OsStr::new("file"),
+                host.root(1),
+                OsStr::new("directory"),
+                2,
+            )
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EXDEV));
+        assert_eq!(
+            host.finish().unplannable,
+            ["it renamed the directory sub/directory to file"]
+        );
     }
 
     #[test]

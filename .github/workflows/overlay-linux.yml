@@ -4,10 +4,23 @@ on:
     branches: [feat/overlay-s3-linux]
     paths:
       - 'src/overlay/**'
+      - 'src/run.rs'
       - 'src/main.rs'
       - '.github/workflows/overlay-linux.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
+  pull_request:
+    paths:
+      - 'src/overlay/**'
+      - 'src/run.rs'
+      - 'src/main.rs'
+      - '.github/workflows/overlay-linux.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('overlay-linux-pr-{0}', github.ref) || format('overlay-linux-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   launcher:
@@ -29,3 +42,27 @@ jobs:
       - name: Require clippy success
         if: always() && steps.clippy.outcome != 'success'
         run: exit 1
+
+  conformance:
+    name: Overlay conformance (${{ matrix.runner }}, ${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tier: [fuse-sudo, nfs-sudo, fuse-host]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
+      - name: Build stoop
+        # stoop: unwrapped -- the binary being built is the observer under test
+        run: cargo build --locked --bin stoop
+      - name: Compare the selected overlay with native filesystem behavior
+        # stoop: unwrapped -- the test exercises the observer itself
+        env:
+          STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+          STOOP_CONFORMANCE_BIN: ${{ github.workspace }}/target/debug/stoop
+        run: cargo test --locked --bin stoop overlay::nfs::tests::linux_mount_conformance -- --ignored --exact --nocapture

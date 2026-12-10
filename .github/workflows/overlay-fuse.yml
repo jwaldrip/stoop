@@ -11,6 +11,8 @@ on:
       - 'scripts/overlay-fuse-measure.py'
       - 'scripts/overlay-fuse-access.py'
       - 'scripts/overlay-fuse-proof.sh'
+      - 'scripts/overlay-sandbox-proof.sh'
+      - 'scripts/overlay-sandbox-proof-inner.sh'
       - '.github/workflows/overlay-fuse.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -126,6 +128,24 @@ jobs:
         # stoop: unwrapped -- the proof exercises the observer and its signal handling
         run: bash scripts/overlay-fuse-host-proof.sh "$PWD/target/debug/stoop"
 
+  sandbox:
+    name: FUSE sandbox fallback (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the proof binary
+        # stoop: unwrapped -- the binary being built is the observer under test
+        run: cargo build --locked --bin stoop
+      - name: Exercise the restricted sandbox and user namespace recovery
+        # stoop: unwrapped -- the proof exercises the observer inside the sandbox
+        run: bash scripts/overlay-sandbox-proof.sh "$PWD/target/debug/stoop"
+
   measurements:
     name: FUSE release measurements (${{ matrix.runner }})
     strategy:
@@ -149,6 +169,18 @@ jobs:
           sudo apt-get install -y musl-tools nfs-common
           rustup target add '${{ matrix.target }}'
           sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build baseline release at 45032cc8
+        # stoop: unwrapped -- the binary being built is the comparison baseline
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-before-target
+        run: |
+          base=45032cc8e3df186da6885d1b30566d9c02921448
+          git fetch --no-tags --depth=1 origin "$base"
+          test "$(git rev-parse FETCH_HEAD)" = "$base"
+          mkdir "$RUNNER_TEMP/stoop-before-src"
+          git archive "$base" | tar -x -C "$RUNNER_TEMP/stoop-before-src"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/stoop-before-src/Cargo.toml" \
+            --target '${{ matrix.target }}' --bin stoop
       - name: Build standard release
         # stoop: unwrapped -- the binary being built is the observer under test
         env:
@@ -167,6 +199,7 @@ jobs:
         # stoop: unwrapped -- the measurement compares native and observer invocations
         run: |
           python3 scripts/overlay-fuse-measure.py "$RUNNER_TEMP/stoop-release/${{ matrix.target }}/release/stoop" \
+            --before-stoop "$RUNNER_TEMP/stoop-before-target/${{ matrix.target }}/release/stoop" \
             --instrumented-stoop "$RUNNER_TEMP/stoop-instrumented/${{ matrix.target }}/release/stoop" \
             --output-dir "$RUNNER_TEMP/stoop-overlay-measure"
       - uses: actions/upload-artifact@v4
