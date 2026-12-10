@@ -11,6 +11,8 @@ on:
       - 'scripts/overlay-fuse-measure.py'
       - 'scripts/overlay-fuse-access.py'
       - 'scripts/overlay-fuse-proof.sh'
+      - 'scripts/overlay-sandbox-proof.sh'
+      - 'scripts/overlay-sandbox-proof-inner.sh'
       - '.github/workflows/overlay-fuse.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -125,6 +127,24 @@ jobs:
       - name: Exercise the host FUSE observer
         # stoop: unwrapped -- the proof exercises the observer and its signal handling
         run: bash scripts/overlay-fuse-host-proof.sh "$PWD/target/debug/stoop"
+
+  sandbox:
+    name: FUSE sandbox fallback (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the proof binary
+        # stoop: unwrapped -- the binary being built is the observer under test
+        run: cargo build --locked --bin stoop
+      - name: Exercise the restricted sandbox and user namespace recovery
+        # stoop: unwrapped -- the proof exercises the observer inside the sandbox
+        run: bash scripts/overlay-sandbox-proof.sh "$PWD/target/debug/stoop"
 
   measurements:
     name: FUSE release measurements (${{ matrix.runner }})
