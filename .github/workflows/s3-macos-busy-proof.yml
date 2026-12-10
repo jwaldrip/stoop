@@ -19,13 +19,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 37594ecaae86a5c555dbf8ca766974a40e8e4cdf
+          ref: 66bd6a1ecacd43deddada6fabf1ba2dabf0bcc87
       - name: Verify checked-out source
         shell: bash
         run: |
           actual="$(git rev-parse HEAD)"
           echo "PROOF_SOURCE_SHA=$actual"
-          test "$actual" = 37594ecaae86a5c555dbf8ca766974a40e8e4cdf
+          test "$actual" = 66bd6a1ecacd43deddada6fabf1ba2dabf0bcc87
       - uses: dtolnay/rust-toolchain@stable
       - name: Build fixed and no-comparison binaries
         shell: bash
