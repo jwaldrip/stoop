@@ -10,6 +10,7 @@ on:
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
       - 'scripts/overlay-semantics.sh'
+      - 'scripts/overlay-review-inputs.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -22,6 +23,7 @@ on:
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
       - 'scripts/overlay-semantics.sh'
+      - 'scripts/overlay-review-inputs.sh'
       - '.github/workflows/overlay-cli.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -36,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        tier: [fuse-sudo, nfs-sudo, fuse-host]
+        tier: [fuse-userns, fuse-sudo, nfs-sudo, fuse-host]
     runs-on: ${{ matrix.runner }}
     env:
       STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
@@ -44,6 +46,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install overlay dependencies
         run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      - name: Allow unprivileged user namespaces for the rootless tier
+        if: matrix.tier == 'fuse-userns'
+        run: |
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 0
       - name: Build stoop
         id: build
         run: cargo build --locked --bin stoop
@@ -144,6 +151,9 @@ jobs:
           test "$FIRST_OUTPUT" = seen
           test "$SECOND_OUTPUT" = seen
           echo 'PASS S6 Actions outputs: first=seen second=seen'
+      - name: Run the inputs review cases
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: bash scripts/overlay-review-inputs.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
       - name: Check expected-fault mode rejects a normal build
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
