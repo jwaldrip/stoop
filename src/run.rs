@@ -1624,6 +1624,64 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn windows_file_command_targets_distinguish_absent_and_unknown() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "stoop-windows-file-command-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("destination");
+        std::fs::write(&destination, b"destination").unwrap();
+        let relevance = |target: &str| crate::env_relevance::EnvRelevance {
+            write_targets: Some(vec![target.to_owned()]),
+            ..Default::default()
+        };
+        assert!(file_command_targets_match_with(
+            &root,
+            &relevance("missing"),
+            std::slice::from_ref(&destination)
+        ));
+        assert!(file_command_targets_match_with(
+            &root,
+            &relevance("missing-parent/child"),
+            std::slice::from_ref(&destination)
+        ));
+        std::fs::hard_link(&destination, root.join("hardlink")).unwrap();
+        assert!(!file_command_targets_match_with(
+            &root,
+            &relevance("hardlink"),
+            std::slice::from_ref(&destination)
+        ));
+        assert!(!file_command_targets_match_with(
+            &root,
+            &relevance("destination"),
+            &[root.join("missing-destination")]
+        ));
+        let target = root.join("junction-target");
+        let junction = root.join("junction");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::remove_dir(&target).unwrap();
+        assert!(!file_command_targets_match_with(
+            &root,
+            &relevance("junction"),
+            &[destination]
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     #[cfg(unix)]
     fn only_verified_scratch_write_targets_are_omitted() {
         let root =
@@ -3941,7 +3999,105 @@ fn file_command_targets_match_with(
         }
         true
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        #[derive(PartialEq, Eq)]
+        struct FileId {
+            volume: u64,
+            id: [u8; 16],
+        }
+
+        enum PathState {
+            Present(FileId),
+            Absent,
+            Unknown,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileInformationByHandleEx(
+                handle: *mut c_void,
+                class: i32,
+                info: *mut c_void,
+                size: u32,
+            ) -> i32;
+        }
+
+        fn classify(path: &Path) -> PathState {
+            let open = |reparse: bool| {
+                std::fs::OpenOptions::new()
+                    .access_mode(0x0010_0080)
+                    .share_mode(7)
+                    .custom_flags(0x0200_0000 | if reparse { 0x0020_0000 } else { 0 })
+                    .open(path)
+            };
+            let file = match open(false) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return match open(true) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            PathState::Absent
+                        }
+                        _ => PathState::Unknown,
+                    };
+                }
+                Err(_) => return PathState::Unknown,
+            };
+            let parent = path.parent().and_then(|parent| {
+                std::fs::OpenOptions::new()
+                    .access_mode(0x0010_0081)
+                    .share_mode(7)
+                    .custom_flags(0x0200_0000)
+                    .open(parent)
+                    .ok()
+            });
+            if !parent
+                .and_then(|parent| parent.metadata().ok())
+                .is_some_and(|metadata| metadata.is_dir())
+            {
+                return PathState::Unknown;
+            }
+            let mut info = FileId {
+                volume: 0,
+                id: [0; 16],
+            };
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle(),
+                    18,
+                    (&mut info as *mut FileId).cast(),
+                    std::mem::size_of::<FileId>() as u32,
+                )
+            };
+            if ok == 0 {
+                PathState::Unknown
+            } else {
+                PathState::Present(info)
+            }
+        }
+
+        for destination in destinations {
+            // Actions always creates its file-command destinations.
+            let PathState::Present(destination_id) = classify(destination) else {
+                return false;
+            };
+            for target in targets {
+                let path = crate::pathutil::from_key(root, target);
+                match classify(&path) {
+                    PathState::Present(target_id) if target_id == destination_id => return false,
+                    PathState::Unknown => return false,
+                    PathState::Present(_) | PathState::Absent => {}
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (root, targets);
         false
