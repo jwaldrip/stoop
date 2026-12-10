@@ -185,7 +185,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        workload: [cargo, npm, pytest, make, walk, nested, nested_overlay, dir-rename, rmdir-nonempty]
+        workload: [npm, pytest, make, walk, nested, nested_overlay, dir-rename, rmdir-nonempty]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -196,8 +196,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - uses: dtolnay/rust-toolchain@stable
-        if: matrix.workload == 'cargo'
       - uses: actions/download-artifact@v4
         with:
           name: matrix-bin-linux-x86_64
@@ -211,9 +209,6 @@ jobs:
       - name: Install pinned pytest
         shell: bash
         run: 'python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt'
-      - name: Warm Cargo dependencies
-        if: matrix.workload == 'cargo'
-        run: cargo build --locked --release --bin stoop
       - name: Measure slim workload
         shell: bash
         env:

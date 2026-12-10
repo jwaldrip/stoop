@@ -97,6 +97,10 @@ def render(result):
             data = row.get(mode)
             cells.extend(_values(data, startup, mode) if data is not None else ["not measured"] * len(FIELDS))
         lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+    if result["runner"] == "ubuntu-slim" and "cargo" in result.get("not_measured_workloads", []):
+        reason = ("cargo (not measured: this clean-build corpus exceeded ubuntu-slim's 15-minute job limit; "
+                  "see https://github.com/jwaldrip/stoop/actions/runs/48462986832/job/148879688319)")
+        lines.append("| " + " | ".join([_cell(reason)] + ["not measured"] * (len(columns) - 1)) + " |")
     startup_failures = [(mode, data["reason"]) for mode, data in startup.items()
                         if isinstance(data, dict) and data.get("reason")]
     if startup_failures:
@@ -114,6 +118,21 @@ def render(result):
         lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     sandbox = result.get("observations", {}).get("ci-sandbox", [])
     if sandbox:
+        lines.extend(["", "### GitHub runner sandbox outcome", "",
+                      "| Setup | Workloads | Command ran | Proof recorded | Replay skipped | Tier / tracer | Reason |",
+                      "| --- | --- | --- | --- | --- | --- | --- |"])
+        for phase in sandbox:
+            overlays = [row.get("overlay", {}) for row in phase.get("rows", [])]
+            count = len(overlays)
+            def total(key):
+                return f"{sum(item.get(key) is True for item in overlays)}/{count}" if count else "not measured"
+            tiers = sorted({f"{item.get('tier') or '-'} / {item.get('tracer') or '-'}" for item in overlays})
+            reasons = sorted({reason for item in overlays for reason in item.get("reason", [])})
+            setup = ("without sysctl line" if phase.get("phase") == "stock"
+                     else "sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0")
+            cells = [setup, count, total("command_ran"), total("proof_recorded"), total("skipped"),
+                     "; ".join(tiers) or "not measured", "; ".join(reasons) or "-"]
+            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
         lines.extend(["", "### CI sandbox", "",
                       "| Phase | Workload | Ptrace | Overlay | Tier | Overlay reason | Dominance violations |",
                       "| --- | --- | --- | --- | --- | --- | --- |"])
@@ -133,6 +152,27 @@ def render(result):
                 lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
             for failure in phase.get("failures", []):
                 lines.append(f"- {_cell(phase.get('phase', 'unknown'))}: {_cell(failure)}")
+    boundary = result.get("observations", {}).get("tool-boundary", [])
+    if boundary:
+        lines.extend(["", "### Tool directory changes", "",
+                      "| Observer | Changed directories | Tier / tracer | Command ran | Proof recorded | Replay skipped | View unchanged |",
+                      "| --- | --- | --- | --- | --- | --- | --- |"])
+        for item in boundary:
+            cells = [item.get("observer"), ", ".join(item.get("tool_directories", [])),
+                     f"{item.get('tier') or '-'} / {item.get('tracer') or '-'}",
+                     item.get("command_ran"), item.get("proof_recorded"), item.get("skipped"),
+                     item.get("view_unchanged")]
+            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+    if result["runner"] == "ubuntu-slim":
+        exits = [item for item in result.get("observations", {}).get("exit-seven", []) if item.get("mode") != "ptrace"]
+        if exits:
+            lines.extend(["", "### Slim overlay availability", "",
+                          "| Mode | Tier started | Command ran | Exit | Proof recorded | Reason |",
+                          "| --- | --- | --- | --- | --- | --- |"])
+            for item in exits:
+                cells = [item.get("mode"), item.get("tier") or "none", item.get("command_ran", "unknown"),
+                         item.get("exit"), item.get("proof_recorded", "unknown"), "; ".join(item.get("reason", [])) or "-"]
+                lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     observations = result.get("observations", {}).get("net-loopback", [])
     if observations:
         lines.extend(["", "### Net loopback", "",

@@ -2,6 +2,7 @@
 """Record the Linux corpus, observer comparison and network observation."""
 
 import argparse
+from contextlib import ExitStack
 import functools
 import http.server
 import json
@@ -13,6 +14,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -24,23 +26,8 @@ from gate import TIER_TRACERS
 TIERS = {tier: TIER_TRACERS[tier] for tier in ("fuse-userns", "fuse-sudo", "fuse-host", "nfs-sudo")}
 
 
-def roots_for(root, env):
-    home = env.get("HOME")
-    candidates = [Path(home) / name for name in (".cargo", ".npm", ".rustup")] if home else []
-    if env.get("RUNNER_TOOL_CACHE"):
-        candidates.append(Path(env["RUNNER_TOOL_CACHE"]))
-    path_dirs = [Path(path) for path in env["PATH"].split(os.pathsep) if path]
-    roots = [root.resolve()]
-    for candidate in candidates:
-        selected = any(path == candidate or candidate in path.parents for path in path_dirs)
-        if candidate.name == ".rustup":
-            selected |= any(".cargo" in path.parts for path in path_dirs)
-        if not selected or not candidate.exists():
-            continue
-        candidate = candidate.resolve()
-        if not any(candidate == prior or candidate in prior.parents or prior in candidate.parents for prior in roots):
-            roots.append(candidate)
-    return [roots[0], *sorted(roots[1:])]
+def roots_for(root):
+    return [Path(os.path.abspath(os.path.normpath(root)))]
 
 
 def environment(binary):
@@ -210,7 +197,7 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                             _failed(results, f"{workload} {label} repeat {repeat}: tracer {tracer!r}, selected tier {actual_tier!r}, expected {expected!r}")
                         if observer == "overlay" and tier != "auto" and actual_tier != tier:
                             _failed(results, f"{workload} {label} repeat {repeat}: requested tier {tier}, selected {actual_tier!r}")
-                        roots = roots_for(root, run_env)
+                        roots = roots_for(root)
                         record = {"tracer": tracer, "tier": actual_tier, "contract": provenance.get("contract"),
                                   "input_count": root_count(proof, root, roots),
                                   "unplannable": proof.get("unplannable", []),
@@ -343,12 +330,16 @@ def fallback_control(binary, evidence, results, env, tiers):
         store = evidence / "exit-stores" / label
         store.mkdir(parents=True, exist_ok=False)
         argv = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "exit-seven",
-                "--observer", observer, "--", "sh", "-c", "exit 7"]
+                "--observer", observer, "--", "sh", "-c", "echo MATRIX_EXIT_RAN; exit 7"]
         code, text, _ = execute(argv, root, run_env, evidence / "logs" / f"exit-seven-{label}.log")
+        proof, _ = proof_at(store, "exit-seven")
+        ran = "MATRIX_EXIT_RAN" in text
         results["observations"].setdefault("exit-seven", []).append({
-            "mode": label, "exit": code, "reason": [line for line in text.splitlines() if "not traced" in line]})
-        if code != 7:
-            _failed(results, f"exit-seven {label}: expected command exit 7, got {code}")
+            "mode": label, "exit": code, "command_ran": ran, "proof_recorded": proof is not None,
+            "tier": selected_tier(text) if observer == "overlay" else None,
+            "reason": [line for line in text.splitlines() if "not traced" in line]})
+        if code != 7 or not ran:
+            _failed(results, f"exit-seven {label}: expected command to run with exit 7, got {code}")
 
 
 def file_command(binary, evidence, results, env, tiers):
@@ -374,6 +365,52 @@ def file_command(binary, evidence, results, env, tiers):
                   and output.read_text(encoding="utf-8") == "matrix=seen\nmatrix=seen\n")
         results["checks"]["file_command"].append({"name": tier, "passed": passed,
                                                    "detail": f"proof={proof is not None}; see logs/file-command-{tier}-*.log"})
+
+
+def tool_boundary(binary, evidence, results, env):
+    """Observe a checkout while files in both tool directories change."""
+    root = evidence.parent / "matrix-tool-boundary-root"
+    root.mkdir(parents=True, exist_ok=True)
+    tool_roots = [Path(env["HOME"]) / ".cargo", Path(env["RUNNER_TOOL_CACHE"])]
+    for path in tool_roots:
+        if not path.is_dir() or path.resolve() == root.resolve() or root.resolve() in path.resolve().parents:
+            raise RuntimeError(f"tool directory missing or inside checkout: {path}")
+    rows = results["observations"].setdefault("tool-boundary", [])
+    with ExitStack() as stack:
+        paths = [Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="stoop-matrix-", dir=parent))) / "input"
+                 for parent in tool_roots]
+        script = "import pathlib,sys; [pathlib.Path(p).read_bytes() for p in sys.argv[1:]]; print('MATRIX_TOOL_READ_OK')"
+        for observer in ("ptrace", "overlay"):
+            for path in paths:
+                path.write_text("before\n", encoding="utf-8")
+            store = evidence / "tool-boundary-stores" / observer
+            store.mkdir(parents=True, exist_ok=False)
+            argv = [str(binary), "run", "--root", str(root), "--store", str(store),
+                    "--key", "tool-boundary", "--observer", observer, "--",
+                    sys.executable, "-c", script, *map(str, paths)]
+            first = execute(argv, root, env, evidence / "logs" / f"tool-boundary-{observer}-record.log")
+            proof, _ = proof_at(store, "tool-boundary")
+            original_view = (proof or {}).get("view")
+            for path in paths:
+                path.write_text("after\n", encoding="utf-8")
+            second = execute(argv, root, env, evidence / "logs" / f"tool-boundary-{observer}-replay.log")
+            replay_proof, _ = proof_at(store, "tool-boundary")
+            skipped = "stoop: skip " in second[1]
+            view_unchanged = bool(original_view) and (replay_proof or {}).get("view") == original_view and skipped
+            provenance = (proof or {}).get("provenance") or {}
+            tier = selected_tier(first[1]) if observer == "overlay" else None
+            row = {"observer": observer, "tool_directories": ["HOME/.cargo", "RUNNER_TOOL_CACHE"],
+                   "record_exit": first[0], "replay_exit": second[0],
+                   "command_ran": "MATRIX_TOOL_READ_OK" in first[1], "proof_recorded": proof is not None,
+                   "skipped": skipped, "view_unchanged": view_unchanged,
+                   "tier": tier, "tracer": provenance.get("tracer"),
+                   "reason": [line for line in (first[1] + "\n" + second[1]).splitlines()
+                              if "not traced" in line or "view" in line.lower() and "changed" in line.lower()]}
+            rows.append(row)
+            if observer == "overlay" and (first[0] != 0 or second[0] != 0 or not row["command_ran"]
+                    or provenance.get("tracer") != TIERS.get(tier) or tier not in TIERS
+                    or provenance.get("contract") != 2 or not view_unchanged):
+                _failed(results, "tool-boundary overlay: expected a recorded proof and unchanged-view skip")
 
 
 def main():
@@ -403,6 +440,8 @@ def main():
         seed = evidence.parent / "matrix-seed"
         fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), seed, workloads)
         run_corpus(binary, seed, evidence, results, env, args.repeats, tiers, workloads)
+        if args.runner in {"ubuntu-24.04", "ubuntu-24.04-arm"} and not args.no_supplemental:
+            tool_boundary(binary, evidence, results, env)
         if not args.no_supplemental:
             startup(binary, evidence, results, env, tiers)
             network_observation(binary, evidence, results, env)

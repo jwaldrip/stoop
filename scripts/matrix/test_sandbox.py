@@ -84,6 +84,8 @@ class SandboxTests(unittest.TestCase):
             self.assertIn("sandbox blocked", report.render(result))
             self.assertIn("stock (apparmor_userns=1)", report.render(result))
             self.assertIn("lifted (apparmor_userns=0)", report.render(result))
+            self.assertIn("| without sysctl line | 1 | 1/1 | 0/1 | 0/1 |", report.render(result))
+            self.assertIn("| sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 | 1 | 1/1 | 1/1 | 1/1 |", report.render(result))
             path.write_text(json.dumps({"runner": "ubuntu-24.04", "phases": [stock, broken]}))
             result = aggregate.combine(artifacts, ["ubuntu-24.04"], {})[0]
             self.assertTrue(gate.inspect(result)[1])

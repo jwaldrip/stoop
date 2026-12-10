@@ -76,7 +76,7 @@ def phase(binary, seed, work, runner, name):
                       or run["tier"] != "fuse-userns" or not run["skipped"]):
                     results["failures"].append(f"{name} {workload} overlay: expected fuse-userns record and skip; {run['reason']}")
                 if proof is not None:
-                    proofs[observer] = (proof, path, linux.roots_for(root, env))
+                    proofs[observer] = (proof, path, linux.roots_for(root))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
                 row[observer] = {"error": str(error)}
                 results["failures"].append(f"{name} {workload} {observer}: {error}")

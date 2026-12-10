@@ -156,7 +156,7 @@ def collect(runner, steps):
                 if tracer != expected:
                     result["failures"].append(f"{workload} {label}: tracer {tracer!r}, expected {expected}")
                 root = BASE / "cases" / mode / workload
-                count_inputs = linux.root_count(proof, root, linux.roots_for(root, os.environ))
+                count_inputs = linux.root_count(proof, root, linux.roots_for(root))
                 item["records"].append({"tracer": tracer, "tier": label if mode == "overlay" else None,
                                         "contract": provenance.get("contract"), "input_count": count_inputs,
                                         "unplannable": proof.get("unplannable", []),

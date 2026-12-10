@@ -69,6 +69,19 @@ class WorkflowDependencyTests(unittest.TestCase):
         self.assertIn("build_mac_arm", dependencies("linux_x86"))
 
 
+class RunnerReportTests(unittest.TestCase):
+    def test_slim_reports_refusal_and_unscheduled_cargo(self):
+        result = {"runner": "ubuntu-slim", "measurements": {}, "startup": {},
+                  "not_measured_workloads": ["cargo"],
+                  "observations": {"exit-seven": [{"mode": "auto", "tier": None, "command_ran": True,
+                      "proof_recorded": False, "exit": 7, "reason": ["not traced: /dev/fuse missing"]}]}}
+        rendered = report.render(result)
+        self.assertIn("cargo (not measured: this clean-build corpus exceeded", rendered)
+        self.assertIn("| auto | none | True | 7 | False | not traced: /dev/fuse missing |", rendered)
+        result["not_measured_workloads"] = []
+        self.assertNotIn("15-minute job limit", report.render(result))
+
+
 class WindowsRefusalTests(unittest.TestCase):
     def test_unsupported_baseline_requires_every_condition(self):
         message = "unsupported Windows build; requires build 26100 or later"
@@ -117,6 +130,63 @@ class FixtureTests(unittest.TestCase):
                 command = run.call_args.args[0]
                 self.assertEqual(command[command.index("--observer") + 1], "overlay")
 
+
+    def test_only_checkout_is_a_comparison_root(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            root, tool = base / "checkout", base / "tool"
+            root.mkdir()
+            tool.mkdir()
+            roots = linux.roots_for(root)
+            self.assertEqual(roots, [root.absolute()])
+            trace = {"argv": ["tool"], "cwd": "", "provenance": {"tracer": "ptrace-seccomp"}, "inputs": [
+                {"path": str(tool / "input"), "id": "f:outside"},
+                {"path": "inside", "id": "f:inside"}], "unplannable": []}
+            overlay = {"argv": ["tool"], "cwd": "", "provenance": {"tracer": "overlay-nfs", "contract": 2},
+                       "inputs": [{"path": "inside", "id": "f:inside"}], "unplannable": []}
+            self.assertEqual(linux.root_count(trace, root, roots), 1)
+            self.assertEqual(dominance.compare(trace, overlay, roots, root), [])
+            overlay["inputs"] = []
+            self.assertEqual(dominance.compare(trace, overlay, roots, root)[0]["kind"], "missing-or-weaker")
+
+    def test_tool_boundary_reports_tracer_and_rejects_overlay_reexecution(self):
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            home, cache = base / "home", base / "toolcache"
+            (home / ".cargo").mkdir(parents=True)
+            cache.mkdir()
+            env = {"HOME": str(home), "RUNNER_TOOL_CACHE": str(cache)}
+            bad = [False]
+            seen = []
+            def execute(argv, root, _env, log, timeout=5400):
+                observer = argv[argv.index("--observer") + 1]
+                paths = list(map(Path, argv[-2:]))
+                replay = log.name.endswith("-replay.log")
+                seen.append((observer, replay, [path.read_text() for path in paths], paths))
+                if not replay:
+                    line = "MATRIX_TOOL_READ_OK\n"
+                    if observer == "overlay":
+                        line += "stoop: overlay frontend=fuse tier=fuse-sudo\n"
+                else:
+                    line = "stoop: recorded\n" if observer == "overlay" and bad[0] else "stoop: skip tool-boundary\n"
+                return 0, line, 0.1
+            def proof_at(store, _key):
+                mode = store.name
+                tracer = "overlay-nfs" if mode == "overlay" else "ptrace-seccomp"
+                return {"view": "stable", "provenance": {"tracer": tracer, "contract": 2}}, store / "proof.json"
+            with patch.object(linux, "execute", side_effect=execute), patch.object(linux, "proof_at", side_effect=proof_at):
+                result = {"observations": {}, "failures": []}
+                linux.tool_boundary(base / "stoop", base / "good", result, env)
+                self.assertEqual(result["failures"], [])
+                self.assertTrue(result["observations"]["tool-boundary"][1]["view_unchanged"])
+                self.assertEqual(seen[0][2], ["before\n", "before\n"])
+                self.assertEqual(seen[1][2], ["after\n", "after\n"])
+                self.assertTrue(seen[0][3][0].is_relative_to(home / ".cargo"))
+                self.assertTrue(seen[0][3][1].is_relative_to(cache))
+                bad[0] = True
+                broken = {"observations": {}, "failures": []}
+                linux.tool_boundary(base / "stoop", base / "bad", broken, env)
+                self.assertIn("tool-boundary overlay", broken["failures"][0])
     def test_restored_fixture_matches_then_detects_changed_bytes(self):
         source = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temp:
