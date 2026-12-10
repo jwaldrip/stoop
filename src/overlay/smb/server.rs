@@ -109,12 +109,18 @@ impl SmbServer {
                 }
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        if make_non_inheritable(&stream).is_err() {
+                            continue;
+                        }
                         if stream.set_nonblocking(false).is_err() {
                             continue;
                         }
                         let Ok(handle) = stream.try_clone() else {
                             continue;
                         };
+                        if make_non_inheritable(&handle).is_err() {
+                            continue;
+                        }
                         let mut clients = state.clients.lock().unwrap();
                         if state.stop.load(Ordering::Acquire) {
                             let _ = handle.shutdown(Shutdown::Both);
@@ -622,17 +628,6 @@ impl Connection {
             15 => (NOT_SUPPORTED, error_body()),
             _ => (NOT_SUPPORTED, error_body()),
         };
-        if std::env::var_os("STOOP_TERMINATION_PROBE").is_some() {
-            let trees: Vec<_> = self
-                .trees
-                .iter()
-                .map(|(&id, tree)| (id, tree.export, tree.files.probe_open_paths()))
-                .collect();
-            eprintln!(
-                "PROBE_SMB_STATE session={} command={} status={} trees={trees:?}",
-                self.session, command, status
-            );
-        }
         Ok(response(
             raw,
             status,
@@ -1116,6 +1111,28 @@ mod smb1_bootstrap_tests {
     }
 }
 
+/// Clear inheritance on a socket. Accepted sockets can be inherited by child processes,
+/// and an inherited copy keeps the TCP connection open after the launcher exits.
+#[cfg(windows)]
+pub(crate) fn make_non_inheritable(socket: &TcpStream) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetHandleInformation(object: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    let handle = socket.as_raw_socket() as usize as *mut std::ffi::c_void;
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn make_non_inheritable(_socket: &TcpStream) -> io::Result<()> {
+    Ok(())
+}
+
 fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
     let mut wire_trace = WireTrace::new(&stream);
     let handshake_deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -1124,9 +1141,15 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
     let Ok(shutdown_stream) = stream.try_clone() else {
         return;
     };
+    if make_non_inheritable(&shutdown_stream).is_err() {
+        return;
+    }
     let Ok(output_stream) = stream.try_clone() else {
         return;
     };
+    if make_non_inheritable(&output_stream).is_err() {
+        return;
+    }
     if output_stream
         .set_write_timeout(Some(Duration::from_millis(100)))
         .is_err()
@@ -1667,5 +1690,45 @@ mod shutdown_tests {
         drop(peer);
         worker.join().unwrap();
         assert!(result.is_ok(), "read ignored the server stop flag");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod inheritance_tests {
+    use super::*;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetHandleInformation(object: *mut std::ffi::c_void, flags: *mut u32) -> i32;
+    }
+
+    fn inherits(socket: &TcpStream) -> bool {
+        use std::os::windows::io::AsRawSocket;
+        let mut flags = 0u32;
+        let handle = socket.as_raw_socket() as usize as *mut std::ffi::c_void;
+        assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+        flags & 0x1 != 0
+    }
+
+    /// Accepted and cloned sockets must not be inherited by child processes.
+    #[test]
+    fn accepted_and_cloned_sockets_are_not_inheritable() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        eprintln!(
+            "STOOP_INHERIT_CONTROL accepted_inheritable_before_fix={}",
+            inherits(&accepted)
+        );
+        make_non_inheritable(&accepted).unwrap();
+        assert!(!inherits(&accepted), "accepted socket is still inheritable");
+        let clone = accepted.try_clone().unwrap();
+        eprintln!(
+            "STOOP_INHERIT_CONTROL clone_inheritable_before_fix={}",
+            inherits(&clone)
+        );
+        make_non_inheritable(&clone).unwrap();
+        assert!(!inherits(&clone), "cloned socket is still inheritable");
+        drop(peer);
     }
 }
