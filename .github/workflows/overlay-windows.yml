@@ -10,6 +10,7 @@ on:
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
       - 'tests/overlay_windows_defender.ps1'
+      - 'scripts/overlay-windows-share-root.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -24,6 +25,7 @@ on:
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
       - 'tests/overlay_windows_defender.ps1'
+      - 'scripts/overlay-windows-share-root.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/overlay-windows.yml'
@@ -44,6 +46,16 @@ jobs:
       - name: Build launcher
         # stoop: unwrapped, this builds and exercises the observer itself.
         run: cargo build --locked --bin stoop
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Reproduce Windows share-root and share-mode behavior
+        # stoop: unwrapped, this reproduces the observer's own behavior.
+        shell: pwsh
+        run: ./scripts/overlay-windows-share-root.ps1
       - name: Validate root selection
         # stoop: unwrapped, observer self-tests must not be nested in another observer.
         run: 'cargo test --locked --bin stoop overlay::launch_windows::tests:: -- --nocapture'

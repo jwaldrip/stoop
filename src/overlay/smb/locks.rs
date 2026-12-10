@@ -365,11 +365,17 @@ impl Locks {
             mask
         }
         let requested = mask(access);
-        if opens
+        if let Some(other) = opens
             .entries
             .iter()
-            .any(|o| o.node == node && (requested & !o.share != 0 || mask(o.access) & !share != 0))
+            .find(|o| o.node == node && (requested & !o.share != 0 || mask(o.access) & !share != 0))
         {
+            if std::env::var_os("STOOP_SMB_TRACE").is_some() {
+                eprintln!(
+                    "stoop: SMB share conflict node={node:?} path={:?} requested_access={access:#010x} requested_share={share:#x} requested_mask={requested:#x} existing_owner={} existing_access={:#010x} existing_share={:#x} existing_mask={:#x}",
+                    location.path, other.owner, other.access, other.share, mask(other.access)
+                );
+            }
             return Err(0xc0000043);
         }
         let link = if let Some(link) = existing {
