@@ -759,7 +759,8 @@ descendant_outlives_macos() {
   fi
   local script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
   run_stoop "$D/first.err" 120 "$script"
-  if ! has "$D/first.err" '^stoop: not recorded: the checkout is still in use after the command ended'; then
+  if ! has "$D/first.err" '^stoop: not recorded: the checkout is still in use after the command ended' ||
+     ! has "$D/first.err" '^stoop: held open by: .+ \(pid [0-9]+\)'; then
     fail "a live command-group descendant did not produce its refusal"
     evidence "$D/first.err"
   fi

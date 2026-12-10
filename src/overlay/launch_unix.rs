@@ -677,9 +677,16 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                             let _ = writeln!(control, "status {} {ended}", status.into_raw());
                             // The unmount would leave a process the command started working in the
                             // backing tree, so the proof is refused while one of them still runs.
-                            match live_descendants(child.id() as i32) {
-                                Ok(0) => {}
-                                Ok(_) => {
+                            match &live_descendants(child.id() as i32) {
+                                Ok(holders) if holders.is_empty() => {}
+                                Ok(holders) => {
+                                    let names = holders.iter().take(3)
+                                        .map(|(name, pid)| format!("{name} (pid {pid})"))
+                                        .collect::<Vec<_>>().join(", ");
+                                    let more = if holders.len() > 3 {
+                                        format!(" and {} more", holders.len() - 3)
+                                    } else { String::new() };
+                                    let _ = writeln!(control, "detail held open by: {names}{more}");
                                     failure = Some(format!(
                                         "{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY
                                     ))
@@ -1002,7 +1009,7 @@ fn process_ids() -> io::Result<Vec<i32>> {
 
 /// Processes the command started that are still running: members of its process group, and
 /// processes started by those members. A process that leaves the group is not seen here.
-fn live_descendants(command: i32) -> io::Result<usize> {
+fn live_descendants(command: i32) -> io::Result<Vec<(String, i32)>> {
     let mut table = Vec::new();
     for pid in process_ids()? {
         if pid <= 0 {
@@ -1038,7 +1045,19 @@ fn live_descendants(command: i32) -> io::Result<usize> {
         }
     }
     members.remove(&command);
-    Ok(members.len())
+    let mut holders = Vec::with_capacity(members.len());
+    for pid in members {
+        let mut name = [0u8; 64];
+        let length = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+        let name = String::from_utf8_lossy(&name[..length.clamp(0, 64) as usize]);
+        let name: String = name
+            .chars()
+            .filter(|c| !c.is_control() && *c != '/')
+            .collect();
+        holders.push((name, pid));
+    }
+    holders.sort_by_key(|(_, pid)| *pid);
+    Ok(holders)
 }
 
 /// Every mounted root must open, and a lookup under it must be answered, before the command
