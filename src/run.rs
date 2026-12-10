@@ -18,6 +18,31 @@ pub(crate) fn safe(text: &str) -> String {
     crate::plan::output::escape(&shown)
 }
 
+fn still_open_paths_line(count: usize, paths: &str, redact: bool) -> String {
+    if redact {
+        format!("stoop: still-open paths: {count} (paths redacted)")
+    } else {
+        format!("stoop: still-open paths: {}", safe(paths))
+    }
+}
+
+#[cfg(test)]
+mod still_open_paths_tests {
+    use super::still_open_paths_line;
+
+    #[test]
+    fn respects_path_redaction() {
+        assert_eq!(
+            still_open_paths_line(2, "private/a, private/b", false),
+            "stoop: still-open paths: private/a, private/b"
+        );
+        assert_eq!(
+            still_open_paths_line(2, "private/a, private/b", true),
+            "stoop: still-open paths: 2 (paths redacted)"
+        );
+    }
+}
+
 use crate::ignore::Ignore;
 use crate::input::{identify_post, par_map, verify_seen_with, verify_with, Input, Seen};
 use crate::metrics::measure::Measure;
@@ -6818,10 +6843,16 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         Err(why) => {
             if !o.quiet {
                 let reason = why.to_string();
+                let (display, paths) = match reason.split_once('\0') {
+                    Some((display, paths)) if display == crate::overlay::launch::CHECKOUT_BUSY => {
+                        (display, Some(paths))
+                    }
+                    _ => (reason.as_str(), None),
+                };
                 #[cfg(target_os = "macos")]
-                let (reason_line, detail) = reason.split_once('\n').unwrap_or((&reason, ""));
+                let (reason_line, detail) = display.split_once('\n').unwrap_or((display, ""));
                 #[cfg(not(target_os = "macos"))]
-                let reason_line = reason.as_str();
+                let reason_line = display;
                 eprintln!(
                     "stoop: not recorded: {}",
                     crate::shim::events::refusal_for_display(reason_line, redact_paths())
@@ -6830,7 +6861,11 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 if !detail.is_empty() {
                     eprintln!("stoop: {}", safe(detail));
                 }
-                if reason == crate::overlay::launch::CHECKOUT_BUSY
+                if let Some(paths) = paths {
+                    let (count, paths) = paths.split_once('\0').unwrap_or(("0", ""));
+                    let count = count.parse::<usize>().unwrap_or(0);
+                    eprintln!("{}", still_open_paths_line(count, paths, redact_paths()));
+                } else if reason == crate::overlay::launch::CHECKOUT_BUSY
                     && std::env::var_os("STOOP_DEBUG").is_none()
                 {
                     eprintln!("stoop: set STOOP_DEBUG=1 to list the processes holding it");
@@ -7748,9 +7783,12 @@ fn launch_overlay(
     trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
     if let Some(reason) = refusal {
-        trace
-            .unsound
-            .push(format!("overlay teardown or observation failed: {reason}"));
+        match reason.strip_prefix(crate::overlay::launch::NOT_RECORDED) {
+            Some(chosen) => trace.unsound.push(chosen.to_owned()),
+            None => trace
+                .unsound
+                .push(format!("overlay teardown or observation failed: {reason}")),
+        }
     }
     evidence.finish(&mut trace);
     Ok(trace)

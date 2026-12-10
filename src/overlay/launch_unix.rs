@@ -574,10 +574,9 @@ fn retry_clean_unmount(
         if remaining.is_zero() {
             return Ok(false);
         }
-        match attempt(remaining) {
+        match attempt(MOUNT_CHECK_LIMIT) {
             Ok(()) => return Ok(true),
             Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {}
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(false),
             Err(error) => return Err(error),
         }
     }
@@ -839,8 +838,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             match try_unmount_clean(root, &socket, &control, MOUNT_CHECK_LIMIT) {
                 Ok(()) => continue,
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-                    // In 27 observed Spotlight holds the longest clear time was 869 ms.
-                    // Two seconds is 2.30 times that maximum; scans took 32 to 145 ms.
+                    // The bound limits attempt starts; a hung final attempt can add one
+                    // MOUNT_CHECK_LIMIT watchdog interval.
                     let started = Instant::now();
                     let limit = Duration::from_secs(2);
                     if failure.is_none() {
@@ -1538,10 +1537,10 @@ mod tests {
     }
 
     #[test]
-    fn busy_retry_unit_attempt_cut_off_by_deadline_is_busy() {
+    fn busy_retry_unit_preserves_watchdog_timeout() {
         let (result, attempts, elapsed) =
             simulated_retry(&[3], Duration::ZERO, Duration::from_millis(150));
-        assert!(!result.unwrap());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert_eq!(attempts, 1);
         assert_eq!(elapsed, Duration::from_millis(200));
     }
@@ -1553,6 +1552,47 @@ mod tests {
         assert!(!result.unwrap());
         assert_eq!(attempts, 1);
         assert!(elapsed <= Duration::from_millis(200) + attempt_time);
+    }
+
+    #[test]
+    fn busy_retry_unit_late_success_is_success() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[0], Duration::ZERO, Duration::from_millis(500));
+        assert!(result.unwrap());
+        assert_eq!(attempts, 1);
+        assert_eq!(elapsed, Duration::from_millis(550));
+    }
+
+    #[test]
+    fn busy_retry_unit_no_attempt_starts_at_bound() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[0], Duration::from_millis(200), Duration::ZERO);
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 0);
+        assert_eq!(elapsed, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn busy_retry_unit_each_attempt_gets_full_watchdog() {
+        use std::cell::Cell;
+        let elapsed = Cell::new(Duration::ZERO);
+        let attempts = Cell::new(0);
+        let result = retry_clean_unmount(
+            Duration::from_millis(200),
+            || elapsed.get(),
+            |delay| elapsed.set(elapsed.get() + delay),
+            |watchdog| {
+                assert_eq!(watchdog, MOUNT_CHECK_LIMIT);
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    Err(io::Error::from_raw_os_error(libc::EBUSY))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert!(result.unwrap());
+        assert_eq!(attempts.get(), 2);
     }
 
     #[test]
