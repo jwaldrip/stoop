@@ -231,6 +231,101 @@ else
   fail=1
 fi
 
+# Both commands report the checkout mount from inside their own namespaces.
+# Coordination stays outside the checkout, so it does not depend on cache
+# visibility for changes made outside an observed run.
+CROOT="$T/concurrent-root"
+COORD="$T/concurrent-coord"
+mkdir -p "$CROOT" "$COORD"
+cat > "$T/concurrent.py" <<'PY'
+import os
+import sys
+import time
+
+root, mode, coord = sys.argv[1:]
+mounts = []
+with open("/proc/self/mountinfo", encoding="utf-8") as stream:
+    for line in stream:
+        before, after = line.rstrip().split(" - ", 1)
+        fields = before.split()
+        if fields[4] == root:
+            mounts.append((fields[0], after.split()[0]))
+if len(mounts) != 1:
+    raise SystemExit(f"expected one checkout mount, got {mounts}")
+mount_id, fs_type = mounts[0]
+print(f"CONCURRENT_MOUNT id={mount_id} type={fs_type}", flush=True)
+if mode == "hold":
+    with open(os.path.join(coord, "ready"), "w", encoding="utf-8") as stream:
+        stream.write(f"{mount_id} {fs_type}\n")
+    deadline = time.monotonic() + 90
+    while not os.path.exists(os.path.join(coord, "release")):
+        if time.monotonic() >= deadline:
+            raise SystemExit("concurrent run release timed out")
+        time.sleep(0.05)
+PY
+(cd "$CROOT" && exec env -i PATH="$PATH" HOME="$T/home" XDG_CONFIG_HOME="$T/config" \
+  GITHUB_OUTPUT="$GITHUB_OUTPUT" STOOP_STORE="$T/concurrent-first-store" \
+  STOOP_DEBUG=1 STOOP_OVERLAY_TIERS="$TIER" \
+  "$BIN" run --root "$CROOT" --observer overlay --key concurrent-first -- \
+  /usr/bin/python3 -u "$T/concurrent.py" "$CROOT" hold "$COORD") > "$T/concurrent-first.out" 2>&1 &
+first_pid=$!
+for _ in $(seq 1 300); do
+  [ -s "$COORD/ready" ] && break
+  kill -0 "$first_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if [ ! -s "$COORD/ready" ]; then
+  echo "FAIL concurrent-first did not reach its mounted command"
+  cat "$T/concurrent-first.out"
+  kill "$first_pid" 2>/dev/null || true
+  wait "$first_pid" 2>/dev/null || true
+  fail=1
+else
+  read -r first_mount first_type < "$COORD/ready"
+  echo "first checkout mount id=$first_mount type=$first_type"
+  if [ "$TIER" = fuse-host ]; then
+    (cd "$CROOT" && env -i PATH="$PATH" HOME="$T/home" XDG_CONFIG_HOME="$T/config" \
+      GITHUB_OUTPUT="$GITHUB_OUTPUT" STOOP_STORE="$T/concurrent-second-store" \
+      STOOP_DEBUG=1 STOOP_OVERLAY_TIERS="$TIER" \
+      "$BIN" run --root "$CROOT" --observer overlay --key concurrent-second -- \
+      /usr/bin/python3 -u "$T/concurrent.py" "$CROOT" check "$COORD") \
+      > "$T/concurrent-second.out" 2>&1
+    second_rc=$?
+    if [ "$second_rc" -ne 0 ]; then
+      echo "FAIL concurrent-second exit $second_rc"
+      cat "$T/concurrent-second.out"
+      fail=1
+    fi
+    check concurrent-host-unavailable "$T/concurrent-second.out" "overlay tier=fuse-host unavailable:"
+    check concurrent-host-unproved "$T/concurrent-second.out" "running without a proof"
+    check concurrent-host-existing-mount "$T/concurrent-second.out" "CONCURRENT_MOUNT id=$first_mount type=$first_type"
+    if [ -e "$T/concurrent-second-store/proofs/concurrent-second.json" ]; then
+      echo "FAIL concurrent host fallback recorded a proof"
+      fail=1
+    else
+      echo "PASS concurrent host fallback ran without a proof on the existing mount"
+    fi
+  else
+    run_command concurrent-second "stoop: recorded " "$CROOT" "$T/concurrent-second-store" \
+      concurrent-second /usr/bin/python3 -u "$T/concurrent.py" "$CROOT" check "$COORD"
+    second_mount="$(sed -n 's/^CONCURRENT_MOUNT id=\([^ ]*\) type=.*/\1/p' "$T/concurrent-second.out")"
+    if [ -n "$second_mount" ] && [ "$second_mount" != "$first_mount" ]; then
+      echo "PASS concurrent private mounts are separate: first=$first_mount second=$second_mount"
+    else
+      echo "FAIL concurrent private mounts are not separate"
+      cat "$T/concurrent-second.out"
+      fail=1
+    fi
+  fi
+  : > "$COORD/release"
+  if ! wait "$first_pid"; then
+    echo "FAIL concurrent-first exit"
+    cat "$T/concurrent-first.out"
+    fail=1
+  fi
+  check_tier concurrent-first "$T/concurrent-first.out"
+fi
+
 # SIGKILL of the stoop process while a command runs under the overlay.
 TAG="61.$$"
 (cd "$W" && exec "$BIN" run --root "$W" --observer overlay --key kill -- /bin/sleep "$TAG") > "$T/kill.out" 2>&1 &
