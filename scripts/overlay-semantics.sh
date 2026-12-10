@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise overlay reuse semantics in scratch Git worktrees.
 # Usage: overlay-semantics.sh <stoop-binary> [--expect-fault]
+# Fault mode expects S3, S6, and T8-control to fail for their named fault witnesses.
 set -uo pipefail
 
 BIN=
@@ -26,7 +27,8 @@ prepare() {
   W="$T/$name/work"
   STORE="$T/$name/store"
   mkdir -p "$W" "$STORE" || return 1
-  git -C "$W" init -q || return 1
+  if [ "${2:-git}" = git ]; then git -C "$W" init -q || return 1; fi
+  settled=0
 }
 
 run_step() {
@@ -49,6 +51,11 @@ run_step() {
   fi
   if [ "${CASE_UNRELATED+x}" ]; then
     environment+=("SEMANTICS_UNRELATED=$CASE_UNRELATED")
+  fi
+  if [ "$settled" -eq 0 ]; then
+    # Let fseventsd finish walking the new fixture before the macOS mount.
+    if [ "$(uname -s)" = Darwin ]; then sleep 3; fi
+    settled=1
   fi
   (cd "$W" && exec env -i "${environment[@]}" "$BIN" run --root "$W" --store "$STORE" \
     --observer overlay --key semantics -- /bin/sh -c "$command") >"$out" 2>"$err" || rc=$?
@@ -83,13 +90,19 @@ case_s1() {
   mkdir -p "$W/z/b" && printf 'other\n' >"$W/z/b/c" || return 1
   run_step s1-other-ancestor skip "$cmd" || return 1
   mkdir -p "$W/a/b" && printf 'found\n' >"$W/a/b/c" || return 1
+  run_step s1-untracked skip "$cmd" || return 1
+  git -C "$W" add -- a/b/c || return 1
   run_step s1-created recorded "$cmd" || return 1
   grep -qxF LOOKUP=present "$T/s1-created.stdout" || return 1
+  rm "$W/a/b/c" || return 1
+  run_step s1-deleted recorded "$cmd" || return 1
+  grep -qxF LOOKUP=absent "$T/s1-deleted.stdout" || return 1
 }
 
 case_s2() {
   prepare s2 || return 1
   printf 'initial\n' >"$W/data" || return 1
+  git -C "$W" add -- data || return 1
   local cmd='value=$(cat data); printf "%s\n" "$value" > data; echo COMMAND_EXECUTED'
   run_step s2-first recorded "$cmd" || return 1
   run_step s2-same-bytes skip "$cmd" || return 1
@@ -101,6 +114,7 @@ case_s2() {
 case_s3() {
   prepare s3 || return 1
   printf '0\n' >"$W/counter" || return 1
+  git -C "$W" add -- counter || return 1
   local cmd='n=$(cat counter); printf "%s\n" "$((n + 1))" > counter; echo COMMAND_EXECUTED'
   local n
   for n in 1 2 3; do
@@ -125,6 +139,7 @@ case_s4() {
   mkdir -p "$W/other" && printf 'unread\n' >"$W/other/file" || return 1
   printf '.PHONY: all\nall:\n\t@ls -l target || [ ! -e target ]\n\t@echo COMMAND_EXECUTED\n' >"$W/Makefile" || return 1
   touch -t 202001010000 "$W/target" || return 1
+  git -C "$W" add -- target Makefile other/file || return 1
   local cmd='make -f Makefile all' size
   size=$(wc -c <"$W/target") || return 1
   run_step s4-first recorded "$cmd" || return 1
@@ -158,6 +173,11 @@ case_s5() {
   git -C "$W" add -- files/beta || return 1
   run_step s5-added recorded "$cmd" || return 1
   grep -qxF beta "$T/s5-added.stdout" || return 1
+  printf 'untracked\n' >"$W/files/gamma" || return 1
+  run_step s5-untracked skip "$cmd" || return 1
+  rm "$W/files/beta" || return 1
+  run_step s5-removed recorded "$cmd" || return 1
+  if grep -qxF beta "$T/s5-removed.stdout"; then echo 'removed name remained in listing'; return 1; fi
 }
 
 case_s6() {
@@ -216,20 +236,136 @@ case_s7() {
   grep -qxF VALUE=second "$T/s7-used.stdout" || return 1
 }
 
-for case_name in s1 s2 s3 s4 s5 s6 s7; do
+case_t7_file() {
+  prepare t7-file || return 1
+  printf 'first\n' >"$W/data" || return 1
+  local cmd='cat data; echo COMMAND_EXECUTED'
+  run_step t7-file-first recorded "$cmd" || return 1
+  jq -e '[.proofs[0].inputs[] | select(.path == "data" and .id == "a")] | length == 1' \
+    "$STORE/proofs/semantics.json" >/dev/null || { echo 'untracked file prefix was not recorded as absent'; return 1; }
+  printf 'untracked edit\n' >"$W/data" || return 1
+  run_step t7-file-untracked skip "$cmd" || return 1
+  git -C "$W" add -- data || return 1
+  run_step t7-file-added recorded "$cmd" || return 1
+  grep -qxF 'untracked edit' "$T/t7-file-added.stdout" || return 1
+  printf 'tracked edit\n' >"$W/data" || return 1
+  run_step t7-file-tracked recorded "$cmd" || return 1
+  grep -qxF 'tracked edit' "$T/t7-file-tracked.stdout" || return 1
+}
+
+case_t7_dir() {
+  prepare t7-dir || return 1
+  mkdir -p "$W/generated/deep" || return 1
+  printf 'first\n' >"$W/generated/deep/input" || return 1
+  printf 'other\n' >"$W/generated/deep/other" || return 1
+  local cmd='cat generated/deep/input; echo COMMAND_EXECUTED'
+  run_step t7-dir-first recorded "$cmd" || return 1
+  jq -e '[.proofs[0].inputs[] | select(.path == "generated" or (.path | startswith("generated/")))]
+    | length == 1 and .[0].path == "generated" and .[0].id == "a"' \
+    "$STORE/proofs/semantics.json" >/dev/null || { echo 'top-most untracked directory was not the only prefix input'; return 1; }
+  printf 'untracked edit\n' >"$W/generated/deep/input" || return 1
+  run_step t7-dir-untracked skip "$cmd" || return 1
+  git -C "$W" add -- generated/deep/other || return 1
+  run_step t7-dir-added recorded "$cmd" || return 1
+}
+
+case_t8_control() {
+  prepare t8-control || return 1
+  printf '0\n' >"$W/counter" || return 1
+  git -C "$W" add -- counter || return 1
+  local cmd='n=$(cat counter); printf "%s\n" "$((n + 1))" > counter; echo COMMAND_EXECUTED'
+  run_step t8-control-first recorded "$cmd" || return 1
+  if ! run_step t8-control-second recorded "$cmd"; then
+    if grep -qF 'stoop: skip semantics:' "$T/t8-control-second.stderr" &&
+       [ "$(cat "$W/counter")" = 1 ]; then
+      echo 'T8-control fault witness: a reused proof skipped the tracked rewrite'
+      return 3
+    fi
+    return 1
+  fi
+  [ "$(cat "$W/counter")" = 2 ] || return 1
+}
+
+case_t8() {
+  prepare t8 || return 1
+  printf '0\n' >"$W/counter" || return 1
+  local cmd='n=$(cat counter); printf "%s\n" "$((n + 1))" > counter; echo COMMAND_EXECUTED'
+  run_step t8-first recorded "$cmd" || return 1
+  [ "$(cat "$W/counter")" = 1 ] || return 1
+  run_step t8-second skip "$cmd" || return 1
+  [ "$(cat "$W/counter")" = 1 ] || return 1
+}
+
+case_t5() {
+  prepare t5 plain || return 1
+  printf 'first\n' >"$W/data" || return 1
+  local cmd='cat data; echo COMMAND_EXECUTED'
+  run_step t5-first recorded "$cmd" || return 1
+  run_step t5-unchanged skip "$cmd" || return 1
+  printf 'changed\n' >"$W/data" || return 1
+  run_step t5-edited recorded "$cmd" || return 1
+  grep -qxF changed "$T/t5-edited.stdout" || return 1
+}
+
+case_g1() {
+  prepare g1 || return 1
+  printf 'tracked\n' >"$W/data" || return 1
+  git -C "$W" add -- data || return 1
+  git -C "$W" -c user.name='Stoop Test' -c user.email=stoop@example.org \
+    -c commit.gpgsign=false commit -qm first || return 1
+  local before after cmd='cat .git/HEAD >/dev/null; git rev-parse HEAD; echo COMMAND_EXECUTED'
+  before=$(git -C "$W" rev-parse HEAD) || return 1
+  run_step g1-first recorded "$cmd" || return 1
+  jq -e '[.proofs[0] | (.inputs[]?, .outputs[]?) | select(.path == ".git" or (.path | startswith(".git/")))] | length == 0' \
+    "$STORE/proofs/semantics.json" >/dev/null || return 1
+  git -C "$W" -c user.name='Stoop Test' -c user.email=stoop@example.org \
+    -c commit.gpgsign=false commit --allow-empty -qm second || return 1
+  after=$(git -C "$W" rev-parse HEAD) || return 1
+  [ "$before" != "$after" ] || return 1
+  run_step g1-new-commit skip "$cmd" || return 1
+}
+
+case_g2() {
+  prepare g2 || return 1
+  local cmd='printf "written\n" > .git/semantics-test; echo COMMAND_EXECUTED'
+  run_step g2-first recorded "$cmd" || return 1
+  [ -f "$W/.git/semantics-test" ] || return 1
+  jq -e '[.proofs[0] | (.inputs[]?, .outputs[]?) | select(.path == ".git" or (.path | startswith(".git/")))] | length == 0' \
+    "$STORE/proofs/semantics.json" >/dev/null || return 1
+  rm "$W/.git/semantics-test" || return 1
+  run_step g2-git-write skip "$cmd" || return 1
+}
+
+case_root_listing() {
+  prepare root-listing || return 1
+  printf 'first\n' >"$W/first" || return 1
+  git -C "$W" add -- first || return 1
+  local cmd='perl -e '\''opendir(my $d, ".") or die $!; print "$_\n" for readdir($d); print "COMMAND_EXECUTED\n";'\'''
+  run_step root-listing-first recorded "$cmd" || return 1
+  printf 'second\n' >"$W/second" || return 1
+  git -C "$W" add -- second || return 1
+  run_step root-listing-added skip "$cmd" || return 1
+}
+
+for case_name in s1 s2 s3 s4 s5 s6 s7 t7_file t7_dir t8_control t8 t5 g1 g2 root_listing; do
+  case "$case_name" in
+    t8_control) label='T8-control' ;;
+    *) label=$(printf '%s' "$case_name" | tr '[:lower:]_' '[:upper:]-') ;;
+  esac
   log="$T/$case_name.log"
   status=0
   "case_$case_name" >"$log" 2>&1 || status=$?
   if [ "$status" -eq 0 ]; then
-    echo "PASS S${case_name#s}"
+    echo "PASS $label"
     if [ "$case_name" = s6 ]; then cat "$log"; fi
   else
-    echo "FAIL S${case_name#s}"
+    echo "FAIL $label"
     cat "$log"
   fi
-  if [ "$expect_fault" -eq 1 ] && { [ "$case_name" = s3 ] || [ "$case_name" = s6 ]; }; then
+  if [ "$expect_fault" -eq 1 ] &&
+     { [ "$case_name" = s3 ] || [ "$case_name" = s6 ] || [ "$case_name" = t8_control ]; }; then
     if [ "$status" -ne 3 ]; then
-      echo "S${case_name#s} did not expose the expected fault"
+      echo "$label did not expose the expected fault"
       fail=1
     fi
   elif [ "$status" -ne 0 ]; then
