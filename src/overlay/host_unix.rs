@@ -964,7 +964,7 @@ impl Host for UnixHost {
         if matches!(&kind, NewKind::File { .. })
             && old
                 .as_ref()
-                .is_some_and(|stat| stat.st_mode & libc::S_IFMT != libc::S_IFREG)
+                .is_some_and(|stat| exclusive || stat.st_mode & libc::S_IFMT != libc::S_IFREG)
         {
             return Err(errno(libc::EEXIST));
         }

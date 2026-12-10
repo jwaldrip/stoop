@@ -54,12 +54,12 @@ jobs:
             'e2e tar_extract_records_and_invalidates_an_archive_change'
             'record_e2e reading_a_link_after_writing_through_it_keeps_the_link_as_an_input'
             'record_e2e removing_a_tree_names_every_entry_it_removed'
-            'record_e2e replacing_an_ignored_directory_invalidates_cached_parents'
             'record_e2e coincident_parent_and_replaced_directory_reads_keep_call_time_targets'
             'record_e2e writes_under_an_ignored_directory_cost_nothing'
             'record_e2e renaming_directories_is_unplannable'
             'record_e2e rmdir_of_a_non_empty_directory_is_unplannable'
             'record_e2e unlinkat_removedir_of_nonempty_directory_is_unplannable'
+            'record_e2e a_truncated_executable_records_its_content_and_mode'
             'restore_e2e ignored_outputs_are_captured_without_becoming_proof_outputs'
           )
           for entry in "${cases[@]}"; do

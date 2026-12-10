@@ -2,6 +2,7 @@
 # Exercise overlay parity on Linux without changing a shared system.
 # Usage: overlay-parity-proof.sh <stoop-binary>
 set -u
+umask 022
 
 BIN="$1"
 T="$(mktemp -d "${RUNNER_TEMP:-/tmp}/overlay-parity.XXXXXX")"
@@ -57,10 +58,13 @@ run_once() {
   check_noise "$output.stderr"
 }
 
-for name in symlink tar child-chmod remove ignored chmod external; do
+for name in symlink executable tar child-chmod remove ignored chmod external; do
   mkdir -p "$T/$name/work" "$T/$name/store"
 done
 printf 'old\n' > "$T/symlink/work/target"
+printf '#!/bin/sh\n' > "$T/executable/work/run.sh"
+chmod +x "$T/executable/work/run.sh"
+printf 'native\n' > "$T/executable/native.sh"
 ln -s target "$T/symlink/work/link"
 mkdir -p "$T/tar/work/source/sub" "$T/tar/work/existing"
 printf 'archive input\n' > "$T/tar/work/source/sub/file"
@@ -78,6 +82,18 @@ run_once symlink 2 'echo x > link'
 check_log 'symlink second run recorded or skipped' "$T/symlink/2.stderr" '^stoop: (recorded |skip parity:)'
 if [ "$(cat "$T/symlink/work/target")" != x ]; then bad 'symlink target content'; fi
 end_case 'existing symlink CREATE'
+
+run_once executable 1 'echo y > run.sh; echo y > new.sh'
+check_log 'executable first run recorded' "$T/executable/1.stderr" '^stoop: recorded '
+run_once executable 2 'echo y > run.sh; echo y > new.sh'
+check_log 'executable second run recorded or skipped' "$T/executable/2.stderr" '^stoop: (recorded |skip parity:)'
+if [ ! -x "$T/executable/work/run.sh" ]; then bad 'existing executable lost its mode'; fi
+if [ "$(cat "$T/executable/work/run.sh" 2>/dev/null)" != y ]; then bad 'existing executable content'; fi
+if [ "$(stat -c %a "$T/executable/native.sh" 2>/dev/null)" != 644 ] ||
+  [ "$(stat -c %a "$T/executable/work/new.sh" 2>/dev/null)" != 644 ]; then
+  bad 'new file mode differs from native 0644'
+fi
+end_case 'existing executable mode and new-file control'
 
 run_once tar 1 'tar -xf a.tar -C existing'
 check_log 'tar first run recorded' "$T/tar/1.stderr" '^stoop: recorded '
