@@ -5,7 +5,9 @@
 //! killed and reaped on every path. Index diagnostics retain only the first
 //! bounded line of stderr when Git exits unsuccessfully.
 
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 #[cfg(unix)]
@@ -625,12 +627,17 @@ fn run_windows(
         }
         if output.is_some() && status.is_some() {
             drain(&mut stderr, &mut diagnostic);
-            let exit = status.take().unwrap();
-            if exit.success() {
-                return Ok(output.take().unwrap());
+        }
+        match (output.take(), status.take()) {
+            (Some(out), Some(exit)) if exit.success() => return Ok(out),
+            (Some(_), Some(exit)) => {
+                diagnostic.status = Some(exit);
+                return Err(diagnostic.reason());
             }
-            diagnostic.status = Some(exit);
-            return Err(diagnostic.reason());
+            (pending_output, pending_status) => {
+                output = pending_output;
+                status = pending_status;
+            }
         }
         if Instant::now() >= deadline {
             kill(&mut child);
