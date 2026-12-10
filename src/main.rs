@@ -275,6 +275,8 @@ fn doctor_command(args: &[OsString]) -> i32 {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", feature = "fault-injection"))]
+    overlay::launch::debug_descriptor_trace("main");
     #[cfg(target_os = "linux")]
     {
         let command = std::env::args_os().nth(1);

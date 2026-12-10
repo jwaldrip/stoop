@@ -780,6 +780,10 @@ mount_check_input_count() {
   printf 'input\n' > "$W/input"
   run_stoop "$D/first.err" 120 'cat input > result'
   run_stoop "$D/second.err" 120 'cat input > result'
+  if [ "${STOOP_TEST_FD_TRACE:-0}" = 1 ]; then
+    sed 's/^/FDTRACE first /' "$D/first.err"
+    sed 's/^/FDTRACE second /' "$D/second.err"
+  fi
   local count
   grep '^stoop: recorded [0-9][0-9]* inputs' "$D/first.err" | sed 's/^/INFO original /' || true
   count="$(sed -nE 's/^stoop: skip review: ([0-9]+) inputs unchanged.*/\1/p' "$D/second.err")"

@@ -1,0 +1,24 @@
+name: Temporary inherited descriptor trace
+on:
+  push:
+    branches: [fix/s3-fd-diagnostic]
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build observer for trace
+        # stoop: unwrapped -- tracing the observer under test
+        run: cargo build --locked --bin stoop --features fault-injection
+      - name: Reproduce sudo descriptor failure
+        # stoop: unwrapped -- tracing the observer under test
+        shell: bash
+        run: |
+          set +e
+          STOOP_TEST_FD_TRACE=1 STOOP_REVIEW_INPUT_ONLY=1 bash scripts/overlay-review-launch.sh "$PWD/target/debug/stoop" nfs-sudo | tee "$RUNNER_TEMP/fd-trace-output"
+          exit "${PIPESTATUS[0]}"

@@ -168,6 +168,8 @@ fn launch_request(
     req: Request,
     host: Option<Arc<dyn super::Host>>,
 ) -> Result<ExitStatus, LaunchError> {
+    #[cfg(feature = "fault-injection")]
+    super::launch::debug_descriptor_trace("guard");
     if uses_sudo(req.userns, unsafe { libc::geteuid() }) {
         let descriptors =
             super::launch::inherited_descriptors().map_err(|error| failure(error, false, false))?;

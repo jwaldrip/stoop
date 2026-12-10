@@ -131,6 +131,41 @@ pub(crate) fn mount_check_result(check: MountCheck) -> io::Result<Duration> {
 /// launcher uses it for a refusal it chose, such as a process that outlived the command.
 pub(crate) const NOT_RECORDED: &str = "not recorded: ";
 
+#[cfg(all(target_os = "linux", feature = "fault-injection"))]
+pub(crate) fn debug_descriptor_trace(stage: &str) {
+    if std::env::var_os("STOOP_TEST_FD_TRACE").is_none() {
+        return;
+    }
+    let mut fds = inherited_descriptors().unwrap_or_default();
+    fds.push(142);
+    fds.sort_unstable();
+    fds.dedup();
+    for fd in fds.into_iter().filter(|fd| *fd > 2) {
+        eprintln!(
+            "FDTRACE {stage} fd={fd} link={:?} fdinfo={:?}",
+            std::fs::read_link(format!("/proc/self/fd/{fd}")),
+            std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+        );
+    }
+    if stage == "main" {
+        let mut pid = std::process::id();
+        while pid > 1 {
+            let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+            let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+            let ppid = status
+                .lines()
+                .find_map(|line| line.strip_prefix("PPid:"))
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            eprintln!("FDTRACE parent pid={pid} ppid={ppid} comm={}", comm.trim());
+            if ppid == 0 || ppid == pid {
+                break;
+            }
+            pid = ppid;
+        }
+    }
+}
+
 /// File descriptors the command would inherit from this process.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn inherited_descriptors() -> io::Result<Vec<i32>> {
