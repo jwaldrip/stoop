@@ -1,0 +1,36 @@
+name: Probe stoop inside the CI sandbox (never merge)
+
+# One-off measurement: can the overlay start when stoop itself runs inside the monorepo's
+# test sandbox (private mount namespace, loopback-only network namespace, no_new_privs,
+# empty capability bounding set, no supplementary groups)? Runs only on its own probe branch.
+on:
+  push:
+    branches: [probe/s3-sandbox]
+
+permissions:
+  contents: read
+
+env:
+  STOOP_REPORT: "off"
+
+jobs:
+  probe:
+    name: sandbox (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common util-linux
+      - name: Build stoop
+        run: cargo build --locked --bin stoop
+      - name: Probe
+        run: |
+          set +e
+          echo "kernel: $(uname -r)"
+          bash scripts/probe-sandbox.sh "$PWD/target/debug/stoop"
