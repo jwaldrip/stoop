@@ -1,18 +1,4 @@
 <!--meta {"title": "Blind spots", "description": "What the overlay cannot observe, and how probes, expiry and full runs cover some gaps.", "lede": "The overlay sees repository requests. Here are its limits.", "image": "05-fog", "alt": "A peregrine on a dead branch, half lost in valley fog."}-->
-<h2 id="upgrading">Upgrading to the overlay</h2>
-<p>Only Git-tracked files count as inputs in a Git checkout. A step that reads only installed dependencies or untracked build output can skip after those files change. For a step that depends on installed packages, add <code>--probe 'git hash-object package-lock.json'</code> so a lockfile change makes it run.</p>
-<p>Existing proofs go cold. The next eligible passing run records a new proof.</p>
-<p>Steps that read <code>.git</code> or use the network can now record and skip. History and network responses do not count as inputs. Leave history-dependent steps unwrapped or add a probe such as <code>--probe 'git rev-parse HEAD'</code>. Use a probe for any external network state that affects the result.</p>
-<p>The mount changes some filesystem behavior. Unix sockets cannot connect across its edge. The NFS tier does not support <code>O_TMPFILE</code> or <code>RENAME_EXCHANGE</code>. A hard link across the edge fails with a cross-device error. The private Linux tiers run the command in its own PID namespace. On <code>ubuntu-slim</code> the overlay cannot start, so commands run without proofs even where the previous release could skip them.</p>
-<p>If a previously recorded content input changes while its size and whole-second modification time stay the same, stoop refuses a new proof when its saved witness shows that change. A complete content read in the new run does not exempt it. Touch the file to let a later run record.</p>
-<p>Changes made outside the run are not tracked. A container with a bind mount of the checkout writes through a different path, outside the observed mount, so a later command in the step may not see those writes. Use a path outside the repository to exchange signals with another process.</p>
-<p>A names-only listing below the root counts Git-tracked names, not untracked names. The repository root's listing is never an input. Adding an untracked path to Git makes a proof that held it absent run again.</p>
-<p>A hard link from outside the checkout into it crosses the mount edge and fails with a cross-device error. Tools that use such links may fall back to copying.</p>
-<p>A redirect opened in the checkout before stoop starts, such as <code>stoop run -- cmd &gt; out.txt</code>, makes the command run without a proof. A redirect opened inside the wrapped command, such as <code>stoop run -- sh -c 'cmd &gt; out.txt'</code>, is unaffected.</p>
-<p>A command can write a file outside the checkout while recording. If a later run uses that file as a GitHub Actions file-command destination, the earlier write was outside the observed mount and a skip can omit the output. Leave such a step unwrapped. The checkout's absolute path is not an input, so a command whose result depends on that path needs a probe. On Windows, an absolute native path can bypass the mapped drive and escape observation.</p>
-<p>The earlier system-call observers and runtime hooks are removed. Setting <code>STOOP_SHIMS</code> prints <code>stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used</code>. Setting <code>STOOP_MACOS_TRACE</code> prints <code>stoop: STOOP_MACOS_TRACE is ignored</code>. <code>stoop prune --shims</code> prints <code>stoop: prune --shims has been removed</code> and exits 2. A nonempty action <code>dtrace</code> input other than <code>off</code> prints <code>stoop: the dtrace input is ignored</code>. <code>--observer</code> remains accepted with <code>auto</code> or <code>overlay</code>; another value exits 2 with <code>--observer must be auto or overlay</code>.</p>
-<p>To go back, pin both the binary and the action to the previous release.</p>
-
 <h2 id="network">The network</h2>
 <p>The overlay does not observe network activity or local-service state. A network-dependent command can be recorded and skipped even when a response changes. Use a probe to check that state, or leave the step unwrapped.</p>
 <p>A probe's output is hashed into the proof and must match before a skip. It runs before the command and again after it; if it fails or changes, the run is not recorded.</p>
@@ -32,6 +18,8 @@
   <li><strong>Generated code and new files.</strong> Uncommitted generated code does not count. A new source file does not count until it is added to Git.</li>
 </ul>
 <p>Name what the step depends on with <code>--probe</code>. For a step that depends on installed packages, <code>--probe 'git hash-object package-lock.json'</code> makes it run again when the lockfile changes. A path that was untracked when a proof was recorded counts from the next recorded run after it is added to Git.</p>
+<p>A path that does not count is held as absent from Git at its topmost untracked prefix. Adding that path, or a path under the untracked directory, to Git makes a matching proof run again. The prior state of an untracked path binds no file content, although the run's outputs inside the checkout are still recorded.</p>
+<p>If Git cannot list the checkout's index, stoop runs the command without recording a proof. The reason starts <code>cannot list the Git index</code>.</p>
 
 <h2 id="clock">The clock and randomness</h2>
 <p>A test that depends on today's date or a random seed depends on state the overlay does not observe. Two settings bound how long that can hide:</p>
@@ -66,6 +54,7 @@
 
 <h2 id="git">Git history</h2>
 <p>A command can depend on history that the working tree does not show: a commit-message check that reads <code>.git</code>, a changed-files script, or a version stamp. The overlay does not count <code>.git</code>, so a later commit whose tracked files match the proof is skipped. Give such a step a probe that changes when the history changes, such as <code>--probe 'git rev-parse HEAD'</code>, or leave the step unwrapped.</p>
+<p>A step that changes the repository itself, such as <code>git fetch</code>, <code>git commit</code> or a submodule update, can be recorded and skipped. Changes under <code>.git</code> are neither checked on a skip nor restored. The planner cannot carry those changes into later steps. Leave such steps unwrapped when their Git side effects are needed.</p>
 
 <h2 id="links">Writes through links</h2>
 <p>A write through a symbolic link changes its target. The proof marks the run unplannable. A dangling link's target may not be captured as an output, so a runtime skip may not check it.</p>
@@ -73,13 +62,13 @@
 
 <h2 id="metadata">Metadata</h2>
 <p>File identity includes its bytes and whether any Unix execute bit is set. Permission bits other than the execute bit, owners and timestamps are not tracked as inputs. Free space, filesystem type, the absolute checkout path and relationships between hard links are not tracked either.</p>
-<p>If a file's contents change while its size and whole-second modification time stay the same, stoop refuses to record the run. The command keeps its exit status.</p>
+<p>If a file differs from what an earlier recorded run of the same step read, but keeps its size and modification time to the whole second, stoop refuses to record. A tool caching by size and time may have reused the old result. The check needs the earlier proof and its witness in the same store. A first run, a new store, or a store where that proof is gone has no such witness to compare. Reading the whole file in the new run does not exempt it. The command keeps its exit status; touching the file lets a later run record.</p>
 
 <h2 id="names">Names that are not UTF-8</h2>
 <p>A run that accesses a path whose name is not valid UTF-8 is not recorded. This prevents a later skip from relying on a path the proof cannot represent faithfully.</p>
 
 <h2 id="inherited-input">Inherited input</h2>
-<p>An inherited descriptor for a regular file or a directory inside the repository makes the command run without a proof, and neither reuses nor records one. The message names the descriptor and the path. A redirect inside the wrapped command is unaffected. Terminals, pipes, sockets, <code>/dev/null</code> and files outside the repository change nothing.</p>
+<p>An inherited descriptor for a regular file or a directory inside the repository makes the command run without a proof, and neither reuses nor records one. The message names the descriptor and the path. For example, <code>stoop run -- cmd &gt; out.txt</code> opens the output before stoop starts and runs without a proof. A redirect inside the wrapped command, such as <code>stoop run -- sh -c 'cmd &gt; out.txt'</code>, is unaffected. Terminals, pipes, sockets, <code>/dev/null</code> and files outside the repository change nothing.</p>
 
 <h2 id="actions">Actions and runner tools</h2>
 <p>Job records compare each downloaded action repository tree with the runner's action copy when the journal opens. Composite actions' nested refs are checked too. A later plan resolves the refs and downloads the trees again. Unsupported entries, missing copies, unresolved refs, and changed contents make the job run.</p>
@@ -112,3 +101,23 @@
 <p>On Linux, the private tiers run the command in its own PID namespace. The last-resort <code>fuse-host</code> mount is visible host-wide, so another process of the same user can access it and have its reads attributed to the run.</p>
 <p>Unix sockets across the mount edge are unavailable. The NFS tier does not support <code>O_TMPFILE</code> or <code>RENAME_EXCHANGE</code>. A hard link across the repository boundary fails with a cross-device error, so tools that hard-link from a store outside the repository fall back to copying.</p>
 <p>A mount handles one request at a time. A request waiting on the host, such as an fsync or an earlier-content hash, holds later requests on that mount. macOS mounts can show <code>._</code> companion names.</p>
+
+<h2 id="overlay-limits">Overlay limits</h2>
+<p>The observer holds one descriptor for each directory it opens for lookup and raises its own soft descriptor limit where possible. If it runs out of descriptors, the operation receives the error and the proof is refused. A large JavaScript monorepo has 31,600 directories. The recorder also refuses a proof after more than 1,048,576 paths or more than 1,048,576 names in one listing.</p>
+<p>On Linux, FUSE negotiates a maximum write of 1 MiB, four background requests and a congestion threshold of three. The server processes requests one at a time per mount, so a blocked request holds the ones behind it.</p>
+<p>Before a file is changed, stoop may hash its earlier contents. If prior-content hashing would exceed 1 GiB in one run, the command continues but the proof is refused.</p>
+<p>On NFS, the file owner can read or write a file through the mount even when its mode denies that access. stoop restores the original mode after opening it. If an open file is renamed aside and its old inode is read, the earlier content is bound to the original name. If that prior cannot be captured, the run is refused.</p>
+<p>A store inside the checkout is hidden from the command. A run without a proof still leaves the store folder for local metrics and environment-learning records; it does not leave a proof for that run.</p>
+<p>A write through another path to the checkout, including a container bind mount, comes from outside the observed run. A later command in the step can miss the change or see old content. If the run read or listed what changed, the changed state can also prevent recording.</p>
+<h2 id="macos-busy">macOS processes and a busy checkout</h2>
+<p>On macOS, another process working exactly in the repository root, including the terminal shell that starts stoop, makes the command run without a proof. stoop prints <code>stoop: not traced (&lt;name&gt; (pid N) is working in &lt;root&gt;, and a mount over that folder would leave it in a folder that no longer exists); running without a proof</code>.</p>
+<!-- TODO-MAIN G-A: add the measured launch forms for a macOS step and terminal -->
+<p>If a process started by the command is still running when the command exits, stoop refuses the proof immediately and prints <code>stoop: not recorded: a process started by the command is still running</code>, followed by <code>stoop: still running: &lt;name&gt; (pid N)</code>.</p>
+<p>Otherwise, if the checkout is held open, stoop keeps serving while it retries the unmount for up to 2 seconds. A release within that bound permits recording, and the holder's reads count as inputs. If it remains held, stoop prints <code>stoop: not recorded: the checkout is still in use after the command ended</code>, followed by <code>stoop: held open by: &lt;name&gt; (pid N)</code> for visible holders or <code>stoop: held open by a process this user cannot see</code>.</p>
+<p>A request to change the checkout that returns after the command ended refuses the proof, whether the request succeeded or failed: <code>stoop: not recorded: a request to change the checkout arrived after the command ended while another process still held it open</code>.</p>
+<!-- TODO-MAIN G-B: final PR #347 busy-fix measurement rows -->
+<h2 id="windows-overlay">Windows overlay</h2>
+<p>Each launch chooses an SMB server name. After the command exits, Windows gets up to 250 ms to release a busy drive without force. A drive still in use refuses the proof with <code>stoop: not recorded: the checkout is still in use after the command ended</code> and up to three open paths. Processes the command left behind are stopped when its main process exits.</p>
+<p>The checkout cannot be at a drive or share root, and a launch needs an unmapped drive letter. An outside process left on that letter can see the next checkout when the letter is mapped again. Windows does not capture or restore output for <code>--restore</code>; a proof may be recorded as not restorable, and a missing output makes the command run.</p>
+<h2 id="interrupted-overlay">Interrupted overlay</h2>
+<p>An internal error while a command is running exits 125 and prints <code>stoop: internal error while &lt;key&gt; was running: &lt;message&gt;; command state is unknown</code>. When stoop is killed during an observed run, its command is stopped, later writes do not reach the checkout, and the next run can record. On macOS, the checkout can return I/O errors until the dead mount is removed; it then becomes the plain directory again.</p>

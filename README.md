@@ -54,7 +54,7 @@ The overlay does not observe files outside the repository, network activity, the
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
-Proofs live in `<root>/.stoop` unless `--store DIR` or `STOOP_STORE` chooses another store. An external store includes the Git origin URL in automatic keys, keeping different repositories apart while allowing checkouts of the same origin to share proofs. Without an origin, stoop uses the root's absolute path, so moving that root gives it a cold cache in an external store. Explicit `--key` names remain unchanged, but a proof still has to match the working directory and repository scope.
+Proofs live in `<root>/.stoop` unless `--store DIR` or `STOOP_STORE` chooses another store. A store inside the checkout is hidden from the command. Even a run without a proof leaves the store folder for local metrics and environment-learning records. An external store includes the Git origin URL in automatic keys, keeping different repositories apart while allowing checkouts of the same origin to share proofs. Without an origin, stoop uses the root's absolute path, so moving that root gives it a cold cache in an external store. Explicit `--key` names remain unchanged, but a proof still has to match the working directory and repository scope.
 
 Proofs are specific to their operating system, architecture, overlay version and observed view. A Linux x86-64 proof cannot skip a Linux arm64 command, even in a shared store. `stoop ls` shows each proof's platform and the newest proof's recorded run time, or `took ?` when unknown.
 
@@ -64,7 +64,7 @@ Failed recording runs normally retain prior proofs. A failed forced run with a m
 
 ## Upgrading to the overlay
 
-This release changes which inputs count and when a command can skip. Read the [upgrade note](https://stoop.build/docs/blind-spots.html#upgrading) before updating.
+This release changes which inputs count and when a command can skip. Read the [upgrade note](https://stoop.build/docs/ci.html#upgrading) before updating.
 
 ## One step in GitHub Actions
 
@@ -147,6 +147,9 @@ The SHA-256 check detects corruption and a tampered mirror, but a compromised re
 
 Linux tries four mount tiers in order: `fuse-userns`, `fuse-sudo`, `nfs-sudo`, then `fuse-host`. The first three use private namespaces; the last is visible host-wide. `STOOP_OVERLAY_TIERS` selects or reorders tiers for diagnosis.
 
+<!-- TODO-MAIN G-C: speed rows from the PR #301 gate run -->
+See the [overlay measurements](docs/overlay-measurements.md).
+
 macOS uses a loopback NFS mount. If `mount_nfs` is refused, check the Network Volumes privacy permission. Recording in a Git checkout on macOS is under investigation.
 
 Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when no mount starts, the command runs without a proof and returns its own exit status. Run `stoop doctor` to check the host.
@@ -216,7 +219,7 @@ On a miss, stoop removes the placeholder and its owning option before running th
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
 
-Another process can change the repository during a run without that change being observed. If a file's contents change while its size and whole-second modification time stay the same, stoop refuses to record the run. [Read the limits](https://stoop.build/docs/blind-spots.html#mid-run-edits).
+Another process can change the repository during a run without that change being observed. If a file differs from what an earlier recorded run of the same step read, but keeps its size and whole-second modification time, stoop refuses a new proof. The check needs the earlier proof and witness in the same store. [Read the limits](https://stoop.build/docs/blind-spots.html#metadata).
 
 Environment relevance is a heuristic, not complete observation of `getenv`. Unnamed variables can be ignored, including runner variables named only by tools outside the repository. Dynamically assembled, encoded or compressed names can be missed, leaving stale output on a skip. Use `--env NAME` for such dependencies or `STOOP_ENV_COUNT_ALL=1` to restore the earlier default for unnamed non-runner names. `STOOP_ENV_SCAN_ALL` is accepted but does nothing. An incomplete applicable input scan counts conservatively. Recognized environment dumps keep their earlier full-environment handling. Writes to inherited GitHub Actions file-command paths refuse recording.
 

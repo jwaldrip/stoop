@@ -44,7 +44,7 @@ cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294
 <p>Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext, so anyone who can restore a shared cache can read them. See the <a href="cli.html#opt-restore">restore options and limits</a>.</p>
 
 <h2 id="not-recorded">When it refuses to record</h2>
-<p>When the overlay cannot start, stoop runs the command without a proof and returns its exit status. It also declines to record an unsafe observation, such as a file that changed while keeping its size and modification time, or a changed probe. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
+<p>When the overlay cannot start, stoop runs the command without a proof and returns its exit status. It also declines to record an unsafe observation, such as a changed probe or a file that differs from an earlier recorded read while keeping its size and whole-second modification time. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
 
 <h2 id="ci">Then put it in CI</h2>
 <p>In GitHub Actions, add the action after checkout and use <code>stoop sh</code> as the job's shell. The <code>run:</code> lines stay plain:</p>

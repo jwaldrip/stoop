@@ -5,6 +5,7 @@
 <p>Only tracked files count in a Git repository. A file Git does not track never counts, even when the command reads it, and nothing under a directory that holds no tracked file counts. A tracked file counts by content when the command opens it, and also when it receives the file's attributes, through a stat or an attribute-bearing listing. A name the command looked for and did not find counts, compared against Git. A names-only listing counts tracked names after ignore rules; the repository root's listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.</p>
 <p>Windows directory enumerations carry attributes; on Linux and macOS this depends on the tool. Files outside the repository, including toolchains, are not observed.</p>
 <p>If no mount starts, stoop runs the command without a proof and returns its exit status. See <a href="blind-spots.html">the limits</a> before relying on a skip.</p>
+<p>See the <a href="https://github.com/jwaldrip/stoop/blob/main/docs/overlay-measurements.md">overlay measurements</a>.</p>
 
 <h2 id="proof">The proof</h2>
 <p>Another process can change the repository during a run without the overlay observing that change. Some conditions prevent recording; they are listed below.</p>
@@ -21,7 +22,7 @@
   </tbody>
 </table>
 <p>Inputs and outputs inside the root are stored as relative paths, so a proof stored with the checkout can move with it. A failing run records nothing. Neither does a run started with <code>--no-record</code>.</p>
-<p>Before the run first writes a path, stoop also notes what that path held. If the command read a file before changing it, the earlier content can count as an input alongside the output.</p>
+<p>Before the run first writes a path, stoop also notes what that path held. If the command read a tracked file before changing it, the earlier content can count as an input alongside the output. A path held absent from Git binds no prior content.</p>
 <p>For an eligible regular file in a simple SHA-1 Git worktree, stoop can record a Git blob id with its content hash. Conversion attributes and <code>core.autocrlf</code> must allow the raw bytes to match the Git blob. If the attribute state is unknown or changes during the run, the id is omitted.</p>
 <p>Blob ids are omitted for submodule paths, SHA-256 repositories, inherited <code>GIT_*</code> variables other than <code>GIT_ASKPASS</code>, <code>GIT_EDITOR</code>, <code>GIT_MERGE_AUTOEDIT</code>, <code>GIT_PAGER</code>, <code>GIT_SEQUENCE_EDITOR</code> and <code>GIT_TERMINAL_PROMPT</code>, redirected Git directories or attribute sources, Git config includes, a symbolic link at the global configuration or attributes file (common with dotfile managers, and it declines every blob id in every run), and other cases where the checks cannot establish a simple worktree. Files Git does not track have no blob id, and they never count as inputs.</p>
 <p>Changes to watched Git attributes or configuration can invalidate recorded blob ids. When an id is unavailable, the planner hashes the file instead.</p>
@@ -69,10 +70,11 @@
     <tr><td>The command fails</td><td>Returns its code; not recorded.</td></tr>
     <tr><td>The overlay cannot start</td><td>Runs without a proof and returns the command's code. The message gives the reason.</td></tr>
     <tr><td>A path the command accesses, or a symbolic link target, is not valid UTF-8</td><td>Not recorded.</td></tr>
-    <tr><td>A file changed while its size and whole-second modification time stayed equal</td><td>Not recorded. See <a href="blind-spots.html#metadata">the limits</a>.</td></tr>
+    <tr><td>A file differs from an earlier recorded read of this step while its size and whole-second modification time match</td><td>Not recorded when the earlier proof and witness are in the same store. See <a href="blind-spots.html#metadata">the limits</a>.</td></tr>
     <tr><td>The command writes a GitHub Actions file command</td><td>Not recorded.</td></tr>
     <tr><td>A file is replaced while open and then read</td><td>Not recorded.</td></tr>
     <tr><td>The caller passes a regular file or a directory inside the repository as an inherited descriptor</td><td>Runs without a proof. The message names the descriptor and the path. A redirect inside the wrapped command is unaffected.</td></tr>
+    <tr><td>Git cannot list the checkout's index</td><td>The command runs without recording a proof.</td></tr>
     <tr><td>A macOS child remains running after the command exits, or a path or listing limit is exceeded</td><td>Not recorded, with the reason.</td></tr>
     <tr><td>A probe fails or changes during the run</td><td>Not recorded.</td></tr>
     <tr><td>Declared output roots partly present or changed</td><td>Runs without overwriting the roots.</td></tr>
