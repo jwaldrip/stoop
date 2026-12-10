@@ -170,13 +170,16 @@ fn stoop_off_does_not_create_metrics() {
 #[cfg(target_os = "macos")]
 #[test]
 fn untraced_macos_run_does_not_create_metrics() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let w = Workspace::new();
-    success(&w.cli(&["run", "--", "sh", "-c", "exit 0"]));
+    success(&w.cli(&["run", "--observer", "ptrace", "--", "sh", "-c", "exit 0"]));
     assert!(!w.file().exists());
     fs::create_dir_all(w.file().parent().unwrap()).unwrap();
     let before = br#"{"v":1,"days":{}}"#;
     fs::write(w.file(), before).unwrap();
-    success(&w.cli(&["run", "--", "sh", "-c", "exit 0"]));
+    success(&w.cli(&["run", "--observer", "ptrace", "--", "sh", "-c", "exit 0"]));
     assert_eq!(fs::read(w.file()).unwrap(), before);
     assert_eq!(window(&w.stats())["checks"], 0);
 }

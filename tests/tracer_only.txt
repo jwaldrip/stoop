@@ -25,6 +25,7 @@ tests/e2e.rs::userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor 
 tests/e2e.rs::userfaultfd_syscall_is_denied  Z1
 tests/e2e.rs::using_the_network_is_never_recorded  Z1
 tests/metrics_duration.rs::handwritten_legacy_proof_skips_without_a_duration_suffix  Z1
+tests/metrics_stats.rs::untraced_macos_run_does_not_create_metrics  Z1
 tests/provenance.rs::a_different_architecture_cannot_use_the_proof  Z1
 tests/provenance.rs::a_different_os_cannot_use_the_proof  Z1
 tests/provenance.rs::a_different_tracer_or_version_cannot_use_the_proof  Z1
