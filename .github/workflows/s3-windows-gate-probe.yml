@@ -1,4 +1,4 @@
-name: S3 Windows file-command regression probe
+name: S3 Windows Git error regression probe
 
 on:
   push:
@@ -18,6 +18,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build debug observer
         run: cargo build --locked --bin stoop
-      - name: Test Actions file-command aliases
+      - name: Test Git index error reasons
         shell: pwsh
-        run: ./tests/overlay_windows_file_commands.ps1
+        run: ./tests/overlay_windows_git_error.ps1

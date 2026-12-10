@@ -8,6 +8,7 @@ on:
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
       - 'tests/overlay_windows_file_commands.ps1'
+      - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
@@ -26,6 +27,7 @@ on:
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
       - 'tests/overlay_windows_file_commands.ps1'
+      - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
@@ -124,6 +126,10 @@ jobs:
         if: always() && matrix.runner == 'windows-2025'
         shell: pwsh
         run: ./tests/overlay_windows_file_commands.ps1
+      - name: Verify Git index failure reasons
+        if: always() && matrix.runner == 'windows-2025'
+        shell: pwsh
+        run: ./tests/overlay_windows_git_error.ps1
       - name: Build Cargo fixture through overlay
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, the fixture exercises the observer.
