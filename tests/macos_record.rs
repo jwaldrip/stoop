@@ -4,6 +4,8 @@
 //! missing tracer a failure.
 #![cfg(target_os = "macos")]
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -54,11 +56,17 @@ impl Work {
 
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let (subcommand, rest) = args.split_first().expect("stoop needs a subcommand");
+        command.arg(subcommand);
+        if matches!(*subcommand, "run" | "explain") {
+            support::add_tracer(&mut command, support::tracer_pinned());
+        }
         command
-            .args(args)
+            .args(rest)
             .current_dir(&self.dir)
             .env("STOOP_STORE", self.dir.join("store"))
-            .env("STOOP_MACOS_TRACE", "dtrace")
+            .env_remove("STOOP_OBSERVER")
+            .env_remove("STOOP_MACOS_TRACE")
             .env_remove("STOOP_OFF")
             .env_remove("STOOP_FULL")
             .env_remove("STOOP_DTRACE_DIAGNOSTIC")
@@ -204,6 +212,9 @@ int main(int argc, char **argv) {
 
 #[test]
 fn a_command_is_recorded_and_the_second_run_is_skipped() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_command_is_recorded_and_the_second_run_is_skipped") {
         return;
     }
@@ -219,6 +230,9 @@ fn a_command_is_recorded_and_the_second_run_is_skipped() {
 
 #[test]
 fn a_proof_from_the_tracer_before_the_path_census_is_recorded_again() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_proof_from_the_tracer_before_the_path_census_is_recorded_again") {
         return;
     }
@@ -258,6 +272,9 @@ fn a_proof_from_the_tracer_before_the_path_census_is_recorded_again() {
 
 #[test]
 fn an_ignored_device_that_changes_during_the_run_does_not_stop_recording() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("an_ignored_device_that_changes_during_the_run_does_not_stop_recording") {
         return;
     }
@@ -287,6 +304,9 @@ fn an_ignored_device_that_changes_during_the_run_does_not_stop_recording() {
 
 #[test]
 fn changing_an_input_runs_the_command_again() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("changing_an_input_runs_the_command_again") {
         return;
     }
@@ -306,6 +326,9 @@ fn changing_an_input_runs_the_command_again() {
 
 #[test]
 fn a_missing_output_runs_the_command_again() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_missing_output_runs_the_command_again") {
         return;
     }
@@ -321,6 +344,9 @@ fn a_missing_output_runs_the_command_again() {
 
 #[test]
 fn a_file_that_was_absent_and_appears_runs_the_command_again() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_file_that_was_absent_and_appears_runs_the_command_again") {
         return;
     }
@@ -336,6 +362,9 @@ fn a_file_that_was_absent_and_appears_runs_the_command_again() {
 
 #[test]
 fn a_directory_that_was_listed_runs_the_command_again_when_its_entries_change() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_directory_that_was_listed_runs_the_command_again_when_its_entries_change") {
         return;
     }
@@ -355,6 +384,9 @@ fn a_directory_that_was_listed_runs_the_command_again_when_its_entries_change() 
 
 #[test]
 fn a_child_in_another_directory_is_followed() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_child_in_another_directory_is_followed") {
         return;
     }
@@ -371,6 +403,9 @@ fn a_child_in_another_directory_is_followed() {
 
 #[test]
 fn the_network_stops_the_recording_and_names_the_destination() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("the_network_stops_the_recording_and_names_the_destination") {
         return;
     }
@@ -383,6 +418,9 @@ fn the_network_stops_the_recording_and_names_the_destination() {
 
 #[test]
 fn a_lookup_that_depends_on_permissions_stops_the_recording() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_lookup_that_depends_on_permissions_stops_the_recording") {
         return;
     }
@@ -395,6 +433,9 @@ fn a_lookup_that_depends_on_permissions_stops_the_recording() {
 
 #[test]
 fn an_input_that_changes_during_the_run_stops_the_recording() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("an_input_that_changes_during_the_run_stops_the_recording") {
         return;
     }
@@ -439,6 +480,9 @@ fn an_input_that_changes_during_the_run_stops_the_recording() {
 
 #[test]
 fn a_script_run_through_its_interpreter_line_is_recorded() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_script_run_through_its_interpreter_line_is_recorded") {
         return;
     }
@@ -471,6 +515,9 @@ fn a_script_run_through_its_interpreter_line_is_recorded() {
 /// action itself.
 #[test]
 fn a_spawn_file_action_that_changes_directory_is_followed() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_spawn_file_action_that_changes_directory_is_followed") {
         return;
     }
@@ -517,6 +564,9 @@ int main(int argc, char **argv) {
 
 #[test]
 fn never_touched_paths_are_recorded_and_invalidate() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("never_touched_paths_are_recorded_and_invalidate") {
         return;
     }
@@ -595,6 +645,9 @@ int main(void) {
 
 #[test]
 fn a_never_touched_stat_path_is_recorded_or_refused_without_a_proof() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_never_touched_stat_path_is_recorded_or_refused_without_a_proof") {
         return;
     }
@@ -667,6 +720,9 @@ int main(void) {
 
 #[test]
 fn never_touched_literal_paths_are_recorded_and_invalidate() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("never_touched_literal_paths_are_recorded_and_invalidate") {
         return;
     }
@@ -752,6 +808,9 @@ int main(void) {
 
 #[test]
 fn readlink_with_overlapping_path_and_output_tracks_the_link() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("readlink_with_overlapping_path_and_output_tracks_the_link") {
         return;
     }
@@ -802,6 +861,9 @@ int main(void) {
 
 #[test]
 fn a_null_path_is_refused_by_the_call_accounting() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_null_path_is_refused_by_the_call_accounting") {
         return;
     }
@@ -847,6 +909,9 @@ int main(void) {
 
 #[test]
 fn never_touched_spawn_actions_are_recorded_and_invalidate() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("never_touched_spawn_actions_are_recorded_and_invalidate") {
         return;
     }
@@ -925,6 +990,9 @@ int main(void) {
 
 #[test]
 fn an_invalid_user_pointer_refuses_recording() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("an_invalid_user_pointer_refuses_recording") {
         return;
     }
@@ -979,6 +1047,9 @@ int main(void) {
 
 #[test]
 fn a_path_read_that_faults_leaves_nothing_for_the_next_call() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_path_read_that_faults_leaves_nothing_for_the_next_call") {
         return;
     }
@@ -1015,6 +1086,9 @@ int main(void) {
 
 #[test]
 fn truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it") {
         return;
     }
@@ -1047,6 +1121,9 @@ fn truncate_reports_the_whole_path_when_the_file_it_shrinks_holds_it() {
 
 #[test]
 fn a_truncating_open_reports_its_path_when_the_file_it_empties_holds_it() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_truncating_open_reports_its_path_when_the_file_it_empties_holds_it") {
         return;
     }
@@ -1078,54 +1155,35 @@ fn a_truncating_open_reports_its_path_when_the_file_it_empties_holds_it() {
 }
 
 #[test]
-fn without_the_opt_in_the_command_runs_untraced() {
-    if skip("without_the_opt_in_the_command_runs_untraced") {
-        return;
-    }
+fn default_overlay_records_without_dtrace_opt_in() {
     let w = Work::new("optout");
-    let out = w
-        .command(&[
-            "run",
-            "--root",
-            ".",
-            "--key",
-            "t",
-            "--",
-            "/bin/sh",
-            "-c",
-            "cat in.txt > out.txt",
-        ])
-        .env_remove("STOOP_MACOS_TRACE")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("not traced"), "{stderr}");
-    assert!(!recorded(&stderr), "{stderr}");
-    assert!(w.dir.join("out.txt").exists());
+    let script = "cat in.txt > out.txt";
+    let (status, first) = w.sh(script);
+    assert_eq!(status, 0, "{first}");
+    assert!(recorded(&first), "{first}");
+    assert_eq!(fs::read_to_string(w.dir.join("out.txt")).unwrap(), "in");
+    let (status, second) = w.sh(script);
+    assert_eq!(status, 0, "{second}");
+    assert!(skipped(&second), "{second}");
 }
 
 #[test]
-fn the_doctor_reports_that_tracing_works() {
-    if skip("the_doctor_reports_that_tracing_works") {
-        return;
-    }
+fn doctor_reports_the_overlay_probe() {
     let w = Work::new("doctor");
     let out = w.command(&["doctor"]).output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("macOS tracing works"), "{stdout}");
     assert_eq!(out.status.code(), Some(0), "{stdout}");
-    let off = w
-        .command(&["doctor"])
-        .env_remove("STOOP_MACOS_TRACE")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&off.stdout);
-    assert!(stdout.contains("tracing is off"), "{stdout}");
-    assert_eq!(off.status.code(), Some(1));
+    assert!(
+        stdout.contains("stoop: overlay: available (probe content recorded)"),
+        "{stdout}"
+    );
 }
 
 #[test]
 fn a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents") {
         return;
     }
@@ -1143,6 +1201,9 @@ fn a_mkdir_that_fails_because_the_directory_exists_does_not_hide_its_contents() 
 
 #[test]
 fn listing_the_repository_root_stops_the_recording() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("listing_the_repository_root_stops_the_recording") {
         return;
     }
@@ -1154,6 +1215,9 @@ fn listing_the_repository_root_stops_the_recording() {
 
 #[test]
 fn input_inherited_on_standard_input_stops_the_recording() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("input_inherited_on_standard_input_stops_the_recording") {
         return;
     }

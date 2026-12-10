@@ -35,6 +35,9 @@ impl Workspace {
             .env_clear()
             .env("PATH", "/usr/bin:/bin");
         support::preserve_observer(&mut command);
+        if support::tracer_pinned() {
+            command.env("STOOP_OBSERVER", "ptrace");
+        }
         command
     }
     fn cli(&self, args: &[&str]) -> Output {
@@ -170,6 +173,7 @@ fn stoop_off_does_not_create_metrics() {
 #[cfg(target_os = "macos")]
 #[test]
 fn untraced_macos_run_does_not_create_metrics() {
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     success(&w.cli(&["run", "--", "sh", "-c", "exit 0"]));
     assert!(!w.file().exists());

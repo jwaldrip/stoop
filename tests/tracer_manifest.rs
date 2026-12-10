@@ -101,12 +101,16 @@ fn tokens(source: &str) -> Vec<Token<'_>> {
 
 fn has_tracer_pin(body: &[Token<'_>]) -> bool {
     let helper = body.windows(4).any(|part| {
-        part == [
-            Token::Word("support"),
-            Token::Symbol(b':'),
-            Token::Symbol(b':'),
-            Token::Word("pin_tracer"),
-        ]
+        part[..3]
+            == [
+                Token::Word("support"),
+                Token::Symbol(b':'),
+                Token::Symbol(b':'),
+            ]
+            && matches!(
+                part[3],
+                Token::Word("pin_tracer" | "pin_tracer_for_unavailable_case")
+            )
     });
     let command = body
         .iter()

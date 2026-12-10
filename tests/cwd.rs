@@ -129,9 +129,7 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
 
 #[test]
 fn legacy_proof_without_option_is_a_miss() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     let root = w.repo("legacy-option");
     let sub = w.dir("legacy-option/sub");
@@ -340,9 +338,7 @@ fn non_utf8_directories_do_not_share_keys() {
 
 #[test]
 fn explicitly_named_proofs_cannot_skip_from_another_directory() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     let root = w.repo("repo");
     let a = w.dir("repo/a");
@@ -386,9 +382,7 @@ fn observer_selection_matches_the_default_and_platform() {
 
 #[test]
 fn legacy_proof_without_a_directory_cannot_hide_a_command() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     let root = w.repo("repo");
     let sub = w.dir("repo/sub");
@@ -403,9 +397,7 @@ fn legacy_proof_without_a_directory_cannot_hide_a_command() {
 
 #[test]
 fn explain_and_ls_name_the_directory() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     let root = w.repo("repo");
     let sub = w.dir("repo/sub");

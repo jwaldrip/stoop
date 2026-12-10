@@ -1367,6 +1367,8 @@ mod env_diagnostics_tests {
                     argv: vec!["/usr/bin/false".into()],
                     literal: true,
                     no_metrics: true,
+                    observer: Observer::Ptrace,
+                    observer_explicit: true,
                     quiet: true,
                     ..Opts::default()
                 },
@@ -11176,12 +11178,14 @@ mod role_fallback_tests {
             Self(root)
         }
 
-        fn run(&self, no_record: bool, code: &str) -> Outcome {
+        fn run(&self, observer: Observer, no_record: bool, code: &str) -> Outcome {
             run_outcome(
                 Opts {
                     key: Some("k".into()),
                     root: Some(self.0.clone()),
                     store: Some(self.0.join("store")),
+                    observer,
+                    observer_explicit: true,
                     no_record,
                     quiet: true,
                     argv: vec!["/bin/sh".into(), "-c".into(), code.into()],
@@ -11205,10 +11209,12 @@ mod role_fallback_tests {
     #[test]
     fn unreadable_role_switches_fail_safe() {
         use std::os::unix::ffi::OsStringExt;
+        let observer = Observer::Ptrace;
         if let Some(name) = std::env::var_os("STOOP_BAD_SWITCH_CHILD") {
             let name = name.to_str().unwrap();
             let fixture = Fixture::new();
             let outcome = fixture.run(
+                observer,
                 false,
                 if name == "STOOP_DROP_ON_FAILURE" {
                     "exit 7"
@@ -11254,7 +11260,8 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         let before = f.bytes();
-        let outcome = f.run(false, "exit 7");
+        let observer = Observer::Ptrace;
+        let outcome = f.run(observer, false, "exit 7");
         assert_eq!(outcome.status, 7);
         assert_eq!(f.bytes(), before);
         assert_eq!(outcome.report.dropped, 0);
@@ -11274,7 +11281,8 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         std::fs::remove_dir_all(f.0.join("store")).unwrap();
-        let outcome = f.run(false, "exit 7");
+        let observer = Observer::Ptrace;
+        let outcome = f.run(observer, false, "exit 7");
         assert_eq!(outcome.status, 7);
         assert!(!f.0.join("store").exists(), "empty store was created");
         assert_eq!(outcome.report.dropped, 0);
@@ -11289,7 +11297,8 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         let before = f.bytes();
-        let outcome = f.run(true, "exit 7");
+        let observer = Observer::Ptrace;
+        let outcome = f.run(observer, true, "exit 7");
         assert_eq!(outcome.status, 7);
         assert_eq!(f.bytes(), before);
         assert_eq!(outcome.report.dropped, 0);
@@ -11306,7 +11315,8 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         let before = f.bytes();
-        let outcome = f.run(false, "exit 0");
+        let observer = Observer::Ptrace;
+        let outcome = f.run(observer, false, "exit 0");
         assert_eq!(outcome.status, 0);
         assert_eq!(f.bytes(), before);
         assert_eq!(outcome.report.dropped, 0);
@@ -11322,7 +11332,8 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         let before = f.bytes();
-        let outcome = f.run(true, "exit 0");
+        let observer = Observer::Ptrace;
+        let outcome = f.run(observer, true, "exit 0");
         assert_eq!(outcome.status, 0);
         assert_eq!(f.bytes(), before);
         assert_eq!(outcome.report.decision, Some(Decision::Ran));
