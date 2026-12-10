@@ -6449,6 +6449,7 @@ mod overlay_view_tests {
                     ],
                     literal: true,
                     no_metrics: true,
+                    no_learn_volatile: true,
                     ..Opts::default()
                 },
                 false,
@@ -6479,6 +6480,8 @@ mod overlay_view_tests {
             "{stderr}"
         );
         assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "x");
+        // Metrics and volatile learning are off, leaving only proof or overlay work to create the store.
+        // The default CLI path is covered by roles_e2e::unavailable_overlay_without_a_prior_proof_stores_no_proof.
         assert!(!root.join("store").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
