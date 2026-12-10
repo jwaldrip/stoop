@@ -44,7 +44,61 @@ fn host_pid(marker: &str) -> u32 {
     }
 }
 
-fn start_sleeping_run(m: &mut Mcp, id: i64, pidfile: &Path) -> u32 {
+#[derive(Clone, Copy)]
+struct HostTree {
+    shell: u32,
+    sleeper: u32,
+}
+
+fn host_tree(marker: &str) -> HostTree {
+    let shell = host_pid(marker);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
+            .output()
+            .expect("ps runs");
+        assert!(output.status.success());
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            let Some(pid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(parent) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(command) = fields.next() else {
+                continue;
+            };
+            if parent == shell && command.rsplit('/').next() == Some("sleep") {
+                return HostTree {
+                    shell,
+                    sleeper: pid,
+                };
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sleep child of {shell} did not start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_tree_gone(tree: HostTree, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if process_gone(tree.shell) && process_gone(tree.sleeper) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn start_sleeping_run(m: &mut Mcp, id: i64, pidfile: &Path) -> HostTree {
     let marker = format!(
         "stoop-mcp-{}-{id}-{}",
         std::process::id(),
@@ -69,7 +123,7 @@ fn start_sleeping_run(m: &mut Mcp, id: i64, pidfile: &Path) -> u32 {
         )),
     }));
     wait_for_file(pidfile, Duration::from_secs(20)).expect("the command started");
-    host_pid(&marker)
+    host_tree(&marker)
 }
 
 #[test]
@@ -87,7 +141,7 @@ fn stdin_ending_mid_call_cancels_it_and_leaves_nothing_running() {
         started.elapsed()
     );
     assert!(
-        wait_gone(pid, Duration::from_secs(5)),
+        wait_tree_gone(pid, Duration::from_secs(5)),
         "the command outlived the server"
     );
     let answered = assert_protocol_only(&lines)
@@ -110,7 +164,7 @@ fn sigterm_stops_the_command_and_exits() {
         "the server exits with the signal status"
     );
     assert!(
-        wait_gone(pid, Duration::from_secs(5)),
+        wait_tree_gone(pid, Duration::from_secs(5)),
         "SIGTERM left the command running"
     );
 }
@@ -125,7 +179,7 @@ fn sighup_stops_the_command_and_exits() {
     let (code, _) = m.finish();
     assert_eq!(code, Some(128 + libc::SIGHUP));
     assert!(
-        wait_gone(pid, Duration::from_secs(5)),
+        wait_tree_gone(pid, Duration::from_secs(5)),
         "SIGHUP left the command running"
     );
 }
@@ -141,7 +195,7 @@ fn sigkill_of_the_server_still_stops_the_command() {
     let (code, _) = m.finish();
     assert_eq!(code, None, "the server was killed by a signal");
     assert!(
-        wait_gone(pid, Duration::from_secs(10)),
+        wait_tree_gone(pid, Duration::from_secs(10)),
         "SIGKILL of the server left the command running"
     );
 }
@@ -167,13 +221,13 @@ fn cancelling_a_run_kills_the_commands_whole_process_group() {
         )),
     }));
     wait_for_file(&childfile, Duration::from_secs(20)).expect("the background process started");
-    let child = host_pid(&marker);
+    let child = host_tree(&marker);
     m.notify(
         "notifications/cancelled",
         json!({"requestId": 1, "reason": "test"}),
     );
     assert!(
-        wait_gone(child, Duration::from_secs(5)),
+        wait_tree_gone(child, Duration::from_secs(5)),
         "the background process survived the cancellation"
     );
     let (code, _) = m.finish();
@@ -208,7 +262,7 @@ fn a_queued_request_cancelled_before_its_turn_is_never_answered() {
         !messages.iter().any(|message| message["id"] == json!(2)),
         "the cancelled queued request was answered: {lines:?}"
     );
-    assert!(wait_gone(pid, Duration::from_secs(5)));
+    assert!(wait_tree_gone(pid, Duration::from_secs(5)));
 }
 
 #[test]
@@ -225,7 +279,7 @@ fn stdin_closing_mid_call_answers_nothing_queued() {
     let (code, lines) = m.finish();
     assert_eq!(code, Some(0), "stdin ended: the server exits 0");
     assert!(
-        wait_gone(pid, Duration::from_secs(5)),
+        wait_tree_gone(pid, Duration::from_secs(5)),
         "the command outlived the server"
     );
     let messages = assert_protocol_only(&lines);
