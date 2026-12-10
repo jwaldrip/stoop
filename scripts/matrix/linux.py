@@ -209,6 +209,7 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                         roots = roots_for(root, run_env)
                         record = {"tracer": tracer, "tier": actual_tier, "contract": provenance.get("contract"),
                                   "input_count": root_count(proof, root, roots),
+                                  "unplannable": proof.get("unplannable", []),
                                   "proof": str(path.relative_to(evidence)), "duration_ms": proof.get("duration_ms")}
                         mode_data["records"].append(record)
                         if not run["skipped"]:
@@ -225,7 +226,7 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                     continue
                 original, original_path, _ = trace_proof
                 try:
-                    violations = dominance.compare(original, proof, roots, root)
+                    violations = dominance.compare(original, proof, roots, root, case=workload)
                     results["checks"]["dominance"].append({
                         "name": f"{workload} / {label} / {repeat}", "violations": violations,
                         "trace_proof": str(original_path.relative_to(evidence)),

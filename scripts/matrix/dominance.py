@@ -10,6 +10,13 @@ import sys
 
 OVERLAY_TRACERS = {"overlay-nfs", "overlay-fuse", "overlay-smb"}
 
+# Each allowance is (case, ptrace reason, explanation of overlay replayability).
+UNPLANNABLE_ALLOWLIST = ()
+EXPECTED_UNPLANNABLE_FIX = {
+    "dir-rename": "https://github.com/jwaldrip/stoop/pull/309",
+    "rmdir-nonempty": "https://github.com/jwaldrip/stoop/pull/309",
+}
+
 
 def read_proof(path):
     """Read exactly one proof from a fresh stoop store collection."""
@@ -87,8 +94,30 @@ def _absent_ancestor(path, inputs, roots):
     return False
 
 
-def compare(trace, overlay, roots, checkout, trace_checkout=None):
-    """Return all D1, D2 and D3 violations inside the overlay's roots.
+def unplannable_parity(trace, overlay, case):
+    trace_reasons = trace.get("unplannable", [])
+    overlay_reasons = overlay.get("unplannable", [])
+    if (not isinstance(trace_reasons, list) or not isinstance(overlay_reasons, list)
+            or any(not isinstance(reason, str) for reason in trace_reasons + overlay_reasons)):
+        raise ValueError("proof unplannable reasons must be a list of strings")
+    allowed = set()
+    for entry_case, reason, explanation in UNPLANNABLE_ALLOWLIST:
+        if not all(isinstance(value, str) and value.strip() for value in (entry_case, reason, explanation)):
+            raise ValueError("unplannable allowance needs a case, reason and replayability explanation")
+        if case == entry_case:
+            allowed.add(reason)
+    missing = [reason for reason in trace_reasons if reason not in allowed]
+    if not missing or overlay_reasons:
+        return []
+    violation = {"kind": "unplannable-parity", "case": case, "tracer_unplannable": trace_reasons,
+                 "overlay_unplannable": overlay_reasons, "unexplained_reasons": missing}
+    if case in EXPECTED_UNPLANNABLE_FIX:
+        violation["expected_failure"] = {"fix_pr": EXPECTED_UNPLANNABLE_FIX[case]}
+    return [violation]
+
+
+def compare(trace, overlay, roots, checkout, trace_checkout=None, *, case=None):
+    """Return input dominance and unplannable-parity violations.
 
     Relative proof paths are rooted at the checkout, as in stoop's proof store.
     When fixture trees were recorded at different paths, trace_checkout identifies
@@ -114,7 +143,7 @@ def compare(trace, overlay, roots, checkout, trace_checkout=None):
     priors = _entries(overlay, "priors", checkout)
     outputs = _entries(overlay, "outputs", checkout)
     excluded = [Path("/proc"), Path("/sys"), Path("/dev")]
-    violations = []
+    violations = unplannable_parity(trace, overlay, case)
     for path, identities in sorted(trace_inputs.items(), key=lambda item: str(item[0])):
         if not any(_under(path, root) for root in roots):
             continue
@@ -157,10 +186,11 @@ def main(argv=None):
     parser.add_argument("--checkout", required=True, help="overlay checkout root")
     parser.add_argument("--trace-checkout", help="tracer checkout root, if different")
     parser.add_argument("--root", action="append", required=True, help="overlay root; repeat for each root")
+    parser.add_argument("--case", help="case name for explained unplannable allowances")
     args = parser.parse_args(argv)
     try:
         violations = compare(read_proof(args.trace), read_proof(args.overlay), args.root,
-                             args.checkout, args.trace_checkout)
+                             args.checkout, args.trace_checkout, case=args.case)
     except (OSError, ValueError, TypeError) as error:
         print(f"dominance: {error}", file=sys.stderr)
         return 2

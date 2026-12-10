@@ -143,6 +143,7 @@ def collect(runner, steps):
                 count_inputs = linux.root_count(proof, root, linux.roots_for(root, os.environ))
                 item["records"].append({"tracer": tracer, "tier": label if mode == "overlay" else None,
                                         "contract": provenance.get("contract"), "input_count": count_inputs,
+                                        "unplannable": proof.get("unplannable", []),
                                         "duration_ms": proof.get("duration_ms"),
                                         "proof": str(path.relative_to(evidence))})
             except (OSError, ValueError, TypeError) as error:
