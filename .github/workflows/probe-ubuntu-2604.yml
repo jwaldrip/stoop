@@ -21,7 +21,9 @@ concurrency:
 # stoop: exempt -- the workflow measures the observer itself on a new runner image
 jobs:
   # What a user gets: nothing installed with apt, no sysctl changed.
+  # Disabled after Run 2 (48621521791, ca197a84) so the cause probe runs 3 jobs only.
   stock:
+    if: github.event_name == 'workflow_dispatch'
     name: stock image (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -132,8 +134,41 @@ jobs:
             done
           }
 
+          boot() {
+            section "identity"
+            echo "ImageOS=${ImageOS:-} ImageVersion=${ImageVersion:-} RUNNER_OS=${RUNNER_OS:-} RUNNER_ARCH=${RUNNER_ARCH:-}"
+            echo "GITHUB_REF=${GITHUB_REF:-} GITHUB_SHA=${GITHUB_SHA:-}"
+            echo "checked out $(git rev-parse HEAD)"
+            section "os and kernel"
+            cat /etc/os-release
+            uname -rm
+            section "busybox binary vs dpkg"
+            ls -la /usr/bin/busybox /bin/busybox 2>&1
+            dpkg -S /usr/bin/busybox /bin/busybox 2>&1 || true
+            section "cloud-init and boot timing"
+            cloud-init status --long 2>&1 || true
+            systemd-analyze time 2>&1 || true
+            systemctl show -p ActiveEnterTimestamp,InactiveExitTimestamp \
+              cloud-init-local.service cloud-init.service cloud-config.service cloud-final.service \
+              runner-provisioner.service hosted-compute-agent.service 2>&1 || true
+            sudo -n journalctl -u cloud-init-local -u cloud-init -u cloud-config --no-pager 2>&1 \
+              | grep -i -E 'apt|source|mirror|finish|done|resolute|noble' | head -n 50
+            section "apt sources timestamps and non-comment contents"
+            stat -c '%y %n' /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt-mirrors.txt 2>&1
+            for file in /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/apt-mirrors.txt; do
+              [ -f "$file" ] || continue
+              printf -- '--- %s\n' "$file"
+              grep -vE '^\s*(#|$)' "$file" || echo '(no non-comment lines)'
+            done
+            section "apt lists on disk"
+            ls -la --time-style=full-iso /var/lib/apt/lists 2>&1 | sed -n '1,60p'
+            section "apt-cache policy zsh"
+            apt-cache policy zsh 2>&1
+          }
+
           case "${1:-environment}" in
             environment) environment ;;
+            boot) boot ;;
             leftovers) leftovers ;;
             kernel) leftovers; kernel ;;
             *) echo "unknown mode: $1" >&2 ;;
@@ -224,7 +259,9 @@ jobs:
 
   # One job per runner and tier. The order follows overlay-cli.yml, job cli:
   # install, allow user namespaces for the rootless tier, build, doctor, proof.
+  # Disabled after Run 2 (48621521791, ca197a84) so the cause probe runs 3 jobs only.
   tier:
+    if: github.event_name == 'workflow_dispatch'
     name: tier (${{ matrix.runner }}, ${{ matrix.tier }})
     strategy:
       fail-fast: false
@@ -314,6 +351,287 @@ jobs:
         if: ${{ !cancelled() }}
         run: bash "$RUNNER_TEMP/probe-report.sh" leftovers
       - *unforced
+      - name: Print mounts and kernel messages at the end
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" kernel
+
+  # Settles why fuse-host fails on 26.04 and captures boot-time apt provenance.
+  cause:
+    name: fuse-host and apt cause (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      STOOP_OVERLAY_TIERS: fuse-host
+    steps:
+      - uses: actions/checkout@v4
+      - *write_report
+      - name: Print boot and apt sources before any install
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" boot
+      # Copied from overlay-cli.yml, job cli.
+      - name: Install overlay dependencies (as overlay-cli.yml cli does)
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      - name: Install strace for fuse-host trace
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y strace
+      - *toolchain
+      # Copied from overlay-cli.yml, job cli.
+      - name: Build stoop
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --bin stoop
+      - name: Inspect live fuse-host mount, helper UIDs, and kill permission
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          stoop="$GITHUB_WORKSPACE/target/debug/stoop"
+          scratch="$(mktemp -d "$RUNNER_TEMP/live-fuse.XXXXXX")"
+          mkdir "$scratch/checkout"
+          printf 'hello\n' > "$scratch/checkout/in"
+          sleep 2
+          dmesg_before="$(sudo -n dmesg | wc -l)"
+          echo "=== baseline doctor (fuse-host)"
+          "$stoop" doctor
+          echo "baseline doctor exit=$?"
+          cat > "$scratch/sig0.c" <<'SIG0_C'
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/syscall.h>
+          #include <unistd.h>
+          int main(int argc, char **argv) {
+              if (argc < 2) return 2;
+              pid_t pid = (pid_t)atoi(argv[1]);
+              errno = 0;
+              int kr = kill(pid, 0);
+              int ke = errno;
+              errno = 0;
+              int pfd = (int)syscall(SYS_pidfd_open, pid, 0);
+              int pe = errno;
+              int sr = -1, se = 0;
+              if (pfd >= 0) {
+                  errno = 0;
+                  sr = (int)syscall(SYS_pidfd_send_signal, pfd, 0, NULL, 0);
+                  se = errno;
+                  close(pfd);
+              }
+              printf("pid=%d kill0=(%d errno=%d %s) pidfd_open=(%d errno=%d %s) pidfd_send0=(%d errno=%d %s)\n",
+                  (int)pid, kr, ke, strerror(ke), pfd, pe, strerror(pe), sr, se, strerror(se));
+              return 0;
+          }
+          SIG0_C
+          cc "$scratch/sig0.c" -o "$scratch/sig0"
+          (cd "$scratch/checkout" && exec env -u STOOP_OVERLAY_TIERS STOOP_OVERLAY_TIERS=fuse-host \
+            STOOP_DEBUG=1 STOOP_REPORT=off STOOP_STORE="$scratch/store" \
+            "$stoop" run --root "$scratch/checkout" --observer overlay --key live -- \
+            /bin/sh -c 'cat in >/dev/null; sleep 6') > "$scratch/live.out" 2>&1 &
+          spid=$!
+          mounted=0
+          for _ in $(seq 1 100); do
+            if grep -qF "$scratch/checkout" /proc/self/mountinfo; then
+              mounted=1
+              break
+            fi
+            kill -0 "$spid" 2>/dev/null || break
+            sleep 0.1
+          done
+          echo "=== mountinfo (mounted=$mounted)"
+          grep -F "$scratch/checkout" /proc/self/mountinfo || echo none
+          echo "=== live process table (root view)"
+          sudo -n python3 - "$spid" "$scratch/pids.txt" <<'PYPROC'
+          import os, re, sys
+          spid = int(sys.argv[1]); out_path = sys.argv[2]
+          procs = {}
+          for d in os.listdir('/proc'):
+              if not d.isdigit(): continue
+              pid = int(d)
+              try:
+                  st = open(f'/proc/{pid}/status').read()
+                  ppid = int(re.search(r'^PPid:\s+(\d+)', st, re.M).group(1))
+                  name = re.search(r'^Name:\s+(.+)', st, re.M).group(1)
+                  uid = re.search(r'^Uid:\s+(.+)', st, re.M).group(1)
+                  gid = re.search(r'^Gid:\s+(.+)', st, re.M).group(1)
+                  cap = re.search(r'^CapEff:\s+(.+)', st, re.M).group(1)
+                  nnp = (re.search(r'^NoNewPrivs:\s+(.+)', st, re.M) or [None, '?'])[1]
+                  try: exe = os.readlink(f'/proc/{pid}/exe')
+                  except OSError as e: exe = f'<{e}>'
+                  try: attr = open(f'/proc/{pid}/attr/current').read().strip()
+                  except OSError as e: attr = f'<{e}>'
+                  try: cmd = open(f'/proc/{pid}/cmdline','rb').read().replace(b'\x00',b' ').decode('utf-8','replace').strip()
+                  except OSError as e: cmd = f'<{e}>'
+                  procs[pid] = dict(pid=pid, ppid=ppid, name=name, uid=uid, gid=gid, cap=cap, nnp=nnp, exe=exe, attr=attr, cmd=cmd)
+              except OSError:
+                  pass
+          tree = {spid}
+          while True:
+              n = len(tree)
+              for p in procs.values():
+                  if p['ppid'] in tree: tree.add(p['pid'])
+              if len(tree) == n: break
+          hits = set(tree)
+          for p in procs.values():
+              if 'fusermount' in p['exe'] or '__fuse_guard' in p['cmd'] or 'stoop' in p['cmd']:
+                  hits.add(p['pid'])
+          targets = []
+          for pid in sorted(hits):
+              if pid not in procs: continue
+              p = procs[pid]
+              print(f"pid={p['pid']} ppid={p['ppid']} name={p['name']!r} exe={p['exe']!r} Uid=({p['uid']}) Gid=({p['gid']}) CapEff={p['cap']} NNP={p['nnp']} attr={p['attr']!r} cmd={p['cmd']!r}")
+              if 'fusermount' in p['exe'] or '__fuse_guard' in p['cmd']:
+                  targets.append(str(pid))
+          open(out_path, 'w').write('\n'.join(targets) + ('\n' if targets else ''))
+          PYPROC
+          echo "=== unprivileged runner signal check (kill 0 and pidfd_send_signal 0)"
+          if [ -s "$scratch/pids.txt" ]; then
+            while read -r tpid; do
+              "$scratch/sig0" "$tpid"
+            done < "$scratch/pids.txt"
+          else
+            echo "no target pids captured"
+          fi
+          wait "$spid"
+          echo "=== live stoop exit=$?"
+          cat "$scratch/live.out"
+          echo "=== dmesg delta"
+          sudo -n dmesg | tail -n +"$((dmesg_before + 1))" | grep -i -E 'apparmor|fuse' || echo none
+          bash "$RUNNER_TEMP/probe-report.sh" leftovers
+          exit 0
+      - name: Trace fuse-host with strace
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          stoop="$GITHUB_WORKSPACE/target/debug/stoop"
+          scratch="$(mktemp -d "$RUNNER_TEMP/strace.XXXXXX")"
+          mkdir "$scratch/checkout"
+          printf 'hello\n' > "$scratch/checkout/in"
+          sleep 2
+          dmesg_before="$(sudo -n dmesg | wc -l)"
+          sudo -n strace -f -u runner \
+            -e trace=kill,tkill,tgkill,pidfd_open,pidfd_send_signal,setuid,setreuid,setresuid,setgid,setregid,setresgid,mount,umount2,execve,write \
+            -o "$scratch/strace.log" \
+            env "HOME=$HOME" "PATH=$PATH" STOOP_OVERLAY_TIERS=fuse-host STOOP_DEBUG=1 STOOP_REPORT=off STOOP_STORE="$scratch/store" \
+            "$stoop" run --root "$scratch/checkout" --observer overlay --key strace -- /bin/cat in 2>&1 \
+            | tee "$scratch/strace-stoop.out"
+          echo "=== straced stoop exit=${PIPESTATUS[0]}"
+          echo "=== strace log lines: $(sudo -n wc -l "$scratch/strace.log")"
+          sudo -n grep -E 'EPERM|EACCES|Operation not permitted|fusermount|__fuse_guard|kill\(|pidfd_|set.*uid\(|umount|mount\(|execve|write\(2,' "$scratch/strace.log" | tail -n 140
+          sudo -n dmesg | tail -n +"$((dmesg_before + 1))" | grep -i -E 'apparmor|fuse' || echo none
+          bash "$RUNNER_TEMP/probe-report.sh" leftovers
+          exit 0
+      - name: Test AppArmor fusermount3 profile variants
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          set +e
+          set -uo pipefail
+          stoop="$GITHUB_WORKSPACE/target/debug/stoop"
+          if [ ! -f /etc/apparmor.d/fusermount3 ]; then
+            echo "no /etc/apparmor.d/fusermount3 on this image; skipping AppArmor edits"
+            "$stoop" doctor
+            echo "doctor exit=$?"
+            exit 0
+          fi
+          echo "=== existing /etc/apparmor.d/local/fusermount3"
+          if [ -f /etc/apparmor.d/local/fusermount3 ]; then
+            cp -a /etc/apparmor.d/local/fusermount3 "$RUNNER_TEMP/orig-local-fusermount3"
+            cat /etc/apparmor.d/local/fusermount3
+          else
+            echo absent
+          fi
+          echo "=== apparmor_parser cache flags"
+          sudo -n apparmor_parser --help 2>&1 | grep -i -E 'cache|replace|remove' || true
+          parser_args=(-r)
+          if sudo -n apparmor_parser --help 2>&1 | grep -q -- '--skip-read-cache'; then
+            parser_args=(-r --skip-read-cache)
+          fi
+          scratch="$(mktemp -d "$RUNNER_TEMP/aa-variants.XXXXXX")"
+          run_variant() {
+            local label="$1" body="$2"
+            printf '\n=== VARIANT %s\n' "$label"
+            local dmesg_before
+            dmesg_before="$(sudo -n dmesg | wc -l)"
+            if [ "$label" = v6_unloaded ]; then
+              sudo -n rm -f /etc/apparmor.d/local/fusermount3
+              sudo -n apparmor_parser -R /etc/apparmor.d/fusermount3 2>&1
+              echo "unload rc=$?"
+              sudo -n aa-status 2>&1 | grep -F fusermount3 || echo "aa-status: fusermount3 not loaded"
+            else
+              printf '%s\n' "$body" | sudo -n tee /etc/apparmor.d/local/fusermount3 >/dev/null
+              sudo -n apparmor_parser "${parser_args[@]}" /etc/apparmor.d/fusermount3 2>&1
+              local prc=$?
+              echo "reload rc=$prc (args: ${parser_args[*]})"
+              sudo -n apparmor_parser -p /etc/apparmor.d/fusermount3 2>&1 | tail -n 12
+              if [ "$prc" -ne 0 ]; then
+                return 0
+              fi
+            fi
+            "$stoop" doctor
+            echo "doctor exit=$?"
+            mkdir -p "$scratch/$label/checkout"
+            printf 'variant\n' > "$scratch/$label/checkout/in"
+            sleep 2
+            (cd "$scratch/$label/checkout" && STOOP_DEBUG=1 STOOP_REPORT=off STOOP_STORE="$scratch/$label/store" \
+              "$stoop" run --root "$scratch/$label/checkout" --observer overlay --key "$label" -- /bin/cat in) > "$scratch/$label.out" 2>&1
+            echo "run exit=$?"
+            cat "$scratch/$label.out"
+            echo "--- dmesg delta"
+            sudo -n dmesg | tail -n +"$((dmesg_before + 1))" | grep -i -E 'apparmor|fuse' || echo none
+          }
+          run_variant v1_setuid 'capability setuid,'
+          run_variant v2_dac_override 'capability dac_override,'
+          run_variant v3_mount_rprivate 'mount options=(rw, rprivate) -> /,'
+          run_variant v4_caps_only $'capability setuid,\ncapability dac_override,'
+          run_variant v5_caps_and_mount $'capability setuid,\ncapability dac_override,\nmount -> /,'
+          run_variant v6_unloaded ''
+          bash "$RUNNER_TEMP/probe-report.sh" leftovers
+          exit 0
+      # Copied from overlay-cli.yml, job cli. Runs with fusermount3 profile unloaded on 26.04.
+      - name: Check overlay doctor
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PWD/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor.log"
+          grep -Fx "stoop: overlay $STOOP_OVERLAY_TIERS: available (probe content recorded)" "$RUNNER_TEMP/doctor.log"
+      # Copied from overlay-cli.yml, job cli.
+      - name: Run the CLI proof on the selected tier
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
+      # Copied from overlay-linux.yml, job conformance.
+      - name: Compare the selected overlay with native filesystem behavior
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          STOOP_OVERLAY_TIERS: fuse-host
+          STOOP_CONFORMANCE_BIN: ${{ github.workspace }}/target/debug/stoop
+        run: cargo test --locked --bin stoop overlay::nfs::tests::linux_mount_conformance -- --ignored --exact --nocapture
+      - name: Restore AppArmor fusermount3 profile if present
+        if: ${{ always() }}
+        run: |
+          if [ -f /etc/apparmor.d/fusermount3 ]; then
+            if [ -f "$RUNNER_TEMP/orig-local-fusermount3" ]; then
+              sudo -n cp -a "$RUNNER_TEMP/orig-local-fusermount3" /etc/apparmor.d/local/fusermount3
+            else
+              sudo -n rm -f /etc/apparmor.d/local/fusermount3
+            fi
+            sudo -n apparmor_parser -r /etc/apparmor.d/fusermount3
+          fi
       - name: Print mounts and kernel messages at the end
         if: ${{ !cancelled() }}
         run: bash "$RUNNER_TEMP/probe-report.sh" kernel
