@@ -47,9 +47,17 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+fn unsupported_windows() -> bool {
+    let supported = support::windows_overlay_supported();
+    if std::env::var_os("STOOP_REQUIRE_UNSUPPORTED_WINDOWS").is_some() {
+        assert!(!supported, "this job requires an unsupported Windows build");
+    }
+    !supported
+}
+
 #[test]
 fn the_exit_code_comes_through_and_the_run_says_it_was_not_traced() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     let w = Work::new("exit");
@@ -70,7 +78,7 @@ fn the_exit_code_comes_through_and_the_run_says_it_was_not_traced() {
 
 #[test]
 fn unavailable_observer_preserves_prior_proof_on_success_and_failure() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     let w = Work::new("prior-proof");
@@ -94,7 +102,7 @@ fn unavailable_observer_preserves_prior_proof_on_success_and_failure() {
 
 #[test]
 fn an_ntstatus_exit_code_is_the_code_stoop_exits_with() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     let w = Work::new("ntstatus");
@@ -119,7 +127,7 @@ fn an_ntstatus_exit_code_is_the_code_stoop_exits_with() {
 
 #[test]
 fn a_run_that_passes_is_run_again_because_nothing_was_recorded() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     let w = Work::new("again");
@@ -135,7 +143,7 @@ fn a_run_that_passes_is_run_again_because_nothing_was_recorded() {
 
 #[test]
 fn explain_exits_1_and_says_the_command_is_not_traced() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     let w = Work::new("explain");
@@ -147,7 +155,7 @@ fn explain_exits_1_and_says_the_command_is_not_traced() {
 
 #[test]
 fn the_working_directory_environment_and_output_pass_through() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     let w = Work::new("stdio");
@@ -176,7 +184,7 @@ fn the_working_directory_environment_and_output_pass_through() {
 
 #[test]
 fn a_missing_command_exits_127() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     let w = Work::new("missing");
@@ -186,7 +194,7 @@ fn a_missing_command_exits_127() {
 
 #[test]
 fn stoop_sh_runs_the_script_under_bash_and_returns_its_status() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     // `bash` on a Windows runner's PATH can be the WSL launcher, which does not run scripts.
@@ -221,7 +229,7 @@ fn stoop_sh_runs_the_script_under_bash_and_returns_its_status() {
 
 #[test]
 fn publishing_shell_runs_without_publishing_job_records() {
-    if support::windows_overlay_supported() {
+    if !unsupported_windows() {
         return;
     }
     let git_bin = std::path::Path::new(r"C:\Program Files\Git\bin");

@@ -888,12 +888,12 @@ fn block_job_locked(state: &journal::JobState, reason: &str) -> Result<(), Strin
     state.block_locked(reason.as_bytes())
 }
 
-fn run_and_record(o: Opts, observe_runners: bool, started: std::time::Instant) -> i32 {
+fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = run::root_for(&o, &cwd);
     let store = run::store_for(&o, &cwd, &root);
     let argv = o.argv.clone();
-    let outcome = if observe_runners {
+    let outcome = if enable_hooks {
         run::run_observed(o)
     } else {
         run::run_outcome(o, false)

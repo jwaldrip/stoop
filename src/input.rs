@@ -12,7 +12,6 @@
 use crate::pathutil::from_key;
 use crate::trace::identity::{self, Post};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 #[cfg(unix)]
@@ -138,8 +137,6 @@ pub fn identify_post(
     oids: bool,
     need_names: bool,
 ) -> (Option<(String, Option<String>)>, Post) {
-    #[cfg(test)]
-    count_identity_read(path);
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) => {
@@ -766,17 +763,6 @@ pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
     )
 }
 
-#[cfg(test)]
-pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) -> Vec<Mismatch> {
-    verify_seen_with(
-        root,
-        inputs,
-        all,
-        seen,
-        &crate::ignore::Ignore::new(&[], None, &[]),
-    )
-}
-
 /// Compare recorded inputs with the tree as it is now.
 /// With `all == false` the scan stops at the first difference.
 pub fn verify_with(
@@ -839,153 +825,6 @@ fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
     })
 }
 
-/// Identities read while checking proofs that missed, keyed by the recorded path and listing mode.
-#[derive(Default)]
-#[cfg_attr(test, derive(Clone))]
-pub struct Seen {
-    entries: HashMap<String, [Option<Option<String>>; 2]>,
-}
-
-impl Seen {
-    pub fn get(&self, path: &str, listed: bool) -> Option<Option<&str>> {
-        self.entries
-            .get(path)
-            .and_then(|slots| slots[usize::from(listed)].as_ref().map(|id| id.as_deref()))
-    }
-
-    pub fn insert(&mut self, path: &str, listed: bool, id: Option<String>) {
-        self.entries.entry(path.to_owned()).or_default()[usize::from(listed)] = Some(id);
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.entries
-            .values()
-            .map(|slots| slots.iter().flatten().count())
-            .sum()
-    }
-}
-
-/// Reuse identities from earlier misses, recording only reads made by this miss.
-pub fn verify_seen_with(
-    root: &Path,
-    inputs: &[Input],
-    all: bool,
-    seen: &mut Seen,
-    ignore: &crate::ignore::Ignore,
-) -> Vec<Mismatch> {
-    if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
-        return vec![mismatch];
-    }
-    let names = std::sync::OnceLock::new();
-    let stop = AtomicBool::new(false);
-    let known = &*seen;
-    let results = par_map(inputs, |inp| {
-        if !all && stop.load(Ordering::Relaxed) {
-            return None;
-        }
-        if inp.id == SOCKET_ROOT {
-            return Some((None, None));
-        }
-        if inp.id == SOCKET_ABSENT {
-            let diff = socket_mismatch(inp);
-            if diff.is_some() {
-                stop.store(true, Ordering::Relaxed);
-            }
-            return Some((diff, None));
-        }
-        let listed = inp.id.starts_with("dl:");
-        let mut read = None;
-        let raw = match known.get(&inp.path, listed) {
-            Some(now) => now.map(str::to_owned),
-            None => {
-                let inside = !inp.path.starts_with('/');
-                let path = from_key(root, &inp.path);
-                let id = if listed {
-                    listed_id_now(root, &path, inside, ignore, &names)
-                } else {
-                    identify(&path, inside, false)
-                };
-                read = Some(id.clone());
-                id
-            }
-        };
-        // The cache holds raw identities. An absent input is judged against git here, uncached.
-        let now = if !listed && inp.id == "a" {
-            absent_adjust(root, &inp.path, raw, &names)
-        } else {
-            raw
-        };
-        let diff = mismatch(inp, now.as_deref());
-        if diff.is_some() {
-            stop.store(true, Ordering::Relaxed);
-        }
-        Some((diff, read))
-    });
-    let missed = results
-        .iter()
-        .any(|result| result.as_ref().is_some_and(|(diff, _)| diff.is_some()));
-    let mut diffs = Vec::new();
-    for (inp, result) in inputs.iter().zip(results) {
-        if let Some((diff, read)) = result {
-            if missed {
-                if let Some(id) = read {
-                    seen.insert(&inp.path, inp.id.starts_with("dl:"), id);
-                }
-            }
-            diffs.extend(diff);
-        }
-    }
-    diffs
-}
-
-#[cfg(test)]
-static READ_COUNTER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[cfg(test)]
-static READ_COUNTER_ROOT: std::sync::Mutex<Option<std::path::PathBuf>> =
-    std::sync::Mutex::new(None);
-#[cfg(test)]
-static READ_COUNTER: AtomicUsize = AtomicUsize::new(0);
-
-#[cfg(test)]
-pub(crate) struct ReadCounter {
-    _guard: std::sync::MutexGuard<'static, ()>,
-}
-
-#[cfg(test)]
-impl ReadCounter {
-    pub(crate) fn count(&self) -> usize {
-        READ_COUNTER.load(Ordering::Relaxed)
-    }
-}
-
-#[cfg(test)]
-impl Drop for ReadCounter {
-    fn drop(&mut self) {
-        *READ_COUNTER_ROOT.lock().unwrap() = None;
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn count_reads_under(root: &Path) -> ReadCounter {
-    let guard = READ_COUNTER_LOCK.lock().unwrap();
-    READ_COUNTER.store(0, Ordering::Relaxed);
-    *READ_COUNTER_ROOT.lock().unwrap() = Some(root.to_path_buf());
-    ReadCounter { _guard: guard }
-}
-
-#[cfg(test)]
-fn count_identity_read(path: &Path) {
-    if READ_COUNTER_ROOT
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|root| path.starts_with(root))
-    {
-        READ_COUNTER.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,10 +860,6 @@ mod tests {
         }
     }
 
-    fn seen_diffs(diffs: Vec<Mismatch>) -> Vec<(String, &'static str)> {
-        diffs.into_iter().map(|m| (m.path, m.why)).collect()
-    }
-
     #[cfg(unix)]
     #[test]
     fn socket_absence_requires_a_clean_route_and_enoent() {
@@ -1034,16 +869,14 @@ mod tests {
         let fact = seen_input(socket.to_str().unwrap(), SOCKET_ABSENT);
         let root = seen_input(d.to_str().unwrap(), SOCKET_ROOT);
         let inputs = [fact, root];
-        let mut seen = Seen::default();
         assert!(verify(&d, &inputs, true).is_empty());
-        assert!(verify_seen(&d, &inputs, true, &mut seen).is_empty());
         assert_eq!(
             verify(&d, &inputs[..1], true)[0].why,
             "socket proof belongs to another checkout"
         );
         let other = tmp("socket-other-checkout");
         assert_eq!(
-            verify_seen(&other, &inputs, true, &mut seen)[0].why,
+            verify(&other, &inputs, true)[0].why,
             "socket proof belongs to another checkout"
         );
         fs::remove_dir_all(other).unwrap();
@@ -1082,7 +915,10 @@ mod tests {
         assert_eq!(socket_mismatch(&parent_link).unwrap().why, "route changed");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         assert_eq!(
-            seen_diffs(verify_seen(&d, &inputs, true, &mut seen)),
+            verify(&d, &inputs, true)
+                .into_iter()
+                .map(|m| (m.path, m.why))
+                .collect::<Vec<_>>(),
             vec![(socket.to_str().unwrap().to_owned(), "appeared")]
         );
         drop(listener);
@@ -1102,196 +938,6 @@ mod tests {
                 .why,
             "unreadable"
         );
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn verify_seen_reads_each_key_once_across_proofs() {
-        let d = tmp("seen-reads-once");
-        fs::write(d.join("a"), b"a").unwrap();
-        fs::write(d.join("b"), b"b").unwrap();
-        let a = seen_input("a", identify(&d.join("a"), true, false).unwrap());
-        let b = seen_input("b", identify(&d.join("b"), true, false).unwrap());
-        let missing1 = seen_input("missing1", "f:old");
-        let missing2 = seen_input("missing2", "f:old");
-        let reads = count_reads_under(&d);
-        let mut seen = Seen::default();
-        assert_eq!(
-            seen_diffs(verify_seen(
-                &d,
-                &[a.clone(), b.clone(), missing1.clone()],
-                false,
-                &mut seen,
-            )),
-            vec![("missing1".into(), "removed")]
-        );
-        assert_eq!(reads.count(), 3);
-        assert_eq!(
-            seen_diffs(verify_seen(
-                &d,
-                &[a.clone(), b.clone(), missing2],
-                false,
-                &mut seen,
-            )),
-            vec![("missing2".into(), "removed")]
-        );
-        assert_eq!(reads.count(), 4);
-        assert_eq!(
-            seen_diffs(verify_seen(&d, &[a, b, missing1], false, &mut seen)),
-            vec![("missing1".into(), "removed")]
-        );
-        assert_eq!(reads.count(), 4);
-        assert_eq!(seen.len(), 4);
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn verify_seen_matches_verify() {
-        fn draw(state: &mut u64) -> usize {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state as usize
-        }
-        let d = tmp("seen-random");
-        fs::create_dir(d.join("dir")).unwrap();
-        fs::create_dir(d.join("alias")).unwrap();
-        fs::write(d.join("file"), b"content").unwrap();
-        fs::write(d.join("dir/child"), b"child").unwrap();
-        let outside = crate::pathutil::to_key(&d.join("other-root"), &d.join("outside-missing"));
-        let file = identify(&d.join("file"), true, false).unwrap();
-        let listing = identify(&d.join("dir"), true, true).unwrap();
-        let paths = [
-            "file",
-            "dir",
-            "dir/child",
-            "missing",
-            "alias/../file",
-            outside.as_str(),
-        ];
-        let ids = [
-            "a",
-            "d",
-            "f:old",
-            "x:old",
-            "dl:old",
-            "u",
-            file.as_str(),
-            listing.as_str(),
-        ];
-        for all in [false, true] {
-            let mut state = 0xa329_f238_1c0d_cab1u64;
-            let mut seen = Seen::default();
-            for round in 0..160 {
-                let count = 1 + draw(&mut state) % 20;
-                let inputs: Vec<_> = (0..count)
-                    .map(|_| {
-                        let path = paths[draw(&mut state) % paths.len()];
-                        let id = ids[draw(&mut state) % ids.len()];
-                        seen_input(path, id)
-                    })
-                    .collect();
-                let expected = seen_diffs(verify(&d, &inputs, all));
-                let actual = seen_diffs(verify_seen(&d, &inputs, all, &mut seen));
-                assert_eq!(
-                    actual, expected,
-                    "all={all} round={round} inputs={inputs:?}"
-                );
-            }
-        }
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn verify_seen_keeps_only_what_it_read() {
-        let d = tmp("seen-only-read");
-        fs::write(d.join("a"), b"a").unwrap();
-        fs::write(d.join("unread"), b"later").unwrap();
-        let a = seen_input("a", identify(&d.join("a"), true, false).unwrap());
-        let unread = seen_input("unread", identify(&d.join("unread"), true, false).unwrap());
-        let outside = crate::pathutil::to_key(&d.join("other-root"), &d.join("outside-missing"));
-        let missing = seen_input(&outside, "f:old");
-        let reads = count_reads_under(&d);
-        let mut seen = Seen::default();
-        assert_eq!(
-            seen_diffs(verify_seen(
-                &d,
-                &[a.clone(), missing.clone(), unread.clone()],
-                false,
-                &mut seen,
-            )),
-            vec![(outside.clone(), "unreadable")]
-        );
-        assert_eq!(reads.count(), 2);
-        assert_eq!(seen.get("a", false), Some(Some(a.id.as_str())));
-        assert_eq!(seen.get(&outside, false), Some(None));
-        assert_eq!(seen.get("unread", false), None);
-        assert_eq!(seen.len(), 2);
-        assert_eq!(
-            seen_diffs(verify_seen(&d, &[unread, missing], false, &mut seen)),
-            vec![(outside, "unreadable")]
-        );
-        assert_eq!(reads.count(), 3);
-        assert_eq!(seen.len(), 3);
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn verify_seen_keeps_listed_and_unlisted_apart() {
-        let d = tmp("seen-listing-modes");
-        fs::create_dir(d.join("dir")).unwrap();
-        fs::write(d.join("dir/child"), b"child").unwrap();
-        let plain = seen_input("dir", "d");
-        let listed = seen_input("dir", identify(&d.join("dir"), true, true).unwrap());
-        let missing = seen_input("missing", "f:old");
-        for (first, second) in [(&plain, &listed), (&listed, &plain)] {
-            let mut seen = Seen::default();
-            assert_eq!(
-                seen_diffs(verify_seen(
-                    &d,
-                    &[first.clone(), missing.clone()],
-                    false,
-                    &mut seen,
-                )),
-                vec![("missing".into(), "removed")]
-            );
-            assert_eq!(
-                seen.get("dir", first.id.starts_with("dl:")),
-                Some(Some(first.id.as_str()))
-            );
-            assert_eq!(seen.get("dir", second.id.starts_with("dl:")), None);
-            assert_eq!(
-                seen_diffs(verify_seen(
-                    &d,
-                    &[second.clone(), missing.clone()],
-                    false,
-                    &mut seen,
-                )),
-                vec![("missing".into(), "removed")]
-            );
-            assert_eq!(seen.get("dir", false), Some(Some("d")));
-            assert_eq!(seen.get("dir", true), Some(Some(listed.id.as_str())));
-            assert_eq!(seen.len(), 3);
-        }
-        fs::remove_dir_all(d).unwrap();
-    }
-
-    #[test]
-    fn a_hit_keeps_no_identities() {
-        let d = tmp("seen-hit");
-        fs::write(d.join("a"), b"a").unwrap();
-        fs::write(d.join("b"), b"b").unwrap();
-        let a = seen_input("a", identify(&d.join("a"), true, false).unwrap());
-        let b = seen_input("b", identify(&d.join("b"), true, false).unwrap());
-        let missing = seen_input("missing", "f:old");
-        let mut seen = Seen::default();
-        assert!(verify_seen(&d, std::slice::from_ref(&a), false, &mut seen).is_empty());
-        assert_eq!(seen.len(), 0);
-        assert!(!verify_seen(&d, &[a.clone(), missing], false, &mut seen).is_empty());
-        assert_eq!(seen.len(), 2);
-        assert!(verify_seen(&d, &[a, b], false, &mut seen).is_empty());
-        assert_eq!(seen.len(), 2);
-        assert_eq!(seen.get("b", false), None);
         fs::remove_dir_all(d).unwrap();
     }
 

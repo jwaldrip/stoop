@@ -152,11 +152,13 @@ pub struct ExecEvent {
 }
 
 /// The destination stat at a successful rename exit, verified against the source at entry.
+#[allow(dead_code)] // Removed with the tracers in Z1 commit 3.
 #[derive(Clone, Debug)]
 pub struct AtomicLanding {
     pub stat: identity::FileStat,
 }
 /// Checkout identity captured immediately before a traced launch.
+#[allow(dead_code)] // Removed with the tracers in Z1 commit 3.
 #[derive(Clone, Debug)]
 pub(crate) struct SocketRootSnapshot {
     pub(crate) path: PathBuf,
@@ -166,6 +168,7 @@ pub(crate) struct SocketRootSnapshot {
     ino: u64,
 }
 
+#[allow(dead_code)] // Removed with the tracers in Z1 commit 3.
 impl SocketRootSnapshot {
     pub(crate) fn capture(root: &Path) -> Option<Self> {
         #[cfg(unix)]
@@ -232,6 +235,7 @@ pub enum ExitKind {
 }
 
 #[derive(Default)]
+#[allow(dead_code)] // Tracer-only fields are removed in Z1 commit 3.
 pub struct Trace {
     /// Every path the process tree looked at, lexically resolved.
     pub touched: HashMap<PathBuf, Touch>,
@@ -341,6 +345,7 @@ pub use linux::run;
 pub(crate) use linux::run_with_shim;
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)] // Removed with the tracers in Z1 commit 3.
 pub(crate) mod macos;
 
 /// macOS records through DTrace when asked to, and otherwise has no tracer.

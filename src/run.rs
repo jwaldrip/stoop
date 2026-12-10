@@ -19,7 +19,7 @@ pub(crate) fn safe(text: &str) -> String {
 }
 
 use crate::ignore::Ignore;
-use crate::input::{identify_post, par_map, verify_seen_with, verify_with, Input, Seen};
+use crate::input::{identify_post, par_map, verify_with, Input};
 use crate::metrics::measure::Measure;
 use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
 #[cfg(test)]
@@ -912,7 +912,6 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -929,7 +928,7 @@ mod env_diagnostics_tests {
         )
         .is_empty());
         if trace::supported() {
-            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, Some(0));
+            assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, Some(0));
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -981,7 +980,6 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -1039,7 +1037,6 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: names.clone(),
             env_learned: vec![],
@@ -1082,14 +1079,10 @@ mod env_diagnostics_tests {
                 why: "changed",
             }]
         };
-        let (diffs, first, env_changed) = environment_input_differences(&comparison, mismatch());
-        assert_eq!(first.as_deref(), Some("watched"));
-        assert!(!env_changed);
+        let diffs = environment_input_differences(&comparison, mismatch());
         assert_eq!(diffs, vec![("input watched".to_owned(), "changed")]);
         comparison.current.insert("NODE_ENV".into(), "new".into());
-        let (diffs, first, env_changed) = environment_input_differences(&comparison, mismatch());
-        assert_eq!(first.as_deref(), Some("watched"));
-        assert!(env_changed);
+        let diffs = environment_input_differences(&comparison, mismatch());
         assert!(diffs.iter().any(|(name, _)| name == "env `NODE_ENV`"));
         assert!(diffs.iter().all(|(name, _)| !name.contains("GITHUB_NOISE")));
     }
@@ -1117,15 +1110,13 @@ mod env_diagnostics_tests {
             excluded: vec![],
             learned: vec![],
         };
-        let (diffs, first, changed) = environment_input_differences(
+        let diffs = environment_input_differences(
             &comparison,
             vec![crate::input::Mismatch {
                 path: "watched".into(),
                 why: "changed",
             }],
         );
-        assert_eq!(first.as_deref(), Some("watched"));
-        assert!(changed, "{diffs:?}");
         assert_eq!(
             diffs,
             [
@@ -1165,9 +1156,7 @@ mod env_diagnostics_tests {
             excluded: vec![],
             learned: vec![],
         };
-        let (diffs, first, env_changed) = environment_input_differences(&comparison, vec![]);
-        assert!(env_changed);
-        assert!(first.is_none());
+        let diffs = environment_input_differences(&comparison, vec![]);
         assert_eq!(
             diffs,
             vec![("env `GITHUB_NOISE`".to_owned(), "changed (added)")]
@@ -1232,7 +1221,6 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: env(&[("GITHUB_DYNAMIC", "old")]),
             env_excluded: vec![],
             env_learned: vec![],
@@ -1248,7 +1236,7 @@ mod env_diagnostics_tests {
         };
         assert_eq!(hit(&cx).unwrap().created, 2);
         if trace::supported() {
-            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, Some(0));
+            assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, Some(0));
         }
         cx.env_now = env(&[("GITHUB_DYNAMIC", "changed")]);
         assert!(
@@ -1256,7 +1244,7 @@ mod env_diagnostics_tests {
             "a weaker earlier proof supplied a stale hit"
         );
         if trace::supported() {
-            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, None);
+            assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, None);
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1324,7 +1312,6 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: env(&[("GITHUB_NEW", "value")]),
             env_excluded: vec![],
             env_learned: vec![],
@@ -1342,7 +1329,7 @@ mod env_diagnostics_tests {
         assert!(crate::proof::hook_enumeration_floor(&proofs));
         assert!(!has_environment_floor(&older, &floor, true, &opts));
         if trace::supported() {
-            assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, None);
+            assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, None);
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2188,47 +2175,6 @@ fn plain_with_edits(
     status
 }
 
-// Check-role commands can use the diagnostic: it does not produce proofs.
-#[cfg(any(target_os = "macos", test))]
-fn diagnostic_requested(explain: bool, _no_record: bool, requested: bool) -> bool {
-    !explain && requested
-}
-
-/// The opt-in macOS diagnostic: run the command once under DTrace and report what it did. Nothing
-/// is recorded, and the command's own status is returned. `None` means the tracer could not be
-/// armed and the command has not run, so the caller runs it untraced as usual. The report prints
-/// even under `--quiet`, because the variable asked for it.
-#[cfg(target_os = "macos")]
-fn dtrace_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
-    let mode = env_str("STOOP_DTRACE_DIAGNOSTIC").unwrap_or_default();
-    let raw = mode == "raw";
-    let paths = raw || mode == "list";
-    let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
-    let started = command_started();
-    let _maintenance = LaunchEnvGuard::apply(&[]);
-    let diagnostic = match trace::macos::diagnose(&o.argv, cwd, raw) {
-        Ok(diagnostic) => diagnostic,
-        Err(e) => {
-            command_not_started(started, previously_started);
-            eprintln!("stoop: DTrace diagnostic verdict: UNKNOWN ({e}); running untraced");
-            return None;
-        }
-    };
-    RUNTIME.with(|runtime| runtime.borrow_mut().diagnostic = true);
-    set_exit_kind(diagnostic.trace.exit_kind);
-    command_finished(started, diagnostic.trace.status);
-    for line in trace::macos::report(&diagnostic, paths, raw) {
-        eprintln!("stoop: {line}");
-    }
-    Some(Outcome {
-        status: diagnostic.trace.status,
-        key: key.to_owned(),
-        measure: Default::default(),
-        report: Report::default(),
-        how: diagnostic_how(diagnostic.trace.status, o.no_record),
-    })
-}
-
 pub enum How {
     Skipped {
         #[cfg_attr(windows, allow(dead_code))] // Windows cannot publish this proof.
@@ -2434,17 +2380,6 @@ fn command_started() -> Instant {
     Instant::now()
 }
 
-/// The Linux tracer calls this only after the kernel accepted EXITKILL.
-#[cfg(target_os = "linux")]
-pub(crate) fn tracer_armed() {
-    let mut state = LAUNCH_STATE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if let LaunchState::Running { traced, .. } = &mut state.state {
-        *traced = true;
-    }
-}
-
 /// Records how the command that just finished ended, before `command_finished`. The status
 /// alone cannot say: a normal exit with code 130 and a kill by signal 2 both report 130.
 fn set_exit_kind(kind: trace::ExitKind) {
@@ -2489,20 +2424,6 @@ pub struct Outcome {
     pub how: How,
     pub(crate) report: Report,
     pub(crate) measure: crate::metrics::measure::Measure,
-}
-
-/// How a diagnostic run is journaled. It is never a proof: a command that failed is a failed step,
-/// as it is when traced on Linux, and a command that passed is blocked, because nothing was
-/// recorded.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn diagnostic_how(status: i32, no_record: bool) -> How {
-    if no_record {
-        How::Untraced
-    } else if status == 0 {
-        How::Unrecorded("macOS DTrace diagnostic: never recorded".into())
-    } else {
-        How::Failed
-    }
 }
 
 pub fn run(o: Opts, explain: bool) -> Outcome {
@@ -2731,7 +2652,6 @@ pub(crate) struct RunCx<'a> {
     max_age: u64,
     bypass: bool,
     explain: bool,
-    observe_runners: bool,
     pub(crate) env_now: BTreeMap<String, String>,
     pub(crate) env_excluded: Vec<String>,
     pub(crate) env_learned: Vec<String>,
@@ -2744,8 +2664,6 @@ pub(crate) struct Lookup {
     pub(crate) hit_idx: Option<usize>,
     pub(crate) why: String,
     pub(crate) reason_code: &'static str,
-    pub(crate) first_changed_input: Option<String>,
-    pub(crate) seen: Seen,
     ignore_patterns: Option<Vec<String>>,
     ignore_error: Option<String>,
     store_error: Option<String>,
@@ -2793,7 +2711,7 @@ fn drop_failed_proofs_locked(store: &Store, key: &str) -> Result<usize, String> 
     }
 }
 
-fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
+fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     o.no_record |= env_switch("STOOP_NO_RECORD", true);
     let off = env_switch("STOOP_OFF", true) && !explain;
     let record = !o.no_record;
@@ -2807,7 +2725,7 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let measure_allowed = !env_switch("STOOP_OFF", true) && o.pass_env.is_empty();
     let caller_skips = o.caller_skips;
     initialize_runtime(&o, record, shadow, full);
-    let mut outcome = run_core(o, explain, observe_runners);
+    let mut outcome = run_core(o, explain, enable_hooks);
     let mut runtime = RUNTIME.with(|runtime| std::mem::take(&mut *runtime.borrow_mut()));
     if may_record && runtime.launched && outcome.status != 0 && env_switch("GITHUB_ACTIONS", true) {
         eprintln!(
@@ -3047,7 +2965,7 @@ mod inherited_descriptor_tests {
     }
 }
 
-fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
+fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     #[cfg(target_os = "macos")]
     if std::env::var_os("STOOP_MACOS_TRACE").is_some() {
         eprintln!("stoop: STOOP_MACOS_TRACE is ignored");
@@ -3203,7 +3121,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         }
     });
     let scope = shared_scope(&root, &store_path);
-    let literal = o.literal || !observe_runners;
+    let literal = o.literal || !enable_hooks;
     let (warning, prepared) = hook::config::prepare(&root, &rel_cwd, &o.argv, literal);
     if let Some(warning) = warning {
         eprintln!("{warning}");
@@ -3578,18 +3496,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
             eprintln!("stoop: dir {dir:?}");
         }
     }
-    #[cfg(target_os = "macos")]
-    if o.observer == Observer::Dtrace
-        && diagnostic_requested(
-            explain,
-            o.no_record,
-            env_switch("STOOP_DTRACE_DIAGNOSTIC", false),
-        )
-    {
-        if let Some(outcome) = dtrace_diagnostic(&o, &cwd, &key) {
-            return outcome;
-        }
-    }
     if !observer_available(&o) {
         let reason = if overlay_requested(&o) {
             observer_launch_error(
@@ -3760,7 +3666,6 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         max_age,
         bypass,
         explain,
-        observe_runners,
         env_now,
         env_excluded,
         env_learned,
@@ -3769,7 +3674,7 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     };
     let lookup_started = Instant::now();
     let lookup_seconds = lookup_seconds();
-    let Some(mut lookup) = lookup_until(&cx, &key, false, lookup_seconds) else {
+    let Some(mut lookup) = lookup_until(&cx, &key, lookup_seconds) else {
         RUNTIME.with(|runtime| {
             let mut runtime = runtime.borrow_mut();
             runtime.lookup_timed_out = true;
@@ -4192,11 +4097,7 @@ fn unique_environment_key_for_label<'a>(env: &'a EnvComparison, label: &str) -> 
 fn environment_input_differences(
     env: &EnvComparison,
     input_diffs: Vec<crate::input::Mismatch>,
-) -> (Vec<(String, &'static str)>, Option<String>, bool) {
-    let first_changed = input_diffs
-        .first()
-        .filter(|mismatch| mismatch.why == "changed")
-        .map(|mismatch| mismatch.path.clone());
+) -> Vec<(String, &'static str)> {
     let changed_input = !input_diffs.is_empty();
     let (mut diffs, _) =
         environment_differences_filtered(&env.saved, &env.current, usize::MAX, |name| {
@@ -4207,13 +4108,12 @@ fn environment_input_differences(
                     .get(name)
                     .is_some_and(|reason| reason == "input scan incomplete; counted conservatively")
         });
-    let environment_changed = !diffs.is_empty();
     diffs.extend(
         input_diffs
             .into_iter()
             .map(|m| (format!("input {}", m.path), m.why)),
     );
-    (diffs, first_changed, environment_changed)
+    diffs
 }
 
 struct EnvPolicy {
@@ -4597,13 +4497,13 @@ fn revalidate_after_wait(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn legacy_lookup(cx: &RunCx<'_>, key: &str, record: bool) -> Lookup {
-    lookup_until(cx, key, record, 0).expect("unlimited lookup")
+fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
+    lookup_until(cx, key, 0).expect("unlimited lookup")
 }
 
 /// Runs only the deadline-bound part on a worker. Output restore plans stay on
 /// this thread, so an abandoned worker never holds the outputs-store lock.
-fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option<Lookup> {
+fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
     let runtime_hooks = runtime_hooks_now(cx.o, cx.explain, &BTreeMap::new());
     #[cfg(unix)]
     let (preflight, preflight_started) = RUNTIME.with(|runtime| {
@@ -4645,7 +4545,6 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
         let max_age = cx.max_age;
         let bypass = cx.bypass;
         let explain = cx.explain;
-        let observe_runners = cx.observe_runners;
         let env_now = cx.env_now.clone();
         let env_excluded = cx.env_excluded.clone();
         let env_learned = cx.env_learned.clone();
@@ -4672,7 +4571,6 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                     max_age,
                     bypass,
                     explain,
-                    observe_runners,
                     env_now,
                     env_excluded,
                     env_learned,
@@ -4682,7 +4580,6 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, record: bool, seconds: u64) -> Option
                 let result = lookup_worker(
                     &worker,
                     &key_owned,
-                    record,
                     deadline,
                     &worker_control,
                     LookupRejections {
@@ -5171,7 +5068,6 @@ fn shared_candidates(
 fn lookup_worker(
     cx: &RunCx<'_>,
     key: &str,
-    record: bool,
     deadline: Option<Instant>,
     control: &LookupControl,
     rejections: LookupRejections<'_>,
@@ -5245,8 +5141,6 @@ fn lookup_worker(
                     hit_idx: None,
                     why: "unsafe .stoopignore".into(),
                     reason_code: "other",
-                    first_changed_input: None,
-                    seen: Seen::default(),
                     restore: None,
                     ignore_patterns: None,
                     ignore_error: Some(error),
@@ -5274,8 +5168,6 @@ fn lookup_worker(
                         hit_idx: None,
                         why: "unsafe proof file".into(),
                         reason_code: "other",
-                        first_changed_input: None,
-                        seen: Seen::default(),
                         restore: None,
                         ignore_patterns: None,
                         ignore_error: None,
@@ -5295,7 +5187,6 @@ fn lookup_worker(
     let mut probe_now: Option<Result<BTreeMap<String, String>, ProbeFailure>> = None;
     let mut why;
     let mut reason_code;
-    let mut first_changed_input;
     let mut hit_idx: Option<usize>;
     let mut pending_restore;
     let mut remote_import = None;
@@ -5305,7 +5196,6 @@ fn lookup_worker(
     let shared_origins: HashMap<String, SharedSource> = HashMap::new();
     #[allow(unused_mut)]
     let mut vetoes = prior_vetoes.clone();
-    let mut seen = Seen::default();
     let current_view = std::cell::OnceCell::new();
     loop {
         why = if refused {
@@ -5314,7 +5204,6 @@ fn lookup_worker(
             "no proof yet".into()
         };
         reason_code = if refused { "other" } else { "no-proof" };
-        first_changed_input = None;
         hit_idx = None;
         pending_restore = None;
         let floor = crate::proof::environment_floor(&proofs);
@@ -5323,7 +5212,6 @@ fn lookup_worker(
             if !vetoes.is_empty() && vetoes.contains_key(&p.signature(key)) {
                 continue;
             }
-            let mut first_is_changed_input = false;
             let mut candidate_reason = "other";
             let mut candidate = None;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
@@ -5367,26 +5255,19 @@ fn lookup_worker(
                 )]
             } else if let Some(env) = environment.as_ref().filter(|env| env.saved != env.current) {
                 candidate_reason = "environment";
-                // Environment misses cannot promote diagnostic input reads into
-                // stale-cache witnesses. Only an input-only displayed miss may
-                // retain the changed input for the recording decision.
                 let input_diffs = verify_with(
                     root,
                     &p.inputs,
                     true,
                     &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
                 );
-                let (mut diffs, first, environment_changed) =
-                    environment_input_differences(env, input_diffs);
+                let mut diffs = environment_input_differences(env, input_diffs);
                 let options_changed = network_option_changed(p, o)
                     || p.ignore
                         .as_ref()
                         .is_none_or(|saved| saved.iter().collect::<BTreeSet<_>>() != patterns_set);
                 let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
                 let exclusions_changed = !exclusions_match(p, &excluded_now, &env.learned);
-                if i == 0 && !environment_changed && !exclusions_changed && !options_changed {
-                    first_changed_input = first;
-                }
                 if exclusions_changed {
                     diffs.insert(0, ("env exclusions".to_owned(), "changed"));
                 }
@@ -5437,29 +5318,14 @@ fn lookup_worker(
                 candidate_reason = "options";
                 vec![("options".to_string(), "changed")]
             } else {
-                let input_diffs = if record {
-                    verify_seen_with(
-                        root,
-                        &p.inputs,
-                        true,
-                        &mut seen,
-                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
-                    )
-                } else {
-                    verify_with(
-                        root,
-                        &p.inputs,
-                        true,
-                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
-                    )
-                };
+                let input_diffs = verify_with(
+                    root,
+                    &p.inputs,
+                    true,
+                    &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                );
                 if !input_diffs.is_empty() {
                     candidate_reason = "input";
-                }
-                if i == 0 {
-                    first_is_changed_input = input_diffs
-                        .first()
-                        .is_some_and(|mismatch| mismatch.why == "changed");
                 }
                 let mut d: Vec<(String, &'static str)> = input_diffs
                     .into_iter()
@@ -5775,15 +5641,6 @@ fn lookup_worker(
                     .collect::<Vec<_>>()
                     .join("; ");
             }
-            if i == 0 && first_is_changed_input {
-                first_changed_input = Some(
-                    diffs[0]
-                        .0
-                        .strip_prefix("input ")
-                        .unwrap_or(&diffs[0].0)
-                        .to_owned(),
-                );
-            }
         }
         #[cfg(unix)]
         if !bypass && !unavailable && !unauthenticated && hit_idx.is_none() {
@@ -5887,8 +5744,6 @@ fn lookup_worker(
             hit_idx,
             why,
             reason_code,
-            first_changed_input,
-            seen,
             restore: None,
             ignore_patterns: Some(patterns),
             ignore_error: None,
@@ -5925,8 +5780,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         hit_idx,
         why,
         reason_code,
-        first_changed_input,
-        seen,
         restore,
         ignore_patterns,
         ignore_error: _,
@@ -5942,7 +5795,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     let hook = cx.hook;
     let full_reason = cx.full_reason;
     let explain = cx.explain;
-    let observe_runners = cx.observe_runners;
     let salt = cx.salt;
     let remote = &cx.remote;
     let hit: Option<&Proof> = hit_idx.map(|i| &proofs[i]);
@@ -6200,39 +6052,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
     };
     let real_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-    // Only a witnessed file already known to differ can earn a read exemption.
-    // Unknown files still fail closed if the later record check detects staleness.
-    let stats = match store.stats_checked(&key) {
-        Ok(stats) => stats,
-        Err(error) => {
-            if !o.quiet {
-                eprintln!(
-                    "stoop: stats file cannot be read safely ({}); running plainly without a proof",
-                    safe(&error.to_string())
-                );
-            }
-            return Outcome {
-                status: plain(&o.argv, &[]),
-                key,
-                measure: Default::default(),
-                report: Report::default(),
-                how: How::Unrecorded("unsafe stats file".into()),
-            };
-        }
-    };
-    let candidates: HashSet<String> = stats
-        .into_iter()
-        .filter_map(|(path, old)| {
-            let from_lookup = is_first_changed_input(first_changed_input.as_deref(), &path);
-            let changed = seen
-                .get(&path, false)
-                .flatten()
-                .and_then(file_hash)
-                .is_some_and(|hash| hash != old.hash);
-            (old.content && (changed || from_lookup)).then_some(path)
-        })
-        .collect();
-    let observe_reads = (!candidates.is_empty()).then_some(&candidates);
     let prepared = if o.restore.is_empty() {
         None
     } else if hook.is_some() {
@@ -6271,8 +6090,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         &ignore,
         &real_root,
         o.allow_network || !o.probes.is_empty(),
-        observe_runners && !o.no_record && !o.quiet,
-        observe_reads,
     ) {
         Ok(t) => t,
         Err(e) => {
@@ -6293,9 +6110,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     };
     let duration_ms = u64::try_from(command_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     RUNTIME.with(|runtime| runtime.borrow_mut().command_duration_ms = Some(duration_ms));
-    if let Some(line) = trace.execs.as_deref().and_then(hook::diagnostic) {
-        eprintln!("{line}");
-    }
     let status = trace.status;
     if status != 0 {
         return Outcome {
@@ -6396,11 +6210,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             priors,
             read_reasons,
             write_reasons,
-            mut stats,
+            stats,
         }) => {
-            for stat in &mut stats {
-                stat.consumed &= candidates.contains(&stat.key);
-            }
             let maintenance = maintenance_count();
             let generated = maintenance.map(maintenance_slot_names);
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
@@ -6851,18 +6662,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 }
 
-fn trace_scope<'a>(
-    root: &'a Path,
-    real_root: &Path,
-    ignore: &'a Ignore,
-    consumption_candidates: Option<&'a HashSet<String>>,
-) -> trace::Scope<'a> {
+fn trace_scope<'a>(root: &'a Path, real_root: &Path, ignore: &'a Ignore) -> trace::Scope<'a> {
     trace::Scope {
         root,
         real_root: real_root.to_path_buf(),
         ignore,
-        observe_reads: consumption_candidates.is_some(),
-        consumption_candidates,
+        observe_reads: false,
+        consumption_candidates: None,
         unit_floor: false,
         oid_epoch: cfg!(target_os = "linux")
             .then(|| crate::oid_attrs::capture(real_root))
@@ -7381,14 +7187,13 @@ mod overlay_view_tests {
                 max_age: 0,
                 bypass: false,
                 explain: false,
-                observe_runners: false,
                 env_now: BTreeMap::new(),
                 env_excluded: Vec::new(),
                 env_learned: Vec::new(),
                 salt: &salt,
                 remote: None,
             };
-            let result = lookup_until(&cx, "network", false, 0).unwrap();
+            let result = lookup_until(&cx, "network", 0).unwrap();
             assert_eq!(result.hit_idx, Some(0), "{}", result.why);
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -7465,7 +7270,6 @@ mod overlay_view_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
             env_learned: Vec::new(),
@@ -7491,7 +7295,7 @@ mod overlay_view_tests {
             observer_matches(&cx, &overlay, &current_view),
             ObserverMatch::Match
         );
-        let result = lookup_until(&cx, "old", false, 0).unwrap();
+        let result = lookup_until(&cx, "old", 0).unwrap();
         assert_eq!(result.hit_idx, None);
         assert_eq!(result.why, "provenance changed");
         std::fs::remove_dir_all(root).unwrap();
@@ -7628,7 +7432,6 @@ mod overlay_view_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
             env_learned: Vec::new(),
@@ -8052,20 +7855,14 @@ fn launch_traced(
     ignore: &Ignore,
     real_root: &Path,
     allow_network: bool,
-    observe_execs: bool,
-    consumption_candidates: Option<&HashSet<String>>,
 ) -> std::io::Result<Trace> {
-    let root_snapshot = (!cx.o.no_record)
-        .then(|| trace::SocketRootSnapshot::capture(cx.root))
-        .flatten()
-        .filter(|snapshot| snapshot.path == real_root);
     let launch = prepare_shims();
     let mut launch_ignore = ignore.clone();
     if let Some(shims) = &launch {
         shims.exclude(&mut launch_ignore, cx.root);
     }
     let trace_scope = (!cx.o.no_record && !overlay_requested(cx.o))
-        .then(|| trace_scope(cx.root, real_root, &launch_ignore, consumption_candidates));
+        .then(|| trace_scope(cx.root, real_root, &launch_ignore));
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
     let mut result = {
@@ -8092,17 +7889,11 @@ fn launch_traced(
                     cx.cwd,
                     allow_network,
                     trace_scope.as_ref(),
-                    observe_execs,
+                    false,
                     shims.events(),
                 )
             } else {
-                trace::run(
-                    argv,
-                    cx.cwd,
-                    allow_network,
-                    trace_scope.as_ref(),
-                    observe_execs,
-                )
+                trace::run(argv, cx.cwd, allow_network, trace_scope.as_ref(), false)
             }
         };
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -8130,7 +7921,6 @@ fn launch_traced(
                     }
                 }
             }
-            trace.socket_root_snapshot = root_snapshot;
             set_exit_kind(trace.exit_kind);
             command_finished(started, trace.status);
         }
@@ -8144,7 +7934,6 @@ struct RecordedStat {
     size: u64,
     mtime_ns: i128,
     content: bool,
-    consumed: bool,
 }
 
 fn seconds(mtime_ns: i128) -> i64 {
@@ -8153,10 +7942,6 @@ fn seconds(mtime_ns: i128) -> i64 {
 
 fn file_hash(id: &str) -> Option<&str> {
     id.strip_prefix("f:").or_else(|| id.strip_prefix("x:"))
-}
-
-fn is_first_changed_input(first: Option<&str>, path: &str) -> bool {
-    first == Some(path)
 }
 
 /// The stats and inputs are sorted by path, so the first refusal names the first path.
@@ -8171,8 +7956,7 @@ fn stale_stat<'a>(
             .binary_search_by(|input| input.path.cmp(&stat.key))
             .ok()?;
         let hash = file_hash(&inputs[index].id)?;
-        (!stat.consumed
-            && old.content
+        (old.content
             && old.size == stat.size
             && old.mtime_s == seconds(stat.mtime_ns)
             && old.hash != hash)
@@ -8183,14 +7967,6 @@ fn stale_stat<'a>(
 #[cfg(test)]
 mod stale_stat_tests {
     use super::*;
-
-    #[test]
-    fn first_mismatch_uses_raw_path_not_its_rendered_label() {
-        assert_eq!(shown_text("a\n"), shown_text("a\\u{a}"));
-        assert!(is_first_changed_input(Some("a\n"), "a\n"));
-        assert!(!is_first_changed_input(Some("a\n"), "a\\u{a}"));
-        assert!(!is_first_changed_input(None, "a\n"));
-    }
 
     #[test]
     fn stale_stat_rule_table() {
@@ -8214,7 +7990,6 @@ mod stale_stat_tests {
             size,
             mtime_ns,
             content,
-            consumed: content,
         };
         let cases = [
             (stat(4, 1_999_999_999, false), "f:new", true, true),
@@ -8223,14 +7998,8 @@ mod stale_stat_tests {
             (stat(4, 1_999_999_999, false), "f:old", true, false),
             (stat(4, 1_999_999_999, false), "x:old", true, false),
             (stat(4, 1_999_999_999, false), "f:new", false, false),
-            (stat(4, 1_999_999_999, true), "f:new", true, false),
+            (stat(4, 1_999_999_999, true), "f:new", true, true),
         ];
-        let mut opened_without_read = stat(4, 1_999_999_999, true);
-        opened_without_read.consumed = false;
-        assert_eq!(
-            stale_stat(&[opened_without_read], &[input("f:new")], &old),
-            Some("src")
-        );
         for (observed, id, read_before, expected) in cases {
             let mut prior = old.clone();
             prior.get_mut("src").unwrap().content = read_before;
@@ -8348,31 +8117,6 @@ pub(crate) fn assemble(
     trace: &Trace,
     ignore: &Ignore,
 ) -> Result<Assembled, NotRecorded> {
-    assemble_with(root, real_root, trace, ignore, RootListing::Drop)
-}
-
-/// `assemble`, with the root listing decided by the caller (see `RootListing`).
-pub(crate) fn assemble_with(
-    root: &Path,
-    real_root: &Path,
-    trace: &Trace,
-    ignore: &Ignore,
-    root_listing: RootListing,
-) -> Result<Assembled, NotRecorded> {
-    // A connect's absence is external state even when its name is ignored or
-    // the planner evaluates a Git tree rather than this working tree.
-    if let Some(path) = trace.socket_absences.first() {
-        if !trace
-            .socket_root_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.still_names(root))
-        {
-            return Err(format!(
-                "it connected to a local service ({}), whose behavior a file trace cannot see; pass --allow-network to record it anyway",
-                path.display()
-            ).into());
-        }
-    }
     let mut phys = Physical::new(root, real_root);
     let written: BTreeSet<String> = trace.keys.values().cloned().collect();
     let BuiltInputs {
@@ -8380,41 +8124,7 @@ pub(crate) fn assemble_with(
         reasons: read_reasons,
         stats,
         held_absent,
-    } = build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
-    for path in &trace.socket_absences {
-        let Some(name) = path.to_str() else {
-            return Err("it connected to a local service with an unrepresentable path".into());
-        };
-        let input = Input {
-            path: name.to_owned(),
-            id: crate::input::SOCKET_ABSENT.to_owned(),
-            oid: None,
-            oid_basis: None,
-        };
-        if crate::input::socket_mismatch(&input).is_some() {
-            return Err(format!("it could not verify that {name} was absent").into());
-        }
-        inputs.push(input);
-    }
-    if !trace.socket_absences.is_empty() {
-        let canonical = &trace
-            .socket_root_snapshot
-            .as_ref()
-            .expect("socket root checked")
-            .path;
-        let Some(name) = canonical.to_str() else {
-            return Err("the socket proof checkout is not valid UTF-8".into());
-        };
-        inputs.push(Input {
-            path: name.to_owned(),
-            id: crate::input::SOCKET_ROOT.to_owned(),
-            oid: None,
-            oid_basis: None,
-        });
-    }
-    if !trace.socket_absences.is_empty() {
-        inputs.sort_by(|a, b| a.path.cmp(&b.path));
-    }
+    } = build_inputs_with(root, &mut phys, trace, ignore, &written)?;
     let (outputs, removed, write_reasons, verified) =
         build_outputs(real_root, &written, trace, &held_absent);
     let priors = build_priors_with(trace, &held_absent);
@@ -8444,23 +8154,6 @@ pub(crate) fn assemble_with(
     })
 }
 
-fn landing_verified(
-    trace: &Trace,
-    key: &str,
-    id: Option<&str>,
-    post: &trace::identity::Post,
-) -> bool {
-    !trace.footprint.writes_unknown()
-        && !trace::identity::link_route_unknown(&trace.footprint)
-        && trace.atomic_landings.get(key).is_some_and(|landing| {
-            matches!(post, trace::identity::Post::File { stat, hash }
-            if *stat == landing.stat
-                && id.is_some_and(|id| {
-                    id == crate::input::file_id(landing.stat.mode & 0o111 != 0, hash)
-                }))
-        })
-}
-
 /// What the run left behind inside the repository, read once it finished: one entry for each
 /// in-scope path it wrote. Still there is an output. Gone again is removed, and the planner
 /// removes it with the step. Unreadable or special is a reason the planner cannot replay.
@@ -8481,15 +8174,14 @@ fn build_outputs(
     let mut removed = Vec::new();
     let mut reasons = Vec::new();
     let mut verified = Vec::new();
-    for (key, (id, post)) in keys.into_iter().zip(ids) {
+    for (key, (id, _)) in keys.into_iter().zip(ids) {
         let output_id = id.as_ref().map(|(id, _)| id.as_str());
         let direct = trace.bound_priors.contains(key)
             && output_id.is_some_and(|id| {
                 (id.starts_with("f:") || id.starts_with("x:"))
                     && trace.priors.get(key).is_some_and(|prior| prior != id)
             });
-        if (direct || landing_verified(trace, key, output_id, &post)) && !held_absent.contains(key)
-        {
+        if direct && !held_absent.contains(key) {
             verified.push(key.clone());
         }
         match id.map(|(id, _)| id) {
@@ -8644,16 +8336,6 @@ fn compare_candidate(
     }
 }
 
-/// Whether a listed repository root is an input. Only unit proofs record it, so the legacy path and
-/// whole-command proofs keep their bytes (pin P10).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RootListing {
-    /// A listed root is the input `.`, with the same `dl:` id a listed directory gets.
-    Record,
-    /// The root is never an input, as on the legacy path.
-    Drop,
-}
-
 /// What the run read, as comparable inputs, or why it cannot be trusted. A read of a path the
 /// run wrote is not an input: it reads the run's own output. A read through a link or a
 /// symlinked directory is also recorded under the key of the file it reached, so a change to
@@ -8667,8 +8349,7 @@ pub fn build_inputs(
     ignore: &Ignore,
     written: &BTreeSet<String>,
 ) -> Result<(Vec<Input>, Vec<String>), NotRecorded> {
-    build_inputs_with(root, phys, trace, ignore, written, RootListing::Drop)
-        .map(|built| (built.inputs, built.reasons))
+    build_inputs_with(root, phys, trace, ignore, written).map(|built| (built.inputs, built.reasons))
 }
 
 struct BuiltInputs {
@@ -8678,14 +8359,12 @@ struct BuiltInputs {
     held_absent: BTreeSet<String>,
 }
 
-/// `build_inputs`, with the root listing decided by the caller. Only unit proofs pass `Record`.
 fn build_inputs_with(
     root: &Path,
     phys: &mut Physical,
     trace: &Trace,
     ignore: &Ignore,
     written: &BTreeSet<String>,
-    root_listing: RootListing,
 ) -> Result<BuiltInputs, NotRecorded> {
     if let Some(u) = trace.unsound.first() {
         return Err(u.clone().into());
@@ -8759,16 +8438,6 @@ fn build_inputs_with(
         {
             continue;
         }
-        // The repository root is `.` for unit proofs when its launch listed it. The tracer keeps it
-        // only while "" is not ignored (`record_touch`); the same test decides here. A root that was
-        // only stat'ed records nothing. A launch that wrote a top-level entry itself is not compared
-        // against the root (`identity::skip`), so `.` is the listing after that launch.
-        if root_listing == RootListing::Record && key.is_empty() {
-            if touch.listed && !ignore.is_ignored("") {
-                cands.push((lex.clone(), ".".to_owned(), inside, true, None, false));
-            }
-            continue;
-        }
         if key.is_empty() || ignore.is_ignored(&key) {
             continue;
         }
@@ -8809,9 +8478,6 @@ fn build_inputs_with(
         // A link the overlay saw read with readlink is not followed by the command here. A process that
         // follows it reads the target through its own lookups and reads, and those record it.
         if touch.readlinked {
-            continue;
-        }
-        if trace.magic_links.contains(lex) {
             continue;
         }
         if !std::fs::symlink_metadata(lex).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -9010,13 +8676,9 @@ fn build_inputs_with(
             }
         }
         if let Some((id, oid, oid_basis)) = id {
-            if let (true, RootListing::Drop, trace::identity::Post::File { stat, .. }) =
-                (*inside, root_listing, &post)
-            {
-                let consumed = trace.consumed.contains(stat);
+            if let (true, trace::identity::Post::File { stat, .. }) = (*inside, &post) {
                 if let Some(existing) = stats.get_mut(key.as_str()) {
-                    existing.content |= *content || consumed;
-                    existing.consumed |= consumed;
+                    existing.content |= *content;
                 } else {
                     stats.insert(
                         key.as_str(),
@@ -9024,8 +8686,7 @@ fn build_inputs_with(
                             key: key.clone(),
                             size: stat.size,
                             mtime_ns: stat.mtime_ns,
-                            content: *content || consumed,
-                            consumed,
+                            content: *content,
                         },
                     );
                 }
@@ -9102,7 +8763,7 @@ mod flag_tests {
     fn whole_launch_scope_has_no_unit_floor() {
         let root = std::path::Path::new("/");
         let ignore = crate::ignore::Ignore::new(&[], None, &[]);
-        let whole = super::trace_scope(root, root, &ignore, None);
+        let whole = super::trace_scope(root, root, &ignore);
         assert!(!whole.unit_floor);
     }
 
@@ -10000,96 +9661,10 @@ mod hook_key_tests {
 }
 
 #[cfg(test)]
-mod diagnostic_how_tests {
-    use super::*;
-
-    #[test]
-    fn a_passing_diagnostic_run_is_blocked_and_a_failing_one_is_a_failed_step() {
-        assert!(matches!(diagnostic_how(0, false), How::Unrecorded(_)));
-        assert!(matches!(diagnostic_how(3, false), How::Failed));
-        assert!(matches!(diagnostic_how(-1, false), How::Failed));
-        assert!(matches!(diagnostic_how(0, true), How::Untraced));
-        assert!(matches!(diagnostic_how(3, true), How::Untraced));
-    }
-
-    #[test]
-    fn diagnostic_gate_is_independent_of_record_role() {
-        for no_record in [false, true] {
-            assert!(diagnostic_requested(false, no_record, true));
-            assert!(!diagnostic_requested(false, no_record, false));
-            assert!(!diagnostic_requested(true, no_record, true));
-        }
-    }
-}
-
-#[cfg(test)]
 mod read_identity_tests {
     use super::*;
     use crate::trace::identity::{Observation, Post, Seen, Skip};
     use std::collections::HashMap;
-
-    #[cfg(unix)]
-    #[test]
-    fn socket_appearing_before_assembly_refuses_the_proof() {
-        let root =
-            std::env::temp_dir().join(format!("stoop-socket-assembly-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let socket = root.join("s");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let mut trace = Trace::default();
-        trace.socket_absences.insert(socket.clone());
-        trace.socket_root_snapshot = crate::trace::SocketRootSnapshot::capture(&root);
-        let ignore = Ignore::new(&[], None, &[]);
-        let reason = assemble(
-            &root,
-            &std::fs::canonicalize(&root).unwrap(),
-            &trace,
-            &ignore,
-        )
-        .err()
-        .expect("an appeared socket must not be recorded")
-        .to_string();
-        assert!(reason.contains(socket.to_str().unwrap()), "{reason}");
-        drop(listener);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn socket_root_replaced_during_the_launch_is_refused() {
-        use std::os::unix::fs::symlink;
-        for as_link in [false, true] {
-            let base = std::env::temp_dir().join(format!(
-                "stoop-root-rebound-{}-{as_link}",
-                std::process::id()
-            ));
-            let root = base.join("root");
-            let moved = base.join("moved");
-            std::fs::create_dir_all(&root).unwrap();
-            let snapshot = crate::trace::SocketRootSnapshot::capture(&root).unwrap();
-            std::fs::rename(&root, &moved).unwrap();
-            if as_link {
-                symlink(&moved, &root).unwrap();
-            } else {
-                std::fs::create_dir(&root).unwrap();
-            }
-            let mut trace = Trace::default();
-            trace.socket_absences.insert(moved.join("s"));
-            trace.socket_root_snapshot = Some(snapshot.clone());
-            let ignore = Ignore::new(&[], None, &[]);
-            for mode in [RootListing::Drop, RootListing::Record] {
-                let reason = assemble_with(&root, &snapshot.path, &trace, &ignore, mode)
-                    .err()
-                    .expect("a rebound root must not record a socket proof")
-                    .to_string();
-                assert!(
-                    reason.contains("it connected to a local service"),
-                    "{as_link}, {mode:?}: {reason}"
-                );
-            }
-            std::fs::remove_dir_all(base).unwrap();
-        }
-    }
 
     #[test]
     fn synthetic_missing_and_unknown_observations_keep_v9_outcomes() {
@@ -10222,106 +9797,6 @@ mod read_identity_tests {
             NotRecorded::Other("existing reason".into()).to_string(),
             "existing reason"
         );
-    }
-}
-
-#[cfg(test)]
-mod landing_witness_tests {
-    use super::*;
-
-    /// Finding P2-7: the emitted output ID of a promoted landing must carry the execute bit and
-    /// digest of the landed inode. A disagreeing ID must not verify, and neither must a missing one.
-    #[test]
-    fn landing_needs_the_emitted_output_id_to_match_the_landed_mode_and_digest() {
-        let stat = trace::identity::FileStat {
-            dev: 1,
-            ino: 2,
-            size: 1,
-            mtime_ns: 1,
-            ctime_ns: 1,
-            mode: 0o100644,
-        };
-        let mut landed = Trace::default();
-        landed
-            .atomic_landings
-            .insert("f".into(), trace::AtomicLanding { stat });
-        let post = trace::identity::Post::File {
-            stat,
-            hash: "h".into(),
-        };
-        let matching = crate::input::file_id(false, "h");
-        let executable = crate::input::file_id(true, "h");
-        assert!(
-            landing_verified(&landed, "f", Some(matching.as_str()), &post),
-            "control: the output ID that matches the landed mode and digest verifies"
-        );
-        assert!(
-            !landing_verified(&landed, "f", Some(executable.as_str()), &post),
-            "P2-7: an executable output ID must not verify a 0644 landing"
-        );
-        assert!(
-            !landing_verified(&landed, "f", None, &post),
-            "P2-7: an unreadable output must not verify the landing"
-        );
-        let wrong_hash = crate::input::file_id(false, "other");
-        assert!(!landing_verified(&landed, "f", Some(&wrong_hash), &post));
-        assert!(!landing_verified(
-            &landed,
-            "missing",
-            Some(&matching),
-            &post
-        ));
-        for changed in [
-            trace::identity::FileStat { ino: 9, ..stat },
-            trace::identity::FileStat {
-                ctime_ns: 9,
-                ..stat
-            },
-        ] {
-            let changed_post = trace::identity::Post::File {
-                stat: changed,
-                hash: "h".into(),
-            };
-            assert!(!landing_verified(
-                &landed,
-                "f",
-                Some(&matching),
-                &changed_post
-            ));
-        }
-        assert!(!landing_verified(
-            &landed,
-            "f",
-            Some(&matching),
-            &trace::identity::Post::FileStat(stat)
-        ));
-        landed.footprint.unknown = true;
-        assert!(!landing_verified(&landed, "f", Some(&matching), &post));
-        landed.footprint.unknown = false;
-        landed.footprint.received_descriptors = true;
-        assert!(!landing_verified(&landed, "f", Some(&matching), &post));
-    }
-
-    #[test]
-    fn a_stat_only_landing_uses_the_final_output_hash_for_its_id() {
-        let stat = trace::identity::FileStat {
-            dev: 1,
-            ino: 2,
-            size: 1,
-            mtime_ns: 1,
-            ctime_ns: 2,
-            mode: 0o100644,
-        };
-        let mut landed = Trace::default();
-        landed
-            .atomic_landings
-            .insert("f".into(), trace::AtomicLanding { stat });
-        let post = trace::identity::Post::File {
-            stat,
-            hash: "final-output-hash".into(),
-        };
-        let id = crate::input::file_id(false, "final-output-hash");
-        assert!(landing_verified(&landed, "f", Some(&id), &post));
     }
 }
 
@@ -10464,26 +9939,16 @@ mod lookup_seen_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::from([("GITHUB_NOISE".into(), "value".into())]),
             env_excluded: vec![],
             env_learned: vec![],
             salt: &salt,
             remote: None,
         };
-        let changed = legacy_lookup(&cx, "changed", false);
+        let changed = legacy_lookup(&cx, "changed");
         assert!(changed.hit_idx.is_none());
-        assert_eq!(changed.first_changed_input.as_deref(), Some("watched"));
         assert!(changed.why.contains("watched changed"), "{}", changed.why);
         assert!(!changed.why.contains("GITHUB_NOISE"), "{}", changed.why);
-
-        let changed_recording = legacy_lookup(&cx, "changed", true);
-        assert!(changed_recording.hit_idx.is_none());
-        assert_eq!(
-            changed_recording.first_changed_input.as_deref(),
-            Some("watched")
-        );
-        assert_eq!(changed_recording.seen.get("watched", false), None);
 
         let mut environment_proof = proof.clone();
         environment_proof
@@ -10497,25 +9962,21 @@ mod lookup_seen_tests {
             .insert("NODE_ENV".into(), "implicit runtime setting".into());
         store.save("environment", environment_proof).unwrap();
         cx.env_now = BTreeMap::from([("NODE_ENV".into(), "new".into())]);
-        let environment = legacy_lookup(&cx, "environment", true);
+        let environment = legacy_lookup(&cx, "environment");
         assert!(environment.hit_idx.is_none());
         assert!(environment.why.contains("NODE_ENV"), "{}", environment.why);
-        assert!(environment.first_changed_input.is_none());
-        assert_eq!(environment.seen.get("watched", false), None);
 
         let mut options_proof = proof.clone();
         options_proof.ignore = Some(vec!["different".into()]);
         store.save("options", options_proof).unwrap();
         cx.env_now = BTreeMap::from([("GITHUB_NOISE".into(), "value".into())]);
-        let options = legacy_lookup(&cx, "options", true);
+        let options = legacy_lookup(&cx, "options");
         assert!(options.hit_idx.is_none());
         assert!(
             options.why.starts_with("options changed"),
             "{}",
             options.why
         );
-        assert!(options.first_changed_input.is_none());
-        assert_eq!(options.seen.get("watched", false), None);
 
         std::fs::write(&path, b"before").unwrap();
         let observed = BTreeMap::from([("NODE_ENV".into(), "read by runtime hook")]);
@@ -10538,13 +9999,8 @@ mod lookup_seen_tests {
             ("NODE_ENV".into(), "same".into()),
             ("GITHUB_NEW".into(), "new".into()),
         ]);
-        let exclusions = legacy_lookup(&cx, "exclusions", true);
+        let exclusions = legacy_lookup(&cx, "exclusions");
         assert!(exclusions.hit_idx.is_none());
-        assert!(
-            exclusions.first_changed_input.is_none(),
-            "{}",
-            exclusions.why
-        );
         assert!(
             exclusions.why.contains("env exclusions changed"),
             "{}",
@@ -10558,9 +10014,8 @@ mod lookup_seen_tests {
         proof.env_relevance = Some(relevance);
         store.save("incomplete", proof).unwrap();
         cx.env_now = BTreeMap::from([("ORDINARY_NEW".into(), "value".into())]);
-        let incomplete = legacy_lookup(&cx, "incomplete", false);
+        let incomplete = legacy_lookup(&cx, "incomplete");
         assert!(incomplete.hit_idx.is_none());
-        assert!(incomplete.first_changed_input.is_none());
         assert!(
             incomplete.why.contains("ORDINARY_NEW"),
             "{}",
@@ -10690,19 +10145,18 @@ mod lookup_seen_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: true,
             env_now,
             env_excluded,
             env_learned: Vec::new(),
             salt: &salt,
             remote: None,
         };
-        let hit = legacy_lookup(&cx, "with-marker", false);
+        let hit = legacy_lookup(&cx, "with-marker");
         assert_eq!(hit.hit_idx, Some(0), "{}", hit.why);
-        assert_eq!(legacy_lookup(&cx, "without-marker", false).hit_idx, None);
+        assert_eq!(legacy_lookup(&cx, "without-marker").hit_idx, None);
         (cx.env_now, cx.env_excluded) = snapshot(&empty, "second-instance-456");
-        assert_eq!(legacy_lookup(&cx, "with-marker", false).hit_idx, None);
-        let miss = legacy_lookup(&cx, "without-marker", false);
+        assert_eq!(legacy_lookup(&cx, "with-marker").hit_idx, None);
+        let miss = legacy_lookup(&cx, "without-marker");
         assert_eq!(miss.hit_idx, None);
         assert!(
             miss.why.contains("env `NSC_INSTANCE_ID` changed"),
@@ -10710,122 +10164,6 @@ mod lookup_seen_tests {
             miss.why
         );
         assert!(!miss.why.contains("more)"), "{}", miss.why);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn lookup_reuses_only_missed_inputs_and_leaves_hits_and_outputs_unrecorded() {
-        let dir = std::env::temp_dir().join(format!("stoop-lookup-seen-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let root = dir.join("root");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("a"), b"a").unwrap();
-        std::fs::write(root.join("b"), b"b").unwrap();
-        let input = |name: &str| Input {
-            path: name.into(),
-            id: crate::input::identify(&root.join(name), true, false).unwrap(),
-            oid: None,
-            oid_basis: None,
-        };
-        let a = input("a");
-        let b = input("b");
-        let missing = |name: &str| Input {
-            path: name.into(),
-            id: "f:old".into(),
-            oid: None,
-            oid_basis: None,
-        };
-        let slots: Vec<_> = maintenance_count()
-            .map(maintenance_slot_names)
-            .into_iter()
-            .flatten()
-            .collect();
-        let env = env_hashes(&slots, None);
-        let hit = Proof {
-            created: now(),
-            duration_ms: None,
-            argv: vec!["test".into()],
-            cwd: Some(String::new()),
-            scope: None,
-            shell_identity: None,
-            provenance: Some(trace::Provenance::current()),
-            env: env.clone(),
-            inputs: vec![a.clone(), b.clone()],
-            outputs: vec![a.clone()],
-            removed: vec![],
-            ignore: Some(Ignore::new(&[], Some(&root.join(".stoopignore")), &[]).patterns()),
-            allow_network: Some(false),
-            view: None,
-            priors: None,
-            unplannable: vec![],
-            probes: BTreeMap::new(),
-            env_excluded: vec![],
-            restore: None,
-            env_learned: None,
-            env_relevance: Some(crate::env_relevance::record_all(
-                &slots,
-                &command_mentions(&Opts::default()),
-            )),
-        };
-        let mut miss1 = hit.clone();
-        miss1.inputs = vec![a.clone(), missing("missing1")];
-        let mut miss2 = hit.clone();
-        miss2.inputs = vec![a.clone(), missing("missing2")];
-        let mut output_miss = hit.clone();
-        output_miss.inputs = vec![a.clone()];
-        output_miss.outputs = vec![missing("missing-output")];
-        let store = Store::new(dir.join("store"));
-        store.save("mixed", hit.clone()).unwrap();
-        store.save("mixed", miss2).unwrap();
-        store.save("mixed", miss1).unwrap();
-        store.save("hit", hit).unwrap();
-        store.save("output-miss", output_miss).unwrap();
-        let o = tracer_fixture_opts();
-        let rel_cwd = String::new();
-        let scope = None;
-        let hook = None;
-        let full_reason = None;
-        let salt = None;
-        let cx = RunCx {
-            o: &o,
-            cwd: &root,
-            root: &root,
-            rel_cwd: &rel_cwd,
-            scope: &scope,
-            store: &store,
-            hook: &hook,
-            full_reason: &full_reason,
-            max_age: 0,
-            bypass: false,
-            explain: false,
-            observe_runners: true,
-            env_now: env,
-            env_excluded: Vec::new(),
-            env_learned: Vec::new(),
-            salt: &salt,
-            remote: None,
-        };
-        let reads = crate::input::count_reads_under(&root);
-        let hit = legacy_lookup(&cx, "hit", true);
-        assert_eq!(hit.hit_idx, Some(0));
-        assert_eq!(hit.seen.len(), 0);
-        assert_eq!(reads.count(), 3);
-        let output_miss = legacy_lookup(&cx, "output-miss", true);
-        assert_eq!(output_miss.hit_idx, None);
-        assert_eq!(output_miss.seen.len(), 0);
-        assert_eq!(reads.count(), 5);
-        let with_seen = legacy_lookup(&cx, "mixed", true);
-        assert_eq!(with_seen.hit_idx, Some(2));
-        assert_eq!(with_seen.seen.len(), 3);
-        assert_eq!(with_seen.seen.get("a", false), Some(Some(a.id.as_str())));
-        assert_eq!(with_seen.seen.get("b", false), None);
-        // Both missed proofs also check their output to report every cause.
-        assert_eq!(reads.count(), 12);
-        let without_seen = legacy_lookup(&cx, "mixed", false);
-        assert_eq!(without_seen.hit_idx, with_seen.hit_idx);
-        assert_eq!(without_seen.why, with_seen.why);
-        assert_eq!(without_seen.seen.len(), 0);
-        assert_eq!(reads.count(), 21);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -10919,7 +10257,6 @@ mod restored_lookup_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -10966,8 +10303,6 @@ mod restored_lookup_tests {
             hit_idx: Some(0),
             why: String::new(),
             reason_code: "unknown",
-            first_changed_input: None,
-            seen: Seen::default(),
             restore: Some(plan),
             ignore_patterns: None,
             ignore_error: None,
@@ -11151,7 +10486,6 @@ mod reason_override_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: env,
             env_excluded: vec![],
             env_learned: vec![],
@@ -11168,8 +10502,6 @@ mod reason_override_tests {
                 hit_idx: Some(0),
                 why: "no proof yet".into(),
                 reason_code: "no-proof",
-                first_changed_input: None,
-                seen: Seen::default(),
                 restore: None,
                 ignore_patterns: None,
                 ignore_error: None,
@@ -11177,7 +10509,7 @@ mod reason_override_tests {
                 t0: Instant::now(),
             }
         } else {
-            lookup_until(&cx, "k", false, 0).expect("unlimited lookup")
+            lookup_until(&cx, "k", 0).expect("unlimited lookup")
         };
         assert_eq!(
             lookup.hit_idx,
@@ -11534,37 +10866,6 @@ mod launch_state_tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn tracer_promotion_only_marks_a_live_attached_command() {
-        if isolated("run::launch_state_tests::tracer_promotion_only_marks_a_live_attached_command")
-        {
-            return;
-        }
-        initialize_runtime(&Opts::default(), true, false, false);
-        let started = command_started();
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Running { traced: false, .. }
-        ));
-        tracer_armed();
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Running { traced: true, .. }
-        ));
-        command_finished(started, 0);
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Finished { status: 0 }
-        ));
-        set_launch_state(LaunchState::Finished { status: 7 });
-        tracer_armed();
-        assert!(matches!(
-            launch_state(),
-            LaunchState::Finished { status: 7 }
-        ));
-    }
-
     #[test]
     fn hook_template_stays_idle_until_resolved() {
         if isolated("run::launch_state_tests::hook_template_stays_idle_until_resolved") {
@@ -11845,7 +11146,6 @@ mod maintenance_guard_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -12091,7 +11391,6 @@ mod lookup_deadline_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -12099,7 +11398,7 @@ mod lookup_deadline_tests {
             remote: None,
         };
         let started = Instant::now();
-        let result = lookup_until(&cx, "k", false, 2);
+        let result = lookup_until(&cx, "k", 2);
         let elapsed = started.elapsed();
         release_fifo(&path);
         assert!(
@@ -12191,7 +11490,6 @@ mod lookup_deadline_tests {
             max_age: 0,
             bypass: false,
             explain: false,
-            observe_runners: false,
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -12203,8 +11501,6 @@ mod lookup_deadline_tests {
             hit_idx: None,
             why: "no proof yet".into(),
             reason_code: "no-proof",
-            first_changed_input: None,
-            seen: Seen::default(),
             restore: None,
             ignore_patterns: Some(expected),
             ignore_error: None,
