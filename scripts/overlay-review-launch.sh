@@ -994,6 +994,42 @@ macos_clean_unmount_samples() {
   finish
 }
 
+macos_long_unmount_samples() {
+  begin macos-long-unmount-samples
+  if [ "$TIER" != macos ]; then
+    not_applicable "$CASE" "macOS only"
+    return
+  fi
+  local W S i recorded=0 skipped=0 refused=0 other=0
+  local script='i=0; while [ $i -lt 200 ]; do printf x > f$i; i=$((i+1)); done; sleep 15; printf done > result'
+  for i in $(seq 1 8); do
+    W="$D/work-$i"
+    S="$D/store-$i"
+    mkdir -p "$W" "$S"
+    run_stoop "$D/first-$i.err" 120 "$script"
+    if has "$D/first-$i.err" '^stoop: recorded '; then
+      recorded=$((recorded + 1))
+      info "sample=$i state=recorded"
+      run_stoop "$D/second-$i.err" 120 "$script"
+      if has "$D/second-$i.err" '^stoop: skip '; then skipped=$((skipped + 1)); fi
+    elif has "$D/first-$i.err" '^stoop: not recorded: '; then
+      refused=$((refused + 1))
+      info "sample=$i state=refused"
+      grep -E '^stoop: (privileged )?busy holder:' "$D/first-$i.err" | sed "s/^/INFO long-sample=$i /" || true
+      evidence "$D/first-$i.err"
+    else
+      other=$((other + 1))
+      info "sample=$i state=other"
+      evidence "$D/first-$i.err"
+    fi
+  done
+  info "recorded=$recorded skipped=$skipped refused=$refused other=$other samples=8"
+  if [ "$recorded" -ne 8 ] || [ "$skipped" -ne 8 ]; then
+    fail "long clean runs did not all record and skip"
+  fi
+  finish
+}
+
 macos_relative_root_store() {
   begin macos-relative-root-store
   if [ "$TIER" != macos ]; then
@@ -1056,6 +1092,7 @@ if [ "${STOOP_REVIEW_INPUT_ONLY:-0}" = 1 ]; then
 fi
 
 macos_clean_unmount_samples
+macos_long_unmount_samples
 macos_relative_root_store
 macos_subfolder_root
 inherited_stdin
