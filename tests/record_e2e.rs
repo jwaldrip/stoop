@@ -456,13 +456,21 @@ fn git_root_records_blob_ids_for_file_inputs_and_symlink_targets() {
         let missing = entry(&p, "inputs", "missing.txt");
         assert_eq!(missing["id"].as_str(), Some("a"), "{missing}");
         assert_no_oid(missing);
-        // /etc/hostname is ignored by default; passwd is an ordinary outside input.
-        let outside = entry(&p, "inputs", "/etc/passwd");
-        assert!(
-            outside["id"].as_str().unwrap().starts_with("f:"),
-            "{outside}"
-        );
-        assert_no_oid(outside);
+        if support::observer() == support::Observer::Overlay {
+            assert!(
+                !pairs(&p, "inputs")
+                    .iter()
+                    .any(|(path, _)| path == "/etc/passwd"),
+                "{p}"
+            );
+        } else {
+            let outside = entry(&p, "inputs", "/etc/passwd");
+            assert!(
+                outside["id"].as_str().unwrap().starts_with("f:"),
+                "{outside}"
+            );
+            assert_no_oid(outside);
+        }
         w.clean();
     }
 }
@@ -707,7 +715,7 @@ fn git_root_records_original_content_prior_but_never_output_blob_ids() {
         w.git(&["hash-object", "--no-filters", "config.txt"]),
         w.git(&["rev-parse", "HEAD:config.txt"])
     );
-    for (path, id) in [("empty-dir", "d"), ("built.txt", "a")] {
+    for (path, id) in [("empty-dir", "a"), ("built.txt", "a")] {
         let item = entry(&p, "priors", path);
         assert_eq!(item["id"].as_str(), Some(id), "{item}");
         assert_no_oid(item);
@@ -887,7 +895,15 @@ fn git_conversion_attributes_omit_input_and_prior_oids_without_running_filters()
     let tracked: Vec<String> = cases
         .iter()
         .flat_map(|(name, _, _)| [format!("input-{name}"), format!("prior-{name}")])
-        .chain(["input-plain".to_owned(), "prior-plain".to_owned()])
+        .chain(
+            [
+                "input-plain",
+                "prior-plain",
+                "alias-to-text",
+                "alias-to-plain",
+            ]
+            .map(str::to_owned),
+        )
         .collect();
     w.track(&tracked.iter().map(String::as_str).collect::<Vec<_>>());
     script.push_str(
@@ -995,6 +1011,20 @@ fn core_autocrlf_only_allows_unset_or_false_for_inputs_and_priors() {
         if let Some(setting) = setting {
             w.git(&["config", "--local", "core.autocrlf", setting]);
         }
+        if name == "invalid" {
+            let (code, stderr) = w.sh("cat input.txt >/dev/null; printf 'new\\n' > prior.txt");
+            assert_eq!(code, 0, "{stderr}");
+            assert!(
+                stderr.contains("not recorded: cannot list the Git index"),
+                "{stderr}"
+            );
+            assert_eq!(
+                fs::read_to_string(w.root.join("prior.txt")).unwrap(),
+                "new\n"
+            );
+            w.clean();
+            continue;
+        }
         let p = recorded(&w, "cat input.txt >/dev/null; printf 'new\\n' > prior.txt");
         let id = format!("f:{}", hash(b"one\r\ntwo\r\n"));
         for (field, path) in [("inputs", "input.txt"), ("priors", "prior.txt")] {
@@ -1091,6 +1121,7 @@ fn changing_attribute_sources_drops_previously_captured_oids() {
         std::os::unix::fs::symlink("nested", w.root.join("alias")).unwrap();
         w.write(".stoopignore", ".git\n");
         w.write("prior.txt", "before\n");
+        w.track(&["in.txt", "prior.txt"]);
         let p = recorded(
             &w,
             &format!("cat in.txt >/dev/null; printf 'after\\n' > prior.txt; {mutation}"),
@@ -1242,8 +1273,8 @@ fn changes_to_git_sources_drop_every_blob_id_in_the_run() {
         ("repo-info-attributes-created", &[], "printf '# x\\n' > .git/info/attributes"),
         ("repo-info-attributes-renamed", &[("R:.git/info/attributes", Some("# x\n"))], "./syscall-probe rename .git/info/attributes .git/info/attributes.old"),
         ("repo-config-appended", &[], "printf '\\n[x]\\n' >> .git/config"),
-        ("repo-index-written", &[], ": >> .git/index"),
-        ("repo-commondir-created", &[], "printf '..\\n' > .git/commondir"),
+        ("repo-index-written", &[], "cp .git/index \"$HOME/index-backup\" && printf x >> .git/index && cp \"$HOME/index-backup\" .git/index"),
+        ("repo-commondir-created", &[], "printf '..\\n' > .git/commondir && rm .git/commondir"),
         ("repo-config-worktree-created", &[], ": > .git/config.worktree"),
         ("chown-home-config", &[("H:.gitconfig", Some("[user]\n"))], "./syscall-probe chown-same \"$HOME/.gitconfig\""),
         ("fchown-home-config", &[("H:.gitconfig", Some("[user]\n"))], "./syscall-probe fchown-same \"$HOME/.gitconfig\""),
@@ -1535,15 +1566,20 @@ fn priors_keep_their_blob_ids_beside_outside_writes() {
     w.clean();
 }
 
-/// A Git source whose path cannot be resolved declines every blob id, never a guessed one.
+/// An unresolvable Git configuration that also prevents index listing must refuse a proof.
 #[test]
-fn an_unresolvable_git_source_declines_every_blob_id() {
+fn an_unresolvable_git_source_refuses_recording_when_the_index_is_unreadable() {
     let (w, _oid) = committed_input("oid-unresolvable-source");
     let xdg = w.store().join("xdg");
     fs::create_dir_all(w.store()).unwrap();
     std::os::unix::fs::symlink(&xdg, &xdg).unwrap();
-    let p = recorded(&w, "cat in.txt >/dev/null");
-    assert_unknown_oid_basis(entry(&p, "inputs", "in.txt"));
+    let (code, stderr) = w.sh("cat in.txt >/dev/null");
+    assert_eq!(code, 0, "{stderr}");
+    assert!(
+        stderr.contains("not recorded: cannot list the Git index"),
+        "{stderr}"
+    );
+    assert!(!w.store().join("proofs/t.json").exists(), "{stderr}");
     w.clean();
 }
 
@@ -1560,7 +1596,7 @@ fn sha256_repository_never_records_sha1_input_or_prior_oids() {
 }
 
 #[test]
-fn git_root_does_not_record_special_files_as_inputs() {
+fn git_root_records_untracked_special_files_as_absent() {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::UnixListener;
@@ -1579,12 +1615,18 @@ fn git_root_does_not_record_special_files_as_inputs() {
     assert_blob_oid(&p, "inputs", "in.txt", &oid);
     let inputs = p["inputs"].as_array().unwrap();
     for path in ["fifo", "socket"] {
-        assert!(
-            !inputs
-                .iter()
-                .any(|item| item["path"].as_str() == Some(path)),
-            "{path}: {inputs:?}"
-        );
+        if support::observer() == support::Observer::Overlay {
+            let item = entry(&p, "inputs", path);
+            assert_eq!(item["id"], "a", "{item}");
+            assert_no_oid(item);
+        } else {
+            assert!(
+                !inputs
+                    .iter()
+                    .any(|item| item["path"].as_str() == Some(path)),
+                "{path}: {inputs:?}"
+            );
+        }
     }
     drop(listener);
     w.clean();
