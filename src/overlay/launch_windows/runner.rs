@@ -311,13 +311,13 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             match mapped {
                 Ok(()) => return Ok(()),
                 Err(error) if name_conflict(&error) => {
+                    for root in roots[..marked].iter().rev() {
+                        recovery::restore(root, true)?;
+                    }
                     if attempt == attempts {
                         return Err(io::Error::other(format!(
                             "the Windows SMB client still holds a connection from an earlier launch: {error}"
                         )));
-                    }
-                    for root in roots[..marked].iter().rev() {
-                        recovery::restore(root, true)?;
                     }
                 }
                 Err(error) => return Err(error),
