@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
+import tempfile
 import sys
 
 import fixtures
@@ -26,13 +28,12 @@ def main():
     results = {}
     for name in ("native", "ptrace", "overlay", "overlay-strace"):
         fixtures.restore(seed, root, "npm")
-        temporary = base / ("tmp-" + name)
-        temporary.mkdir()
+        temporary = Path(tempfile.mkdtemp(prefix="s3n-", dir="/tmp"))
         env = {**common_env, "TMPDIR": str(temporary), "MATRIX_OBSERVER": name,
                "MATRIX_INNER_STORE": str(base / ("inner-" + name))}
         store = base / ("store-" + name)
         trace = evidence / (name + "-strace.log")
-        strace = ["strace", "-f", "-yy", "-s", "4096", "-ttt", "-e", "trace=%file,chdir,fchdir,connect",
+        strace = ["strace", "-f", "-yy", "-s", "4096", "-ttt", "-e", "trace=%file,%process,chdir,fchdir,connect",
                   "-o", str(trace)]
         args = workload
         if name in {"native", "overlay-strace"}:
@@ -82,8 +83,12 @@ def main():
                 print(line, flush=True)
         if trace.with_name(name + "-matches.log").exists():
             print((evidence / (name + "-matches.log")).read_text(encoding="utf-8"), flush=True)
+        shutil.rmtree(temporary)
     (evidence / "results.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    if any(item["exit"] for item in results.values()):
+    required = {"ptrace": "ptrace-seccomp", "overlay": "overlay-fuse", "overlay-strace": "overlay-fuse"}
+    if any(item["exit"] for item in results.values()) or any(
+        results[name].get("tracer") != tracer for name, tracer in required.items()
+    ):
         raise SystemExit(1)
 
 
