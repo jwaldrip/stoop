@@ -84,7 +84,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y zsh fish dash fuse3 nfs-common
       - &legacy_compat
         name: Verify v0.6.1 proof compatibility
-        # stoop: unwrapped -- the test runs the released binary and current observer.
+        # stoop: unwrapped -- nesting either the released tracer or the current overlay changes this compatibility test.
         run: |
           set -eu
           case "$(uname -m)" in
