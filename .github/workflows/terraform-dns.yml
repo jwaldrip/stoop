@@ -4,9 +4,6 @@ on:
   pull_request:
     branches: [main]
     paths: ["deploy/terraform/**", ".github/workflows/terraform-dns.yml"]
-  pull_request_target:
-    branches: [main]
-    paths: ["deploy/terraform/**", ".github/workflows/terraform-dns.yml"]
   push:
     branches: [main]
     paths: ["deploy/terraform/**", ".github/workflows/terraform-dns.yml"]
@@ -20,74 +17,46 @@ env:
   STOOP_FULL: "1"
 
 concurrency:
-  group: ${{ github.event_name == 'push' && 'stoop-dns-production' || format('stoop-dns-{0}-{1}', github.event_name, github.event.pull_request.number) }}
+  group: ${{ github.event_name == 'push' && 'stoop-dns-production' || format('stoop-dns-pr-{0}', github.event.pull_request.number) }}
   cancel-in-progress: false
 
 jobs:
   checks:
-    if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.0'
+          cache: false
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: '1.15.8'
           terraform_wrapper: false
       - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
+        with:
+          scope: dns-static
       - name: Initialize provider plugins
         # stoop: unwrapped -- initialization fills the provider cache.
         run: terraform -chdir=deploy/terraform init -backend=false -lockfile=readonly -input=false
+      - name: Install actionlint
+        # stoop: unwrapped -- installs a pinned tool in the runner's temporary directory.
+        env:
+          GOBIN: ${{ runner.temp }}/bin
+        run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
       - name: Validate DNS configuration and guards
-        # Provider validation uses local sockets.
+        # Provider validation uses local sockets. STOOP_FULL forces every check to run.
         run: |
           stoop run -- terraform fmt -check -recursive deploy/terraform
           stoop run --allow-network -- terraform -chdir=deploy/terraform validate
           stoop run -- python3 -m unittest discover -s deploy/terraform -p '*_test.py'
-          stoop run -- bash -n deploy/terraform/plan-readonly.sh deploy/terraform/owner-bootstrap.sh
-
-  plan:
-    # The workflow is read from main on pull_request_target. A fork cannot alter
-    # this condition, and WIF rejects ordinary pull_request OIDC tokens.
-    if: >-
-      github.event_name == 'pull_request_target' &&
-      github.repository == 'jwaldrip/stoop' && github.repository_id == '1461965814' &&
-      github.event.pull_request.head.repo.id == 1461965814 &&
-      github.event.pull_request.head.repo.full_name == 'jwaldrip/stoop' &&
-      github.event.pull_request.base.ref == 'main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: main
-          path: trusted
-          persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          path: proposed
-          persist-credentials: false
-      - uses: google-github-actions/auth@c200f3691d83b41bf9bbd8638997a462592937ed # v2
-        with:
-          workload_identity_provider: projects/${{ vars.DNS_GCP_PROJECT_NUMBER }}/locations/global/workloadIdentityPools/stoop-dns-plan/providers/github
-          service_account: stoop-dns-plan@waldrip-net.iam.gserviceaccount.com
-      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
-        with:
-          version: '580.0.0'
-      - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
-        with:
-          terraform_version: '1.15.8'
-          terraform_wrapper: false
-      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
-      - name: Preview with a read-only identity
-        # The trusted script copies the state to a local backend and runs the trusted guard.
-        run: >-
-          stoop run --allow-network -- bash trusted/deploy/terraform/plan-readonly.sh
-          proposed/deploy/terraform trusted/deploy/terraform/check-plan.py
+          stoop run -- bash -n deploy/terraform/plan-readonly.sh
+          stoop run -- bash -n deploy/terraform/owner-bootstrap.sh
+          stoop run -- bash -n deploy/terraform/ensure-zone-iam.sh
+          stoop run -- bash -n deploy/terraform/check-current.sh
+          stoop run -- "$RUNNER_TEMP/bin/actionlint" .github/workflows/terraform-dns.yml
 
   preflight:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository_id == '1461965814'
@@ -103,7 +72,7 @@ jobs:
       - name: Verify protected environment
         env:
           GH_TOKEN: ${{ github.token }}
-        # stoop: unwrapped -- reads the current GitHub protection before acquiring cloud credentials.
+        # stoop: unwrapped -- reads current GitHub protection before cloud authentication.
         run: |
           set -euo pipefail
           gh api repos/jwaldrip/stoop/environments/stoop-dns-production > "$RUNNER_TEMP/env.json"
@@ -135,6 +104,8 @@ jobs:
           terraform_version: '1.15.8'
           terraform_wrapper: false
       - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
+        with:
+          scope: dns-preview
       - name: Preview the plan for approval
         id: preview
         run: >-
@@ -167,11 +138,16 @@ jobs:
         with:
           workload_identity_provider: projects/${{ vars.DNS_GCP_PROJECT_NUMBER }}/locations/global/workloadIdentityPools/stoop-dns-apply/providers/github
           service_account: stoop-dns-apply@waldrip-net.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
+        with:
+          version: '580.0.0'
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3.1.2
         with:
           terraform_version: '1.15.8'
           terraform_wrapper: false
       - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
+        with:
+          scope: dns-apply
       - name: Initialize backend
         # stoop: unwrapped -- initializes and locks the remote state backend.
         run: terraform -chdir=deploy/terraform init -lockfile=readonly -input=false
@@ -189,6 +165,14 @@ jobs:
             printf 'DNS plan changed since preview; refusing to apply.\n' >&2
             exit 1
           }
+      - name: Reject collisions and superseded DNS trees
+        run: |
+          set -euo pipefail
+          # The inner shell expands RUNNER_TEMP.
+          # shellcheck disable=SC2016
+          stoop run --allow-network -- sh -c 'gcloud dns record-sets list --project=waldrip-net --zone=stoop-build --name=metrics.stoop.build. --format=json > "$RUNNER_TEMP/dns-records.json"'
+          stoop run -- python3 deploy/terraform/check-collision.py "$RUNNER_TEMP/dns-plan.json" "$RUNNER_TEMP/dns-records.json"
+          stoop run --allow-network -- bash deploy/terraform/check-current.sh
       - name: Apply guarded plan
         # stoop: unwrapped -- applies an external side effect and must never be cached.
         run: terraform -chdir=deploy/terraform apply -input=false -no-color "$RUNNER_TEMP/dns.tfplan"

@@ -2,8 +2,8 @@ terraform {
   required_version = ">= 1.9.0"
 
   backend "gcs" {
-    bucket = "waldrip-net-terraform-state"
-    prefix = "stoop"
+    bucket = "stoop-build-dns-tfstate"
+    prefix = "dns"
   }
 
   required_providers {
