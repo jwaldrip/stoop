@@ -263,6 +263,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Select expected overlay phase
+        shell: bash
+        run: |
+          if grep -Eq '^pub const OVERLAY_VERSION: u32 = 1;' src/trace/version.rs; then
+            echo 'MATRIX_EXPECTED_PHASE=pre-flip' >> "$GITHUB_ENV"
+          elif grep -Eq '^pub const OVERLAY_VERSION: u32 = 2;' src/trace/version.rs; then
+            echo 'MATRIX_EXPECTED_PHASE=flip' >> "$GITHUB_ENV"
+          else
+            echo 'Unknown overlay phase in src/trace/version.rs' >&2
+            exit 1
+          fi
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -498,7 +509,12 @@ jobs:
           STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
-        run: python .matrix-workload.py nested_overlay
+        run: |
+          if [[ "$MATRIX_RUNNER" == windows-2022 ]]; then
+            python "$GITHUB_WORKSPACE/scripts/matrix/windows_nested.py"
+          else
+            python .matrix-workload.py nested_overlay
+          fi
       - name: native nested_overlay skip
         id: native_nested_overlay_skip
         continue-on-error: true
@@ -512,7 +528,12 @@ jobs:
           STOOP_SHIMS: 'off'
           STOOP_NO_RECORD: '0'
           STOOP_FULL: '0'
-        run: python .matrix-workload.py nested_overlay
+        run: |
+          if [[ "$MATRIX_RUNNER" == windows-2022 ]]; then
+            python "$GITHUB_WORKSPACE/scripts/matrix/windows_nested.py"
+          else
+            python .matrix-workload.py nested_overlay
+          fi
       - name: native dir-rename record
         id: native_dir_rename_record
         continue-on-error: true

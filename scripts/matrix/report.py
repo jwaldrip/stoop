@@ -116,12 +116,13 @@ def render(result):
     unsupported = result.get("observations", {}).get("windows-unsupported")
     if unsupported is not None:
         lines.extend(["", "### Unsupported Windows build", "",
-                      "| Expected behavior | Exit | Command ran | Proof | Message |",
-                      "| --- | --- | --- | --- | --- |"])
-        cells = [unsupported.get("passed"), unsupported.get("exit"),
-                 unsupported.get("command_ran", "unknown"), unsupported.get("proof"),
-                 unsupported.get("output", "").strip()]
-        lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
+                      "| Mode | Phase | Passed | Exit | Command ran | Proof | Job | Message |",
+                      "| --- | --- | --- | --- | --- | --- | --- | --- |"])
+        for mode, item in unsupported.items():
+            cells = [mode, item.get("phase"), item.get("passed"), item.get("exit"),
+                     item.get("command_ran", "unknown"), item.get("proof"), item.get("job"),
+                     item.get("output", "").strip()]
+            lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     sandbox = result.get("observations", {}).get("ci-sandbox", [])
     if sandbox:
         lines.extend(["", "### GitHub runner sandbox outcome", "",

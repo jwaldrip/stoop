@@ -109,17 +109,15 @@ def collect(runner, steps):
     modes = ("native", "overlay")
     refusal_path = evidence / "refusal.json"
     unsupported = runner == "windows-2022"
-    refused = False
     if unsupported:
-        if refusal_path.is_file():
-            observation = json.loads(refusal_path.read_text(encoding="utf-8"))
-            result["observations"]["windows-unsupported"] = observation
-            refused = (observation.get("passed") is True
-                       and windows_refusal_matches(observation.get("exit"), observation.get("output", ""),
-                                                   observation.get("proof")))
-        if not refused:
-            result["failures"].append("Windows unsupported-build behavior did not match the slice X baseline")
-    for workload in fixtures.WORKLOADS:
+        phase = os.environ.get("MATRIX_EXPECTED_PHASE", "")
+        observation = json.loads(refusal_path.read_text(encoding="utf-8")) if refusal_path.is_file() else {}
+        result["observations"]["windows-unsupported"] = observation
+        for mode in ("default", "auto", "overlay"):
+            item = observation.get(mode, {})
+            if not windows_refusal_matches(phase, mode, item.get("exit"), item.get("output", ""),
+                                           item.get("proof", True), item.get("job", True)):
+                result["failures"].append(f"Windows unsupported-build {mode} control failed for phase {phase}")
         row = {}
         result["measurements"][workload] = row
         for mode in modes:
@@ -136,8 +134,39 @@ def collect(runner, steps):
                     "step_names": {"record": f"{mode} {workload} record", "skip": f"{mode} {workload} skip"},
                     "outcomes": {"record": first, "skip": second}, "execution_count": count}
             row[label] = item
-            if refused and mode == "overlay":
-                item["reason"] = "overlay unavailable on this Windows build; see windows-unsupported observation"
+            if unsupported and mode == "overlay":
+                phase = os.environ.get("MATRIX_EXPECTED_PHASE", "")
+                pair_path = evidence / "pairs" / (mode + "-" + workload + ".json")
+                pair = json.loads(pair_path.read_text(encoding="utf-8")) if pair_path.is_file() else {}
+                proof_exists = bool(list((store / "proofs").glob("*.json"))) if (store / "proofs").exists() else False
+                job_exists = bool(list((store / "jobs").glob("*.json"))) if (store / "jobs").exists() else False
+                passed = bool(pair) and all(windows_refusal_matches(
+                    phase, "overlay", pair.get(stage, {}).get("exit"), pair.get(stage, {}).get("output", ""),
+                    proof_exists, job_exists, 0, "MATRIX_WORKLOAD_START") for stage in ("record", "skip"))
+                item["unsupported_control"] = {"phase": phase, "passed": passed, "proof": proof_exists, "job": job_exists,
+                                               "pair": pair}
+                if not passed:
+                    result["failures"].append(f"{workload} {label}: unsupported-build control failed")
+                continue
+            if unsupported and mode == "native" and workload == "nested_overlay":
+                phase = os.environ.get("MATRIX_EXPECTED_PHASE", "")
+                captures = []
+                for stage in ("record", "skip"):
+                    path = evidence / "nested-unsupported" / f"native_nested_overlay_{stage}.json"
+                    captures.append(json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {})
+                def nested_ok(entry):
+                    output = entry.get("output", "")
+                    if phase == "pre-flip":
+                        return (entry.get("exit") == 1 and not entry.get("proof", True) and not entry.get("job", True)
+                                and "unsupported Windows build " in output and "overlay requires build 26100 or later" in output
+                                and "returned non-zero exit status 2" in output and "INNER_EXECUTED" not in output)
+                    return windows_refusal_matches(phase, "overlay", entry.get("exit"), output,
+                                                   entry.get("proof", True), entry.get("job", True),
+                                                   0, "INNER_EXECUTED")
+                passed = all(nested_ok(entry) for entry in captures)
+                item["unsupported_control"] = {"phase": phase, "passed": passed, "captures": captures}
+                if not passed:
+                    result["failures"].append("native nested_overlay: unsupported-build inner control failed")
                 continue
             if mode != "native":
                 pair_path = evidence / "pairs" / (mode + "-" + workload + ".json")
@@ -200,28 +229,42 @@ def collect(runner, steps):
     return result
 
 
-def windows_refusal_matches(status, output, proof):
-    # Slice X changes this to require the command to run and return exit 7.
-    return status == 2 and "26100" in output and "REFUSAL_COMMAND_RAN" not in output and proof is False
+def windows_refusal_matches(phase, mode, status, output, proof, job, command_exit=7, marker="REFUSAL_COMMAND_RAN"):
+    import re
+    if phase not in {"pre-flip", "flip"} or mode not in {"default", "auto", "overlay"} or proof or job:
+        return False
+    old = re.search(r"unsupported Windows build \d+; overlay requires build 26100 or later", output)
+    new = re.search(r"not traced \(overlay could not start: unsupported Windows build \d+; the overlay needs build 26100 or later\); running without a proof", output)
+    if phase == "pre-flip":
+        if mode == "overlay":
+            return status == 2 and bool(old) and marker not in output
+        return status == command_exit and marker in output and not old and not new
+    return status == command_exit and marker in output and bool(new) and not old
 
 
-def refusal(binary):
+def refusal(binary, phase):
     root = BASE / "refusal"
     root.mkdir(parents=True, exist_ok=True)
-    store = BASE / "refusal-store"
-    command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "refusal",
-               "--observer", "overlay", "--", os.environ.get("COMSPEC", "cmd.exe"),
-               "/d", "/c", "echo REFUSAL_COMMAND_RAN & exit 7"]
-    process = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             text=True, errors="replace")
-    proof = (store / "proofs" / "refusal.json").is_file()
-    result = {"exit": process.returncode, "output": process.stdout, "proof": proof,
-              "command_ran": "REFUSAL_COMMAND_RAN" in process.stdout,
-              "passed": windows_refusal_matches(process.returncode, process.stdout, proof)}
+    results = {}
+    for mode in ("default", "auto", "overlay"):
+        store = BASE / ("refusal-store-" + mode)
+        command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", "refusal"]
+        if mode != "default":
+            command += ["--observer", mode]
+        command += ["--", os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c",
+                    "echo REFUSAL_COMMAND_RAN & exit 7"]
+        process = subprocess.run(command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                 text=True, errors="replace")
+        proof = bool(list((store / "proofs").glob("*.json"))) if (store / "proofs").exists() else False
+        job = bool(list((store / "jobs").glob("*.json"))) if (store / "jobs").exists() else False
+        results[mode] = {"phase": phase, "exit": process.returncode, "output": process.stdout,
+                         "proof": proof, "job": job,
+                         "command_ran": "REFUSAL_COMMAND_RAN" in process.stdout,
+                         "passed": windows_refusal_matches(phase, mode, process.returncode, process.stdout, proof, job)}
     path = BASE / "evidence" / "refusal.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(result, indent=2))
+    path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(results, indent=2))
 
 
 def main():
@@ -232,6 +275,7 @@ def main():
     parser.add_argument("--workload", choices=fixtures.WORKLOADS)
     parser.add_argument("--phase", choices=("record", "skip"))
     parser.add_argument("--binary", type=Path)
+    parser.add_argument("--expected-phase", choices=("pre-flip", "flip"), default=os.environ.get("MATRIX_EXPECTED_PHASE"))
     options = parser.parse_args()
     try:
         if options.operation == "prepare":
@@ -244,9 +288,9 @@ def main():
             steps = json.loads(os.environ.get("MATRIX_STEPS_JSON", "{}"))
             collect(options.runner, steps)
         else:
-            if not options.binary:
-                raise ValueError("refusal needs --binary")
-            refusal(options.binary.resolve())
+            if not options.binary or not options.expected_phase:
+                raise ValueError("refusal needs --binary and --expected-phase")
+            refusal(options.binary.resolve(), options.expected_phase)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"portable matrix: {error}", file=sys.stderr)
         return 1

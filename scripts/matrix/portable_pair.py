@@ -31,7 +31,7 @@ def main():
         process = subprocess.run([binary, *sys.argv[1:]], stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, text=True, errors="replace")
         results[phase] = {"exit": process.returncode, "seconds": time.perf_counter() - start,
-                          "skipped": "stoop: skip " in process.stdout}
+                          "skipped": "stoop: skip " in process.stdout, "output": process.stdout}
         print(process.stdout, end="", flush=True)
     path.write_text(json.dumps(results), encoding="utf-8")
     return results["record"]["exit"] or results["skip"]["exit"]

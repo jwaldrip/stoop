@@ -100,41 +100,19 @@ class RunnerReportTests(unittest.TestCase):
 
 
 class WindowsRefusalTests(unittest.TestCase):
-    def test_unsupported_baseline_requires_every_condition(self):
-        message = "unsupported Windows build; requires build 26100 or later"
-        self.assertTrue(portable.windows_refusal_matches(2, message, False))
-        self.assertFalse(portable.windows_refusal_matches(7, message, False))
-        self.assertFalse(portable.windows_refusal_matches(2, "unsupported", False))
-        self.assertFalse(portable.windows_refusal_matches(2, message + " REFUSAL_COMMAND_RAN", False))
-        self.assertFalse(portable.windows_refusal_matches(2, message, True))
-
-    def test_collector_requires_refusal_and_preserves_native_control(self):
-        with tempfile.TemporaryDirectory() as temp:
-            base = Path(temp)
-            (base / "evidence").mkdir()
-            (base / "markers").mkdir()
-            (base / "markers/native-nested").write_text("run\nrun\n")
-            (base / "mounts-before.json").write_text("[]")
-            observation = {"exit": 2, "output": "unsupported; requires 26100", "proof": False,
-                           "command_ran": False, "passed": True}
-            refusal = base / "evidence/refusal.json"
-            refusal.write_text(json.dumps(observation))
-            steps = {"native_nested_record": {"outcome": "success"},
-                     "native_nested_skip": {"outcome": "success"},
-                     "overlay_nested_record": {"outcome": "failure"},
-                     "overlay_nested_skip": {"outcome": "failure"}}
-            with patch.object(portable, "BASE", base), patch.object(fixtures, "WORKLOADS", ("nested",)), \
-                 patch.object(portable.sys, "platform", "win32"), patch.object(portable, "mount_snapshot", return_value=[]):
-                result = portable.collect("windows-2022", steps)
-                self.assertEqual(result["failures"], [])
-                self.assertEqual(result["measurements"]["nested"]["native"]["execution_count"], 2)
-                self.assertEqual(result["measurements"]["nested"]["smb"]["records"], [])
-                self.assertIn("requires 26100", report.render(result))
-                observation["exit"] = 7
-                refusal.write_text(json.dumps(observation))
-                broken = portable.collect("windows-2022", steps)
-                self.assertTrue(any("unsupported-build" in failure for failure in broken["failures"]))
-
+    def test_phase_controls_reject_other_phase_and_any_proof(self):
+        old = "stoop: unsupported Windows build 20348; overlay requires build 26100 or later"
+        new = ("stoop: not traced (overlay could not start: unsupported Windows build 20348; "
+               "the overlay needs build 26100 or later); running without a proof\nREFUSAL_COMMAND_RAN")
+        self.assertTrue(portable.windows_refusal_matches("pre-flip", "overlay", 2, old, False, False))
+        self.assertFalse(portable.windows_refusal_matches("flip", "overlay", 2, old, False, False))
+        for mode in ("default", "auto", "overlay"):
+            self.assertTrue(portable.windows_refusal_matches("flip", mode, 7, new, False, False))
+            self.assertFalse(portable.windows_refusal_matches("flip", mode, 7, new, True, False))
+            self.assertFalse(portable.windows_refusal_matches("flip", mode, 7, new, False, True))
+            self.assertFalse(portable.windows_refusal_matches("flip", mode, 2, new, False, False))
+        self.assertFalse(portable.windows_refusal_matches("pre-flip", "overlay", 7, new, False, False))
+        self.assertTrue(portable.windows_refusal_matches("pre-flip", "default", 7, "REFUSAL_COMMAND_RAN", False, False))
 
 class FixtureTests(unittest.TestCase):
     def test_nested_overlay_forces_the_inner_observer(self):
