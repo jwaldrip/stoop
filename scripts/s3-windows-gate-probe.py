@@ -27,8 +27,9 @@ if case in ('read', 'held'):
     print('S3PROBE child_read', held.read(), flush=True)
     if case == 'read':
         held.close()
+target = 'z' * int(case[3:]) if case.startswith('len') else 'z'
 if tool == 'msys':
-    cmd = [shutil.which('sh'), '-c', 'mv y yold && mv x y' if case in ('matrix', 'created') else 'mv x z']
+    cmd = [shutil.which('sh'), '-c', 'mv y yold && mv x y' if case in ('matrix', 'created') else 'mv x ' + target]
 elif tool == 'cmd':
     cmd = [os.environ['COMSPEC'], '/d', '/c', 'ren x z']
 else:
@@ -71,6 +72,10 @@ def prepare():
     nested.mkdir()
     (nested / 'input.txt').write_text('nested input\n')
     (nested / '.probe-nested.py').write_text(NESTED)
+    scan = BASE / 'scan'
+    scan.mkdir()
+    (scan / 'input.txt').write_text('GITHUB_ACTIONS\n')
+    (scan / '.probe-scan.py').write_text("from pathlib import Path\nprint('SCAN_EXECUTED', Path('input.txt').read_text(), flush=True)\n")
     print('S3PROBE prepared nested', nested, 'binary', BIN, flush=True)
 
 
@@ -79,7 +84,8 @@ def probe_rename():
         return
     cases = [('matrix', 'msys'), ('created', 'msys'), ('empty', 'msys'),
              ('unread', 'msys'), ('read', 'msys'), ('held', 'msys'),
-             ('unread', 'cmd'), ('read', 'cmd'), ('unread', 'pwsh'), ('read', 'pwsh')]
+             ('unread', 'cmd'), ('read', 'cmd'), ('unread', 'pwsh'), ('read', 'pwsh'),
+             ('len1', 'msys'), ('len2', 'msys'), ('len3', 'msys'), ('len4', 'msys')]
     logs = BASE / 'rename-logs'
     logs.mkdir()
     for case, tool in cases:
@@ -149,7 +155,9 @@ def probe_git():
     print('S3PROBE B root', root, 'realpath', os.path.realpath(root), flush=True)
     command(['whoami', '/user'])
     command(['icacls', root])
-    command(['pwsh', '-NoProfile', '-Command', '(Get-Acl -LiteralPath $args[0]) | Format-List Owner,Group,AccessToString', str(root)])
+    acl_env = os.environ.copy()
+    acl_env['S3_PROBE_ACL_ROOT'] = str(root)
+    command(['pwsh', '-NoProfile', '-Command', '(Get-Acl -LiteralPath $env:S3_PROBE_ACL_ROOT) | Format-List Owner,Group,AccessToString'], env=acl_env)
     manual = '''import os,subprocess,sys\nargs=sys.argv[1:]\nprint('S3PROBE manual_cwd',os.getcwd(),'PATH',os.environ.get('PATH'),flush=True)\ntry:\n p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)\n print('S3PROBE manual_exit',p.returncode,'stderr',p.stderr.decode(errors='replace'),'stdout',repr(p.stdout),flush=True)\nexcept OSError as e: print('S3PROBE manual_spawn_error',repr(e),flush=True)\n'''
     options = ['--no-pager', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
                '-c', 'maintenance.auto=false', '-c', 'protocol.allow=never']
@@ -168,8 +176,8 @@ def probe_git():
         command(args, cwd=root, env=env)
 
 
-def dump_proof():
-    store = BASE / 'nested-store' / 'proofs'
+def dump_proof(store_name='nested-store'):
+    store = BASE / store_name / 'proofs'
     files = sorted(store.glob('*.json')) if store.exists() else []
     print('S3PROBE proof_files', [str(p) for p in files], flush=True)
     for path in files:
@@ -187,6 +195,52 @@ def dump_proof():
                       'inputs', [i.get('path') for i in proof.get('inputs', [])], flush=True)
         except (OSError, ValueError) as error:
             print('S3PROBE proof_read_error', repr(error), flush=True)
+
+
+def native_length_test():
+    if os.name != 'nt':
+        return
+    import ctypes
+    import struct
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    nt = ctypes.WinDLL('ntdll')
+    kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                  ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    nt.NtSetInformationFile.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int32]
+    nt.NtSetInformationFile.restype = ctypes.c_int32
+    nt.RtlNtStatusToDosError.argtypes = [ctypes.c_int32]
+    nt.RtlNtStatusToDosError.restype = ctypes.c_uint32
+    class IoStatus(ctypes.Structure):
+        _fields_ = [('status', ctypes.c_ssize_t), ('information', ctypes.c_size_t)]
+    invalid = ctypes.c_void_p(-1).value
+    for length in (22, 24):
+        root = BASE / ('direct-' + str(length))
+        root.mkdir()
+        (root / 'x').mkdir()
+        parent = kernel.CreateFileW(str(root), 0x001000a6, 7, None, 3, 0x02000000, None)
+        source = kernel.CreateFileW(str(root / 'x'), 0x00110081, 7, None, 3, 0x02000000, None)
+        if parent == invalid or source == invalid:
+            print('S3PROBE direct open failed', length, ctypes.get_last_error(), flush=True)
+            if parent != invalid:
+                kernel.CloseHandle(parent)
+            if source != invalid:
+                kernel.CloseHandle(source)
+            continue
+        try:
+            data = ctypes.create_string_buffer(24)
+            struct.pack_into('<I', data, 0, 3)
+            struct.pack_into('<Q', data, 8, parent)
+            struct.pack_into('<I', data, 16, 2)
+            data[20:22] = 'z'.encode('utf-16le')
+            io_status = IoStatus()
+            status = nt.NtSetInformationFile(source, ctypes.byref(io_status), data, length, 65)
+            print('S3PROBE direct native length', length, 'ntstatus', hex(status & 0xffffffff),
+                  'win32', nt.RtlNtStatusToDosError(status), 'target_exists', (root / 'z').exists(), flush=True)
+        finally:
+            kernel.CloseHandle(source)
+            kernel.CloseHandle(parent)
 
 
 def probe_drive():
@@ -225,4 +279,4 @@ def probe_drive():
 
 
 if __name__ == '__main__':
-    {'prepare': prepare, 'rename': probe_rename, 'git': probe_git, 'dump': dump_proof, 'drive': probe_drive}[sys.argv[1]]()
+    {'prepare': prepare, 'rename': probe_rename, 'direct': native_length_test, 'git': probe_git, 'dump': dump_proof, 'dump-scan': lambda: dump_proof('scan-store'), 'drive': probe_drive}[sys.argv[1]]()

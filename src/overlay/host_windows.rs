@@ -499,6 +499,12 @@ fn named_info(file: &File, dir: &File, name: &OsStr, class: i32, flags: u32) -> 
             class,
         )
     };
+    if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+        eprintln!(
+            "S3PROBE native info class={class} name_utf16_bytes={len} buffer_length={} ntstatus={:#010x}",
+            20 + len, result as u32
+        );
+    }
     if result < 0 {
         Err(io::Error::from_raw_os_error(
             unsafe { RtlNtStatusToDosError(result) } as i32,

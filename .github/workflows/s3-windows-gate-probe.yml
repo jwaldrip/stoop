@@ -27,6 +27,9 @@ jobs:
       - name: Compare directory renames
         shell: pwsh
         run: python scripts/s3-windows-gate-probe.py rename
+      - name: Compare native rename information lengths
+        shell: pwsh
+        run: python scripts/s3-windows-gate-probe.py direct
       - name: Diagnose archived Git checkout
         shell: pwsh
         run: python scripts/s3-windows-gate-probe.py git
@@ -67,6 +70,40 @@ jobs:
         if: always()
         shell: pwsh
         run: python scripts/s3-windows-gate-probe.py dump
+      - name: Environment substring first
+        if: always()
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/s3-windows-gate/scan
+        shell: stoop sh --observer overlay {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/scan-store
+          STOOP_SCOPE: s3-windows-gate-scan
+          STOOP_SHIMS: 'off'
+          STOOP_REPORT: 'off'
+          STOOP_DEBUG: '1'
+          STOOP_PROBE_DIAG: '1'
+        run: python .probe-scan.py
+      - name: Inspect first substring proof
+        if: always()
+        shell: pwsh
+        run: python scripts/s3-windows-gate-probe.py dump-scan
+      - name: Environment substring second
+        if: always()
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/s3-windows-gate/scan
+        shell: stoop sh --observer overlay {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/scan-store
+          STOOP_SCOPE: s3-windows-gate-scan
+          STOOP_SHIMS: 'off'
+          STOOP_REPORT: 'off'
+          STOOP_DEBUG: '1'
+          STOOP_PROBE_DIAG: '1'
+        run: python .probe-scan.py
+      - name: Inspect second substring proof
+        if: always()
+        shell: pwsh
+        run: python scripts/s3-windows-gate-probe.py dump-scan
       - name: Check subst and physical drive roots
         if: always()
         shell: pwsh
@@ -132,3 +169,35 @@ jobs:
       - name: Inspect second proof
         if: always()
         run: python scripts/s3-windows-gate-probe.py dump
+      - name: Environment substring first
+        if: always()
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/s3-windows-gate/scan
+        shell: stoop sh --observer overlay {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/scan-store
+          STOOP_SCOPE: s3-windows-gate-scan
+          STOOP_SHIMS: 'off'
+          STOOP_REPORT: 'off'
+          STOOP_DEBUG: '1'
+          STOOP_PROBE_DIAG: '1'
+        run: python .probe-scan.py
+      - name: Inspect first substring proof
+        if: always()
+        run: python scripts/s3-windows-gate-probe.py dump-scan
+      - name: Environment substring second
+        if: always()
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}/s3-windows-gate/scan
+        shell: stoop sh --observer overlay {0}
+        env:
+          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/scan-store
+          STOOP_SCOPE: s3-windows-gate-scan
+          STOOP_SHIMS: 'off'
+          STOOP_REPORT: 'off'
+          STOOP_DEBUG: '1'
+          STOOP_PROBE_DIAG: '1'
+        run: python .probe-scan.py
+      - name: Inspect second substring proof
+        if: always()
+        run: python scripts/s3-windows-gate-probe.py dump-scan
