@@ -218,7 +218,13 @@ fn launch_request(
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
         .map_err(|_| failure(io::Error::other("random source unavailable"), false, false))?;
     let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
-    let dir = SocketDirectory(std::env::temp_dir().join(format!("stoop-linux-{name}")));
+    let temporary = std::env::temp_dir();
+    let dir = SocketDirectory(super::launch::socket_directory(
+        Some(&temporary),
+        &format!("stoop-linux-{name}"),
+        "control",
+        super::launch::unix_socket_path_limit(),
+    ));
     std::fs::create_dir(&dir.0).map_err(|e| failure(e, false, false))?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))
