@@ -159,9 +159,6 @@ fn init(state: &State, body: &[u8]) -> io::Result<Vec<u8>> {
     let readahead = get_u32(body, 8)?.min(MAX_WRITE);
     let offered = get_u32(body, 12)?;
     let mut supported = wire::FUSE_ASYNC_READ | wire::FUSE_BIG_WRITES;
-    if minor >= 23 {
-        supported |= wire::FUSE_NO_OPEN_SUPPORT;
-    }
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if minor >= 28 && page_size > 0 {
         supported |= wire::FUSE_MAX_PAGES;
@@ -400,11 +397,10 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             created(state, req.nodeid, source, &a, false)
         }
         14 => {
-            get_u32(req.body, 0)?;
+            let flags = get_u32(req.body, 0)?;
             let node = state.node(req.nodeid)?;
-            if state.flags() & wire::FUSE_NO_OPEN_SUPPORT != 0 {
-                return Err(errno(libc::ENOSYS));
-            }
+            // OPEN is always answered: the kernel then pins one descriptor per open file for its
+            // lifetime, so reads and writes after an unlink or replace still reach the file.
             let a = state.host.getattr(node)?;
             if a.kind == Kind::Dir {
                 return Err(errno(libc::EISDIR));
@@ -412,6 +408,7 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             if a.kind == Kind::Symlink {
                 return Err(errno(libc::ELOOP));
             }
+            state.host.open(node, flags)?;
             Ok(opened(0, true))
         }
         15 => {
@@ -460,6 +457,9 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
         }
         18 => {
             get_u64(req.body, 0)?;
+            if let Ok(node) = state.node(req.nodeid) {
+                state.host.release(node);
+            }
             Ok(Vec::new())
         }
         20 | 30 => {
@@ -492,11 +492,12 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
             let flags = get_u32(req.body, 0)?;
             let mode = get_u32(req.body, 4)? & 0o7777;
             let name = one_name(req.body.get(16..).ok_or_else(wire::invalid)?)?;
-            let (node, a) = state.host.create(
+            let (node, a) = state.host.create_open(
                 state.node(req.nodeid)?,
                 name,
                 NewKind::File { mode },
                 flags & libc::O_EXCL as u32 != 0,
+                flags,
             )?;
             if flags & libc::O_TRUNC as u32 != 0 {
                 let a = state.host.setattr(
@@ -516,5 +517,531 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
         }
         38 => Ok(Vec::new()),
         _ => Err(errno(libc::ENOSYS)),
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::overlay::host_unix::UnixHost;
+    use crate::overlay::Host;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Tree(PathBuf);
+    impl Tree {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "stoop-review-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(std::fs::canonicalize(path).unwrap())
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn host(roots: &[PathBuf]) -> Arc<dyn Host> {
+        Arc::new(UnixHost::new(roots, []).unwrap())
+    }
+
+    /// A State built the way the kernel builds one: an INIT request offering the capabilities a
+    /// 6.x kernel sends, so the flags that enable OPEN and RELEASE come from the real negotiation.
+    fn init_through_kernel(host: Arc<dyn Host>) -> State {
+        let state = State::new(host, 0);
+        let mut body = Vec::new();
+        put_u32(&mut body, FUSE_MAJOR);
+        put_u32(&mut body, FUSE_MINOR);
+        put_u32(&mut body, 128 * 1024);
+        put_u32(
+            &mut body,
+            wire::FUSE_ASYNC_READ
+                | wire::FUSE_BIG_WRITES
+                | wire::FUSE_NO_OPEN_SUPPORT
+                | wire::FUSE_MAX_PAGES,
+        );
+        init(&state, &body).unwrap();
+        state
+    }
+
+    fn readdir_body(handle: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        put_u64(&mut body, handle);
+        put_u64(&mut body, 0);
+        put_u32(&mut body, 4096);
+        body.resize(40, 0);
+        body
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    fn readdir_request(body: &[u8]) -> Request<'_> {
+        Request {
+            opcode: 28,
+            unique: 1,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            body,
+        }
+    }
+
+    #[test]
+    fn review_f13_first_readdir_lists_a_name_created_after_opendir() {
+        let tree = Tree::new("f13");
+        let host = host(std::slice::from_ref(&tree.0));
+        let state = State::new(host.clone(), 0);
+        let handle = state.open_directory(1).unwrap();
+        let root = state.node(1).unwrap();
+        host.create(
+            root,
+            OsStr::new("created-after-open"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        let body = readdir_body(handle);
+        let names = dispatch(&state, &readdir_request(&body)).unwrap();
+        assert!(
+            contains(&names, b"created-after-open"),
+            "the first READDIR omitted a name created after OPENDIR"
+        );
+    }
+
+    #[test]
+    fn review_f13_control_first_readdir_lists_a_name_created_before_opendir() {
+        let tree = Tree::new("f13c");
+        std::fs::write(tree.0.join("existing"), b"").unwrap();
+        let state = State::new(host(std::slice::from_ref(&tree.0)), 0);
+        let handle = state.open_directory(1).unwrap();
+        let body = readdir_body(handle);
+        let names = dispatch(&state, &readdir_request(&body)).unwrap();
+        assert!(contains(&names, b"existing"));
+    }
+
+    #[test]
+    fn review_f14r_unlinked_file_reads_and_writes_through_its_open_handle() {
+        let tree = Tree::new("f14r");
+        std::fs::write(tree.0.join("kept"), b"old").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let state = init_through_kernel(host.clone());
+        let (node, _) = host
+            .lookup(state.node(1).unwrap(), OsStr::new("kept"))
+            .unwrap();
+        let id = state.inode(node, 1).unwrap();
+        let call = |opcode: u32, body: &[u8]| {
+            dispatch(
+                &state,
+                &Request {
+                    opcode,
+                    unique: 1,
+                    nodeid: id,
+                    uid: 0,
+                    gid: 0,
+                    body,
+                },
+            )
+        };
+        let mut open = Vec::new();
+        put_u32(&mut open, libc::O_RDWR as u32);
+        call(14, &open).unwrap();
+        assert!(unix.pinned(node), "OPEN must pin the file");
+        std::fs::remove_file(tree.0.join("kept")).unwrap();
+        let mut read = Vec::new();
+        put_u64(&mut read, 0);
+        put_u64(&mut read, 0);
+        put_u32(&mut read, 16);
+        assert_eq!(call(15, &read).unwrap(), b"old");
+        let mut write = Vec::new();
+        put_u64(&mut write, 0);
+        put_u64(&mut write, 0);
+        put_u32(&mut write, 3);
+        write.resize(40, 0);
+        write.extend_from_slice(b"new");
+        call(16, &write).unwrap();
+        assert_eq!(call(15, &read).unwrap(), b"new");
+        let mut release = Vec::new();
+        put_u64(&mut release, 0);
+        release.resize(24, 0);
+        call(18, &release).unwrap();
+        assert!(!unix.pinned(node), "RELEASE must drop the descriptor");
+        assert!(
+            call(15, &read).is_err(),
+            "an unlinked file with no open must not read"
+        );
+    }
+
+    /// A5: a file unlinked while open still takes truncate and mode changes through its pin. Its
+    /// name is gone, so only the pinned descriptor can answer for it.
+    #[test]
+    fn review_f14r2_unlinked_open_file_truncates_and_chmods_through_its_pin() {
+        let tree = Tree::new("a5pin");
+        std::fs::write(tree.0.join("kept"), b"abcdef").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("kept")).unwrap();
+        host.open(node, libc::O_RDWR as u32).unwrap();
+        std::fs::remove_file(tree.0.join("kept")).unwrap();
+        let truncated = host
+            .setattr(
+                node,
+                &SetAttr {
+                    size: Some(3),
+                    ..SetAttr::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            truncated.size, 3,
+            "truncate reaches the unlinked file through its pin"
+        );
+        let chmodded = host
+            .setattr(
+                node,
+                &SetAttr {
+                    mode: Some(0o600),
+                    ..SetAttr::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            chmodded.mode & 0o7777,
+            0o600,
+            "chmod reaches the unlinked file through its pin"
+        );
+        let mut buf = [0u8; 8];
+        let (read, _) = host.read(node, 0, &mut buf).unwrap();
+        assert_eq!(
+            &buf[..read],
+            b"abc",
+            "the truncated bytes are the unlinked inode's"
+        );
+        let owner = host.setattr(
+            node,
+            &SetAttr {
+                uid: Some(0),
+                ..SetAttr::default()
+            },
+        );
+        assert!(
+            owner.is_err(),
+            "a name-based change to an unlinked file is refused"
+        );
+        host.release(node);
+    }
+
+    /// F2N: a command opens a file, replaces its name, then reads through the open descriptor. The
+    /// bytes it reads are the bytes the name had, so the prior binds as an input and the next run
+    /// sees the replacement. Refusing without binding would let the next run skip the change.
+    #[test]
+    fn review_f2n_read_through_pin_after_replace_binds_the_prior() {
+        let tree = Tree::new("f2n");
+        std::fs::write(tree.0.join("config"), b"old\n").unwrap();
+        std::fs::write(tree.0.join("tmp"), b"new\n").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let state = init_through_kernel(host.clone());
+        let root = state.node(1).unwrap();
+        let (config, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        let config_id = state.inode(config, 1).unwrap();
+        let open = open_body(libc::O_RDONLY as u32);
+        dispatch(
+            &state,
+            &Request {
+                opcode: 14,
+                unique: 1,
+                nodeid: config_id,
+                uid: 0,
+                gid: 0,
+                body: &open,
+            },
+        )
+        .unwrap();
+        host.rename(root, OsStr::new("tmp"), root, OsStr::new("config"))
+            .unwrap();
+        let mut read = Vec::new();
+        put_u64(&mut read, 0);
+        put_u64(&mut read, 0);
+        put_u32(&mut read, 16);
+        let bytes = dispatch(
+            &state,
+            &Request {
+                opcode: 15,
+                unique: 1,
+                nodeid: config_id,
+                uid: 0,
+                gid: 0,
+                body: &read,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            bytes, b"old\n",
+            "the pinned descriptor reads the replaced bytes"
+        );
+        drop(state);
+        drop(host);
+        let trace = Arc::try_unwrap(unix)
+            .ok()
+            .expect("the test holds the only host reference")
+            .finish();
+        assert!(
+            trace.unsound.is_empty(),
+            "the proof is not refused: {:?}",
+            trace.unsound
+        );
+        assert!(
+            trace.bound_priors.contains("config"),
+            "the replaced name's prior binds as an input"
+        );
+    }
+
+    /// F2N control: a read with no pinned descriptor cannot reach the replaced file's bytes, so the
+    /// proof is refused rather than bound to bytes the command never read.
+    #[test]
+    fn review_f2n_read_without_a_pin_after_replace_refuses_the_proof() {
+        let tree = Tree::new("f2nnp");
+        std::fs::write(tree.0.join("config"), b"old\n").unwrap();
+        std::fs::write(tree.0.join("tmp"), b"new\n").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let root = host.root(0);
+        let (config, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.rename(root, OsStr::new("tmp"), root, OsStr::new("config"))
+            .unwrap();
+        let mut buf = [0u8; 8];
+        assert!(
+            host.read(config, 0, &mut buf).is_err(),
+            "without a pin the replaced bytes are unreachable"
+        );
+        drop(host);
+        let trace = Arc::try_unwrap(unix)
+            .ok()
+            .expect("the test holds the only host reference")
+            .finish();
+        assert!(
+            trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("cannot reach")),
+            "the proof is refused: {:?}",
+            trace.unsound
+        );
+    }
+
+    fn open_body(flags: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        put_u32(&mut body, flags);
+        body
+    }
+
+    fn release_body(handle: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        put_u64(&mut body, handle);
+        body.resize(24, 0);
+        body
+    }
+
+    fn create_request(flags: u32, name: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        put_u32(&mut body, flags);
+        put_u32(&mut body, 0o444);
+        put_u32(&mut body, 0);
+        put_u32(&mut body, 0);
+        body.extend_from_slice(name.as_bytes());
+        body.push(0);
+        body
+    }
+
+    /// A read-only open never holds a writable descriptor, so a binary that is running (ETXTBSY)
+    /// or on a read-only mount (EROFS) can still be read through the pin.
+    #[test]
+    fn review_f14r2_read_only_open_pins_a_read_only_descriptor() {
+        let tree = Tree::new("f14r2ro");
+        std::fs::write(tree.0.join("kept"), b"old").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let state = init_through_kernel(host.clone());
+        let (node, _) = host
+            .lookup(state.node(1).unwrap(), OsStr::new("kept"))
+            .unwrap();
+        let id = state.inode(node, 1).unwrap();
+        let call = |opcode: u32, body: &[u8]| {
+            dispatch(
+                &state,
+                &Request {
+                    opcode,
+                    unique: 1,
+                    nodeid: id,
+                    uid: 0,
+                    gid: 0,
+                    body,
+                },
+            )
+        };
+        call(14, &open_body(libc::O_RDONLY as u32)).unwrap();
+        assert_eq!(
+            unix.pin_access(node),
+            Some(libc::O_RDONLY),
+            "a read-only open must not hold a writable descriptor"
+        );
+    }
+
+    /// A writing open on a read-only pin upgrades it on the same inode, so the writes that follow
+    /// reach the file the command opened, even after its name was replaced.
+    #[test]
+    fn review_f14r2_writing_open_upgrades_a_read_only_pin_on_the_same_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let tree = Tree::new("f14r2up");
+        std::fs::write(tree.0.join("kept"), b"old").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let state = init_through_kernel(host.clone());
+        let (node, _) = host
+            .lookup(state.node(1).unwrap(), OsStr::new("kept"))
+            .unwrap();
+        let id = state.inode(node, 1).unwrap();
+        let call = |opcode: u32, body: &[u8]| {
+            dispatch(
+                &state,
+                &Request {
+                    opcode,
+                    unique: 1,
+                    nodeid: id,
+                    uid: 0,
+                    gid: 0,
+                    body,
+                },
+            )
+        };
+        call(14, &open_body(libc::O_RDONLY as u32)).unwrap();
+        let before = std::fs::metadata(tree.0.join("kept")).unwrap();
+        call(14, &open_body(libc::O_WRONLY as u32)).unwrap();
+        assert_eq!(
+            unix.pin_access(node),
+            Some(libc::O_RDWR),
+            "upgrade is O_RDWR"
+        );
+        let after = std::fs::metadata(tree.0.join("kept")).unwrap();
+        assert_eq!(
+            (before.dev(), before.ino()),
+            (after.dev(), after.ino()),
+            "the upgrade stays on the same inode"
+        );
+        std::fs::remove_file(tree.0.join("kept")).unwrap();
+        let mut write = Vec::new();
+        put_u64(&mut write, 0);
+        put_u64(&mut write, 0);
+        put_u32(&mut write, 3);
+        write.resize(40, 0);
+        write.extend_from_slice(b"new");
+        call(16, &write).unwrap();
+        let mut read = Vec::new();
+        put_u64(&mut read, 0);
+        put_u64(&mut read, 0);
+        put_u32(&mut read, 16);
+        assert_eq!(call(15, &read).unwrap(), b"new");
+    }
+
+    /// A file created with mode 0444 is written through the descriptor that created it. Git writes
+    /// its objects this way, and a host that is not root cannot reopen such a file for writing.
+    #[test]
+    fn review_f14r2_create_open_writes_through_its_creating_descriptor_at_mode_0444() {
+        let tree = Tree::new("f14r2cr");
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let state = init_through_kernel(host.clone());
+        let root = state.inode(state.node(1).unwrap(), 1).unwrap();
+        let created = dispatch(
+            &state,
+            &Request {
+                opcode: 35,
+                unique: 1,
+                nodeid: root,
+                uid: 0,
+                gid: 0,
+                body: &create_request((libc::O_CREAT | libc::O_WRONLY) as u32, "object"),
+            },
+        )
+        .unwrap();
+        let node_id = wire::get_u64(&created, 0).unwrap();
+        let mut write = Vec::new();
+        put_u64(&mut write, 0);
+        put_u64(&mut write, 0);
+        put_u32(&mut write, 3);
+        write.resize(40, 0);
+        write.extend_from_slice(b"abc");
+        dispatch(
+            &state,
+            &Request {
+                opcode: 16,
+                unique: 1,
+                nodeid: node_id,
+                uid: 0,
+                gid: 0,
+                body: &write,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(tree.0.join("object")).unwrap(), b"abc");
+    }
+
+    /// Creating and releasing many files leaves no descriptors behind: the creating descriptor is
+    /// the pin, and RELEASE drops it.
+    #[test]
+    fn review_f14r2_create_open_and_release_hold_no_descriptors() {
+        let tree = Tree::new("f14r2cnt");
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let state = init_through_kernel(host.clone());
+        let root = state.inode(state.node(1).unwrap(), 1).unwrap();
+        for index in 0..3_000 {
+            let created = dispatch(
+                &state,
+                &Request {
+                    opcode: 35,
+                    unique: 1,
+                    nodeid: root,
+                    uid: 0,
+                    gid: 0,
+                    body: &create_request(
+                        (libc::O_CREAT | libc::O_RDWR) as u32,
+                        &format!("f{index}"),
+                    ),
+                },
+            )
+            .unwrap();
+            let node_id = wire::get_u64(&created, 0).unwrap();
+            dispatch(
+                &state,
+                &Request {
+                    opcode: 18,
+                    unique: 1,
+                    nodeid: node_id,
+                    uid: 0,
+                    gid: 0,
+                    body: &release_body(0),
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            unix.open_descriptors(),
+            0,
+            "every create_open must be released"
+        );
     }
 }

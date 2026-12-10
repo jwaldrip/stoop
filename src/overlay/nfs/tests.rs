@@ -31,6 +31,7 @@ fn explicit_address_binds_exact_interface() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn appledouble_is_private_and_not_listed() {
     use crate::overlay::{Host, NewKind};
@@ -54,6 +55,43 @@ fn appledouble_is_private_and_not_listed() {
     assert_eq!(&bytes[..count], b"\0\0test");
     assert!(host.list(dir, false).unwrap().entries.is_empty());
     assert!(!root.join("._sample").exists());
+    let (metadata, _) = host
+        .lookup(dir, OsStr::new(".metadata_never_index"))
+        .unwrap();
+    assert_eq!(host.read(metadata, 0, &mut bytes).unwrap(), (0, true));
+    assert!(!root.join(".metadata_never_index").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn appledouble_is_an_ordinary_file_off_macos() {
+    use crate::overlay::{Host, NewKind};
+    use std::ffi::OsStr;
+    let root = PathBuf::from("/tmp").join(format!("stoop-nfs-sidecar-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let host = super::virtual_host::VirtualHost::new(Arc::new(TestHost::new(root.clone())));
+    let dir = host.root(0);
+    let (sidecar, _) = host
+        .create(
+            dir,
+            OsStr::new("._sample"),
+            NewKind::File { mode: 0o600 },
+            true,
+        )
+        .unwrap();
+    host.write(sidecar, 2, b"test").unwrap();
+    let mut bytes = [0; 8];
+    let (count, eof) = host.read(sidecar, 0, &mut bytes).unwrap();
+    assert!(eof);
+    assert_eq!(&bytes[..count], b"\0\0test");
+    assert_eq!(fs::read(root.join("._sample")).unwrap(), b"\0\0test");
+    assert!(host
+        .list(dir, false)
+        .unwrap()
+        .entries
+        .iter()
+        .any(|e| e.name.as_os_str() == OsStr::new("._sample")));
     let (metadata, _) = host
         .lookup(dir, OsStr::new(".metadata_never_index"))
         .unwrap();
@@ -838,4 +876,22 @@ fn linux_mount_conformance() {
         assert_eq!(overlay_values[name], overlay_expected, "{tier} {name}");
         println!("PASS {tier} {name}: native={native_expected} overlay={overlay_expected}");
     }
+}
+
+#[test]
+fn start_declares_no_opens_until_shutdown() {
+    let root = std::env::temp_dir().join(format!("stoop-nfs-declare-{}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let host = Arc::new(
+        crate::overlay::host_unix::UnixHost::new(std::slice::from_ref(&root), []).unwrap(),
+    );
+    assert!(!host.no_opens(), "a host starts without the declaration");
+    let mut server = NfsServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+    assert!(
+        host.no_opens(),
+        "NFS declares that it sends no opens while it serves"
+    );
+    server.shutdown().unwrap();
+    assert!(!host.no_opens(), "the declaration ends with the server");
+    fs::remove_dir_all(&root).unwrap();
 }

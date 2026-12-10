@@ -120,7 +120,12 @@ fn words64(values: &[u64]) -> Vec<u8> {
     out
 }
 fn open_body() -> Vec<u8> {
-    vec![0; 8]
+    open_body_with(libc::O_RDONLY as u32)
+}
+fn open_body_with(flags: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    wire::put_u32(&mut body, flags);
+    body
 }
 fn read_body(handle: u64, offset: u64, size: u32) -> Vec<u8> {
     let mut body = words64(&[handle, offset]);
@@ -163,7 +168,7 @@ fn protocol_round_trip_uses_host_and_stable_directory_snapshots() {
     let source = kernel.lookup(1, "source");
     let attr = kernel.call(3, source, &[]);
     assert_eq!(wire::get_u64(&attr, 24).unwrap(), 6);
-    let open = kernel.call(14, source, &open_body());
+    let open = kernel.call(14, source, &open_body_with(libc::O_RDWR as u32));
     let fh = wire::get_u64(&open, 0).unwrap();
     assert_eq!(fh, 0);
     assert_eq!(wire::get_u32(&open, 8).unwrap(), wire::FOPEN_KEEP_CACHE);
@@ -750,8 +755,11 @@ fn init_negotiates_only_supported_offered_capabilities() {
     let mut kernel = Kernel::new(fixture.host());
     let reply = kernel.init_flags(u32::MAX);
     let accepted = wire::get_u32(&reply, 12).unwrap();
-    let required = wire::FUSE_ASYNC_READ | wire::FUSE_BIG_WRITES | wire::FUSE_NO_OPEN_SUPPORT;
+    let required = wire::FUSE_ASYNC_READ | wire::FUSE_BIG_WRITES;
     assert_eq!(accepted & required, required);
+    // No-open support is never accepted: the kernel must send OPEN and RELEASE for every file so
+    // the host can pin one descriptor per open file for its lifetime.
+    assert_eq!(accepted & wire::FUSE_NO_OPEN_SUPPORT, 0);
     assert_eq!(accepted & !(required | wire::FUSE_MAX_PAGES), 0);
     if accepted & wire::FUSE_MAX_PAGES != 0 {
         assert!(u16::from_ne_bytes(reply[28..30].try_into().unwrap()) > 0);
@@ -761,44 +769,43 @@ fn init_negotiates_only_supported_offered_capabilities() {
 
 #[test]
 fn open_negotiation_and_file_handles_follow_the_kernel_contract() {
-    for offered in [0, wire::FUSE_NO_OPEN_SUPPORT] {
-        let fixture = Fixture::new();
-        fs::write(fixture.0.join("file"), b"abcdef").unwrap();
-        let mut kernel = Kernel::new(fixture.host());
-        let init = kernel.init_flags(offered);
-        assert_eq!(wire::get_u32(&init, 12).unwrap(), offered);
-        let node = kernel.lookup(1, "file");
-        let open = kernel.send(14, node, &open_body());
-        let (error, reply) = kernel.recv(open);
-        if offered == 0 {
-            assert_eq!(error, 0);
-            assert_eq!(wire::get_u64(&reply, 0).unwrap(), 0);
-            assert_eq!(wire::get_u32(&reply, 8).unwrap(), wire::FOPEN_KEEP_CACHE);
-        } else {
-            assert_eq!(error, -libc::ENOSYS);
-        }
-        for handle in [0, 0x1234_5678_9abc_def0] {
-            assert_eq!(kernel.call(15, node, &read_body(handle, 1, 3)), b"bcd");
-            let written = kernel.call(16, node, &write_body(handle, 2, b"c"));
-            assert_eq!(wire::get_u32(&written, 0).unwrap(), 1);
-            let mut sync = words64(&[handle]);
-            wire::put_u32(&mut sync, 0);
-            wire::put_u32(&mut sync, 0);
-            kernel.call(20, node, &sync);
-            kernel.call(18, node, &words64(&[handle, 0, 0]));
-        }
-        let created = kernel.call(35, 1, &create_body("created", 0o600));
-        assert_eq!(wire::get_u64(&created, 128).unwrap(), 0);
-        assert_eq!(
-            wire::get_u32(&created, 136).unwrap(),
-            wire::FOPEN_KEEP_CACHE
-        );
-        for opcode in [25, 31, 32, 33] {
-            let id = kernel.send(opcode, node, &words64(&[0, 0, 0]));
-            assert_eq!(kernel.recv(id).0, -libc::ENOSYS, "opcode {opcode}");
-        }
-        kernel.server.shutdown().unwrap();
+    // No-open support is never accepted, so OPEN is always answered and every open file holds
+    // one pinned descriptor until its RELEASE.
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("file"), b"abcdef").unwrap();
+    let mut kernel = Kernel::new(fixture.host());
+    let init = kernel.init_flags(wire::FUSE_NO_OPEN_SUPPORT);
+    assert_eq!(
+        wire::get_u32(&init, 12).unwrap() & wire::FUSE_NO_OPEN_SUPPORT,
+        0
+    );
+    let node = kernel.lookup(1, "file");
+    let open = kernel.send(14, node, &open_body_with(libc::O_RDWR as u32));
+    let (error, reply) = kernel.recv(open);
+    assert_eq!(error, 0);
+    assert_eq!(wire::get_u64(&reply, 0).unwrap(), 0);
+    assert_eq!(wire::get_u32(&reply, 8).unwrap(), wire::FOPEN_KEEP_CACHE);
+    for handle in [0, 0x1234_5678_9abc_def0] {
+        assert_eq!(kernel.call(15, node, &read_body(handle, 1, 3)), b"bcd");
+        let written = kernel.call(16, node, &write_body(handle, 2, b"c"));
+        assert_eq!(wire::get_u32(&written, 0).unwrap(), 1);
+        let mut sync = words64(&[handle]);
+        wire::put_u32(&mut sync, 0);
+        wire::put_u32(&mut sync, 0);
+        kernel.call(20, node, &sync);
+        kernel.call(18, node, &words64(&[handle, 0, 0]));
     }
+    let created = kernel.call(35, 1, &create_body("created", 0o600));
+    assert_eq!(wire::get_u64(&created, 128).unwrap(), 0);
+    assert_eq!(
+        wire::get_u32(&created, 136).unwrap(),
+        wire::FOPEN_KEEP_CACHE
+    );
+    for opcode in [25, 31, 32, 33] {
+        let id = kernel.send(opcode, node, &words64(&[0, 0, 0]));
+        assert_eq!(kernel.recv(id).0, -libc::ENOSYS, "opcode {opcode}");
+    }
+    kernel.server.shutdown().unwrap();
 }
 
 #[test]
