@@ -4,6 +4,20 @@
 import json
 import sys
 
+ACCOUNTS = {
+    "dns-plan": "serviceAccount:stoop-dns-plan@waldrip-net.iam.gserviceaccount.com",
+    "dns-apply": "serviceAccount:stoop-dns-apply@waldrip-net.iam.gserviceaccount.com",
+}
+GRANTS = {
+    "roles/dns.reader": {ACCOUNTS["dns-plan"], ACCOUNTS["dns-apply"]},
+    "projects/waldrip-net/roles/stoopDnsRecordWriter": {ACCOUNTS["dns-apply"]},
+}
+
+
+def conflicts(bindings, role, member):
+    return any(binding["role"] == role and member in binding["members"] and binding.get("condition")
+               for binding in bindings)
+
 
 def merge(policy):
     if not isinstance(policy, dict) or not isinstance(policy.get("etag"), str) or not policy["etag"]:
@@ -16,17 +30,12 @@ def merge(policy):
                 or not isinstance(binding.get("members"), list)
                 or not all(isinstance(member, str) for member in binding["members"])):
             raise ValueError("malformed zone IAM binding")
-    grants = {
-        "roles/dns.reader": {
-            "serviceAccount:stoop-dns-plan@waldrip-net.iam.gserviceaccount.com",
-            "serviceAccount:stoop-dns-apply@waldrip-net.iam.gserviceaccount.com",
-        },
-        "projects/waldrip-net/roles/stoopDnsRecordWriter": {
-            "serviceAccount:stoop-dns-apply@waldrip-net.iam.gserviceaccount.com",
-        },
-    }
+    for role, members in GRANTS.items():
+        for member in sorted(members):
+            if conflicts(bindings, role, member):
+                raise ValueError(f"conditional binding already grants {role} to {member}; refusing an unconditional grant")
     changed = False
-    for role, members in grants.items():
+    for role, members in GRANTS.items():
         matches = [binding for binding in bindings if binding["role"] == role and not binding.get("condition")]
         present = {member for binding in matches for member in binding["members"]}
         missing = sorted(members - present)
@@ -52,7 +61,7 @@ def main():
             return 3
         with open(sys.argv[2], "w", encoding="utf-8") as stream:
             json.dump(policy, stream)
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         print(f"Zone IAM merge refused: {exc}", file=sys.stderr)
         return 1
     return 0

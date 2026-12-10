@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
-"""Reject a proposed first metrics DNS creation if any record already exists."""
+"""Refuse any planned DNS create that collides with a live record set."""
 
 import json
 import sys
 
 
+def key(record):
+    if not isinstance(record, dict):
+        raise ValueError("malformed DNS record")
+    name, kind = record.get("name"), record.get("type")
+    if not isinstance(name, str) or not name.endswith(".") or not isinstance(kind, str) or not kind:
+        raise ValueError("malformed DNS record name or type")
+    return name.lower(), kind.upper()
+
+
 def check(plan, records):
     if not isinstance(plan, dict) or not isinstance(plan.get("resource_changes"), list) or not isinstance(records, list):
         raise ValueError("invalid plan or DNS record inventory")
-    creating = False
+    creates = set()
     for resource in plan["resource_changes"]:
         if not isinstance(resource, dict) or not isinstance(resource.get("change"), dict):
             raise ValueError("malformed resource change")
         change = resource["change"]
-        after = change.get("after")
-        if (resource.get("type") == "google_dns_record_set" and change.get("actions") == ["create"]
-                and isinstance(after, dict) and after.get("name", "").lower().rstrip(".") == "metrics.stoop.build"):
-            creating = True
+        if resource.get("type") == "google_dns_record_set" and change.get("actions") == ["create"]:
+            creates.add(key(change.get("after")))
     for record in records:
-        if not isinstance(record, dict) or not isinstance(record.get("name"), str):
-            raise ValueError("malformed DNS record inventory")
-        if creating and record["name"].lower().rstrip(".") == "metrics.stoop.build":
-            raise ValueError("metrics.stoop.build already has a record set; refusing create")
+        identity = key(record)
+        if identity in creates:
+            raise ValueError(f"DNS record set {identity[0]} {identity[1]} already exists; refusing create")
     print("DNS creation collision check passed")
 
 

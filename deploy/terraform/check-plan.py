@@ -16,11 +16,26 @@ IMPORTS = {
 # Future reviewed changes may add (address, action-tuple) entries here.
 DESTRUCTIVE_RECORD_ACTIONS = set()
 RECORD_ACTIONS = {("no-op",), ("create",), ("update",)}
+PROTECTED_RECORDS = {
+    "google_dns_record_set.stoop_apex_a": ("waldrip-net", "stoop-build", "stoop.build.", "A"),
+    "google_dns_record_set.stoop_apex_aaaa": ("waldrip-net", "stoop-build", "stoop.build.", "AAAA"),
+    "google_dns_record_set.stoop_www": ("waldrip-net", "stoop-build", "www.stoop.build.", "CNAME"),
+}
 
 
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+def record_key(value, address):
+    require(isinstance(value, dict), f"missing record value: {address}")
+    require(value.get("project") == "waldrip-net", f"wrong project: {address}")
+    require(value.get("managed_zone") == "stoop-build", f"wrong managed zone: {address}")
+    name, kind = value.get("name"), value.get("type")
+    require(isinstance(name, str) and name.endswith(".") and len(name) > 1 and
+            isinstance(kind, str) and bool(kind), f"record name or type unknown: {address}")
+    return "waldrip-net", "stoop-build", name.lower(), kind.upper()
+
 
 
 def configuration(plan):
@@ -72,6 +87,7 @@ def check(plan):
     imports = set()
     actions_by_address = {}
     values_by_address = {}
+    record_keys = set()
     for resource in changes:
         require(isinstance(resource, dict), "malformed resource change")
         address, kind = resource.get("address"), resource.get("type")
@@ -105,9 +121,17 @@ def check(plan):
         value = change.get("after") if actions != ("delete",) else change.get("before")
         require(isinstance(value, dict) and value.get("project") == "waldrip-net", f"wrong project: {address}")
         if kind == "google_dns_record_set":
-            require(value.get("managed_zone") == "stoop-build", f"wrong managed zone: {address}")
-            require(isinstance(value.get("name"), str) and isinstance(value.get("type"), str),
-                    f"record name or type unknown: {address}")
+            key = record_key(value, address)
+            require(key not in record_keys, f"duplicate DNS record identity: {address}")
+            record_keys.add(key)
+            if address in PROTECTED_RECORDS:
+                require(key == PROTECTED_RECORDS[address], f"protected DNS identity changed: {address}")
+            if actions in (("create",), ("update",)):
+                require(key not in PROTECTED_RECORDS.values() and key[3] not in {"NS", "SOA"},
+                        f"protected DNS record cannot be created or updated: {address}")
+            if actions == ("update",):
+                require(record_key(change.get("before"), address) == key,
+                        f"record identity cannot change on update: {address}")
         else:
             require(value.get("name") == "stoop-build" and value.get("dns_name") == "stoop.build.",
                     "wrong managed zone identity")

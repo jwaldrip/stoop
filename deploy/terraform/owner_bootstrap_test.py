@@ -35,10 +35,14 @@ if a[:2] == ['projects','describe']: print('123456789'); sys.exit()
 if a[:3] == ['storage','buckets','describe']:
  if s['bucket'] is None: missing()
  emit(s['bucket']); sys.exit()
+if a[:2] == ['storage','ls']:
+ print('\n'.join(s['objects'])); sys.exit()
 if a[:3] == ['storage','buckets','create']:
- s['bucket']={'projectNumber':'123456789','iamConfiguration':{'uniformBucketLevelAccess':{'enabled':True},'publicAccessPrevention':'enforced'},'versioning':{'enabled':False}}
+ s['bucket']={'projectNumber':'123456789','iamConfiguration':{'uniformBucketLevelAccess':{'enabled':True},'publicAccessPrevention':'enforced'},'versioning':{'enabled':False},'labels':{}}
  record('bucket create'); sys.exit()
 if a[:3] == ['storage','buckets','update']:
+ if any(x.startswith('--update-labels=') for x in a):
+  s['bucket']['labels'].update(dict([value('update-labels').split('=',1)])); record('bucket label'); sys.exit()
  s['bucket']['versioning']['enabled']=True; record('bucket versioning'); sys.exit()
 if a[:3] == ['storage','buckets','get-iam-policy']: emit(s['bucket_policy']); sys.exit()
 if a[:3] == ['storage','buckets','add-iam-policy-binding']:
@@ -61,6 +65,12 @@ if a[:4] == ['iam','workload-identity-pools','providers','describe']:
  pool=value('workload-identity-pool')
  if pool not in s['providers']: missing()
  emit(s['providers'][pool]); sys.exit()
+if a[:4] == ['iam','workload-identity-pools','providers','list']:
+ pool=value('workload-identity-pool')
+ if pool not in s['pools']: missing()
+ names=['github'] if pool in s['providers'] else []
+ names+=s['foreign_providers'].get(pool, [])
+ emit([{'name': f'projects/123456789/locations/global/workloadIdentityPools/{pool}/providers/{n}'} for n in names]); sys.exit()
 if a[:4] == ['iam','workload-identity-pools','providers','create-oidc']:
  if not s['interrupted']:
   s['interrupted']=True; save(); print('simulated interruption',file=sys.stderr); sys.exit(1)
@@ -77,28 +87,56 @@ raise RuntimeError('unexpected command '+str(a))
 '''
 
 
+def base_state(**overrides):
+    state = {"writes": [], "bucket": None, "bucket_policy": {"bindings": []},
+             "accounts": {}, "account_policies": {}, "pools": {}, "providers": {},
+             "foreign_providers": {}, "objects": [], "role": None,
+             "zone": {"etag": "before", "bindings": [{"role": "roles/dns.admin", "members": ["user:owner@example.com"]}]},
+             "variable": None, "interrupted": False}
+    state.update(overrides)
+    return state
+
+
+def set_up(temp, state):
+    path = temp / "state.json"
+    path.write_text(json.dumps(state))
+    for executable in ("gcloud", "curl", "gh"):
+        mock = temp / executable
+        mock.write_text(MOCK)
+        mock.chmod(0o755)
+    env = dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", MOCK_STATE=str(path))
+    return path, env
+
+
+COMMAND = ["bash", str(ROOT / "owner-bootstrap.sh")]
+
+def labelled_bucket(labels=None):
+    return {"projectNumber": "123456789",
+            "iamConfiguration": {"uniformBucketLevelAccess": {"enabled": True}, "publicAccessPrevention": "enforced"},
+            "versioning": {"enabled": True},
+            "labels": {"purpose": "stoop-dns-tfstate"} if labels is None else labels}
+
+
 class OwnerBootstrapTest(unittest.TestCase):
     def test_interrupted_bootstrap_resumes_and_next_rerun_is_read_only(self):
         with tempfile.TemporaryDirectory() as directory:
-            temp = Path(directory)
-            state = temp / "state.json"
-            state.write_text(json.dumps({"writes": [], "bucket": None, "bucket_policy": {"bindings": []},
-                "accounts": {}, "account_policies": {}, "pools": {}, "providers": {}, "role": None,
-                "zone": {"etag": "before", "bindings": [{"role": "roles/dns.admin", "members": ["user:owner@example.com"]}]},
-                "variable": None, "interrupted": False}))
-            for executable in ("gcloud", "curl", "gh"):
-                path = temp / executable
-                path.write_text(MOCK)
-                path.chmod(0o755)
-            env = dict(os.environ, PATH=f"{temp}:{os.environ['PATH']}", MOCK_STATE=str(state))
-            command = ["bash", str(ROOT / "owner-bootstrap.sh")]
-            interrupted = subprocess.run(command, env=env, text=True, capture_output=True)
+            state, env = set_up(Path(directory), base_state())
+            interrupted = subprocess.run(COMMAND, env=env, text=True, capture_output=True)
             self.assertNotEqual(interrupted.returncode, 0)
             self.assertIn("simulated interruption", interrupted.stderr)
-            resumed = subprocess.run(command, env=env, text=True, capture_output=True)
+            # Zero-provider case: the interruption left both pools without a provider.
+            pending = json.loads(state.read_text())
+            self.assertEqual(set(pending["pools"]), {"stoop-dns-plan", "stoop-dns-apply"})
+            self.assertEqual(pending["providers"], {})
+            resumed = subprocess.run(COMMAND, env=env, text=True, capture_output=True)
             self.assertEqual(resumed.returncode, 0, resumed.stderr)
             complete = json.loads(state.read_text())
+            # The resume creates only the pinned providers; the pools are not created twice.
+            self.assertEqual(complete["writes"].count("pool create"), 2)
+            self.assertEqual(complete["writes"].count("provider create"), 2)
             self.assertTrue(complete["bucket"]["versioning"]["enabled"])
+            self.assertEqual(complete["bucket"]["labels"], {"purpose": "stoop-dns-tfstate"})
+            self.assertEqual(complete["writes"].count("bucket label"), 1)
             self.assertEqual(complete["bucket"]["iamConfiguration"]["publicAccessPrevention"], "enforced")
             self.assertIn({"role": "roles/dns.admin", "members": ["user:owner@example.com"]}, complete["zone"]["bindings"])
             self.assertEqual(complete["variable"], "123456789")
@@ -119,9 +157,64 @@ class OwnerBootstrapTest(unittest.TestCase):
             roles = {binding["role"] for binding in complete["bucket_policy"]["bindings"]}
             self.assertEqual(roles, {"roles/storage.objectViewer", "roles/storage.objectAdmin"})
             writes = complete["writes"][:]
-            rerun = subprocess.run(command, env=env, text=True, capture_output=True)
+            rerun = subprocess.run(COMMAND, env=env, text=True, capture_output=True)
             self.assertEqual(rerun.returncode, 0, rerun.stderr)
             self.assertEqual(json.loads(state.read_text())["writes"], writes)
+
+    def test_pool_holding_a_foreign_provider_stops_before_any_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state, env = set_up(Path(directory), base_state(
+                pools={"stoop-dns-plan": {"state": "ACTIVE"}, "stoop-dns-apply": {"state": "ACTIVE"}},
+                foreign_providers={"stoop-dns-apply": ["legacy"]}))
+            result = subprocess.run(COMMAND, env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("holds a provider other than github", result.stderr)
+            self.assertEqual(json.loads(state.read_text())["writes"], [])
+
+    def test_reused_bucket_holding_foreign_objects_stops_before_any_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state, env = set_up(Path(directory), base_state(
+                bucket=labelled_bucket(), objects=["gs://stoop-build-dns-tfstate/other/data"]))
+            result = subprocess.run(COMMAND, env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("outside the DNS state namespace", result.stderr)
+            self.assertEqual(json.loads(state.read_text())["writes"], [])
+
+    def test_unmarked_nonempty_bucket_is_not_adopted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state, env = set_up(Path(directory), base_state(
+                bucket=labelled_bucket(labels={}), objects=["gs://stoop-build-dns-tfstate/dns/default.tfstate"]))
+            result = subprocess.run(COMMAND, env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not marked as the DNS state bucket", result.stderr)
+            self.assertEqual(json.loads(state.read_text())["writes"], [])
+
+    def test_conditional_bucket_binding_is_refused_not_broadened(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = "serviceAccount:stoop-dns-plan@waldrip-net.iam.gserviceaccount.com"
+            state, env = set_up(Path(directory), base_state(
+                bucket=labelled_bucket(), interrupted=True,
+                bucket_policy={"bindings": [{"role": "roles/storage.objectViewer", "members": [plan],
+                                             "condition": {"title": "limited", "expression": "true"}}]}))
+            result = subprocess.run(COMMAND, env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 4, result.stderr)
+            self.assertIn("refusing to broaden", result.stderr)
+            self.assertNotIn("bucket binding", json.loads(state.read_text())["writes"])
+
+    def test_unexpected_account_binding_stops_before_any_grant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan = "stoop-dns-plan@waldrip-net.iam.gserviceaccount.com"
+            foreign = ("principalSet://iam.googleapis.com/projects/123456789/locations/global/"
+                       "workloadIdentityPools/stoop-dns-plan/attribute.repository/attacker/repo")
+            state, env = set_up(Path(directory), base_state(
+                bucket=labelled_bucket(), interrupted=True,
+                pools={"stoop-dns-plan": {"state": "ACTIVE"}, "stoop-dns-apply": {"state": "ACTIVE"}},
+                accounts={plan: {"email": plan, "projectId": "waldrip-net"}},
+                account_policies={plan: {"bindings": [{"role": "roles/iam.workloadIdentityUser", "members": [foreign]}]}}))
+            result = subprocess.run(COMMAND, env=env, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("has an unexpected binding", result.stderr)
+            self.assertNotIn("account binding", json.loads(state.read_text())["writes"])
 
 
 if __name__ == "__main__":

@@ -7,28 +7,37 @@ collision = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(collision)
 
 
-def plan(actions):
-    return {"resource_changes": [{"type": "google_dns_record_set", "change": {
-        "actions": actions, "after": {"name": "metrics.stoop.build."}}}]}
+def change(name, kind, actions):
+    return {"type": "google_dns_record_set", "change": {
+        "actions": actions, "after": {"name": name, "type": kind}}}
 
 
 class CollisionTest(unittest.TestCase):
     def test_absent_name_passes(self):
-        collision.check(plan(["create"]), [{"name": "www.stoop.build.", "type": "CNAME"}])
+        collision.check({"resource_changes": [change("metrics.stoop.build.", "CNAME", ["create"])]},
+                        [{"name": "www.stoop.build.", "type": "CNAME"}])
 
-    def test_any_existing_record_at_name_rejected(self):
-        for kind in ("CNAME", "A", "AAAA", "TXT"):
-            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, "already has a record"):
-                collision.check(plan(["create"]), [{"name": "METRICS.stoop.build.", "type": kind}])
+    def test_every_create_rejects_existing_matching_name_and_type(self):
+        plan = {"resource_changes": [change("metrics.stoop.build.", "CNAME", ["create"]),
+                                     change("api.stoop.build.", "A", ["create"])]}
+        for record in ({"name": "METRICS.stoop.build.", "type": "cname"},
+                       {"name": "api.stoop.build.", "type": "A"}):
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, "already exists"):
+                collision.check(plan, [record])
 
-    def test_existing_name_does_not_block_in_place_update(self):
-        collision.check(plan(["update"]), [{"name": "metrics.stoop.build.", "type": "CNAME"}])
+    def test_other_type_and_in_place_update_do_not_block(self):
+        plan = {"resource_changes": [change("metrics.stoop.build.", "CNAME", ["create"]),
+                                     change("api.stoop.build.", "A", ["update"])]}
+        collision.check(plan, [{"name": "metrics.stoop.build.", "type": "A"},
+                               {"name": "api.stoop.build.", "type": "A"}])
 
     def test_invalid_inventory_rejected(self):
+        plan = {"resource_changes": [change("metrics.stoop.build.", "CNAME", ["create"])]}
         with self.assertRaisesRegex(ValueError, "invalid plan or DNS record inventory"):
-            collision.check(plan(["create"]), {})
-        with self.assertRaisesRegex(ValueError, "malformed DNS record inventory"):
-            collision.check(plan(["create"]), [{"type": "CNAME"}])
+            collision.check(plan, {})
+        for record in ({"type": "CNAME"}, {"name": "metrics.stoop.build.", "type": ""}):
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, "malformed DNS record"):
+                collision.check(plan, [record])
 
 
 if __name__ == "__main__":

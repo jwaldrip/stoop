@@ -19,6 +19,9 @@ def resource(address, actions, importing=None):
         value.update({"name": "stoop-build", "dns_name": "stoop.build."})
     else:
         value.update({"managed_zone": "stoop-build", "name": f"{name}.stoop.build.", "type": "CNAME"})
+    if address in guard.PROTECTED_RECORDS:
+        _, _, dns_name, record_type = guard.PROTECTED_RECORDS[address]
+        value.update({"name": dns_name, "type": record_type})
     if address == guard.METRICS:
         value.update({"rrdatas": ["stoop-metrics-metrics.web.app."], "ttl": 300})
     change = {"actions": actions, "before": None if actions == ["create"] else value.copy(), "after": value}
@@ -55,6 +58,7 @@ class PlanGuardTest(unittest.TestCase):
         for r in sample["resource_changes"]:
             r["change"].pop("importing", None)
         sample["resource_changes"][-1]["change"]["actions"] = ["update"]
+        sample["resource_changes"][-1]["change"]["before"] = sample["resource_changes"][-1]["change"]["after"].copy()
         guard.check(sample)
 
     def test_metrics_delete_replace_and_forget_rejected(self):
@@ -63,6 +67,40 @@ class PlanGuardTest(unittest.TestCase):
                 sample = plan()
                 sample["resource_changes"][-1]["change"]["actions"] = actions
                 self.reject(sample, "record action is not allowed")
+
+    def test_duplicate_apex_a_address_rejected(self):
+        sample = plan()
+        duplicate = resource("google_dns_record_set.duplicate", ["create"])
+        duplicate["change"]["after"].update({"name": "STOOP.BUILD.", "type": "a"})
+        sample["resource_changes"].append(duplicate)
+        sample["configuration"]["root_module"]["resources"].append({
+            "address": duplicate["address"], "mode": "managed", "type": duplicate["type"],
+            "name": duplicate["name"], "provider_config_key": "google"})
+        self.reject(sample, "duplicate DNS record identity|protected DNS record")
+
+    def test_create_at_protected_www_rejected(self):
+        sample = plan()
+        sample["resource_changes"][-1]["change"]["after"].update({"name": "www.stoop.build.", "type": "CNAME"})
+        self.reject(sample, "duplicate DNS record identity|protected DNS record")
+
+    def test_update_cannot_change_record_type(self):
+        sample = plan()
+        change = sample["resource_changes"][-1]["change"]
+        change["before"] = change["after"].copy()
+        change["actions"] = ["update"]
+        change["after"]["type"] = "A"
+        self.reject(sample, "record identity cannot change")
+
+    def test_ns_and_soa_create_or_update_rejected(self):
+        for kind in ("NS", "SOA"):
+            for actions in (["create"], ["update"]):
+                with self.subTest(kind=kind, actions=actions):
+                    sample = plan()
+                    change = sample["resource_changes"][-1]["change"]
+                    change["before"] = change["after"].copy()
+                    change["actions"] = actions
+                    change["after"]["type"] = kind
+                    self.reject(sample, "protected DNS record")
 
     def test_removed_record_rejected(self):
         sample = plan()

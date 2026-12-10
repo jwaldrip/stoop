@@ -46,6 +46,8 @@ jobs:
         env:
           GOBIN: ${{ runner.temp }}/bin
         run: go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+      - name: Check Terraform source before any cloud identity
+        run: stoop run -- python3 deploy/terraform/check-source.py deploy/terraform
       - name: Validate DNS configuration and guards
         # Provider validation uses local sockets. STOOP_FULL forces every check to run.
         run: |
@@ -170,7 +172,7 @@ jobs:
           set -euo pipefail
           # The inner shell expands RUNNER_TEMP.
           # shellcheck disable=SC2016
-          stoop run --allow-network -- sh -c 'gcloud dns record-sets list --project=waldrip-net --zone=stoop-build --name=metrics.stoop.build. --format=json > "$RUNNER_TEMP/dns-records.json"'
+          stoop run --allow-network -- sh -c 'gcloud dns record-sets list --project=waldrip-net --zone=stoop-build --format=json > "$RUNNER_TEMP/dns-records.json"'
           stoop run -- python3 deploy/terraform/check-collision.py "$RUNNER_TEMP/dns-plan.json" "$RUNNER_TEMP/dns-records.json"
           stoop run --allow-network -- bash deploy/terraform/check-current.sh
       - name: Apply guarded plan

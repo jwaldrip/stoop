@@ -33,20 +33,69 @@ PY
   exit 1
 }
 
-has_binding() {
+# Exit 0: the exact unconditional binding exists. Exit 3: it is absent. Exit 4: a conditional
+# binding already grants this role to this member, so an unconditional grant would broaden it.
+binding_state() {
   python3 - "$1" "$2" "$3" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding='utf-8') as f: policy=json.load(f)
 bindings=policy.get('bindings', [])
 if not isinstance(bindings, list) or any(not isinstance(b, dict) or not isinstance(b.get('members'), list) for b in bindings):
     raise SystemExit('Malformed IAM bindings; stop.')
-sys.exit(0 if any(b.get('role') == sys.argv[2] and not b.get('condition') and
-                  sys.argv[3] in b.get('members', []) for b in bindings) else 3)
+matches=[b for b in bindings if b.get('role') == sys.argv[2] and sys.argv[3] in b['members']]
+if any(b.get('condition') for b in matches):
+    print('A conditional binding already grants this role; refusing to broaden it.', file=sys.stderr)
+    sys.exit(4)
+sys.exit(0 if matches else 3)
+PY
+}
+
+# A dedicated service account carries only its own unconditional workload identity binding.
+# Any other binding stops the script before it grants or changes access.
+account_policy_guard() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f: policy=json.load(f)
+bindings=policy.get('bindings', [])
+if not isinstance(bindings, list) or any(not isinstance(b, dict) or not isinstance(b.get('members'), list) for b in bindings):
+    raise SystemExit('Malformed account IAM bindings; stop.')
+for b in bindings:
+    if b.get('condition'):
+        raise SystemExit(f"Dedicated account has a conditional {b.get('role')} binding; stop.")
+    for member in b['members']:
+        if (b.get('role'), member) != ('roles/iam.workloadIdentityUser', sys.argv[2]):
+            raise SystemExit(f"Dedicated account has an unexpected binding: {b.get('role')} for {member}; stop.")
+PY
+}
+
+# Only the pinned github provider may exist in a dedicated pool. An empty pool is allowed: an
+# interrupted run leaves one behind, and the pinned provider is then created.
+pool_providers_guard() {
+  local pool=$1
+  gcloud iam workload-identity-pools providers list --project="$PROJECT" --account="$ACCOUNT" \
+    --location=global --workload-identity-pool="$pool" --format=json > "$tmp/providers-$pool.json"
+  python3 - "$tmp/providers-$pool.json" "$pool" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f: providers=json.load(f)
+if not isinstance(providers, list): raise SystemExit('Provider list is malformed; stop.')
+for provider in providers:
+    name=provider.get('name') if isinstance(provider, dict) else None
+    if not isinstance(name, str) or name.rsplit('/', 1)[-1] != 'github':
+        raise SystemExit(f'Pool {sys.argv[2]} holds a provider other than github; stop.')
 PY
 }
 
 number=$(gcloud projects describe "$PROJECT" --account="$ACCOUNT" --format='value(projectNumber)')
 [[ "$number" =~ ^[0-9]+$ ]] || { printf 'Cannot determine project number.\n' >&2; exit 1; }
+
+# Read-only preflight, before any write: a pool may hold no provider (an interrupted run) or only
+# the pinned github provider. Any other provider stops the script.
+for pool in stoop-dns-plan stoop-dns-apply; do
+  if exists "$tmp/pool-preflight.json" gcloud iam workload-identity-pools describe "$pool" \
+      --project="$PROJECT" --account="$ACCOUNT" --location=global; then
+    pool_providers_guard "$pool"
+  fi
+done
 
 if ! exists "$tmp/bucket.json" gcloud storage buckets describe "gs://$BUCKET" --raw --project="$PROJECT" --account="$ACCOUNT"; then
   gcloud storage buckets create "gs://$BUCKET" --project="$PROJECT" --account="$ACCOUNT" \
@@ -62,6 +111,38 @@ if (str(b.get('projectNumber')) != sys.argv[2] or
     iam.get('publicAccessPrevention') != 'enforced'):
     raise SystemExit('Existing bucket has the wrong project, uniform access, or public access prevention; stop.')
 PY
+# Adopt the bucket only when it is marked as the DNS state bucket, or when it is empty and
+# unmarked (an interrupted create). Every object must sit under dns/.
+gcloud storage ls --recursive "gs://$BUCKET" --project="$PROJECT" --account="$ACCOUNT" > "$tmp/objects.txt"
+mark_status=0
+python3 - "$tmp/bucket.json" "$tmp/objects.txt" "$BUCKET" <<'PY' || mark_status=$?
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f: labels=json.load(f).get('labels') or {}
+bucket=sys.argv[3]
+objects=[]
+with open(sys.argv[2], encoding='utf-8') as f:
+    for line in f:
+        line=line.strip()
+        # A listing may name the bucket itself or print a prefix header; neither is an object.
+        if line and line != f'gs://{bucket}/' and not line.endswith(':'):
+            objects.append(line)
+if any(not o.startswith(f'gs://{bucket}/dns/') for o in objects):
+    raise SystemExit('Bucket holds objects outside the DNS state namespace; stop.')
+if labels.get('purpose') == 'stoop-dns-tfstate':
+    raise SystemExit(0)
+if 'purpose' in labels:
+    raise SystemExit('Bucket is marked for another purpose; stop.')
+if objects:
+    raise SystemExit('Bucket is not marked as the DNS state bucket and is not empty; stop.')
+raise SystemExit(3)
+PY
+case "$mark_status" in
+  0) ;;
+  3)
+    gcloud storage buckets update "gs://$BUCKET" --project="$PROJECT" --account="$ACCOUNT" --update-labels=purpose=stoop-dns-tfstate
+    gcloud storage buckets describe "gs://$BUCKET" --raw --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/bucket.json" ;;
+  *) exit "$mark_status" ;;
+esac
 if ! python3 - "$tmp/bucket.json" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding='utf-8') as f: bucket=json.load(f)
@@ -76,6 +157,8 @@ import json, sys
 with open(sys.argv[1], encoding='utf-8') as f: bucket=json.load(f)
 if (bucket.get('versioning') or {}).get('enabled') is not True:
     raise SystemExit('Bucket versioning was not enabled; stop.')
+if (bucket.get('labels') or {}).get('purpose') != 'stoop-dns-tfstate':
+    raise SystemExit('Bucket purpose label was not set; stop.')
 PY
 
 for id in stoop-dns-plan stoop-dns-apply; do
@@ -129,16 +212,20 @@ PY
   email="$pool@$PROJECT.iam.gserviceaccount.com"
   member="principalSet://iam.googleapis.com/projects/$number/locations/global/workloadIdentityPools/$pool/attribute.repository/$REPO"
   gcloud iam service-accounts get-iam-policy "$email" --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/account-policy.json"
-  if has_binding "$tmp/account-policy.json" roles/iam.workloadIdentityUser "$member"; then
-    :
-  else
-    status=$?
-    [[ "$status" == 3 ]] || exit "$status"
-    gcloud iam service-accounts add-iam-policy-binding "$email" --project="$PROJECT" --account="$ACCOUNT" \
-      --role=roles/iam.workloadIdentityUser --member="$member" --condition=None
-  fi
+  account_policy_guard "$tmp/account-policy.json" "$member"
+  pool_providers_guard "$pool"
+  binding_status=0
+  binding_state "$tmp/account-policy.json" roles/iam.workloadIdentityUser "$member" || binding_status=$?
+  case "$binding_status" in
+    0) ;;
+    3)
+      gcloud iam service-accounts add-iam-policy-binding "$email" --project="$PROJECT" --account="$ACCOUNT" \
+        --role=roles/iam.workloadIdentityUser --member="$member" --condition=None ;;
+    *) exit "$binding_status" ;;
+  esac
   gcloud iam service-accounts get-iam-policy "$email" --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/account-policy.json"
-  has_binding "$tmp/account-policy.json" roles/iam.workloadIdentityUser "$member" || {
+  account_policy_guard "$tmp/account-policy.json" "$member"
+  binding_state "$tmp/account-policy.json" roles/iam.workloadIdentityUser "$member" || {
     printf 'Service account binding readback failed.\n' >&2
     exit 1
   }
@@ -163,16 +250,17 @@ for id in plan apply; do
   if [[ "$id" == apply ]]; then role=roles/storage.objectAdmin; fi
   member="serviceAccount:stoop-dns-$id@$PROJECT.iam.gserviceaccount.com"
   gcloud storage buckets get-iam-policy "gs://$BUCKET" --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/bucket-policy.json"
-  if has_binding "$tmp/bucket-policy.json" "$role" "$member"; then
-    :
-  else
-    status=$?
-    [[ "$status" == 3 ]] || exit "$status"
-    gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" --project="$PROJECT" --account="$ACCOUNT" \
-      --member="$member" --role="$role" --condition=None
-  fi
+  binding_status=0
+  binding_state "$tmp/bucket-policy.json" "$role" "$member" || binding_status=$?
+  case "$binding_status" in
+    0) ;;
+    3)
+      gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" --project="$PROJECT" --account="$ACCOUNT" \
+        --member="$member" --role="$role" --condition=None ;;
+    *) exit "$binding_status" ;;
+  esac
   gcloud storage buckets get-iam-policy "gs://$BUCKET" --project="$PROJECT" --account="$ACCOUNT" --format=json > "$tmp/bucket-policy.json"
-  has_binding "$tmp/bucket-policy.json" "$role" "$member" || {
+  binding_state "$tmp/bucket-policy.json" "$role" "$member" || {
     printf 'Bucket binding readback failed.\n' >&2
     exit 1
   }
