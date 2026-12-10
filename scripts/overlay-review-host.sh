@@ -549,6 +549,19 @@ case_f14r2_walk_hard_limit() {
   expect_result 1 before
   finish
 }
+# The git object pattern without O_TRUNC: a file created 0444 with O_EXCL (set -C) is written by
+# the descriptor that created it. create-0444 above truncates on create, which fails before any write.
+case_f14r2_create_excl_write() {
+  begin f14r2-create-excl-write
+  local command='(umask 222; set -C; printf abc > obj) && cat obj > result'
+  native before "$command"
+  clean result obj
+  stoop_run 1 "$TIER" "$command"
+  expect_tier 1 "$TIER"
+  expect_result 1 before
+  finish
+}
+
 # A5: a file unlinked while open still takes a truncate and a chmod through its pin. The command
 # reaches the unlinked file through the shell's own descriptor (/proc/$$, since /proc/self in a
 # child process names the child), then reads the bytes and the mode back through it.
@@ -576,6 +589,7 @@ case_f14r2_running_binary
 case_f14r2_create_hard_limit
 case_f14r2_walk_hard_limit
 case_f14r2_unlinked_pin
+case_f14r2_create_excl_write
 case_f15
 case_f15_control
 case_f6
