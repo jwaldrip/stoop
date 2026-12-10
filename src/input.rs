@@ -241,6 +241,18 @@ pub(crate) fn list_hash_of_names(names: &mut [Vec<u8>]) -> String {
     h.finalize().to_hex().to_string()
 }
 
+/// Whether a listed directory's identity is its tracked names: it lies inside this checkout's own Git
+/// repository (`root` holds a `.git`, and no nested repository sits between the directory and `root`).
+/// Every other listed directory keeps every name on disk.
+pub(crate) fn tracked_listing_applies(root: &Path, dir: &Path) -> bool {
+    dir.strip_prefix(root).is_ok()
+        && root.join(".git").exists()
+        && dir
+            .ancestors()
+            .take_while(|ancestor| *ancestor != root)
+            .all(|ancestor| !ancestor.join(".git").exists())
+}
+
 /// The `dl:` identity of a listed directory inside the checkout's own Git repository: the names the
 /// index tracks directly under it, without the names `ignore` excludes. A directory outside that
 /// repository keeps every name on disk, so this returns `None` for it: no `.git` at the checkout
@@ -250,20 +262,12 @@ pub(crate) fn tracked_listing_id(
     dir: &Path,
     ignore: &crate::ignore::Ignore,
 ) -> Result<Option<String>, String> {
+    if !tracked_listing_applies(root, dir) {
+        return Ok(None);
+    }
     let Ok(rel) = dir.strip_prefix(root) else {
         return Ok(None);
     };
-    if !root.join(".git").exists() {
-        return Ok(None);
-    }
-    for ancestor in dir.ancestors() {
-        if ancestor == root {
-            break;
-        }
-        if ancestor.join(".git").exists() {
-            return Ok(None);
-        }
-    }
     let rel = rel
         .to_str()
         .ok_or("a listed directory path is not valid UTF-8")?
@@ -300,12 +304,32 @@ pub(crate) fn tracked_listing_id(
         } else {
             format!("{rel}/{text}")
         };
-        if !ignore.is_ignored(&key) {
+        // A tracked name the working tree no longer holds is gone from the listing.
+        if fs::symlink_metadata(dir.join(text)).is_ok() && !ignore.is_ignored(&key) {
             names.insert(name.to_vec());
         }
     }
     let mut names: Vec<Vec<u8>> = names.into_iter().collect();
     Ok(Some(format!("dl:{}", list_hash_of_names(&mut names))))
+}
+
+/// The identity a listed directory has now. Inside this checkout's own repository it is the
+/// tracked-name listing the recorder stores; elsewhere, or when the path is not a directory, it is
+/// the identity `identify` reads.
+fn listed_id_now(
+    root: &Path,
+    path: &Path,
+    inside: bool,
+    ignore: &crate::ignore::Ignore,
+) -> Option<String> {
+    if inside && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        match tracked_listing_id(root, path, ignore) {
+            Ok(Some(id)) => return Some(id),
+            Ok(None) => {}
+            Err(_) => return None,
+        }
+    }
+    identify(path, inside, true)
 }
 
 /// Every byte counts, whatever the file is: source, binary, archive, model weights.
@@ -514,9 +538,37 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec
     out.into_iter().map(|o| o.unwrap()).collect()
 }
 
+/// Compare recorded inputs under the default ignore rules. Production code passes a proof's own rules
+/// to `verify_with`.
+#[cfg(test)]
+pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
+    verify_with(
+        root,
+        inputs,
+        all,
+        &crate::ignore::Ignore::new(&[], None, &[]),
+    )
+}
+
+#[cfg(test)]
+pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) -> Vec<Mismatch> {
+    verify_seen_with(
+        root,
+        inputs,
+        all,
+        seen,
+        &crate::ignore::Ignore::new(&[], None, &[]),
+    )
+}
+
 /// Compare recorded inputs with the tree as it is now.
 /// With `all == false` the scan stops at the first difference.
-pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
+pub fn verify_with(
+    root: &Path,
+    inputs: &[Input],
+    all: bool,
+    ignore: &crate::ignore::Ignore,
+) -> Vec<Mismatch> {
     if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
         return vec![mismatch];
     }
@@ -537,7 +589,12 @@ pub fn verify(root: &Path, inputs: &[Input], all: bool) -> Vec<Mismatch> {
         }
         let inside = !inp.path.starts_with('/');
         let listed = inp.id.starts_with("dl:");
-        let now = identify(&from_key(root, &inp.path), inside, listed);
+        let path = from_key(root, &inp.path);
+        let now = if listed {
+            listed_id_now(root, &path, inside, ignore)
+        } else {
+            identify(&path, inside, false)
+        };
         let diff = mismatch(inp, now.as_deref());
         if diff.is_some() {
             stop.store(true, Ordering::Relaxed);
@@ -591,7 +648,13 @@ impl Seen {
 }
 
 /// Reuse identities from earlier misses, recording only reads made by this miss.
-pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) -> Vec<Mismatch> {
+pub fn verify_seen_with(
+    root: &Path,
+    inputs: &[Input],
+    all: bool,
+    seen: &mut Seen,
+    ignore: &crate::ignore::Ignore,
+) -> Vec<Mismatch> {
     if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
         return vec![mismatch];
     }
@@ -617,7 +680,12 @@ pub fn verify_seen(root: &Path, inputs: &[Input], all: bool, seen: &mut Seen) ->
             Some(now) => now,
             None => {
                 let inside = !inp.path.starts_with('/');
-                read = Some(identify(&from_key(root, &inp.path), inside, listed));
+                let path = from_key(root, &inp.path);
+                read = Some(if listed {
+                    listed_id_now(root, &path, inside, ignore)
+                } else {
+                    identify(&path, inside, false)
+                });
                 read.as_ref().and_then(|id| id.as_deref())
             }
         };

@@ -1016,3 +1016,40 @@ fn control_item1_listing_outside_a_repository_keeps_every_name() {
         Some(expected.as_str())
     );
 }
+
+// Overlay review, R1: the identity recording stores for a listed directory must be the identity verify
+// computes for the same directory. An untracked name never changes it; a tracked name does.
+#[cfg(unix)]
+#[test]
+fn review_r1_round_trip_untracked_name_keeps_the_listing_and_tracked_name_changes_it() {
+    let fixture = checkout_with_listed_dir();
+    std::fs::write(fixture.0.join("d/a"), b"tracked").unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/a"]);
+    let ignore = Ignore::new(&[], None, &[]);
+    let id = recorded_listing(&fixture, &ignore).expect("a listed directory is an input");
+    let inputs = [crate::input::Input {
+        path: "d".to_owned(),
+        id,
+        oid: None,
+        oid_basis: None,
+    }];
+    std::fs::write(fixture.0.join("d/b"), b"untracked").unwrap();
+    let after_untracked: Vec<_> = crate::input::verify(&fixture.0, &inputs, true)
+        .iter()
+        .map(|m| (m.path.clone(), m.why))
+        .collect();
+    assert!(
+        after_untracked.is_empty(),
+        "an untracked name changed the listing: {after_untracked:?}"
+    );
+    git_ok(&fixture.0, &["add", "--", "d/b"]);
+    let after_tracked: Vec<_> = crate::input::verify(&fixture.0, &inputs, true)
+        .iter()
+        .map(|m| (m.path.clone(), m.why))
+        .collect();
+    assert_eq!(
+        after_tracked,
+        [("d".to_owned(), "changed")],
+        "a tracked name must change the listing"
+    );
+}

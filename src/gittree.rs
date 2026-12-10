@@ -70,6 +70,11 @@ pub struct GitTree {
     test_home: Option<PathBuf>,
 }
 impl GitTree {
+    /// The checkout this tree was read from.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn load(root: &Path, rev: &str) -> Result<Self, GitError> {
         if rev.is_empty() || rev.starts_with('-') {
             return Err(GitError("invalid revision".into()));

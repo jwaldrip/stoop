@@ -281,6 +281,12 @@ impl Ignore {
     pub fn patterns(&self) -> Vec<String> {
         self.patterns.clone()
     }
+
+    /// The rules a proof recorded. Transient rules are never stored; they match only the random
+    /// per-run names Git does not track, so a listing of tracked names is the same with or without them.
+    pub(crate) fn recorded(patterns: Option<&[String]>) -> Ignore {
+        Self::new(patterns.unwrap_or(&[]), None, &[])
+    }
 }
 
 impl Rule {

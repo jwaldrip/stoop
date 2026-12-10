@@ -254,16 +254,26 @@ impl VirtualTree<'_> {
                     format!("{p}/").into_bytes()
                 };
                 let mut names = self.tree.child_names_raw(if p == "." { "" } else { p });
-                let overlay_prefix = String::from_utf8(prefix.clone()).expect("UTF-8 path");
-                for (path, _) in self
-                    .overlay
-                    .range(overlay_prefix.clone()..)
-                    .take_while(|(path, _)| path.starts_with(&overlay_prefix))
-                {
-                    let rest = &path.as_bytes()[prefix.len()..];
-                    if let Some(name) = rest.split(|b| *b == b'/').next().filter(|s| !s.is_empty())
+                let dir = if p == "." {
+                    self.tree.root().to_path_buf()
+                } else {
+                    self.tree.root().join(p)
+                };
+                // Where the listing is the tracked names, an untracked name is not in it (see
+                // `input::tracked_listing_id`); elsewhere every name on disk is.
+                if !crate::input::tracked_listing_applies(self.tree.root(), &dir) {
+                    let overlay_prefix = String::from_utf8(prefix.clone()).expect("UTF-8 path");
+                    for (path, _) in self
+                        .overlay
+                        .range(overlay_prefix.clone()..)
+                        .take_while(|(path, _)| path.starts_with(&overlay_prefix))
                     {
-                        names.insert(name.to_vec());
+                        let rest = &path.as_bytes()[prefix.len()..];
+                        if let Some(name) =
+                            rest.split(|b| *b == b'/').next().filter(|s| !s.is_empty())
+                        {
+                            names.insert(name.to_vec());
+                        }
                     }
                 }
                 if p == "." {
@@ -2402,15 +2412,24 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
     #[test]
-    fn listing_matches_runtime_and_overlay() {
+    fn listing_matches_runtime_tracked_names() {
         let mut f = Fixture::new();
-        let initial = crate::input::identify(&f.root.join("dir"), true, true).unwrap();
+        let tracked = |f: &Fixture| {
+            crate::input::tracked_listing_id(
+                &f.root,
+                &f.root.join("dir"),
+                &crate::ignore::Ignore::new(&[], None, &[]),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let initial = tracked(&f);
         let mut first = proof(vec![input("dir", &initial)]);
         first.removed.push("dir/a".into());
         first.outputs.push(input("dir/b", &file_id(b"new")));
         fs::remove_file(f.root.join("dir/a")).unwrap();
         fs::write(f.root.join("dir/b"), b"new").unwrap();
-        let after = crate::input::identify(&f.root.join("dir"), true, true).unwrap();
+        let after = tracked(&f);
         f.install(vec![first, proof(vec![input("dir", &after)])]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }

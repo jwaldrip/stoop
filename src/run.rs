@@ -19,7 +19,7 @@ pub(crate) fn safe(text: &str) -> String {
 }
 
 use crate::ignore::Ignore;
-use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
+use crate::input::{identify_post, par_map, verify_seen_with, verify_with, Input, Seen};
 use crate::metrics::measure::Measure;
 use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
 #[cfg(test)]
@@ -908,7 +908,13 @@ mod env_diagnostics_tests {
         };
         let environment = relevant_environment(&cx, &saved[0]).unwrap();
         assert_eq!(environment.saved, environment.current);
-        assert!(verify(&root, &saved[0].inputs, true).is_empty());
+        assert!(verify_with(
+            &root,
+            &saved[0].inputs,
+            true,
+            &crate::ignore::Ignore::recorded(saved[0].ignore.as_deref())
+        )
+        .is_empty());
         if trace::supported() {
             assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, Some(0));
         }
@@ -4166,13 +4172,14 @@ fn verify_outside_restore(
     outputs: &[Input],
     plan: &crate::outputs::RestorePlan,
     explain: bool,
+    ignore: &crate::ignore::Ignore,
 ) -> Vec<(String, &'static str)> {
     let mut diffs = Vec::new();
     for output in outputs {
         if plan.covers(&output.path) {
             continue;
         }
-        for mismatch in verify(root, std::slice::from_ref(output), explain) {
+        for mismatch in verify_with(root, std::slice::from_ref(output), explain, ignore) {
             diffs.push((
                 format!("output {}", mismatch.path),
                 if mismatch.why == "removed" {
@@ -4250,7 +4257,13 @@ fn restore_candidate(
         },
         deadline,
     )?;
-    let diffs = verify_outside_restore(cx.root, &proof.outputs, &plan, cx.explain);
+    let diffs = verify_outside_restore(
+        cx.root,
+        &proof.outputs,
+        &plan,
+        cx.explain,
+        &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+    );
     if let Some((path, reason)) = diffs.first() {
         return Err(crate::outputs::RestoreError::Invalid(
             format!("{path} {reason}").trim_end().to_string(),
@@ -4271,7 +4284,14 @@ fn revalidate_after_wait(
     if deadline.is_some_and(|end| Instant::now() >= end) {
         return Err("lookup deadline expired".into());
     }
-    if !verify(cx.root, &proof.inputs, true).is_empty() {
+    if !verify_with(
+        cx.root,
+        &proof.inputs,
+        true,
+        &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+    )
+    .is_empty()
+    {
         return Err("input changed during pass lookup".into());
     }
     if shared {
@@ -4280,7 +4300,15 @@ fn revalidate_after_wait(
             return Err("input or prior changed during pass lookup".into());
         }
     }
-    if !restoring && !verify(cx.root, &proof.outputs, true).is_empty() {
+    if !restoring
+        && !verify_with(
+            cx.root,
+            &proof.outputs,
+            true,
+            &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+        )
+        .is_empty()
+    {
         return Err("output changed during pass lookup".into());
     }
     if !crate::ignore::catalog_ignore(cx.root, &cx.o.ignore, &cx.o.transient)
@@ -5086,7 +5114,12 @@ fn lookup_worker(
                 // Environment misses cannot promote diagnostic input reads into
                 // stale-cache witnesses. Only an input-only displayed miss may
                 // retain the changed input for the recording decision.
-                let input_diffs = verify(root, &p.inputs, true);
+                let input_diffs = verify_with(
+                    root,
+                    &p.inputs,
+                    true,
+                    &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                );
                 let (mut diffs, first, environment_changed) =
                     environment_input_differences(env, input_diffs);
                 let options_changed = p.allow_network != Some(o.allow_network)
@@ -5104,12 +5137,21 @@ fn lookup_worker(
                 if options_changed {
                     diffs.insert(0, ("options".to_owned(), "changed"));
                 }
-                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
-                    (
-                        format!("output {}", m.path),
-                        if m.why == "removed" { "missing" } else { m.why },
+                diffs.extend(
+                    verify_with(
+                        root,
+                        &p.outputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
                     )
-                }));
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    }),
+                );
                 diffs
             } else if environment.as_ref().is_some_and(|env| {
                 let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
@@ -5140,9 +5182,20 @@ fn lookup_worker(
                 vec![("options".to_string(), "changed")]
             } else {
                 let input_diffs = if record {
-                    verify_seen(root, &p.inputs, true, &mut seen)
+                    verify_seen_with(
+                        root,
+                        &p.inputs,
+                        true,
+                        &mut seen,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                    )
                 } else {
-                    verify(root, &p.inputs, true)
+                    verify_with(
+                        root,
+                        &p.inputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                    )
                 };
                 if !input_diffs.is_empty() {
                     candidate_reason = "input";
@@ -5200,15 +5253,20 @@ fn lookup_worker(
                     }
                 }
                 if d.is_empty() && candidate.is_none() {
-                    d = verify(root, &p.outputs, true)
-                        .into_iter()
-                        .map(|m| {
-                            (
-                                format!("output {}", m.path),
-                                if m.why == "removed" { "missing" } else { m.why },
-                            )
-                        })
-                        .collect();
+                    d = verify_with(
+                        root,
+                        &p.outputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                    )
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    })
+                    .collect();
                     if !d.is_empty() {
                         candidate_reason = "output";
                     }
@@ -5216,12 +5274,21 @@ fn lookup_worker(
                 d
             };
             if candidate_reason == "input" {
-                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
-                    (
-                        format!("output {}", m.path),
-                        if m.why == "removed" { "missing" } else { m.why },
+                diffs.extend(
+                    verify_with(
+                        root,
+                        &p.outputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
                     )
-                }));
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    }),
+                );
             }
             if !diffs.is_empty()
                 && !matches!(candidate_reason, "input" | "output")
@@ -5234,16 +5301,30 @@ fn lookup_worker(
                     diffs.extend(environment_differences(&env.saved, &env.current, usize::MAX).0);
                 }
                 diffs.extend(
-                    verify(root, &p.inputs, true)
-                        .into_iter()
-                        .map(|m| (format!("input {}", m.path), m.why)),
-                );
-                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
-                    (
-                        format!("output {}", m.path),
-                        if m.why == "removed" { "missing" } else { m.why },
+                    verify_with(
+                        root,
+                        &p.inputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
                     )
-                }));
+                    .into_iter()
+                    .map(|m| (format!("input {}", m.path), m.why)),
+                );
+                diffs.extend(
+                    verify_with(
+                        root,
+                        &p.outputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                    )
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    }),
+                );
             }
             if let Some(id) = missing_runtime_hook {
                 diffs.push((format!("runtime hook {id}"), "off when recorded"));
@@ -8218,9 +8299,14 @@ fn build_inputs_with(
             .get(path)
             .is_some_and(|listing| listing.names.is_some());
         let (id, post) = identify_post(path, *inside, *listed, with_oid, need_names);
-        // A listed directory inside this checkout's own repository has the tracked-name identity.
+        // A listed directory inside this checkout's own repository has the tracked-name identity. An
+        // absent or non-directory input keeps the identity `identify_post` read.
         let id = match (*listed, tracked.get(path)) {
-            (true, Some(listed_id)) => id.map(|_| (listed_id.clone(), None)),
+            (true, Some(listed_id))
+                if id.as_ref().is_some_and(|(kind, _)| kind.starts_with("dl:")) =>
+            {
+                Some((listed_id.clone(), None))
+            }
             _ => id,
         };
         let id = id.map(|(id, oid)| {
@@ -10172,11 +10258,24 @@ mod restored_lookup_tests {
         )
         .unwrap();
         fs::remove_file(root.join("outside-output")).unwrap();
-        let diffs = verify_outside_restore(&root, &proof.outputs, &plan, false);
+        let diffs = verify_outside_restore(
+            &root,
+            &proof.outputs,
+            &plan,
+            false,
+            &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+        );
         assert_eq!(diffs, [("output outside-output".to_owned(), "missing")]);
         assert!(!root.join("out").exists());
         fs::write(root.join("outside-output"), b"keep").unwrap();
-        assert!(verify_outside_restore(&root, &proof.outputs, &plan, false).is_empty());
+        assert!(verify_outside_restore(
+            &root,
+            &proof.outputs,
+            &plan,
+            false,
+            &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+        )
+        .is_empty());
         let mut hit = Lookup {
             proofs: vec![proof],
             hit_idx: Some(0),
