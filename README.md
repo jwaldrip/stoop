@@ -44,8 +44,7 @@ A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky,
 ## How it works
 
 1. Watch: By default, the command runs under a system-call tracer (ptrace and seccomp on Linux, opt-in DTrace on macOS). With `--observer overlay`, it runs through an overlay filesystem that records reads through its observed roots.
-   The observed view includes the checkout and selected tool-cache roots; reads outside those roots, network traffic, time, and randomness are not tracked. Unit-mode proofs are disabled for overlay runs.
-   Overlapping roots are dropped in selection order, with the checkout kept first. Any portion of a dropped ancestor outside the checkout remains untracked. Set `STOOP_DEBUG=1` to see dropped roots.
+   The observed view is the checkout. Reads outside it, network traffic, time, and randomness are not tracked.
 2. Record: When the command passes, stoop writes a proof: each path with a hash of every byte, files looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository.
 3. Compare: Next time it checks the recorded inputs, environment, network permission, effective ignore rules, and outputs. If they match, the command is skipped.
 4. When unsure, run: No proof, an expired proof, a trace that might be incomplete, a read of `.git`, or use of the network makes the command run without recording a proof under the syscall tracer. The overlay does not track network use.
@@ -139,7 +138,7 @@ Without a pinned version, the installer finds the latest GitHub release. It plac
 
 The SHA-256 check detects corruption and a tampered mirror, but a compromised release could replace both the archive and its checksum. When `gh` is installed, the installer verifies GitHub build provenance; otherwise it reports that the check was skipped. Provenance identifies the build, not whether its source is safe. `curl | sh` trusts the domain and TLS to deliver the installer.
 
-`--observer auto` (the default) uses the existing tracer: ptrace and seccomp on Linux, or DTrace on macOS when `STOOP_MACOS_TRACE=dtrace` is set. `--observer overlay` explicitly selects the overlay filesystem on Linux, macOS, or Windows; it is never selected automatically. `--observer ptrace` selects Linux ptrace, and `--observer dtrace` selects macOS DTrace. Linux overlay mounting needs a working passwordless sudo helper; the Windows overlay requires Windows build 26100 or later. An unavailable explicit overlay fails with a reason instead of running unobserved.
+`--observer auto` (the default) uses the existing tracer: ptrace and seccomp on Linux, or DTrace on macOS when `STOOP_MACOS_TRACE=dtrace` is set. Since 0.8.0, `--observer overlay` explicitly selects the overlay filesystem on Linux, macOS, or Windows; it is never selected automatically. `--observer ptrace` selects Linux ptrace, and `--observer dtrace` selects macOS DTrace. Mount requirements vary by platform; the Windows overlay requires Windows build 26100 or later.
 
 DTrace needs passwordless `sudo` and a system where DTrace may trace the command (a CI runner, or a Mac whose SIP was changed with `csrutil enable --without dtrace` from recovery mode). Run `stoop doctor` to check the host. When the default tracer is unavailable, stoop runs commands untraced without recording or skipping. `STOOP_DTRACE_DIAGNOSTIC=1` on macOS runs the command once under DTrace and prints what it did without recording a proof. macOS tracing cannot see Mach IPC, so a read that a system service performs for the command is not in the proof; see the blind spots section for other limits.
 

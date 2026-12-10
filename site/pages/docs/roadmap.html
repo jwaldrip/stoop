@@ -18,7 +18,14 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.7.0</h2>
+<h2 id="shipped">Released in 0.8.0</h2>
+<ul>
+  <li><code>--observer overlay</code> opts into an overlay observer on Linux, macOS, or Windows. The default observer remains the platform tracer. The overlay observes reads through the checkout, not external paths, network traffic, time, or randomness. Windows builds require source; release archives cover Linux and macOS.</li>
+  <li>Unit execution was removed. On a miss, recognized changed-unit placeholders and their owning options are removed before the full command runs; <code>--literal</code> preserves them. Old unit settings produce a warning.</li>
+  <li>With a configured relay, stoop can compare and publish shared passes. The GitHub Action does not start the relay yet.</li>
+</ul>
+
+<h2 id="release-0-7-0">Released in 0.7.0</h2>
 <ul>
   <li>Environment names count when commands or qualifying inputs name them, runtime hooks observe them, or the names are implicit runtime settings. Incomplete scans count conservatively. Set <code>STOOP_ENV_COUNT_ALL=1</code> to restore the previous default for unnamed non-runner names.</li>
   <li>Opt-in Node.js and CPython hooks add runtime observations to the file tracer. See their <a href="https://github.com/jwaldrip/stoop/blob/main/shims/README.md">controls and limits</a>.</li>
