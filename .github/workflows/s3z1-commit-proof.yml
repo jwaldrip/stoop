@@ -1,4 +1,4 @@
-name: S3 Z1 visible bind controls
+name: S3 Z1 Linux job proof
 
 on:
   push:
@@ -7,37 +7,76 @@ on:
 permissions:
   contents: read
 
+env:
+  STOOP_REPORT: 'off'
+
 jobs:
-  controls:
-    name: Bind controls and absent-store unit (${{ matrix.tier }})
-    strategy:
-      fail-fast: false
-      matrix:
-        tier: [fuse-sudo, nfs-sudo]
-    runs-on: ubuntu-24.04
-    env:
-      STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+  linux:
+    name: Every Linux CI test step
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 7c6675a4c00bd89a38d7281ba806c25f3525bab2
+          ref: 48f5ad39cd65826e72dcac0c396da8226a214c2c
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y fuse3 nfs-common
-      - name: Print observed in-view recording outcomes
+      - name: Install shells and overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y zsh fish dash fuse3 nfs-common
+      - name: Changed-unit hook with output outside checkout
         shell: bash
         run: |
           set -euo pipefail
-          sed -i '/assert_recorded(&control, &case, "review-bind-overlay");/a\    eprintln!("IN_VIEW_CONTROL review-bind-overlay: {}", stderr(\&control));' tests/read_identity.rs
-          sed -i '/assert_recorded(&control, &case, "review-chmod-overlay");/a\    eprintln!("IN_VIEW_CONTROL review-chmod-overlay: {}", stderr(\&control));' tests/read_identity.rs
-          test "$(grep -c 'IN_VIEW_CONTROL' tests/read_identity.rs)" = 2
-          for name in bind_alias_write_to_a_listed_directory_is_not_recorded bind_alias_chmod_after_descendant_read_is_not_recorded; do
-            log="$RUNNER_TEMP/$name.log"
-            cargo test --locked --test read_identity "$name" -- --exact --ignored --nocapture > "$log" 2>&1 || { cat "$log"; exit 1; }
-            cat "$log"
-            grep -Eq '^test result: ok\. 1 passed; 0 failed;' "$log"
-            grep -Fq 'IN_VIEW_CONTROL' "$log"
-            grep -Eq '^stoop: recorded [0-9]+ inputs for review-(bind|chmod)-overlay$' "$log"
-          done
-      - name: Verify absent store without CLI metrics
-        if: matrix.tier == 'nfs-sudo'
-        run: cargo test --locked --bin stoop run::overlay_view_tests::flip_prelaunch_failure_runs_the_command_once_without_a_proof -- --exact --nocapture
+          cargo build --locked --quiet
+          stoop="$GITHUB_WORKSPACE/target/debug/stoop"
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir "$work/checkout"
+          cd "$work/checkout"
+          printf 'changed\n' > a.t
+          "$stoop" run --root . -- /bin/sh -c 'printf "[%s]\n" "$@"' sh '{changed:*.t}' > "$work/out.txt" 2> "$work/err.txt"
+          test "$(cat "$work/out.txt")" = "[]" || { echo 'the brace placeholder did not run the full command'; cat "$work/out.txt"; exit 1; }
+          grep -F 'removed ["{changed:*.t}"]' "$work/err.txt" || { echo 'the brace placeholder did not reach stoop intact'; cat "$work/err.txt"; exit 1; }
+          "$stoop" run --root . -- /bin/sh -c 'printf "[%s]\n" "$@"' sh --files '$STOOP_CHANGED' > "$work/out2.txt" 2> "$work/err2.txt"
+          test "$(cat "$work/out2.txt")" = "[]" || { echo 'the environment spelling did not run the full command'; cat "$work/out2.txt"; exit 1; }
+          grep -F 'removed ["--files", "$STOOP_CHANGED"]' "$work/err2.txt" || { echo 'the environment spelling did not reach stoop intact'; cat "$work/err2.txt"; exit 1; }
+      - name: Verify v0.6.1 proof compatibility
+        if: always()
+        run: |
+          set -eu
+          case "$(uname -m)" in
+            x86_64) target=x86_64-unknown-linux-musl; digest=6e55dd7fd51a59deecbbad3f7c4ac07a557b1fc9a43432140e64c86a3913ceca ;;
+            aarch64) target=aarch64-unknown-linux-musl; digest=8f1cc891a5662497ddd82e7c77a552ecb4f157c748b7c4a0f7847bf190f5900a ;;
+            *) echo 'unsupported legacy compatibility architecture' >&2; exit 1 ;;
+          esac
+          dir="$RUNNER_TEMP/stoop-v061"
+          mkdir -p "$dir"
+          curl --fail --silent --show-error --location --retry 2 "https://github.com/jwaldrip/stoop/releases/download/v0.6.1/stoop-0.6.1-$target.tar.gz" --output "$dir/legacy.tar.gz"
+          printf '%s  %s\n' "$digest" "$dir/legacy.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/legacy.tar.gz" -C "$dir"
+          STOOP_V061_BINARY="$dir/stoop" cargo test --test legacy_v061 -- --ignored
+      - name: Run full test suite
+        if: always()
+        run: cargo test --locked --no-fail-fast
+      - name: Test panic recovery with fault injection
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          cargo test --features fault-injection --test ledger_e2e panic_
+          one=$?
+          cargo test --features fault-injection --test ledger_e2e oidc_marker_failure_refuses_the_command
+          two=$?
+          test "$one" -eq 0 && test "$two" -eq 0
+      - name: Test recorder fault switches
+        if: always()
+        run: cargo test --locked --features fault-injection --bin stoop overlay::recorder
+      - name: Refuse fault injection in release builds
+        if: always()
+        run: |
+          if cargo check --release --features fault-injection --bin stoop > "$RUNNER_TEMP/fault-release.log" 2>&1; then
+            echo 'release build unexpectedly accepted fault injection'
+            exit 1
+          fi
+          grep -F 'fault-injection is not available in release builds' "$RUNNER_TEMP/fault-release.log"
+      - name: Verify blob IDs above 2 GiB
+        if: always()
+        run: cargo test --release --test record_e2e sparse_input_over_two_gib_keeps_its_blob_oid -- --ignored --nocapture
