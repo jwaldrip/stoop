@@ -367,8 +367,16 @@ fn launch_request(
         } else if line == "clean" {
             clean = true;
         } else if let Some(message) = line.strip_prefix("no_mount ") {
-            clean = true;
-            first_error.get_or_insert_with(|| message.to_owned());
+            // The helper can close with unconsumed SCM messages, which resets the
+            // socket after this acknowledgement. Do not read past the acknowledgement.
+            let helper_status = helper
+                .wait()
+                .map_err(|error| failure(error, started, true))?;
+            return Err(failure(
+                io::Error::other(message.to_owned()),
+                started,
+                started || !helper_status.success(),
+            ));
         } else if let Some(message) = line.strip_prefix("error ") {
             // Release an unanswered FUSE request before waiting for init to exit. Errors only
             // arrive before the command starts, so the server is always closed here.
