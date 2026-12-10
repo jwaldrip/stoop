@@ -67,6 +67,8 @@ impl Table {
 pub(super) struct VirtualHost {
     inner: Arc<dyn Host>,
     table: Mutex<Table>,
+    #[cfg(target_os = "macos")]
+    late: Option<Arc<super::LateWrites>>,
 }
 
 impl VirtualHost {
@@ -74,7 +76,25 @@ impl VirtualHost {
         Self {
             inner,
             table: Mutex::new(Table::default()),
+            #[cfg(target_os = "macos")]
+            late: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn counting(inner: Arc<dyn Host>, late: Arc<super::LateWrites>) -> Self {
+        let mut host = Self::new(inner);
+        host.late = Some(late);
+        host
+    }
+
+    fn changing<T>(&self, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let result = change();
+        #[cfg(target_os = "macos")]
+        if let Some(late) = &self.late {
+            late.changed(result.is_err());
+        }
+        result
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
@@ -194,7 +214,17 @@ impl Host for VirtualHost {
     }
     fn setattr(&self, n: Node, set: &SetAttr) -> io::Result<Attr> {
         if let Object::Host(real) = self.object(n)? {
-            return self.inner.setattr(real, set);
+            let changes = set.mode.is_some()
+                || set.uid.is_some()
+                || set.gid.is_some()
+                || set.size.is_some()
+                || set.atime.is_some()
+                || set.mtime.is_some();
+            return if changes {
+                self.changing(|| self.inner.setattr(real, set))
+            } else {
+                self.inner.setattr(real, set)
+            };
         }
         let mut table = self.lock();
         match table.objects.get_mut(&n) {
@@ -250,7 +280,7 @@ impl Host for VirtualHost {
     }
     fn write(&self, n: Node, off: u64, data: &[u8]) -> io::Result<Attr> {
         if let Object::Host(real) = self.object(n)? {
-            return self.inner.write(real, off, data);
+            return self.changing(|| self.inner.write(real, off, data));
         }
         let offset = usize::try_from(off).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
         let end = offset
@@ -285,7 +315,7 @@ impl Host for VirtualHost {
     ) -> io::Result<(Node, Attr)> {
         if !Self::is_virtual(name) {
             let real = self.host_node(dir)?;
-            let (node, a) = self.inner.create(real, name, kind, exclusive)?;
+            let (node, a) = self.changing(|| self.inner.create(real, name, kind, exclusive))?;
             let mut table = self.lock();
             let export = table.export(dir)?;
             let node = table.host(export, node);
@@ -324,7 +354,7 @@ impl Host for VirtualHost {
     }
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
         if !Self::is_virtual(name) {
-            return self.inner.remove(self.host_node(dir)?, name, rmdir);
+            return self.changing(|| self.inner.remove(self.host_node(dir)?, name, rmdir));
         }
         if rmdir {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -345,7 +375,7 @@ impl Host for VirtualHost {
                 let source = self.host_node(fd)?;
                 let destination = self.host_node(td)?;
                 let moved = self.inner.lookup(source, from).ok();
-                self.inner.rename(source, from, destination, to)?;
+                self.changing(|| self.inner.rename(source, from, destination, to))?;
                 if let Some((real, attr)) = moved {
                     if attr.kind == Kind::Dir {
                         let mut table = self.lock();
@@ -374,7 +404,7 @@ impl Host for VirtualHost {
         }
         match self.object(n)? {
             Object::Host(real) if !Self::is_virtual(name) => {
-                self.inner.link(real, self.host_node(dir)?, name)
+                self.changing(|| self.inner.link(real, self.host_node(dir)?, name))
             }
             Object::Sidecar { mut attr, .. } if Self::is_virtual(name) => {
                 self.host_node(dir)?;
@@ -522,5 +552,175 @@ mod review_tests {
         let mut buffer = [0u8; 4];
         let (count, _) = host.read(node, 0, &mut buffer).unwrap();
         assert_eq!(&buffer[..count], b"real");
+    }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn successful_real_mutations_update_the_shared_clock() {
+        use std::sync::atomic::Ordering;
+
+        let tree = Tree::new();
+        let inner: Arc<dyn Host> =
+            Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let late = Arc::new(super::super::LateWrites::default());
+        let host = VirtualHost::counting(inner, Arc::clone(&late));
+        let root = host.root(0);
+        macro_rules! changed {
+            ($call:expr) => {{
+                late.latest.store(0, Ordering::SeqCst);
+                let result = $call.unwrap();
+                assert!(late.latest() > 0, "successful mutation was not timed");
+                result
+            }};
+        }
+        let (file, _) = changed!(host.create(
+            root,
+            OsStr::new("file"),
+            NewKind::File { mode: 0o644 },
+            true
+        ));
+        changed!(host.write(file, 0, b"content"));
+        changed!(host.setattr(
+            file,
+            &SetAttr {
+                mode: Some(0o600),
+                ..SetAttr::default()
+            }
+        ));
+        changed!(host.link(file, root, OsStr::new("link")));
+        changed!(host.rename(root, OsStr::new("link"), root, OsStr::new("moved")));
+        let (dir, _) =
+            changed!(host.create(root, OsStr::new("dir"), NewKind::Dir { mode: 0o755 }, true));
+        changed!(host.create(
+            dir,
+            OsStr::new("symlink"),
+            NewKind::Symlink {
+                target: OsString::from("../file")
+            },
+            true
+        ));
+        changed!(host.remove(dir, OsStr::new("symlink"), false));
+        changed!(host.remove(root, OsStr::new("dir"), true));
+        changed!(host.remove(root, OsStr::new("moved"), false));
+
+        late.latest.store(0, Ordering::SeqCst);
+        host.setattr(file, &SetAttr::default()).unwrap();
+        let mut bytes = [0; 8];
+        host.read(file, 0, &mut bytes).unwrap();
+        let (sidecar, _) = host
+            .create(
+                root,
+                OsStr::new("._file"),
+                NewKind::File { mode: 0o600 },
+                true,
+            )
+            .unwrap();
+        host.write(sidecar, 0, b"virtual").unwrap();
+        assert_eq!(
+            late.latest(),
+            0,
+            "reads, empty setattr and virtual writes are not checkout changes"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_and_overlapping_mutations_update_the_shared_clock() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Barrier;
+
+        struct FailingHost {
+            inner: super::super::test_host::TestHost,
+            entered: Arc<Barrier>,
+            resume: Arc<Barrier>,
+        }
+        impl Host for FailingHost {
+            fn root(&self, export: u32) -> Node {
+                self.inner.root(export)
+            }
+            fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
+                self.inner.lookup(dir, name)
+            }
+            fn getattr(&self, node: Node) -> io::Result<Attr> {
+                self.inner.getattr(node)
+            }
+            fn setattr(&self, _: Node, _: &SetAttr) -> io::Result<Attr> {
+                Err(io::Error::other("setattr failed"))
+            }
+            fn readlink(&self, node: Node) -> io::Result<OsString> {
+                self.inner.readlink(node)
+            }
+            fn read(&self, node: Node, offset: u64, bytes: &mut [u8]) -> io::Result<(usize, bool)> {
+                self.inner.read(node, offset, bytes)
+            }
+            fn write(&self, _: Node, _: u64, _: &[u8]) -> io::Result<Attr> {
+                self.entered.wait();
+                self.resume.wait();
+                Err(io::Error::other("write failed"))
+            }
+            fn create(
+                &self,
+                dir: Node,
+                name: &OsStr,
+                kind: NewKind,
+                exclusive: bool,
+            ) -> io::Result<(Node, Attr)> {
+                self.inner.create(dir, name, kind, exclusive)
+            }
+            fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
+                self.inner.remove(dir, name, rmdir)
+            }
+            fn rename(&self, from: Node, old: &OsStr, to: Node, new: &OsStr) -> io::Result<()> {
+                self.inner.rename(from, old, to, new)
+            }
+            fn link(&self, node: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
+                self.inner.link(node, dir, name)
+            }
+            fn list(&self, dir: Node, attrs: bool) -> io::Result<Arc<Listing>> {
+                self.inner.list(dir, attrs)
+            }
+            fn statfs(&self) -> io::Result<Statfs> {
+                self.inner.statfs()
+            }
+        }
+
+        let tree = Tree::new();
+        std::fs::write(tree.0.join("file"), b"data").unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let inner: Arc<dyn Host> = Arc::new(FailingHost {
+            inner: super::super::test_host::TestHost::new(tree.0.clone()),
+            entered: Arc::clone(&entered),
+            resume: Arc::clone(&resume),
+        });
+        let late = Arc::new(super::super::LateWrites::default());
+        let host = Arc::new(VirtualHost::counting(inner, Arc::clone(&late)));
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("file")).unwrap();
+        let ended = super::super::monotonic_nanos().unwrap();
+        assert!(host
+            .setattr(
+                node,
+                &SetAttr {
+                    size: Some(1),
+                    ..SetAttr::default()
+                }
+            )
+            .is_err());
+        assert!(
+            late.latest() > ended,
+            "a failed setattr after exit must refuse"
+        );
+
+        late.latest.store(0, Ordering::SeqCst);
+        let writer = Arc::clone(&host);
+        let handle = std::thread::spawn(move || writer.write(node, 0, b"data"));
+        entered.wait();
+        let ended = super::super::monotonic_nanos().unwrap();
+        resume.wait();
+        assert!(handle.join().unwrap().is_err());
+        assert!(
+            late.latest() > ended,
+            "a failed write spanning exit must refuse"
+        );
     }
 }

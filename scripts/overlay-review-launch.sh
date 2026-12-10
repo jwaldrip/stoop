@@ -759,7 +759,8 @@ descendant_outlives_macos() {
   fi
   local script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
   run_stoop "$D/first.err" 120 "$script"
-  if ! has "$D/first.err" '^stoop: not recorded: a process started by the command is still running'; then
+  if ! has "$D/first.err" '^stoop: not recorded: a process started by the command is still running' ||
+     ! has "$D/first.err" '^stoop: still running: .+ \(pid [0-9]+\)'; then
     fail "a live command-group descendant did not produce its refusal"
     evidence "$D/first.err"
   fi
@@ -808,8 +809,8 @@ PERL
     evidence "$D/run.err"
   fi
   if [ "$NO_DEBUG" = 1 ]; then
-    if ! awk '/^stoop: not recorded: the checkout is still in use after the command ended$/ { getline; if ($0 == "stoop: set STOOP_DEBUG=1 to list the processes holding it") found=1 } END { exit !found }' "$D/run.err"; then
-      fail "the no-debug holder hint was missing or not on the next line"
+    if ! awk '/^stoop: not recorded: the checkout is still in use after the command ended$/ { getline; if ($0 ~ /^stoop: held open by: /) found=1 } END { exit !found }' "$D/run.err"; then
+      fail "the holder description was missing or not on the next line"
       evidence "$D/run.err"
     fi
   elif has "$D/run.err" '^stoop: set STOOP_DEBUG=1 to list the processes holding it$'; then
