@@ -1193,14 +1193,44 @@ fn changes_to_git_sources_drop_every_blob_id_in_the_run() {
         ("home-config-chown-coreutils", &[("H:.gitconfig", Some("[user]\n"))], "chown \"$(id -u)\" \"$HOME/.gitconfig\""),
         ("repo-directory-with-attributes-renamed", &[("R:sub/.gitattributes", Some("* -text\n")), ("R:sub/x.txt", Some("x\n"))], "mv sub sub2"),
     ];
+    let mut failures = Vec::new();
     for (name, entries, script) in cases {
         let changed_script = format!("cat in.txt >/dev/null && {script}");
-        let (changed, oid) = seeded_run(name, entries, |_| {}, &changed_script);
-        assert_unknown_oid_basis(entry(&changed, "inputs", "in.txt"));
-        let (control, control_oid) = seeded_run(name, entries, |_| {}, "cat in.txt >/dev/null");
-        assert_eq!(oid, control_oid, "{name}");
-        assert_blob_oid(&control, "inputs", "in.txt", &control_oid);
+        let changed =
+            std::panic::catch_unwind(|| seeded_run(name, entries, |_| {}, &changed_script));
+        let control =
+            std::panic::catch_unwind(|| seeded_run(name, entries, |_| {}, "cat in.txt >/dev/null"));
+        let changed_oid = match changed {
+            Ok((proof, oid)) => {
+                if std::panic::catch_unwind(|| {
+                    assert_unknown_oid_basis(entry(&proof, "inputs", "in.txt"));
+                })
+                .is_err()
+                {
+                    failures.push(format!("{name}: changed input retained an OID"));
+                }
+                Some(oid)
+            }
+            Err(_) => {
+                failures.push(format!("{name}: changed run failed"));
+                None
+            }
+        };
+        match control {
+            Ok((proof, oid)) => {
+                if changed_oid.as_ref().is_some_and(|changed| changed != &oid) {
+                    failures.push(format!("{name}: control OID changed"));
+                }
+                if std::panic::catch_unwind(|| assert_blob_oid(&proof, "inputs", "in.txt", &oid))
+                    .is_err()
+                {
+                    failures.push(format!("{name}: control lost its OID"));
+                }
+            }
+            Err(_) => failures.push(format!("{name}: control run failed")),
+        }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A symbolic link made into the git directory is a read of `.git` through another name. The run
