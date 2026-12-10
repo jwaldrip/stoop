@@ -7865,7 +7865,10 @@ fn build_outputs(
     written: &BTreeSet<String>,
     trace: &Trace,
 ) -> (Vec<Input>, Vec<String>, Vec<String>, Vec<String>) {
-    let keys: Vec<&String> = written.iter().collect();
+    let keys: Vec<&String> = written
+        .iter()
+        .filter(|key| !key.split('/').any(|part| is_git_name(OsStr::new(part))))
+        .collect();
     let ids = par_map(&keys, |k| {
         identify_post(&real_root.join(k.as_str()), true, false, false, false)
     });
@@ -7906,6 +7909,7 @@ pub fn build_priors(trace: &Trace) -> Vec<Input> {
     trace
         .priors
         .iter()
+        .filter(|(path, _)| !path.split('/').any(|part| is_git_name(OsStr::new(part))))
         .map(|(path, id)| {
             let basis = (!trace.oid_attrs_changed)
                 .then(|| trace.prior_oid_bases.get(path))
@@ -8093,7 +8097,6 @@ fn build_inputs_with(
             .filter_map(|p| p.parent().map(Path::to_path_buf)),
     );
     let mut reasons: Vec<String> = Vec::new();
-    let mut reads_git = false;
     // (path, key, lexical inside, entries listed, physical key, read by content)
     let mut cands: Vec<(PathBuf, String, bool, bool, Option<String>, bool)> = Vec::new();
     for (lex, touch) in &trace.touched {
@@ -8108,11 +8111,10 @@ fn build_inputs_with(
                 }
                 let pkey = to_key(phys.real(), pp);
                 if pkey != key {
-                    if rel.components().any(|c| is_git_name(c.as_os_str())) {
-                        if !ignore.is_ignored(&pkey) {
-                            reads_git = true;
-                        }
-                    } else if ignore.is_ignored(&pkey) {
+                    // `.git` is never an input, an output or a refusal (G1), so it is skipped here.
+                    if rel.components().any(|c| is_git_name(c.as_os_str()))
+                        || ignore.is_ignored(&pkey)
+                    {
                     } else if written.contains(&pkey) {
                         reasons.push(format!("it read {pkey} through {key} and also wrote it"));
                     } else {
@@ -8165,7 +8167,6 @@ fn build_inputs_with(
             continue;
         }
         if inside && key.split('/').any(|c| is_git_name(OsStr::new(c))) {
-            reads_git = true;
             continue;
         }
         let physical_key = physical
@@ -8215,9 +8216,6 @@ fn build_inputs_with(
                     return Err("it used a path in the repository that is not valid UTF-8".into());
                 };
                 if rel.components().any(|c| is_git_name(c.as_os_str())) {
-                    if !ignore.is_ignored(tkey) {
-                        reads_git = true;
-                    }
                     continue;
                 }
                 if ignore.is_ignored(tkey) {
@@ -8255,9 +8253,6 @@ fn build_inputs_with(
             }
         }
     }
-    if reads_git {
-        return Err("it reads .git, so a skip could hide a history change (add `.git` to .stoopignore if that read cannot change the result)".into());
-    }
     // All known paths share the snapshot taken before the command started. A
     // changed attribute source makes both its OIDs and its evidence stale.
     let epoch = trace
@@ -8274,14 +8269,38 @@ fn build_inputs_with(
         };
     #[cfg(test)]
     let epoch = epoch.or(synthetic_epoch.as_ref());
+    // Where this checkout is a git repository, its index decides which paths count (T1 to T4): a path
+    // counts only when git tracks it, a name that is absent counts against git, and nothing under
+    // `.git` counts. One reading of the index serves every decision, and an unreadable index means the
+    // run is not recorded.
+    let names = if root.join(".git").exists() {
+        Some(crate::input::TrackedNames::read(root).map_err(NotRecorded::Other)?)
+    } else {
+        None
+    };
+    if let Some(names) = &names {
+        cands.retain(|(path, key, inside, listed, physical_key, _)| {
+            if !*inside || !crate::input::tracked_listing_applies(root, path) {
+                return true;
+            }
+            let rel = physical_key.as_deref().unwrap_or(key.as_str());
+            if rel == "." {
+                return true;
+            }
+            if rel.split('/').any(|part| is_git_name(OsStr::new(part))) {
+                return false;
+            }
+            let abs = match physical_key {
+                Some(physical) => real_root.join(physical),
+                None => path.clone(),
+            };
+            crate::input::counts_as_tracked(names, rel, &abs, *listed)
+        });
+    }
     // A listed directory inside this checkout's own repository is identified by the names Git tracks
-    // there, minus the names the ignore rules exclude (see `input::TrackedNames`). One reading of the
-    // index serves all of them, and that reading happens only when such a directory exists.
+    // there, minus the names the ignore rules exclude (see `input::TrackedNames::listing_id`).
     let mut tracked: BTreeMap<PathBuf, String> = BTreeMap::new();
-    if cands.iter().any(|(path, _, inside, listed, _, _)| {
-        *listed && *inside && crate::input::tracked_listing_applies(root, path)
-    }) {
-        let names = crate::input::TrackedNames::read(root).map_err(NotRecorded::Other)?;
+    if let Some(names) = &names {
         for (path, _, inside, listed, _, _) in &cands {
             if *listed && *inside && crate::input::tracked_listing_applies(root, path) {
                 let id = names

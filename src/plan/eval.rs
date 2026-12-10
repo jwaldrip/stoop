@@ -1844,6 +1844,28 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::RulesChanged);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_read_an_untracked_file_is_proved_by_its_tracked_inputs() {
+        use crate::overlay::Host;
+        let mut f = Fixture::new();
+        fs::write(f.root.join("dir/b"), b"untracked").unwrap();
+        let host =
+            crate::overlay::host_unix::UnixHost::new(std::slice::from_ref(&f.root), []).unwrap();
+        let (dir, _) = host
+            .lookup(host.root(0), std::ffi::OsStr::new("dir"))
+            .unwrap();
+        let (file, _) = host.lookup(dir, std::ffi::OsStr::new("b")).unwrap();
+        host.read(file, 0, &mut [0u8; 16]).unwrap();
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let recorded = crate::run::assemble(&f.root, &f.root, &host.finish(), &ignore).unwrap();
+        assert!(!recorded.inputs.iter().any(|input| input.path == "dir/b"));
+        f.install(vec![proof(recorded.inputs)]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(f.root.join("dir/b"), b"changed").unwrap();
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+    }
+
     fn fixture_with_ignored_tracked_name() -> Fixture {
         let mut f = Fixture::new();
         fs::write(f.root.join("dir/ign"), b"ignored").unwrap();

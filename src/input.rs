@@ -253,19 +253,46 @@ pub(crate) fn tracked_listing_applies(root: &Path, dir: &Path) -> bool {
             .all(|ancestor| !ancestor.join(".git").exists())
 }
 
-/// The git-tracked names of every directory in a checkout, from one reading of its index. A listed
-/// directory inside the checkout's own repository is identified by these names (see
-/// `tracked_listing_applies`), minus the names `ignore` excludes and those no longer on disk.
+/// The git-tracked names of a checkout, from one reading of its index. A listed directory is
+/// identified by its tracked names (see `listing_id`), and every decision whether a path counts as
+/// tracked comes from this reading too.
 pub(crate) struct TrackedNames {
+    root: PathBuf,
+    /// Each directory, with the names the index tracks directly under it.
     dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>,
+    /// Every tracked path, relative to the root.
+    files: std::collections::BTreeSet<Vec<u8>>,
+    /// Whether the volume folds names (APFS and NTFS by default). A tracked path can then be reached
+    /// under another spelling, so an exact miss is decided by file identity.
+    folds: bool,
+    #[cfg(unix)]
+    file_ids: std::sync::OnceLock<std::collections::HashSet<(u64, u64)>>,
+    #[cfg(unix)]
+    dir_ids: std::sync::OnceLock<std::collections::HashSet<(u64, u64)>>,
+    #[cfg(not(unix))]
+    lowered_files: std::sync::OnceLock<std::collections::HashSet<String>>,
+    #[cfg(not(unix))]
+    lowered_dirs: std::sync::OnceLock<std::collections::HashSet<String>>,
 }
 
 /// The largest `ls-files` listing one reading of the index may return.
 const INDEX_LISTING_BYTES: usize = 512 << 20;
 
+/// The device and inode of a path, without following a final link.
+#[cfg(unix)]
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// A path from its bytes, as git records it.
+#[cfg(unix)]
+fn bytes_path(bytes: &[u8]) -> &Path {
+    Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes))
+}
+
 impl TrackedNames {
     /// Reads the index once, through the bounded probe. An unreadable index is an error, and the
-    /// caller neither records nor reuses a listing of tracked names.
+    /// caller neither records nor reuses a decision made from it.
     pub(crate) fn read(root: &Path) -> Result<Self, String> {
         let listing = crate::gitprobe::output(
             root,
@@ -276,13 +303,16 @@ impl TrackedNames {
         .ok_or("cannot list the Git index")?;
         let mut dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>> =
             std::collections::BTreeMap::new();
+        let mut files = std::collections::BTreeSet::new();
         for record in listing.split(|byte| *byte == 0) {
             // Each record is `<mode> <object> <stage>`, a tab, then the path.
             let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
                 continue;
             };
+            let path = &record[tab + 1..];
+            files.insert(path.to_vec());
             let mut parent: Vec<u8> = Vec::new();
-            for component in record[tab + 1..].split(|byte| *byte == b'/') {
+            for component in path.split(|byte| *byte == b'/') {
                 dirs.entry(parent.clone())
                     .or_default()
                     .insert(component.to_vec());
@@ -292,12 +322,97 @@ impl TrackedNames {
                 parent.extend_from_slice(component);
             }
         }
-        Ok(Self { dirs })
+        Ok(Self {
+            root: root.to_path_buf(),
+            dirs,
+            files,
+            folds: root.join(".GIT").symlink_metadata().is_ok(),
+            #[cfg(unix)]
+            file_ids: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            dir_ids: std::sync::OnceLock::new(),
+            #[cfg(not(unix))]
+            lowered_files: std::sync::OnceLock::new(),
+            #[cfg(not(unix))]
+            lowered_dirs: std::sync::OnceLock::new(),
+        })
     }
 
     /// The names directly under `rel` (empty for the root), in byte order.
     pub(crate) fn names(&self, rel: &str) -> impl Iterator<Item = &Vec<u8>> {
         self.dirs.get(rel.as_bytes()).into_iter().flatten()
+    }
+
+    /// Whether the index tracks the file at `rel`, which sits at `abs` on disk.
+    pub(crate) fn tracks_file(&self, rel: &str, abs: &Path) -> bool {
+        self.files.contains(rel.as_bytes()) || (self.folds && self.folded_file(rel, abs))
+    }
+
+    /// Whether the index tracks a file beneath the directory `rel`, which sits at `abs` on disk.
+    pub(crate) fn tracks_dir(&self, rel: &str, abs: &Path) -> bool {
+        self.dirs
+            .get(rel.as_bytes())
+            .is_some_and(|names| !names.is_empty())
+            || (self.folds && self.folded_dir(rel, abs))
+    }
+
+    /// On a folding volume, a tracked file is the same file as a tracked name under another spelling.
+    #[cfg(unix)]
+    fn folded_file(&self, _rel: &str, abs: &Path) -> bool {
+        let Some(id) = identity(abs) else {
+            return false;
+        };
+        self.file_ids
+            .get_or_init(|| {
+                self.files
+                    .iter()
+                    .filter_map(|file| identity(&self.root.join(bytes_path(file))))
+                    .collect()
+            })
+            .contains(&id)
+    }
+
+    /// On a folding volume, a tracked directory is the same directory as a tracked one's parent.
+    #[cfg(unix)]
+    fn folded_dir(&self, _rel: &str, abs: &Path) -> bool {
+        let Some(id) = identity(abs) else {
+            return false;
+        };
+        self.dir_ids
+            .get_or_init(|| {
+                self.dirs
+                    .iter()
+                    .filter(|(_, names)| !names.is_empty())
+                    .filter_map(|(dir, _)| identity(&self.root.join(bytes_path(dir))))
+                    .collect()
+            })
+            .contains(&id)
+    }
+
+    /// Without device and inode numbers, a folding volume is compared by lowercase names.
+    #[cfg(not(unix))]
+    fn folded_file(&self, rel: &str, _abs: &Path) -> bool {
+        self.lowered_files
+            .get_or_init(|| {
+                self.files
+                    .iter()
+                    .map(|file| String::from_utf8_lossy(file).to_lowercase())
+                    .collect()
+            })
+            .contains(&rel.to_lowercase())
+    }
+
+    #[cfg(not(unix))]
+    fn folded_dir(&self, rel: &str, _abs: &Path) -> bool {
+        self.lowered_dirs
+            .get_or_init(|| {
+                self.dirs
+                    .iter()
+                    .filter(|(_, names)| !names.is_empty())
+                    .map(|(dir, _)| String::from_utf8_lossy(dir).to_lowercase())
+                    .collect()
+            })
+            .contains(&rel.to_lowercase())
     }
 
     /// The `dl:` identity of a listed directory inside this checkout's repository.
@@ -328,6 +443,49 @@ impl TrackedNames {
             }
         }
         Ok(format!("dl:{}", list_hash_of_names(&mut names)))
+    }
+}
+
+/// Whether a candidate input `rel` counts under the tracked rule, `abs` being its path on disk. A
+/// directory counts when git tracks a file beneath it, and a listing counts only then (T2). A file
+/// counts when git tracks it (T1). A name that is absent counts when its directory holds tracked
+/// files, and is then compared with git (T3).
+pub(crate) fn counts_as_tracked(names: &TrackedNames, rel: &str, abs: &Path, listed: bool) -> bool {
+    match fs::symlink_metadata(abs) {
+        Ok(metadata) if metadata.is_dir() => names.tracks_dir(rel, abs),
+        Ok(_) => names.tracks_file(rel, abs),
+        Err(_) if listed => names.tracks_dir(rel, abs),
+        Err(_) => {
+            let parent = rel.rsplit_once('/').map_or("", |(parent, _)| parent);
+            names.tracks_dir(parent, abs.parent().unwrap_or(abs))
+        }
+    }
+}
+
+/// The identity an input recorded as absent has now. A name that exists but git does not track is
+/// still absent for the proof (T1 and T3). A name git tracks is present. Outside the tracked rule
+/// (T5) the identity is unchanged.
+fn absent_adjust(
+    root: &Path,
+    rel: &str,
+    now: Option<String>,
+    index: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    let id = now.as_deref()?;
+    if id == "a" {
+        return now;
+    }
+    let path = from_key(root, rel);
+    if !tracked_listing_applies(root, &path) {
+        return now;
+    }
+    let Ok(names) = index.get_or_init(|| TrackedNames::read(root)).as_ref() else {
+        return None;
+    };
+    if counts_as_tracked(names, rel, &path, false) {
+        now
+    } else {
+        Some("a".to_owned())
     }
 }
 
@@ -612,6 +770,8 @@ pub fn verify_with(
         let path = from_key(root, &inp.path);
         let now = if listed {
             listed_id_now(root, &path, inside, ignore, &names)
+        } else if inp.id == "a" {
+            absent_adjust(root, &inp.path, identify(&path, inside, false), &names)
         } else {
             identify(&path, inside, false)
         };
@@ -697,20 +857,27 @@ pub fn verify_seen_with(
         }
         let listed = inp.id.starts_with("dl:");
         let mut read = None;
-        let now = match known.get(&inp.path, listed) {
-            Some(now) => now,
+        let raw = match known.get(&inp.path, listed) {
+            Some(now) => now.map(str::to_owned),
             None => {
                 let inside = !inp.path.starts_with('/');
                 let path = from_key(root, &inp.path);
-                read = Some(if listed {
+                let id = if listed {
                     listed_id_now(root, &path, inside, ignore, &names)
                 } else {
                     identify(&path, inside, false)
-                });
-                read.as_ref().and_then(|id| id.as_deref())
+                };
+                read = Some(id.clone());
+                id
             }
         };
-        let diff = mismatch(inp, now);
+        // The cache holds raw identities. An absent input is judged against git here, uncached.
+        let now = if !listed && inp.id == "a" {
+            absent_adjust(root, &inp.path, raw, &names)
+        } else {
+            raw
+        };
+        let diff = mismatch(inp, now.as_deref());
         if diff.is_some() {
             stop.store(true, Ordering::Relaxed);
         }
