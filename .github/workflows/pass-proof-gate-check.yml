@@ -1,0 +1,20 @@
+name: Shared pass admission tests
+on:
+  pull_request:
+    paths: ['.github/pass-proof-gate.py', '.github/test_pass_proof_gate.py', '.github/workflows/pass-proof-gate-check.yml', '.github/workflows/pass-live-proof.yml']
+  push:
+    branches: [main]
+    paths: ['.github/pass-proof-gate.py', '.github/test_pass_proof_gate.py', '.github/workflows/pass-proof-gate-check.yml', '.github/workflows/pass-live-proof.yml']
+permissions:
+  contents: read
+jobs:
+  admission:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Test deployment admission
+        # stoop: unwrapped -- tests the proof admission boundary itself
+        run: python3 .github/test_pass_proof_gate.py
