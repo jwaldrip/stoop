@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b9d8fc72bab1040ca5d13a983bf0a9f77ad6d2e9
+          ref: 9aae336bed27799f33d5ac7d41cc9c64dddc702b
       - uses: dtolnay/rust-toolchain@stable
       - name: Remove recovery in mutant
         if: matrix.variant == 'mutant'
