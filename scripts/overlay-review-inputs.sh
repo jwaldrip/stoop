@@ -113,7 +113,9 @@ expect_inputs() {
   fi
 }
 
-# F2 defect: a descriptor opened before the file is replaced still reads the old bytes.
+# F2 defect: a descriptor opened before the file is replaced still reads the old bytes. The overlay
+# may refuse the run instead ("not recorded"), which the owner accepted as the fix. A refused run is
+# never skipped, and the next run executes with the new bytes. A recorded run must not skip either.
 case_f2_replaced_then_read_old_descriptor() {
   local n=f2-replaced-then-read-old-descriptor
   new_case "$n"
@@ -121,8 +123,17 @@ case_f2_replaced_then_read_old_descriptor() {
   printf 'old\n' > "$T/$n/work/config"
   local cmd='exec 3< config; printf "new\n" > tmp; mv tmp config; cat <&3 > result'
   run_once "$n" 1 "$cmd"
-  recorded "$n" 1
   expect_file "$n" result old
+  if grep -q 'a command read a file through a descriptor after the file was replaced' "$T/$n/1.stderr"; then
+    run_once "$n" 2 "$cmd"
+    if grep -Eq '^stoop: skip ' "$T/$n/2.stderr"; then
+      bad "run 2 skipped after run 1 refused the proof" "$T/$n/2.stderr"
+    fi
+    expect_file "$n" result new
+    end_case "$n"
+    return
+  fi
+  recorded "$n" 1
   run_once "$n" 2 "$cmd"
   executed "$n" 2
   expect_file "$n" result new
@@ -394,7 +405,8 @@ case_item1_remove_tracked_executes() {
   local cmd='ls -f sub > result'
   run_once "$n" 1 "$cmd"
   recorded "$n" 1
-  git -C "$T/$n/work" rm -q -- sub/b
+  # The blob is staged by the setup above, so only a forced removal takes the name out of the index.
+  git -C "$T/$n/work" rm -q -f -- sub/b
   run_once "$n" 2 "$cmd"
   executed "$n" 2
   end_case "$n"
