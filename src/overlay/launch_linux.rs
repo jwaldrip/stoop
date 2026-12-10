@@ -191,6 +191,14 @@ fn launch_request(
         c.arg("-n");
         #[cfg(test)]
         c.arg("env").arg(helper_env);
+        #[cfg(all(feature = "fault-injection", not(test)))]
+        {
+            // sudo resets the environment, so the test switch that the root helper's first
+            // process reads is passed on as an argument of env.
+            if std::env::var_os("STOOP_TEST_INIT_FAIL_BEFORE_START").is_some() {
+                c.arg("env").arg("STOOP_TEST_INIT_FAIL_BEFORE_START=1");
+            }
+        }
         c.arg(&exe);
         c
     } else {
