@@ -31,7 +31,11 @@ jobs:
               echo "FAIL mutation did not fail: $test"
               exit 1
             fi
-            grep -F "$expected" "$RUNNER_TEMP/red.log"
+            if ! grep -F "$expected" "$RUNNER_TEMP/red.log"; then
+              awk '{print}' "$RUNNER_TEMP/red.log"
+              echo "FAIL mutation failed for the wrong reason: $test"
+              exit 1
+            fi
             echo "RED $test: expected assertion failed"
           }
           require_green() {
@@ -40,11 +44,11 @@ jobs:
             grep -F 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/green.log"
             echo "GREEN $test"
           }
-          perl -0pi -e 's/\Qeprintln!("stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used");\E/()/ or die "notice mutation missed\n"' src/main.rs
+          perl -0pi -e 's/\Qeprintln!("stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used");\E/();/ or die "notice mutation missed\n"' src/main.rs
           require_red removed_runtime_hooks_emit_one_notice_without_changing_version 'left: 0'
           git show HEAD:src/main.rs > src/main.rs
           require_green removed_runtime_hooks_emit_one_notice_without_changing_version
-          perl -0pi -e 's/\Qeprintln!("stoop: prune --shims has been removed");\E/()/ or die "prune mutation missed\n"' src/main.rs
+          perl -0pi -e 's/\Qeprintln!("stoop: prune --shims has been removed");\E/();/ or die "prune mutation missed\n"' src/main.rs
           require_red removed_shim_prune_exits_two_with_a_notice 'left: 0'
           git show HEAD:src/main.rs > src/main.rs
           require_green removed_shim_prune_exits_two_with_a_notice
@@ -52,3 +56,7 @@ jobs:
           require_red legacy_runtime_evidence_misses_and_a_fresh_proof_is_stored 'a legacy proof was treated as a candidate'
           git show HEAD:src/proof.rs > src/proof.rs
           require_green legacy_runtime_evidence_misses_and_a_fresh_proof_is_stored
+          perl -0pi -e 's/\Qlet matched_failure = runtime.matched_proof && (full || shadow);\E\n    if may_record/let matched_failure = runtime.matched_proof \&\& (full || shadow);\n    if false \&\& may_record/ or die "invalidation mutation missed\n"' src/run.rs
+          require_red failed_forced_run_invalidates_prior_proof 'assertion failed: store.load_checked'
+          git show HEAD:src/run.rs > src/run.rs
+          require_green failed_forced_run_invalidates_prior_proof
