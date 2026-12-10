@@ -725,7 +725,7 @@ PERL
   local script="perl '$D/hold.pl' '$W/config' '$D/ready' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .1; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result"
   run_stoop "$D/run.err" 45 "$script"
   local rc=$?
-  grep '^stoop: busy holder:' "$D/run.err" | sed 's/^/INFO detached /' || true
+  grep -E '^stoop: (privileged )?busy holder:' "$D/run.err" | sed 's/^/INFO detached /' || true
   if [ -s "$D/ready" ]; then kill "$(cat "$D/ready")" 2>/dev/null || true; fi
   if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != first ] ||
      ! has "$D/run.err" '^stoop: not recorded: a process started by the command is still running'; then
@@ -979,7 +979,7 @@ macos_clean_unmount_samples() {
     elif has "$D/first-$i.err" '^stoop: not recorded: '; then
       refused=$((refused + 1))
       info "sample=$i state=refused"
-      grep '^stoop: busy holder:' "$D/first-$i.err" | sed "s/^/INFO sample=$i /" || true
+      grep -E '^stoop: (privileged )?busy holder:' "$D/first-$i.err" | sed "s/^/INFO sample=$i /" || true
       evidence "$D/first-$i.err"
     else
       other=$((other + 1))
@@ -994,6 +994,61 @@ macos_clean_unmount_samples() {
   finish
 }
 
+macos_relative_root_store() {
+  begin macos-relative-root-store
+  if [ "$TIER" != macos ]; then
+    not_applicable "$CASE" "macOS only"
+    return
+  fi
+  printf 'input\n' > "$W/input"
+  local n rc
+  for n in first second; do
+    (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL \
+      STOOP_DEBUG=1 TMPDIR=../../../../../../../../tmp /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
+      "$BIN" run --root . --store .proof-store --observer overlay --key review -- \
+      /bin/sh -c 'cat input > result') 2>"$D/$n.err"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      fail "relative root and store run failed (exit $rc)"
+      evidence "$D/$n.err"
+    fi
+  done
+  if ! has "$D/first.err" '^stoop: recorded ' || ! has "$D/second.err" '^stoop: skip '; then
+    fail "relative root and store did not record then skip"
+    evidence "$D/first.err"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
+macos_subfolder_root() {
+  begin macos-subfolder-root
+  if [ "$TIER" != macos ]; then
+    not_applicable "$CASE" "macOS only"
+    return
+  fi
+  mkdir "$W/sub"
+  printf 'input\n' > "$W/sub/input"
+  local n rc
+  for n in first second; do
+    (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL \
+      STOOP_DEBUG=1 /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W/sub" \
+      "$BIN" run --root .. --store ../.proof-store --observer overlay --key review -- \
+      /bin/sh -c 'cat input > result') 2>"$D/$n.err"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      fail "subfolder run failed (exit $rc)"
+      evidence "$D/$n.err"
+    fi
+  done
+  if ! has "$D/first.err" '^stoop: recorded ' || ! has "$D/second.err" '^stoop: skip '; then
+    fail "subfolder run did not record then skip"
+    evidence "$D/first.err"
+    evidence "$D/second.err"
+  fi
+  finish
+}
+
 echo "probe: $("$BIN" --version 2>/dev/null | head -n 1) rev=$(git rev-parse --short HEAD 2>/dev/null || echo unknown) tier=$TIER host=$(uname -sm)"
 if [ "${STOOP_REVIEW_INPUT_ONLY:-0}" = 1 ]; then
   mount_check_input_count
@@ -1001,6 +1056,8 @@ if [ "${STOOP_REVIEW_INPUT_ONLY:-0}" = 1 ]; then
 fi
 
 macos_clean_unmount_samples
+macos_relative_root_store
+macos_subfolder_root
 inherited_stdin
 inherited_stdin_reuse_boundary
 control_inherited_stdin

@@ -146,9 +146,11 @@ impl Launcher for MacLauncher {
             teardown_failed,
             status,
         };
-        // The mount moves this process onto it, and removing the mount leaves it in a
-        // folder that no longer exists.
-        let _working_folder = RestoreWorkingFolder(std::env::current_dir().ok());
+        // Leave the observed folder before mounting so neither the invoking
+        // process nor its guard keeps the new mount busy. Restore it on return.
+        let working_folder = std::env::current_dir().map_err(|e| fail(e, false, false, None))?;
+        let _working_folder = RestoreWorkingFolder(Some(working_folder.clone()));
+        std::env::set_current_dir("/").map_err(|e| fail(e, false, false, None))?;
         let Bind::UnixSocket(socket) = &server.endpoint().bind else {
             return Err(fail(
                 io::Error::new(
@@ -160,6 +162,8 @@ impl Launcher for MacLauncher {
                 None,
             ));
         };
+        let resolved_socket = (!socket.is_absolute()).then(|| working_folder.join(socket));
+        let socket = resolved_socket.as_ref().unwrap_or(socket);
         if spec.argv.is_empty() || spec.roots.is_empty() {
             return Err(fail(
                 io::Error::new(
@@ -185,13 +189,18 @@ impl Launcher for MacLauncher {
             .arg(spec.roots.len().to_string());
         let mut guard_roots = Vec::with_capacity(spec.roots.len());
         for root in &spec.roots {
-            let path =
-                std::fs::canonicalize(&root.path).map_err(|e| fail(e, false, false, None))?;
+            let path = if root.path.is_absolute() {
+                std::fs::canonicalize(&root.path)
+            } else {
+                std::fs::canonicalize(working_folder.join(&root.path))
+            }
+            .map_err(|e| fail(e, false, false, None))?;
             guard.arg(root.export.to_string()).arg(&path);
             guard_roots.push(path);
         }
+        let resolved_cwd = (!spec.cwd.is_absolute()).then(|| working_folder.join(&spec.cwd));
         guard
-            .arg(&spec.cwd)
+            .arg(resolved_cwd.as_ref().unwrap_or(&spec.cwd))
             .arg(&spec.argv[0])
             .args(&spec.argv[1..]);
         for (name, value) in &spec.env {
@@ -654,6 +663,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                     if debug {
                         match Command::new("/usr/sbin/lsof")
                             .args(["-n", "-P"])
+                            .current_dir("/")
                             .arg(root)
                             .output()
                         {
@@ -667,6 +677,32 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                                 eprintln!("stoop: busy holder: lsof exit {}", output.status);
                             }
                             Err(error) => eprintln!("stoop: busy holder: cannot run lsof: {error}"),
+                        }
+                        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                            match Command::new("/usr/bin/sudo")
+                                .args(["-n", "/usr/sbin/lsof", "-n", "-P"])
+                                .current_dir("/")
+                                .arg(root)
+                                .output()
+                            {
+                                Ok(output) => {
+                                    for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                        eprintln!("stoop: privileged busy holder: {line}");
+                                    }
+                                    for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                        eprintln!("stoop: privileged busy holder: {line}");
+                                    }
+                                    eprintln!(
+                                        "stoop: privileged busy holder: lsof exit {}",
+                                        output.status
+                                    );
+                                }
+                                Err(error) => {
+                                    eprintln!(
+                                        "stoop: privileged busy holder: cannot run lsof: {error}"
+                                    );
+                                }
+                            }
                         }
                     }
                     failure.get_or_insert_with(|| {

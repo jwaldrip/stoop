@@ -7383,7 +7383,13 @@ fn launch_overlay(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let directory = std::env::temp_dir().join(format!("stoop-{name}"));
+    let temporary = std::env::temp_dir();
+    let temporary = if temporary.is_absolute() {
+        temporary
+    } else {
+        cx.cwd.join(temporary)
+    };
+    let directory = std::fs::canonicalize(temporary)?.join(format!("stoop-{name}"));
     std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let _directory_guard = SocketDir(directory.clone());
     let socket = directory.join("nfs");
