@@ -3,6 +3,7 @@ from pathlib import Path
 import unittest
 
 import cache
+import linux
 import report
 
 
@@ -46,6 +47,21 @@ class CacheIsolationTests(unittest.TestCase):
             self.assertEqual(item.env["TMPDIR"], "original")
             self.assertEqual(item.snapshot(), {})
             item.close()
+
+    def test_network_allowance_is_only_passed_to_ptrace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            calls = []
+            def run(argv, _root, _env, _log):
+                calls.append(argv)
+                return 0, "MATRIX_WORKLOAD_OK npm", 0.1
+            for mode in ("ptrace", "overlay"):
+                result, _, _ = linux.observed(root / "stoop", mode, ["npm"], root,
+                                              {"MATRIX_ALLOW_NETWORK": "1"}, root / mode,
+                                              root / (mode + "-log"), mode, "auto", run=run)
+                self.assertEqual(result["tracer_allow_network"], mode == "ptrace")
+            self.assertTrue(all("--allow-network" in argv for argv in calls[:2]))
+            self.assertTrue(all("--allow-network" not in argv for argv in calls[2:]))
 
 
 if __name__ == "__main__":

@@ -129,7 +129,8 @@ def render(result):
             listings = check.get("listings")
             listing_text = ("; ".join(item["key"] for item in listings) + " (listing on both sides; ids not comparable)"
                             if listings else "-" if isinstance(listings, list) else "not measured")
-            cells = [check.get("name"), len(check.get("violations", [])), check.get("compared", "not measured"),
+            name = str(check.get("name")) + (" (tracer ran with --allow-network)" if check.get("tracer_allow_network") else "")
+            cells = [name, len(check.get("violations", [])), check.get("compared", "not measured"),
                      untracked_text or "-", listing_text, _cache_state(check.get("cache_state"))]
             lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
         for item in not_compared:

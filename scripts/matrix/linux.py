@@ -134,8 +134,9 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
         run_env["STOOP_OVERLAY_TIERS"] = tier
     else:
         run_env.pop("STOOP_OVERLAY_TIERS", None)
+    allow_network = mode == "ptrace" and run_env.get("MATRIX_ALLOW_NETWORK") == "1"
     command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", key,
-               "--observer", mode, "--", *argv]
+               "--observer", mode, *(["--allow-network"] if allow_network else []), "--", *argv]
     tracked = fixtures.tracked_snapshot(root)
     cache_states = workload_cache.snapshot() if workload_cache else None
     first = run(command, root, run_env, log.with_name(log.name + "-record.log"))
@@ -164,6 +165,7 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
               "skipped": "stoop: skip " in replay_outer,
               "record_seconds": first[2], "skip_seconds": second[2], "tracked_snapshot": tracked}
+    result["tracer_allow_network"] = allow_network
     if cache_states is not None:
         result["cache_state"] = cache_states
     if inner is not None:
@@ -368,6 +370,7 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                     results["checks"]["dominance"].append({
                         "name": f"{workload} / {label} / {repeat}", **comparison,
                         "cache_state": cache.comparison(trace_cache, overlay_cache),
+                        "tracer_allow_network": workload in {"npm", "npm-cache-in-checkout"},
                         "trace_proof": str(original_path.relative_to(evidence)),
                         "overlay_proof": str(path.relative_to(evidence)),
                     })

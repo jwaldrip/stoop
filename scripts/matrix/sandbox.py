@@ -156,6 +156,7 @@ def phase(binary, seed, work, runner, name, watch=None):
                 results["dominance"].append({"name": f"sandbox {name} / {workload}", **comparison,
                                              "cache_state": cache.comparison(row["ptrace"].get("cache_state"),
                                                                              row["overlay"].get("cache_state")),
+                                             "tracer_allow_network": row["ptrace"].get("tracer_allow_network", False),
                                              "trace_proof": str(tracer_path.relative_to(evidence)),
                                              "overlay_proof": str(overlay_path.relative_to(evidence))})
                 row["dominance_violations"] = len(comparison["violations"])

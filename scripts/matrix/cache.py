@@ -30,6 +30,7 @@ class WorkloadCache:
             self.paths["npm"] = npm
             self.env["npm_config_cache"] = str(npm)
             self.env["npm_config_offline"] = "true"
+            self.env["MATRIX_ALLOW_NETWORK"] = "1"
         except BaseException:
             shutil.rmtree(self.base)
             raise
