@@ -1,0 +1,54 @@
+name: S3 Z2 regression controls
+
+on:
+  push:
+    branches: [probe/s3z2-regressions]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  STOOP_REPORT: 'off'
+
+jobs:
+  regression:
+    name: removal tests reject missing behavior
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4b64c577a4d6bf259f15f3ad31e5c6a2c115e421
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check red and green controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          require_red() {
+            local test="$1" expected="$2"
+            if cargo test --locked --bin stoop "$test" -- --nocapture > "$RUNNER_TEMP/red.log" 2>&1; then
+              echo "FAIL mutation did not fail: $test"
+              exit 1
+            fi
+            grep -F "$expected" "$RUNNER_TEMP/red.log"
+            echo "RED $test: expected assertion failed"
+          }
+          require_green() {
+            local test="$1"
+            cargo test --locked --bin stoop "$test" -- --nocapture > "$RUNNER_TEMP/green.log" 2>&1
+            grep -F 'test result: ok. 1 passed; 0 failed' "$RUNNER_TEMP/green.log"
+            echo "GREEN $test"
+          }
+          perl -0pi -e 's/\Qeprintln!("stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used");\E/()/ or die "notice mutation missed\n"' src/main.rs
+          require_red removed_runtime_hooks_emit_one_notice_without_changing_version 'left: 0'
+          git show HEAD:src/main.rs > src/main.rs
+          require_green removed_runtime_hooks_emit_one_notice_without_changing_version
+          perl -0pi -e 's/\Qeprintln!("stoop: prune --shims has been removed");\E/()/ or die "prune mutation missed\n"' src/main.rs
+          require_red removed_shim_prune_exits_two_with_a_notice 'left: 0'
+          git show HEAD:src/main.rs > src/main.rs
+          require_green removed_shim_prune_exits_two_with_a_notice
+          perl -0pi -e 's{fn has_legacy_runtime_evidence\(&self\) -> bool \{.*?\n    \}}{fn has_legacy_runtime_evidence(&self) -> bool {\n        false\n    }}s or die "compatibility mutation missed\n"' src/proof.rs
+          require_red legacy_runtime_evidence_misses_and_a_fresh_proof_is_stored 'a legacy proof was treated as a candidate'
+          git show HEAD:src/proof.rs > src/proof.rs
+          require_green legacy_runtime_evidence_misses_and_a_fresh_proof_is_stored
