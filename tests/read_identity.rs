@@ -797,7 +797,7 @@ fn reopening_inherited_unlinked_descriptor_prevents_observation() {
 
 #[test]
 #[ignore = "requires sudo mount --bind on an isolated Linux CI runner"]
-fn bind_mount_entry_change_does_not_refuse_the_original_listing() {
+fn bind_alias_write_to_a_listed_directory_is_not_recorded() {
     struct Mount(PathBuf);
     impl Drop for Mount {
         fn drop(&mut self) {
@@ -823,7 +823,23 @@ fn bind_mount_entry_change_does_not_refuse_the_original_listing() {
         &[("ALIAS", &alias)],
     );
     drop(mount);
-    assert_recorded(&out, &case, "review-bind-mount");
+    assert_not_recorded(
+        &out,
+        &case,
+        "review-bind-mount",
+        "d changed while the command ran",
+    );
+    assert_eq!(fs::read(case.root().join("d/new")).unwrap(), b"x\n");
+
+    fs::remove_file(case.root().join("d/new")).unwrap();
+    let control = run(
+        &case,
+        "review-bind-overlay",
+        "ls d >/dev/null; echo x > d/new",
+        &[],
+    );
+    assert_recorded(&control, &case, "review-bind-overlay");
+    assert_eq!(fs::read(case.root().join("d/new")).unwrap(), b"x\n");
 }
 
 #[test]

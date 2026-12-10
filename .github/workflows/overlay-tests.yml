@@ -68,7 +68,7 @@ jobs:
           sudo -n true
           executable="$(awk -F '\t' '$1 == "read_identity" { print $2; exit }' "$RUNNER_TEMP/targets.tsv")"
           test -n "$executable"
-          for name in bind_mount_entry_change_does_not_refuse_the_original_listing chmod_directory_through_bind_alias_is_recorded; do
+          for name in bind_alias_write_to_a_listed_directory_is_not_recorded chmod_directory_through_bind_alias_is_recorded; do
             log="$RUNNER_TEMP/logs/bind-$name.log"
             if ! "$executable" --exact "$name" --ignored --nocapture > "$log" 2>&1; then
               cat "$log"
