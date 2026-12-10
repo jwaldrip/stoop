@@ -200,33 +200,6 @@ impl Ws {
         )
     }
 
-    fn explain(&self, script: &str) -> (i32, String) {
-        let mut command = support::stoop();
-        clear_git_env(&mut command);
-        command.arg("explain");
-        let output = command
-            .arg("--root")
-            .arg(&self.root)
-            .args(["--key", "t", "--", "sh", "-c", script])
-            .current_dir(&self.root)
-            .env("STOOP_STORE", self.store())
-            .env("HOME", self.store().join("home"))
-            .env("XDG_CONFIG_HOME", self.store().join("xdg"))
-            .env_remove("STOOP_FULL")
-            .env_remove("STOOP_OFF")
-            .env_remove("GITHUB_ACTIONS")
-            .env_remove("RUNNER_TEMP")
-            .env_remove("STOOP_SYNC")
-            .env_remove("STOOP_SYNC_WRITE")
-            .env_remove("STOOP_ENV_SALT")
-            .output()
-            .unwrap();
-        (
-            output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-
     /// The newest proof stored under key `t`. Panics when the run recorded nothing.
     fn proof(&self) -> Value {
         let file = self.store().join("proofs").join("t.json");
@@ -2858,29 +2831,6 @@ fn every_read_through_a_retargeted_directory_keeps_its_call_time_target() {
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
 
-fn assert_unkeyable_proc_fd_is_not_recorded(method: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let w = Ws::new(&format!("procfd-{method}"));
-    w.write("interp", "#!/bin/sh\nexit 0\n");
-    w.write("prog.sh", "#!./interp\n");
-    for f in ["interp", "prog.sh"] {
-        fs::set_permissions(w.root.join(f), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let setup = if method == "memfd" {
-        "f=os.memfd_create(\"x\", 0); os.write(f, open(\"prog.sh\", \"rb\").read())"
-    } else {
-        "f=os.open(\"prog.sh\", os.O_RDONLY); os.unlink(\"prog.sh\")"
-    };
-    let (status, err) = w.sh(&format!(
-        "python3 -c 'import os; {setup}; os.execv(\"/proc/self/fd/%d\" % f, [\"x\"])'"
-    ));
-    assert_eq!(status, 0, "{method}: {err}");
-    assert!(
-        err.contains("not recorded") && err.contains("unkeyable file descriptor"),
-        "{method}: {err}"
-    );
-}
-
 #[test]
 fn removing_alias_target_invalidates_other_spelling() {
     let w = Ws::new("topology-remove");
@@ -3324,43 +3274,4 @@ fn read_identity_timing_fixture() {
         }
     }
     fs::remove_dir_all(&w.root).unwrap();
-}
-
-const MISSING_SOCKET_CONNECT: &str = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") in (0, errno.ENOENT, errno.ECONNREFUSED); s.close()'"#;
-const LOCAL_CONNECT_REFUSAL: &str = "it connected to a local service (service.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway";
-
-fn socket_script(path: &std::path::Path) -> String {
-    let name = path.to_str().unwrap();
-    format!(
-        r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex({name:?}) in (0, errno.ENOENT); s.close()'"#
-    )
-}
-
-fn assert_socket_absence_is_checked(w: &Ws, path: &std::path::Path) {
-    let script = socket_script(path);
-    let proof = recorded(w, &script);
-    assert!(
-        pairs(&proof, "inputs").contains(&(
-            path.to_str().unwrap().to_owned(),
-            "socket:absent".to_owned()
-        )),
-        "the socket absence must be bound to the proof: {proof}"
-    );
-    let (_, skipped) = w.sh(&script);
-    assert!(skipped.contains("stoop: skip"), "{skipped}");
-    let (code, explanation) = w.explain(&script);
-    assert_eq!(code, 0, "{explanation}");
-    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
-    let (code, explanation) = w.explain(&script);
-    assert_eq!(code, 1, "{explanation}");
-    assert!(
-        explanation.contains(path.to_str().unwrap()),
-        "{explanation}"
-    );
-    let (_, missed) = w.sh(&script);
-    assert!(
-        !missed.contains("stoop: skip") && missed.contains(path.to_str().unwrap()),
-        "the listener must invalidate the proof and name its path: {missed}"
-    );
-    drop(listener);
 }
