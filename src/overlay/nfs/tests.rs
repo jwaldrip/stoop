@@ -712,3 +712,130 @@ fn mount_conformance() {
         .to_string_lossy()
         .starts_with("._")));
 }
+
+#[cfg(target_os = "linux")]
+const LINUX_CONFORMANCE_SCRIPT: &str = r#"
+import ctypes, errno, json, os, sys
+p = sys.argv[1]
+os.mkdir(p + '/features')
+a, b = p + '/features/a', p + '/features/b'
+with open(a, 'w') as f: f.write('alpha')
+with open(b, 'w') as f: f.write('beta')
+libc = ctypes.CDLL(None, use_errno=True)
+libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+result = libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2)
+if result == 0:
+    if open(a).read() != 'beta' or open(b).read() != 'alpha':
+        raise AssertionError('RENAME_EXCHANGE did not exchange file contents')
+    exchange = 'ok'
+else:
+    error = ctypes.get_errno()
+    if error not in (errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS):
+        raise OSError(error, 'RENAME_EXCHANGE')
+    exchange = 'unsupported'
+try:
+    fd = os.open(p + '/features', os.O_TMPFILE | os.O_RDWR, 0o600)
+except OSError as error:
+    if error.errno != errno.EOPNOTSUPP:
+        raise
+    tmpfile = 'unsupported'
+else:
+    os.close(fd)
+    tmpfile = 'ok'
+print(json.dumps({'rename_exchange': exchange, 'tmpfile': tmpfile}, sort_keys=True))
+"#;
+
+// Row: operation, native, NFS, FUSE. O_TMPFILE is unsupported by both frontends.
+#[cfg(target_os = "linux")]
+const CONFORMANCE: [(&str, &str, &str, &str); 2] = [
+    ("rename_exchange", "ok", "unsupported", "ok"),
+    ("tmpfile", "ok", "unsupported", "unsupported"),
+];
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an explicitly selected Linux overlay tier"]
+fn linux_mount_conformance() {
+    let tier = std::env::var("STOOP_OVERLAY_TIERS").expect("STOOP_OVERLAY_TIERS is required");
+    let binary =
+        std::env::var_os("STOOP_CONFORMANCE_BIN").expect("STOOP_CONFORMANCE_BIN is required");
+    assert!(
+        matches!(tier.as_str(), "fuse-sudo" | "nfs-sudo" | "fuse-host"),
+        "unsupported conformance tier: {tier}"
+    );
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = Scratch(
+        std::env::temp_dir().join(format!("stoop-linux-conformance-{}", std::process::id())),
+    );
+    fs::create_dir(&root.0).unwrap();
+    let native = root.0.join("native");
+    let observed = root.0.join("observed");
+    fs::create_dir(&native).unwrap();
+    fs::create_dir(&observed).unwrap();
+
+    let run = |path: &std::path::Path, script: &str, key: &str, overlay: bool| {
+        let mut command = if overlay {
+            let mut command = Command::new(&binary);
+            command
+                .args(["run", "--root"])
+                .arg(path)
+                .args(["--observer", "overlay", "--key", key, "--"])
+                .env("STOOP_STORE", root.0.join("store"))
+                .env("STOOP_OVERLAY_TIERS", &tier)
+                .env("STOOP_DEBUG", "1")
+                .env("STOOP_REPORT", "off");
+            command.arg("/usr/bin/python3");
+            command
+        } else {
+            Command::new("/usr/bin/python3")
+        };
+        command.current_dir(path).args(["-c", script]).arg(path);
+        let output = timed(&mut command, Duration::from_secs(60)).expect("conformance timed out");
+        assert!(
+            output.status.success(),
+            "{key}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if overlay {
+            let frontend = if tier == "nfs-sudo" { "nfs" } else { "fuse" };
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains(&format!("stoop: overlay frontend={frontend} tier={tier}")),
+                "requested overlay did not start: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        output
+    };
+
+    let expected = run(&native, SCRIPT, "native-common", false);
+    let actual = run(&observed, SCRIPT, "overlay-common", true);
+    assert_eq!(actual.stdout, expected.stdout, "common conformance: {tier}");
+    println!("PASS {tier} common filesystem conformance equals native");
+
+    let native_features = run(&native, LINUX_CONFORMANCE_SCRIPT, "native-features", false);
+    let overlay_features = run(
+        &observed,
+        LINUX_CONFORMANCE_SCRIPT,
+        "overlay-features",
+        true,
+    );
+    let native_values: serde_json::Value = serde_json::from_slice(&native_features.stdout).unwrap();
+    let overlay_values: serde_json::Value =
+        serde_json::from_slice(&overlay_features.stdout).unwrap();
+    for (name, native_expected, nfs_expected, fuse_expected) in CONFORMANCE {
+        let overlay_expected = if tier == "nfs-sudo" {
+            nfs_expected
+        } else {
+            fuse_expected
+        };
+        assert_eq!(native_values[name], native_expected, "native {name}");
+        assert_eq!(overlay_values[name], overlay_expected, "{tier} {name}");
+        println!("PASS {tier} {name}: native={native_expected} overlay={overlay_expected}");
+    }
+}

@@ -120,6 +120,77 @@ impl Watch {
     }
 }
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[derive(Debug, PartialEq, Eq)]
+struct WatchedName {
+    device: u64,
+    inode: u64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    file_details: Option<(u64, i64, i64, i64, i64)>,
+    link_target: Option<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn watched_name(path: &Path) -> std::io::Result<Option<WatchedName>> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if is_absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let file_details = (!metadata.is_dir()).then(|| {
+        (
+            metadata.size(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        )
+    });
+    let link_target = if metadata.file_type().is_symlink() {
+        Some(std::fs::read_link(path)?)
+    } else {
+        None
+    };
+    Ok(Some(WatchedName {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        mode: metadata.mode(),
+        uid: metadata.uid(),
+        gid: metadata.gid(),
+        file_details,
+        link_target,
+    }))
+}
+
+/// The identities and relevant metadata of Git's watched names at launch.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[derive(Debug)]
+pub(crate) struct WatchSnapshot(Vec<Option<WatchedName>>);
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+impl WatchSnapshot {
+    pub(crate) fn capture(watch: &Watch) -> Option<Self> {
+        watch
+            .names
+            .iter()
+            .map(|path| watched_name(path))
+            .collect::<std::io::Result<Vec<_>>>()
+            .ok()
+            .map(Self)
+    }
+
+    pub(crate) fn changed(&self, watch: &Watch) -> bool {
+        self.0.len() != watch.names.len()
+            || watch
+                .names
+                .iter()
+                .zip(&self.0)
+                .any(|(path, before)| !watched_name(path).is_ok_and(|after| &after == before))
+    }
+}
+
 /// Whether written names or their current identities can invalidate an epoch.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub fn writes_invalidate<P: AsRef<Path>>(
@@ -582,6 +653,17 @@ pub(crate) fn snapshot(root: &Path) -> Option<Epoch> {
     if !safe_worktree_sources(&root, &paths) {
         return None;
     }
+    let mut watch = watch;
+    watch_path(&root.join(".gitattributes"), &mut watch)?;
+    let mut watched_dirs = HashSet::new();
+    for path in &paths {
+        for (i, _) in path.match_indices('/') {
+            let dir = &path[..i];
+            if watched_dirs.insert(dir) {
+                watch_path(&root.join(dir).join(".gitattributes"), &mut watch)?;
+            }
+        }
+    }
     let mut input = Vec::new();
     let mut basis = HashMap::with_capacity(paths.len());
     for path in paths {
@@ -857,6 +939,148 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn watched_change(initial: Option<&str>, change: impl FnOnce(&Path)) -> bool {
+        let repo = Repo::new();
+        let source = repo.0.join("config/git/config");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        if let Some(initial) = initial {
+            fs::write(&source, initial).unwrap();
+        }
+        let mut watch = Watch::default();
+        watch_path(&source, &mut watch).unwrap();
+        let before = WatchSnapshot::capture(&watch).unwrap();
+        change(&source);
+        before.changed(&watch)
+    }
+
+    #[test]
+    fn watched_source_unchanged_keeps_evidence() {
+        assert!(!watched_change(Some("initial"), |_| {}));
+    }
+
+    #[test]
+    fn unrelated_file_beside_source_keeps_evidence() {
+        assert!(!watched_change(Some("initial"), |source| {
+            fs::write(source.with_file_name("unrelated"), "x").unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_source_creation_invalidates() {
+        assert!(watched_change(None, |source| {
+            fs::write(source, "new").unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_source_append_invalidates() {
+        use std::io::Write;
+        assert!(watched_change(Some("initial"), |source| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(source)
+                .unwrap()
+                .write_all(b"more")
+                .unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_source_truncate_invalidates() {
+        assert!(watched_change(Some("initial"), |source| {
+            fs::write(source, "").unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_source_chmod_invalidates() {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(watched_change(Some("initial"), |source| {
+            let mode = fs::metadata(source).unwrap().permissions().mode();
+            fs::set_permissions(source, fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_source_unlink_invalidates() {
+        assert!(watched_change(Some("initial"), |source| {
+            fs::remove_file(source).unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_source_rename_invalidates() {
+        assert!(watched_change(Some("initial"), |source| {
+            fs::rename(source, source.with_file_name("old")).unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_source_replacement_invalidates() {
+        assert!(watched_change(Some("initial"), |source| {
+            let replacement = source.with_file_name("replacement");
+            fs::write(&replacement, "initial").unwrap();
+            fs::rename(replacement, source).unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_directory_replacement_invalidates() {
+        assert!(watched_change(Some("initial"), |source| {
+            let directory = source.parent().unwrap();
+            fs::rename(directory, directory.with_file_name("old")).unwrap();
+            fs::create_dir(directory).unwrap();
+            fs::write(source, "initial").unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_directory_becoming_symlink_invalidates() {
+        assert!(watched_change(Some("initial"), |source| {
+            let directory = source.parent().unwrap();
+            fs::rename(directory, directory.with_file_name("old")).unwrap();
+            std::os::unix::fs::symlink("old", directory).unwrap();
+        }));
+    }
+
+    #[test]
+    fn watched_fifo_creation_invalidates() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(watched_change(None, |source| {
+            let name = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        }));
+    }
+
+    #[test]
+    fn same_owner_call_on_watched_file_invalidates() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(watched_change(Some("initial"), |source| {
+            let metadata = fs::metadata(source).unwrap();
+            let name = std::ffi::CString::new(source.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe { libc::chown(name.as_ptr(), metadata.uid(), metadata.gid()) },
+                0
+            );
+        }));
+    }
+
+    #[test]
+    fn epoch_watches_worktree_attribute_sources() {
+        let repo = Repo::new();
+        repo.write("nested/file", "input");
+        repo.git(&["add", "--", "nested/file"]);
+        let root = fs::canonicalize(&repo.0).unwrap();
+        let epoch = snapshot(&root).unwrap();
+        let before = WatchSnapshot::capture(&epoch.watch).unwrap();
+        assert!(epoch.watch.names_contain(&root.join(".gitattributes")));
+        assert!(epoch
+            .watch
+            .names_contain(&root.join("nested/.gitattributes")));
+        repo.write("nested/.gitattributes", "* text\n");
+        assert!(before.changed(&epoch.watch));
     }
 
     #[test]
