@@ -776,19 +776,6 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                             }
                         }
                     }
-                    if std::env::var_os("STOOP_TEST_PROOF_HOLDERS").is_some() {
-                        if let Ok(output) = Command::new("/usr/bin/sudo")
-                            .args(["-n", "/usr/sbin/lsof", "-n", "-P", "+f", "--"])
-                            .arg(root)
-                            .current_dir("/")
-                            .output()
-                        {
-                            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                                eprintln!("stoop: proof root holder: {line}");
-                            }
-                            eprintln!("stoop: proof root holder exit {}", output.status);
-                        }
-                    }
                     if !holders.is_empty() {
                         let names = holders
                             .iter()
