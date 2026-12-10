@@ -52,6 +52,8 @@ def prepare(runner):
         fixtures.prepare(Path(os.environ["GITHUB_WORKSPACE"]), seed)
         modes = ("native", "dtrace", "overlay") if sys.platform == "darwin" else ("native", "overlay")
         for mode in modes:
+            shutil.copytree(seed / ".matrix-cache-seeds" / "npm", BASE / "caches" / mode / "npm")
+            (BASE / "caches" / mode / "tmp").mkdir()
             for name in fixtures.WORKLOADS:
                 fixtures.restore(seed, BASE / "cases" / mode / name, name)
         (BASE / "startup").mkdir(parents=True, exist_ok=True)

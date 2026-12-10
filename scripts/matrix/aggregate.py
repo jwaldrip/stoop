@@ -109,7 +109,11 @@ def combine(artifacts, expected, jobs):
                         for record in data.get("records", []):
                             record["proof_artifact"] = artifact.parent.name
                 result["startup"].update(sample.get("startup", {}))
-                result["observations"].update(sample.get("observations", {}))
+                for key, value in sample.get("observations", {}).items():
+                    if key == "untraced-fallback":
+                        result["observations"].setdefault(key, []).extend(copy.deepcopy(value))
+                    else:
+                        result["observations"][key] = copy.deepcopy(value)
                 result["failures"].extend(sample.get("failures", []))
                 for name, checks in sample.get("checks", {}).items():
                     copied = copy.deepcopy(checks)

@@ -81,6 +81,16 @@ class RunnerReportTests(unittest.TestCase):
         result["not_measured_workloads"] = []
         self.assertNotIn("15-minute job limit", report.render(result))
 
+    def test_slim_fallback_requires_command_exits_and_all_reasons(self):
+        reason = ("stoop: not traced (overlay could not start: fuse-userns: x; fuse-sudo: x; "
+                  "nfs-sudo: x; fuse-host: x); running without a proof")
+        row = {"record_exit": 0, "skip_exit": 0, "command_ran": True, "replay_command_ran": True,
+               "reason": [reason], "replay_reason": [reason]}
+        self.assertTrue(linux.slim_fallback(row, "auto"))
+        self.assertFalse(linux.slim_fallback({**row, "replay_command_ran": False}, "auto"))
+        self.assertFalse(linux.slim_fallback({**row, "skip_exit": 1}, "auto"))
+        self.assertFalse(linux.slim_fallback({**row, "reason": [reason.replace("fuse-host:", "missing")]}, "auto"))
+
 
 class WindowsRefusalTests(unittest.TestCase):
     def test_unsupported_baseline_requires_every_condition(self):

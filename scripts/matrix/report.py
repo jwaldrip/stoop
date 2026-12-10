@@ -245,6 +245,15 @@ def render(result):
                      item.get("expected"), item.get("view_unchanged")]
             lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
     if result["runner"] == "ubuntu-slim":
+        fallbacks = result.get("observations", {}).get("untraced-fallback", [])
+        if fallbacks:
+            lines.extend(["", f"### Ran without a proof on this runner: {len(fallbacks)}", "",
+                          "| Workload | Tier | Record exit | Replay exit | Reason |",
+                          "| --- | --- | --- | --- | --- |"])
+            for item in fallbacks:
+                cells = [item["workload"], item["tier"], item["record_exit"], item["replay_exit"],
+                         "; ".join(item["reason"])]
+                lines.append("| " + " | ".join(_cell(value) for value in cells) + " |")
         exits = [item for item in result.get("observations", {}).get("exit-seven", []) if item.get("mode") != "ptrace"]
         if exits:
             lines.extend(["", "### Slim overlay availability", "",

@@ -122,6 +122,17 @@ def nested_parts(output):
     end_pos = match.end() + end.start()
     return output[:match.start()] + output[match.end() + end.end():], output[match.end():end_pos]
 
+def slim_fallback(run, tier):
+    tiers = ("fuse-userns", "fuse-sudo", "nfs-sudo", "fuse-host") if tier == "auto" else (tier,)
+    def explains(reasons):
+        return any("not traced (overlay could not start:" in line
+                   and "); running without a proof" in line
+                   and all(f"{name}:" in line for name in tiers) for line in reasons)
+    return (run.get("record_exit") == run.get("skip_exit") == 0
+            and run.get("command_ran") is True and run.get("replay_command_ran") is True
+            and explains(run.get("reason", [])) and explains(run.get("replay_reason", [])))
+
+
 
 def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=None, workload_cache=None):
     run = run or execute
@@ -165,6 +176,8 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
               "skipped": "stoop: skip " in replay_outer,
               "record_seconds": first[2], "skip_seconds": second[2], "tracked_snapshot": tracked}
+    result["replay_command_ran"] = "MATRIX_WORKLOAD_OK" in second[1]
+    result["replay_reason"] = [line for line in replay_outer.splitlines() if "not traced" in line or "not recorded" in line]
     result["tracer_allow_network"] = allow_network
     if cache_states is not None:
         result["cache_state"] = cache_states
@@ -315,6 +328,16 @@ def run_corpus(binary, seed, evidence, results, env, repeats, tiers, workloads):
                         _failed(results, f"{workload} {label} repeat {repeat}: second run failed; see {log.name}-skip.log")
                     if observer != "native":
                         if proof is None:
+                            if results.get("runner") == "ubuntu-slim" and observer == "overlay":
+                                if slim_fallback(run, tier):
+                                    run["classification"] = "ran without a proof on this runner"
+                                    results["observations"].setdefault("untraced-fallback", []).append(
+                                        {"workload": workload, "tier": label, "repeat": repeat,
+                                         "record_exit": run["record_exit"], "replay_exit": run["skip_exit"],
+                                         "reason": run["reason"], "replay_reason": run["replay_reason"]})
+                                else:
+                                    _failed(results, f"{workload} {label} repeat {repeat}: invalid untraced fallback; reason {run['reason']}")
+                                continue
                             classification = nested_refusal(workload, observer, run["reason"])
                             if classification:
                                 run["classification"] = classification
