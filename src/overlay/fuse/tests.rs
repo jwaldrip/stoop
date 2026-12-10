@@ -464,9 +464,13 @@ fn kernel_reads_and_partial_directory_pages_reach_the_recorder() {
 struct BlockingHost {
     inner: Arc<UnixHost>,
     entered: Mutex<Option<mpsc::Sender<()>>>,
+    getattr_calls: AtomicUsize,
     gate: Arc<(Mutex<bool>, Condvar)>,
 }
 impl Host for BlockingHost {
+    fn export_count(&self) -> u32 {
+        self.inner.export_count()
+    }
     fn root(&self, export: u32) -> Node {
         self.inner.root(export)
     }
@@ -474,6 +478,7 @@ impl Host for BlockingHost {
         self.inner.lookup(dir, name)
     }
     fn getattr(&self, node: Node) -> io::Result<Attr> {
+        self.getattr_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.getattr(node)
     }
     fn setattr(&self, node: Node, set: &SetAttr) -> io::Result<Attr> {
@@ -531,6 +536,7 @@ fn shutdown_returns_while_a_host_request_is_blocked() {
     let host = Arc::new(BlockingHost {
         inner: fixture.host(),
         entered: Mutex::new(Some(tx)),
+        getattr_calls: AtomicUsize::new(0),
         gate: Arc::clone(&gate),
     });
     let mut kernel = Kernel::new(host.clone());
@@ -539,7 +545,8 @@ fn shutdown_returns_while_a_host_request_is_blocked() {
     kernel.call(14, node, &open_body());
     kernel.send(15, node, &read_body(node, 0, 4));
     rx.recv_timeout(Duration::from_secs(3)).unwrap();
-    kernel.call(3, 1, &[]);
+    let getattr_calls = host.getattr_calls.load(Ordering::Relaxed);
+    kernel.send(3, 1, &[]);
     let start = Instant::now();
     let error = kernel.server.shutdown().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
@@ -558,7 +565,128 @@ fn shutdown_returns_while_a_host_request_is_blocked() {
             Err(error) => panic!("unexpected shutdown error: {error}"),
         }
     }
+    assert_eq!(host.getattr_calls.load(Ordering::Relaxed), getattr_calls);
     assert_eq!(Arc::strong_count(&host), 1);
+}
+
+#[test]
+fn interrupt_waits_for_the_blocked_request_on_its_export() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("data"), b"data").unwrap();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (tx, rx) = mpsc::channel();
+    let host = Arc::new(BlockingHost {
+        inner: fixture.host(),
+        entered: Mutex::new(Some(tx)),
+        getattr_calls: AtomicUsize::new(0),
+        gate: Arc::clone(&gate),
+    });
+    let mut kernel = Kernel::new(host);
+    kernel.init();
+    let node = kernel.lookup(1, "data");
+    let read = kernel.send(15, node, &read_body(0, 0, 4));
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    let interrupt = kernel.send(36, 0, &words64(&[read]));
+    let getattr = kernel.send(3, 1, &[]);
+
+    let (lock, cond) = &*gate;
+    *lock.lock().unwrap() = true;
+    cond.notify_all();
+    assert_eq!(kernel.recv(read), (0, b"data".to_vec()));
+    assert_eq!(kernel.recv(interrupt).0, -libc::ENOSYS);
+    assert_eq!(kernel.recv(getattr).0, 0);
+    kernel.server.shutdown().unwrap();
+}
+
+#[test]
+fn a_blocked_export_does_not_stop_another_export() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    fs::write(first.0.join("data"), b"data").unwrap();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let (tx, rx) = mpsc::channel();
+    let host = Arc::new(BlockingHost {
+        inner: Arc::new(UnixHost::new(&[first.0.clone(), second.0.clone()], []).unwrap()),
+        entered: Mutex::new(Some(tx)),
+        getattr_calls: AtomicUsize::new(0),
+        gate: Arc::clone(&gate),
+    });
+    let (client_one, device_one) = UnixDatagram::pair().unwrap();
+    let (mut client_two, device_two) = UnixDatagram::pair().unwrap();
+    for client in [&client_one, &client_two] {
+        client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    }
+    let server = FuseServer::start(
+        host,
+        Bind::Fuse {
+            devices: vec![device_one.as_raw_fd(), device_two.as_raw_fd()],
+        },
+    )
+    .unwrap();
+    drop((device_one, device_two));
+    let mut kernel = Kernel {
+        socket: client_one,
+        server,
+        next: 1,
+    };
+    kernel.init();
+    let node = kernel.lookup(1, "data");
+    std::mem::swap(&mut kernel.socket, &mut client_two);
+    kernel.init();
+    std::mem::swap(&mut kernel.socket, &mut client_two);
+    let read = kernel.send(15, node, &read_body(0, 0, 4));
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    std::mem::swap(&mut kernel.socket, &mut client_two);
+    kernel.call(3, 1, &[]);
+    std::mem::swap(&mut kernel.socket, &mut client_two);
+
+    let (lock, cond) = &*gate;
+    *lock.lock().unwrap() = true;
+    cond.notify_all();
+    assert_eq!(kernel.recv(read), (0, b"data".to_vec()));
+    kernel.server.shutdown().unwrap();
+}
+
+#[test]
+fn failed_reply_is_reported_by_shutdown_after_later_requests() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("data"), vec![0; wire::MAX_IO]).unwrap();
+    let (client, device) = UnixDatagram::pair().unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let send_buffer: libc::c_int = 4096;
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                device.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&send_buffer as *const libc::c_int).cast(),
+                std::mem::size_of_val(&send_buffer) as libc::socklen_t,
+            )
+        },
+        0
+    );
+    let server = FuseServer::start(
+        fixture.host(),
+        Bind::Fuse {
+            devices: vec![device.as_raw_fd()],
+        },
+    )
+    .unwrap();
+    drop(device);
+    let mut kernel = Kernel {
+        socket: client,
+        server,
+        next: 1,
+    };
+    kernel.init();
+    let node = kernel.lookup(1, "data");
+    kernel.send(15, node, &read_body(0, 0, wire::MAX_IO as u32));
+    let getattr = kernel.send(3, 1, &[]);
+    assert_eq!(kernel.recv(getattr).0, 0);
+    let error = kernel.server.shutdown().unwrap_err();
+    assert!(error.to_string().contains("FUSE reply failed:"));
+    assert!(kernel.server.shutdown().is_err());
 }
 
 #[test]
