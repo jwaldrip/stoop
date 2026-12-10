@@ -52,6 +52,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
+      - name: Install pytest
+        run: python -m pip install pytest==8.3.5
       - name: Reproduce Windows share-root and share-mode behavior
         # stoop: unwrapped, this reproduces the observer's own behavior.
         shell: pwsh
@@ -73,9 +75,9 @@ jobs:
       - name: Validate recorder parity
         # stoop: unwrapped, these tests drive the embedded observer's recorder.
         run: 'cargo test --locked --bin stoop overlay::recorder -- --nocapture'
-      - name: Validate SMB bootstrap
+      - name: Validate SMB server
         # stoop: unwrapped, these tests exercise the embedded SMB observer.
-        run: 'cargo test --locked --bin stoop overlay::smb::server::smb1_bootstrap_tests -- --nocapture'
+        run: 'cargo test --locked --bin stoop overlay::smb -- --nocapture'
       - name: Probe Windows SMB loopback
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, this probes the embedded server and the OS SMB client.

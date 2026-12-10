@@ -49,6 +49,21 @@ finally:
     close(first)
 '@
 
+$nodeWorkload = @'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const root = fs.realpathSync.native(process.cwd());
+assert.equal(fs.readFileSync(path.join(root, "first.txt"), "utf8"), "first source");
+console.log("NODE_JEST_REALPATH_OK");
+'@
+$pytestWorkload = @'
+from pathlib import Path
+
+def test_read_from_checkout():
+    assert Path("first.txt").read_text() == "first source"
+'@
+
 function Invoke-Case($case, [bool] $overlay) {
     $mode = if ($overlay) { 'overlay' } else { 'local' }
     $name = "$mode-$($case.Name)"
@@ -58,6 +73,8 @@ function Invoke-Case($case, [bool] $overlay) {
     $start.UseShellExecute = $false
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
+    $start.Environment['PYTHONDONTWRITEBYTECODE'] = '1'
+    $start.Environment['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
     if ($overlay) {
         $start.FileName = $stoop
         foreach ($arg in @('run', '--observer', 'overlay', '--root', $checkout,
@@ -94,9 +111,17 @@ function Invoke-Case($case, [bool] $overlay) {
     if ($output) { Write-Host $output }
     if ($errors) { Write-Host $errors }
     $passed = $code -eq 0 -and -not [string]::IsNullOrWhiteSpace($output)
+    if ($case.Expected -and $output -notmatch $case.Expected) {
+        Write-Host "CASE ERROR $name missing output: $($case.Expected)"
+        $passed = $false
+    }
+    if ($overlay -and $case.RequireRecord -and $errors -notmatch 'stoop: recorded') {
+        Write-Host "CASE ERROR $name missing stoop: recorded"
+        $passed = $false
+    }
     $isUnsupported = $overlay -and $unsupported -and $errors -match 'unsupported Windows build .*overlay requires build 26100 or later'
     $verdict = if ($passed) { 'PASS' } else { 'FAIL' }
-    $detail = if ($isUnsupported) { ' (unsupported Windows build)' } else { '' }
+    $detail = if ($isUnsupported) { ' (unsupported Windows build)' } elseif ($overlay -and $case.RequireRecord -and $passed) { ' recorded=1' } else { '' }
     Write-Host "CASE $verdict $name exit=$code$detail"
     return [pscustomobject]@{ Name = $name; Passed = $passed; Unsupported = $isUnsupported; Output = $output; ErrorText = $errors }
 }
@@ -106,6 +131,9 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $checkout 'shared-dir') -Force | Out-Null
     [IO.File]::WriteAllText((Join-Path $checkout 'first.txt'), 'first source')
     [IO.File]::WriteAllText((Join-Path $checkout 'shared.txt'), 'sharing probe')
+    [IO.File]::WriteAllText((Join-Path $checkout '.stoopignore'), ".git`n__pycache__`n.pytest_cache`n")
+    [IO.File]::WriteAllText((Join-Path $checkout 'jest-realpath-probe.cjs'), $nodeWorkload)
+    [IO.File]::WriteAllText((Join-Path $checkout 'test_share_root.py'), $pytestWorkload)
     & git -C $checkout init --quiet
     if ($LASTEXITCODE -ne 0) { throw "git init failed: $LASTEXITCODE" }
     $checkout = (Resolve-Path -LiteralPath $checkout).Path
@@ -115,7 +143,11 @@ try {
         [pscustomobject]@{ Name = 'node-file'; Exe = $node; Args = @('-e', 'console.log(require("fs").realpathSync.native(require("path").join(process.cwd(), "first.txt")))') },
         [pscustomobject]@{ Name = 'python-root-list'; Exe = $python; Args = @('-c', 'import os; print(os.path.realpath(os.getcwd())); print(len(os.listdir(".")))') },
         [pscustomobject]@{ Name = 'share-file'; Exe = $python; Args = @('-c', $shareProbe, 'shared.txt') },
-        [pscustomobject]@{ Name = 'share-directory'; Exe = $python; Args = @('-c', $shareProbe, 'shared-dir') }
+        [pscustomobject]@{ Name = 'share-directory'; Exe = $python; Args = @('-c', $shareProbe, 'shared-dir') },
+        [pscustomobject]@{ Name = 'node-jest-realpath-1'; Exe = $node; Args = @('jest-realpath-probe.cjs'); Expected = 'NODE_JEST_REALPATH_OK'; RequireRecord = $true },
+        [pscustomobject]@{ Name = 'node-jest-realpath-2'; Exe = $node; Args = @('jest-realpath-probe.cjs'); Expected = 'NODE_JEST_REALPATH_OK' },
+        [pscustomobject]@{ Name = 'pytest-1'; Exe = $python; Args = @('-B', '-m', 'pytest', '-q', '-s', '-p', 'no:cacheprovider', 'test_share_root.py'); Expected = '1 passed'; RequireRecord = $true },
+        [pscustomobject]@{ Name = 'pytest-2'; Exe = $python; Args = @('-B', '-m', 'pytest', '-q', '-s', '-p', 'no:cacheprovider', 'test_share_root.py'); Expected = '1 passed' }
     )
     $results = @{}
     foreach ($case in $cases) {
