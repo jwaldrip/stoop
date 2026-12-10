@@ -1476,8 +1476,16 @@ impl Host for UnixHost {
             Some(file) => {
                 let mut table = self.table.lock().unwrap();
                 if let Some(entry) = table.entries.get_mut(&node) {
-                    entry.handle = Some(Arc::new(file));
-                    entry.opens = 1;
+                    // An open that already holds O_RDWR keeps its descriptor. Any other pin is replaced
+                    // by the creating descriptor, which is O_RDWR. Each open adds one; each release takes one.
+                    let wide = entry
+                        .handle
+                        .as_ref()
+                        .is_some_and(|held| access_of(held) == Some(libc::O_RDWR));
+                    if !wide {
+                        entry.handle = Some(Arc::new(file));
+                    }
+                    entry.opens += 1;
                 }
             }
             // Not a regular file: fall back to an open by name, as the default does.
