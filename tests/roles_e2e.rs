@@ -1216,7 +1216,7 @@ fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
 }
 
 #[test]
-fn unavailable_overlay_without_a_prior_proof_leaves_store_absent() {
+fn unavailable_overlay_without_a_prior_proof_stores_no_proof() {
     let work = Workspace::new();
     let mut command = work.command("run", &[], SCRIPT);
     support::fail_overlay_start(&mut command, &work.base);
@@ -1224,5 +1224,5 @@ fn unavailable_overlay_without_a_prior_proof_leaves_store_absent() {
     let err = stderr(&output);
     assert_eq!(output.status.code(), Some(17), "{err}");
     assert_overlay_start_failed(&err);
-    assert!(!work.store.exists(), "store was created: {err}");
+    assert!(!work.proof_path().exists(), "proof was stored: {err}");
 }

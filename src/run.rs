@@ -7013,7 +7013,7 @@ mod overlay_view_tests {
         assert!(output.status.success(), "{stderr}");
         assert!(stderr.contains("stoop: not traced (overlay could not start: runtime hook home must be an absolute UTF-8 path); running without a proof"), "{stderr}");
         assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "x");
-        assert!(!root.join("store/proofs").exists());
+        assert!(!root.join("store").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
