@@ -1207,7 +1207,7 @@ mod tests {
 #[cfg(test)]
 mod post_hash_tests {
     use super::*;
-    use crate::trace::identity::{Observation, ReadHash, Seen};
+    use crate::trace::identity::{Observation, Seen};
 
     #[test]
     fn a_write_between_the_hash_and_post_hash_stat_is_seen() {
@@ -1225,7 +1225,7 @@ mod post_hash_tests {
         });
         let (_, post) = identify_post(&path, true, false, false, false);
         let observation = Observation {
-            seen: Seen::File(first, ReadHash::NotNeeded),
+            seen: Seen::File(first),
             route_physical: true,
             appeared: false,
         };

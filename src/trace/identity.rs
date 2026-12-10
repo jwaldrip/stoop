@@ -40,15 +40,10 @@ pub struct LinkSeen {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ReadHash {
-    NotNeeded,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seen {
     Absent,
     Special,
-    File(FileStat, ReadHash),
+    File(FileStat),
     Dir(DirSeen),
     Symlink(LinkSeen),
 }
@@ -200,7 +195,7 @@ where
 
 fn seen_inode(seen: &Seen) -> Option<(u64, u64)> {
     match seen {
-        Seen::File(stat, _) => Some((stat.dev, stat.ino)),
+        Seen::File(stat) => Some((stat.dev, stat.ino)),
         Seen::Dir(stat) => Some((stat.dev, stat.ino)),
         Seen::Symlink(stat) => Some((stat.dev, stat.ino)),
         _ => None,
@@ -277,8 +272,8 @@ pub fn matches(observation: &Observation, post: &Post, listing: Option<&ListSeen
     match (&observation.seen, post) {
         (Seen::Absent, Post::Absent) => !observation.appeared,
         (Seen::Special, Post::Special) => true,
-        (Seen::File(first, _), Post::FileStat(last)) => first == last,
-        (Seen::File(first, _), Post::File { stat }) => first == stat,
+        (Seen::File(first), Post::FileStat(last)) => first == last,
+        (Seen::File(first), Post::File { stat }) => first == stat,
         (Seen::Dir(_), Post::Dir { stat, names }) => match listing {
             None => true,
             Some(first) => {
@@ -338,7 +333,7 @@ mod tests {
     #[test]
     fn file_comparison_checks_every_field() {
         let base = stat();
-        let first = observation(Seen::File(base, ReadHash::NotNeeded));
+        let first = observation(Seen::File(base));
         let post = |stat| Post::File { stat };
         assert!(matches(&first, &post(base), None));
         for changed in [
@@ -429,7 +424,7 @@ mod tests {
 
     #[test]
     fn each_skip_reason_has_a_distinct_control() {
-        let first = observation(Seen::File(stat(), ReadHash::NotNeeded));
+        let first = observation(Seen::File(stat()));
         let post = Post::File { stat: stat() };
         let path = Path::new("/root/d/f");
         let mut footprint = Footprint::default();
@@ -508,7 +503,7 @@ mod tests {
             target: "t".into(),
         };
         for seen in [
-            Seen::File(stat(), ReadHash::NotNeeded),
+            Seen::File(stat()),
             Seen::Dir(directory()),
             Seen::Absent,
             Seen::Symlink(link),
@@ -537,7 +532,7 @@ mod tests {
             ..Footprint::default()
         };
         let file = Post::File { stat: stat() };
-        let first = observation(Seen::File(stat(), ReadHash::NotNeeded));
+        let first = observation(Seen::File(stat()));
         assert_eq!(skip(&footprint, Some(&first), path, false, &file), None);
         let quiet = Footprint::default();
         assert_eq!(
@@ -588,7 +583,7 @@ mod tests {
         assert!(!link_route_unknown(&swap));
         assert!(link_route_unknown(&both));
         let path = Path::new("/root/d/f");
-        let first = observation(Seen::File(stat(), ReadHash::NotNeeded));
+        let first = observation(Seen::File(stat()));
         let post = Post::File { stat: stat() };
         assert_eq!(skip(&link, Some(&first), path, false, &post), None);
         assert_eq!(skip(&swap, Some(&first), path, false, &post), None);
