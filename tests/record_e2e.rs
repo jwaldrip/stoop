@@ -1645,20 +1645,10 @@ fn git_root_records_untracked_special_files_as_absent() {
     );
     let oid = w.git(&["hash-object", "--no-filters", "in.txt"]);
     assert_blob_oid(&p, "inputs", "in.txt", &oid);
-    let inputs = p["inputs"].as_array().unwrap();
     for path in ["fifo", "socket"] {
-        if support::observer() == support::Observer::Overlay {
-            let item = entry(&p, "inputs", path);
-            assert_eq!(item["id"], "a", "{item}");
-            assert_no_oid(item);
-        } else {
-            assert!(
-                !inputs
-                    .iter()
-                    .any(|item| item["path"].as_str() == Some(path)),
-                "{path}: {inputs:?}"
-            );
-        }
+        let item = entry(&p, "inputs", path);
+        assert_eq!(item["id"], "a", "{item}");
+        assert_no_oid(item);
     }
     drop(listener);
     w.clean();
