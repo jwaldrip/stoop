@@ -728,30 +728,35 @@ impl UnixHost {
         Ok(file)
     }
 
-    /// Upgrades a read-only pin to a writable descriptor on the same inode. The name is tried
-    /// first, since an open of the name is the cheapest route. When the name was unlinked or
-    /// replaced, the pinned descriptor's own /proc path reaches the inode the command opened.
-    /// The open fails with the error from the route it could not take.
-    fn upgrade_pin(&self, entry: &Entry) -> io::Result<File> {
-        match self.open_current(entry, libc::O_RDWR) {
+    /// Reopens a pinned file with `flags` on the same inode. The name is tried first. When the name is
+    /// gone or names another inode (ENOENT, ESTALE), the pinned descriptor's own /proc path reaches the
+    /// inode on Linux, and that open's failure is returned as its own error. Any other failure of the
+    /// name route, such as a permission error, is returned as it is.
+    #[allow(clippy::unnecessary_cast)]
+    fn upgrade_pin(&self, entry: &Entry, flags: i32) -> io::Result<File> {
+        match self.open_current(entry, flags) {
             Ok(file) => Ok(file),
-            Err(by_name) => {
+            Err(by_name) if matches!(by_name.raw_os_error(), Some(libc::ENOENT | libc::ESTALE)) => {
                 #[cfg(target_os = "linux")]
                 if let Some(pin) = entry.handle.as_ref() {
                     let path = format!("/proc/self/fd/{}", pin.as_raw_fd());
                     let c = CString::new(path).map_err(|_| errno(libc::EINVAL))?;
-                    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-                    if fd >= 0 {
-                        let file = unsafe { File::from_raw_fd(fd) };
-                        let opened = stat_fd(&file)?;
-                        if (opened.st_dev as u64, opened.st_ino) == entry.identity {
-                            return Ok(file);
-                        }
+                    let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC) };
+                    let opened = if fd < 0 {
+                        Err(io::Error::last_os_error())
+                    } else {
+                        Ok(unsafe { File::from_raw_fd(fd) })
+                    };
+                    let file = self.checked(opened)?;
+                    let stat = stat_fd(&file)?;
+                    if (stat.st_dev as u64, stat.st_ino) != entry.identity {
                         return Err(errno(libc::ESTALE));
                     }
+                    return Ok(file);
                 }
                 Err(by_name)
             }
+            Err(by_name) => Err(by_name),
         }
     }
 
@@ -1151,7 +1156,7 @@ impl Host for UnixHost {
             // inode. The upgrade goes through the name, then through the pinned descriptor's
             // /proc path, so it works after the name was unlinked or replaced.
             (true, true, _) => {
-                let file = self.upgrade_pin(entry)?;
+                let file = self.upgrade_pin(entry, libc::O_RDWR)?;
                 entry.handle = Some(Arc::new(file));
             }
             (false, false, _) => {
@@ -2552,6 +2557,25 @@ mod host_tests {
         host.release(node);
     }
 
+    /// H6: when the name is gone, a pin that cannot be upgraded reports the upgrade's own error, not
+    /// the missing name's. The owner may not write this file, so the descriptor's /proc route refuses
+    /// with EACCES, and that is the error the command gets.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn review_h6_upgrade_reports_its_own_error_when_the_name_is_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        std::fs::write(f.0.join("ro"), b"abc").unwrap();
+        std::fs::set_permissions(f.0.join("ro"), std::fs::Permissions::from_mode(0o444)).unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("ro")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        std::fs::remove_file(f.0.join("ro")).unwrap();
+        let upgrade = host.open(node, libc::O_RDWR as u32);
+        assert_eq!(upgrade.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        host.release(node);
+    }
+
     /// Owner override: a file created 0444 takes a truncate and a write from its owner, and keeps
     /// its exact mode afterwards. Only a frontend without opens (NFS) gets this.
     #[test]
@@ -2624,6 +2648,10 @@ mod host_tests {
             )
             .is_err(),
             "a 0444 file refuses the truncate without the override"
+        );
+        assert!(
+            host.write(node, 0, b"x").is_err(),
+            "a 0444 file refuses a by-name write without the override"
         );
     }
 
