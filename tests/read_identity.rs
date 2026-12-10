@@ -323,7 +323,7 @@ fn a_listed_directory_that_gains_an_entry_mid_run_is_not_recorded() {
 }
 
 #[test]
-fn a_file_modified_just_before_the_read_is_hashed_at_the_read_and_recorded() {
+fn a_file_read_is_recorded_and_reused_when_unchanged() {
     let case = Case::new("t4");
     let a = case.file("src/a", b"alpha\n");
     touch_ahead(&a);
@@ -659,7 +659,7 @@ fn a_read_beneath_a_renamed_directory_is_skipped_as_own_path() {
 }
 
 #[test]
-fn a_hard_link_write_skips_the_read_twin_by_inode() {
+fn hard_link_write_records_original_and_output_contents() {
     let case = Case::new("x2");
     let a = case.file("src/a", b"before\n");
     fs::hard_link(&a, case.root().join("src/b")).unwrap();
@@ -706,7 +706,7 @@ fn outside_link_route_is_skipped() {
 }
 
 #[test]
-fn inherited_writable_descriptor_skips_its_inode() {
+fn inherited_writable_descriptor_prevents_observation() {
     let case = Case::new("x5");
     let path = case.file("in.txt", b"before\n");
     let fd = OpenOptions::new()
@@ -793,7 +793,7 @@ fn an_unobserved_outside_link_target_keeps_v9_behavior() {
 }
 
 #[test]
-fn a_racy_target_reached_through_a_link_is_hashed_at_the_read() {
+fn symlink_and_target_contents_are_recorded() {
     let case = Case::new("x9");
     let a = case.file("src/a", b"before\n");
     symlink("src/a", case.root().join("l")).unwrap();
@@ -956,7 +956,7 @@ fn read_only_proc_descriptor_reopen_does_not_hide_an_external_edit() {
 }
 
 #[test]
-fn writable_reopen_of_an_inherited_unlinked_descriptor_keeps_v9_recording() {
+fn reopening_inherited_unlinked_descriptor_prevents_observation() {
     let case = Case::new("review-unlinked-fd");
     let a = case.file("a", b"before\n");
     fs::hard_link(&a, case.root().join("b")).unwrap();
@@ -1152,7 +1152,7 @@ fn inherited_readonly_unlinked_descriptor_does_not_hide_external_edit() {
 }
 
 #[test]
-fn writable_proc_reopen_of_descriptor_unlinked_after_start_excludes_inode() {
+fn foreign_unlink_before_proc_descriptor_write_is_not_recorded() {
     let case = Case::new("review-late-unlinked-fd");
     let a = case.file("a", b"before\n");
     fs::hard_link(&a, case.root().join("b")).unwrap();
@@ -1176,7 +1176,7 @@ fn writable_proc_reopen_of_descriptor_unlinked_after_start_excludes_inode() {
 }
 
 #[test]
-fn listed_directory_alias_candidates_both_exclude_own_entries() {
+fn listed_directory_alias_excludes_own_entries_and_records_link() {
     let case = Case::new("review-listing-alias-debug");
     case.file("d/old", b"old\n");
     symlink("d", case.root().join("l")).unwrap();
@@ -1556,7 +1556,7 @@ fn atomic_sed_that_always_changes_its_input_never_skips() {
 }
 
 #[test]
-fn atomic_replace_after_a_foreign_preimage_change_keeps_legacy_prior() {
+fn atomic_replace_after_foreign_preimage_change_is_not_recorded() {
     let case = Case::new("atomic-before-foreign-edit");
     let file = case.file("f", b"original\n");
     age();
@@ -1576,7 +1576,7 @@ fn atomic_replace_after_a_foreign_preimage_change_keeps_legacy_prior() {
 }
 
 #[test]
-fn foreign_changes_after_atomic_landing_do_not_gain_an_input() {
+fn foreign_changes_after_atomic_landing_keep_original_input() {
     for (key, replace_inode, bytes) in [
         ("atomic-after-bytes", false, b"foreign\n".as_slice()),
         ("atomic-after-inode", true, b"foreign\n".as_slice()),
@@ -1606,7 +1606,7 @@ fn foreign_changes_after_atomic_landing_do_not_gain_an_input() {
 }
 
 #[test]
-fn failed_rename_keeps_legacy_recording_without_an_input() {
+fn failed_rename_records_original_input_and_no_output() {
     let case = Case::new("atomic-failed-rename");
     case.file("f", b"original\n");
     age();
@@ -1635,7 +1635,7 @@ fn same_inode_rename_keeps_legacy_recording_without_an_input() {
 }
 
 #[test]
-fn an_attempted_write_before_the_read_keeps_legacy_atomic_recording() {
+fn attempted_write_before_read_keeps_original_and_output() {
     let case = Case::new("atomic-write-before-read");
     case.file("f", b"original\n");
     age();
@@ -1648,7 +1648,7 @@ fn an_attempted_write_before_the_read_keeps_legacy_atomic_recording() {
 }
 
 #[test]
-fn an_attempted_write_after_atomic_landing_withdraws_the_witness() {
+fn attempted_write_after_landing_keeps_original_and_output() {
     let case = Case::new("atomic-write-after-landing");
     case.file("f", b"original\n");
     age();
@@ -1661,7 +1661,7 @@ fn an_attempted_write_after_atomic_landing_withdraws_the_witness() {
 }
 
 #[test]
-fn an_inode_metadata_attempt_before_rename_keeps_legacy_recording() {
+fn metadata_attempt_before_rename_records_original_and_output() {
     let case = Case::new("atomic-inode-footprint");
     case.file("f", b"original\n");
     age();
@@ -1679,7 +1679,7 @@ fn an_inode_metadata_attempt_before_rename_keeps_legacy_recording() {
 /// FUSE preserves an editor's write lease; the forced NFS tier rejects it with EINVAL.
 /// Both must complete the replacement and record the original input.
 #[test]
-fn a_write_lease_on_the_rename_source_is_not_broken_by_the_recorder() {
+fn rename_source_write_lease_behaves_by_overlay_tier() {
     let case = Case::new("lease");
     let target = case.file("f", b"old contents\n");
     age();
@@ -1868,7 +1868,7 @@ fn direct_second_rdwr_open_promotes_the_prior() {
 }
 
 #[test]
-fn direct_foreign_append_after_open_keeps_the_read_preimage() {
+fn foreign_append_after_open_is_not_recorded() {
     for (key, aged) in [("direct-after-aged", true), ("direct-after-racy", false)] {
         let case = Case::new(key);
         let path = case.file("f", b"start\n");
@@ -1908,7 +1908,7 @@ fn direct_stat_only_then_write_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_proc_route_write_keeps_legacy_recording() {
+fn direct_proc_route_write_records_original_and_output() {
     direct_promotion_case(
         "direct-proc-write",
         r#"exec python3 -c 'open("f").read(); open("/proc/self/cwd/f", "w").write("new\n")'"#,
@@ -1917,7 +1917,7 @@ fn direct_proc_route_write_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_alias_read_keeps_legacy_recording() {
+fn direct_alias_read_records_link_original_and_output() {
     let case = Case::new("direct-alias-read");
     case.file("f", b"start\n");
     symlink("f", case.root().join("alias")).unwrap();
@@ -1934,7 +1934,7 @@ fn direct_alias_read_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_hard_link_keeps_legacy_recording() {
+fn direct_hard_link_records_original_and_output() {
     let case = Case::new("direct-hard-link");
     let path = case.file("f", b"start\n");
     fs::hard_link(path, case.root().join("other")).unwrap();
@@ -1957,7 +1957,7 @@ fn direct_write_before_read_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_rdwr_only_keeps_legacy_recording() {
+fn direct_rdwr_records_original_and_output() {
     direct_promotion_case(
         "direct-rdwr-only",
         r#"exec python3 -c 'import os; fd = os.open("f", os.O_RDWR); os.read(fd, 100); os.write(fd, b"x"); os.close(fd)'"#,
@@ -1966,7 +1966,7 @@ fn direct_rdwr_only_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_thread_before_read_keeps_legacy_recording() {
+fn direct_thread_before_read_records_original_and_output() {
     direct_promotion_case(
         "direct-thread-first",
         r#"exec python3 -c 'import threading; t = threading.Thread(target=lambda: None); t.start(); t.join(); open("f").read(); open("f", "w").write("new\n")'"#,
@@ -1975,7 +1975,7 @@ fn direct_thread_before_read_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_oversized_prior_keeps_legacy_recording() {
+fn direct_oversized_prior_is_recorded() {
     let case = Case::new("direct-oversized");
     case.file("f", &vec![b'x'; 9 * 1024 * 1024]);
     let out = run(
@@ -2019,7 +2019,7 @@ fn direct_append_then_unlink_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_empty_append_keeps_legacy_recording() {
+fn empty_append_records_input_without_output() {
     let case = Case::new("direct-empty-append");
     case.file("f", b"start\n");
     let out = run(
@@ -2036,7 +2036,7 @@ fn direct_empty_append_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_foreign_edit_before_write_keeps_foreign_prior() {
+fn foreign_edit_before_write_is_not_recorded() {
     let case = Case::new("direct-before-foreign");
     let path = case.file("f", b"start\n");
     age();

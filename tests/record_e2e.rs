@@ -2402,7 +2402,7 @@ fn proof_stores_effective_ignore_patterns() {
 }
 
 #[test]
-fn anonymous_tmpfile_without_link_records_without_writing_directory() {
+fn anonymous_tmpfile_is_refused_without_writes() {
     let w = Ws::new("tmpfile-unlinked");
     w.syscall_probe();
     fs::create_dir(w.root.join("tmpdir")).unwrap();
@@ -2422,7 +2422,7 @@ fn anonymous_tmpfile_without_link_records_without_writing_directory() {
 }
 
 #[test]
-fn anonymous_tmpfile_linked_by_descriptor_records_the_new_name() {
+fn anonymous_tmpfile_link_target_is_not_created_when_unsupported() {
     let w = Ws::new("tmpfile-empty-linked");
     w.syscall_probe();
     fs::create_dir(w.root.join("tmpdir")).unwrap();
@@ -2466,7 +2466,7 @@ fn anonymous_tmpfile_linked_through_proc_fd_refuses_recording() {
 }
 
 #[test]
-fn rename_exchange_captures_both_original_files() {
+fn rename_exchange_records_or_refuses_by_overlay_tier() {
     let w = Ws::new("rename-exchange");
     w.syscall_probe();
     w.write("a", "aaa");
@@ -2546,7 +2546,7 @@ fn accesses_through_deleted_directory_fd_refuse_recording() {
 }
 
 #[test]
-fn exchanging_a_file_with_a_directory_is_unplannable() {
+fn exchange_file_directory_is_recorded_or_refused_by_overlay_tier() {
     let w = Ws::new("exchange-directory");
     w.syscall_probe();
     w.write("a", "file");
@@ -3089,7 +3089,7 @@ fn replacing_alias_by_rename_invalidates_other_spelling() {
 }
 
 #[test]
-fn exchanging_aliases_by_rename_invalidates_other_spelling() {
+fn exchange_aliases_is_recorded_or_refused_by_overlay_tier() {
     let w = Ws::new("topology-exchange");
     w.syscall_probe();
     w.write("s1/keep", "one");
