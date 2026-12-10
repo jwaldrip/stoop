@@ -2038,29 +2038,17 @@ pub(crate) fn guarded_maintenance_env_is_clean() -> bool {
         })
 }
 
-/// The tracer inherits these edits at fork/exec and the parent restores them afterwards.
+/// Set maintenance options for the child and restore the parent environment afterwards.
 pub(crate) struct LaunchEnvGuard(Vec<(OsString, Option<OsString>)>, bool);
 
 impl LaunchEnvGuard {
-    pub(crate) fn apply(edits: &[crate::shim::runtimes::EnvEdit]) -> Self {
-        use crate::shim::runtimes::EnvEdit;
+    pub(crate) fn apply(_edits: &[()]) -> Self {
         let fresh =
             !std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_CONFIG_"));
         let mut previous = Vec::new();
         for (key, value) in maintenance_env() {
             previous.push((key.clone(), std::env::var_os(&key)));
             std::env::set_var(key, value);
-        }
-        let private_controls = crate::shim::env::private_control_edits();
-        for edit in private_controls.iter().chain(edits) {
-            let key = match edit {
-                EnvEdit::Set(key, _) | EnvEdit::Unset(key) => key,
-            };
-            previous.push((key.clone(), std::env::var_os(key)));
-            match edit {
-                EnvEdit::Set(key, value) => std::env::set_var(key, value),
-                EnvEdit::Unset(key) => std::env::remove_var(key),
-            }
         }
         let was_fresh = FRESH_MAINTENANCE_ENV.with(|state| state.replace(fresh));
         Self(previous, was_fresh)
@@ -2091,15 +2079,6 @@ pub(crate) fn install_plain_guard(guard: PlainGuard) -> bool {
 }
 
 pub(crate) fn plain(argv: &[std::ffi::OsString], pass_env: &[&str]) -> i32 {
-    plain_with_edits(argv, pass_env, &[], None)
-}
-
-fn plain_with_edits(
-    argv: &[OsString],
-    pass_env: &[&str],
-    edits: &[crate::shim::runtimes::EnvEdit],
-    cwd: Option<&Path>,
-) -> i32 {
     claim_launch();
     #[cfg(feature = "fault-injection")]
     match std::env::var("STOOP_TEST_PANIC").as_deref() {
@@ -2126,24 +2105,6 @@ fn plain_with_edits(
     let mut command = std::process::Command::new(&argv[0]);
     command.args(&argv[1..]);
     command.envs(maintenance_env());
-    for edit in crate::shim::env::private_control_edits() {
-        if let crate::shim::runtimes::EnvEdit::Unset(name) = edit {
-            command.env_remove(name);
-        }
-    }
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
-    for edit in edits {
-        match edit {
-            crate::shim::runtimes::EnvEdit::Set(key, value) => {
-                command.env(key, value);
-            }
-            crate::shim::runtimes::EnvEdit::Unset(key) => {
-                command.env_remove(key);
-            }
-        }
-    }
     for name in pass_env {
         if let Some(value) = id_token_value(name) {
             command.env(name, value);
@@ -2233,7 +2194,6 @@ struct Runtime {
     store: Option<PathBuf>,
     launched: bool,
     exit_kind: trace::ExitKind,
-    shim_diagnostic: bool,
     lookup_timed_out: bool,
     lookup_deadline: Option<Instant>,
     matched_proof: bool,
@@ -2246,7 +2206,6 @@ struct Runtime {
     pass_preflight_started: Option<Instant>,
     compared: bool,
     command_duration_ms: Option<u64>,
-    shims: Option<crate::shim::session::Session>,
 }
 
 struct LaunchCell {
@@ -2759,7 +2718,6 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     if may_record
         && !runtime.pass_unauthenticated
         && runtime.launched
-        && !runtime.shim_diagnostic
         && ((outcome.status != 0 && (drop_on_failure || matched_failure || full))
             || (full && runtime.lookup_timed_out))
     {
@@ -3490,11 +3448,6 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             &o,
             &crate::overlay::unavailable_reason().unwrap_or_else(|| trace::UNAVAILABLE.to_owned()),
         );
-        if !explain && !o.no_record && env_switch("STOOP_SHIM_DIAGNOSTIC", false) {
-            if let Some(outcome) = shim_diagnostic(&o, &cwd, &key) {
-                return outcome;
-            }
-        }
         if explain {
             match &hook {
                 Some(h) => eprintln!(
@@ -3634,10 +3587,6 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                 }
             }
         });
-    if !o.no_record && !explain {
-        let shims = create_shim_session(false);
-        RUNTIME.with(|runtime| runtime.borrow_mut().shims = shims);
-    }
     let cx = RunCx {
         o: &o,
         cwd: &cwd,
@@ -4488,7 +4437,7 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
 /// Runs only the deadline-bound part on a worker. Output restore plans stay on
 /// this thread, so an abandoned worker never holds the outputs-store lock.
 fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
-    let runtime_hooks = runtime_hooks_now(cx.o, cx.explain, &BTreeMap::new());
+    let runtime_hooks: Vec<&'static str> = Vec::new();
     #[cfg(unix)]
     let (preflight, preflight_started) = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
@@ -5987,7 +5936,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 
     // The ignore rules must still be those used by the lookup before tracing.
-    let mut ignore = match crate::ignore::catalog_ignore(root, &o.ignore, &o.transient) {
+    let ignore = match crate::ignore::catalog_ignore(root, &o.ignore, &o.transient) {
         Ok(ignore) if same_ignore_patterns(ignore_patterns, &ignore) => ignore,
         _ => {
             if !o.quiet {
@@ -6002,7 +5951,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             };
         }
     };
-    shim_exclude(&mut ignore, root);
     // 2. Run it, watched. Anything that stops the watch from working just runs the command.
     let probes_before = match run_probes_until(&o.probes, cwd, o.quiet, probe_deadline(), None) {
         Ok(probes) => Some(probes),
@@ -6180,7 +6128,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 
     // 3. It passed: write down what it read, what it wrote, and what each written path held before.
-    shim_exclude(&mut ignore, root);
     match assemble(root, &real_root, &trace, &ignore) {
         Ok(Assembled {
             mut inputs,
@@ -6716,18 +6663,15 @@ struct OverlayView {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct ViewInput {
     checkout: PathBuf,
-    shim_root: Option<PathBuf>,
     store: PathBuf,
     path_mode: Option<&'static [u8]>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl ViewInput {
-    /// The checkout is the only observed root. The runtime-hook home is the one further root, when set.
+    /// The checkout is the only observed root.
     fn roots(&self) -> Vec<PathBuf> {
-        let mut roots = vec![self.checkout.clone()];
-        roots.extend(self.shim_root.iter().cloned());
-        roots
+        vec![self.checkout.clone()]
     }
 }
 
@@ -6782,39 +6726,14 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
     crate::overlay::launch_windows::sweep(&[root.to_path_buf()])
         .map_err(|e| std::io::Error::new(e.kind(), format!("overlay view root sweep: {e}")))?;
     let root = std::fs::canonicalize(root)?;
-    let mut input = ViewInput {
+    let input = ViewInput {
         checkout: root,
-        shim_root: None,
         store: store.to_path_buf(),
         #[cfg(windows)]
         path_mode: Some(crate::overlay::launch_windows::PATH_MODE.policy_text()),
         #[cfg(not(windows))]
         path_mode: None,
     };
-    let shim_selection = std::env::var_os("STOOP_SHIMS");
-    let shims_enabled = crate::shim::runtimes::select(shim_selection.as_deref(), false)
-        .is_ok_and(|runtimes| !runtimes.is_empty());
-    let shim_root = shims_enabled
-        .then(crate::shim::session::home_path)
-        .transpose()
-        .map_err(std::io::Error::other)?;
-    if let Some(shim_root) = shim_root.filter(|path| path.is_dir()) {
-        let shim_root = std::fs::canonicalize(shim_root)?;
-        let hidden_store = std::fs::canonicalize(store).unwrap_or_else(|_| store.to_path_buf());
-        if shim_root.starts_with(&hidden_store) {
-            return Err(std::io::Error::other(
-                "runtime hook home is inside the hidden proof store",
-            ));
-        }
-        if !shim_root.starts_with(&input.checkout) {
-            if input.checkout.starts_with(&shim_root) {
-                return Err(std::io::Error::other(
-                    "runtime hook home overlaps an observed root",
-                ));
-            }
-            input.shim_root = Some(shim_root);
-        }
-    }
     let roots = input.roots();
     #[cfg(windows)]
     crate::overlay::launch_windows::sweep(&roots)
@@ -6833,7 +6752,6 @@ mod overlay_view_tests {
     fn input(checkout: impl Into<PathBuf>, store: impl Into<PathBuf>) -> ViewInput {
         ViewInput {
             checkout: checkout.into(),
-            shim_root: None,
             store: store.into(),
             path_mode: None,
         }
@@ -6888,29 +6806,15 @@ mod overlay_view_tests {
     }
 
     #[test]
-    fn overlay_view_keeps_the_shim_home_as_a_further_root() {
-        let mut view = input("/a/x", "/a/x/.stoop");
-        assert_eq!(view.roots(), vec![PathBuf::from("/a/x")]);
-        let checkout_only = compute_view(&view);
-        view.shim_root = Some(PathBuf::from("/shim"));
-        assert_eq!(
-            view.roots(),
-            vec![PathBuf::from("/a/x"), PathBuf::from("/shim")]
-        );
-        assert_ne!(compute_view(&view), checkout_only);
-    }
-
-    #[test]
-    fn overlay_view_pins_byte_encoding() {
+    fn overlay_view_checkout_only_encoding_is_unchanged() {
         let view = ViewInput {
             checkout: PathBuf::from("checkout"),
-            shim_root: Some(PathBuf::from("shim-home")),
             store: PathBuf::from("checkout/.stoop"),
             path_mode: Some(b"windows-drive-letter\0"),
         };
         assert_eq!(
             compute_view(&view),
-            "2f03b2bd4f2982c54d4f63b6997e10604f8604cc981d5d075a9c679c994c73ed"
+            "570c3bb84630aa731cc119c9067622316ef55957cc5ed19d8001512ac860c3a0"
         );
     }
 
@@ -6972,11 +6876,7 @@ mod overlay_view_tests {
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
             let store = root.join("store");
-            // A relative shim home is rejected by overlay_view before any mount is attempted.
-            let error = overlay_view(&root, &store).err().unwrap();
-            assert!(error
-                .to_string()
-                .contains("runtime hook home must be an absolute UTF-8 path"));
+            assert!(overlay_view(&root, &store).is_ok());
             let outcome = run_internal(
                 Opts {
                     root: Some(root),
@@ -7006,6 +6906,7 @@ mod overlay_view_tests {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
+            .env("TMPDIR", root.join("missing-temp"))
             .env(CHILD, &root)
             .env("STOOP_SHIMS", "node")
             .env("STOOP_SHIM_HOME", "relative")
@@ -7014,7 +6915,10 @@ mod overlay_view_tests {
             .unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}");
-        assert!(stderr.contains("stoop: not traced (overlay could not start: runtime hook home must be an absolute UTF-8 path); running without a proof"), "{stderr}");
+        assert!(
+            stderr.contains("stoop: not traced (overlay could not start:"),
+            "{stderr}"
+        );
         assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "x");
         assert!(!root.join("store/proofs").exists());
         std::fs::remove_dir_all(root).unwrap();
@@ -7755,23 +7659,17 @@ fn launch_traced(
     ignore: &Ignore,
     real_root: &Path,
 ) -> std::io::Result<Trace> {
-    let launch = prepare_shims();
-    let mut launch_ignore = ignore.clone();
-    if let Some(shims) = &launch {
-        shims.exclude(&mut launch_ignore, cx.root);
-    }
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
     let mut result = {
-        let edits = launch.as_ref().map_or(&[][..], |shims| shims.edits());
-        let _environment = LaunchEnvGuard::apply(edits);
+        let _environment = LaunchEnvGuard::apply(&[]);
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
-            launch_overlay(cx, argv, real_root, &launch_ignore)
+            launch_overlay(cx, argv, real_root, ignore)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
-            let _ = (cx, argv, real_root, &launch_ignore);
+            let _ = (cx, argv, real_root, ignore);
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
                 trace::UNAVAILABLE,
@@ -7782,14 +7680,6 @@ fn launch_traced(
         Ok(trace) => {
             #[cfg(feature = "fault-injection")]
             drop_trace_for_test(trace);
-            if let Some(shims) = launch {
-                shims.collect(trace, &launch_ignore, cx.root, real_root);
-                if !cx.o.quiet {
-                    if let Some(evidence) = &trace.shim {
-                        print_shim_summary(&evidence.hellos);
-                    }
-                }
-            }
             set_exit_kind(trace.exit_kind);
             command_finished(started, trace.status);
         }
@@ -11046,27 +10936,6 @@ mod maintenance_guard_tests {
     }
 
     #[test]
-    fn repeated_shim_edits_restore_the_parent_environment() {
-        if super::launch_state_tests::isolated(
-            "run::maintenance_guard_tests::repeated_shim_edits_restore_the_parent_environment",
-        ) {
-            return;
-        }
-        use crate::shim::runtimes::EnvEdit;
-        std::env::set_var("STOOP_SHIM_TEST_GUARD", "original");
-        let edits = [
-            EnvEdit::Set("STOOP_SHIM_TEST_GUARD".into(), "first".into()),
-            EnvEdit::Set("STOOP_SHIM_TEST_GUARD".into(), "second".into()),
-            EnvEdit::Unset("STOOP_SHIM_TEST_GUARD".into()),
-        ];
-        {
-            let _guard = LaunchEnvGuard::apply(&edits);
-            assert!(std::env::var_os("STOOP_SHIM_TEST_GUARD").is_none());
-        }
-        assert_eq!(std::env::var("STOOP_SHIM_TEST_GUARD").unwrap(), "original");
-    }
-
-    #[test]
     fn invalid_or_overflowing_git_config_count_is_left_alone() {
         if super::launch_state_tests::isolated(
             "run::maintenance_guard_tests::invalid_or_overflowing_git_config_count_is_left_alone",
@@ -11488,73 +11357,6 @@ mod plain_guard_tests {
     }
 }
 
-fn create_shim_session(diagnostic: bool) -> Option<crate::shim::session::Session> {
-    let value = std::env::var_os("STOOP_SHIMS");
-    let runtimes = match crate::shim::runtimes::select(value.as_deref(), diagnostic) {
-        Ok(runtimes) => runtimes,
-        Err(reason) => {
-            eprintln!("stoop: runtime hooks are off: {}", safe(&reason));
-            return None;
-        }
-    };
-    if runtimes.is_empty() {
-        return None;
-    }
-    match crate::shim::session::Session::new(runtimes) {
-        Ok(session) => Some(session),
-        Err(reason) => {
-            eprintln!("stoop: runtime hooks are off: {}", safe(&reason));
-            None
-        }
-    }
-}
-
-pub(crate) fn runtime_hooks_now(
-    o: &Opts,
-    explain: bool,
-    overlay: &BTreeMap<String, String>,
-) -> Vec<&'static str> {
-    if o.no_record {
-        return Vec::new();
-    }
-    if explain {
-        return crate::shim::session::predicted(overlay);
-    }
-    RUNTIME.with(|runtime| {
-        runtime
-            .borrow()
-            .shims
-            .as_ref()
-            .map_or_else(Vec::new, |session| session.planned(overlay))
-    })
-}
-
-pub(crate) fn shim_exclude(ignore: &mut Ignore, root: &Path) {
-    RUNTIME.with(|runtime| {
-        if let Some(session) = &runtime.borrow().shims {
-            session.exclude(ignore, root);
-        }
-    });
-}
-
-fn prepare_shims() -> Option<crate::shim::session::LaunchShims> {
-    let result = RUNTIME.with(|runtime| {
-        runtime
-            .borrow_mut()
-            .shims
-            .as_mut()
-            .map(crate::shim::session::Session::launch)
-    });
-    match result {
-        Some(Ok(launch)) => launch,
-        Some(Err(reason)) => {
-            eprintln!("stoop: runtime hooks are off: {}", safe(&reason));
-            None
-        }
-        None => None,
-    }
-}
-
 fn print_shim_summary<K: AsRef<str> + Ord>(hellos: &BTreeMap<K, u32>) {
     if !hellos.is_empty() {
         let runtimes = hellos
@@ -11564,44 +11366,6 @@ fn print_shim_summary<K: AsRef<str> + Ord>(hellos: &BTreeMap<K, u32>) {
             .join(", ");
         eprintln!("stoop: runtime hooks: {runtimes}");
     }
-}
-
-fn shim_diagnostic(o: &Opts, cwd: &Path, key: &str) -> Option<Outcome> {
-    let mut session = create_shim_session(true)?;
-    let launch = match session.launch() {
-        Ok(Some(launch)) => launch,
-        Ok(None) => return None,
-        Err(reason) => {
-            eprintln!("stoop: runtime hooks are off: {}", safe(&reason));
-            return None;
-        }
-    };
-    RUNTIME.with(|runtime| runtime.borrow_mut().shim_diagnostic = true);
-    let status = plain_with_edits(&o.argv, &[], launch.edits(), Some(cwd));
-    let mut events = launch.read();
-    if crate::shim::assets::verify(session.install()).is_err() {
-        events
-            .problems
-            .push("a command changed stoop's runtime hooks".into());
-    }
-    print_shim_summary(&events.evidence.hellos);
-    for name in events.evidence.env.keys() {
-        eprintln!("stoop: runtime hook env: {}", safe(name));
-    }
-    eprintln!(
-        "stoop: runtime hook file events: {}",
-        events.evidence.file_events
-    );
-    for problem in events.problems {
-        eprintln!("stoop: runtime hook evidence: {}", safe(&problem));
-    }
-    Some(Outcome {
-        status,
-        key: key.to_owned(),
-        measure: Default::default(),
-        report: Report::default(),
-        how: How::Untraced,
-    })
 }
 
 #[cfg(feature = "fault-injection")]

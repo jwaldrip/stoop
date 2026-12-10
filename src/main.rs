@@ -160,9 +160,7 @@ ENVIRONMENT
                     drop their prior proofs; other failed runs retain them
   STOOP_OFF=1       do not trace or skip anything
                     (switches: empty, 0, false, no and off mean off; anything else is on)
-  STOOP_SHIMS       default, off, or a comma-separated list of opt-in runtime hooks
-  STOOP_SHIM_HOME   per-user runtime hook installation and event directory
-  STOOP_SHIM_DIAGNOSTIC=1  report hook evidence without recording on untraced hosts
+  STOOP_SHIMS       removed; setting it prints a notice and has no effect
   STOOP_PASS_ENV    comma- or space-separated OIDC request variable names to pass;
                     requires --allow-id-token and disables proof use for the run
   STOOP_RESTORE     output paths to capture and restore, one per line
@@ -300,7 +298,6 @@ fn doctor_self_test(tier: Option<&str>) -> Result<(), String> {
         }
     }
     command
-        .env("STOOP_SHIMS", "off")
         .env("STOOP_REPORT", "off")
         .env("STOOP_LOOKUP_TIMEOUT", "30s")
         .stdin(std::process::Stdio::null())
@@ -334,9 +331,6 @@ fn doctor_command(args: &[OsString]) -> i32 {
     if !args.is_empty() {
         eprintln!("stoop: doctor takes no arguments");
         return 2;
-    }
-    for line in shim::diagnostic::doctor() {
-        println!("stoop: {line}");
     }
     #[cfg(windows)]
     match overlay::launch_windows::build_number() {
@@ -433,6 +427,11 @@ fn main() {
 }
 
 fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
+    if args.first().map(OsString::as_os_str) != Some(OsStr::new("__sandbox"))
+        && std::env::var_os("STOOP_SHIMS").is_some()
+    {
+        eprintln!("stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used");
+    }
     metrics::observe_opt_out(&args);
     let Some(first) = args.first() else {
         print!("{HELP}");
@@ -1955,6 +1954,58 @@ mod workflow_reason_tests {
         assert!(!line.contains("::error::x"), "{line:?}");
         assert!(!line.contains("##[error]x"), "{line:?}");
         assert!(!line.contains('\u{1b}'), "{line:?}");
+    }
+
+    #[test]
+    fn removed_runtime_hooks_emit_one_notice_without_changing_version() {
+        const CHILD: &str = "STOOP_TEST_REMOVED_RUNTIME_HOOKS";
+        const NOTICE: &str =
+            "stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                super::real_main(vec!["--version".into()], std::time::Instant::now()),
+                0
+            );
+            return;
+        }
+
+        let run = |value: Option<&str>| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "workflow_reason_tests::removed_runtime_hooks_emit_one_notice_without_changing_version",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("STOOP_SHIM_HOME", "relative")
+                .env("STOOP_SHIM_DIAGNOSTIC", "1")
+                .env_remove("STOOP_SHIMS");
+            if let Some(value) = value {
+                command.env("STOOP_SHIMS", value);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
+        let baseline = run(None);
+        let version = format!("stoop {}", env!("CARGO_PKG_VERSION"));
+        assert!(String::from_utf8_lossy(&baseline.stdout).contains(&version));
+        assert!(!String::from_utf8_lossy(&baseline.stderr).contains(NOTICE));
+        for value in ["", "off", "node"] {
+            let output = run(Some(value));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(stderr.matches(NOTICE).count(), 1, "{value:?}: {stderr}");
+            assert_eq!(
+                stderr.replace(&format!("{NOTICE}\n"), ""),
+                String::from_utf8_lossy(&baseline.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(&version));
+        }
     }
 }
 
