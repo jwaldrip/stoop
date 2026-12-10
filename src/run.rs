@@ -7909,7 +7909,7 @@ fn build_outputs(
 }
 
 /// The state of each in-scope path before the run first wrote it, sorted by path.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn build_priors(trace: &Trace) -> Vec<Input> {
     build_priors_with(trace, &BTreeSet::new())
 }
