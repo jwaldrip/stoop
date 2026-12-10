@@ -19,6 +19,7 @@ fn clear_git_env(command: &mut Command) {
 
 struct Ws {
     root: PathBuf,
+    tracer: bool,
 }
 
 impl Ws {
@@ -31,7 +32,10 @@ impl Ws {
         )));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("in.txt"), "one").unwrap();
-        Ws { root }
+        Ws {
+            root,
+            tracer: support::tracer_pinned(),
+        }
     }
 
     fn write(&self, rel: &str, body: &str) {
@@ -154,9 +158,10 @@ impl Ws {
         if debug {
             cmd.env("STOOP_DEBUG", "1");
         }
+        cmd.arg("run");
+        support::add_tracer(&mut cmd, self.tracer);
         let out = cmd
             .args([
-                "run",
                 "--root",
                 self.root.to_str().unwrap(),
                 "--key",
@@ -202,8 +207,10 @@ impl Ws {
     fn explain(&self, script: &str) -> (i32, String) {
         let mut command = support::stoop();
         clear_git_env(&mut command);
+        command.arg("explain");
+        support::add_tracer(&mut command, self.tracer);
         let output = command
-            .args(["explain", "--root"])
+            .arg("--root")
             .arg(&self.root)
             .args(["--key", "t", "--", "sh", "-c", script])
             .current_dir(&self.root)
@@ -1238,6 +1245,7 @@ fn a_hard_link_to_the_worktree_attributes_file_drops_blob_ids() {
 /// kernel lets the link succeed.
 #[test]
 fn a_link_made_from_a_descriptor_for_the_worktree_attributes_drops_blob_ids() {
+    let _tracer = support::pin_tracer();
     let attributes = [("R:.gitattributes", Some("*.bin -text\n"))];
     let (changed, _) = seeded_run(
         "oid-link-fd-attributes",
@@ -1259,6 +1267,7 @@ fn a_link_made_from_a_descriptor_for_the_worktree_attributes_drops_blob_ids() {
 /// run. The same descriptor on an ordinary file outside the repository keeps them.
 #[test]
 fn inherited_descriptors_follow_the_watched_file_rule() {
+    let _tracer = support::pin_tracer();
     for (watched, expect_oid) in [(true, false), (false, true)] {
         let name = if watched {
             "oid-inherited-watched"
@@ -1282,6 +1291,8 @@ fn inherited_descriptors_follow_the_watched_file_rule() {
         let output = command
             .args([
                 "run",
+                "--observer",
+                "ptrace",
                 "--root",
                 w.root.to_str().unwrap(),
                 "--key",
@@ -2147,6 +2158,7 @@ fn anonymous_tmpfile_linked_by_descriptor_records_the_new_name() {
 
 #[test]
 fn anonymous_tmpfile_linked_through_proc_fd_refuses_recording() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("tmpfile-linked");
     w.syscall_probe();
     let (code, err) = w.sh("./syscall-probe tmp . output");
@@ -2206,6 +2218,7 @@ fn fchmodat2_and_fchmod_record_mode_changes_and_original_bytes() {
 
 #[test]
 fn accesses_through_deleted_directory_fd_refuse_recording() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("deleted-fd");
     w.syscall_probe();
     fs::create_dir(w.root.join("d")).unwrap();
@@ -2425,6 +2438,7 @@ fn read_only_proc_self_cwd_is_an_input() {
 
 #[test]
 fn unresolved_numeric_process_alias_refuses_recording() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("missing-proc-alias");
     let (status, err) = w.sh("cat /proc/99999999/cwd/in.txt >/dev/null 2>&1 || true");
     assert_eq!(status, 0, "{err}");
@@ -2662,11 +2676,13 @@ fn assert_unkeyable_proc_fd_is_not_recorded(method: &str) {
 
 #[test]
 fn execve_memfd_script_through_proc_fd_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     assert_unkeyable_proc_fd_is_not_recorded("memfd");
 }
 
 #[test]
 fn execve_deleted_script_through_proc_fd_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     assert_unkeyable_proc_fd_is_not_recorded("deleted");
 }
 
@@ -2782,6 +2798,7 @@ fn app_working_directory_records_script_key_without_dot_components() {
 
 #[test]
 fn namespace_change_attempt_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("namespace-attempt");
     w.syscall_probe();
     let (status, err) = w.sh("./syscall-probe unshare ignored");
@@ -2795,6 +2812,7 @@ fn namespace_change_attempt_is_not_recorded() {
 
 #[test]
 fn mount_api_and_namespace_clone_attempts_are_not_recorded() {
+    let _tracer = support::pin_tracer();
     for op in [
         "mount",
         "umount2",
@@ -2898,6 +2916,7 @@ fn concurrent_alias_retargets_do_not_leave_stale_cached_parents() {
 
 #[test]
 fn executing_an_unkeyable_memfd_refuses_recording() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("fexecve-memfd");
     let script = "python3 -c 'import os; f=os.memfd_create(\"stoop\", 0); os.write(f, open(\"/bin/sh\", \"rb\").read()); os.execve(f, [\"sh\", \"-c\", \"exit 0\"], os.environ)'";
     let (status, err) = w.sh(script);
@@ -3018,6 +3037,7 @@ fn second_absence_probe_keeps_the_physical_missing_path() {
 
 #[test]
 fn open_by_handle_attempt_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("open-by-handle");
     w.syscall_probe();
     let (status, err) = w.sh("./syscall-probe open-by-handle ignored");
@@ -3142,6 +3162,7 @@ const LOCAL_CONNECT_REFUSAL: &str = "it connected to a local service (service.so
 
 #[test]
 fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-missing");
     let proof = recorded(&w, MISSING_SOCKET_CONNECT);
     assert!(
@@ -3174,6 +3195,7 @@ fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
 
 #[test]
 fn socket_proof_carries_option_identity_and_a_pre_option_copy_is_cold() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("socket-options");
     let proof = recorded(&w, MISSING_SOCKET_CONNECT);
     assert_eq!(proof["allow_network"], false);
@@ -3211,6 +3233,7 @@ fn socket_proof_carries_option_identity_and_a_pre_option_copy_is_cold() {
 
 #[test]
 fn socket_proof_from_another_checkout_cannot_skip() {
+    let _tracer = support::pin_tracer();
     let producer = Ws::new("socket-producer");
     let consumer = Ws::new("socket-consumer");
     for ws in [&producer, &consumer] {
@@ -3237,7 +3260,7 @@ fn socket_proof_from_another_checkout_cannot_skip() {
     let mut command = support::stoop();
     clear_git_env(&mut command);
     let output = command
-        .args(["run", "--root"])
+        .args(["run", "--observer", "ptrace", "--root"])
         .arg(&consumer.root)
         .args(["--key", "t", "--", "sh", "-c", script])
         .current_dir(&consumer.root)
@@ -3305,6 +3328,7 @@ fn assert_socket_absence_is_checked(w: &Ws, path: &std::path::Path) {
 
 #[test]
 fn connect_missing_default_ignored_path_is_checked() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-ignored");
     fs::create_dir(w.root.join(".stoop")).unwrap();
     assert_socket_absence_is_checked(&w, &w.root.join(".stoop/service.sock"));
@@ -3313,6 +3337,7 @@ fn connect_missing_default_ignored_path_is_checked() {
 
 #[test]
 fn connect_missing_user_ignored_path_is_checked() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-user-ignored");
     w.write(".stoopignore", "ignored\n");
     fs::create_dir(w.root.join("ignored")).unwrap();
@@ -3322,6 +3347,7 @@ fn connect_missing_user_ignored_path_is_checked() {
 
 #[test]
 fn connect_missing_outside_path_is_checked() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-outside");
     let outside = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target")
@@ -3334,6 +3360,7 @@ fn connect_missing_outside_path_is_checked() {
 
 #[test]
 fn connect_dangling_link_to_outside_socket_is_refused() {
+    let _tracer = support::pin_tracer();
     use std::os::unix::fs::symlink;
     let w = Ws::new("connect-link");
     let outside = w.root.with_extension("socket-target");
@@ -3355,6 +3382,7 @@ fn connect_dangling_link_to_outside_socket_is_refused() {
 
 #[test]
 fn socket_absence_refuses_a_rebound_checkout_root() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-root-rebound");
     let moved = w.root.with_extension("moved");
     let replacement = w.root.with_extension("replacement");
@@ -3378,6 +3406,7 @@ fn socket_absence_refuses_a_rebound_checkout_root() {
 
 #[test]
 fn connect_live_listener_is_refused() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-live");
     let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
     let script = r#"python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") == 0; s.close()'"#;
@@ -3393,6 +3422,7 @@ fn connect_live_listener_is_refused() {
 
 #[test]
 fn connect_refused_socket_without_listener_is_refused() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-refused");
     drop(std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap());
     let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") == errno.ECONNREFUSED; s.close()'"#;
@@ -3408,6 +3438,7 @@ fn connect_refused_socket_without_listener_is_refused() {
 
 #[test]
 fn connect_nonblocking_live_listener_is_refused() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-nonblocking");
     let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
     let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); s.setblocking(False); assert s.connect_ex("service.sock") in (0, errno.EINPROGRESS); s.close()'"#;
@@ -3420,11 +3451,14 @@ fn connect_nonblocking_live_listener_is_refused() {
 
 #[test]
 fn connect_allow_network_still_records_a_live_connection() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-allow-network");
     let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
     let output = support::stoop()
         .args([
             "run",
+            "--observer",
+            "ptrace",
             "--allow-network",
             "--root",
             ".",
@@ -3455,6 +3489,7 @@ fn connect_allow_network_still_records_a_live_connection() {
 
 #[test]
 fn connect_threads_missing_and_live_are_refused() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-threads");
     let listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
     let root = w.root.clone();
@@ -3495,6 +3530,7 @@ open("missing-done", "w").close()
 
 #[test]
 fn connect_missing_abstract_socket_is_still_refused() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("connect-abstract");
     let script = format!(
         r#"python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("\x00stoop-no-listener-{}") != 0; s.close()'"#,

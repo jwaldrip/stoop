@@ -10,6 +10,7 @@ use std::process::Command;
 
 struct Ws {
     root: PathBuf,
+    tracer: bool,
 }
 
 impl Ws {
@@ -18,7 +19,10 @@ impl Ws {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("in.txt"), "one").unwrap();
-        Ws { root }
+        Ws {
+            root,
+            tracer: support::tracer_pinned(),
+        }
     }
 
     fn write(&self, rel: &str, body: &str) {
@@ -29,7 +33,11 @@ impl Ws {
 
     /// Run `stoop <args>` in the workspace. Returns (exit code, stderr).
     fn stoop(&self, args: &[&str]) -> (i32, String) {
-        let out = support::stoop()
+        let mut command = support::stoop();
+        let (subcommand, args) = args.split_first().expect("stoop needs a subcommand");
+        command.arg(subcommand);
+        support::add_tracer(&mut command, self.tracer);
+        let out = command
             .args(args)
             .current_dir(&self.root)
             .env(
@@ -199,6 +207,7 @@ fn unchanged_inputs_skip_and_a_changed_input_runs() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn compat_openat2_syscall_is_not_recorded_as_native() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("openat2-compat");
     let script = "python3 -c 'import ctypes,mmap; m=mmap.mmap(-1,4096,prot=7); m.write(bytes.fromhex(\"53b8b501000031db31c931d231f6cd805bc3\")); p=ctypes.addressof(ctypes.c_char.from_buffer(m)); ctypes.CFUNCTYPE(ctypes.c_long)(p)()'";
     let (code, output) = w.sh(script);
@@ -221,6 +230,7 @@ fn x32_syscalls_are_denied_without_hiding_file_access() {
 
 #[test]
 fn userfaultfd_syscall_is_denied() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("userfaultfd-denied");
     let script = "python3 -c 'import ctypes,platform; c=ctypes.CDLL(None,use_errno=True); n=282 if platform.machine()==\"aarch64\" else 323; r=c.syscall(n,0); assert r == -1 and ctypes.get_errno() == 38, (r,ctypes.get_errno())'";
     let (code, output) = w.sh(script);
@@ -230,6 +240,7 @@ fn userfaultfd_syscall_is_denied() {
 
 #[test]
 fn userfaultfd_device_open_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("userfaultfd-device");
     let script = "python3 -c 'import os\ntry: fd=os.open(\"/dev/userfaultfd\",os.O_RDWR)\nexcept OSError: pass\nelse: os.close(fd)'";
     let (code, output) = w.sh(script);
@@ -242,6 +253,7 @@ fn userfaultfd_device_open_is_not_recorded() {
 
 #[test]
 fn userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("userfaultfd-ioctl");
     let (code, output) = w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).ioctl(-1,0xaa00,0)'");
     assert_eq!(code, 0, "{output}");
@@ -256,6 +268,7 @@ fn userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor() {
 
 #[test]
 fn clone_untraced_is_never_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("clone-untraced");
     let script = "python3 -c 'import ctypes,os,platform; n=220 if platform.machine()==\"aarch64\" else 56; p=ctypes.CDLL(None,use_errno=True).syscall(n,0x800000|17,0,0,0,0); assert p>=0,ctypes.get_errno(); os._exit(0) if p==0 else os.waitpid(p,0)'";
     let (code, output) = w.sh(script);
@@ -268,6 +281,7 @@ fn clone_untraced_is_never_recorded() {
 
 #[test]
 fn attempts_to_write_process_memory_are_not_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("process-memory-write");
     let (code, output) =
         w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).process_vm_writev(-1,None,0,None,0,0)'");
@@ -280,6 +294,7 @@ fn attempts_to_write_process_memory_are_not_recorded() {
 
 #[test]
 fn opening_a_proc_memory_file_for_writing_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("proc-memory-write");
     let (code, output) =
         w.sh("python3 -c 'import os; fd=os.open(\"/proc/self/mem\",os.O_WRONLY); os.close(fd)'");
@@ -371,6 +386,7 @@ fn openat2_can_create_a_missing_final_component() {
 
 #[test]
 fn openat2_nonexclusive_creation_is_refused() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("openat2-nonexclusive-create");
     let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_WRONLY|os.O_CREAT,0o644,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"new.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
     let (code, output) = w.sh(script);
@@ -383,6 +399,7 @@ fn openat2_nonexclusive_creation_is_refused() {
 
 #[test]
 fn openat2_refuses_a_shared_path_mapping() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("openat2-shared-path");
     let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); m[:7]=b\"in.txt\\0\"; p=(ctypes.c_char*7).from_buffer(m); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,ctypes.c_void_p(ctypes.addressof(p)),ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
     let (code, output) = w.sh(script);
@@ -395,6 +412,7 @@ fn openat2_refuses_a_shared_path_mapping() {
 
 #[test]
 fn openat2_refuses_shared_filesystem_or_descriptor_tables() {
+    let _tracer = support::pin_tracer();
     for (name, flags) in [("fs", 0x200), ("files", 0x400)] {
         let w = Ws::new(&format!("openat2-shared-{name}"));
         w.write(
@@ -430,6 +448,7 @@ os.waitpid(child, 0)
 
 #[test]
 fn openat2_refuses_shared_filesystem_after_child_exec() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("openat2-shared-fs-exec");
     w.write(
         "probe.py",
@@ -493,6 +512,7 @@ fn openat2_tar_flags_and_supported_resolution_flags_record() {
 
 #[test]
 fn openat2_unsupported_resolution_and_unsafe_routes_are_refused() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("openat2-refused-routes");
     w.write("sub/in.txt", "one");
     std::os::unix::fs::symlink("sub", w.root.join("alias")).unwrap();
@@ -520,6 +540,7 @@ fn openat2_unsupported_resolution_and_unsafe_routes_are_refused() {
 
 #[test]
 fn openat2_concurrent_link_swaps_never_record_an_exdev() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("openat2-race");
     w.write("sub/in.txt", "one");
     w.write("other/in.txt", "one");
@@ -589,6 +610,7 @@ fn tar_extract_records_and_invalidates_an_archive_change() {
 
 #[test]
 fn openat2_with_shared_argument_mapping_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("openat2-shared-mapping");
     let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); h=(ctypes.c_ulonglong*3).from_buffer(m); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
     let (code, output) = w.sh(script);
@@ -601,6 +623,7 @@ fn openat2_with_shared_argument_mapping_is_not_recorded() {
 
 #[test]
 fn openat2_with_a_live_shared_address_space_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("openat2-shared");
     w.write(
         "shared.py",
@@ -630,6 +653,7 @@ t.join()
 
 #[test]
 fn traced_unix_listener_and_client_are_not_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("owned-unix-socket");
     w.write(
         "owned.py",
@@ -748,6 +772,7 @@ os.unlink("empty.sock")
 
 #[test]
 fn a_shared_descriptor_table_cannot_authorize_a_unix_peer() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("shared-unix-fds");
     w.write(
         "shared-socket.py",
@@ -779,6 +804,7 @@ os.unlink("owned.sock")
 
 #[test]
 fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     use std::os::unix::net::UnixListener;
 
     let w = Ws::new("foreign-unix-socket");
@@ -813,6 +839,7 @@ fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
 
 #[test]
 fn a_datagram_socketpair_reconnected_to_an_outside_peer_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     use std::os::unix::net::UnixDatagram;
 
     let w = Ws::new("foreign-unix-datagram");
@@ -842,6 +869,7 @@ fn a_datagram_socketpair_reconnected_to_an_outside_peer_is_not_recorded() {
 
 #[test]
 fn an_outside_client_accepted_by_the_trace_is_not_recorded() {
+    let _tracer = support::pin_tracer();
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
@@ -2322,6 +2350,7 @@ fn a_probe_that_changes_during_the_run_blocks_recording() {
 
 #[test]
 fn using_the_network_is_never_recorded() {
+    let _tracer = support::pin_tracer();
     let w = Ws::new("net");
     let script = "cat in.txt > /dev/null; bash -c 'exec 3<>/dev/tcp/127.0.0.1/9' 2>/dev/null; true";
     let (_, e) = w.sh(script);

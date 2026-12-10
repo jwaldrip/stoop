@@ -41,6 +41,46 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 
 pub fn stoop() -> Command {
     let mut result = command(env!("CARGO_BIN_EXE_stoop"));
+    for name in [
+        "GITHUB_OUTPUT",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_STATE",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        result.env_remove(name);
+    }
     result.env("STOOP_REPORT", "off");
     result
+}
+
+thread_local! {
+    static TRACER_PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub struct TracerPin(bool);
+
+pub fn pin_tracer() -> TracerPin {
+    TracerPin(TRACER_PINNED.with(|pinned| pinned.replace(true)))
+}
+
+impl Drop for TracerPin {
+    fn drop(&mut self) {
+        TRACER_PINNED.with(|pinned| pinned.set(self.0));
+    }
+}
+
+pub fn tracer_pinned() -> bool {
+    TRACER_PINNED.with(std::cell::Cell::get)
+}
+
+pub fn add_tracer(command: &mut Command, pinned: bool) {
+    if pinned {
+        #[cfg(target_os = "linux")]
+        command.args(["--observer", "ptrace"]);
+        #[cfg(target_os = "macos")]
+        command.args(["--observer", "dtrace"]);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = command;
+    }
 }

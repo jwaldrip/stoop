@@ -59,6 +59,7 @@ if [ -n "$value" ]; then printf 'VALUE=%s\n' "$value"; else printf 'VALUE=<unset
 #[cfg(unix)]
 #[test]
 fn enabling_runtime_hooks_requires_a_hooked_proof() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let argv = [shell.to_str().unwrap(), "driver.sh"];
     for (name, options) in [
@@ -167,6 +168,7 @@ fn explain_matches_a_run_when_the_shim_home_is_unusable() {
 #[cfg(unix)]
 #[test]
 fn fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let emitter = emitter();
     let argv = [
@@ -420,6 +422,7 @@ print("RECEIVED_DESCRIPTOR")
 #[cfg(target_os = "linux")]
 #[test]
 fn received_descriptor_keeps_leased_runtime_hooks() {
+    let _tracer = support::pin_tracer();
     let Some(python) = require("fake", "python3") else {
         return;
     };
@@ -439,6 +442,7 @@ fn received_descriptor_keeps_leased_runtime_hooks() {
 #[cfg(target_os = "linux")]
 #[test]
 fn received_descriptor_with_tmpfs_hook_home_names_tmpfs() {
+    let _tracer = support::pin_tracer();
     let Some(python) = require("fake", "python3") else {
         return;
     };
@@ -461,6 +465,7 @@ fn received_descriptor_with_tmpfs_hook_home_names_tmpfs() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tmpfs_hook_home_without_descriptor_reception_still_records() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let Some(fixture) = ShimFixture::with_home_on_tmpfs("tmpfs-plain") else {
         return;
@@ -477,6 +482,7 @@ fn tmpfs_hook_home_without_descriptor_reception_still_records() {
 #[cfg(target_os = "linux")]
 #[test]
 fn in_flight_writable_hook_descriptor_refuses_recording() {
+    let _tracer = support::pin_tracer();
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
@@ -568,6 +574,7 @@ print("RESTORED_HOOK_BYTES")
 #[cfg(target_os = "linux")]
 #[test]
 fn nested_seccomp_filters_refuse_hook_recording() {
+    let _tracer = support::pin_tracer();
     let Some(python) = require("fake", "python3") else {
         return;
     };
@@ -603,6 +610,7 @@ fn nested_seccomp_filters_refuse_hook_recording() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_complete_prefix_truncation_refuses_recording() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("complete-prefix-truncation");
     fixture.write(
@@ -662,6 +670,7 @@ echo "STREAM_PID=$$"
 #[cfg(unix)]
 #[test]
 fn fake_hello_only_synchronous_stream_records_and_skips() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("hello-only-stream");
     fixture.write(
@@ -695,6 +704,7 @@ echo HELLO_ONLY_EXECUTED
 ))]
 #[test]
 fn forced_fake_recordings_keep_their_identity_and_refuse_scratch_destruction() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("stable-scratch-proof");
     fixture.write(
@@ -768,6 +778,7 @@ echo completed
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_scratch_destructive_operations_refuse_recording() {
+    let _tracer = support::pin_tracer();
     let Some(python) = require("fake", "python3") else {
         return;
     };
@@ -927,6 +938,7 @@ echo truncated-alias
 #[cfg(unix)]
 #[test]
 fn fake_reads_inside_the_launch_run_folder_are_ignored() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("ignored-run-folder");
     fixture.write(
@@ -1008,6 +1020,7 @@ printf '\n'
 #[cfg(unix)]
 #[test]
 fn ordinary_file_linked_from_run_folder_remains_an_input() {
+    let _tracer = support::pin_tracer();
     use std::os::unix::fs::symlink;
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("run-link-referent");
@@ -1081,6 +1094,7 @@ cat "$file"
 #[cfg(unix)]
 #[test]
 fn fake_install_tampering_refuses_recording() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("install-tamper");
     fixture.write(
@@ -1165,6 +1179,7 @@ printf '\n'
 #[cfg(unix)]
 #[test]
 fn fake_ignore_env_overrides_observed_and_force_overrides_ignore() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let emitter = emitter();
     let argv = [
@@ -1220,6 +1235,7 @@ fn fake_ignore_env_overrides_observed_and_force_overrides_ignore() {
 #[cfg(unix)]
 #[test]
 fn ignored_hook_name_must_be_bound_when_it_becomes_included() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let emitter = emitter();
     let fixture = ShimFixture::new("ignored-then-included");
@@ -1247,6 +1263,7 @@ fn ignored_hook_name_must_be_bound_when_it_becomes_included() {
 #[cfg(unix)]
 #[test]
 fn enumeration_respects_ignored_and_included_names() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let emitter = emitter();
     let fixture = ShimFixture::new("enumeration-ignore");
@@ -1286,6 +1303,7 @@ fn enumeration_respects_ignored_and_included_names() {
 #[cfg(target_os = "linux")]
 #[test]
 fn hook_enumeration_blocks_older_unhooked_proofs_and_binds_runner_names() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let emitter = emitter();
     let fixture = ShimFixture::new("enumeration-floor");
@@ -1351,6 +1369,7 @@ fn hook_enumeration_blocks_older_unhooked_proofs_and_binds_runner_names() {
 #[cfg(unix)]
 #[test]
 fn explicitly_mentioned_stoop_shim_controls_count() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("explicit-shim-control");
     fixture.write(
@@ -1473,6 +1492,7 @@ fn fake_prune_command_removes_an_unused_install() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_anonymous_temporary_files_keep_a_hooked_recording() {
+    let _tracer = support::pin_tracer();
     let Some(python) = require("fake", "python3") else {
         return;
     };
@@ -1572,6 +1592,7 @@ def test_stdout_is_captured_in_an_anonymous_file():
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_failed_tmpfile_opens_keep_a_hooked_recording() {
+    let _tracer = support::pin_tracer();
     let Some(python) = require("fake", "python3") else {
         return;
     };
@@ -1608,6 +1629,7 @@ for name, path, flags, expected in (
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_anonymous_file_linked_into_the_hook_install_refuses_recording() {
+    let _tracer = support::pin_tracer();
     use std::io::{self, Read, Write};
     use std::net::Shutdown;
     use std::os::fd::AsRawFd;
@@ -1775,6 +1797,7 @@ print("EXERCISED=" + variant)
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_anonymous_file_linked_to_an_unresolvable_destination_refuses_recording() {
+    let _tracer = support::pin_tracer();
     use std::ffi::CString;
     use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -2265,6 +2288,7 @@ fn macos_refuses_scratch_case(case: &str) {
 #[cfg(unix)]
 #[test]
 fn fake_lost_beacon_refuses_recording() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("fake-lost-beacon");
     fixture.write(
@@ -2522,6 +2546,7 @@ fn macos_linkat_following_stream_is_not_recorded() {
 #[cfg(unix)]
 #[test]
 fn fake_missing_controls_beacon_refuses_recording() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("fake-missing-controls-beacon");
     fixture.write(
@@ -2548,6 +2573,7 @@ fn fake_missing_controls_beacon_refuses_recording() {
 #[cfg(unix)]
 #[test]
 fn fake_start_beacon_precedes_unwritable_events_refusal() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("fake-unwritable-events-beacon");
     fixture.write(
@@ -2612,6 +2638,7 @@ fn fake_record_after_bye_refuses_recording() {
 #[cfg(unix)]
 #[test]
 fn fake_selected_without_runtime_records_and_skips() {
+    let _tracer = support::pin_tracer();
     let Some(shell) = shell() else { return };
     let fixture = ShimFixture::new("fake-no-runtime");
     let argv = [shell.to_str().unwrap(), "-c", "echo NO_RUNTIME_EXECUTED"];
