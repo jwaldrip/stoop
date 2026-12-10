@@ -6986,6 +6986,7 @@ mod overlay_view_tests {
                     ],
                     literal: true,
                     no_metrics: true,
+                    no_learn_volatile: true,
                     ..Opts::default()
                 },
                 false,
@@ -7013,6 +7014,8 @@ mod overlay_view_tests {
         assert!(output.status.success(), "{stderr}");
         assert!(stderr.contains("stoop: not traced (overlay could not start: runtime hook home must be an absolute UTF-8 path); running without a proof"), "{stderr}");
         assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "x");
+        // Metrics and volatile learning are off, leaving only proof or overlay work to create the store.
+        // The default CLI path is covered by roles_e2e::unavailable_overlay_without_a_prior_proof_stores_no_proof.
         assert!(!root.join("store").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -9737,6 +9740,7 @@ mod lookup_seen_tests {
         proof.allow_network = Some(false);
         proof.ignore = Some(Ignore::new(&[], Some(&dir.join(".stoopignore")), &[]).patterns());
         let store = Store::new(dir.join("store"));
+        proof.view = Some(overlay_view(&dir, store.path()).unwrap().hash);
         store.save("changed", proof.clone()).unwrap();
         std::fs::write(&path, b"after!").unwrap();
         let rel = String::new();
@@ -9919,7 +9923,7 @@ mod lookup_seen_tests {
             removed: vec![],
             ignore: Some(Ignore::new(&[], Some(&dir.join(".stoopignore")), &[]).patterns()),
             allow_network: Some(false),
-            view: None,
+            view: Some(overlay_view(&dir, store.path()).unwrap().hash),
             priors: None,
             unplannable: vec![],
             probes: BTreeMap::new(),
