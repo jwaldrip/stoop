@@ -781,6 +781,7 @@ fn concurrent_older_push_cannot_erase_newer_failure() {
         panic!("old push did not reach the barrier");
     }
     fs::write(newer.root.join("fail-flag"), "x").unwrap();
+    git(&newer.root, &["add", "--", "fail-flag"]);
     let failure = newer
         .command("test ! -e fail-flag\n", "1")
         .env("GITHUB_RUN_ID", "200")

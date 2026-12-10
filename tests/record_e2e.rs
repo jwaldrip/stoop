@@ -1176,10 +1176,10 @@ fn seeded_run(
     (p, oid)
 }
 
-/// Writes that Git never reads for attributes or configuration keep every blob id: ordinary
-/// outside files, a tool cache, a sibling directory, and the object and log areas of the repository.
+/// Writes to unrelated paths do not block recording. The overlay conservatively drops blob ids
+/// for any write under `.git`; the tracer retains them when Git does not read the written paths.
 #[test]
-fn writes_git_does_not_read_keep_every_blob_id() {
+fn writes_git_does_not_read_are_recorded() {
     let (w, oid) = committed_input("oid-unwatched-writes");
     seed(&w, &[("H:", None), ("X:git", None)]);
     let outside = std::env::temp_dir().join(format!("stoop-oid-outside-{}", std::process::id()));
