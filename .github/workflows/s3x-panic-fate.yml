@@ -1,0 +1,55 @@
+name: S3X panic fate probe
+
+on:
+  push:
+    branches: [probe/s3x-panic-fate]
+
+permissions:
+  contents: read
+
+jobs:
+  fate:
+    name: Fate ${{ matrix.tier }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: nfs-sudo
+            runner: ubuntu-24.04
+          - tier: fuse-sudo
+            runner: ubuntu-24.04
+          - tier: fuse-userns
+            runner: ubuntu-24.04
+          - tier: macos-nfs
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
+      - name: Allow the unprivileged user namespace tier
+        if: matrix.tier == 'fuse-userns'
+        run: sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install timeout on macOS
+        if: runner.os == 'macOS'
+        run: brew list coreutils >/dev/null 2>&1 || brew install coreutils
+      - name: Build the fault-injection binary
+        # stoop: unwrapped -- this binary is the observer under measurement
+        run: cargo build --locked --bin stoop --features fault-injection
+      - name: Measure panic and kill behavior
+        # stoop: unwrapped -- the commands exercise observer death and mount cleanup
+        env:
+          FATE_TIER: ${{ matrix.tier }}
+        run: python3 scripts/s3x-panic-fate.py "$PWD/target/debug/stoop" "$FATE_TIER"
+      - name: Upload per-run evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fate-${{ matrix.tier }}
+          path: ${{ runner.temp }}/fate-${{ matrix.tier }}
+          if-no-files-found: warn
+          retention-days: 3
