@@ -20,3 +20,50 @@ mod tests;
 
 #[allow(unused_imports)]
 pub use server::NfsServer;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn monotonic_nanos() -> std::io::Result<u64> {
+    let mut value = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, value.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let value = unsafe { value.assume_init() };
+    Ok((value.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(value.tv_nsec as u64))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(crate) struct LateWrites {
+    latest: std::sync::atomic::AtomicU64,
+    samples: std::sync::Mutex<Vec<u64>>,
+}
+
+#[cfg(target_os = "macos")]
+impl LateWrites {
+    fn changed(&self) {
+        let now = monotonic_nanos().unwrap_or(u64::MAX);
+        self.latest
+            .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            self.samples
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(now);
+        }
+    }
+
+    pub(crate) fn latest(&self) -> u64 {
+        self.latest.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(crate) fn count_after(&self, ended: u64) -> usize {
+        self.samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|&&when| when > ended)
+            .count()
+    }
+}

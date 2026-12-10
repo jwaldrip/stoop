@@ -67,6 +67,8 @@ impl Table {
 pub(super) struct VirtualHost {
     inner: Arc<dyn Host>,
     table: Mutex<Table>,
+    #[cfg(target_os = "macos")]
+    late: Option<Arc<super::LateWrites>>,
 }
 
 impl VirtualHost {
@@ -74,7 +76,27 @@ impl VirtualHost {
         Self {
             inner,
             table: Mutex::new(Table::default()),
+            #[cfg(target_os = "macos")]
+            late: None,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn counting(inner: Arc<dyn Host>, late: Arc<super::LateWrites>) -> Self {
+        let mut host = Self::new(inner);
+        host.late = Some(late);
+        host
+    }
+
+    fn changing<T>(&self, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let result = change();
+        #[cfg(target_os = "macos")]
+        if result.is_ok() {
+            if let Some(late) = &self.late {
+                late.changed();
+            }
+        }
+        result
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
@@ -194,7 +216,17 @@ impl Host for VirtualHost {
     }
     fn setattr(&self, n: Node, set: &SetAttr) -> io::Result<Attr> {
         if let Object::Host(real) = self.object(n)? {
-            return self.inner.setattr(real, set);
+            let changes = set.mode.is_some()
+                || set.uid.is_some()
+                || set.gid.is_some()
+                || set.size.is_some()
+                || set.atime.is_some()
+                || set.mtime.is_some();
+            return if changes {
+                self.changing(|| self.inner.setattr(real, set))
+            } else {
+                self.inner.setattr(real, set)
+            };
         }
         let mut table = self.lock();
         match table.objects.get_mut(&n) {
@@ -250,7 +282,7 @@ impl Host for VirtualHost {
     }
     fn write(&self, n: Node, off: u64, data: &[u8]) -> io::Result<Attr> {
         if let Object::Host(real) = self.object(n)? {
-            return self.inner.write(real, off, data);
+            return self.changing(|| self.inner.write(real, off, data));
         }
         let offset = usize::try_from(off).map_err(|_| io::Error::from_raw_os_error(libc::EFBIG))?;
         let end = offset
@@ -285,7 +317,7 @@ impl Host for VirtualHost {
     ) -> io::Result<(Node, Attr)> {
         if !Self::is_virtual(name) {
             let real = self.host_node(dir)?;
-            let (node, a) = self.inner.create(real, name, kind, exclusive)?;
+            let (node, a) = self.changing(|| self.inner.create(real, name, kind, exclusive))?;
             let mut table = self.lock();
             let export = table.export(dir)?;
             let node = table.host(export, node);
@@ -324,7 +356,7 @@ impl Host for VirtualHost {
     }
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
         if !Self::is_virtual(name) {
-            return self.inner.remove(self.host_node(dir)?, name, rmdir);
+            return self.changing(|| self.inner.remove(self.host_node(dir)?, name, rmdir));
         }
         if rmdir {
             return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -345,7 +377,7 @@ impl Host for VirtualHost {
                 let source = self.host_node(fd)?;
                 let destination = self.host_node(td)?;
                 let moved = self.inner.lookup(source, from).ok();
-                self.inner.rename(source, from, destination, to)?;
+                self.changing(|| self.inner.rename(source, from, destination, to))?;
                 if let Some((real, attr)) = moved {
                     if attr.kind == Kind::Dir {
                         let mut table = self.lock();
@@ -374,7 +406,7 @@ impl Host for VirtualHost {
         }
         match self.object(n)? {
             Object::Host(real) if !Self::is_virtual(name) => {
-                self.inner.link(real, self.host_node(dir)?, name)
+                self.changing(|| self.inner.link(real, self.host_node(dir)?, name))
             }
             Object::Sidecar { mut attr, .. } if Self::is_virtual(name) => {
                 self.host_node(dir)?;
