@@ -661,6 +661,83 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             match try_unmount_clean(root, &socket, &control) {
                 Ok(()) => continue,
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+                    let started = Instant::now();
+                    let wall = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    eprintln!(
+                        "stoop: probe busy root={} unix_ms={}",
+                        root.display(),
+                        wall.as_millis()
+                    );
+                    let diagnostic_root = root.clone();
+                    let diagnostics = std::thread::spawn(move || {
+                        let script = r#"
+root=$1
+echo 'probe mount begin'
+/sbin/mount | /usr/bin/grep -F -- "$root" || true
+echo 'probe mount end'
+echo 'probe sudo lsof mount begin'
+/usr/bin/perl -e 'alarm shift; exec @ARGV' 8 /usr/bin/sudo -n /usr/sbin/lsof -n -P +f -- "$root"
+echo "probe sudo lsof mount exit=$?"
+echo 'probe sudo lsof all begin'
+/usr/bin/perl -e 'alarm shift; exec @ARGV' 8 /usr/bin/sudo -n /usr/sbin/lsof -n -P | /usr/bin/grep -F -- "$root"
+echo "probe sudo lsof all grep exit=$?"
+echo 'probe process table begin'
+/bin/ps -axo pid,ppid,user,etime,comm | /usr/bin/grep -Ei '(^[[:space:]]*PID|mds|mdworker|fseventsd|Finder|nfsd|stoop|lsof)' || true
+echo 'probe process table end'
+"#;
+                        match Command::new("/bin/sh")
+                            .args(["-c", script, "probe"])
+                            .arg(&diagnostic_root)
+                            .current_dir("/")
+                            .output()
+                        {
+                            Ok(output) => {
+                                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                    eprintln!("stoop: {line}");
+                                }
+                                for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                    eprintln!("stoop: probe diagnostic stderr: {line}");
+                                }
+                                eprintln!("stoop: probe diagnostic exit {}", output.status);
+                            }
+                            Err(error) => eprintln!("stoop: probe diagnostic spawn: {error}"),
+                        }
+                    });
+                    let mut attempts = 0;
+                    let probe_unmounted = loop {
+                        let elapsed = started.elapsed();
+                        if elapsed >= Duration::from_secs(10) {
+                            eprintln!(
+                                "stoop: probe retry never succeeded elapsed_ms={} attempts={attempts}",
+                                elapsed.as_millis()
+                            );
+                            break false;
+                        }
+                        std::thread::sleep(
+                            Duration::from_millis(50).min(Duration::from_secs(10) - elapsed),
+                        );
+                        attempts += 1;
+                        match try_unmount_clean(root, &socket, &control) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "stoop: probe retry succeeded elapsed_ms={} attempts={attempts}",
+                                    started.elapsed().as_millis()
+                                );
+                                break true;
+                            }
+                            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {}
+                            Err(error) => {
+                                eprintln!(
+                                    "stoop: probe retry error elapsed_ms={} attempts={attempts} error={error}",
+                                    started.elapsed().as_millis()
+                                );
+                                break false;
+                            }
+                        }
+                    };
+                    let _ = diagnostics.join();
                     if debug {
                         match Command::new("/usr/sbin/lsof")
                             .args(["-n", "-P"])
@@ -683,6 +760,9 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                     failure.get_or_insert_with(|| {
                         format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY)
                     });
+                    if probe_unmounted {
+                        continue;
+                    }
                 }
                 Err(error) => {
                     failure.get_or_insert_with(|| {

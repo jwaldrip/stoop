@@ -1,0 +1,189 @@
+name: S3 macOS busy probe
+
+on:
+  push:
+    branches: [probe/s3-macos-busy]
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    name: ${{ matrix.runner }} / ${{ matrix.variant.name }} / ${{ matrix.shard }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-latest]
+        variant:
+          - {name: baseline, files: 200, sleep: 15, spotlight: unchanged}
+          - {name: sleep-0, files: 200, sleep: 0, spotlight: unchanged}
+          - {name: sleep-2, files: 200, sleep: 2, spotlight: unchanged}
+          - {name: files-0, files: 0, sleep: 15, spotlight: unchanged}
+          - {name: files-20, files: 20, sleep: 15, spotlight: unchanged}
+          - {name: spotlight-off, files: 200, sleep: 15, spotlight: off}
+          - {name: spotlight-on, files: 200, sleep: 15, spotlight: on}
+        shard: [1, 2, 3, 4]
+        exclude:
+          - {variant: {name: sleep-0}, shard: 3}
+          - {variant: {name: sleep-0}, shard: 4}
+          - {variant: {name: sleep-2}, shard: 3}
+          - {variant: {name: sleep-2}, shard: 4}
+          - {variant: {name: files-0}, shard: 3}
+          - {variant: {name: files-0}, shard: 4}
+          - {variant: {name: files-20}, shard: 3}
+          - {variant: {name: files-20}, shard: 4}
+          - {variant: {name: spotlight-off}, shard: 3}
+          - {variant: {name: spotlight-off}, shard: 4}
+          - {variant: {name: spotlight-on}, shard: 3}
+          - {variant: {name: spotlight-on}, shard: 4}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build probe
+        run: cargo build --locked --features fault-injection --bin stoop
+      - name: Install timeout
+        run: command -v gtimeout >/dev/null 2>&1 || brew install coreutils
+      - name: Run samples and holder controls
+        shell: bash {0}
+        env:
+          PLATFORM: ${{ matrix.runner }}
+          VARIANT: ${{ matrix.variant.name }}
+          FILES: ${{ matrix.variant.files }}
+          PAUSE: ${{ matrix.variant.sleep }}
+          SPOTLIGHT: ${{ matrix.variant.spotlight }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -u
+          BIN="$GITHUB_WORKSPACE/target/debug/stoop"
+          TIMEOUT="$(command -v gtimeout)"
+          PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          export PATH
+          T="$(mktemp -d "$RUNNER_TEMP/s3-macos-busy.XXXXXX")"
+          trap 'rm -rf -- "$T"' EXIT
+          echo "PROBE_CONFIG runner=$PLATFORM variant=$VARIANT shard=$SHARD files=$FILES sleep=$PAUSE spotlight=$SPOTLIGHT samples=10"
+          echo 'PROBE_SPOTLIGHT before root'
+          mdutil -s / 2>&1 || true
+          echo 'PROBE_SPOTLIGHT before temp-volume'
+          mdutil -s "$RUNNER_TEMP" 2>&1 || true
+          case "$SPOTLIGHT" in
+            off) sudo -n mdutil -a -i off; change_rc=$? ;;
+            on) sudo -n mdutil -i on "$RUNNER_TEMP"; change_rc=$? ;;
+            *) change_rc=0 ;;
+          esac
+          echo "PROBE_SPOTLIGHT change_rc=$change_rc"
+          echo 'PROBE_SPOTLIGHT after root'
+          mdutil -s / 2>&1 || true
+          echo 'PROBE_SPOTLIGHT after temp-volume'
+          mdutil -s "$RUNNER_TEMP" 2>&1 || true
+          if [ "$change_rc" -ne 0 ]; then
+            echo 'PROBE_INVALID requested Spotlight setting failed'
+            exit 1
+          fi
+          run_stoop() {
+            local err="$1" script="$2"
+            (cd "$D" && "$TIMEOUT" -k 5 120 env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 \
+              STOOP_OVERLAY_TIERS=macos /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
+              "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$err"
+          }
+          controls_failed=0
+          if [ "$VARIANT" = baseline ] && [ "$SHARD" = 1 ]; then
+            D="$T/descendant"
+            W="$D/work"
+            S="$D/store"
+            mkdir -p "$W" "$S"
+            script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
+            run_stoop "$D/first.err" "$script"
+            rc=$?
+            if [ "$rc" -ne 0 ] || ! grep -Fq 'stoop: not recorded: a process started by the command is still running' "$D/first.err"; then
+              echo "PROBE_CONTROL descendant=FAIL rc=$rc"
+              controls_failed=1
+              cat "$D/first.err"
+            else
+              echo 'PROBE_CONTROL descendant=PASS'
+            fi
+            run_stoop "$D/second.err" "$script"
+            if grep -q '^stoop: skip ' "$D/second.err"; then
+              echo 'PROBE_CONTROL descendant-reuse=FAIL'
+              controls_failed=1
+              cat "$D/second.err"
+            else
+              echo 'PROBE_CONTROL descendant-reuse=PASS'
+            fi
+            for hold_seconds in 30 3; do
+              D="$T/detached-$hold_seconds"
+              W="$D/work"
+              S="$D/store"
+              mkdir -p "$W" "$S"
+              printf 'input\n' > "$W/config"
+              cat > "$D/hold.pl" <<'PERL'
+          use strict;
+          use warnings;
+          use POSIX qw(setsid);
+          setsid() >= 0 or die "setsid: $!";
+          open(my $held, '<', $ARGV[0]) or die "open: $!";
+          chdir('/') or die "chdir: $!";
+          open(my $ready, '>', $ARGV[1]) or die "ready: $!";
+          print $ready "$$\n";
+          close($ready);
+          sleep $ARGV[2];
+          PERL
+              script="perl '$D/hold.pl' '$W/config' '$D/ready' '$hold_seconds' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .1; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result"
+              run_stoop "$D/run.err" "$script"
+              rc=$?
+              if [ -s "$D/ready" ]; then kill "$(cat "$D/ready")" 2>/dev/null || true; fi
+              if [ "$rc" -eq 0 ] && [ "$(cat "$W/result" 2>/dev/null)" = first ] && grep -Fq 'stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err"; then
+                echo "PROBE_CONTROL detached-$hold_seconds=PASS"
+              else
+                echo "PROBE_CONTROL detached-$hold_seconds=FAIL rc=$rc"
+                controls_failed=1
+              fi
+              echo "PROBE_CONTROL_EVIDENCE detached-$hold_seconds begin"
+              cat "$D/run.err"
+              echo "PROBE_CONTROL_EVIDENCE detached-$hold_seconds end"
+            done
+          fi
+          recorded=0
+          skipped=0
+          busy=0
+          other=0
+          script="i=0; while [ \$i -lt $FILES ]; do printf x > f\$i; i=\$((i+1)); done; sleep $PAUSE; printf done > result"
+          for i in $(seq 1 10); do
+            D="$T/sample-$i"
+            W="$D/work"
+            S="$D/store"
+            mkdir -p "$W" "$S"
+            run_stoop "$D/first.err" "$script"
+            rc=$?
+            if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != done ]; then
+              state=other
+              other=$((other + 1))
+            elif grep -q '^stoop: recorded ' "$D/first.err"; then
+              recorded=$((recorded + 1))
+              run_stoop "$D/second.err" "$script"
+              second_rc=$?
+              if [ "$second_rc" -eq 0 ] && grep -q '^stoop: skip ' "$D/second.err"; then
+                state=recorded-and-skipped
+                skipped=$((skipped + 1))
+              else
+                state=reuse-failed
+                other=$((other + 1))
+                cat "$D/second.err"
+              fi
+            elif grep -Fq 'stoop: not recorded: the checkout is still in use after the command ended' "$D/first.err"; then
+              state=busy
+              busy=$((busy + 1))
+            else
+              state=other
+              other=$((other + 1))
+            fi
+            echo "PROBE_SAMPLE runner=$PLATFORM variant=$VARIANT shard=$SHARD sample=$i state=$state rc=$rc"
+            if [ "$state" != recorded-and-skipped ]; then
+              echo "PROBE_EVIDENCE sample=$i begin"
+              cat "$D/first.err"
+              echo "PROBE_EVIDENCE sample=$i end"
+            fi
+          done
+          echo "PROBE_SUMMARY runner=$PLATFORM variant=$VARIANT shard=$SHARD recorded=$recorded skipped=$skipped busy=$busy other=$other controls_failed=$controls_failed samples=10"
+          [ "$recorded" -eq 10 ] && [ "$skipped" -eq 10 ] && [ "$busy" -eq 0 ] && [ "$other" -eq 0 ] && [ "$controls_failed" -eq 0 ]
