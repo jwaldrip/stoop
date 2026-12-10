@@ -1,0 +1,46 @@
+name: Long TMPDIR macOS proof
+on:
+  push:
+    branches: [probe/s3-socket-macos]
+permissions:
+  contents: read
+jobs:
+  long-tmpdir:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify source revision
+        run: test "$(git rev-parse HEAD^)" = 0cd3fdefb485e84493221772fe3eac4821d4d154
+      - name: Build stoop
+        run: cargo build --locked --bin stoop
+      - name: Record and reuse a proof with a long TMPDIR
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$(mktemp -d /tmp/stoop-socket-macos.XXXXXXXX)"
+          scratch="$(cd "$scratch" && pwd -P)"
+          trap 'rm -rf "$scratch"' EXIT
+          root="$scratch/work"
+          store="$scratch/store"
+          tmp="$scratch/$(printf '%080d' 0)"
+          mkdir -p "$root" "$store" "$tmp"
+          export TMPDIR="$tmp" STOOP_SHIMS=off
+          test "${#TMPDIR}" -ge 110
+          printf 'input-one\n' > "$root/in"
+          printf 'all:\n\tcat in > out\n' > "$root/Makefile"
+          bin="$GITHUB_WORKSPACE/target/debug/stoop"
+          for run in record skip; do
+            if ! (cd "$root" && STOOP_STORE="$store" exec "$bin" run --root "$root" --observer overlay --key ordinary -- /usr/bin/make) > "$scratch/$run.log" 2>&1; then
+              cat "$scratch/$run.log"
+              exit 1
+            fi
+            cat "$scratch/$run.log"
+          done
+          grep -q '^stoop: recorded ' "$scratch/record.log"
+          grep -q '^stoop: skip ordinary' "$scratch/skip.log"
+          test "$(cat "$root/out")" = input-one
+          echo "PASS long TMPDIR record and skip; TMPDIR bytes=${#TMPDIR}"
