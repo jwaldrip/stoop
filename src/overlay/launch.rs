@@ -13,6 +13,31 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::Running;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn unix_socket_path_limit() -> usize {
+    // SAFETY: zero is a valid initial representation of sockaddr_un.
+    let address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    address.sun_path.len() - 1
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn socket_directory(
+    temp: Option<&std::path::Path>,
+    name: &str,
+    socket: &str,
+    limit: usize,
+) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = temp
+        .unwrap_or_else(|| std::path::Path::new("/tmp"))
+        .join(name);
+    if directory.as_os_str().as_bytes().len() + 1 + socket.len() <= limit {
+        directory
+    } else {
+        std::path::Path::new("/tmp").join(name)
+    }
+}
 
 /// One mounted export. The index is the export number passed to `Host::root`.
 #[derive(Clone, Debug)]
@@ -253,7 +278,88 @@ pub(crate) fn startup_descriptors() -> io::Result<&'static StartupDescriptors> {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::inherited_descriptors;
+    use super::socket_directory;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+
+    const SOCKETS: [(&str, &str); 2] = [
+        ("stoop-linux-0123456789abcdef0123456789abcdef", "control"),
+        ("stoop-0123456789abcdef01234567", "nfs"),
+    ];
+
+    fn temp_for_length(length: usize, name: &str, socket: &str) -> PathBuf {
+        let suffix = format!("/{name}/{socket}");
+        PathBuf::from(format!("/{}", "x".repeat(length - suffix.len() - 1)))
+    }
+
+    #[test]
+    fn socket_directory_keeps_fitting_tmpdir() {
+        for limit in 80..=128 {
+            for (name, socket) in SOCKETS {
+                let temp = temp_for_length(limit - 1, name, socket);
+                let expected = temp.join(name);
+                assert_eq!(
+                    expected.join(socket).as_os_str().as_bytes().len(),
+                    limit - 1
+                );
+                assert_eq!(socket_directory(Some(&temp), name, socket, limit), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn socket_directory_keeps_tmpdir_at_limit() {
+        for limit in 80..=128 {
+            for (name, socket) in SOCKETS {
+                let temp = temp_for_length(limit, name, socket);
+                let expected = temp.join(name);
+                assert_eq!(expected.join(socket).as_os_str().as_bytes().len(), limit);
+                assert_eq!(socket_directory(Some(&temp), name, socket, limit), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn socket_directory_falls_back_one_byte_over_limit() {
+        for limit in 80..=128 {
+            for (name, socket) in SOCKETS {
+                let temp = temp_for_length(limit + 1, name, socket);
+                assert_eq!(
+                    temp.join(name).join(socket).as_os_str().as_bytes().len(),
+                    limit + 1
+                );
+                assert_eq!(
+                    socket_directory(Some(&temp), name, socket, limit),
+                    Path::new("/tmp").join(name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn socket_directory_defaults_to_tmp_when_unset() {
+        for limit in 80..=128 {
+            for (name, socket) in SOCKETS {
+                assert_eq!(
+                    socket_directory(None, name, socket, limit),
+                    Path::new("/tmp").join(name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn socket_directory_measures_bytes_not_characters() {
+        let temp = PathBuf::from(format!("/{}", "é".repeat(40)));
+        for (name, socket) in SOCKETS {
+            let length = temp.join(name).join(socket).as_os_str().as_bytes().len();
+            assert_eq!(
+                socket_directory(Some(&temp), name, socket, length - 1),
+                Path::new("/tmp").join(name)
+            );
+        }
+    }
 
     #[test]
     fn inherited_descriptors_distinguish_close_on_exec() {

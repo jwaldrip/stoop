@@ -7814,7 +7814,16 @@ fn launch_overlay(
     } else {
         cx.cwd.join(temporary)
     };
-    let directory = std::fs::canonicalize(temporary)?.join(format!("stoop-{name}"));
+    let temporary = std::fs::canonicalize(temporary)?;
+    #[cfg(target_os = "macos")]
+    let directory = crate::overlay::launch::socket_directory(
+        Some(&temporary),
+        &format!("stoop-{name}"),
+        "nfs",
+        crate::overlay::launch::unix_socket_path_limit(),
+    );
+    #[cfg(target_os = "linux")]
+    let directory = temporary.join(format!("stoop-{name}"));
     std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let _directory_guard = SocketDir(directory.clone());
     let socket = directory.join("nfs");
