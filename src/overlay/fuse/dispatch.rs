@@ -743,6 +743,105 @@ mod review_tests {
         host.release(node);
     }
 
+    /// F2N: a command opens a file, replaces its name, then reads through the open descriptor. The
+    /// bytes it reads are the bytes the name had, so the prior binds as an input and the next run
+    /// sees the replacement. Refusing without binding would let the next run skip the change.
+    #[test]
+    fn review_f2n_read_through_pin_after_replace_binds_the_prior() {
+        let tree = Tree::new("f2n");
+        std::fs::write(tree.0.join("config"), b"old\n").unwrap();
+        std::fs::write(tree.0.join("tmp"), b"new\n").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let state = init_through_kernel(host.clone());
+        let root = state.node(1).unwrap();
+        let (config, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        let config_id = state.inode(config, 1).unwrap();
+        let open = open_body(libc::O_RDONLY as u32);
+        dispatch(
+            &state,
+            &Request {
+                opcode: 14,
+                unique: 1,
+                nodeid: config_id,
+                uid: 0,
+                gid: 0,
+                body: &open,
+            },
+        )
+        .unwrap();
+        host.rename(root, OsStr::new("tmp"), root, OsStr::new("config"))
+            .unwrap();
+        let mut read = Vec::new();
+        put_u64(&mut read, 0);
+        put_u64(&mut read, 0);
+        put_u32(&mut read, 16);
+        let bytes = dispatch(
+            &state,
+            &Request {
+                opcode: 15,
+                unique: 1,
+                nodeid: config_id,
+                uid: 0,
+                gid: 0,
+                body: &read,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            bytes, b"old\n",
+            "the pinned descriptor reads the replaced bytes"
+        );
+        drop(state);
+        drop(host);
+        let trace = Arc::try_unwrap(unix)
+            .ok()
+            .expect("the test holds the only host reference")
+            .finish();
+        assert!(
+            trace.unsound.is_empty(),
+            "the proof is not refused: {:?}",
+            trace.unsound
+        );
+        assert!(
+            trace.bound_priors.contains("config"),
+            "the replaced name's prior binds as an input"
+        );
+    }
+
+    /// F2N control: a read with no pinned descriptor cannot reach the replaced file's bytes, so the
+    /// proof is refused rather than bound to bytes the command never read.
+    #[test]
+    fn review_f2n_read_without_a_pin_after_replace_refuses_the_proof() {
+        let tree = Tree::new("f2nnp");
+        std::fs::write(tree.0.join("config"), b"old\n").unwrap();
+        std::fs::write(tree.0.join("tmp"), b"new\n").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let root = host.root(0);
+        let (config, _) = host.lookup(root, OsStr::new("config")).unwrap();
+        host.rename(root, OsStr::new("tmp"), root, OsStr::new("config"))
+            .unwrap();
+        let mut buf = [0u8; 8];
+        assert!(
+            host.read(config, 0, &mut buf).is_err(),
+            "without a pin the replaced bytes are unreachable"
+        );
+        drop(host);
+        let trace = Arc::try_unwrap(unix)
+            .ok()
+            .expect("the test holds the only host reference")
+            .finish();
+        assert!(
+            trace
+                .unsound
+                .iter()
+                .any(|reason| reason.contains("cannot reach")),
+            "the proof is refused: {:?}",
+            trace.unsound
+        );
+    }
+
     fn open_body(flags: u32) -> Vec<u8> {
         let mut body = Vec::new();
         put_u32(&mut body, flags);

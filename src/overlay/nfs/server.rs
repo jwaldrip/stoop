@@ -115,6 +115,8 @@ impl Drop for Active {
 
 impl Server for NfsServer {
     fn start(host: Arc<dyn Host>, bind: Bind) -> io::Result<Box<dyn Running>> {
+        // NFSv3 sends no opens, so the host serves its by-name data requests as the owner.
+        host.declare_no_opens();
         let mut random = [0u8; 16];
         SystemRandom::new()
             .fill(&mut random)

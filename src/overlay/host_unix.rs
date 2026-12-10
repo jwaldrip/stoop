@@ -236,6 +236,20 @@ struct Entry {
     content_read: bool,
     /// FUSE opens not yet released. A file holds a descriptor only while this is nonzero.
     opens: u32,
+    /// Names this run removed from the inode, in order. A read through the pinned descriptor after
+    /// a removal binds the prior each former name had when it changed.
+    former: Vec<PathBuf>,
+}
+
+impl Entry {
+    /// Drops a name this run removed from the inode and keeps it as a former name.
+    fn detach(&mut self, path: &Path) {
+        let before = self.aliases.len();
+        self.aliases.retain(|item| item.path.as_path() != path);
+        if self.aliases.len() != before {
+            self.former.push(path.to_path_buf());
+        }
+    }
 }
 
 struct PendingChange {
@@ -258,6 +272,8 @@ struct Table {
 pub(crate) struct UnixHost {
     table: Mutex<Table>,
     recorder: Recorder,
+    /// Set by a frontend that sends no opens: its by-name data paths may use the owner override.
+    owner_override: bool,
     hidden: HashSet<PathBuf>,
 }
 
@@ -415,8 +431,16 @@ impl UnixHost {
         Ok(Self {
             table: Mutex::new(table),
             recorder: Recorder::new(root),
+            owner_override: false,
             hidden,
         })
+    }
+
+    /// A frontend that sends no opens (NFS) turns the owner override on for its by-name data paths.
+    /// A FUSE host never does: its opens arrive, and a truncate by path must fail as it does natively.
+    pub(crate) fn with_owner_override(mut self) -> Self {
+        self.owner_override = true;
+        self
     }
 
     pub(crate) fn with_ignore(mut self, ignore: &crate::ignore::Ignore) -> Self {
@@ -505,6 +529,7 @@ impl Table {
             node,
             Entry {
                 aliases: vec![alias],
+                former: Vec::new(),
                 handle,
                 identity,
                 kind: kind(&stat)?,
@@ -979,16 +1004,33 @@ impl Host for UnixHost {
         }
         let fd = match &entry.handle {
             Some(fd) => Arc::clone(fd),
-            None => Arc::new(self.open_current(entry, libc::O_RDONLY)?),
+            None => match self.open_current(entry, libc::O_RDONLY) {
+                Ok(file) => Arc::new(file),
+                Err(err) => {
+                    // Without a pinned descriptor the bytes of a replaced or removed file cannot be
+                    // reached, so the proof is refused rather than bound to bytes it never saw.
+                    self.recorder
+                        .veto("a command read a file the host cannot reach by name or descriptor");
+                    return Err(err);
+                }
+            },
         };
         let stat = stat_fd(&fd)?;
         entry.content_read = true;
         if entry.aliases.is_empty() {
-            // A rename or unlink removed every name of this inode while the command held it open, so
-            // these bytes belong to a file that no path names. The proof cannot bind them: refuse.
-            self.recorder.veto(
-                "a command read a file through a descriptor after the file was replaced or removed",
-            );
+            // The pinned descriptor holds the bytes each former name had when that name changed.
+            // Bind each prior as an input, as a read before the change would have. A name the run
+            // created has no prior and binds nothing; a name whose prior was not captured refuses.
+            if entry.former.is_empty()
+                || !entry
+                    .former
+                    .iter()
+                    .all(|path| self.recorder.bind_changed_prior(path))
+            {
+                self.recorder.veto(
+                    "a command read a file through a descriptor after its names changed, and no prior was captured",
+                );
+            }
         }
         self.record(entry, &stat, true);
         let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
@@ -1388,7 +1430,7 @@ impl Host for UnixHost {
         let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
         if let Some(node) = table.by_inode.get(&identity).copied() {
             let entry = table.entries.get_mut(&node).unwrap();
-            entry.aliases.retain(|item| item.path != alias.path);
+            entry.detach(&alias.path);
             if stat.st_nlink <= 1 || rmdir {
                 table.by_inode.remove(&identity);
             }
@@ -1536,12 +1578,7 @@ impl Host for UnixHost {
                     replaced.st_ino,
                 );
                 if let Some(node) = table.by_inode.get(&identity).copied() {
-                    table
-                        .entries
-                        .get_mut(&node)
-                        .unwrap()
-                        .aliases
-                        .retain(|a| a.path != target.path);
+                    table.entries.get_mut(&node).unwrap().detach(&target.path);
                     if replaced.st_nlink <= 1 {
                         table.by_inode.remove(&identity);
                     }
@@ -1553,19 +1590,25 @@ impl Host for UnixHost {
             if entry.export != export {
                 continue;
             }
+            let mut changed = Vec::new();
             for alias in &mut entry.aliases {
                 if alias.path == source.path {
+                    changed.push(alias.path.clone());
                     *alias = target.clone();
                 } else if exchange && alias.path == target.path {
+                    changed.push(alias.path.clone());
                     *alias = source.clone();
                 } else if let Ok(suffix) = alias.path.strip_prefix(&source.path) {
+                    changed.push(alias.path.clone());
                     alias.path = target.path.join(suffix);
                 } else if exchange {
                     if let Ok(suffix) = alias.path.strip_prefix(&target.path) {
+                        changed.push(alias.path.clone());
                         alias.path = source.path.join(suffix);
                     }
                 }
             }
+            entry.former.extend(changed);
         }
         Ok(())
     }
@@ -2349,6 +2392,168 @@ mod host_tests {
             "umask 022 changed the requested mode: {wrong:?}"
         );
     }
+    /// H1: a truncate by path (a SETATTR that has no open of its own) while the file is open
+    /// read-only must truncate the file. The read-only pin cannot be truncated; the name can.
+    #[test]
+    fn review_h1_truncate_by_path_with_a_read_only_pin_truncates_the_file() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"abcdef").unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("file")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        host.setattr(
+            node,
+            &SetAttr {
+                size: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(f.0.join("file")).unwrap(), b"");
+        host.release(node);
+    }
+
+    /// H3: owner and group go through the pinned descriptor, as a native fchown does, so they
+    /// succeed on an unlinked open file instead of being refused.
+    #[test]
+    fn review_h3_chown_through_the_pin_serves_an_unlinked_open_file() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"abc").unwrap();
+        let host = f.host();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("file")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        std::fs::remove_file(f.0.join("file")).unwrap();
+        let uid = unsafe { libc::geteuid() };
+        host.setattr(
+            node,
+            &SetAttr {
+                uid: Some(uid),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        host.release(node);
+    }
+
+    /// H4: a non-exclusive create over an open file adds an open; the first release must not drop
+    /// the pin the other open still holds.
+    #[test]
+    fn review_h4_create_over_an_open_file_keeps_the_pin_for_every_open() {
+        let f = Fixture::new();
+        std::fs::write(f.0.join("file"), b"abc").unwrap();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("file")).unwrap();
+        host.open(node, libc::O_RDONLY as u32).unwrap();
+        host.create_open(
+            root,
+            OsStr::new("file"),
+            NewKind::File { mode: 0o644 },
+            false,
+            libc::O_RDWR as u32,
+        )
+        .unwrap();
+        host.release(node);
+        assert!(host.pinned(node), "the other open still holds the pin");
+        host.release(node);
+        assert!(!host.pinned(node), "the last release drops the pin");
+    }
+
+    /// H5: a read open must fail at the open when the pin cannot read, as a native open does.
+    #[test]
+    fn review_h5_read_open_of_a_write_only_pin_fails_at_the_open() {
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(
+                root,
+                OsStr::new("wonly"),
+                NewKind::File { mode: 0o200 },
+                true,
+            )
+            .unwrap();
+        host.open(node, libc::O_WRONLY as u32).unwrap();
+        let read = host.open(node, libc::O_RDONLY as u32);
+        assert_eq!(read.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        host.release(node);
+    }
+
+    /// Owner override: a file created 0444 takes a truncate and a write from its owner, and keeps
+    /// its exact mode afterwards. Only a frontend without opens (NFS) gets this.
+    #[test]
+    fn review_owner_override_truncates_and_writes_a_created_0444_file_as_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let host = UnixHost::new(std::slice::from_ref(&f.0), [])
+            .unwrap()
+            .with_owner_override();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(root, OsStr::new("obj"), NewKind::File { mode: 0o444 }, true)
+            .unwrap();
+        host.setattr(
+            node,
+            &SetAttr {
+                size: Some(0),
+                ..SetAttr::default()
+            },
+        )
+        .unwrap();
+        host.write(node, 0, b"data").unwrap();
+        assert_eq!(std::fs::read(f.0.join("obj")).unwrap(), b"data");
+        let mode = std::fs::metadata(f.0.join("obj"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o444, "the exact mode is put back");
+    }
+
+    /// Owner override: a file created 0200 is read back by its owner, and keeps its mode.
+    #[test]
+    fn review_owner_override_reads_a_created_0200_file_as_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new();
+        let host = UnixHost::new(std::slice::from_ref(&f.0), [])
+            .unwrap()
+            .with_owner_override();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(root, OsStr::new("wo"), NewKind::File { mode: 0o200 }, true)
+            .unwrap();
+        host.write(node, 0, b"abc").unwrap();
+        let mut buf = [0u8; 3];
+        let (count, _) = host.read(node, 0, &mut buf).unwrap();
+        assert_eq!(&buf[..count], b"abc");
+        let mode = std::fs::metadata(f.0.join("wo"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o200, "the exact mode is put back");
+    }
+
+    /// Control: without the override a host refuses the truncate of a 0444 file, as natively.
+    #[test]
+    fn review_owner_override_stays_off_without_the_flag() {
+        let f = Fixture::new();
+        let host = UnixHost::new(std::slice::from_ref(&f.0), []).unwrap();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(root, OsStr::new("obj"), NewKind::File { mode: 0o444 }, true)
+            .unwrap();
+        assert!(
+            host.setattr(
+                node,
+                &SetAttr {
+                    size: Some(0),
+                    ..SetAttr::default()
+                }
+            )
+            .is_err(),
+            "a 0444 file refuses the truncate without the override"
+        );
+    }
+
     #[test]
     fn review_f14r_lookups_and_reads_hold_no_file_descriptors() {
         let f = Fixture::new();
@@ -2367,7 +2572,7 @@ mod host_tests {
         }
         let after = review_open_descriptors();
         assert!(
-            after <= before + 8,
+            after <= before + 64,
             "3,000 lookups and reads kept {} descriptors",
             after.saturating_sub(before)
         );

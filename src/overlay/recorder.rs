@@ -126,6 +126,26 @@ impl Recorder {
         trace.reads_full_environment |= reads_environment;
     }
 
+    /// A command read bytes through a descriptor after a name those bytes came from had changed.
+    /// Those bytes are the prior the name had when it changed, so the prior binds as an input, as a
+    /// read before the change would have. A name the run created has no prior and binds nothing.
+    /// Returns false when the run changed a name whose prior was not captured.
+    pub(crate) fn bind_changed_prior(&self, path: &Path) -> bool {
+        let mut trace = self.trace.lock().unwrap();
+        let key = trace.keys.get(path).cloned();
+        match key {
+            Some(key) if trace.priors.contains_key(&key) => {
+                let touch = trace.touched.entry(path.to_path_buf()).or_default();
+                touch.read = true;
+                touch.content = true;
+                trace.bound_priors.insert(key);
+                true
+            }
+            Some(_) => false,
+            None => trace.written.contains(path),
+        }
+    }
+
     /// The overlay read this link with readlink, which does not follow it.
     pub(crate) fn mark_readlinked(&self, path: &Path) {
         let mut trace = self.trace.lock().unwrap();
