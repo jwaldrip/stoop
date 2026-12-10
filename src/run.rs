@@ -799,7 +799,7 @@ fn reported_reason_code(reason_code: &'static str, why: &str) -> &'static str {
 }
 
 #[cfg(test)]
-fn tracer_fixture_opts() -> Opts {
+fn overlay_fixture_opts() -> Opts {
     Opts::default()
 }
 
@@ -847,7 +847,7 @@ mod env_diagnostics_tests {
         }))
         .unwrap();
         let store = Store::new(root.join("store"));
-        let opts = tracer_fixture_opts();
+        let opts = overlay_fixture_opts();
         let relevance = crate::env_relevance::record(
             &root,
             std::slice::from_ref(&input),
@@ -866,6 +866,7 @@ mod env_diagnostics_tests {
         proof.provenance = Some(trace::Provenance::overlay());
         proof.allow_network = Some(false);
         if crate::overlay::available() {
+            proof.view = Some(overlay_view(&root, store.path()).unwrap().hash);
             proof.ignore = Some(
                 crate::ignore::catalog_ignore(&root, &[], &[])
                     .unwrap()
@@ -1157,7 +1158,7 @@ mod env_diagnostics_tests {
         let root = std::env::temp_dir().join(format!("stoop-proof-floor-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(root.join("store"));
-        let opts = tracer_fixture_opts();
+        let opts = overlay_fixture_opts();
         let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&opts));
         let mut old: Proof = serde_json::from_value(serde_json::json!({
             "created": 1, "argv": [], "env": {}, "inputs": [],
@@ -1182,6 +1183,7 @@ mod env_diagnostics_tests {
             proof.provenance = Some(trace::Provenance::overlay());
             proof.allow_network = Some(false);
             if crate::overlay::available() {
+                proof.view = Some(overlay_view(&root, store.path()).unwrap().hash);
                 proof.ignore = Some(
                     crate::ignore::catalog_ignore(&root, &[], &[])
                         .unwrap()
@@ -1244,7 +1246,7 @@ mod env_diagnostics_tests {
             std::env::temp_dir().join(format!("stoop-enumeration-floor-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(root.join("store"));
-        let opts = tracer_fixture_opts();
+        let opts = overlay_fixture_opts();
         let mention_hash = crate::env_relevance::mention_hash(&command_mentions(&opts));
         let mut older: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": {}, "inputs": [],
@@ -9720,7 +9722,7 @@ mod lookup_seen_tests {
             oid: None,
             oid_basis: None,
         };
-        let opts = tracer_fixture_opts();
+        let opts = overlay_fixture_opts();
         let mention = command_mentions(&opts);
         let relevance = crate::env_relevance::record(
             &dir,
@@ -9946,7 +9948,7 @@ mod lookup_seen_tests {
                 },
             )
             .unwrap();
-        let o = tracer_fixture_opts();
+        let o = overlay_fixture_opts();
         let rel_cwd = String::new();
         let scope = None;
         let hook = None;
@@ -10255,7 +10257,7 @@ mod reason_override_tests {
             argv: vec!["/bin/sh".into(), "-c".into(), ":".into()],
             no_record: true,
             quiet: true,
-            ..tracer_fixture_opts()
+            ..overlay_fixture_opts()
         };
         let slots: Vec<_> = maintenance_count()
             .map(maintenance_slot_names)

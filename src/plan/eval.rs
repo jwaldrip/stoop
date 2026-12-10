@@ -1640,7 +1640,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_observers_report_overlay_assumptions() {
+    fn multiple_overlay_proofs_report_network_and_time_assumptions() {
         let mut f = Fixture::new();
         f.install(vec![proof(vec![]), overlay_proof(vec![])]);
         let result = f.decide(BTreeMap::new());
