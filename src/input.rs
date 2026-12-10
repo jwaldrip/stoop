@@ -326,7 +326,9 @@ impl TrackedNames {
             root: root.to_path_buf(),
             dirs,
             files,
-            folds: root.join(".GIT").symlink_metadata().is_ok(),
+            // APFS and HFS+ compare names after Unicode normalisation, so a name absent under its exact
+            // spelling can still be tracked. A macOS volume therefore always takes the identity check.
+            folds: cfg!(target_os = "macos") || root.join(".GIT").symlink_metadata().is_ok(),
             #[cfg(unix)]
             file_ids: std::sync::OnceLock::new(),
             #[cfg(unix)]
@@ -1279,6 +1281,25 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen.get("b", false), None);
         fs::remove_dir_all(d).unwrap();
+    }
+
+    /// On macOS a tracked name answers under its decomposed spelling: APFS and HFS+ compare names after
+    /// Unicode normalisation, so the identity check finds the tracked file (T3).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tracked_name_in_another_normal_form_is_tracked_on_macos() {
+        let dir = std::env::temp_dir().join(format!("stoop-nfd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        let composed = "caf\u{e9}.txt";
+        let decomposed = "cafe\u{301}.txt";
+        fs::write(dir.join(composed), b"tracked").unwrap();
+        git(&dir, &["add", "--", composed]);
+        let names = TrackedNames::read(&dir).unwrap();
+        assert!(names.folds, "a macOS volume takes the identity check");
+        assert!(tracks_path(&names, decomposed, &dir.join(decomposed)));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
