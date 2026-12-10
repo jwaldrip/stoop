@@ -234,6 +234,9 @@ fn tracer_manifest_covers_pins_and_existing_tests() {
         fs::read_to_string(root.join("tests/tracer_only.txt")).expect("read tracer manifest");
     let mut listed = BTreeMap::new();
     for (index, line) in manifest.lines().enumerate() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
         let mut fields = line.split_whitespace();
         let name = fields
             .next()
@@ -241,8 +244,10 @@ fn tracer_manifest_covers_pins_and_existing_tests() {
         let phase = fields
             .next()
             .unwrap_or_else(|| panic!("missing phase on manifest line {}", index + 1));
+        let qualifier = fields.next();
         assert!(
-            matches!(phase, "Z1" | "Z2") && fields.next().is_none(),
+            matches!((phase, qualifier), ("Z1", None) | ("Z2", Some("tracer")))
+                && fields.next().is_none(),
             "invalid manifest line {}: {line}",
             index + 1
         );
