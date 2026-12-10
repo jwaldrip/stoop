@@ -1,4 +1,4 @@
-name: S3 Windows gate diagnostic
+name: S3 Windows gate regression probe
 
 on:
   push:
@@ -8,196 +8,21 @@ permissions:
   contents: read
 
 jobs:
-  windows:
-    runs-on: windows-2025
-    timeout-minutes: 25
+  windows-overlay:
+    strategy:
+      matrix:
+        runner: [windows-2025]
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
       - name: Build debug observer
+        id: build
         run: cargo build --locked --bin stoop
-      - name: Prepare fixture and shell
+      - name: Test native short-name rename
+        if: steps.build.outcome == 'success'
+        run: cargo test --locked --bin stoop overlay::host_windows::tests::windows_short_rename_ -- --nocapture
+      - name: Test short-name rename through overlay
+        if: always() && steps.build.outcome == 'success'
         shell: pwsh
-        run: |
-          python scripts/s3-windows-gate-probe.py prepare
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:GITHUB_WORKSPACE\target\debug"
-      - name: Compare directory renames
-        shell: pwsh
-        run: python scripts/s3-windows-gate-probe.py rename
-      - name: Compare native rename information lengths
-        shell: pwsh
-        run: python scripts/s3-windows-gate-probe.py direct
-      - name: Diagnose archived Git checkout
-        shell: pwsh
-        run: python scripts/s3-windows-gate-probe.py git
-      - name: Nested first
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/s3-windows-gate/nested
-        shell: stoop sh --observer overlay {0}
-        env:
-          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/nested-store
-          STOOP_SCOPE: s3-windows-gate
-          STOOP_SHIMS: 'off'
-          STOOP_REPORT: 'off'
-          STOOP_DEBUG: '1'
-          STOOP_PROBE_DIAG: '1'
-          MATRIX_BINARY: ${{ github.workspace }}/target/debug/stoop.exe
-          MATRIX_INNER_STORE: ${{ runner.temp }}/s3-windows-gate/inner-store
-        run: python .probe-nested.py
-      - name: Inspect first proof
-        if: always()
-        shell: pwsh
-        run: python scripts/s3-windows-gate-probe.py dump
-      - name: Nested second
-        if: always()
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/s3-windows-gate/nested
-        shell: stoop sh --observer overlay {0}
-        env:
-          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/nested-store
-          STOOP_SCOPE: s3-windows-gate
-          STOOP_SHIMS: 'off'
-          STOOP_REPORT: 'off'
-          STOOP_DEBUG: '1'
-          STOOP_PROBE_DIAG: '1'
-          MATRIX_BINARY: ${{ github.workspace }}/target/debug/stoop.exe
-          MATRIX_INNER_STORE: ${{ runner.temp }}/s3-windows-gate/inner-store
-        run: python .probe-nested.py
-      - name: Inspect second proof
-        if: always()
-        shell: pwsh
-        run: python scripts/s3-windows-gate-probe.py dump
-      - name: Environment substring first
-        if: always()
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/s3-windows-gate/scan
-        shell: stoop sh --observer overlay {0}
-        env:
-          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/scan-store
-          STOOP_SCOPE: s3-windows-gate-scan
-          STOOP_SHIMS: 'off'
-          STOOP_REPORT: 'off'
-          STOOP_DEBUG: '1'
-          STOOP_PROBE_DIAG: '1'
-        run: python .probe-scan.py
-      - name: Inspect first substring proof
-        if: always()
-        shell: pwsh
-        run: python scripts/s3-windows-gate-probe.py dump-scan
-      - name: Environment substring second
-        if: always()
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/s3-windows-gate/scan
-        shell: stoop sh --observer overlay {0}
-        env:
-          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/scan-store
-          STOOP_SCOPE: s3-windows-gate-scan
-          STOOP_SHIMS: 'off'
-          STOOP_REPORT: 'off'
-          STOOP_DEBUG: '1'
-          STOOP_PROBE_DIAG: '1'
-        run: python .probe-scan.py
-      - name: Inspect second substring proof
-        if: always()
-        shell: pwsh
-        run: python scripts/s3-windows-gate-probe.py dump-scan
-      - name: Check subst and physical drive roots
-        if: always()
-        shell: pwsh
-        run: python scripts/s3-windows-gate-probe.py drive
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: s3-windows-gate-logs
-          path: ${{ runner.temp }}/s3-windows-gate/rename-logs
-          if-no-files-found: warn
-
-  linux-comparison:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      STOOP_OVERLAY_TIERS: fuse-sudo
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install overlay dependencies
-        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3
-      - name: Build debug observer
-        run: cargo build --locked --bin stoop
-      - name: Prepare fixture and shell
-        run: |
-          python scripts/s3-windows-gate-probe.py prepare
-          echo "$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_PATH"
-      - name: Nested first
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/s3-windows-gate/nested
-        shell: stoop sh --observer overlay {0}
-        env:
-          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/nested-store
-          STOOP_SCOPE: s3-windows-gate
-          STOOP_SHIMS: 'off'
-          STOOP_REPORT: 'off'
-          STOOP_DEBUG: '1'
-          STOOP_PROBE_DIAG: '1'
-          MATRIX_BINARY: ${{ github.workspace }}/target/debug/stoop
-          MATRIX_INNER_STORE: ${{ runner.temp }}/s3-windows-gate/inner-store
-        run: python .probe-nested.py
-      - name: Inspect first proof
-        if: always()
-        run: python scripts/s3-windows-gate-probe.py dump
-      - name: Nested second
-        if: always()
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/s3-windows-gate/nested
-        shell: stoop sh --observer overlay {0}
-        env:
-          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/nested-store
-          STOOP_SCOPE: s3-windows-gate
-          STOOP_SHIMS: 'off'
-          STOOP_REPORT: 'off'
-          STOOP_DEBUG: '1'
-          STOOP_PROBE_DIAG: '1'
-          MATRIX_BINARY: ${{ github.workspace }}/target/debug/stoop
-          MATRIX_INNER_STORE: ${{ runner.temp }}/s3-windows-gate/inner-store
-        run: python .probe-nested.py
-      - name: Inspect second proof
-        if: always()
-        run: python scripts/s3-windows-gate-probe.py dump
-      - name: Environment substring first
-        if: always()
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/s3-windows-gate/scan
-        shell: stoop sh --observer overlay {0}
-        env:
-          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/scan-store
-          STOOP_SCOPE: s3-windows-gate-scan
-          STOOP_SHIMS: 'off'
-          STOOP_REPORT: 'off'
-          STOOP_DEBUG: '1'
-          STOOP_PROBE_DIAG: '1'
-        run: python .probe-scan.py
-      - name: Inspect first substring proof
-        if: always()
-        run: python scripts/s3-windows-gate-probe.py dump-scan
-      - name: Environment substring second
-        if: always()
-        continue-on-error: true
-        working-directory: ${{ runner.temp }}/s3-windows-gate/scan
-        shell: stoop sh --observer overlay {0}
-        env:
-          STOOP_STORE: ${{ runner.temp }}/s3-windows-gate/scan-store
-          STOOP_SCOPE: s3-windows-gate-scan
-          STOOP_SHIMS: 'off'
-          STOOP_REPORT: 'off'
-          STOOP_DEBUG: '1'
-          STOOP_PROBE_DIAG: '1'
-        run: python .probe-scan.py
-      - name: Inspect second substring proof
-        if: always()
-        run: python scripts/s3-windows-gate-probe.py dump-scan
+        run: ./tests/overlay_windows_regressions.ps1
