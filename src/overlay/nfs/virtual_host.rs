@@ -91,8 +91,10 @@ impl VirtualHost {
             Object::Sidecar { .. } => Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
         }
     }
+    /// On macOS, `._` names are the client's AppleDouble sidecars and the view answers them.
+    /// Elsewhere they are ordinary files, so the real host answers and records them.
     fn is_sidecar(name: &OsStr) -> bool {
-        name.as_bytes().starts_with(b"._")
+        cfg!(target_os = "macos") && name.as_bytes().starts_with(b"._")
     }
     fn is_virtual(name: &OsStr) -> bool {
         Self::is_sidecar(name) || name.as_bytes() == b".metadata_never_index"
@@ -142,6 +144,17 @@ impl Host for VirtualHost {
             return self.getattr(parent).map(|attr| (parent, attr));
         }
         if Self::is_sidecar(name) {
+            // A real AppleDouble file is what the command sees, so the real host answers first.
+            let real_dir = self.host_node(dir)?;
+            match self.inner.lookup(real_dir, name) {
+                Ok((real, attr)) => {
+                    let mut table = self.lock();
+                    let export = table.export(dir)?;
+                    return Ok((table.host(export, real), attr));
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(err) => return Err(err),
+            }
             return self.lock().lookup_virtual(dir, name);
         }
         if name.as_bytes() == b".metadata_never_index" {
@@ -493,5 +506,21 @@ mod review_tests {
             !tree.0.join("._sidecar").exists(),
             "a macOS sidecar write stays inside the view"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn review_f6_macos_serves_a_real_appledouble_name() {
+        let tree = Tree::new();
+        std::fs::write(tree.0.join("._config"), b"real").unwrap();
+        let host = tree.host();
+        let root = host.root(0);
+        let (node, attr) = host
+            .lookup(root, OsStr::new("._config"))
+            .expect("a real ._config must resolve on macOS");
+        assert_eq!(attr.size, 4);
+        let mut buffer = [0u8; 4];
+        let (count, _) = host.read(node, 0, &mut buffer).unwrap();
+        assert_eq!(&buffer[..count], b"real");
     }
 }

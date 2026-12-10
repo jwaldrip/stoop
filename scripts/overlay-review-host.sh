@@ -288,6 +288,11 @@ case_f14() {
   stoop_run 2 "$TIER" "$command"
   expect_tier 2 "$TIER"
   expect_result 2 before
+  # Isolation for the F14 fix: the stderr of both runs names the failure, so its cause is read.
+  for run in 1 2; do
+    echo "  stderr of run $run:"
+    sed 's/^/    | /' "$T/$case_name/$run.err"
+  done
   finish
 }
 

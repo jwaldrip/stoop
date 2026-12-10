@@ -125,6 +125,58 @@ fn directory_names(dir: &File) -> io::Result<Vec<OsString>> {
     Ok(names)
 }
 
+/// Reopens a directory for reading by its alias. The object opened must still be the directory
+/// that was looked up, or the listing is refused.
+fn reopen_readable(alias: &Alias, stat: &libc::stat) -> io::Result<File> {
+    let readable = open_at(
+        &alias.parent,
+        &alias.name,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    )?;
+    let opened = stat_fd(&readable)?;
+    if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
+        return Err(errno(libc::ESTALE));
+    }
+    Ok(readable)
+}
+
+/// Sets the mode the command asked for, exactly. A FUSE request already carries the command's
+/// umask, and the observer's own umask would otherwise apply a second time at the create.
+fn set_mode_at(parent: &File, name: &CStr, mode: u32) -> io::Result<()> {
+    syscall_result(unsafe {
+        libc::fchmodat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            (mode & 0o7777) as libc::mode_t,
+            0,
+        )
+    })
+}
+
+fn set_fd_mode(file: &File, mode: u32) -> io::Result<()> {
+    syscall_result(unsafe { libc::fchmod(file.as_raw_fd(), (mode & 0o7777) as libc::mode_t) })
+}
+
+/// Flags for a directory opened without read permission: search only, so names beneath it
+/// still resolve, as native lookup does.
+#[cfg(target_os = "linux")]
+const SEARCH_ONLY: i32 = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(target_os = "macos")]
+const SEARCH_ONLY: i32 = libc::O_SEARCH;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SEARCH_ONLY: i32 = libc::O_RDONLY | libc::O_DIRECTORY;
+
+/// Opens a directory for a lookup. A directory that refuses reading is opened search-only.
+fn open_directory_at(parent: &File, name: &CStr) -> io::Result<File> {
+    match open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        Err(err) if err.raw_os_error() == Some(libc::EACCES) => {
+            open_at(parent, name, SEARCH_ONLY, 0)
+        }
+        result => result,
+    }
+}
+
 type Directory = Arc<File>;
 
 #[cfg(test)]
@@ -873,9 +925,18 @@ impl Host for UnixHost {
         let (directory, path) = table.directory(dir)?;
         let stat = stat_fd(&directory)?;
         self.record(entry, &stat, false);
+        let listed = match directory_names(&directory) {
+            Ok(listed) => listed,
+            // A directory held search-only cannot be read, so it is reopened by its alias.
+            Err(err) if err.raw_os_error() == Some(libc::EBADF) => {
+                let readable = reopen_readable(&entry.aliases[0], &stat)?;
+                directory_names(&readable)?
+            }
+            Err(err) => return Err(err),
+        };
         let mut entries = Vec::new();
         let mut names = identity::Names::new();
-        for name in directory_names(&directory)? {
+        for name in listed {
             let alias = Self::alias(Arc::clone(&directory), path.clone(), &name)?;
             if self.is_hidden(&alias.path) {
                 continue;
@@ -1024,16 +1085,17 @@ impl Host for UnixHost {
                         0
                     };
                 match open_at(&alias.parent, &alias.name, flags, *mode as libc::mode_t) {
-                    Ok(file) => {
-                        if let Some(old) = &old {
+                    Ok(file) => match &old {
+                        Some(old) => {
                             let current = stat_fd(&file)?;
                             if (old.st_dev, old.st_ino) != (current.st_dev, current.st_ino) {
                                 self.recorder
                                     .veto("overlay create target changed during open");
                             }
+                            Ok(())
                         }
-                        Ok(())
-                    }
+                        None => set_fd_mode(&file, *mode),
+                    },
                     Err(err)
                         if !exclusive
                             && old.is_none()
@@ -1053,14 +1115,16 @@ impl Host for UnixHost {
                     alias.name.as_ptr(),
                     *mode as libc::mode_t,
                 )
-            }),
+            })
+            .and_then(|()| set_mode_at(&alias.parent, &alias.name, *mode)),
             NewKind::Fifo { mode } => syscall_result(unsafe {
                 libc::mkfifoat(
                     alias.parent.as_raw_fd(),
                     alias.name.as_ptr(),
                     *mode as libc::mode_t,
                 )
-            }),
+            })
+            .and_then(|()| set_mode_at(&alias.parent, &alias.name, *mode)),
             NewKind::Symlink { target } => {
                 let target = CString::new(target.as_bytes()).map_err(|_| errno(libc::EINVAL))?;
                 syscall_result(unsafe {
@@ -2101,12 +2165,7 @@ impl UnixHost {
             }
         };
         let handle = match kind(&stat)? {
-            Kind::Dir => Some(Arc::new(open_at(
-                &alias.parent,
-                &alias.name,
-                libc::O_RDONLY | libc::O_DIRECTORY,
-                0,
-            )?)),
+            Kind::Dir => Some(Arc::new(open_directory_at(&alias.parent, &alias.name)?)),
             Kind::File => open_at(&alias.parent, &alias.name, libc::O_RDWR, 0)
                 .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
                 .ok()
