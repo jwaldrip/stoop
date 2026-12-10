@@ -125,7 +125,8 @@ def prepare(source, seed, workloads=WORKLOADS):
     seed.mkdir(parents=True, exist_ok=False)
     cache_seeds = seed / ".matrix-cache-seeds"
     if "cargo" in workloads:
-        _archive(source, seed / "cargo")
+        target = os.environ.get("MATRIX_TARGET_SHA")
+        _archive(source / "matrix-target" if target else source, seed / "cargo")
     if "npm" in workloads:
         npm = seed / "npm"
         (npm / "src").mkdir(parents=True)

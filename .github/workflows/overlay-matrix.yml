@@ -2,6 +2,10 @@ name: Overlay comparison matrix
 on:
   workflow_dispatch:
     inputs:
+      target_sha:
+        description: Commit to build and observe while keeping matrix scripts at this workflow revision
+        required: false
+        type: string
       repeats:
         description: Repetitions per workload
         default: "5"
@@ -84,13 +88,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        if: ${{ inputs.target_sha != '' }}
+        with:
+          ref: ${{ inputs.target_sha }}
+          path: matrix-target
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
-        run: cargo build --locked --release --bin stoop
+        run: cargo build --locked --release --bin stoop --manifest-path "${{ inputs.target_sha != '' && 'matrix-target/Cargo.toml' || 'Cargo.toml' }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target.artifact }}
-          path: target/release/${{ matrix.target.binary }}
+          path: ${{ inputs.target_sha != '' && 'matrix-target/target/release' || 'target/release' }}/${{ matrix.target.binary }}
           if-no-files-found: error
           overwrite: true
   build_linux_arm:
@@ -168,12 +178,19 @@ jobs:
       - name: Install pinned pytest
         shell: bash
         run: 'python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt'
+      - uses: actions/checkout@v4
+        if: ${{ inputs.target_sha != '' }}
+        with:
+          ref: ${{ inputs.target_sha }}
+          path: matrix-target
+          persist-credentials: false
       - name: Warm Cargo dependencies
-        run: cargo build --locked --release --bin stoop
+        run: cargo build --locked --release --bin stoop --manifest-path "${{ inputs.target_sha != '' && 'matrix-target/Cargo.toml' || 'Cargo.toml' }}"
       - name: Measure Linux corpus
         shell: bash
         env:
           MATRIX_RUNNER: ${{ matrix.target.runner }}
+          MATRIX_TARGET_SHA: ${{ inputs.target_sha }}
           MATRIX_TIERS: ${{ needs.select.outputs.tiers }}
           MATRIX_REPEAT_COUNT: ${{ github.event_name == 'pull_request' && '1' || inputs.repeats }}
         run: python scripts/matrix/linux.py --binary "$MATRIX_BINARY" --runner "$MATRIX_RUNNER" --tiers "$MATRIX_TIERS" --repeats "$MATRIX_REPEAT_COUNT"
@@ -257,6 +274,7 @@ jobs:
         repeat: ${{ fromJSON(needs.select.outputs.repeats) }}
     env:
       MATRIX_RUNNER: ${{ matrix.target.runner }}
+      MATRIX_TARGET_SHA: ${{ inputs.target_sha }}
       MATRIX_REPEAT: ${{ matrix.repeat }}
       MATRIX_JOB_NAME: Portable ${{ matrix.target.runner }} ${{ matrix.repeat }}
     steps: &matrix_portable_steps
@@ -300,8 +318,14 @@ jobs:
       - name: Install pinned pytest
         shell: bash
         run: 'python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt'
+      - uses: actions/checkout@v4
+        if: ${{ inputs.target_sha != '' }}
+        with:
+          ref: ${{ inputs.target_sha }}
+          path: matrix-target
+          persist-credentials: false
       - name: Warm Cargo dependencies
-        run: cargo build --locked --release --bin stoop
+        run: cargo build --locked --release --bin stoop --manifest-path "${{ inputs.target_sha != '' && 'matrix-target/Cargo.toml' || 'Cargo.toml' }}"
       - name: Prepare portable fixtures
         run: python scripts/matrix/portable.py prepare
       - name: Install paired observer shell
@@ -1440,12 +1464,19 @@ jobs:
           chmod +x "$RUNNER_TEMP/matrix-bin/stoop"
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/matrix-sandbox-target" >> "$GITHUB_ENV"
           python -m pip install --require-hashes --only-binary=:all: -r .github/pytest-trial/requirements.txt
+      - uses: actions/checkout@v4
+        if: ${{ inputs.target_sha != '' }}
+        with:
+          ref: ${{ inputs.target_sha }}
+          path: matrix-target
+          persist-credentials: false
       - name: Warm Cargo dependencies
-        run: cargo build --locked --release --bin stoop
+        run: cargo build --locked --release --bin stoop --manifest-path "${{ inputs.target_sha != '' && 'matrix-target/Cargo.toml' || 'Cargo.toml' }}"
       - name: Measure stock and lifted sandbox
         shell: bash
         env:
           MATRIX_RUNNER: ${{ matrix.target.runner }}
+          MATRIX_TARGET_SHA: ${{ inputs.target_sha }}
         run: bash scripts/matrix/sandbox.sh "$RUNNER_TEMP/matrix-bin/stoop" "$MATRIX_RUNNER"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}

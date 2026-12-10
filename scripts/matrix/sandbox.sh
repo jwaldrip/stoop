@@ -40,6 +40,7 @@ in_sandbox() {
       --inh-caps=-all --bounding-set=-all --no-new-privs -- \
     env -i PATH="$PATH" HOME="$HOME" RUNNER_TEMP="$RUNNER_TEMP" \
       TMPDIR="$base/$phase/tmp" GITHUB_WORKSPACE="$GITHUB_WORKSPACE" \
+      MATRIX_TARGET_SHA="${MATRIX_TARGET_SHA:-}" \
       MATRIX_CARGO_TARGET="$CARGO_TARGET_DIR" PYTHONDONTWRITEBYTECODE=1 \
       "$python_bin" "$script" phase --binary "$binary" --seed "$base/seed" \
       --work "$base/$phase" --runner "$runner" --phase "$phase" --watch "$base/$phase/watch" || status=$?
