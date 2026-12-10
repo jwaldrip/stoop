@@ -1,0 +1,50 @@
+# Probe only: the Release workflow's `Build x86_64-apple-darwin` job sat in its
+# `cargo test --locked` step for 40 minutes on macos-15-intel and had to be
+# force-cancelled, which lost its log. This runs the same tests under a watchdog
+# that prints what is still running, and the mount table, before it stops them.
+name: S3 Intel hang probe
+on:
+  push:
+    branches: [probe/s3-intel-hang]
+permissions:
+  contents: read
+jobs:
+  intel:
+    name: macOS Intel cargo test with a watchdog
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test under a watchdog
+        run: |
+          set +e
+          log="$RUNNER_TEMP/test.log"
+          : > "$log"
+          (
+            sleep 1620
+            echo "WATCHDOG: tests still running after 27 minutes"
+            echo "--- last 60 log lines"
+            tail -n 60 "$log"
+            echo "--- processes"
+            ps -axo pid,ppid,pgid,stat,etime,command | grep -E 'stoop|cargo|deps/|umount|mount_nfs|diskutil' | grep -v grep
+            echo "--- mounts"
+            mount
+            echo "--- forcing NFS mounts off"
+            mount | awk '/nfs/ {print $3}' | while read -r point; do
+              echo "forcing $point"
+              sudo -n diskutil unmount force "$point" || sudo -n umount -f "$point" || true
+            done
+            sleep 20
+            echo "--- processes after the forced unmount"
+            ps -axo pid,ppid,pgid,stat,etime,command | grep -E 'stoop|deps/' | grep -v grep
+            pkill -9 -f 'target/debug/deps'
+            pkill -9 -f 'target/debug/stoop'
+            echo "WATCHDOG: done"
+          ) &
+          watchdog=$!
+          cargo test --locked --no-fail-fast 2>&1 | tee "$log"
+          status=${PIPESTATUS[0]}
+          kill "$watchdog" 2>/dev/null
+          echo "cargo test exit status: $status"
+          exit "$status"
