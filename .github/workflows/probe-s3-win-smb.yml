@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recipe: [alias-second, alias-pile, alias-case, alias-dot, simultaneous, nested]
+        recipe: [alias-live]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -173,6 +173,7 @@ jobs:
             $names = @('--1.ipv6-literal.net', '0--1.ipv6-literal.net', '--0001.ipv6-literal.net', '0-0-0-0-0-0-0-1.ipv6-literal.net', '0000-0000-0000-0000-0000-0000-0000-0001.ipv6-literal.net')
             $target = switch ($env:RECIPE) {
               'alias-second' { $names[1] }
+              'alias-live' { $names[1] }
               'alias-pile' { $names[4] }
               'alias-case' { '--1.IPV6-LITERAL.NET' }
               'alias-dot' { 'localhost.' }
@@ -197,11 +198,18 @@ jobs:
               }
               $script:mode = if ($env:RECIPE -eq 'alias-dot') { 'nameddot' } else { 'named6' }
               $script:probeName = $target
-              $answer = Finish-Launch (Start-Launch $short)
+              $newSignal = Join-Path $base "new-signal-$round"
+              $newRelease = Join-Path $base "new-release-$round"
+              $newRun = Start-Launch $gated $newSignal $newRelease
+              Wait-Condition { (Test-Path -LiteralPath $newSignal) -or $newRun.Process.HasExited } 30 'new mapped launch'
+              if ($newRun.Process.HasExited) { $failed = Finish-Launch $newRun; throw "ALIAS_NEW_FAILED round=$round err=$($failed.Err)" }
+              $newFile = [IO.File]::ReadAllText($newSignal)
+              try { $value = $holders[0].ReadByte(); Write-Host "ALIAS_OLD_READ_LIVE round=$round new_file=$newFile byte=$value" }
+              catch { Write-Host "ALIAS_OLD_READ_LIVE round=$round new_file=$newFile error=$($_.Exception.InnerException.Message)" }
+              [IO.File]::WriteAllText($newRelease, 'exit')
+              $answer = Finish-Launch $newRun
               if ($answer.Ok) { $passes++ } else { $failures++ }
               Write-Host "ALIAS_RESULT recipe=$env:RECIPE round=$round held=$count target=$target ok=$($answer.Ok) code=$($answer.Code) err=$($answer.Err)"
-              try { $value = $holders[0].ReadByte(); Write-Host "ALIAS_OLD_READ round=$round byte=$value" }
-              catch { Write-Host "ALIAS_OLD_READ round=$round error=$($_.Exception.InnerException.Message)" }
               foreach ($holder in $holders) { try { $holder.Dispose() } catch { Write-Host "ALIAS_DISPOSE $($_.Exception.Message)" } }
             }
             Write-Host "ALIAS_SUMMARY recipe=$env:RECIPE passes=$passes failures=$failures total=20"
