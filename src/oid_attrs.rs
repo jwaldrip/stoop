@@ -101,6 +101,8 @@ pub struct Epoch {
 pub struct Watch {
     names: BTreeSet<PathBuf>,
     inodes: BTreeSet<(u64, u64)>,
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    checkout: Option<PathBuf>,
 }
 
 impl Watch {
@@ -116,6 +118,68 @@ impl Watch {
     pub fn is_watched_file(&self, metadata: &std::fs::Metadata) -> bool {
         metadata.is_file() && file_identity(metadata).is_some_and(|id| self.inodes.contains(&id))
     }
+}
+
+/// Whether written names or their current identities can invalidate an epoch.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub fn writes_invalidate<P: AsRef<Path>>(
+    epoch: &Epoch,
+    written_paths: impl IntoIterator<Item = P>,
+) -> bool {
+    let Some(root) = epoch.watch.checkout.as_deref() else {
+        return written_paths.into_iter().next().is_some();
+    };
+    let mut resolver = crate::pathutil::Physical::new(root, root);
+    written_paths.into_iter().any(|path| {
+        let path = path.as_ref();
+        if !path.is_absolute() {
+            return true;
+        }
+        let link_meta = match std::fs::symlink_metadata(path) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if is_absent(&error) => None,
+            Err(_) => return true,
+        };
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => Some(metadata),
+            Err(error) if is_absent(&error) => None,
+            Err(_) => return true,
+        };
+        let Some(physical) = resolver.locate(path).map(|location| location.path) else {
+            return true;
+        };
+        if epoch.watch.names_contain(&physical)
+            || metadata
+                .as_ref()
+                .is_some_and(|metadata| epoch.watch.is_watched_file(metadata))
+        {
+            return true;
+        }
+        let physical = if link_meta.is_some_and(|metadata| metadata.file_type().is_symlink()) {
+            match std::fs::canonicalize(path) {
+                Ok(target) => target,
+                Err(error) if is_absent(&error) => physical,
+                Err(_) => return true,
+            }
+        } else {
+            physical
+        };
+        if epoch.watch.names_contain(&physical) {
+            return true;
+        }
+        if !physical.starts_with(root) {
+            return false;
+        }
+        physical.starts_with(&epoch.git_dir)
+            || physical.starts_with(&epoch.common_dir)
+            || physical
+                .file_name()
+                .is_some_and(|name| name == ".gitattributes")
+            || physical
+                .components()
+                .any(|component| component.as_os_str() == ".git")
+            || metadata.is_some_and(|metadata| metadata.is_file() && metadata.nlink() > 1)
+    })
 }
 
 // Limit every response, including large index and attribute reports. An
@@ -478,15 +542,19 @@ const HARMLESS_GIT_ENV: &[&[u8]] = &[
     b"GIT_TERMINAL_PROMPT",
 ];
 
-/// Capture the repository's configuration and attribute batch for the known
-/// worktree paths, for this process. An inherited `GIT_*` variable declines the
-/// capture unless it is in `HARMLESS_GIT_ENV`, because Git's environment can
-/// select attribute sources, object formats or directories that this capture
-/// does not model.
+/// Capture the repository's configuration and attribute batch for the known worktree paths.
+/// Refuse Git environment overrides except the harmless variables and the launch guard's own
+/// verified maintenance settings.
 pub fn capture(root: &Path) -> Option<Epoch> {
+    let guarded_maintenance = crate::run::guarded_maintenance_env_is_clean();
     let declined = std::env::vars_os().any(|(key, _)| {
         let key = key.as_encoded_bytes();
-        key.starts_with(b"GIT_") && !HARMLESS_GIT_ENV.contains(&key)
+        let injected = guarded_maintenance
+            && (key == b"GIT_CONFIG_COUNT"
+                || std::str::from_utf8(key)
+                    .ok()
+                    .is_some_and(|name| crate::run::maintenance_override(name, 0)));
+        key.starts_with(b"GIT_") && !HARMLESS_GIT_ENV.contains(&key) && !injected
     });
     if declined {
         return None;
@@ -505,6 +573,11 @@ pub(crate) fn snapshot(root: &Path) -> Option<Epoch> {
     let (git_dir, common_dir) = repo_dirs(&root)?;
     let autocrlf = config(&root)?;
     let watch = build_watch(&git_dir, &external_sources(&root)?)?;
+    #[cfg(any(target_os = "linux", all(test, unix)))]
+    let watch = Watch {
+        checkout: Some(root.clone()),
+        ..watch
+    };
     let paths = known_paths(&root)?;
     if !safe_worktree_sources(&root, &paths) {
         return None;
@@ -1134,6 +1207,127 @@ mod tests {
         Repo(fs::canonicalize(path).unwrap())
     }
 
+    fn invalidation_fixture() -> (Repo, Epoch, PathBuf, PathBuf) {
+        let base = scratch("write-invalidation");
+        let root = base.0.join("checkout");
+        let outside = base.0.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let epoch = Epoch {
+            basis: HashMap::new(),
+            git_dir: root.join("git-store"),
+            common_dir: root.join("common-store"),
+            watch: Watch {
+                checkout: Some(root.clone()),
+                ..Watch::default()
+            },
+        };
+        (base, epoch, root, outside)
+    }
+
+    #[test]
+    fn written_paths_invalidate_each_checkout_rule() {
+        let (_base, mut epoch, root, _) = invalidation_fixture();
+        let watched = root.join("watched");
+        epoch.watch.names.insert(watched.clone());
+        assert!(writes_invalidate(&epoch, [&watched]), "watched name");
+        for (path, why) in [
+            (root.join("nested/.gitattributes"), "attributes basename"),
+            (root.join("nested/.git/config"), "git path component"),
+            (root.join("git-store/objects/object"), "git directory"),
+            (root.join("common-store/objects/object"), "common directory"),
+        ] {
+            assert!(writes_invalidate(&epoch, [&path]), "{why}");
+        }
+
+        let linked = root.join("linked");
+        fs::write(&linked, b"x").unwrap();
+        fs::hard_link(&linked, root.join("second-name")).unwrap();
+        assert!(writes_invalidate(&epoch, [&linked]), "hard-linked file");
+
+        let watched_inode = root.join("watched-inode");
+        fs::write(&watched_inode, b"x").unwrap();
+        let metadata = fs::metadata(&watched_inode).unwrap();
+        assert_eq!(metadata.nlink(), 1);
+        epoch.watch.inodes.insert(file_identity(&metadata).unwrap());
+        assert!(writes_invalidate(&epoch, [&watched_inode]), "watched inode");
+
+        let ordinary = root.join("ordinary");
+        fs::write(&ordinary, b"x").unwrap();
+        assert!(!writes_invalidate(&epoch, [&ordinary]));
+        assert!(writes_invalidate(&epoch, [&ordinary, &watched]));
+        assert!(!writes_invalidate(&epoch, std::iter::empty::<&Path>()));
+    }
+
+    #[test]
+    fn outside_paths_only_invalidate_watched_names_or_inodes() {
+        let (_base, mut epoch, root, outside) = invalidation_fixture();
+        epoch.git_dir = outside.join("git-store");
+        epoch.common_dir = outside.join("common-store");
+        let watched = outside.join("watched");
+        epoch.watch.names.insert(watched.clone());
+        assert!(writes_invalidate(&epoch, [&watched]), "watched name");
+
+        let watched_inode = outside.join("watched-inode");
+        fs::write(&watched_inode, b"x").unwrap();
+        let metadata = fs::metadata(&watched_inode).unwrap();
+        assert_eq!(metadata.nlink(), 1);
+        epoch.watch.inodes.insert(file_identity(&metadata).unwrap());
+        assert!(writes_invalidate(&epoch, [&watched_inode]), "watched inode");
+
+        let linked = outside.join("linked");
+        fs::write(&linked, b"x").unwrap();
+        fs::hard_link(&linked, outside.join("second-name")).unwrap();
+        for path in [
+            outside.join("ordinary"),
+            outside.join(".gitattributes"),
+            outside.join("nested/.git/config"),
+            outside.join("git-store/objects/object"),
+            outside.join("common-store/objects/object"),
+            linked,
+            root.join("ordinary"),
+        ] {
+            assert!(!writes_invalidate(&epoch, [&path]), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn written_symlinks_are_checked_by_name_and_target() {
+        let (_base, mut epoch, root, outside) = invalidation_fixture();
+        let attributes = root.join(".gitattributes");
+        fs::write(&attributes, b"* text\n").unwrap();
+        let outside_link = outside.join("attributes-link");
+        std::os::unix::fs::symlink(&attributes, &outside_link).unwrap();
+        assert!(writes_invalidate(&epoch, [&outside_link]));
+
+        let target = outside.join("target");
+        fs::write(&target, b"x").unwrap();
+        let watched_link = outside.join("watched-link");
+        std::os::unix::fs::symlink(&target, &watched_link).unwrap();
+        epoch.watch.names.insert(watched_link.clone());
+        assert!(writes_invalidate(&epoch, [&watched_link]));
+        let other_link = outside.join("other-link");
+        std::os::unix::fs::symlink(&target, &other_link).unwrap();
+        assert!(!writes_invalidate(&epoch, [&other_link]));
+    }
+
+    #[test]
+    fn captured_epoch_keeps_the_checkout_for_write_checks() {
+        let repo = Repo::new();
+        let root = fs::canonicalize(&repo.0).unwrap();
+        let epoch = snapshot(&root).unwrap();
+        assert!(writes_invalidate(&epoch, [&root.join(".gitattributes")]));
+        assert!(!writes_invalidate(&epoch, [&root.join("plain.txt")]));
+    }
+
+    #[test]
+    fn unavailable_checkout_declines_written_paths() {
+        let (_base, mut epoch, root, _) = invalidation_fixture();
+        epoch.watch.checkout = None;
+        assert!(writes_invalidate(&epoch, [&root.join("ordinary")]));
+        assert!(!writes_invalidate(&epoch, std::iter::empty::<&Path>()));
+    }
+
     #[test]
     fn watch_names_every_name_on_the_way_to_a_source() {
         let base = scratch("watch-names");
@@ -1410,6 +1604,98 @@ mod tests {
                 out.status.success(),
                 "{name}: {}",
                 String::from_utf8_lossy(&out.stdout)
+            );
+        }
+    }
+
+    #[test]
+    fn guarded_git_env_probe_child() {
+        let Some(root) = std::env::var_os("STOOP_GUARDED_GIT_ENV_PROBE") else {
+            return;
+        };
+        let case = std::env::var("STOOP_GUARDED_GIT_ENV_CASE").unwrap();
+        match case.as_str() {
+            "preexisting-pair" => {
+                std::env::set_var("GIT_CONFIG_COUNT", "1");
+                std::env::set_var("GIT_CONFIG_KEY_0", "core.attributesfile");
+                std::env::set_var("GIT_CONFIG_VALUE_0", "/other");
+            }
+            "shadowed-pair" => {
+                std::env::set_var("GIT_CONFIG_KEY_0", "core.attributesfile");
+                std::env::set_var("GIT_CONFIG_VALUE_0", "/other");
+            }
+            "attribute-source" => std::env::set_var("GIT_ATTR_SOURCE", "HEAD"),
+            "unknown-override" => std::env::set_var("GIT_UNRECOGNIZED_OVERRIDE", "1"),
+            "spoofed-pairs" => {
+                for (key, value) in crate::run::maintenance_env() {
+                    std::env::set_var(key, value);
+                }
+                assert!(capture(Path::new(&root)).is_none());
+                return;
+            }
+            _ => {}
+        }
+        let _guard = crate::run::LaunchEnvGuard::apply(&[]);
+        match case.as_str() {
+            "changed-value" => std::env::set_var("GIT_CONFIG_VALUE_0", "true"),
+            "changed-position" => std::env::set_var("GIT_CONFIG_KEY_0", "gc.auto"),
+            "extra-pair" => {
+                std::env::set_var("GIT_CONFIG_COUNT", "3");
+                std::env::set_var("GIT_CONFIG_KEY_2", "core.attributesfile");
+                std::env::set_var("GIT_CONFIG_VALUE_2", "/other");
+            }
+            "extra-inactive-pair" => {
+                std::env::set_var("GIT_CONFIG_KEY_2", "core.attributesfile");
+                std::env::set_var("GIT_CONFIG_VALUE_2", "/other");
+            }
+            "nested" => {
+                assert!(capture(Path::new(&root)).is_some());
+                {
+                    let _inner = crate::run::LaunchEnvGuard::apply(&[]);
+                    assert!(capture(Path::new(&root)).is_none());
+                }
+                assert!(capture(Path::new(&root)).is_some());
+                return;
+            }
+            _ => {}
+        }
+        assert_eq!(
+            capture(Path::new(&root)).is_some(),
+            case == "clean",
+            "{case}"
+        );
+    }
+
+    #[test]
+    fn only_fresh_exact_guarded_maintenance_keeps_the_epoch() {
+        let repo = Repo::new();
+        for case in [
+            "clean",
+            "preexisting-pair",
+            "shadowed-pair",
+            "changed-value",
+            "changed-position",
+            "extra-pair",
+            "extra-inactive-pair",
+            "attribute-source",
+            "unknown-override",
+            "spoofed-pairs",
+            "nested",
+        ] {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "oid_attrs::tests::guarded_git_env_probe_child"])
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &repo.0)
+                .env("STOOP_GUARDED_GIT_ENV_PROBE", &repo.0)
+                .env("STOOP_GUARDED_GIT_ENV_CASE", case)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{case}: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
             );
         }
     }
