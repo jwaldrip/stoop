@@ -54,6 +54,29 @@ pub fn stoop() -> Command {
     result
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Observer {
+    Overlay,
+    Ptrace,
+    Dtrace,
+    Unavailable,
+}
+
+pub fn observer() -> Observer {
+    match std::env::var("STOOP_OBSERVER").as_deref() {
+        Ok("overlay") => Observer::Overlay,
+        Ok("ptrace") => Observer::Ptrace,
+        Ok("dtrace") => Observer::Dtrace,
+        _ if cfg!(target_os = "linux") => Observer::Ptrace,
+        _ if cfg!(target_os = "macos")
+            && std::env::var("STOOP_MACOS_TRACE").as_deref() == Ok("dtrace") =>
+        {
+            Observer::Dtrace
+        }
+        _ => Observer::Unavailable,
+    }
+}
+
 thread_local! {
     static TRACER_PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
