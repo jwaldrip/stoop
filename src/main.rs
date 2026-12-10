@@ -123,7 +123,7 @@ OPTIONS
   --env NAME        count this variable, even if it is not mentioned
   --ignore-env NAME exempt a variable (unless also named by --env)
   --no-learn-volatile  do not update the local volatility history
-  --allow-network   the overlay never tracks network access; allow it with a tracer
+  --allow-network   accepted for compatibility; the overlay does not track network access
   --observer KIND   select auto or overlay (both use overlay)
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
@@ -162,8 +162,6 @@ ENVIRONMENT
   STOOP_SHIMS       default, off, or a comma-separated list of opt-in runtime hooks
   STOOP_SHIM_HOME   per-user runtime hook installation and event directory
   STOOP_SHIM_DIAGNOSTIC=1  report hook evidence without recording on untraced hosts
-  STOOP_DTRACE_DIAGNOSTIC=1  with --observer dtrace on macOS, print what DTrace saw.
-                    Records nothing. `list` adds paths and processes; `raw` prints tracer lines
   STOOP_PASS_ENV    comma- or space-separated OIDC request variable names to pass;
                     requires --allow-id-token and disables proof use for the run
   STOOP_RESTORE     output paths to capture and restore, one per line

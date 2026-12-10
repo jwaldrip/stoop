@@ -69,6 +69,30 @@ fn the_exit_code_comes_through_and_the_run_says_it_was_not_traced() {
 }
 
 #[test]
+fn unavailable_observer_preserves_prior_proof_on_success_and_failure() {
+    if support::windows_overlay_supported() {
+        return;
+    }
+    let w = Work::new("prior-proof");
+    let proofs = w.dir.join("store").join("proofs");
+    fs::create_dir_all(&proofs).unwrap();
+    let path = proofs.join("held.json");
+    let before = b"prior proof bytes";
+    fs::write(&path, before).unwrap();
+    for code in ["0", "3"] {
+        let script = format!("echo command-ran & exit /b {code}");
+        let out = w.stoop(&[
+            "run", "--root", ".", "--key", "held", "--", "cmd", "/c", &script,
+        ]);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), code.parse::<i32>().ok(), "{stderr}");
+        assert!(stderr.contains("not traced"), "{stderr}");
+        assert!(text(&out.stdout).contains("command-ran"), "{stderr}");
+        assert_eq!(fs::read(&path).unwrap().as_slice(), before.as_slice());
+    }
+}
+
+#[test]
 fn an_ntstatus_exit_code_is_the_code_stoop_exits_with() {
     if support::windows_overlay_supported() {
         return;
