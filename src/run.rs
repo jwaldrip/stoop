@@ -7651,7 +7651,7 @@ pub(crate) struct Assembled {
     pub(crate) inputs: Vec<Input>,
     pub(crate) outputs: Vec<Input>,
     removed: Vec<String>,
-    priors: Vec<Input>,
+    pub(crate) priors: Vec<Input>,
     read_reasons: Vec<String>,
     write_reasons: Vec<String>,
     stats: Vec<RecordedStat>,
@@ -7777,6 +7777,7 @@ pub(crate) fn assemble_with(
         mut inputs,
         reasons: read_reasons,
         stats,
+        held_absent,
     } = build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
     for path in &trace.socket_absences {
         let Some(name) = path.to_str() else {
@@ -7812,8 +7813,9 @@ pub(crate) fn assemble_with(
     if !trace.socket_absences.is_empty() {
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let (outputs, removed, write_reasons, verified) = build_outputs(real_root, &written, trace);
-    let priors = build_priors(trace);
+    let (outputs, removed, write_reasons, verified) =
+        build_outputs(real_root, &written, trace, &held_absent);
+    let priors = build_priors_with(trace, &held_absent);
     if !verified.is_empty() {
         let original_len = inputs.len();
         for key in verified {
@@ -7864,6 +7866,7 @@ fn build_outputs(
     real_root: &Path,
     written: &BTreeSet<String>,
     trace: &Trace,
+    held_absent: &BTreeSet<String>,
 ) -> (Vec<Input>, Vec<String>, Vec<String>, Vec<String>) {
     let keys: Vec<&String> = written
         .iter()
@@ -7883,7 +7886,8 @@ fn build_outputs(
                 (id.starts_with("f:") || id.starts_with("x:"))
                     && trace.priors.get(key).is_some_and(|prior| prior != id)
             });
-        if direct || landing_verified(trace, key, output_id, &post) {
+        if (direct || landing_verified(trace, key, output_id, &post)) && !held_absent.contains(key)
+        {
             verified.push(key.clone());
         }
         match id.map(|(id, _)| id) {
@@ -7905,12 +7909,26 @@ fn build_outputs(
 }
 
 /// The state of each in-scope path before the run first wrote it, sorted by path.
+#[cfg(test)]
 pub fn build_priors(trace: &Trace) -> Vec<Input> {
+    build_priors_with(trace, &BTreeSet::new())
+}
+
+/// `build_priors`, with the paths in `held_absent` (T8) recorded as absent, since they bind nothing.
+fn build_priors_with(trace: &Trace, held_absent: &BTreeSet<String>) -> Vec<Input> {
     trace
         .priors
         .iter()
         .filter(|(path, _)| !path.split('/').any(|part| is_git_name(OsStr::new(part))))
         .map(|(path, id)| {
+            if held_absent.contains(path) {
+                return Input {
+                    path: path.clone(),
+                    id: "a".to_owned(),
+                    oid: None,
+                    oid_basis: None,
+                };
+            }
             let basis = (!trace.oid_attrs_changed)
                 .then(|| trace.prior_oid_bases.get(path))
                 .flatten();
@@ -8055,6 +8073,7 @@ struct BuiltInputs {
     inputs: Vec<Input>,
     reasons: Vec<String>,
     stats: Vec<RecordedStat>,
+    held_absent: BTreeSet<String>,
 }
 
 /// `build_inputs`, with the root listing decided by the caller. Only unit proofs pass `Record`.
@@ -8278,6 +8297,19 @@ fn build_inputs_with(
     } else {
         None
     };
+    // A path the tracked rule holds as absent from git binds no prior (T8): its prior is recorded as
+    // absent, so a restored or stale file never stops a proof from being reused. `.git` never counts.
+    let held_absent: BTreeSet<String> = match &names {
+        Some(names) => trace
+            .priors
+            .keys()
+            .chain(written.iter())
+            .filter(|key| !key.split('/').any(|part| is_git_name(OsStr::new(part))))
+            .filter(|key| crate::input::held_absent(names, &real_root, key.as_str()))
+            .cloned()
+            .collect(),
+        None => BTreeSet::new(),
+    };
     // A candidate the tracked rule drops is held through its top-most untracked prefix, so a later `git
     // add` of it changes the proof (T7). Nothing under `.git` gets a marker (G1), and neither does an
     // ignored path.
@@ -8433,6 +8465,7 @@ fn build_inputs_with(
         inputs: out,
         reasons,
         stats: stats.into_values().collect(),
+        held_absent,
     })
 }
 
@@ -9704,26 +9737,26 @@ mod direct_promotion_tests {
         let mut trace = Trace::default();
         trace.priors.insert("f".into(), "f:before".into());
 
-        let (outputs, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (outputs, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert!(verified.is_empty());
         trace.bound_priors.insert("f".into());
-        let (_, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert_eq!(verified, ["f"]);
 
         trace.priors.insert("f".into(), outputs[0].id.clone());
-        let (_, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert!(verified.is_empty(), "equal IDs retain the legacy proof");
         trace.priors.remove("f");
-        let (_, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert!(verified.is_empty(), "a missing prior cannot be promoted");
 
         trace.priors.insert("f".into(), "f:before".into());
         std::fs::remove_file(&path).unwrap();
-        let (_, removed, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, removed, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert_eq!(removed, ["f"]);
         assert!(verified.is_empty(), "a removed output cannot be promoted");
         std::fs::create_dir(&path).unwrap();
-        let (_, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert!(verified.is_empty(), "a directory cannot be promoted");
         std::fs::remove_dir_all(root).unwrap();
     }

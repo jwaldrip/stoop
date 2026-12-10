@@ -1549,3 +1549,69 @@ fn review_t7_a_held_path_that_disappears_from_disk_still_proves() {
     std::fs::remove_dir_all(fixture.0.join(".cargo")).unwrap();
     assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
 }
+
+// Overlay decision T8: a path git does not track binds no prior. Its prior is recorded as absent, so a
+// restored or stale file never stops a proof from being reused.
+
+#[cfg(unix)]
+#[test]
+fn review_t8_untracked_output_records_its_prior_as_absent_and_binds_nothing() {
+    let fixture = git_checkout(
+        &[("src/a.rs", b"tracked"), ("cache/out", b"stale")],
+        &["src/a.rs"],
+    );
+    let recorded = record_with(&fixture, |host| {
+        read_path(host, "cache/out");
+        host.write(walk(host, "cache/out"), 0, b"fresh").unwrap();
+    })
+    .unwrap();
+    let prior = recorded
+        .priors
+        .iter()
+        .find(|input| input.path == "cache/out");
+    assert_eq!(
+        prior.map(|input| input.id.as_str()),
+        Some("a"),
+        "{:?}",
+        input_paths(&recorded.priors)
+    );
+    assert!(
+        !input_has(&recorded.inputs, "cache/out"),
+        "{:?}",
+        input_paths(&recorded.inputs)
+    );
+    assert!(recorded
+        .outputs
+        .iter()
+        .any(|output| output.path == "cache/out" && output.id.starts_with("f:")));
+}
+
+#[cfg(unix)]
+#[test]
+fn control_t8_tracked_output_keeps_its_prior_and_binds_it() {
+    let fixture = git_checkout(&[("src/a.rs", b"tracked")], &["src/a.rs"]);
+    let prior = crate::input::identify(&fixture.0.join("src/a.rs"), true, false).unwrap();
+    let recorded = record_with(&fixture, |host| {
+        read_path(host, "src/a.rs");
+        host.write(walk(host, "src/a.rs"), 0, b"fresh").unwrap();
+    })
+    .unwrap();
+    let bound = recorded
+        .priors
+        .iter()
+        .find(|input| input.path == "src/a.rs");
+    assert_eq!(
+        bound.map(|input| input.id.as_str()),
+        Some(prior.as_str()),
+        "{:?}",
+        input_paths(&recorded.priors)
+    );
+    assert!(
+        recorded
+            .inputs
+            .iter()
+            .any(|input| input.path == "src/a.rs" && input.id == prior),
+        "{:?}",
+        input_paths(&recorded.inputs)
+    );
+}

@@ -468,6 +468,13 @@ pub(crate) fn tracks_path(names: &TrackedNames, rel: &str, abs: &Path) -> bool {
     names.tracks_file(rel, abs) || names.tracks_dir(rel, abs)
 }
 
+/// Whether the tracked rule holds `rel` as absent from git: the rule applies at `rel`, and git tracks
+/// neither the path nor anything beneath it. The prior of such a path binds no bytes (T8).
+pub(crate) fn held_absent(names: &TrackedNames, root: &Path, rel: &str) -> bool {
+    let abs = root.join(rel);
+    tracked_listing_applies(root, &abs) && !tracks_path(names, rel, &abs)
+}
+
 /// The path a candidate the tracked rule drops is held under: its top-most prefix that git does not
 /// track. Once the candidate is tracked, that prefix is too, so the proof's verdict changes (T7). A
 /// candidate with no untracked prefix is its own marker.

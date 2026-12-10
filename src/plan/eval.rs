@@ -1930,6 +1930,34 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
     }
 
+    #[test]
+    fn an_untracked_output_prior_proves_until_git_tracks_the_path() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("cache")).unwrap();
+        fs::write(f.root.join("cache/out"), b"restored").unwrap();
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("cache", "a"), input("cache/out", "a")]);
+        first.outputs.push(input("cache", "d"));
+        first.outputs.push(input("cache/out", &file_id(b"built")));
+        f.install(vec![first]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        commit_paths(&mut f, &["cache/out"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::PriorChanged);
+    }
+
+    #[test]
+    fn a_tracked_output_prior_still_binds_its_bytes() {
+        let mut f = Fixture::new();
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("dir/a", &file_id(b"tracked"))]);
+        first.outputs.push(input("dir/a", &file_id(b"built")));
+        f.install(vec![first]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(f.root.join("dir/a"), b"changed").unwrap();
+        commit_paths(&mut f, &["dir/a"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::PriorChanged);
+    }
+
     fn fixture_with_ignored_tracked_name() -> Fixture {
         let mut f = Fixture::new();
         fs::write(f.root.join("dir/ign"), b"ignored").unwrap();
