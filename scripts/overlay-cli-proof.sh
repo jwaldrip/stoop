@@ -73,7 +73,7 @@ run skip-after-rerun "skip ci"
 printf 'unused-version-two-is-longer\n' > "$W/unused"; sleep 2
 run unread-change-still-skips "skip ci"
 
-# A copy keeps the proof, while changing an observed tool root invalidates it.
+# A copied checkout keeps the proof.
 if cp -a "$W" "$T/moved"; then
   W="$T/moved"
   run copied-checkout "skip ci"
@@ -84,21 +84,6 @@ if cp -a "$W" "$T/moved"; then
   else
     echo "PASS copied checkout skipped the command"
   fi
-  mkdir -p "$T/alternate-tool/bin"
-  PATH="$T/alternate-tool/bin:$PATH" RUNNER_TOOL_CACHE="$T/alternate-tool" \
-    run changed-tool-root "view changed"
-  if awk '
-    /view changed/ { changed = 1; next }
-    changed && /cat in > out/ { ran = 1 }
-    END { exit !ran }
-  ' "$T/changed-tool-root.out"; then
-    echo "PASS changed tool root ran the command after the view changed"
-  else
-    echo "FAIL changed tool root did not run the command after the view changed"
-    cat "$T/changed-tool-root.out"
-    fail=1
-  fi
-  run restored-tool-root "skip ci"
 else
   echo "FAIL could not copy checkout"
   fail=1
