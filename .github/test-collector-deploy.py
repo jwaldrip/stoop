@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -318,6 +319,110 @@ esac
                 for value in ("stoop-example", "123456", "private-token"):
                     self.assertNotIn(value, result.stderr)
 
+
+    def runtime_fixture(self):
+        spec = importlib.util.spec_from_file_location("plan_fixtures", ROOT / "collector/terraform/check_plan_test.py")
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        path = self.directory / "runtime-plan.json"
+        path.write_text(json.dumps(fixtures.plan("runtime")))
+        return path
+
+    def record_terraform_plans(self):
+        self._fake("terraform", r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[1] == "plan":
+    files = {arg.partition("=")[2]: Path(arg.partition("=")[2]).read_text() for arg in args if arg.startswith("-var-file=")}
+    with open(os.environ["TF_CALLS"], "a") as calls:
+        calls.write(json.dumps({"args": args, "files": files}) + "\n")
+elif args[1] == "show":
+    sys.stdout.write(Path(os.environ["MOCK_PLAN"]).read_text())
+elif args[1] not in ("init", "apply"):
+    sys.exit(9)
+''')
+
+    def assert_boolean_var_files(self, calls, value, count):
+        recorded = [json.loads(line) for line in calls.read_text().splitlines()]
+        self.assertEqual(len(recorded), count)
+        for call in recorded:
+            self.assertEqual([arg for arg in call["args"] if "passes_provisioned" in arg], [])
+            self.assertEqual(len(call["files"]), 1, call["args"])
+            [(path, text)] = call["files"].items()
+            self.assertTrue(Path(path).is_absolute(), path)
+            values = json.loads(text)
+            self.assertEqual(set(values), {"passes_provisioned"})
+            self.assertIs(values["passes_provisioned"], value == "true")
+
+    def test_runtime_apply_plans_take_boolean_passes_var_file(self):
+        calls = self.directory / "terraform-calls"
+        self.record_terraform_plans()
+        passvars = self.directory / "stoop-runtime-passes.tfvars.json"
+        variables = {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
+                     "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
+                     "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=5, update=0, replace=0, delete=0, no-op=0"}
+        for value in ("true", "false"):
+            with self.subTest(value=value):
+                calls.unlink(missing_ok=True)
+                result = self.run_step("Apply runtime plan", **(variables | {"STOOP_PASSES_PROVISIONED": value}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_boolean_var_files(calls, value, count=2)
+                self.assertFalse(passvars.exists())
+        for value in ("True", "1", "yes", "", "true "):
+            with self.subTest(value=value):
+                calls.unlink(missing_ok=True)
+                result = self.run_step("Apply runtime plan", **(variables | {"STOOP_PASSES_PROVISIONED": value}))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid passes provisioning switch.", result.stderr)
+                self.assertFalse(calls.exists())
+                self.assertFalse(passvars.exists())
+
+    def test_readonly_runtime_preview_takes_boolean_passes_var_file(self):
+        repo = self.directory / "repo"
+        for name in ("collector/scripts/plan-readonly.sh", "collector/scripts/validate-ci-context.sh",
+                     "collector/terraform/check-plan.py", "collector/terraform/plan-report.py",
+                     "collector/internal/store/firestore/indexes.json"):
+            (repo / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, repo / name)
+        for name in ("bootstrap", "runtime", "contract", "passes"):
+            shutil.copytree(ROOT / "collector/terraform" / name, repo / "collector/terraform" / name,
+                            ignore=shutil.ignore_patterns(".terraform"))
+        self._fake("gcloud", r'''#!/usr/bin/env bash
+set -eu
+case "$1 $2" in
+  "storage buckets") printf '{}\n' ;;
+  "auth print-access-token") printf 'token\n' ;;
+  *) exit 90 ;;
+esac
+''')
+        self._fake("curl", "#!/usr/bin/env bash\nprintf 404\n")
+        calls = self.directory / "terraform-calls"
+        self.record_terraform_plans()
+        temp = self.directory / "runner-temp"
+        temp.mkdir()
+        env = self.env | {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
+                          "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary")}
+
+        def preview(value):
+            calls.unlink(missing_ok=True)
+            return subprocess.run(["bash", "collector/scripts/plan-readonly.sh", "runtime"], cwd=repo,
+                                  env=env | {"STOOP_PASSES_PROVISIONED": value},
+                                  capture_output=True, text=True, timeout=20, check=False)
+
+        for value in ("true", "false"):
+            with self.subTest(value=value):
+                result = preview(value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_boolean_var_files(calls, value, count=1)
+                self.assertEqual(list(temp.iterdir()), [])
+        for value in ("True", "1", "yes"):
+            with self.subTest(value=value):
+                result = preview(value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Invalid passes provisioning switch.", result.stderr)
+                self.assertFalse(calls.exists())
+                self.assertEqual(list(temp.iterdir()), [])
 
     def test_plan_and_proof_contract(self):
         self.assertEqual(
