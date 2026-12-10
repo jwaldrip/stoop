@@ -33,10 +33,16 @@ def main():
         "cwd=" + str(root) + "\nptrace=" + repr(command) + "\nnative=" + repr(workload) + "\n",
         encoding="utf-8")
     with (evidence / "ptrace.log").open("w", encoding="utf-8") as output:
-        observed = subprocess.run(command, cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT)
+        tracer_env = {**env, "MATRIX_NODE_PROBE": "1"}
+        observed = subprocess.run(command, cwd=root, env=tracer_env, stdout=output, stderr=subprocess.STDOUT)
     proof_path = store / "proofs" / "matrix.json"
     if proof_path.is_file():
         (evidence / "ptrace-proof.json").write_bytes(proof_path.read_bytes())
+    debug = [line for line in (evidence / "ptrace.log").read_text(encoding="utf-8").splitlines()
+             if "NODE_PROBE_" in line]
+    (evidence / "tracer-debug.log").write_text("\n".join(debug) + "\n", encoding="utf-8")
+    for line in debug:
+        print(line, flush=True)
     fixtures.restore(seed, root, "npm")
     trace = evidence / "native-strace.log"
     args = ["strace", "-f", "-yy", "-s", "4096", "-ttt", "-e", "trace=%file,chdir,fchdir",

@@ -34,6 +34,12 @@ jobs:
           path: ${{ runner.temp }}/matrix-bin
           run-id: 48521366422
           github-token: ${{ github.token }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build instrumented tracer
+        shell: bash
+        run: |
+          cargo build --locked --release --bin stoop
+          cp target/release/stoop "$RUNNER_TEMP/matrix-bin/stoop"
       - name: Install strace if needed
         shell: bash
         run: |

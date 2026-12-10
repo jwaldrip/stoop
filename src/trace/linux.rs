@@ -22,6 +22,49 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+thread_local! {
+    static NODE_PROBE_CURRENT: std::cell::RefCell<Option<(i32, i64, [u64; 6])>> = const { std::cell::RefCell::new(None) };
+    static NODE_PROBE_PENDING: std::cell::RefCell<HashSet<i32>> = std::cell::RefCell::new(HashSet::new());
+}
+
+fn node_probe_touch(path: &Path) {
+    if std::env::var_os("MATRIX_NODE_PROBE").is_none()
+        || !path
+            .as_os_str()
+            .as_bytes()
+            .windows(14)
+            .any(|w| w == b"node:internal/")
+    {
+        return;
+    }
+    NODE_PROBE_CURRENT.with(|context| {
+        if let Some((pid, nr, args)) = *context.borrow() {
+            let fd = args[0] as i32;
+            let raw0 = read_cstr(pid, args[0]).map(OsString::from_vec);
+            let raw1 = read_cstr(pid, args[1]).map(OsString::from_vec);
+            let cwd = fs::read_link(format!("/proc/{pid}/cwd"));
+            let fd_path = fs::read_link(format!("/proc/{pid}/fd/{fd}"));
+            eprintln!("NODE_PROBE_ENTRY pid={pid} nr={nr} fd={fd} fd_path={fd_path:?} cwd={cwd:?} raw0={raw0:?} raw1={raw1:?} path={}", path.display());
+            NODE_PROBE_PENDING.with(|pending| { pending.borrow_mut().insert(pid); });
+        } else {
+            eprintln!("NODE_PROBE_TOUCH_NO_SYSCALL path={}", path.display());
+        }
+    });
+}
+
+fn node_probe_waiting(pid: i32) -> bool {
+    NODE_PROBE_PENDING.with(|pending| pending.borrow().contains(&pid))
+}
+
+fn node_probe_finish(pid: i32) {
+    if NODE_PROBE_PENDING.with(|pending| pending.borrow_mut().remove(&pid)) {
+        eprintln!(
+            "NODE_PROBE_EXIT pid={pid} result={:?}",
+            syscall_exit_result(pid)
+        );
+    }
+}
+
 use std::time::{Duration, Instant};
 
 #[cfg(target_arch = "x86_64")]
@@ -1256,6 +1299,7 @@ fn run_inner<'a>(
         // stop occurs after the kernel has applied or rejected the mutation.
         let syscall_exit = libc::WIFSTOPPED(st) && libc::WSTOPSIG(st) == (libc::SIGTRAP | 0x80);
         if syscall_exit {
+            node_probe_finish(p);
             tr.after_witness_stop(p);
             tr.after_consumption_stop(p);
         } else {
@@ -1341,11 +1385,13 @@ fn run_inner<'a>(
                         || tr.pending_openat2.contains_key(&p)
                         || tr.pending_shim_open.contains_key(&p)
                         || tr.pending_accept.contains(&p)
-                        || tr.pending_listener.contains(&p),
+                        || tr.pending_listener.contains(&p)
+                        || node_probe_waiting(p),
                 );
             }
             e if e == libc::PTRACE_EVENT_SECCOMP => {
                 tr.on_syscall(p);
+                NODE_PROBE_CURRENT.with(|context| *context.borrow_mut() = None);
                 resume(
                     p,
                     0,
@@ -1356,7 +1402,8 @@ fn run_inner<'a>(
                         || tr.pending_openat2.contains_key(&p)
                         || tr.pending_shim_open.contains_key(&p)
                         || tr.pending_accept.contains(&p)
-                        || tr.pending_listener.contains(&p),
+                        || tr.pending_listener.contains(&p)
+                        || node_probe_waiting(p),
                 );
             }
             event @ (libc::PTRACE_EVENT_FORK
@@ -2222,6 +2269,7 @@ fn record_touch(
         rec.as_ref().map(|rec| (rec.ignore, rec.root.as_path())),
     );
 
+    node_probe_touch(&path);
     let entry = t.touched.entry(path);
     let path = entry.key();
     if let (Some(rec), Some(seen)) = (rec, t.seen.as_mut()) {
@@ -5008,6 +5056,7 @@ impl Tracer<'_> {
             }
             return;
         }
+        NODE_PROBE_CURRENT.with(|context| *context.borrow_mut() = Some((pid, nr, args)));
         #[cfg(feature = "fault-injection")]
         coverage_tap::syscall(pid, nr);
 
