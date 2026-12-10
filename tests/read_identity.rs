@@ -1012,7 +1012,7 @@ fn missing_parent_write_does_not_hide_external_edit() {
 
 #[test]
 #[ignore = "requires sudo mount --bind on an isolated Linux CI runner"]
-fn chmod_directory_through_bind_alias_is_recorded() {
+fn bind_alias_chmod_after_descendant_read_is_not_recorded() {
     use std::os::unix::fs::PermissionsExt;
     struct Mount(PathBuf);
     impl Drop for Mount {
@@ -1038,9 +1038,39 @@ fn chmod_directory_through_bind_alias_is_recorded() {
         "cat d/f >/dev/null; chmod 000 \"$ALIAS\"",
         &[("ALIAS", &alias)],
     );
+    assert_eq!(
+        fs::metadata(case.root().join("d"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0
+    );
     fs::set_permissions(case.root().join("d"), fs::Permissions::from_mode(0o700)).unwrap();
     drop(mount);
-    assert_recorded(&out, &case, "review-bind-chmod");
+    assert_not_recorded(
+        &out,
+        &case,
+        "review-bind-chmod",
+        "d/f changed while the command ran",
+    );
+
+    let control = run(
+        &case,
+        "review-chmod-overlay",
+        "cat d/f >/dev/null; chmod 000 d",
+        &[],
+    );
+    assert_eq!(
+        fs::metadata(case.root().join("d"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0
+    );
+    fs::set_permissions(case.root().join("d"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_recorded(&control, &case, "review-chmod-overlay");
 }
 
 #[test]

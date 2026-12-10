@@ -9706,6 +9706,7 @@ mod reason_override_tests {
             }))
             .unwrap();
             proof.provenance = Some(trace::Provenance::overlay());
+            proof.view = Some(overlay_view(&root, store.path()).unwrap().hash);
             proof.env = env.clone();
             proof.allow_network = Some(false);
             proof.env_relevance = Some(crate::env_relevance::record_all(
