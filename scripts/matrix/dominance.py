@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import unicodedata
 
 
 OVERLAY_TRACERS = {"overlay-nfs", "overlay-fuse", "overlay-smb"}
@@ -90,6 +91,38 @@ def _absent_ancestor(path, inputs, roots):
     return False
 
 
+class Tracked:
+    """Classify paths against the checkout's pre-recording Git index."""
+
+    def __init__(self, snapshot):
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("git"), bool):
+            raise ValueError("invalid tracked index snapshot")
+        self.git = snapshot["git"]
+        self.folds = bool(snapshot.get("folds"))
+        self.files = {self._key(path) for path in snapshot.get("files", [])}
+        self.nested = {self._key(path) for path in snapshot.get("nested", [])}
+        self.dirs = {""}
+        for path in self.files:
+            parts = path.split("/")
+            self.dirs.update("/".join(parts[:index]) for index in range(1, len(parts)))
+
+    def _key(self, path):
+        if not isinstance(path, str):
+            raise ValueError("invalid tracked path")
+        return unicodedata.normalize("NFD", path).casefold() if self.folds else path
+
+    def scope(self, path, checkout):
+        if any(part.casefold() == ".git" for part in path.relative_to(checkout).parts):
+            return "git"
+        if not self.git:
+            return "all"
+        key = self._key(path.relative_to(checkout).as_posix())
+        if key == ".":
+            key = ""
+        if any(key == nested or key.startswith(nested + "/") for nested in self.nested):
+            return "nested"
+        return "tracked" if key in self.files or key in self.dirs else "untracked"
+
 def unplannable_parity(trace, overlay, case):
     trace_reasons = trace.get("unplannable", [])
     overlay_reasons = overlay.get("unplannable", [])
@@ -110,18 +143,19 @@ def unplannable_parity(trace, overlay, case):
     return [violation]
 
 
-def compare(trace, overlay, roots, checkout, trace_checkout=None, *, case=None):
-    """Return input dominance and unplannable-parity violations.
-
-    Relative proof paths are rooted at the checkout, as in stoop's proof store.
-    When fixture trees were recorded at different paths, trace_checkout identifies
-    the tracer's checkout and its paths are translated to the overlay checkout.
-    """
+def assess(trace, overlay, roots, checkout, trace_checkout=None, *, case=None,
+           trace_tracked=None, overlay_tracked=None):
+    """Compare recorded paths under the index state captured with each proof."""
     checkout = _path(checkout, Path.cwd())
     trace_checkout = _path(trace_checkout or checkout, Path.cwd())
     roots = [_path(root, Path.cwd()) for root in roots]
     if not roots:
         raise ValueError("at least one overlay root is required")
+    if (trace_tracked is None) != (overlay_tracked is None):
+        raise ValueError("both tracked snapshots are required")
+    if trace_tracked is not None and trace_tracked != overlay_tracked:
+        raise ValueError("tracked index snapshots differ")
+    tracked = Tracked(trace_tracked or {"git": False})
     if trace.get("argv") != overlay.get("argv") or not isinstance(trace.get("argv"), list):
         raise ValueError("proofs have different or missing commands")
     if trace.get("cwd") != overlay.get("cwd"):
@@ -137,29 +171,41 @@ def compare(trace, overlay, roots, checkout, trace_checkout=None, *, case=None):
     priors = _entries(overlay, "priors", checkout)
     outputs = _entries(overlay, "outputs", checkout)
     excluded = [Path("/proc"), Path("/sys"), Path("/dev")]
-    violations = unplannable_parity(trace, overlay, case)
+    result = {"violations": unplannable_parity(trace, overlay, case),
+              "compared": 0, "untracked": [], "listings": []}
     for path, identities in sorted(trace_inputs.items(), key=lambda item: str(item[0])):
-        if not any(_under(path, root) for root in roots):
+        if not _under(path, checkout) or not any(_under(path, root) for root in roots):
             continue
         if any(_under(path, root) for root in excluded):
             continue
+        scope = tracked.scope(path, checkout)
         for identity in sorted(identities):
             observed = inputs.get(path, set())
+            details = {"path": str(path), "key": path.relative_to(checkout).as_posix(),
+                       "scope": scope, "tracer_id": identity,
+                       "overlay": {"inputs": sorted(observed), "priors": sorted(priors.get(path, set())),
+                                   "outputs": sorted(outputs.get(path, set()))},
+                       "tried": ["D1", "D2", "D3"]}
+            if scope in {"untracked", "git"}:
+                held = ("excluded" if scope == "git" else
+                        "input" if "a" in observed else
+                        "ancestor" if _absent_ancestor(path, inputs, roots) else
+                        "prior" if "a" in priors.get(path, set()) else None)
+                result["untracked"].append({**details, "held": held})
+                continue
+            result["compared"] += 1
+            if scope == "tracked" and identity.startswith("dl:"):
+                overlay_listings = sorted(item for item in observed if item.startswith("dl:"))
+                if overlay_listings:
+                    result["listings"].append({**details, "overlay_ids": overlay_listings,
+                                               "note": "listing on both sides; ids not comparable"})
+                    continue
             comparisons = {candidate: _comparison(candidate, identity) for candidate in observed}
-            differing = sorted(candidate for candidate, result in comparisons.items() if result == "differs")
-            details = {
-                "path": str(path),
-                "tracer_id": identity,
-                "overlay": {
-                    "inputs": sorted(observed),
-                    "priors": sorted(priors.get(path, set())),
-                    "outputs": sorted(outputs.get(path, set())),
-                },
-                "tried": ["D1", "D2", "D3"],
-            }
+            differing = sorted(candidate for candidate, outcome in comparisons.items() if outcome == "differs")
             if differing:
                 for overlay_id in differing:
-                    violations.append({**details, "kind": "differs", "overlay_id": overlay_id, "tried": ["D1"]})
+                    result["violations"].append({**details, "kind": "differs", "overlay_id": overlay_id,
+                                                 "tried": ["D1"]})
                 continue
             if "match" in comparisons.values():
                 continue
@@ -169,9 +215,14 @@ def compare(trace, overlay, roots, checkout, trace_checkout=None, *, case=None):
                 identity in outputs.get(path, set()) or identity in observed
             ):
                 continue
-            violations.append({**details, "kind": "missing-or-weaker"})
-    return violations
+            result["violations"].append({**details, "kind": "missing-or-weaker"})
+    return result
 
+
+def compare(trace, overlay, roots, checkout, trace_checkout=None, *, case=None,
+            trace_tracked=None, overlay_tracked=None):
+    return assess(trace, overlay, roots, checkout, trace_checkout, case=case,
+                  trace_tracked=trace_tracked, overlay_tracked=overlay_tracked)["violations"]
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)

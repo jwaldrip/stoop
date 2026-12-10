@@ -30,6 +30,54 @@ def compare(trace, overlay, roots=(CHECKOUT,), checkout=CHECKOUT, trace_checkout
 
 
 class DominanceTests(unittest.TestCase):
+    def test_tracked_input_violation_and_untracked_observation(self):
+        snapshot = {"git": True, "files": ["src/input.txt"], "nested": [], "folds": False}
+        trace = proof("ptrace-seccomp", [entry("src/input.txt", "f:one"),
+                                         entry("build/out.txt", "f:generated")])
+        overlay = proof("overlay-nfs", [entry("src/input.txt", "f:one"), entry("build", "a")])
+        result = dominance.assess(trace, overlay, [CHECKOUT], CHECKOUT,
+                                  trace_tracked=snapshot, overlay_tracked=snapshot)
+        self.assertEqual(result["violations"], [])
+        self.assertEqual(result["compared"], 1)
+        self.assertEqual(result["untracked"][0]["key"], "build/out.txt")
+        self.assertEqual(result["untracked"][0]["held"], "ancestor")
+        overlay["inputs"] = [entry("build", "a")]
+        broken = dominance.assess(trace, overlay, [CHECKOUT], CHECKOUT,
+                                  trace_tracked=snapshot, overlay_tracked=snapshot)
+        self.assertEqual(broken["violations"][0]["kind"], "missing-or-weaker")
+        self.assertEqual(broken["violations"][0]["key"], "src/input.txt")
+
+    def test_tracked_listings_check_coverage_not_hash_equality(self):
+        snapshot = {"git": True, "files": ["pkg/tracked.txt"], "nested": [], "folds": False}
+        trace = proof("ptrace-seccomp", [entry("pkg", "dl:all-names")])
+        overlay = proof("overlay-nfs", [entry("pkg", "dl:tracked-names")])
+        result = dominance.assess(trace, overlay, [CHECKOUT], CHECKOUT,
+                                  trace_tracked=snapshot, overlay_tracked=snapshot)
+        self.assertEqual(result["violations"], [])
+        self.assertEqual(result["listings"][0]["note"], "listing on both sides; ids not comparable")
+        overlay["inputs"] = [entry("pkg", "d")]
+        broken = dominance.assess(trace, overlay, [CHECKOUT], CHECKOUT,
+                                  trace_tracked=snapshot, overlay_tracked=snapshot)
+        self.assertEqual(broken["violations"][0]["kind"], "missing-or-weaker")
+        no_git = {"git": False}
+        overlay["inputs"] = [entry("pkg", "dl:tracked-names")]
+        t5 = dominance.assess(trace, overlay, [CHECKOUT], CHECKOUT,
+                              trace_tracked=no_git, overlay_tracked=no_git)
+        self.assertEqual(t5["violations"][0]["kind"], "differs")
+
+    def test_git_is_excluded_and_nested_repositories_keep_t5(self):
+        snapshot = {"git": True, "files": ["src/input.txt"], "nested": ["vendor/nested"], "folds": False}
+        trace = proof("ptrace-seccomp", [entry(".git/HEAD", "f:head"),
+                                         entry("vendor/nested/file", "f:one")])
+        overlay = proof("overlay-nfs", [])
+        result = dominance.assess(trace, overlay, [CHECKOUT], CHECKOUT,
+                                  trace_tracked=snapshot, overlay_tracked=snapshot)
+        self.assertEqual(result["untracked"][0]["scope"], "git")
+        self.assertEqual(result["violations"][0]["scope"], "nested")
+        overlay["inputs"] = [entry("vendor/nested/file", "f:one")]
+        self.assertEqual(dominance.assess(trace, overlay, [CHECKOUT], CHECKOUT,
+                         trace_tracked=snapshot, overlay_tracked=snapshot)["violations"], [])
+
     def test_d1_same_or_stronger_class(self):
         trace = proof("ptrace-seccomp", [entry("file", "fk"), entry("dir", "d"),
                                          entry("contents", "f:one"), entry("absent", "a")])
