@@ -4,10 +4,12 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -88,10 +90,37 @@ else:
 '''
 
 
+def wait_pidfd(pidfd, timeout):
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            events = poller.poll(max(0, math.ceil((deadline - time.monotonic()) * 1000)))
+        except InterruptedError:
+            continue
+        if events:
+            if any(event & select.POLLIN for _, event in events):
+                return True
+            raise OSError(f"unexpected pidfd poll events: {events}")
+        if time.monotonic() >= deadline:
+            return False
+
+
 def run_to_log(command, *, cwd, env, log, timeout):
-    started = time.monotonic()
-    result = {"exit_code": None, "timed_out": False, "error": None}
+    result = {"exit_code": None, "timed_out": False, "error": None, "elapsed_seconds": None}
     with log.open("w", encoding="utf-8") as output:
+        try:
+            if sys.platform != "linux":
+                raise OSError("pidfd timing requires Linux")
+            probe_fd = os.pidfd_open(os.getpid(), 0)
+            os.close(probe_fd)
+        except (AttributeError, OSError) as error:
+            result["error"] = f"pidfd timing unavailable: {error}"
+            print(result["error"], file=output)
+            return result
+
+        started = time.monotonic()
         try:
             process = subprocess.Popen(
                 command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
@@ -100,26 +129,53 @@ def run_to_log(command, *, cwd, env, log, timeout):
         except OSError as error:
             result["error"] = str(error)
             print(f"Could not start command: {error}", file=output)
+            return result
+
+        def kill_group(sig):
+            try:
+                os.killpg(process.pid, sig)
+            except ProcessLookupError:
+                pass
+
+        def reap_without_pidfd():
+            # This fallback is cleanup only; its result is never a timing.
+            try:
+                kill_group(signal.SIGKILL)
+                process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                result["error"] += f"; child cleanup failed: {error}"
+
+        try:
+            pidfd = os.pidfd_open(process.pid, 0)
+        except OSError as error:
+            result["error"] = f"pidfd timing unavailable for child: {error}"
+            print(result["error"], file=output, flush=True)
+            reap_without_pidfd()
         else:
             try:
-                process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                result["timed_out"] = True
-                print(f"Command timed out after {timeout} seconds", file=output, flush=True)
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                ready = wait_pidfd(pidfd, timeout)
+                if ready:
+                    result["elapsed_seconds"] = time.monotonic() - started
+                else:
+                    result["timed_out"] = True
+                    print(f"Command timed out after {timeout} seconds", file=output, flush=True)
+                    kill_group(signal.SIGTERM)
+                    ready = wait_pidfd(pidfd, 5)
+                    # The parent can exit before other members of its group.
+                    kill_group(signal.SIGKILL)
+                    if not ready:
+                        ready = wait_pidfd(pidfd, 5)
+                    if not ready:
+                        result["error"] = "child did not exit after SIGKILL"
+                if ready:
                     process.wait()
-            result["exit_code"] = process.returncode
-    result["elapsed_seconds"] = time.monotonic() - started
+            except OSError as error:
+                result["error"] = f"pidfd wait failed: {error}"
+                print(result["error"], file=output, flush=True)
+                reap_without_pidfd()
+            finally:
+                os.close(pidfd)
+        result["exit_code"] = process.returncode
     return result
 
 
