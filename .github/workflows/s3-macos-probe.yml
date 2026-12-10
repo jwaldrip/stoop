@@ -22,3 +22,22 @@ jobs:
           uname -m
           sudo -n /usr/sbin/dtrace -V || true
       - run: cargo test --no-fail-fast
+      - name: Measure killed-run checkout recovery
+        if: always()
+        run: |
+          for run in 1 2 3; do
+            cargo test --locked --test status_contract stopped_after_launch_keeps_launch_record -- --exact --nocapture
+          done
+  dtrace:
+    name: macOS DTrace tracer-only suites
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      STOOP_OBSERVER: dtrace
+      STOOP_REQUIRE_DTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo -n /usr/sbin/dtrace -V
+      - run: cargo test --no-fail-fast --test macos_diagnostic --test macos_record -- --nocapture --test-threads=1
