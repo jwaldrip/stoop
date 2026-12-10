@@ -39,7 +39,7 @@ function Run-Observed([string] $Root, [string] $Store, [hashtable] $Destinations
 }
 
 $failures = [Collections.Generic.List[string]]::new()
-foreach ($case in @('ordinary', 'hardlink', 'case', 'junction', 'missing', 'unreadable')) {
+foreach ($case in @('ordinary', 'fresh', 'hardlink', 'case', 'junction', 'missing', 'unreadable')) {
     try {
         $caseBase = Join-Path $base $case
         $root = Join-Path $caseBase 'checkout'
@@ -58,6 +58,7 @@ foreach ($case in @('ordinary', 'hardlink', 'case', 'junction', 'missing', 'unre
             $first.Errors -notmatch 'stoop: recorded') { throw 'first run did not record' }
         $target = Join-Path $root 'result.txt'
         switch ($case) {
+            'fresh' { Remove-Item -LiteralPath $target }
             'hardlink' {
                 $alias = Join-Path $caseBase 'hardlink.txt'
                 New-Item -ItemType HardLink -Path $alias -Target $target | Out-Null
@@ -87,9 +88,9 @@ foreach ($case in @('ordinary', 'hardlink', 'case', 'junction', 'missing', 'unre
         Write-Host "FILE_COMMAND_CASE $case second"
         $second = Run-Observed $root $store $destinations
         if ($second.Exit -ne 0) { throw 'second run failed' }
-        if ($case -eq 'ordinary') {
+        if ($case -in @('ordinary', 'fresh')) {
             if ($second.Errors -notmatch 'stoop: skip' -or $second.Output -match 'FILE_COMMAND_EXECUTED') {
-                throw 'ordinary output was not skipped'
+                throw "$case output was not skipped"
             }
         } elseif ($second.Errors -match 'stoop: skip' -or $second.Output -notmatch 'FILE_COMMAND_EXECUTED') {
             throw 'file-command alias or unknown destination was skipped'

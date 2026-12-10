@@ -44,7 +44,8 @@ $output = $stdout.GetAwaiter().GetResult()
 $errors = $stderr.GetAwaiter().GetResult()
 Write-Host $output
 Write-Host $errors
-if ($process.ExitCode -ne 0 -or $output -notmatch 'SINGLE_CHARACTER_RENAME_OK') {
+if ($process.ExitCode -ne 0 -or $output -notmatch 'SINGLE_CHARACTER_RENAME_OK' -or
+    $errors -notmatch 'stoop: recorded') {
     throw 'SINGLE_CHARACTER_RENAME_FAILED'
 }
 Write-Host 'PASS single-character directory and file renames through the overlay'
