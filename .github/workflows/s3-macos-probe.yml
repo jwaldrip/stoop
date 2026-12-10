@@ -1,0 +1,24 @@
+# Probe only: the macOS jobs of ci.yml do not run for a draft pull request.
+# This runs the same untraced test command once, without stopping at the first
+# failing test target, so every macOS failure of the head shows in one run.
+name: S3 macOS probe
+on:
+  push:
+    branches: [probe/s3-wave3-macos]
+permissions:
+  contents: read
+jobs:
+  macos:
+    name: macOS untraced tests, every target
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: What this runner can trace
+        run: |
+          sw_vers
+          uname -m
+          sudo -n /usr/sbin/dtrace -V || true
+      - run: cargo test --no-fail-fast
