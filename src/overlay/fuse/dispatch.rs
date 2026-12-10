@@ -518,3 +518,152 @@ pub fn dispatch(state: &State, req: &Request<'_>) -> io::Result<Vec<u8>> {
         _ => Err(errno(libc::ENOSYS)),
     }
 }
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::overlay::host_unix::UnixHost;
+    use crate::overlay::Host;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Tree(PathBuf);
+    impl Tree {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "stoop-review-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(std::fs::canonicalize(path).unwrap())
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn host(roots: &[PathBuf]) -> Arc<dyn Host> {
+        Arc::new(UnixHost::new(roots, []).unwrap())
+    }
+
+    fn readdir_body(handle: u64) -> Vec<u8> {
+        let mut body = Vec::new();
+        put_u64(&mut body, handle);
+        put_u64(&mut body, 0);
+        put_u32(&mut body, 4096);
+        body.resize(40, 0);
+        body
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    #[allow(clippy::useless_conversion)]
+    fn blocks_of(path: &Path) -> u64 {
+        let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        assert_eq!(
+            unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) },
+            0
+        );
+        let stat = unsafe { stat.assume_init() };
+        u64::from(stat.f_blocks).saturating_mul(u64::from(stat.f_frsize)) / 4096
+    }
+
+    fn statfs_request() -> Request<'static> {
+        Request {
+            opcode: 17,
+            unique: 1,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            body: &[],
+        }
+    }
+
+    fn readdir_request(body: &[u8]) -> Request<'_> {
+        Request {
+            opcode: 28,
+            unique: 1,
+            nodeid: 1,
+            uid: 0,
+            gid: 0,
+            body,
+        }
+    }
+
+    #[test]
+    fn review_f13_first_readdir_lists_a_name_created_after_opendir() {
+        let tree = Tree::new("f13");
+        let host = host(std::slice::from_ref(&tree.0));
+        let state = State::new(host.clone(), 0);
+        let handle = state.open_directory(1).unwrap();
+        let root = state.node(1).unwrap();
+        host.create(
+            root,
+            OsStr::new("created-after-open"),
+            NewKind::File { mode: 0o644 },
+            true,
+        )
+        .unwrap();
+        let body = readdir_body(handle);
+        let names = dispatch(&state, &readdir_request(&body)).unwrap();
+        assert!(
+            contains(&names, b"created-after-open"),
+            "the first READDIR omitted a name created after OPENDIR"
+        );
+    }
+
+    #[test]
+    fn review_f13_control_first_readdir_lists_a_name_created_before_opendir() {
+        let tree = Tree::new("f13c");
+        std::fs::write(tree.0.join("existing"), b"").unwrap();
+        let state = State::new(host(std::slice::from_ref(&tree.0)), 0);
+        let handle = state.open_directory(1).unwrap();
+        let body = readdir_body(handle);
+        let names = dispatch(&state, &readdir_request(&body)).unwrap();
+        assert!(contains(&names, b"existing"));
+    }
+
+    #[test]
+    fn review_f7_statfs_answers_for_the_export_that_was_asked() {
+        let other = PathBuf::from(if cfg!(target_os = "macos") {
+            "/dev"
+        } else {
+            "/dev/shm"
+        });
+        let tree = Tree::new("f7");
+        let roots = [tree.0.clone(), other.clone()];
+        let state = State::new(host(&roots), 1);
+        let (own, asked) = (blocks_of(&tree.0), blocks_of(&other));
+        assert_ne!(
+            own, asked,
+            "precondition: the two exports must report different capacities"
+        );
+        let reply = dispatch(&state, &statfs_request()).unwrap();
+        assert_eq!(
+            get_u64(&reply, 0).unwrap(),
+            asked,
+            "STATFS for export 1 reported export 0"
+        );
+    }
+
+    #[test]
+    fn review_f7_control_statfs_answers_for_export_zero() {
+        let tree = Tree::new("f7c");
+        let state = State::new(host(std::slice::from_ref(&tree.0)), 0);
+        let reply = dispatch(&state, &statfs_request()).unwrap();
+        assert_eq!(get_u64(&reply, 0).unwrap(), blocks_of(&tree.0));
+    }
+}

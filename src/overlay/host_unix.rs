@@ -1401,6 +1401,7 @@ mod host_tests {
     use std::collections::BTreeSet;
     use std::fs::hard_link;
     use std::os::unix::fs::symlink;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -1938,6 +1939,146 @@ mod host_tests {
         assert!(!trace.touched.contains_key(&f.0.join("tool-alias/file")));
         assert!(!trace.touched.contains_key(&checkout.join("state")));
         assert!(!trace.touched.contains_key(&tools.join("state")));
+    }
+
+    fn review_open_descriptors() -> usize {
+        let dir = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        std::fs::read_dir(dir).unwrap().count()
+    }
+
+    /// Restores a directory's permission bits when the test ends, so the fixture can be removed.
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    #[test]
+    fn review_f12_lookup_through_searchable_unreadable_directory() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("fixtures")).unwrap();
+        std::fs::write(f.0.join("fixtures/config"), b"present").unwrap();
+        std::fs::set_permissions(f.0.join("fixtures"), std::fs::Permissions::from_mode(0o111))
+            .unwrap();
+        let _restore = RestoreMode(f.0.join("fixtures"));
+        assert!(
+            std::fs::metadata(f.0.join("fixtures/config")).is_ok(),
+            "precondition: native stat succeeds through a searchable directory"
+        );
+        let host = f.host();
+        let (dir, _) = host
+            .lookup(host.root(0), OsStr::new("fixtures"))
+            .expect("lookup through a searchable, unreadable directory must succeed");
+        let (file, _) = host
+            .lookup(dir, OsStr::new("config"))
+            .expect("lookup under a searchable, unreadable directory must succeed");
+        let mut buffer = [0u8; 7];
+        assert_eq!(host.read(file, 0, &mut buffer).unwrap().0, 7);
+        let trace = host.finish();
+        assert!(trace.touched.contains_key(&f.0.join("fixtures")));
+        assert!(trace.touched.contains_key(&f.0.join("fixtures/config")));
+    }
+
+    #[test]
+    fn review_f12_control_lookup_through_readable_directory() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("fixtures")).unwrap();
+        std::fs::write(f.0.join("fixtures/config"), b"present").unwrap();
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("fixtures")).unwrap();
+        let (file, _) = host.lookup(dir, OsStr::new("config")).unwrap();
+        let mut buffer = [0u8; 7];
+        assert_eq!(host.read(file, 0, &mut buffer).unwrap().0, 7);
+        let trace = host.finish();
+        assert!(trace.touched.contains_key(&f.0.join("fixtures/config")));
+    }
+
+    #[test]
+    fn review_f14_names_only_listing_keeps_no_child_descriptors() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        for i in 0..300 {
+            std::fs::write(f.0.join(format!("dir/e{i:03}")), b"x").unwrap();
+        }
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        let before = review_open_descriptors();
+        let listing = host.list(dir, false).unwrap();
+        let after = review_open_descriptors();
+        assert_eq!(listing.entries.len(), 300);
+        assert!(
+            after < before + 50,
+            "a names-only listing of 300 children kept {} descriptors",
+            after.saturating_sub(before)
+        );
+    }
+
+    #[test]
+    fn review_f14_control_late_entry_reads_after_a_names_only_listing() {
+        let f = Fixture::new();
+        std::fs::create_dir(f.0.join("dir")).unwrap();
+        for i in 0..300 {
+            std::fs::write(f.0.join(format!("dir/e{i:03}")), format!("{i}")).unwrap();
+        }
+        let host = f.host();
+        let (dir, _) = host.lookup(host.root(0), OsStr::new("dir")).unwrap();
+        drop(host.list(dir, false).unwrap());
+        let (late, attr) = host.lookup(dir, OsStr::new("e299")).unwrap();
+        assert_eq!(attr.size, 3);
+        let mut buffer = [0u8; 3];
+        assert_eq!(host.read(late, 0, &mut buffer).unwrap().0, 3);
+        assert_eq!(&buffer, b"299");
+    }
+
+    #[test]
+    fn review_f15_create_keeps_the_requested_mode_under_a_nonzero_umask() {
+        // The umask belongs to the process and the harness runs tests in parallel, so the
+        // assertions run in a child process that sets its own umask first.
+        if std::env::var_os("STOOP_REVIEW_UMASK_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "overlay::host_unix::host_tests::review_f15_create_keeps_the_requested_mode_under_a_nonzero_umask",
+                    "--nocapture",
+                ])
+                .env("STOOP_REVIEW_UMASK_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "umask child run failed: {status}");
+            return;
+        }
+        unsafe { libc::umask(0o022) };
+        let f = Fixture::new();
+        let host = f.host();
+        let root = host.root(0);
+        let requests = [
+            ("file", NewKind::File { mode: 0o666 }, 0o666),
+            ("dir", NewKind::Dir { mode: 0o777 }, 0o777),
+            ("fifo", NewKind::Fifo { mode: 0o666 }, 0o666),
+            ("socket", NewKind::Socket { mode: 0o666 }, 0o666),
+        ];
+        let mut wrong = Vec::new();
+        for (name, kind, want) in requests {
+            host.create(root, OsStr::new(name), kind, true).unwrap();
+            let got = std::fs::symlink_metadata(f.0.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            println!("review_f15 {name}: requested {want:o}, got {got:o}");
+            if got != want {
+                wrong.push(format!("{name} got {got:o}, requested {want:o}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "umask 022 changed the requested mode: {wrong:?}"
+        );
     }
 }
 

@@ -407,3 +407,91 @@ impl Host for VirtualHost {
         self.inner.statfs()
     }
 }
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    use crate::overlay::host_unix::UnixHost;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Tree(PathBuf);
+    impl Tree {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "stoop-review-f6-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(std::fs::canonicalize(path).unwrap())
+        }
+        fn host(&self) -> VirtualHost {
+            let inner: Arc<dyn Host> =
+                Arc::new(UnixHost::new(std::slice::from_ref(&self.0), []).unwrap());
+            VirtualHost::new(inner)
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn review_f6_linux_serves_a_real_appledouble_name() {
+        let tree = Tree::new();
+        std::fs::write(tree.0.join("._config"), b"real").unwrap();
+        let host = tree.host();
+        let root = host.root(0);
+        let (node, attr) = host
+            .lookup(root, OsStr::new("._config"))
+            .expect("a real ._config must resolve on Linux");
+        assert_eq!(attr.size, 4);
+        let mut buffer = [0u8; 4];
+        let (count, _) = host.read(node, 0, &mut buffer).unwrap();
+        assert_eq!(&buffer[..count], b"real");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn review_f6_linux_persists_writes_to_an_appledouble_name() {
+        let tree = Tree::new();
+        let host = tree.host();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(
+                root,
+                OsStr::new("._new"),
+                NewKind::File { mode: 0o644 },
+                true,
+            )
+            .unwrap();
+        host.write(node, 0, b"data").unwrap();
+        assert_eq!(std::fs::read(tree.0.join("._new")).unwrap(), b"data");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn review_f6_macos_keeps_appledouble_names_virtual() {
+        let tree = Tree::new();
+        let host = tree.host();
+        let root = host.root(0);
+        let (node, _) = host
+            .create(
+                root,
+                OsStr::new("._sidecar"),
+                NewKind::File { mode: 0o644 },
+                true,
+            )
+            .unwrap();
+        host.write(node, 0, b"sidecar").unwrap();
+        assert!(
+            !tree.0.join("._sidecar").exists(),
+            "a macOS sidecar write stays inside the view"
+        );
+    }
+}
