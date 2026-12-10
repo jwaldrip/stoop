@@ -212,8 +212,125 @@ BLIND SPOTS
   STOOP_ENV_SCAN_ALL is accepted but no longer changes the policy.
 ";
 
-/// `stoop doctor`: whether this host can trace, and what to change when it cannot. It changes
-/// nothing, and on macOS it runs one trivial command under DTrace to prove the tracer answers.
+const DOCTOR_PROBE: &[u8] = b"stoop doctor probe\n";
+
+fn doctor_recorded_probe(proofs: &[proof::Proof]) -> bool {
+    let expected = format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex());
+    proofs.iter().any(|proof| {
+        proof.view.is_some()
+            && proof
+                .provenance
+                .as_ref()
+                .is_some_and(trace::Provenance::is_overlay_match)
+            && proof
+                .inputs
+                .iter()
+                .any(|input| input.path == "probe" && input.id == expected)
+    })
+}
+
+fn doctor_failure(stderr: &str) -> String {
+    for line in stderr.lines() {
+        if let Some(reason) = line
+            .strip_prefix("stoop: not traced (")
+            .and_then(|text| text.strip_suffix("); running without a proof"))
+            .or_else(|| line.strip_prefix("stoop: not recorded: "))
+        {
+            return reason.to_owned();
+        }
+    }
+    "the probe did not produce an overlay proof with its content".to_owned()
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn doctor_needs_privacy_hint(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("mount exited")
+        || reason.contains("mount_nfs")
+        || reason.contains("overlay mount at")
+        || reason.contains("network volumes")
+        || reason.contains("operation not permitted")
+        || reason.contains("permission denied")
+}
+
+struct DoctorScratch {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl Drop for DoctorScratch {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn doctor_self_test(tier: Option<&str>) -> Result<(), String> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("stoop-doctor-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+    let mut scratch = DoctorScratch {
+        path,
+        cleanup: true,
+    };
+    let root = scratch.path.join("checkout");
+    let store = scratch.path.join("store");
+    std::fs::create_dir(&root).map_err(|error| error.to_string())?;
+    std::fs::write(root.join("probe"), DOCTOR_PROBE).map_err(|error| error.to_string())?;
+    let mut command =
+        std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
+        .args(["run", "--observer", "overlay", "--root"])
+        .arg(&root)
+        .arg("--store")
+        .arg(&store)
+        .args(["--key", "doctor", "--"]);
+    #[cfg(windows)]
+    command.args(["cmd.exe", "/d", "/c", "type", "probe"]);
+    #[cfg(not(windows))]
+    command.args(["/bin/cat", "probe"]);
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("STOOP_") || text.starts_with("GITHUB_") || text.starts_with("ACTIONS_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("STOOP_SHIMS", "off")
+        .env("STOOP_REPORT", "off")
+        .env("STOOP_LOOKUP_TIMEOUT", "30s")
+        .stdin(std::process::Stdio::null())
+        .current_dir(&root);
+    if let Some(tier) = tier {
+        command.env("STOOP_OVERLAY_TIERS", tier);
+    }
+    let output = command.output().map_err(|error| error.to_string())?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("teardown") || stderr.contains("unmount") {
+        scratch.cleanup = false;
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "{} (exit {})",
+            doctor_failure(&stderr),
+            output.status
+        ));
+    }
+    let proofs = proof::Store::new(store)
+        .load_checked("doctor")
+        .map_err(|error| error.to_string())?;
+    if !doctor_recorded_probe(&proofs) {
+        return Err(doctor_failure(&stderr));
+    }
+    Ok(())
+}
+
+/// Test the overlay on a temporary checkout without using existing proofs.
 fn doctor_command(args: &[OsString]) -> i32 {
     if !args.is_empty() {
         eprintln!("stoop: doctor takes no arguments");
@@ -222,53 +339,56 @@ fn doctor_command(args: &[OsString]) -> i32 {
     for line in shim::diagnostic::doctor() {
         println!("stoop: {line}");
     }
-    #[cfg(target_os = "macos")]
-    {
-        for line in trace::macos::doctor() {
-            println!("stoop: {line}");
-        }
-        if !trace::macos::requested() {
-            println!("stoop: macOS tracing is off: commands run untraced and are never skipped");
+    #[cfg(windows)]
+    match overlay::launch_windows::build_number() {
+        Ok(build) => println!("stoop: Windows build {build}"),
+        Err(error) => {
+            println!(
+                "stoop: Windows build unavailable: {}",
+                run::safe(&error.to_string())
+            );
             return 1;
-        }
-        if let Err(reason) = trace::macos::capability() {
-            println!("stoop: macOS tracing is unavailable: {reason}");
-            return 1;
-        }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-        match trace::macos::diagnose(&[OsString::from("/usr/bin/true")], &cwd, false) {
-            Ok(diagnostic) => {
-                let reasons: Vec<&String> = diagnostic
-                    .trace
-                    .unsound
-                    .iter()
-                    .filter(|reason| reason.as_str() != trace::macos::DIAGNOSTIC_ONLY)
-                    .collect();
-                if reasons.is_empty() {
-                    println!("stoop: macOS tracing works: /usr/bin/true ran under DTrace and nothing was lost");
-                    0
-                } else {
-                    for reason in reasons {
-                        println!("stoop: macOS tracing self-test: {}", run::safe(reason));
-                    }
-                    println!("stoop: macOS tracing answered but the self-test was not clean; runs here will not be recorded");
-                    1
-                }
-            }
-            Err(error) => {
-                println!("stoop: macOS tracing self-test did not run: {error}");
-                1
-            }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    if let Some(reason) = overlay::unavailable_reason() {
+        println!("stoop: overlay unavailable: {}", run::safe(&reason));
+        return 1;
+    }
+    #[cfg(target_os = "linux")]
     {
-        if trace::supported() {
-            println!("stoop: tracing works here: ptrace with seccomp (Linux)");
-            0
-        } else {
-            println!("stoop: tracing is unavailable here: {}", trace::UNAVAILABLE);
-            1
+        let tiers = std::env::var("STOOP_OVERLAY_TIERS")
+            .unwrap_or_else(|_| "fuse-userns,fuse-sudo,nfs-sudo,fuse-host".to_owned());
+        let mut passed = false;
+        for tier in tiers.split(',').map(str::trim) {
+            match doctor_self_test(Some(tier)) {
+                Ok(()) => {
+                    println!("stoop: overlay {tier}: available (probe content recorded)");
+                    passed = true;
+                }
+                Err(reason) => println!(
+                    "stoop: overlay {}: unavailable ({})",
+                    run::safe(tier),
+                    run::safe(&reason)
+                ),
+            }
+        }
+        i32::from(!passed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match doctor_self_test(None) {
+            Ok(()) => {
+                println!("stoop: overlay: available (probe content recorded)");
+                0
+            }
+            Err(reason) => {
+                println!("stoop: overlay: unavailable ({})", run::safe(&reason));
+                #[cfg(target_os = "macos")]
+                if doctor_needs_privacy_hint(&reason) {
+                    println!("stoop: if macOS refused the mount, allow this app Network Volumes access in Privacy & Security > Files and Folders");
+                }
+                1
+            }
         }
     }
 }
@@ -1764,6 +1884,61 @@ mod forget_name_tests {
     fn a_non_utf8_proof_name_names_no_proof() {
         assert_eq!(proof_name(OsStr::new("cat-1")), Some("cat-1".to_string()));
         assert_eq!(proof_name(OsStr::from_bytes(b"\xff")), None);
+    }
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_requires_an_overlay_proof_with_probe_content() {
+        let mut proof: proof::Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": ["cat", "probe"], "env": {}, "view": "view",
+            "provenance": trace::Provenance::overlay(),
+            "inputs": [{"path": "probe", "id": format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex())}]
+        })).unwrap();
+        assert!(doctor_recorded_probe(&[proof.clone()]));
+        proof.inputs[0].id = "d".into();
+        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        proof.inputs[0].id = format!("f:{}", blake3::hash(b"wrong").to_hex());
+        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        proof.inputs[0].id = format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex());
+        proof.view = None;
+        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        proof.view = Some("view".into());
+        proof.provenance.as_mut().unwrap().version = 1;
+        assert!(!doctor_recorded_probe(&[proof]));
+        assert!(!doctor_recorded_probe(&[]));
+    }
+
+    #[test]
+    fn doctor_reports_startup_and_recording_failures() {
+        assert_eq!(
+            doctor_failure("stoop: run doctor: no proof yet\nstoop: not traced (overlay could not start: fuse-userns: denied); running without a proof\n"),
+            "overlay could not start: fuse-userns: denied"
+        );
+        assert_eq!(
+            doctor_failure("stoop: not recorded: mount teardown failed\n"),
+            "mount teardown failed"
+        );
+        assert_eq!(
+            doctor_failure("stoop: recorded 0 inputs\n"),
+            "the probe did not produce an overlay proof with its content"
+        );
+        assert_eq!(doctor_command(&[OsString::from("extra")]), 2);
+    }
+
+    #[test]
+    fn doctor_points_to_privacy_settings_when_mounts_are_refused() {
+        assert!(doctor_needs_privacy_hint("mount exited with status 1"));
+        assert!(doctor_needs_privacy_hint(
+            "Operation not permitted (os error 1)"
+        ));
+        assert!(doctor_needs_privacy_hint("macOS denied Network Volumes"));
+        assert!(!doctor_needs_privacy_hint(
+            "another process is working in the checkout, and a mount over that folder would hide it"
+        ));
     }
 }
 

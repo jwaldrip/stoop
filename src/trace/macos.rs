@@ -3059,6 +3059,7 @@ pub fn capability() -> Result<(), String> {
 
 /// What `stoop` reports about macOS tracing on this host, line by line: the opt-in, SIP, sudo,
 /// and a probe of DTrace itself. It changes nothing.
+#[allow(dead_code)] // Kept with the legacy tracer until its removal.
 pub fn doctor() -> Vec<String> {
     let mut out = Vec::new();
     out.push(format!(

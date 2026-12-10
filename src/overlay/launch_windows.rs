@@ -5,7 +5,7 @@ mod process;
 mod recovery;
 mod runner;
 
-pub(crate) use runner::{guard_main, launch, require_supported_build, sweep};
+pub(crate) use runner::{build_number, guard_main, launch, require_supported_build, sweep};
 
 use std::ffi::OsStr;
 use std::io;

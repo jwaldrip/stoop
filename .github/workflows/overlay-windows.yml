@@ -52,6 +52,18 @@ jobs:
       - name: Build launcher
         # stoop: unwrapped, this builds and exercises the observer itself.
         run: cargo build --locked --bin stoop
+      - name: Check overlay doctor
+        shell: pwsh
+        run: |
+          $output = & "$env:GITHUB_WORKSPACE\target\debug\stoop.exe" doctor 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host "$_" }
+          if (-not ($output -match 'stoop: Windows build \d+')) { throw 'Doctor omitted the Windows build' }
+          if ('${{ matrix.runner }}' -eq 'windows-2022') {
+            if ($code -ne 1 -or -not ($output -match 'overlay unavailable: unsupported Windows build')) { throw "Doctor accepted an unsupported build: $code" }
+          } else {
+            if ($code -ne 0 -or -not ($output -match 'overlay: available \(probe content recorded\)')) { throw "Doctor did not record the probe: $code" }
+          }
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

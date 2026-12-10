@@ -31,7 +31,7 @@ extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
-fn build_number() -> io::Result<u32> {
+pub(crate) fn build_number() -> io::Result<u32> {
     let mut version: Version = unsafe { std::mem::zeroed() };
     version.size = std::mem::size_of::<Version>() as u32;
     if unsafe { RtlGetVersion(&mut version) } < 0 {

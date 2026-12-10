@@ -51,6 +51,13 @@ jobs:
           STOOP_FULL: '1'
         # The proof injects a refused unmount and a delayed command start.
         run: cargo build --locked --features fault-injection --bin stoop
+      - name: Check overlay doctor
+        # stoop: unwrapped, doctor exercises the observer under test.
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$GITHUB_WORKSPACE/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor.log"
+          grep -Fx 'stoop: overlay: available (probe content recorded)' "$RUNNER_TEMP/doctor.log"
       - name: Exercise mounts and watchdog recovery
         # stoop: unwrapped, this test deliberately mounts and kills the observer under test.
         run: /bin/bash scripts/overlay-macos-proof.sh "$GITHUB_WORKSPACE/target/debug/stoop"
