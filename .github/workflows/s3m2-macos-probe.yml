@@ -19,7 +19,26 @@ jobs:
       - name: Run macOS overlay semantics
         if: ${{ !cancelled() }}
         shell: bash
-        run: bash scripts/overlay-semantics.sh "$GITHUB_WORKSPACE/target/debug/stoop"
+        run: |
+          trace="$RUNNER_TEMP/s3m2-git-trace.log"
+          sudo -n dtrace -q -n '
+          syscall:::entry
+          /(probefunc == "open" || probefunc == "open_nocancel" || probefunc == "stat64" || probefunc == "lstat64" || probefunc == "access" || probefunc == "getattrlist" || probefunc == "readlink") && arg0 != 0 && strstr(copyinstr(arg0), ".git") != NULL/
+          { printf("GITTRACE pid=%d exec=%s args=%s path=%s\n", pid, execname, curpsinfo->pr_psargs, copyinstr(arg0)); }
+          syscall:::entry
+          /(probefunc == "openat" || probefunc == "fstatat64" || probefunc == "faccessat" || probefunc == "getattrlistat" || probefunc == "readlinkat") && arg1 != 0 && strstr(copyinstr(arg1), ".git") != NULL/
+          { printf("GITTRACE pid=%d exec=%s args=%s path=%s\n", pid, execname, curpsinfo->pr_psargs, copyinstr(arg1)); }
+          ' >"$trace" 2>&1 &
+          tracer=$!
+          sleep 2
+          status=0
+          bash scripts/overlay-semantics.sh "$GITHUB_WORKSPACE/target/debug/stoop" || status=$?
+          child=$(pgrep -P "$tracer" || true)
+          if [ -n "$child" ]; then sudo -n kill -INT $child || true; else sudo -n kill -INT "$tracer" || true; fi
+          wait "$tracer" || true
+          echo '--- .git process trace ---'
+          cat "$trace"
+          exit "$status"
       - name: Select the current stoop shell
         if: ${{ !cancelled() }}
         shell: bash
