@@ -91,10 +91,8 @@ impl VirtualHost {
     fn changing<T>(&self, change: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         let result = change();
         #[cfg(target_os = "macos")]
-        if result.is_ok() {
-            if let Some(late) = &self.late {
-                late.changed();
-            }
+        if let Some(late) = &self.late {
+            late.changed(result.is_err());
         }
         result
     }
@@ -621,6 +619,108 @@ mod review_tests {
             late.latest(),
             0,
             "reads, empty setattr and virtual writes are not checkout changes"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_and_overlapping_mutations_update_the_shared_clock() {
+        use std::sync::atomic::Ordering;
+        use std::sync::Barrier;
+
+        struct FailingHost {
+            inner: super::super::test_host::TestHost,
+            entered: Arc<Barrier>,
+            resume: Arc<Barrier>,
+        }
+        impl Host for FailingHost {
+            fn root(&self, export: u32) -> Node {
+                self.inner.root(export)
+            }
+            fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
+                self.inner.lookup(dir, name)
+            }
+            fn getattr(&self, node: Node) -> io::Result<Attr> {
+                self.inner.getattr(node)
+            }
+            fn setattr(&self, _: Node, _: &SetAttr) -> io::Result<Attr> {
+                Err(io::Error::other("setattr failed"))
+            }
+            fn readlink(&self, node: Node) -> io::Result<OsString> {
+                self.inner.readlink(node)
+            }
+            fn read(&self, node: Node, offset: u64, bytes: &mut [u8]) -> io::Result<(usize, bool)> {
+                self.inner.read(node, offset, bytes)
+            }
+            fn write(&self, _: Node, _: u64, _: &[u8]) -> io::Result<Attr> {
+                self.entered.wait();
+                self.resume.wait();
+                Err(io::Error::other("write failed"))
+            }
+            fn create(
+                &self,
+                dir: Node,
+                name: &OsStr,
+                kind: NewKind,
+                exclusive: bool,
+            ) -> io::Result<(Node, Attr)> {
+                self.inner.create(dir, name, kind, exclusive)
+            }
+            fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
+                self.inner.remove(dir, name, rmdir)
+            }
+            fn rename(&self, from: Node, old: &OsStr, to: Node, new: &OsStr) -> io::Result<()> {
+                self.inner.rename(from, old, to, new)
+            }
+            fn link(&self, node: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
+                self.inner.link(node, dir, name)
+            }
+            fn list(&self, dir: Node, attrs: bool) -> io::Result<Arc<Listing>> {
+                self.inner.list(dir, attrs)
+            }
+            fn statfs(&self) -> io::Result<Statfs> {
+                self.inner.statfs()
+            }
+        }
+
+        let tree = Tree::new();
+        std::fs::write(tree.0.join("file"), b"data").unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let inner: Arc<dyn Host> = Arc::new(FailingHost {
+            inner: super::super::test_host::TestHost::new(tree.0.clone()),
+            entered: Arc::clone(&entered),
+            resume: Arc::clone(&resume),
+        });
+        let late = Arc::new(super::super::LateWrites::default());
+        let host = Arc::new(VirtualHost::counting(inner, Arc::clone(&late)));
+        let root = host.root(0);
+        let (node, _) = host.lookup(root, OsStr::new("file")).unwrap();
+        let ended = super::super::monotonic_nanos().unwrap();
+        assert!(host
+            .setattr(
+                node,
+                &SetAttr {
+                    size: Some(1),
+                    ..SetAttr::default()
+                }
+            )
+            .is_err());
+        assert!(
+            late.latest() > ended,
+            "a failed setattr after exit must refuse"
+        );
+
+        late.latest.store(0, Ordering::SeqCst);
+        let writer = Arc::clone(&host);
+        let handle = std::thread::spawn(move || writer.write(node, 0, b"data"));
+        entered.wait();
+        let ended = super::super::monotonic_nanos().unwrap();
+        resume.wait();
+        assert!(handle.join().unwrap().is_err());
+        assert!(
+            late.latest() > ended,
+            "a failed write spanning exit must refuse"
         );
     }
 }

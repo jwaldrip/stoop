@@ -85,9 +85,9 @@ impl MacLauncher {
         let ended = self.ended.load(Ordering::SeqCst);
         let retried = self.retried.load(Ordering::SeqCst);
         if std::env::var_os("STOOP_DEBUG").is_some() {
+            let (total, failed) = late.counts_after(ended);
             eprintln!(
-                "stoop: overlay modifying requests after command exit: {} retried={retried}",
-                late.count_after(ended)
+                "stoop: overlay modifying requests after command exit: {total} failed={failed} retried={retried}"
             );
         }
         #[cfg(feature = "fault-injection")]
@@ -101,7 +101,7 @@ impl MacLauncher {
             };
             return Err(LaunchError {
                 source: io::Error::other(format!(
-                    "{NOT_RECORDED}the checkout was written to after the command ended while another process still held it open"
+                    "{NOT_RECORDED}a request to change the checkout arrived after the command ended while another process still held it open"
                 )),
                 child_started: true,
                 teardown_failed,
@@ -727,7 +727,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     let mut teardown_failed = false;
     for (root, reported_mounted) in mounted.iter().rev() {
         if command_status.is_some() && *reported_mounted {
-            match try_unmount_clean(root, &socket, &control) {
+            match try_unmount_clean(root, &socket, &control, MOUNT_CHECK_LIMIT) {
                 Ok(()) => continue,
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
                     // In 27 observed Spotlight holds the longest clear time was 869 ms.
@@ -824,7 +824,12 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                                 Duration::from_millis(50)
                                     .min(deadline.saturating_duration_since(Instant::now())),
                             );
-                            match try_unmount_clean(root, &socket, &control) {
+                            match try_unmount_clean(
+                                root,
+                                &socket,
+                                &control,
+                                deadline.saturating_duration_since(Instant::now()),
+                            ) {
                                 Ok(()) => {
                                     let _ = writeln!(
                                         control,
@@ -1164,7 +1169,12 @@ fn mount_position(entries: &[libc::statfs], root: &Path, socket: &Path) -> Mount
 
 /// Ask the kernel whether the mount is busy before forced teardown. Do not let
 /// a silent NFS server block the guard indefinitely.
-fn try_unmount_clean(root: &Path, socket: &Path, control: &UnixStream) -> io::Result<()> {
+fn try_unmount_clean(
+    root: &Path,
+    socket: &Path,
+    control: &UnixStream,
+    limit: Duration,
+) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     match mount_position(&mount_table()?, root, socket) {
@@ -1174,7 +1184,7 @@ fn try_unmount_clean(root: &Path, socket: &Path, control: &UnixStream) -> io::Re
     }
     let path = std::ffi::CString::new(root.as_os_str().as_bytes())
         .map_err(|_| io::Error::other("NUL in mount path"))?;
-    match run_watched(control, Some(MOUNT_CHECK_LIMIT), move |_| {
+    match run_watched(control, Some(limit), move |_| {
         if unsafe { libc::unmount(path.as_ptr(), 0) } == 0 {
             Ok(())
         } else {

@@ -37,12 +37,12 @@ pub(crate) fn monotonic_nanos() -> std::io::Result<u64> {
 #[derive(Default)]
 pub(crate) struct LateWrites {
     latest: std::sync::atomic::AtomicU64,
-    samples: std::sync::Mutex<Vec<u64>>,
+    samples: std::sync::Mutex<Vec<(u64, bool)>>,
 }
 
 #[cfg(target_os = "macos")]
 impl LateWrites {
-    fn changed(&self) {
+    fn changed(&self, failed: bool) {
         let now = monotonic_nanos().unwrap_or(u64::MAX);
         self.latest
             .fetch_max(now, std::sync::atomic::Ordering::SeqCst);
@@ -50,7 +50,7 @@ impl LateWrites {
             self.samples
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(now);
+                .push((now, failed));
         }
     }
 
@@ -58,12 +58,13 @@ impl LateWrites {
         self.latest.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    pub(crate) fn count_after(&self, ended: u64) -> usize {
-        self.samples
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+    pub(crate) fn counts_after(&self, ended: u64) -> (usize, usize) {
+        let samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        samples
             .iter()
-            .filter(|&&when| when > ended)
-            .count()
+            .filter(|&&(when, _)| when > ended)
+            .fold((0, 0), |(total, failed), &(_, did_fail)| {
+                (total + 1, failed + usize::from(did_fail))
+            })
     }
 }
