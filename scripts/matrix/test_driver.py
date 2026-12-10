@@ -454,6 +454,25 @@ class FixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exactly one proof"):
                 proofs.read_proof(store / "proofs" / "matrix.json")
 
+    def test_observed_records_without_proof_reason_on_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            store, log = root / "stores" / "run", root / "logs" / "run"
+            calls = 0
+            def execute(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    path = store / "proofs" / "matrix.json"
+                    path.parent.mkdir(parents=True)
+                    path.write_text(json.dumps({"proofs": [{"provenance": {"tracer": "overlay-fuse"}, "inputs": []}]}))
+                    return 0, "stoop: overlay frontend=fuse tier=fuse-sudo\nMATRIX_WORKLOAD_OK", 0.1
+                return 0, "stoop: pass store unavailable; running without a proof\nMATRIX_WORKLOAD_OK", 0.1
+            with patch.object(linux, "execute", side_effect=execute):
+                run, _, _ = linux.observed(root / "stoop", "overlay", ["true"], root, {}, store, log, "overlay")
+            self.assertEqual(run["reason"], [])
+            self.assertEqual(run["replay_reason"], ["stoop: pass store unavailable; running without a proof"])
+
 
 class AggregateTests(unittest.TestCase):
     def test_jobs_api_authenticates_and_surfaces_refusal(self):

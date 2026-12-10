@@ -165,7 +165,8 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
     hang = hang or getattr(second, "hang", None)
     outer, inner = nested_parts(first[1])
     replay_outer, _ = nested_parts(second[1])
-    reason = [line for line in outer.splitlines() if "not traced" in line or "not recorded" in line]
+    reason = [line for line in outer.splitlines()
+              if any(text in line for text in ("not traced", "not recorded", "running without a proof"))]
     actual_tier = selected_tier(first[1]) if mode == "overlay" else None
     started = (actual_tier is not None and not any("not traced" in line for line in reason)
                if mode == "overlay" else proof is not None)
@@ -175,7 +176,8 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
               "skipped": "stoop: skip " in replay_outer,
               "record_seconds": first[2], "skip_seconds": second[2], "tracked_snapshot": tracked}
     result["replay_command_ran"] = "MATRIX_WORKLOAD_OK" in second[1]
-    result["replay_reason"] = [line for line in replay_outer.splitlines() if "not traced" in line or "not recorded" in line]
+    result["replay_reason"] = [line for line in replay_outer.splitlines()
+                               if any(text in line for text in ("not traced", "not recorded", "running without a proof"))]
     if cache_states is not None:
         result["cache_state"] = cache_states
     if inner is not None:
