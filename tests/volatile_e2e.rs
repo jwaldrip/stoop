@@ -153,7 +153,7 @@ fn a_file_mentioned_name_counts_even_when_curated_or_learned() {
     }
     assert!(w.history("NSC_VM_ID")["learned"].is_number());
     let marker = run(4, true, true);
-    assert!(marker.contains("recorded"), "{marker}");
+    assert!(marker.contains("stoop: recorded "), "{marker}");
     let bytes = fs::read(w.store().join("proofs/v.json")).unwrap();
     let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
@@ -171,7 +171,7 @@ fn a_file_mentioned_name_counts_even_when_curated_or_learned() {
 fn a_curated_ci_commit_sha_does_not_defeat_a_skip() {
     let w = Ws::new("ci-sha");
     let first = w.run(&[("CI_COMMIT_SHA", "1111111")]);
-    assert!(first.contains("recorded"), "{first}");
+    assert!(first.contains("stoop: recorded "), "{first}");
     let second = w.run(&[("CI_COMMIT_SHA", "2222222")]);
     assert!(skipped(&second), "{second}");
 }
@@ -255,7 +255,7 @@ fn explain_names_why_a_ci_variable_counts() {
 fn an_unmentioned_namespace_name_can_disappear_without_a_miss() {
     let w = Ws::new("explain-marker-removed");
     let id = opaque(0);
-    assert!(w.run(&[("NSC_VM_ID", &id)]).contains("recorded"));
+    assert!(w.run(&[("NSC_VM_ID", &id)]).contains("stoop: recorded "));
     let (code, stderr) = w.stoop(
         &[],
         &[
@@ -269,7 +269,7 @@ fn an_unmentioned_namespace_name_can_disappear_without_a_miss() {
 #[test]
 fn explaining_an_unmentioned_namespace_name_does_not_change_decisions() {
     let w = Ws::new("explain-marker-learned");
-    assert!(w.run(&[("NSC_VM_ID", &opaque(0))]).contains("recorded"));
+    assert!(w.run(&[("NSC_VM_ID", &opaque(0))]).contains("stoop: recorded "));
     let (code, stderr) = w.stoop(
         &[("NSC_VM_ID", &opaque(1))],
         &[
@@ -286,7 +286,7 @@ fn learning_does_not_delay_skips_for_an_irrelevant_name() {
     for i in 0..5 {
         let stderr = w.run(&[("SESSION_MARK_LEARN", &opaque(i))]);
         if i == 0 {
-            assert!(stderr.contains("recorded"), "{stderr}");
+            assert!(stderr.contains("stoop: recorded "), "{stderr}");
         } else {
             assert!(skipped(&stderr), "{stderr}");
         }
@@ -300,7 +300,7 @@ fn learning_a_marker_gated_unnamed_name_does_not_invalidate_a_skip() {
     for i in 0..6 {
         let stderr = w.run(&[("BUILD_NUMBER", &opaque(i))]);
         if i == 0 {
-            assert!(stderr.contains("recorded"), "{stderr}");
+            assert!(stderr.contains("stoop: recorded "), "{stderr}");
         } else {
             assert!(skipped(&stderr), "{stderr}");
         }
@@ -314,7 +314,7 @@ fn restore_mode_does_not_let_runner_learning_invalidate_a_skip() {
     for i in 0..6 {
         let stderr = w.run(&[("STOOP_ENV_COUNT_ALL", "1"), ("NSC_VM_ID", &opaque(i))]);
         if i == 0 {
-            assert!(stderr.contains("recorded"), "{stderr}");
+            assert!(stderr.contains("stoop: recorded "), "{stderr}");
         } else {
             assert!(skipped(&stderr), "{stderr}");
         }
@@ -341,7 +341,7 @@ fn a_repeated_value_revokes_learning_without_invalidating_the_proof() {
 fn a_repeat_on_a_skipped_run_still_blocks_learning() {
     let w = Ws::new("skip-repeat");
     let mark = |value: &str| w.run(&[("SESSION_MARK_LEARN", value)]);
-    assert!(mark(&opaque(0)).contains("recorded"));
+    assert!(mark(&opaque(0)).contains("stoop: recorded "));
     for value in [opaque(1), opaque(0), opaque(2), opaque(3), opaque(4)] {
         assert!(skipped(&mark(&value)));
     }
@@ -429,7 +429,7 @@ fn a_damaged_learner_state_warns_without_preventing_recording() {
     fs::write(w.store().join("volatile-v1.json"), b"{not json").unwrap();
     let stderr = w.run(&[("SESSION_MARK_LEARN", &opaque(0))]);
     assert!(stderr.contains("volatile env records"), "{stderr}");
-    assert!(stderr.contains("recorded"), "{stderr}");
+    assert!(stderr.contains("stoop: recorded "), "{stderr}");
 }
 
 #[test]

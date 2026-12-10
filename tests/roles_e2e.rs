@@ -345,7 +345,7 @@ fn a_whole_command_recorded_under_shadow_skips_without_it() {
     let work = Workspace::new();
     let first = work.run(&[], SCRIPT, &[("STOOP_SHADOW", "1")]);
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );
@@ -593,7 +593,7 @@ fn hook_shadow_reuses_the_old_full_environment_guard() {
         .output()
         .unwrap();
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );
@@ -641,7 +641,7 @@ fn hook_force_includes_a_noisy_environment_name() {
         .output()
         .unwrap();
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );

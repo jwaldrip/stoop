@@ -2179,7 +2179,7 @@ fn learned_runner_marker_transition_keeps_the_proof_reusable() {
     }
     fs::remove_dir_all(store.join("proofs")).unwrap();
     let curated = run(4, true, true, "1");
-    assert!(curated.contains("recorded"), "{curated}");
+    assert!(curated.contains("stoop: recorded "), "{curated}");
     let records = w.records();
     let marker_record = records[0]["records"]
         .as_array()

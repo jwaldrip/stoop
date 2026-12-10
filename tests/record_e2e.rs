@@ -540,7 +540,7 @@ fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{err}");
-    assert!(err.contains("recorded"), "{err}");
+    assert!(err.contains("stoop: recorded "), "{err}");
     let p = w.proof();
     for i in 0..128 {
         let path = format!("prior/{i:03}.txt");
@@ -628,7 +628,7 @@ fn inherited_git_environment_declines_unless_it_is_harmless() {
         let out = command.output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success(), "{name}: {err}");
-        assert!(err.contains("recorded"), "{name}: {err}");
+        assert!(err.contains("stoop: recorded "), "{name}: {err}");
         let p = w.proof();
         if expect_oid {
             assert_blob_oid(&p, "inputs", "in.txt", &input_oid);
@@ -1517,7 +1517,7 @@ fn inherited_descriptors_follow_the_watched_file_rule() {
             .unwrap();
         let err = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{err}");
-        assert!(err.contains("recorded"), "{err}");
+        assert!(err.contains("stoop: recorded "), "{err}");
         let p = w.proof();
         if expect_oid {
             assert_blob_oid(&p, "inputs", "in.txt", &oid);
@@ -1793,7 +1793,7 @@ fn recorder_base_vs_head_timing_fixture() {
                     iteration + 1
                 );
                 assert!(out.status.success(), "{stderr}");
-                assert!(stderr.contains("recorded"), "{stderr}");
+                assert!(stderr.contains("stoop: recorded "), "{stderr}");
                 let file: Value = serde_json::from_slice(
                     &fs::read(store.join("proofs/bench.json")).expect("benchmark proof"),
                 )
@@ -3215,7 +3215,7 @@ fn pinned_concurrent_retarget_has_no_stale_output_after_changer_sleeps_or_exits(
             );
             let (status, err) = w.sh_with_affinity(&script, &w.root, true);
             assert_eq!(status, 0, "{variant} trial {trial}: {err}");
-            assert!(err.contains("recorded"), "{variant} trial {trial}: {err}");
+            assert!(err.contains("stoop: recorded "), "{variant} trial {trial}: {err}");
             let p = w.proof();
             assert!(
                 pairs(&p, "outputs").iter().any(|(key, _)| key == "sub/g"),

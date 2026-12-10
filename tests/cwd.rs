@@ -423,7 +423,10 @@ mod traced {
 
     fn recorded(out: &Output) {
         assert!(
-            out.status.success() && stderr(out).contains("recorded"),
+            out.status.success()
+                && stderr(out)
+                    .lines()
+                    .any(|line| line.starts_with("stoop: recorded ")),
             "{}",
             stderr(out)
         );
