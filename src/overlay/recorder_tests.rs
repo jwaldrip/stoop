@@ -387,7 +387,8 @@ fn ignored_writes_and_removals_do_not_capture_priors_or_outputs() {
         std::fs::create_dir(fixture.0.join(dir)).unwrap();
         std::fs::write(fixture.0.join(dir).join("report"), b"previous").unwrap();
     }
-    let ignore = Ignore::from_text(Some("ignored"), &[], &["launch-only".into()]);
+    let mut ignore = Ignore::from_text(Some("ignored"), &[], &[]);
+    ignore.exclude_folder("launch-only");
     let host = fixture.host().with_ignore(&ignore);
     for dir in ["ignored", "launch-only"] {
         let file = lookup_path(&host, &format!("{dir}/report"));
