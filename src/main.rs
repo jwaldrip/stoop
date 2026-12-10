@@ -24,8 +24,6 @@ mod metrics;
 mod oid_attrs;
 mod outputs;
 mod overlay;
-#[cfg(all(test, unix))]
-mod overlay_test_support;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod pass;
 mod pathutil;

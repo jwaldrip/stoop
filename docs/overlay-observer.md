@@ -155,7 +155,7 @@ These are requirements. This commit does not have them. The release must:
 - run the command without a proof when the overlay cannot start, report the reasons (including on unsupported Windows builds), and never launch a command twice;
 - record every proof once more after the change, accept `--allow-network` as a no-op, and state that probes name external state;
 - make `stoop doctor` test the overlay: each Linux tier, the Network Volumes hint on macOS, and the Windows build;
-- keep the removal notices for the retired runtime controls, `STOOP_MACOS_TRACE` and the Action's `dtrace` input;
+- keep the removal notices for `STOOP_SHIMS`, `STOOP_MACOS_TRACE`, the Action's `dtrace` input and `stoop prune --shims`;
 - publish the measured results, explain the loss of skips on `ubuntu-slim`, and tell users to pin the previous binary and Action to roll back.
 
 The full sequence, deletion list, correctness gate and owner decisions are in [the flip plan](overlay-flip-plan.md).

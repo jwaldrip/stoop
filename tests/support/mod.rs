@@ -74,12 +74,11 @@ pub fn preserve_observer(command: &mut Command) {
     }
 }
 
+/// Force Unix overlay startup to fail before the command is launched.
 #[cfg(unix)]
-#[path = "../../src/overlay_test_support.rs"]
-mod overlay_test_support;
-#[cfg(unix)]
-#[allow(unused_imports)]
-pub use overlay_test_support::fail_overlay_start;
+pub fn fail_overlay_start(command: &mut Command, root: &std::path::Path) {
+    command.env("TMPDIR", root.join("missing-overlay-temp"));
+}
 
 pub trait ClearStoopEnv {
     fn clear_stoop_env(&mut self) -> &mut Self;

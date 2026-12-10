@@ -1145,15 +1145,24 @@ mod env_diagnostics_tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
     fn failed_forced_run_invalidates_prior_proof() {
         const CHILD: &str = "STOOP_TEST_FAILED_FORCED_RUN";
         if let Some(root) = std::env::var_os(CHILD) {
             let root = PathBuf::from(root);
             let store_path = root.join("store");
             let store = Store::new(store_path.clone());
+            let argv = if cfg!(windows) {
+                vec![
+                    std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()),
+                    "/d".into(),
+                    "/c".into(),
+                    "exit 17".into(),
+                ]
+            } else {
+                vec!["/usr/bin/false".into()]
+            };
             let proof: Proof = serde_json::from_value(serde_json::json!({
-                "created": 1, "argv": ["/usr/bin/false"], "env": {}, "inputs": []
+                "created": 1, "argv": [], "env": {}, "inputs": []
             }))
             .unwrap();
             store.save("failed", proof).unwrap();
@@ -1162,7 +1171,7 @@ mod env_diagnostics_tests {
                     key: Some("failed".into()),
                     root: Some(root),
                     store: Some(store_path),
-                    argv: vec!["/usr/bin/false".into()],
+                    argv,
                     literal: true,
                     no_metrics: true,
                     quiet: true,
@@ -1171,7 +1180,7 @@ mod env_diagnostics_tests {
                 false,
                 false,
             );
-            assert_ne!(outcome.status, 0);
+            assert_eq!(outcome.status, if cfg!(windows) { 17 } else { 1 });
             assert!(store.load_checked("failed").unwrap().is_empty());
             return;
         }
@@ -1184,7 +1193,15 @@ mod env_diagnostics_tests {
                 "--nocapture",
             ])
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env(
+                "SystemRoot",
+                std::env::var_os("SystemRoot").unwrap_or_default(),
+            )
+            .env(
+                "COMSPEC",
+                std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into()),
+            )
             .env("HOME", &root)
             .env(CHILD, &root)
             .env("STOOP_DROP_ON_FAILURE", "1")
@@ -6450,7 +6467,8 @@ mod overlay_view_tests {
             .env("HOME", &root)
             .env(CHILD, &root)
             .env("STOOP_REPORT", "off");
-        crate::overlay_test_support::fail_overlay_start(&mut command, &root);
+        // Fail before the overlay starts the command.
+        command.env("TMPDIR", root.join("missing-overlay-temp"));
         let output = command.output().unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}");
