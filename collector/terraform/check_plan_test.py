@@ -508,6 +508,25 @@ class PassesPlanGuardTest(unittest.TestCase):
         }))
         return candidate
 
+    def test_provisioning_switch_requires_native_boolean(self):
+        present = self.candidate()
+        absent = self.candidate()
+        absent["resource_changes"].pop()
+        absent["variables"]["passes_provisioned"]["value"] = False
+        for candidate in (present, absent):
+            result = check("runtime", candidate)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        for candidate, text, message in (
+            (present, "true", "passes service requires provisioned owner resources"),
+            (absent, "false", "passes provisioning must be a known boolean"),
+        ):
+            with self.subTest(value=text):
+                bad = copy.deepcopy(candidate)
+                bad["variables"]["passes_provisioned"]["value"] = text
+                result = check("runtime", bad)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
     def test_exact_service_and_negative_controls(self):
         good = self.candidate()
         self.assertEqual(check("runtime", good).returncode, 0)
