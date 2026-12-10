@@ -681,7 +681,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                                 Ok(0) => {}
                                 Ok(_) => {
                                     failure = Some(format!(
-                                        "{NOT_RECORDED}a process started by the command is still running"
+                                        "{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY
                                     ))
                                 }
                                 Err(e) => {
