@@ -144,6 +144,95 @@ case_f2_control_open_read() {
   end_case "$n"
 }
 
+# F2N defect: a file renamed aside, replaced under its name, then read by its old name binds the bytes it had.
+case_f2n_renamed_aside_then_read() {
+  local n=f2n-renamed-aside-then-read
+  new_case "$n"
+  reset_env "$n"
+  printf 'old\n' > "$T/$n/work/config"
+  local cmd='mv config config.old; printf "new\n" > config; cat config.old > result'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  expect_file "$n" result old
+  expect_inputs "$n" config
+  run_once "$n" 2 "$cmd"
+  executed "$n" 2
+  expect_file "$n" result new
+  end_case "$n"
+}
+
+# F2N defect, refused: a file held open, its folder moved away, the name created again with other bytes, then read
+# through the held descriptor. The creation changed a name the run had observed, so verify_before_change refuses the
+# proof: run 1 is not recorded and its reason names dir/file. Run 2 must execute, not skip.
+case_f2n_folder_recreated_then_read() {
+  local n=f2n-folder-recreated-then-read
+  new_case "$n"
+  reset_env "$n"
+  mkdir "$T/$n/work/dir"
+  printf 'old\n' > "$T/$n/work/dir/file"
+  local cmd='exec 3< dir/file; d=moved.$$; mv dir "$d"; mkdir dir; printf "new\n" > dir/file; cat <&3 > result'
+  run_once "$n" 1 "$cmd"
+  if ! grep -Eq '^stoop: not recorded: .*input changed before write.*dir/file' "$T/$n/1.stderr"; then
+    bad "run 1 was not refused on the changed input dir/file" "$T/$n/1.stderr"
+  fi
+  expect_file "$n" result old
+  run_once "$n" 2 "$cmd"
+  if grep -Eq '^stoop: skip ' "$T/$n/2.stderr"; then
+    bad "run 2 skipped although the command read through a recreated folder" "$T/$n/2.stderr"
+  fi
+  expect_file "$n" result new
+  end_case "$n"
+}
+
+# F2N positive: a file held open, its folder moved away and back, then read through the held descriptor. The lookup
+# observation records dir/file as an input, so run 1 is recorded with it, and run 2 skips.
+case_f2n_folder_moved_back_then_read() {
+  local n=f2n-folder-moved-back-then-read
+  new_case "$n"
+  reset_env "$n"
+  mkdir "$T/$n/work/dir"
+  printf 'old\n' > "$T/$n/work/dir/file"
+  local cmd='exec 3< dir/file; mv dir moved; cat <&3 > result; mv moved dir'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  expect_file "$n" result old
+  if ! proof_paths "$n" | grep -qx 'dir/file'; then
+    bad "run 1 did not record dir/file as an input" "$T/$n/1.stderr"
+  fi
+  run_once "$n" 2 "$cmd"
+  skipped "$n" 2
+  expect_file "$n" result old
+  end_case "$n"
+}
+
+# F2N control: a file the command created, renamed and read binds nothing, so the next run skips.
+case_f2n_control_created_renamed_then_read() {
+  local n=f2n-control-created-renamed-then-read
+  new_case "$n"
+  reset_env "$n"
+  local cmd='printf "x\n" > tmp; mv tmp out; cat out > result'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  run_once "$n" 2 "$cmd"
+  skipped "$n" 2
+  end_case "$n"
+}
+
+# F2N control: a file renamed aside and back, then read, binds nothing extra, so the next run skips.
+case_f2n_control_renamed_aside_and_back() {
+  local n=f2n-control-renamed-aside-and-back
+  new_case "$n"
+  reset_env "$n"
+  printf 'old\n' > "$T/$n/work/config"
+  local cmd='mv config config.tmp; mv config.tmp config; cat config > result'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  expect_file "$n" result old
+  run_once "$n" 2 "$cmd"
+  skipped "$n" 2
+  end_case "$n"
+}
+
 # F3 defect: a zero-length file is read and then appended to. Reading it gives no content request.
 case_f3_empty_read_then_append() {
   local n=f3-empty-read-then-append
@@ -435,6 +524,11 @@ case_item1_plain_directory_unchanged_skips() {
 
 case_f2_replaced_then_read_old_descriptor
 case_f2_control_open_read
+case_f2n_renamed_aside_then_read
+case_f2n_folder_recreated_then_read
+case_f2n_folder_moved_back_then_read
+case_f2n_control_created_renamed_then_read
+case_f2n_control_renamed_aside_and_back
 case_f3_empty_read_then_append
 case_f3_control_read_only
 case_e1_event_payload_read

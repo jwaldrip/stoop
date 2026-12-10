@@ -88,8 +88,11 @@ int main(int argc, char **argv) {
         close(fd);
         return 0;
     }
-    if (!strcmp(op, "exchange") && argc == 4)
-        return syscall(SYS_renameat2, AT_FDCWD, argv[2], AT_FDCWD, argv[3], 2) != 0;
+    if (!strcmp(op, "exchange") && argc == 4) {
+        int result = syscall(SYS_renameat2, AT_FDCWD, argv[2], AT_FDCWD, argv[3], 2);
+        if (result != 0) fprintf(stderr, "rename-exchange errno=%d\n", errno);
+        return result != 0;
+    }
     if (!strcmp(op, "rename") && argc == 4)
         return rename(argv[2], argv[3]) != 0;
     if (!strcmp(op, "creat")) {

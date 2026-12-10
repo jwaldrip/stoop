@@ -1,0 +1,82 @@
+# The tracer field marks Z2 tests that must be ignored in Z1 before deletion in Z2.
+tests/e2e.rs::a_datagram_socketpair_reconnected_to_an_outside_peer_is_not_recorded  Z1
+tests/e2e.rs::a_shared_descriptor_table_cannot_authorize_a_unix_peer  Z1
+tests/e2e.rs::a_unix_socket_owned_outside_the_trace_is_not_recorded  Z1
+tests/e2e.rs::an_outside_client_accepted_by_the_trace_is_not_recorded  Z1
+tests/e2e.rs::attempts_to_write_process_memory_are_not_recorded  Z1
+tests/e2e.rs::clone_untraced_is_never_recorded  Z1
+tests/e2e.rs::compat_openat2_syscall_is_not_recorded_as_native  Z1
+tests/e2e.rs::openat2_concurrent_link_swaps_never_record_an_exdev  Z1
+tests/e2e.rs::openat2_nonexclusive_creation_is_refused  Z1
+tests/e2e.rs::openat2_refuses_a_shared_path_mapping  Z1
+tests/e2e.rs::openat2_refuses_shared_filesystem_after_child_exec  Z1
+tests/e2e.rs::openat2_refuses_shared_filesystem_or_descriptor_tables  Z1
+tests/e2e.rs::openat2_unsupported_resolution_and_unsafe_routes_are_refused  Z1
+tests/e2e.rs::openat2_with_a_live_shared_address_space_is_not_recorded  Z1
+tests/e2e.rs::openat2_with_shared_argument_mapping_is_not_recorded  Z1
+tests/e2e.rs::opening_a_proc_memory_file_for_writing_is_not_recorded  Z1
+tests/e2e.rs::traced_unix_listener_and_client_are_not_recorded  Z1
+tests/e2e.rs::userfaultfd_device_open_is_not_recorded  Z1
+tests/e2e.rs::userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor  Z1
+tests/e2e.rs::userfaultfd_syscall_is_denied  Z1
+tests/e2e.rs::using_the_network_is_never_recorded  Z1
+tests/record_e2e.rs::accesses_through_deleted_directory_fd_refuse_recording  Z1
+tests/record_e2e.rs::anonymous_tmpfile_linked_through_proc_fd_refuses_recording  Z1
+tests/record_e2e.rs::connect_allow_network_still_records_a_live_connection  Z1
+tests/record_e2e.rs::connect_dangling_link_to_outside_socket_is_refused  Z1
+tests/record_e2e.rs::connect_live_listener_is_refused  Z1
+tests/record_e2e.rs::connect_missing_abstract_socket_is_still_refused  Z1
+tests/record_e2e.rs::connect_missing_default_ignored_path_is_checked  Z1
+tests/record_e2e.rs::connect_missing_outside_path_is_checked  Z1
+tests/record_e2e.rs::connect_missing_path_is_recorded_and_misses_when_it_appears  Z1
+tests/record_e2e.rs::connect_missing_user_ignored_path_is_checked  Z1
+tests/record_e2e.rs::connect_nonblocking_live_listener_is_refused  Z1
+tests/record_e2e.rs::connect_refused_socket_without_listener_is_refused  Z1
+tests/record_e2e.rs::connect_threads_missing_and_live_are_refused  Z1
+tests/record_e2e.rs::executing_an_unkeyable_memfd_refuses_recording  Z1
+tests/record_e2e.rs::execve_deleted_script_through_proc_fd_is_not_recorded  Z1
+tests/record_e2e.rs::execve_memfd_script_through_proc_fd_is_not_recorded  Z1
+tests/record_e2e.rs::mount_api_and_namespace_clone_attempts_are_not_recorded  Z1
+tests/record_e2e.rs::namespace_change_attempt_is_not_recorded  Z1
+tests/record_e2e.rs::open_by_handle_attempt_is_not_recorded  Z1
+tests/record_e2e.rs::socket_absence_refuses_a_rebound_checkout_root  Z1
+tests/record_e2e.rs::socket_proof_carries_option_identity_and_a_pre_option_copy_is_cold  Z1
+tests/record_e2e.rs::socket_proof_from_another_checkout_cannot_skip  Z1
+tests/record_e2e.rs::tracer_conservatively_invalidates_oid_for_directory_and_link_attempts  Z1
+tests/record_e2e.rs::unresolved_numeric_process_alias_refuses_recording  Z1
+tests/shim_core.rs::enabling_runtime_hooks_requires_a_hooked_proof  Z2  tracer
+tests/shim_core.rs::enumeration_respects_ignored_and_included_names  Z2  tracer
+tests/shim_core.rs::explicitly_mentioned_stoop_shim_controls_count  Z2  tracer
+tests/shim_core.rs::fake_dynamic_environment_adds_an_unset_name_without_replacing_the_tracer  Z2  tracer
+tests/shim_core.rs::fake_hello_only_synchronous_stream_records_and_skips  Z2  tracer
+tests/shim_core.rs::fake_ignore_env_overrides_observed_and_force_overrides_ignore  Z2  tracer
+tests/shim_core.rs::fake_install_tampering_refuses_recording  Z2  tracer
+tests/shim_core.rs::fake_lost_beacon_refuses_recording  Z2  tracer
+tests/shim_core.rs::fake_missing_controls_beacon_refuses_recording  Z2  tracer
+tests/shim_core.rs::fake_reads_inside_the_launch_run_folder_are_ignored  Z2  tracer
+tests/shim_core.rs::fake_selected_without_runtime_records_and_skips  Z2  tracer
+tests/shim_core.rs::fake_start_beacon_precedes_unwritable_events_refusal  Z2  tracer
+tests/shim_core.rs::forced_fake_recordings_keep_their_identity_and_refuse_scratch_destruction  Z2  tracer
+tests/shim_core.rs::hook_enumeration_blocks_older_unhooked_proofs_and_binds_runner_names  Z2  tracer
+tests/shim_core.rs::ignored_hook_name_must_be_bound_when_it_becomes_included  Z2  tracer
+tests/shim_core.rs::in_flight_writable_hook_descriptor_refuses_recording  Z2  tracer
+tests/shim_core.rs::linux_anonymous_file_linked_into_the_hook_install_refuses_recording  Z2  tracer
+tests/shim_core.rs::linux_anonymous_file_linked_to_an_unresolvable_destination_refuses_recording  Z2  tracer
+tests/shim_core.rs::linux_anonymous_temporary_files_keep_a_hooked_recording  Z2  tracer
+tests/shim_core.rs::linux_complete_prefix_truncation_refuses_recording  Z2  tracer
+tests/shim_core.rs::linux_failed_tmpfile_opens_keep_a_hooked_recording  Z2  tracer
+tests/shim_core.rs::linux_ftruncate_through_external_hard_link_refuses_recording  Z2  tracer
+tests/shim_core.rs::linux_scratch_destructive_operations_refuse_recording  Z2  tracer
+tests/shim_core.rs::nested_seccomp_filters_refuse_hook_recording  Z2  tracer
+tests/shim_core.rs::ordinary_file_linked_from_run_folder_remains_an_input  Z2  tracer
+tests/shim_core.rs::received_descriptor_keeps_leased_runtime_hooks  Z2  tracer
+tests/shim_core.rs::received_descriptor_with_tmpfs_hook_home_names_tmpfs  Z2  tracer
+tests/shim_core.rs::tmpfs_hook_home_without_descriptor_reception_still_records  Z2  tracer
+tests/shim_node.rs::node_bypass_covered_by_tracer  Z2  tracer
+tests/shim_node.rs::node_dynamic_env_diagnostic_and_recording  Z2  tracer
+tests/shim_node.rs::node_enabling_hook_must_not_reuse_uninstrumented_proof  Z2  tracer
+tests/shim_node.rs::node_enum_and_spawn_suppression  Z2  tracer
+tests/shim_node.rs::node_read_recorded_and_esm_exports  Z2  tracer
+tests/shim_node.rs::node_spec_end_to_end_steps_one_to_three  Z2  tracer
+tests/shim_python.rs::python_ctypes_bypass_is_covered_by_the_tracer  Z2  tracer
+tests/shim_python.rs::python_read_recorded_and_dynamic_environment_is_additive  Z2  tracer

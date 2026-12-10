@@ -2,6 +2,7 @@
 
 use std::ffi::{CString, OsString};
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -12,7 +13,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::launch::{LaunchError, LaunchSpec, Launcher, StdioMode};
+use super::launch::{
+    check_mounts, mount_check_result, LaunchError, LaunchSpec, Launcher, StdioMode,
+    MOUNT_CHECK_LIMIT,
+};
 use super::Running;
 
 pub struct LinuxLauncher;
@@ -30,6 +34,7 @@ struct Request {
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
+    forward_fds: Vec<i32>,
     stdin_null: bool,
     stdout_null: bool,
     stderr_null: bool,
@@ -128,6 +133,7 @@ fn request(spec: &LaunchSpec, server: Option<&dyn Running>) -> io::Result<Reques
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         groups,
+        forward_fds: Vec::new(),
         stdin_null: matches!(spec.stdin, StdioMode::Null),
         stdout_null: matches!(spec.stdout, StdioMode::Null),
         stderr_null: matches!(spec.stderr, StdioMode::Null),
@@ -190,9 +196,24 @@ fn uses_sudo(userns: bool, euid: u32) -> bool {
 }
 
 fn launch_request(
-    req: Request,
+    mut req: Request,
     host: Option<Arc<dyn super::Host>>,
 ) -> Result<ExitStatus, LaunchError> {
+    if uses_sudo(req.userns, unsafe { libc::geteuid() }) {
+        let snapshot =
+            super::launch::startup_descriptors().map_err(|error| failure(error, false, false))?;
+        if snapshot.count > 1024 {
+            return Err(failure(
+                io::Error::other(format!(
+                    "{} inherited descriptors exceed the sudo forwarding limit of 1024",
+                    snapshot.count
+                )),
+                false,
+                false,
+            ));
+        }
+        req.forward_fds = snapshot.entries.iter().map(|entry| entry.target).collect();
+    }
     let mut random = [0u8; 16];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
         .map_err(|_| failure(io::Error::other("random source unavailable"), false, false))?;
@@ -220,6 +241,14 @@ fn launch_request(
         c.arg("-n");
         #[cfg(test)]
         c.arg("env").arg(helper_env);
+        #[cfg(all(feature = "fault-injection", not(test)))]
+        {
+            // sudo resets the environment, so the test switch that the root helper's first
+            // process reads is passed on as an argument of env.
+            if std::env::var_os("STOOP_TEST_INIT_FAIL_BEFORE_START").is_some() {
+                c.arg("env").arg("STOOP_TEST_INIT_FAIL_BEFORE_START=1");
+            }
+        }
         c.arg(&exe);
         c
     } else {
@@ -243,6 +272,7 @@ fn launch_request(
         };
         failure(error, false, false)
     })?;
+    crate::overlay::host_unix::raise_descriptor_limit();
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,
@@ -280,6 +310,21 @@ fn launch_request(
         .write_all(&(bytes.len() as u64).to_be_bytes())
         .and_then(|()| stream.write_all(&bytes))
         .map_err(|e| failure(e, false, false))?;
+    if !req.forward_fds.is_empty() {
+        let snapshot =
+            super::launch::startup_descriptors().map_err(|error| failure(error, false, false))?;
+        for chunk in snapshot.entries.chunks(super::fdpass::FD_CHUNK_MAX) {
+            let descriptors: Vec<_> = chunk
+                .iter()
+                .map(|entry| (entry.target, entry.source.as_raw_fd()))
+                .collect();
+            if let Err(error) = super::fdpass::send_fd_chunk(&stream, &descriptors) {
+                drop(stream);
+                let _ = helper.wait();
+                return Err(failure(error, false, false));
+            }
+        }
+    }
     let mut fuse_server = if let Some(host) = host {
         use super::{Bind, Server};
         use std::os::fd::AsRawFd;
@@ -287,7 +332,10 @@ fn launch_request(
         let setup = (|| -> io::Result<Box<dyn Running>> {
             stream.set_read_timeout(Some(Duration::from_secs(15)))?;
             let line = read_control_line(&mut stream)?;
-            if let Some(error) = line.strip_prefix("error ") {
+            if let Some(error) = line
+                .strip_prefix("error ")
+                .or_else(|| line.strip_prefix("no_mount "))
+            {
                 return Err(io::Error::other(error.to_owned()));
             }
             if line != format!("fds {}", req.roots.len()) {
@@ -329,13 +377,14 @@ fn launch_request(
     } else {
         None
     };
-    // Once the helper has permission to spawn, a lost response cannot safely retry.
-    let mut started = req.fuse;
+    // After `starting`, the command may run even if the helper dies before it can
+    // report `started`. Only an explicit `not_started` permits a plain retry.
+    let mut started = false;
     let mut server_error = None;
     let mut reader = BufReader::new(stream);
-    // `started` is set conservatively before authorizing a FUSE child.
     let mut status = None;
     let mut clean = false;
+    let mut first_error: Option<String> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).map_err(|e| {
@@ -347,8 +396,11 @@ fn launch_request(
             break;
         }
         let line = line.trim_end();
-        if line == "started" {
+        if line == "starting" || line == "started" {
             started = true;
+        } else if let Some(message) = line.strip_prefix("not_started ") {
+            started = false;
+            first_error = Some(format!("{}{message}", super::launch::COMMAND_START_FAILED));
         } else if let Some(raw) = line.strip_prefix("status ") {
             status = raw.parse::<i32>().ok();
         } else if line == "finished" && req.fuse {
@@ -362,11 +414,25 @@ fn launch_request(
             })?;
         } else if line == "clean" {
             clean = true;
+        } else if let Some(message) = line.strip_prefix("no_mount ") {
+            // The helper can close with unconsumed SCM messages, which resets the
+            // socket after this acknowledgement. Do not read past the acknowledgement.
+            let helper_status = helper
+                .wait()
+                .map_err(|error| failure(error, started, true))?;
+            return Err(failure(
+                io::Error::other(message.to_owned()),
+                started,
+                started || !helper_status.success(),
+            ));
         } else if let Some(message) = line.strip_prefix("error ") {
-            let _ = helper.wait();
-            let mut error = failure(io::Error::other(message.to_owned()), started, started);
-            error.status = status.map(ExitStatus::from_raw);
-            return Err(error);
+            // Release an unanswered FUSE request before waiting for init to exit. Errors only
+            // arrive before the command starts, so the server is always closed here.
+            if let Some(mut server) = fuse_server.take() {
+                server_error = server.shutdown().err();
+            }
+            // The helper still finishes its teardown, including its S handshake.
+            first_error.get_or_insert_with(|| message.to_owned());
         }
     }
     let helper_status = helper.wait().map_err(|e| {
@@ -374,11 +440,18 @@ fn launch_request(
         error.status = status.map(ExitStatus::from_raw);
         error
     })?;
-    if !helper_status.success() || !clean {
+    let confirmed = clean && helper_status.success();
+    if let Some(message) = first_error {
+        let teardown_failed = !confirmed || server_error.is_some();
+        let mut error = failure(io::Error::other(message), started, teardown_failed);
+        error.status = status.map(ExitStatus::from_raw);
+        return Err(error);
+    }
+    if !confirmed {
         let mut error = failure(
-            io::Error::other("NFS helper did not confirm teardown"),
+            io::Error::other("helper did not confirm teardown"),
             started,
-            started,
+            true,
         );
         error.status = status.map(ExitStatus::from_raw);
         return Err(error);
@@ -390,9 +463,9 @@ fn launch_request(
     }
     status.map(ExitStatus::from_raw).ok_or_else(|| {
         failure(
-            io::Error::other("NFS helper did not report command status"),
+            io::Error::other("helper died while starting or running the command"),
             started,
-            started,
+            true,
         )
     })
 }
@@ -537,6 +610,17 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         Ok(_) => return Err(io::Error::other("unexpected helper lifetime data")),
     }
     drop(parent_life);
+    #[cfg(feature = "fault-injection")]
+    {
+        // Fault injection for the review probe: the first process of the namespace fails
+        // before it reports started, as a refused proc mount does.
+        if std::env::var_os("STOOP_TEST_INIT_FAIL_BEFORE_START").is_some() {
+            return Err(stage_error(
+                "mount proc",
+                io::Error::from_raw_os_error(libc::EPERM),
+            ));
+        }
+    }
     mount_fs(
         "proc",
         b"/proc",
@@ -545,6 +629,20 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         "",
     )
     .map_err(|error| stage_error("mount proc", error))?;
+    // The check answers from the command's own mount namespace, before anything starts. A
+    // mount whose server never answers stops the tier here, so the command cannot hang on it.
+    let roots: Vec<PathBuf> = req
+        .roots
+        .iter()
+        .map(|(root, _)| PathBuf::from(OsString::from_vec(root.clone())))
+        .collect();
+    let elapsed = mount_check_result(check_mounts(roots, MOUNT_CHECK_LIMIT))?;
+    if req.env.iter().any(|(key, _)| key == b"STOOP_DEBUG") {
+        eprintln!(
+            "stoop: mount check answered in {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
     let mut child = Command::new(OsString::from_vec(req.argv[0].clone()));
     child.args(req.argv[1..].iter().cloned().map(OsString::from_vec));
     child.env_clear();
@@ -568,8 +666,15 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
     let gid = req.gid;
     let groups = req.groups.clone();
     let userns = req.userns;
+    let forwarded = req.forward_fds.clone();
     unsafe {
         child.pre_exec(move || {
+            for fd in &forwarded {
+                let flags = libc::fcntl(*fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(*fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             if !userns && libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -583,11 +688,128 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
             Ok(())
         });
     }
+    writeln!(control, "starting")?;
+    let mut child = match child.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            writeln!(control, "not_started {error}")?;
+            return Ok(());
+        }
+    };
+    #[cfg(feature = "fault-injection")]
+    if let Some((_, path)) = req
+        .env
+        .iter()
+        .find(|(key, _)| key == b"STOOP_TEST_KILL_HELPER_AFTER_SPAWN")
+    {
+        let path = PathBuf::from(OsString::from_vec(path.clone()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("stoop: test fault exiting namespace init after spawn");
+        unsafe { libc::_exit(99) };
+    }
     writeln!(control, "started")?;
-    let mut child = child.spawn()?;
     let status = child.wait()?;
     writeln!(control, "status {}", status.into_raw())?;
     Ok(())
+}
+
+/// Move a helper-owned descriptor above every caller target before installing them.
+fn duplicate_above(fd: i32, minimum: i32) -> io::Result<OwnedFd> {
+    let duplicated = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, minimum) };
+    if duplicated < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duplicated) })
+}
+
+/// Receive the whole descriptor set before installing any target or mounting.
+fn install_forwarded_descriptors(control: &mut UnixStream, numbers: &[i32]) -> io::Result<()> {
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    let targets: std::collections::HashSet<i32> = numbers.iter().copied().collect();
+    if numbers.len() > 1024 || targets.len() != numbers.len() || numbers.iter().any(|fd| *fd < 3) {
+        return Err(io::Error::other(format!(
+            "invalid inherited descriptor count {}",
+            numbers.len()
+        )));
+    }
+    let highest = *numbers.iter().max().unwrap();
+    let minimum = highest.checked_add(1).ok_or_else(|| {
+        io::Error::other(format!(
+            "cannot relocate helper descriptors above {highest}"
+        ))
+    })?;
+    // Before setup, this process owns only the control socket above the standard
+    // streams. Refuse rather than overwrite an unknown descriptor.
+    let open: Vec<i32> = std::fs::read_dir("/proc/self/fd")?
+        .map(|entry| {
+            let name = entry?.file_name();
+            name.to_str()
+                .and_then(|name| name.parse().ok())
+                .ok_or_else(|| io::Error::other("invalid helper descriptor entry"))
+        })
+        .collect::<io::Result<_>>()?;
+    for fd in open {
+        if fd > 2 && fd != control.as_raw_fd() && unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0 {
+            return Err(io::Error::other(format!(
+                "unexpected helper descriptor {fd}"
+            )));
+        }
+    }
+    let relocated_control = duplicate_above(control.as_raw_fd(), minimum).map_err(|error| {
+        io::Error::other(format!(
+            "cannot relocate control descriptor above {highest}: {error}"
+        ))
+    })?;
+    *control = UnixStream::from(relocated_control);
+    let mut received = Vec::with_capacity(numbers.len());
+    while received.len() < numbers.len() {
+        let chunk = super::fdpass::receive_fd_chunk(control)?;
+        if chunk.len() > numbers.len() - received.len() {
+            return Err(io::Error::other("too many forwarded descriptors"));
+        }
+        for (target, fd) in chunk {
+            if numbers[received.len()] != target {
+                return Err(io::Error::other(format!(
+                    "unexpected forwarded descriptor {target}"
+                )));
+            }
+            let safe = duplicate_above(fd.as_raw_fd(), minimum).map_err(|error| {
+                io::Error::other(format!("cannot relocate descriptor {target}: {error}"))
+            })?;
+            received.push((target, safe));
+        }
+    }
+    for (target, fd) in received {
+        if unsafe { libc::dup3(fd.as_raw_fd(), target, libc::O_CLOEXEC) } < 0 {
+            return Err(io::Error::other(format!(
+                "cannot install descriptor {target}: {}",
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Installs the descriptors the launcher forwarded. A fault build fails it when the request asks.
+fn receive_forwarded_descriptors(control: &mut UnixStream, req: &Request) -> io::Result<()> {
+    #[cfg(feature = "fault-injection")]
+    if !req.forward_fds.is_empty()
+        && req
+            .env
+            .iter()
+            .any(|(key, _)| key == b"STOOP_TEST_FD_RECEIVE_FAIL")
+    {
+        eprintln!("stoop: test fault injected inherited descriptor receive failure");
+        return Err(io::Error::other(
+            "injected inherited descriptor receive failure",
+        ));
+    }
+    install_forwarded_descriptors(control, &req.forward_fds)
 }
 
 fn helper(control: &mut UnixStream) -> io::Result<()> {
@@ -603,6 +825,11 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
     let mut bytes = vec![0; size as usize];
     control.read_exact(&mut bytes)?;
     let req: Request = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if let Err(error) = receive_forwarded_descriptors(control, &req) {
+        // No mounts or command have been created at this point.
+        writeln!(control, "no_mount {error}")?;
+        return Ok(());
+    }
     let devices = setup(&req)?;
     if req.fuse {
         use std::os::fd::AsRawFd;
