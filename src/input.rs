@@ -241,6 +241,73 @@ pub(crate) fn list_hash_of_names(names: &mut [Vec<u8>]) -> String {
     h.finalize().to_hex().to_string()
 }
 
+/// The `dl:` identity of a listed directory inside the checkout's own Git repository: the names the
+/// index tracks directly under it, without the names `ignore` excludes. A directory outside that
+/// repository keeps every name on disk, so this returns `None` for it: no `.git` at the checkout
+/// root, or a nested repository at or above the directory.
+pub(crate) fn tracked_listing_id(
+    root: &Path,
+    dir: &Path,
+    ignore: &crate::ignore::Ignore,
+) -> Result<Option<String>, String> {
+    let Ok(rel) = dir.strip_prefix(root) else {
+        return Ok(None);
+    };
+    if !root.join(".git").exists() {
+        return Ok(None);
+    }
+    for ancestor in dir.ancestors() {
+        if ancestor == root {
+            break;
+        }
+        if ancestor.join(".git").exists() {
+            return Ok(None);
+        }
+    }
+    let rel = rel
+        .to_str()
+        .ok_or("a listed directory path is not valid UTF-8")?
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let pathspec = if rel.is_empty() { "." } else { rel.as_str() };
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["--literal-pathspecs", "ls-files", "-z", "--cached", "--"])
+        .arg(pathspec)
+        .output()
+        .map_err(|error| format!("cannot list the Git index: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("cannot list the Git index under {rel}"));
+    }
+    let prefix = if rel.is_empty() {
+        String::new()
+    } else {
+        format!("{rel}/")
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for path in output.stdout.split(|byte| *byte == 0) {
+        let Some(rest) = path.strip_prefix(prefix.as_bytes()) else {
+            continue;
+        };
+        let name = rest.split(|byte| *byte == b'/').next().unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let text = std::str::from_utf8(name)
+            .map_err(|_| format!("a tracked name under {rel} is not valid UTF-8"))?;
+        let key = if rel.is_empty() {
+            text.to_owned()
+        } else {
+            format!("{rel}/{text}")
+        };
+        if !ignore.is_ignored(&key) {
+            names.insert(name.to_vec());
+        }
+    }
+    let mut names: Vec<Vec<u8>> = names.into_iter().collect();
+    Ok(Some(format!("dl:{}", list_hash_of_names(&mut names))))
+}
+
 /// Every byte counts, whatever the file is: source, binary, archive, model weights.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn hash_file(path: &Path) -> io::Result<String> {

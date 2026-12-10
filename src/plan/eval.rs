@@ -88,6 +88,7 @@ struct VirtualTree<'a> {
     tree: &'a mut GitTree,
     overlay: BTreeMap<String, Option<String>>,
     erased: BTreeSet<String>,
+    ignore: Option<crate::ignore::Ignore>,
 }
 impl VirtualTree<'_> {
     fn erased_at(&self, path: &str) -> bool {
@@ -270,6 +271,18 @@ impl VirtualTree<'_> {
                 }
                 let mut hash = blake3::Hasher::new();
                 for name in names {
+                    if let Some(ignore) = &self.ignore {
+                        let text = std::str::from_utf8(&name)
+                            .map_err(|_| format!("{p} contains a non-UTF-8 entry"))?;
+                        let key = if p == "." {
+                            text.to_owned()
+                        } else {
+                            format!("{p}/{text}")
+                        };
+                        if ignore.is_ignored(&key) {
+                            continue;
+                        }
+                    }
                     let mut child = prefix.clone();
                     child.extend_from_slice(&name);
                     let present = match std::str::from_utf8(&child) {
@@ -792,6 +805,7 @@ fn evaluate(
         tree: ctx.tree,
         overlay: BTreeMap::new(),
         erased: BTreeSet::new(),
+        ignore: None,
     };
     let ignore_text = match tree.tree.entry(".stoopignore").cloned() {
         None => None,
@@ -839,8 +853,9 @@ fn evaluate(
                 format!("step {index}: an earlier step changes .stoopignore"),
             );
         }
-        let patterns =
-            crate::ignore::Ignore::from_text(ignore_text.as_deref(), flags, &[]).patterns();
+        let step_ignore = crate::ignore::Ignore::from_text(ignore_text.as_deref(), flags, &[]);
+        let patterns = step_ignore.patterns();
+        tree.ignore = Some(step_ignore);
         if proof.ignore.as_ref().is_none_or(|saved| {
             saved.iter().collect::<BTreeSet<_>>() != patterns.iter().collect::<BTreeSet<_>>()
         }) {
@@ -2681,6 +2696,7 @@ mod tests {
             tree: &mut f.tree,
             overlay: BTreeMap::from([("gen/x".into(), Some(file_id(b"x")))]),
             erased: BTreeSet::new(),
+            ignore: None,
         };
         assert!(matches!(virtual_tree.state("gen"), Ok(State::Dir)));
     }
@@ -3628,6 +3644,7 @@ mod tests {
             tree: &mut f.tree,
             overlay: BTreeMap::from([("build/out".into(), Some(file_id(b"ok")))]),
             erased: BTreeSet::new(),
+            ignore: None,
         };
         assert!(matches!(virtual_tree.state("build/out"), Ok(State::Absent)));
     }

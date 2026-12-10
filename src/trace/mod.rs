@@ -35,6 +35,9 @@ pub struct Touch {
     /// The run opened this path for content or executed it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub content: bool,
+    /// The overlay read this link with readlink, which does not follow it. Its target is recorded
+    /// only where a process follows the link, through that target's own lookups and reads.
+    pub readlinked: bool,
 }
 use serde::{Deserialize, Serialize};
 

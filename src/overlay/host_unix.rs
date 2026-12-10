@@ -749,6 +749,7 @@ impl Host for UnixHost {
         }
         let (stat, alias) = self.current(entry)?;
         self.record(entry, &stat, false);
+        self.recorder.mark_readlinked(&alias.path);
         read_link_at(&alias.parent, &alias.name)
     }
 

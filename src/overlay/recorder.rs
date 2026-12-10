@@ -97,9 +97,10 @@ impl Recorder {
         // Do not read the filesystem here because an observed root may already be mounted.
         let reads_environment = matches!(&seen, Seen::File(..) | Seen::Symlink(..))
             && path.file_name().is_some_and(is_environment_command)
-            && path
-                .parent()
-                .is_some_and(|parent| self.path_dirs.iter().any(|dir| dir == parent));
+            && (content
+                || path
+                    .parent()
+                    .is_some_and(|parent| self.path_dirs.iter().any(|dir| dir == parent)));
         let mut trace = self.trace.lock().unwrap();
         if !trace.touched.contains_key(path) && trace.touched.len() >= MAX_PATHS {
             if trace.unsound.is_empty() {
@@ -123,6 +124,16 @@ impl Recorder {
                 appeared: false,
             });
         trace.reads_full_environment |= reads_environment;
+    }
+
+    /// The overlay read this link with readlink, which does not follow it.
+    pub(crate) fn mark_readlinked(&self, path: &Path) {
+        let mut trace = self.trace.lock().unwrap();
+        trace
+            .touched
+            .entry(path.to_path_buf())
+            .or_default()
+            .readlinked = true;
     }
 
     /// `list` records its complete returned snapshot, even if the protocol only pages part of it.

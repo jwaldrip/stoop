@@ -8103,6 +8103,11 @@ fn build_inputs_with(
     // A symlink hides a second file: record where it points, whether or not the link is
     // ignored (an alias under an ignored /tmp can point into the repository).
     for (lex, touch) in &trace.touched {
+        // A link the overlay saw read with readlink is not followed by the command here. A process that
+        // follows it reads the target through its own lookups and reads, and those record it.
+        if touch.readlinked {
+            continue;
+        }
         if trace.magic_links.contains(lex) {
             continue;
         }
@@ -8188,6 +8193,18 @@ fn build_inputs_with(
         };
     #[cfg(test)]
     let epoch = epoch.or(synthetic_epoch.as_ref());
+    // A listed directory inside this checkout's own repository is identified by the names Git tracks
+    // there, minus the names the ignore rules exclude (see `input::tracked_listing_id`).
+    let mut tracked: BTreeMap<PathBuf, String> = BTreeMap::new();
+    for (path, _, inside, listed, _, _) in &cands {
+        if *listed && *inside {
+            if let Some(id) =
+                crate::input::tracked_listing_id(root, path, ignore).map_err(NotRecorded::Other)?
+            {
+                tracked.insert(path.clone(), id);
+            }
+        }
+    }
     let ids = par_map(&cands, |(path, key, inside, listed, physical_key, _)| {
         let basis = physical_key
             .as_ref()
@@ -8201,6 +8218,11 @@ fn build_inputs_with(
             .get(path)
             .is_some_and(|listing| listing.names.is_some());
         let (id, post) = identify_post(path, *inside, *listed, with_oid, need_names);
+        // A listed directory inside this checkout's own repository has the tracked-name identity.
+        let id = match (*listed, tracked.get(path)) {
+            (true, Some(listed_id)) => id.map(|_| (listed_id.clone(), None)),
+            _ => id,
+        };
         let id = id.map(|(id, oid)| {
             // Evidence describes a file's attributes even when conversion or a
             // length-changing read prevents a raw Git OID from being emitted.
@@ -8814,6 +8836,7 @@ mod tests {
         trace.touched.insert(
             root.join("file.txt"),
             trace::Touch {
+                readlinked: false,
                 read: true,
                 listed: false,
                 content: false,
@@ -8917,6 +8940,7 @@ mod tests {
         trace.touched.insert(
             root.join("sub/file.txt"),
             trace::Touch {
+                readlinked: false,
                 read: true,
                 listed: false,
                 content: false,
