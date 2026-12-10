@@ -274,11 +274,11 @@ case_f13_control() {
 }
 
 # F14: a names-only listing must not exhaust descriptors, so a late entry still reads. The
-# result descriptor opens before the listing, so the command records its own failure after it.
+# A failed read or write prints its error to stderr, and the run log shows the cause.
 case_f14() {
   begin f14-names-only-descriptors
   make_big
-  local command='exec 3> result; ls big > listing; if cat big/e300 >&3 2>/dev/null; then :; else echo failed >&3; fi; exec 3>&-'
+  local command='exec 3> result; ls big > listing; if cat big/e300 >&3; then :; else echo "cat failed" >&2; echo failed >&3 || echo "result write failed" >&2; fi; exec 3>&-'
   native before "$command"
   clean listing result
   stoop_run 1 "$TIER" "$command" 128
@@ -299,7 +299,7 @@ case_f14() {
 case_f14_control() {
   begin f14-control
   make_big
-  local command='exec 3> result; ls big > listing; if cat big/e300 >&3 2>/dev/null; then :; else echo failed >&3; fi; exec 3>&-'
+  local command='exec 3> result; ls big > listing; if cat big/e300 >&3; then :; else echo "cat failed" >&2; echo failed >&3 || echo "result write failed" >&2; fi; exec 3>&-'
   native before "$command"
   clean listing result
   stoop_run 1 "$TIER" "$command"

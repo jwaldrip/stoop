@@ -1,8 +1,8 @@
 name: Temporary review host probe
 
-# Temporary. The head-cases jobs build this commit and run the review script against it.
-# The unit job runs the review unit tests on this branch. Deleted before this stage closes;
-# the run logs stay on GitHub.
+# Temporary. The base-cases jobs build the base commit and the head-cases jobs build this commit;
+# both run the same review script. The unit job runs the review unit tests on this branch.
+# Deleted before this stage closes; the run logs stay on GitHub.
 on:
   push:
     branches: [fix/s3-review-host]
@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  head-cases:
-    name: Review cases, head binary (${{ matrix.runner }}, ${{ matrix.tier }})
+  base-cases:
+    name: Review cases, base binary (${{ matrix.runner }}, ${{ matrix.tier }})
     strategy:
       fail-fast: false
       matrix:
@@ -23,6 +23,29 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install the NFS client
+        run: sudo apt-get update && sudo apt-get install -y nfs-common
+      - name: Build the base binary
+        # stoop: unwrapped -- the binary built from the base commit is the observer under test
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" ffc88025
+          cargo build --locked --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --bin stoop
+      - name: Run the review cases against the base binary
+        # stoop: unwrapped -- the cases exercise the observer and its descriptors
+        run: bash scripts/overlay-review-host.sh "$RUNNER_TEMP/base/target/debug/stoop" "${{ matrix.tier }}"
+
+  head-cases:
+    name: Review cases, head binary (${{ matrix.runner }}, ${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tier: [fuse-sudo, nfs-sudo]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install the NFS client

@@ -498,7 +498,36 @@ impl Table {
     }
 }
 
+/// Whether an error reports that the process has no file descriptors left.
+fn is_exhausted(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE))
+}
+
 impl UnixHost {
+    /// Descriptor exhaustion in the observer means its answer may differ from the command's.
+    /// The proof is vetoed, and the error goes back to the command.
+    fn checked<T>(&self, result: io::Result<T>) -> io::Result<T> {
+        if let Err(err) = &result {
+            if is_exhausted(err) {
+                self.recorder.veto("overlay ran out of file descriptors");
+            }
+        }
+        result
+    }
+
+    /// Opens a node's current name for one call and keeps nothing. A names-only listing leaves
+    /// files without a handle, so a read or a mode change opens the file here instead.
+    #[allow(clippy::unnecessary_cast)]
+    fn open_current(&self, entry: &Entry, flags: i32) -> io::Result<File> {
+        let (_, alias) = self.current(entry)?;
+        let file = self.checked(open_at(&alias.parent, &alias.name, flags, 0))?;
+        let opened = stat_fd(&file)?;
+        if (opened.st_dev as u64, opened.st_ino) != entry.identity {
+            return Err(errno(libc::ESTALE));
+        }
+        Ok(file)
+    }
+
     fn record(&self, entry: &Entry, stat: &libc::stat, content: bool) {
         for alias in &entry.aliases {
             match observed(stat, alias) {
@@ -779,7 +808,7 @@ impl Host for UnixHost {
     }
 
     fn lookup(&self, dir: Node, name: &OsStr) -> io::Result<(Node, Attr)> {
-        self.lookup_entry(dir, name, true)
+        self.lookup_entry(dir, name, true, true)
     }
 
     fn getattr(&self, node: Node) -> io::Result<Attr> {
@@ -813,8 +842,11 @@ impl Host for UnixHost {
         if entry.kind != Kind::File {
             return Err(errno(libc::EINVAL));
         }
-        let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
-        let stat = stat_fd(fd)?;
+        let fd = match &entry.handle {
+            Some(fd) => Arc::clone(fd),
+            None => Arc::new(self.open_current(entry, libc::O_RDONLY)?),
+        };
+        let stat = stat_fd(&fd)?;
         entry.content_read = true;
         self.record(entry, &stat, true);
         let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
@@ -857,7 +889,9 @@ impl Host for UnixHost {
                 .collect(),
         );
         let file = match current {
-            Ok((_, alias)) => Arc::new(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)?),
+            Ok((_, alias)) => {
+                Arc::new(self.checked(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0))?)
+            }
             Err(_) => Arc::clone(entry.handle.as_ref().ok_or_else(|| errno(libc::ESTALE))?),
         };
         let actual = stat_fd(&file)?;
@@ -925,7 +959,7 @@ impl Host for UnixHost {
         let (directory, path) = table.directory(dir)?;
         let stat = stat_fd(&directory)?;
         self.record(entry, &stat, false);
-        let listed = match directory_names(&directory) {
+        let listed = match self.checked(directory_names(&directory)) {
             Ok(listed) => listed,
             // A directory held search-only cannot be read, so it is reopened by its alias.
             Err(err) if err.raw_os_error() == Some(libc::EBADF) => {
@@ -958,7 +992,7 @@ impl Host for UnixHost {
         drop(table);
         let mut result = Vec::with_capacity(entries.len());
         for (name, _) in entries {
-            match self.lookup_entry(dir, &name, with_attrs) {
+            match self.lookup_entry(dir, &name, with_attrs, false) {
                 Ok((node, attr)) => result.push(DirEntry {
                     name,
                     node,
@@ -990,7 +1024,10 @@ impl Host for UnixHost {
             if entry.kind == Kind::Symlink {
                 return Err(errno(libc::EOPNOTSUPP));
             }
-            let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
+            let fd = match &entry.handle {
+                Some(fd) => Arc::clone(fd),
+                None => Arc::new(self.open_current(entry, libc::O_RDONLY)?),
+            };
             if unsafe { libc::fchmod(fd.as_raw_fd(), mode as libc::mode_t) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -1084,7 +1121,12 @@ impl Host for UnixHost {
                     } else {
                         0
                     };
-                match open_at(&alias.parent, &alias.name, flags, *mode as libc::mode_t) {
+                match self.checked(open_at(
+                    &alias.parent,
+                    &alias.name,
+                    flags,
+                    *mode as libc::mode_t,
+                )) {
                     Ok(file) => match &old {
                         Some(old) => {
                             let current = stat_fd(&file)?;
@@ -2147,7 +2189,13 @@ mod host_tests {
 }
 
 impl UnixHost {
-    fn lookup_entry(&self, dir: Node, name: &OsStr, record: bool) -> io::Result<(Node, Attr)> {
+    fn lookup_entry(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        record: bool,
+        open_files: bool,
+    ) -> io::Result<(Node, Attr)> {
         let mut table = self.table.lock().unwrap();
         let (parent, path) = table.directory(dir)?;
         let alias = Self::alias(parent, path, name)?;
@@ -2165,11 +2213,18 @@ impl UnixHost {
             }
         };
         let handle = match kind(&stat)? {
-            Kind::Dir => Some(Arc::new(open_directory_at(&alias.parent, &alias.name)?)),
-            Kind::File => open_at(&alias.parent, &alias.name, libc::O_RDWR, 0)
-                .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
-                .ok()
-                .map(Arc::new),
+            Kind::Dir => Some(Arc::new(
+                self.checked(open_directory_at(&alias.parent, &alias.name))?,
+            )),
+            // A names-only listing holds no file descriptors. A read opens the file for its call.
+            Kind::File if open_files => match self.checked(
+                open_at(&alias.parent, &alias.name, libc::O_RDWR, 0)
+                    .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0)),
+            ) {
+                Ok(file) => Some(Arc::new(file)),
+                Err(err) if is_exhausted(&err) => return Err(err),
+                Err(_) => None,
+            },
             _ => None,
         };
         if let Some(fd) = &handle {
