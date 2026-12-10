@@ -67,6 +67,9 @@ jobs:
               ',{"runner":"macos-15-intel","target":"x86_64-apple-darwin"},{"runner":"macos-latest","target":"aarch64-apple-darwin"}' || ''
             )) }}
     runs-on: ${{ matrix.runner }}
+    # The slowest of these jobs takes 22 minutes. Without a limit, a hung test
+    # runs until the six-hour default (issue #336).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -90,7 +93,25 @@ jobs:
       - name: Configure Rust target
         run: rustup target add '${{ matrix.target }}'
       - name: Test
+        if: runner.os != 'macOS'
         run: cargo test --locked
+      - name: The watchdog stops a hung command and keeps a failing status
+        if: runner.os == 'macOS'
+        run: |
+          status=0
+          TEST_WATCHDOG_SECONDS=2 scripts/test-watchdog.sh sh -c 'echo started; sleep 300' > "$RUNNER_TEMP/watchdog.out" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/watchdog.out"
+          test "$status" -eq 124
+          grep -q '^WATCHDOG: still running after 2 seconds' "$RUNNER_TEMP/watchdog.out"
+          status=0
+          scripts/test-watchdog.sh sh -c 'exit 7' || status=$?
+          test "$status" -eq 7
+      - name: Test (macOS, under a watchdog)
+        if: runner.os == 'macOS'
+        # This step takes 12 minutes on these runners. A macOS run once hung in it and
+        # lost its log to a forced cancel; after 30 minutes the watchdog prints what is
+        # running and the mount table, stops the tests and fails the step (issue #336).
+        run: scripts/test-watchdog.sh cargo test --locked
       - name: Build release
         run: cargo build --release --locked --target '${{ matrix.target }}'
       - name: Package release
