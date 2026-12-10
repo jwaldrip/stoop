@@ -809,8 +809,18 @@ fn control_item8_a_run_that_touches_nothing_records_no_inputs() {
 
 #[test]
 fn control_e1_a_read_of_an_observed_event_payload_is_an_absolute_input() {
+    // Production gets the payload input from event_payload_input, outside the ignore list. This
+    // control covers a file read through a second observed root only.
     let fixture = Fixture::new();
-    let runner = Fixture::new();
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-tmp");
+    std::fs::create_dir_all(&base).unwrap();
+    let mut runner = Fixture(base.join(format!(
+        "stoop-event-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )));
+    std::fs::create_dir(&runner.0).unwrap();
+    runner.0 = std::fs::canonicalize(&runner.0).unwrap();
     let payload = runner.0.join("event.json");
     std::fs::write(&payload, br#"{"sel":"a"}"#).unwrap();
     let host = TestHost::new(&[fixture.0.clone(), runner.0.clone()], []).unwrap();
@@ -818,7 +828,7 @@ fn control_e1_a_read_of_an_observed_event_payload_is_an_absolute_input() {
     let mut bytes = [0; 64];
     host.read(node, 0, &mut bytes).unwrap();
     let proof = assemble(&fixture, &host.finish());
-    let path = payload.to_string_lossy().into_owned();
+    let path = crate::pathutil::to_key(&fixture.0, &payload);
     let id = crate::input::identify(&payload, true, false).unwrap();
     assert!(
         proof
