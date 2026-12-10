@@ -157,16 +157,14 @@ impl Recorder {
         }
     }
 
-    /// Binds the prior of an original name whose inode the command read after the name moved, as a read before the
-    /// change would have. The prior replaces any stored for the name: a prior captured under a folder the run moved
-    /// describes the state after the move, not the state before the run.
-    pub(crate) fn bind_original(&self, path: &Path, prior: String) {
+    /// Binds the prior the run stored for an original name whose inode the command read after the name moved. The stored
+    /// prior is the one captured when the run changed the name, and it binds as it was captured.
+    pub(crate) fn bind_stored(&self, path: &Path) {
         let Some(key) = self.proof_key(path) else {
             return;
         };
         let mut trace = self.trace.lock().unwrap();
         trace.keys.insert(path.to_path_buf(), key.clone());
-        trace.priors.insert(key.clone(), prior);
         let touch = trace.touched.entry(path.to_path_buf()).or_default();
         touch.read = true;
         touch.content = true;
