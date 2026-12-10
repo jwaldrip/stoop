@@ -6704,10 +6704,10 @@ fn launch_linux_overlay(
                 crate::overlay::launch_fuse_host::launch(spec, host.clone()),
                 Ok(()),
             ),
-            "fuse-userns" => {
-                reasons.push(format!("{tier}: not available"));
-                continue;
-            }
+            "fuse-userns" => (
+                crate::overlay::launch_linux::launch_fuse_userns(spec, host.clone()),
+                Ok(()),
+            ),
             _ => {
                 reasons.push(format!("{tier}: unknown overlay tier"));
                 continue;
@@ -6720,6 +6720,9 @@ fn launch_linux_overlay(
                     && error.status.is_none()
                     && shutdown.is_ok() =>
             {
+                if std::env::var_os("STOOP_DEBUG").is_some() {
+                    eprintln!("stoop: overlay tier={tier} unavailable: {}", error.source);
+                }
                 reasons.push(format!("{tier}: {}", error.source));
             }
             _ => return (result, shutdown),
