@@ -670,6 +670,42 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                         root.display(),
                         wall.as_millis()
                     );
+                    eprintln!(
+                        "stoop: probe first-holder scan begin elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                    match Command::new("/usr/bin/perl")
+                        .args([
+                            "-e",
+                            "alarm shift; exec @ARGV",
+                            "3",
+                            "/usr/bin/sudo",
+                            "-n",
+                            "/usr/sbin/lsof",
+                            "-n",
+                            "-P",
+                            "+f",
+                            "--",
+                        ])
+                        .arg(root)
+                        .current_dir("/")
+                        .output()
+                    {
+                        Ok(output) => {
+                            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                eprintln!("stoop: probe first-holder: {line}");
+                            }
+                            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                eprintln!("stoop: probe first-holder error: {line}");
+                            }
+                            eprintln!(
+                                "stoop: probe first-holder scan exit={} elapsed_ms={}",
+                                output.status,
+                                started.elapsed().as_millis()
+                            );
+                        }
+                        Err(error) => eprintln!("stoop: probe first-holder spawn: {error}"),
+                    }
                     let diagnostic_root = root.clone();
                     let diagnostics = std::thread::spawn(move || {
                         let script = r#"
