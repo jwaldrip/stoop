@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   inputs:
-    name: Overlay inputs (${{ matrix.tier }}, ${{ matrix.runner }})
+    name: Overlay inputs base (${{ matrix.tier }}, ${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -26,14 +26,25 @@ jobs:
         tier: [fuse-sudo, nfs-sudo]
     runs-on: ${{ matrix.runner }}
     steps:
+      # The script comes from the pushed head; the binary under test is built from the base commit.
       - uses: actions/checkout@v4
+        with:
+          path: head
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/checkout@v4
+        with:
+          path: base
+          ref: b0e10778cb4b907ac423c17788418a988fe75526
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: base
       - name: Install the NFS client and jq
         run: sudo apt-get update && sudo apt-get install -y nfs-common jq
-      - name: Build the proof binary
+      - name: Build the base binary
+        working-directory: base
         # stoop: unwrapped -- the binary being built is the observer under test
         run: cargo build --locked --bin stoop
-      - name: Exercise the input cases on the tier
+      - name: Exercise the input cases on the base binary
         # stoop: unwrapped -- the proof exercises the observer and its signal handling
-        run: bash scripts/overlay-review-inputs.sh "$PWD/target/debug/stoop" "${{ matrix.tier }}"
+        run: bash head/scripts/overlay-review-inputs.sh "$PWD/base/target/debug/stoop" "${{ matrix.tier }}"

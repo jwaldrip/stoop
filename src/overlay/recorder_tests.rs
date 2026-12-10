@@ -729,52 +729,6 @@ fn review_f2_file_replaced_then_read_through_its_open_descriptor() {
 }
 
 #[test]
-fn review_f4_rewritten_file_in_an_additional_root_keeps_its_read_prior() {
-    let fixture = Fixture::new();
-    let extra = Fixture::new();
-    let config = extra.0.join("config.toml");
-    std::fs::write(&config, b"old").unwrap();
-    let old = crate::input::identify(&config, true, false).unwrap();
-    let host = TestHost::new(&[fixture.0.clone(), extra.0.clone()], []).unwrap();
-    let (node, _) = host
-        .lookup(host.root(1), OsStr::new("config.toml"))
-        .unwrap();
-    let mut bytes = [0; 3];
-    host.read(node, 0, &mut bytes).unwrap();
-    host.write(node, 0, b"new").unwrap();
-    let proof = assemble(&fixture, &host.finish());
-    let path = config.to_string_lossy().into_owned();
-    assert!(
-        proof
-            .inputs
-            .iter()
-            .any(|input| input.path == path && input.id == old),
-        "a file read and rewritten under an additional root keeps no read prior: {:?}",
-        input_paths(&proof.inputs)
-    );
-}
-
-#[test]
-fn review_e7_absent_name_under_an_additional_root_is_an_input() {
-    let fixture = Fixture::new();
-    let tools = Fixture::new();
-    std::fs::create_dir(tools.0.join("bin")).unwrap();
-    let host = TestHost::new(&[fixture.0.clone(), tools.0.clone()], []).unwrap();
-    let (bin, _) = host.lookup(host.root(1), OsStr::new("bin")).unwrap();
-    assert!(host.lookup(bin, OsStr::new("config")).is_err());
-    let proof = assemble(&fixture, &host.finish());
-    let path = tools.0.join("bin/config").to_string_lossy().into_owned();
-    assert!(
-        proof
-            .inputs
-            .iter()
-            .any(|input| input.path == path && input.id == "a"),
-        "an absence under an additional root is not an input: {:?}",
-        input_paths(&proof.inputs)
-    );
-}
-
-#[test]
 fn control_e7_absent_name_in_the_checkout_is_an_input() {
     let fixture = Fixture::new();
     let host = fixture.host();

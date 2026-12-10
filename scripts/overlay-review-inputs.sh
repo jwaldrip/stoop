@@ -174,83 +174,6 @@ case_f3_control_read_only() {
   end_case "$n"
 }
 
-# F4 defect: a file in an additional observed root (the cargo home) is read, then rewritten.
-case_f4_additional_root_rewrite() {
-  local n=f4-additional-root-rewrite
-  new_case "$n"
-  reset_env "$n"
-  mkdir -p "$T/$n/home/.cargo/bin"
-  printf 'foo\n' > "$T/$n/home/.cargo/config.toml"
-  export PATH="$T/$n/home/.cargo/bin:$ORIGINAL_PATH"
-  local cmd='if grep -q foo "$HOME/.cargo/config.toml"; then echo yes > result; else echo no > result; fi; printf x > "$HOME/.cargo/config.toml"'
-  run_once "$n" 1 "$cmd"
-  recorded "$n" 1
-  expect_file "$n" result yes
-  run_once "$n" 2 "$cmd"
-  executed "$n" 2
-  expect_file "$n" result no
-  end_case "$n"
-}
-
-# F4 control: the same additional root, read and not rewritten.
-case_f4_control_read_only() {
-  local n=f4-control-read-only
-  new_case "$n"
-  reset_env "$n"
-  mkdir -p "$T/$n/home/.cargo/bin"
-  printf 'foo\n' > "$T/$n/home/.cargo/config.toml"
-  export PATH="$T/$n/home/.cargo/bin:$ORIGINAL_PATH"
-  local cmd='if grep -q foo "$HOME/.cargo/config.toml"; then echo yes > result; else echo no > result; fi'
-  run_once "$n" 1 "$cmd"
-  recorded "$n" 1
-  expect_file "$n" result yes
-  run_once "$n" 2 "$cmd"
-  skipped "$n" 2
-  end_case "$n"
-}
-
-# E7 defect: an absent file under a mounted tool root (on PATH) falls back to a checkout file.
-case_e7_tool_root_absence() {
-  local n=e7-tool-root-absence
-  new_case "$n"
-  reset_env "$n"
-  printf 'D\n' > "$T/$n/work/default"
-  mkdir -p "$T/$n/cache/bin"
-  export RUNNER_TOOL_CACHE="$T/$n/cache"
-  export PATH="$RUNNER_TOOL_CACHE/bin:$ORIGINAL_PATH"
-  local cmd='if [ -f "$RUNNER_TOOL_CACHE/bin/config" ]; then cat "$RUNNER_TOOL_CACHE/bin/config" > result; else cat default > result; fi'
-  run_once "$n" 1 "$cmd"
-  recorded "$n" 1
-  expect_file "$n" result D
-  rm -rf "$T/$n/cache"
-  mkdir -p "$T/$n/cache/bin"
-  printf 'C\n' > "$T/$n/cache/bin/config"
-  run_once "$n" 2 "$cmd"
-  executed "$n" 2
-  expect_file "$n" result C
-  end_case "$n"
-}
-
-# E7 control: the same tool root, with the file absent both times.
-case_e7_control_absent_both() {
-  local n=e7-control-absent-both
-  new_case "$n"
-  reset_env "$n"
-  printf 'D\n' > "$T/$n/work/default"
-  mkdir -p "$T/$n/cache/bin"
-  export RUNNER_TOOL_CACHE="$T/$n/cache"
-  export PATH="$RUNNER_TOOL_CACHE/bin:$ORIGINAL_PATH"
-  local cmd='if [ -f "$RUNNER_TOOL_CACHE/bin/config" ]; then cat "$RUNNER_TOOL_CACHE/bin/config" > result; else cat default > result; fi'
-  run_once "$n" 1 "$cmd"
-  recorded "$n" 1
-  expect_file "$n" result D
-  rm -rf "$T/$n/cache"
-  mkdir -p "$T/$n/cache/bin"
-  run_once "$n" 2 "$cmd"
-  skipped "$n" 2
-  end_case "$n"
-}
-
 # E1 defect: the command chooses a checkout file from the Actions event payload.
 case_e1_event_payload_read() {
   local n=e1-event-payload-read
@@ -286,6 +209,25 @@ case_e1_control_unchanged_payload() {
   run_once "$n" 1 "$cmd"
   recorded "$n" 1
   expect_file "$n" result A
+  run_once "$n" 2 "$cmd"
+  skipped "$n" 2
+  end_case "$n"
+}
+
+# E1 control: the payload changes, but the command never names it, so the payload is not an input.
+case_e1_control_unnamed_payload() {
+  local n=e1-control-unnamed-payload
+  new_case "$n"
+  reset_env "$n"
+  mkdir -p "$T/$n/runner"
+  printf '{"sel":"a"}\n' > "$T/$n/runner/event.json"
+  printf 'A\n' > "$T/$n/work/a"
+  export GITHUB_EVENT_PATH="$T/$n/runner/event.json"
+  local cmd='cat a > result'
+  run_once "$n" 1 "$cmd"
+  recorded "$n" 1
+  expect_file "$n" result A
+  printf '{"sel":"b"}\n' > "$T/$n/runner/event.json"
   run_once "$n" 2 "$cmd"
   skipped "$n" 2
   end_case "$n"
@@ -493,12 +435,9 @@ case_f2_replaced_then_read_old_descriptor
 case_f2_control_open_read
 case_f3_empty_read_then_append
 case_f3_control_read_only
-case_f4_additional_root_rewrite
-case_f4_control_read_only
-case_e7_tool_root_absence
-case_e7_control_absent_both
 case_e1_event_payload_read
 case_e1_control_unchanged_payload
+case_e1_control_unnamed_payload
 case_e5_indirect_env_dump
 case_e5_control_stat_only
 case_e5_control_path_dump

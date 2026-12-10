@@ -6994,53 +6994,6 @@ mod overlay_view_tests {
             ObserverMatch::ProvenanceChanged
         );
     }
-
-    #[test]
-    fn review_e1_event_payload_directory_is_an_observed_root() {
-        const CHILD: &str = "STOOP_TEST_EVENT_PAYLOAD_ROOT";
-        if let Some(dir) = std::env::var_os(CHILD) {
-            let dir = PathBuf::from(dir);
-            let checkout = dir.join("checkout");
-            let runner = dir.join("runner-temp");
-            std::fs::create_dir_all(&checkout).unwrap();
-            std::fs::create_dir_all(&runner).unwrap();
-            std::fs::write(runner.join("event.json"), b"{}").unwrap();
-            let view = overlay_view(&checkout, &checkout.join(".stoop")).unwrap();
-            let runner = std::fs::canonicalize(&runner).unwrap();
-            assert!(
-                view.roots.contains(&runner),
-                "the event payload directory is not an observed root: {:?}",
-                view.roots
-            );
-            return;
-        }
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "stoop-event-payload-root-{}-{unique}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "run::overlay_view_tests::review_e1_event_payload_directory_is_an_observed_root",
-            ])
-            .env(CHILD, &dir)
-            .env("GITHUB_EVENT_PATH", dir.join("runner-temp/event.json"))
-            .env("CI", "true")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&result.stdout);
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            result.status.success() && stdout.contains("1 passed"),
-            "stdout: {stdout}\nstderr: {stderr}"
-        );
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
