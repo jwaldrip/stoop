@@ -1,0 +1,63 @@
+# Probe only: reproduces the reported failure on the runner where it was seen.
+# On ubuntu-slim no overlay tier can start. The command must still run, without a
+# proof, and stoop must return the command's exit code.
+name: S3 slim probe
+on:
+  push:
+    branches: [probe/s3-slim-fallthrough]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build the Linux binary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release --bin stoop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: slim-probe-bin
+          path: target/release/stoop
+          if-no-files-found: error
+  slim:
+    name: No tier can start (ubuntu-slim)
+    needs: build
+    runs-on: ubuntu-slim
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: slim-probe-bin
+          path: ${{ runner.temp }}/bin
+      - name: What this runner offers
+        run: |
+          ls -l /dev/fuse || true
+          sudo -n true && echo "sudo: yes" || echo "sudo: no"
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true
+      - name: Explicit overlay, automatic tiers, then each tier alone
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/stoop"
+          stoop="$RUNNER_TEMP/bin/stoop"
+          failed=0
+          for tiers in auto fuse-userns fuse-sudo nfs-sudo fuse-host; do
+            work="$RUNNER_TEMP/work-$tiers"
+            mkdir -p "$work"
+            cd "$work"
+            git init -q .
+            git -c user.name=probe -c user.email=probe@example.invalid commit -q --allow-empty -m fixture
+            export STOOP_STORE="$RUNNER_TEMP/store-$tiers"
+            if [ "$tiers" = auto ]; then unset STOOP_OVERLAY_TIERS; else export STOOP_OVERLAY_TIERS="$tiers"; fi
+            set +e
+            "$stoop" run --observer overlay --root . --key probe -- sh -c 'echo RAN > ran; exit 7' > out.txt 2> err.txt
+            rc=$?
+            set -e
+            echo "== tiers=$tiers exit=$rc ran=$(cat ran 2>/dev/null || echo missing)"
+            sed 's/^/   /' err.txt
+            if [ "$rc" -ne 7 ] || [ "$(cat ran 2>/dev/null)" != RAN ] ||
+               ! grep -q 'running without a proof' err.txt; then
+              echo "::error::tiers=$tiers: the command did not run without a proof (exit $rc)"
+              failed=1
+            fi
+          done
+          exit "$failed"
