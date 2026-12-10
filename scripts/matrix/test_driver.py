@@ -275,6 +275,29 @@ class FixtureTests(unittest.TestCase):
                 broken = {"observations": {}, "failures": []}
                 linux.tool_boundary(base / "stoop", base / "bad", broken, env)
                 self.assertIn("tool-boundary overlay", broken["failures"][0])
+
+    @unittest.skipUnless(shutil.which("git"), "git is unavailable")
+    def test_git_fixtures_restore_and_exercise_requested_paths(self):
+        source = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temp:
+            base = Path(temp)
+            seed = base / "seed"
+            fixtures.prepare(source, seed, fixtures.GIT_CASES)
+            for name in fixtures.GIT_CASES:
+                with self.subTest(case=name):
+                    root = base / "case"
+                    fixtures.restore(seed, root, name)
+                    snapshot = fixtures.tracked_snapshot(root)
+                    self.assertTrue(snapshot["git"])
+                    self.assertIn(".matrix-workload.py", snapshot["files"])
+                    self.assertNotIn("src/scratch.txt", snapshot["files"])
+                    self.assertNotIn("build/out/data.txt", snapshot["files"])
+                    self.assertNotIn("pkg/untracked.txt", snapshot["files"])
+                    run = subprocess.run([sys.executable, ".matrix-workload.py", name], cwd=root,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    self.assertEqual(run.returncode, 0, run.stdout)
+                    self.assertIn(f"MATRIX_WORKLOAD_OK {name}", run.stdout)
+
     @unittest.skipUnless(shutil.which("git"), "git is unavailable")
     def test_tracked_snapshot_distinguishes_index_changes(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -74,6 +74,17 @@ def main():
         run([os.environ["MATRIX_BINARY"], "run", "--root", ".", "--store", str(store),
              "--key", "nested", "--observer", observer, "--", sys.executable, "-c",
              "from pathlib import Path; text=Path('input.txt').read_text(); Path('inner-output.txt').write_text(text); print('INNER_EXECUTED ' + text.strip())"])
+    elif name == "git-tracked":
+        print(Path("src/input.txt").read_text(encoding="utf-8"), end="")
+    elif name == "git-untracked-file":
+        print(Path("src/scratch.txt").read_text(encoding="utf-8"), end="")
+    elif name == "git-untracked-dir":
+        print(Path("build/out/data.txt").read_text(encoding="utf-8"), end="")
+    elif name == "git-listing":
+        print("\n".join(sorted(os.listdir("pkg"))))
+    elif name == "git-head":
+        print(Path(".git/HEAD").read_text(encoding="utf-8"), end="")
+        print(Path("src/input.txt").read_text(encoding="utf-8"), end="")
     else:
         raise ValueError(f"unknown workload: {name}")
     if marker := os.environ.get("MATRIX_MARKER"):

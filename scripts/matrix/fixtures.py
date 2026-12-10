@@ -14,6 +14,8 @@ import tarfile
 
 WORKLOADS = ("cargo", "npm", "pytest", "make", "walk", "nested", "nested_overlay",
              "dir-rename", "rmdir-nonempty")
+GIT_CASES = ("git-tracked", "git-untracked-file", "git-untracked-dir", "git-listing", "git-head")
+LINUX_WORKLOADS = WORKLOADS + GIT_CASES
 SEMANTIC_FIXTURES_S1_TO_S7 = ()
 
 
@@ -90,6 +92,29 @@ def tracked_snapshot(root):
                 dirs.remove(name)
     return {"git": True, "files": files, "nested": sorted(nested),
             "folds": sys.platform == "darwin" or (root / ".GIT").exists()}
+
+
+def prepare_git_case(root, name, script):
+    root.mkdir(parents=True)
+    tracked = ["src/input.txt"] if name != "git-listing" else ["pkg/a.txt", "pkg/b.txt"]
+    for path in tracked:
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"tracked {path}\n", encoding="utf-8")
+    untracked = {"git-untracked-file": "src/scratch.txt", "git-untracked-dir": "build/out/data.txt",
+                 "git-listing": "pkg/untracked.txt"}.get(name)
+    if untracked:
+        target = root / untracked
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("untracked input\n", encoding="utf-8")
+    shutil.copy2(script, root / ".matrix-workload.py")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+                "GIT_TERMINAL_PROMPT": "0"})
+    run(["git", "-c", "init.defaultBranch=main", "init", "-q"], root, env)
+    run(["git", "add", "--", ".matrix-workload.py", *tracked], root, env)
+    run(["git", "-c", "user.name=Matrix", "-c", "user.email=matrix@example.invalid",
+         "-c", "commit.gpgsign=false", "commit", "-qm", "fixture"], root, env)
 
 
 def prepare(source, seed, workloads=WORKLOADS):
@@ -172,7 +197,11 @@ def prepare(source, seed, workloads=WORKLOADS):
         directory.mkdir(parents=True)
         (directory / "input.txt").write_text("nonempty\n", encoding="utf-8")
     for name in workloads:
-        shutil.copy2(source / "scripts/matrix/workload.py", seed / name / ".matrix-workload.py")
+        script = source / "scripts/matrix/workload.py"
+        if name in GIT_CASES:
+            prepare_git_case(seed / name, name, script)
+        else:
+            shutil.copy2(script, seed / name / ".matrix-workload.py")
     fingerprints = {name: digest(seed / name) for name in workloads}
     (seed / "fingerprints.json").write_text(json.dumps(fingerprints, indent=2) + "\n", encoding="utf-8")
     return fingerprints
