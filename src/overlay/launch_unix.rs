@@ -617,7 +617,8 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                             // backing tree, so the proof is refused while one of them still runs.
                             match live_descendants(child.id() as i32) {
                                 Ok(0) => {}
-                                Ok(_) => {
+                                Ok(count) => {
+                                    eprintln!("stoop: probe live descendants count={count}");
                                     failure = Some(format!(
                                         "{NOT_RECORDED}a process started by the command is still running"
                                     ))
@@ -658,8 +659,40 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     let mut teardown_failed = false;
     for (root, reported_mounted) in mounted.iter().rev() {
         if command_status.is_some() && *reported_mounted {
+            if let Some(reason) = failure.as_deref() {
+                if reason.contains("a process started by the command is still running") {
+                    let scan_started = Instant::now();
+                    match Command::new("/usr/sbin/lsof")
+                        .args(["-n", "-P", "+f", "--"])
+                        .arg(root)
+                        .current_dir("/")
+                        .output()
+                    {
+                        Ok(output) => {
+                            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                eprintln!("stoop: probe descendant-holder: {line}");
+                            }
+                            eprintln!(
+                                "stoop: probe descendant-holder exit={} duration_ms={}",
+                                output.status,
+                                scan_started.elapsed().as_millis()
+                            );
+                        }
+                        Err(error) => {
+                            eprintln!("stoop: probe descendant-holder spawn: {error}")
+                        }
+                    }
+                }
+            }
+            let unmount_started = Instant::now();
             match try_unmount_clean(root, &socket, &control) {
-                Ok(()) => continue,
+                Ok(()) => {
+                    eprintln!(
+                        "stoop: probe unmount immediate elapsed_ms={}",
+                        unmount_started.elapsed().as_millis()
+                    );
+                    continue;
+                }
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
                     let started = Instant::now();
                     let wall = std::time::SystemTime::now()
@@ -670,6 +703,38 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                         root.display(),
                         wall.as_millis()
                     );
+                    let scan_started = Instant::now();
+                    match Command::new("/usr/bin/perl")
+                        .args([
+                            "-e",
+                            "alarm shift; exec @ARGV",
+                            "3",
+                            "/usr/sbin/lsof",
+                            "-n",
+                            "-P",
+                            "+f",
+                            "--",
+                        ])
+                        .arg(root)
+                        .current_dir("/")
+                        .output()
+                    {
+                        Ok(output) => {
+                            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                                eprintln!("stoop: probe user-holder: {line}");
+                            }
+                            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                                eprintln!("stoop: probe user-holder error: {line}");
+                            }
+                            eprintln!(
+                                "stoop: probe user-scan exit={} duration_ms={} elapsed_ms={}",
+                                output.status,
+                                scan_started.elapsed().as_millis(),
+                                started.elapsed().as_millis()
+                            );
+                        }
+                        Err(error) => eprintln!("stoop: probe user-scan spawn: {error}"),
+                    }
                     eprintln!(
                         "stoop: probe first-holder scan begin elapsed_ms={}",
                         started.elapsed().as_millis()
@@ -756,7 +821,7 @@ echo "probe process table end unix=$(stamp)"
                     let mut attempts = 0;
                     let probe_unmounted = loop {
                         let elapsed = started.elapsed();
-                        if elapsed >= Duration::from_secs(10) {
+                        if elapsed >= Duration::from_secs(2) {
                             eprintln!(
                                 "stoop: probe retry never succeeded elapsed_ms={} attempts={attempts}",
                                 elapsed.as_millis()
@@ -764,7 +829,7 @@ echo "probe process table end unix=$(stamp)"
                             break false;
                         }
                         std::thread::sleep(
-                            Duration::from_millis(50).min(Duration::from_secs(10) - elapsed),
+                            Duration::from_millis(50).min(Duration::from_secs(2) - elapsed),
                         );
                         attempts += 1;
                         match try_unmount_clean(root, &socket, &control) {

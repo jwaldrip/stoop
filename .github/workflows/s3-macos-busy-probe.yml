@@ -8,25 +8,30 @@ permissions:
   contents: read
 
 jobs:
-  sample:
-    name: ${{ matrix.runner }}
+  discriminator:
+    name: ${{ matrix.runner }} / ${{ matrix.mode }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         runner: [macos-15-intel, macos-latest]
+        mode: [timing-control, instrumented]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare unchanged control source
+        if: matrix.mode == 'timing-control'
+        run: git show 7803c073e241c54a26d942d2c482d0dc93f12182:src/overlay/launch_unix.rs > src/overlay/launch_unix.rs
       - name: Build probe
         run: cargo build --locked --features fault-injection --bin stoop
       - name: Install timeout
         run: command -v gtimeout >/dev/null 2>&1 || brew install coreutils
-      - name: Run samples and holder controls
+      - name: Collect samples
         shell: bash {0}
         env:
           PLATFORM: ${{ matrix.runner }}
+          MODE: ${{ matrix.mode }}
         run: |
           set -u
           BIN="$GITHUB_WORKSPACE/target/debug/stoop"
@@ -35,10 +40,11 @@ jobs:
           export PATH
           T="$(mktemp -d "$RUNNER_TEMP/s3-macos-busy.XXXXXX")"
           trap 'rm -rf -- "$T"' EXIT
-          volume="$(df -P "$RUNNER_TEMP" | awk 'END { print $NF }')"
-          echo "PROBE_SPOTLIGHT initial volume=$volume root:"
+          echo "PROBE_CONFIG runner=$PLATFORM mode=$MODE"
+          echo 'PROBE_SPOTLIGHT root:'
           mdutil -s / 2>&1 || true
-          echo 'PROBE_SPOTLIGHT initial sample volume:'
+          volume="$(df -P "$RUNNER_TEMP" | awk 'END { print $NF }')"
+          echo "PROBE_SPOTLIGHT volume=$volume:"
           mdutil -s "$volume" 2>&1 || true
           run_stoop() {
             local err="$1" script="$2"
@@ -46,43 +52,9 @@ jobs:
               STOOP_OVERLAY_TIERS=macos /bin/sh -c 'cd "$1" && shift && exec "$@"' sh "$W" \
               "$BIN" run --root "$W" --store "$S" --observer overlay --key review -- /bin/sh -c "$script") 2>"$err"
           }
-          controls_failed=0
-          safety_controls() {
-          local control_variant="$1"
-          D="$T/$control_variant-descendant"
-          W="$D/work"
-          S="$D/store"
-          mkdir -p "$W" "$S"
-          if [ "$control_variant" = marker ]; then touch "$W/.metadata_never_index"; fi
-          script="(cd / && sleep 3 && echo late >> '$W/late.txt') & echo first > result"
-          if [ "$control_variant" = mount-mdutil ]; then
-            script="sudo -n mdutil -i off '$W' >/dev/null 2>&1 || exit 97; $script"
-          fi
-          run_stoop "$D/first.err" "$script"
-          rc=$?
-          if [ "$rc" -ne 0 ] || ! grep -Fq 'stoop: not recorded: a process started by the command is still running' "$D/first.err"; then
-            echo "PROBE_CONTROL descendant=FAIL rc=$rc"
-            controls_failed=1
-            cat "$D/first.err"
-          else
-            echo 'PROBE_CONTROL descendant=PASS'
-          fi
-          run_stoop "$D/second.err" "$script"
-          if grep -q '^stoop: skip ' "$D/second.err"; then
-            echo 'PROBE_CONTROL descendant-reuse=FAIL'
-            controls_failed=1
-            cat "$D/second.err"
-          else
-            echo 'PROBE_CONTROL descendant-reuse=PASS'
-          fi
-          for hold_seconds in 30 3; do
-            D="$T/$control_variant-detached-$hold_seconds"
-            W="$D/work"
-            S="$D/store"
-            mkdir -p "$W" "$S"
-            if [ "$control_variant" = marker ]; then touch "$W/.metadata_never_index"; fi
-            printf 'input\n' > "$W/config"
-            cat > "$D/hold.pl" <<'PERL'
+          failures=0
+          if [ "$MODE" = instrumented ]; then
+            cat > "$T/hold.pl" <<'PERL'
           use strict;
           use warnings;
           use POSIX qw(setsid);
@@ -92,134 +64,95 @@ jobs:
           open(my $ready, '>', $ARGV[1]) or die "ready: $!";
           print $ready "$$\n";
           close($ready);
-          sleep $ARGV[2];
+          select(undef, undef, undef, $ARGV[2]);
           PERL
-            script="perl '$D/hold.pl' '$W/config' '$D/ready' '$hold_seconds' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .1; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result"
-            if [ "$control_variant" = mount-mdutil ]; then
-              script="sudo -n mdutil -i off '$W' >/dev/null 2>&1 || exit 97; $script"
-            fi
-            run_stoop "$D/run.err" "$script"
-            rc=$?
-            if [ -s "$D/ready" ]; then kill "$(cat "$D/ready")" 2>/dev/null || true; fi
-            if [ "$rc" -eq 0 ] && [ "$(cat "$W/result" 2>/dev/null)" = first ] && grep -Fq 'stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err"; then
-              echo "PROBE_CONTROL detached-$hold_seconds=PASS"
-            else
-              echo "PROBE_CONTROL detached-$hold_seconds=FAIL rc=$rc"
-              controls_failed=1
-            fi
-            echo "PROBE_CONTROL_EVIDENCE detached-$hold_seconds begin"
-            cat "$D/run.err"
-            echo "PROBE_CONTROL_EVIDENCE detached-$hold_seconds end"
-          done
-          }
-          all_failed="$controls_failed"
-          for variant in baseline mount-mdutil; do
-            files=200
-            pause=15
-            samples=20
-            spotlight=unchanged
-            case "$variant" in
-              baseline) samples=40 ;;
-              sleep-0) pause=0 ;;
-              sleep-2) pause=2 ;;
-              files-0) files=0 ;;
-              files-20) files=20 ;;
-              spotlight-off) spotlight=off ;;
-              spotlight-on) spotlight=on ;;
-            esac
-            echo "PROBE_CONFIG runner=$PLATFORM variant=$variant files=$files sleep=$pause spotlight=$spotlight samples=$samples"
-            case "$spotlight" in
-              off) sudo -n mdutil -a -i off; change_rc=$? ;;
-              on) sudo -n mdutil -i on "$volume"; change_rc=$? ;;
-              *) change_rc=0 ;;
-            esac
-            echo "PROBE_SPOTLIGHT variant=$variant change_rc=$change_rc root:"
-            mdutil -s / 2>&1 || true
-            echo "PROBE_SPOTLIGHT variant=$variant sample-volume=$volume:"
-            index_state="$(mdutil -s "$volume" 2>&1)"
-            printf '%s\n' "$index_state"
-            if [ "$spotlight" = off ] && ! printf '%s\n' "$index_state" | grep -qi 'indexing disabled'; then
-              change_rc=1
-            fi
-            if [ "$spotlight" = on ] && ! printf '%s\n' "$index_state" | grep -qi 'indexing enabled'; then
-              change_rc=1
-            fi
-            if [ "$change_rc" -ne 0 ]; then
-              echo "PROBE_INVALID variant=$variant requested Spotlight setting not established"
-              all_failed=1
-              continue
-            fi
-            case "$variant" in
-              baseline|marker|mount-mdutil|spotlight-off|spotlight-on)
-                echo "PROBE_CONTROL_SET variant=$variant begin"
-                safety_controls "$variant"
-                echo "PROBE_CONTROL_SET variant=$variant end"
-                ;;
-            esac
-            recorded=0
-            skipped=0
-            busy=0
-            other=0
-            base_script="i=0; while [ \$i -lt $files ]; do printf x > f\$i; i=\$((i+1)); done; sleep $pause; printf done > result"
-            for i in $(seq 1 "$samples"); do
-              D="$T/$variant-$i"
-              W="$D/work"
-              S="$D/store"
-              mkdir -p "$W" "$S"
-              if [ "$variant" = marker ]; then
-                touch "$W/.metadata_never_index"
-              fi
-              script="$base_script"
-              if [ "$variant" = mount-mdutil ]; then
-                script="sudo -n mdutil -i off '$W' > '$D/index.log' 2>&1 || exit 97; mdutil -s '$W' >> '$D/index.log' 2>&1; $base_script"
-              fi
-              run_stoop "$D/first.err" "$script"
-              rc=$?
-              if [ "$variant" = mount-mdutil ]; then
-                echo "PROBE_MOUNT_MDUTIL sample=$i rc=$rc begin"
-                cat "$D/index.log" 2>/dev/null || true
-                echo "PROBE_MOUNT_MDUTIL sample=$i end"
-                if [ "$rc" -eq 97 ] || ! grep -Eqi 'indexing( and searching)? disabled' "$D/index.log" 2>/dev/null; then
-                  echo 'PROBE_INVALID variant=mount-mdutil mount indexing was not disabled'
-                  cat "$D/first.err"
-                  all_failed=1
-                  break
+            for kind in descendant detached-3 detached-30 root-30 root-0.3; do
+              passed=0
+              failed=0
+              for i in $(seq 1 20); do
+                D="$T/$kind-$i"
+                W="$D/work"
+                S="$D/store"
+                mkdir -p "$W" "$S"
+                printf 'input\n' > "$W/config"
+                case "$kind" in
+                  descendant)
+                    script="(sleep 3; echo late >> '$W/late.txt') & echo first > result" ;;
+                  detached-3|detached-30)
+                    hold="${kind#detached-}"
+                    script="perl '$T/hold.pl' '$W/config' '$D/ready' '$hold' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result" ;;
+                  root-30|root-0.3)
+                    hold="${kind#root-}"
+                    script="sudo -n perl '$T/hold.pl' '$W/config' '$D/ready' '$hold' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .01; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result" ;;
+                esac
+                run_stoop "$D/run.err" "$script"
+                rc=$?
+                if [ -s "$D/ready" ]; then
+                  if [[ "$kind" = root-* ]]; then sudo -n kill "$(cat "$D/ready")" 2>/dev/null || true; else kill "$(cat "$D/ready")" 2>/dev/null || true; fi
                 fi
-              fi
-              if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != done ]; then
-                state=other
-                other=$((other + 1))
-              elif grep -q '^stoop: recorded ' "$D/first.err"; then
-                recorded=$((recorded + 1))
-                run_stoop "$D/second.err" "$script"
-                second_rc=$?
-                if [ "$second_rc" -eq 0 ] && grep -q '^stoop: skip ' "$D/second.err"; then
-                  state=recorded-and-skipped
-                  skipped=$((skipped + 1))
-                else
-                  state=reuse-failed
-                  other=$((other + 1))
-                  cat "$D/second.err"
-                fi
-              elif grep -Fq 'stoop: not recorded: the checkout is still in use after the command ended' "$D/first.err"; then
-                state=busy
-                busy=$((busy + 1))
-              else
-                state=other
-                other=$((other + 1))
-              fi
-              echo "PROBE_SAMPLE runner=$PLATFORM variant=$variant sample=$i state=$state rc=$rc"
-              if [ "$state" != recorded-and-skipped ]; then
-                echo "PROBE_EVIDENCE variant=$variant sample=$i begin"
-                cat "$D/first.err"
-                echo "PROBE_EVIDENCE variant=$variant sample=$i end"
-              fi
+                outcome=FAIL
+                case "$kind" in
+                  descendant)
+                    if [ "$rc" -eq 0 ] && grep -Fq 'stoop: not recorded: a process started by the command is still running' "$D/run.err" && grep -q 'stoop: probe live descendants count=' "$D/run.err"; then outcome=PASS; fi ;;
+                  detached-*)
+                    if [ "$rc" -eq 0 ] && grep -Fq 'stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -Eq 'stoop: probe user-holder: perl[[:space:]]+[0-9]+' "$D/run.err"; then outcome=PASS; fi ;;
+                  root-30)
+                    if [ "$rc" -eq 0 ] && grep -Fq 'stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && grep -q 'stoop: probe retry never succeeded' "$D/run.err" && ! grep -Eq 'stoop: probe user-holder: perl[[:space:]]+[0-9]+' "$D/run.err" && grep -Eq 'stoop: probe first-holder: perl[[:space:]]+[0-9]+[[:space:]]+root' "$D/run.err"; then outcome=PASS; fi ;;
+                  root-0.3)
+                    if [ "$rc" -eq 0 ] && grep -Fq 'stoop: not recorded: the checkout is still in use after the command ended' "$D/run.err" && ! grep -Eq 'stoop: probe user-holder: perl[[:space:]]+[0-9]+' "$D/run.err" && grep -q 'stoop: probe retry succeeded' "$D/run.err"; then outcome=PASS; fi ;;
+                esac
+                if [ "$outcome" = PASS ]; then passed=$((passed + 1)); else failed=$((failed + 1)); failures=1; fi
+                echo "PROBE_CONTROL runner=$PLATFORM kind=$kind sample=$i result=$outcome rc=$rc"
+                echo "PROBE_CONTROL_EVIDENCE kind=$kind sample=$i begin"
+                cat "$D/run.err"
+                echo "PROBE_CONTROL_EVIDENCE kind=$kind sample=$i end"
+              done
+              echo "PROBE_CONTROL_SUMMARY runner=$PLATFORM kind=$kind passed=$passed failed=$failed samples=20"
             done
-            echo "PROBE_SUMMARY runner=$PLATFORM variant=$variant recorded=$recorded skipped=$skipped busy=$busy other=$other samples=$samples"
-            if [ "$recorded" -ne "$samples" ] || [ "$skipped" -ne "$samples" ] || [ "$busy" -ne 0 ] || [ "$other" -ne 0 ]; then
-              all_failed=1
+          fi
+          recorded=0
+          skipped=0
+          busy=0
+          other=0
+          script='i=0; while [ $i -lt 200 ]; do printf x > f$i; i=$((i+1)); done; sleep 15; printf done > result'
+          for i in $(seq 1 40); do
+            D="$T/baseline-$i"
+            W="$D/work"
+            S="$D/store"
+            mkdir -p "$W" "$S"
+            started="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
+            run_stoop "$D/first.err" "$script"
+            rc=$?
+            ended="$(/usr/bin/perl -MTime::HiRes -e 'printf "%.6f", Time::HiRes::time()')"
+            elapsed="$(awk -v start="$started" -v end="$ended" 'BEGIN { printf "%.0f", (end-start)*1000 }')"
+            if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != done ]; then
+              state=other
+              other=$((other + 1))
+            elif grep -q '^stoop: recorded ' "$D/first.err"; then
+              recorded=$((recorded + 1))
+              run_stoop "$D/second.err" "$script"
+              second_rc=$?
+              if [ "$second_rc" -eq 0 ] && grep -q '^stoop: skip ' "$D/second.err"; then
+                state=recorded-and-skipped
+                skipped=$((skipped + 1))
+              else
+                state=reuse-failed
+                other=$((other + 1))
+                cat "$D/second.err"
+              fi
+            elif grep -Fq 'stoop: not recorded: the checkout is still in use after the command ended' "$D/first.err"; then
+              state=busy
+              busy=$((busy + 1))
+            else
+              state=other
+              other=$((other + 1))
+            fi
+            echo "PROBE_SAMPLE runner=$PLATFORM mode=$MODE sample=$i state=$state rc=$rc elapsed_ms=$elapsed"
+            if [ "$MODE" = instrumented ] || [ "$state" != recorded-and-skipped ]; then
+              echo "PROBE_EVIDENCE sample=$i begin"
+              cat "$D/first.err"
+              echo "PROBE_EVIDENCE sample=$i end"
             fi
           done
-          if [ "$controls_failed" -ne 0 ]; then all_failed=1; fi
-          echo "PROBE_FINAL runner=$PLATFORM controls_failed=$controls_failed failed=$all_failed"
-          [ "$all_failed" -eq 0 ]
+          echo "PROBE_SUMMARY runner=$PLATFORM mode=$MODE recorded=$recorded skipped=$skipped busy=$busy other=$other samples=40 controls_failed=$failures"
+          [ "$recorded" -eq 40 ] && [ "$skipped" -eq 40 ] && [ "$busy" -eq 0 ] && [ "$other" -eq 0 ] && [ "$failures" -eq 0 ]
