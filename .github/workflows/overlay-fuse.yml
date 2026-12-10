@@ -54,6 +54,58 @@ jobs:
         # stoop: unwrapped -- the proof exercises the observer and its signal handling
         run: bash scripts/overlay-fuse-proof.sh "$PWD/target/debug/stoop"
 
+  fuse-userns:
+    name: FUSE user namespace (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the proof binary
+        # stoop: unwrapped -- the binary being built is the observer under test
+        run: cargo build --locked --bin stoop --features fault-injection
+      - name: Allow unprivileged user namespaces on this runner
+        run: |
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          value="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
+          echo "kernel.apparmor_restrict_unprivileged_userns=$value"
+          test "$value" = 0
+      - name: Exercise the user namespace FUSE observer
+        # stoop: unwrapped -- the proof exercises the observer and its signal handling
+        env:
+          STOOP_PROOF_TIER: fuse-userns
+        run: bash scripts/overlay-fuse-proof.sh "$PWD/target/debug/stoop"
+
+  fuse-userns-fallback:
+    name: FUSE user namespace fallback (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the proof binary
+        # stoop: unwrapped -- the binary being built is the observer under test
+        run: cargo build --locked --bin stoop --features fault-injection
+      - name: Verify the stock user namespace restriction
+        run: |
+          value="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)"
+          echo "kernel.apparmor_restrict_unprivileged_userns=$value"
+          test "$value" = 1
+      - name: Exercise user namespace refusal and sudo fallback
+        # stoop: unwrapped -- the proof exercises the observer and its signal handling
+        env:
+          STOOP_PROOF_TIER: fuse-sudo
+          STOOP_PROOF_EXPECT_USERNS_FALLBACK: '1'
+        run: bash scripts/overlay-fuse-proof.sh "$PWD/target/debug/stoop"
+
   fuse-host:
     name: FUSE host mount (${{ matrix.runner }})
     strategy:

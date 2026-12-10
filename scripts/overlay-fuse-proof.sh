@@ -33,10 +33,35 @@ def check_mount():
             fields = line.split()
             separator = fields.index('-')
             if unescape(fields[4]) == root:
+                if os.environ['STOOP_PROOF_TIER'] == 'fuse-userns':
+                    flags = set(fields[5].split(','))
+                    if not {'nosuid', 'nodev'} <= flags:
+                        raise AssertionError(f'userns mount lacks nosuid or nodev: {flags}')
                 matches.append((fields[separator + 1], unescape(fields[separator + 2])))
     if matches != [('fuse.stoop', 'stoop')]:
         raise AssertionError(f'expected stoop FUSE at {root}, found {matches}')
     print('WORKLOAD_MOUNT_OK type=fuse.stoop source=stoop', flush=True)
+
+
+def check_userns(role):
+    if os.environ['STOOP_PROOF_TIER'] != 'fuse-userns':
+        return
+    namespace = os.readlink('/proc/self/ns/user')
+    if namespace == os.environ['STOOP_PROOF_HOST_USERNS']:
+        raise AssertionError('workload did not enter a separate user namespace')
+    uid = int(os.environ['STOOP_PROOF_UID'])
+    gid = int(os.environ['STOOP_PROOF_GID'])
+    if os.getresuid() != (uid, uid, uid) or os.getresgid() != (gid, gid, gid):
+        raise AssertionError(f'workload identity changed: uid={os.getresuid()} gid={os.getresgid()}')
+    for name, identity in (('uid_map', uid), ('gid_map', gid)):
+        with open(f'/proc/self/{name}', encoding='utf-8') as stream:
+            actual = stream.read().split()
+        if actual != [str(identity), str(identity), '1']:
+            raise AssertionError(f'{name} is not the single-entry identity map: {actual}')
+    with open('/proc/self/setgroups', encoding='utf-8') as stream:
+        if stream.read().strip() != 'deny':
+            raise AssertionError('setgroups is not denied in the user namespace')
+    print(f'WORKLOAD_USERNS_OK role={role} uid={uid} gid={gid} userns={namespace}', flush=True)
 
 
 def check_fds(role):
@@ -74,6 +99,7 @@ def observe():
 
 
 check_mount()
+check_userns(mode)
 check_fds(mode)
 if mode == 'repeat':
     observe()
@@ -121,6 +147,13 @@ binary = str(Path(sys.argv[1]).resolve(strict=True))
 scratch = Path(sys.argv[2]).resolve(strict=True)
 root = scratch / 'checkout'
 workload = scratch / 'workload.py'
+tier = os.environ.get('STOOP_PROOF_TIER', 'fuse-sudo')
+fallback_value = os.environ.get('STOOP_PROOF_EXPECT_USERNS_FALLBACK', '0')
+if tier not in ('fuse-sudo', 'fuse-userns') or fallback_value not in ('0', '1'):
+    raise SystemExit('invalid STOOP_PROOF_TIER or STOOP_PROOF_EXPECT_USERNS_FALLBACK')
+expect_fallback = fallback_value == '1'
+if expect_fallback and tier != 'fuse-sudo':
+    raise SystemExit('fallback proof requires STOOP_PROOF_TIER=fuse-sudo')
 root.mkdir()
 (root / 'listed').mkdir()
 (root / 'in.txt').write_text('input version one\n', encoding='utf-8')
@@ -139,12 +172,41 @@ base_env.update({
     'XDG_CONFIG_HOME': str(scratch / 'xdg'),
     'STOOP_DEBUG': '1',
     'STOOP_REPORT': 'off',
-    'STOOP_OVERLAY_TIERS': 'fuse-sudo',
+    'STOOP_OVERLAY_TIERS': 'fuse-userns,fuse-sudo' if expect_fallback else tier,
+    'STOOP_PROOF_TIER': tier,
 })
+if tier == 'fuse-userns':
+    no_helpers = scratch / 'userns-no-helpers'
+    no_helpers.mkdir()
+    base_env['PATH'] = str(no_helpers)
+    base_env.update({
+        'STOOP_PROOF_HOST_USERNS': os.readlink('/proc/self/ns/user'),
+        'STOOP_PROOF_UID': str(os.getuid()),
+        'STOOP_PROOF_GID': str(os.getgid()),
+    })
 
 
 def fail(label, detail):
     raise RuntimeError(f'FAIL {label}: {detail}')
+
+
+def assert_tier(label, text):
+    marker = f'stoop: overlay frontend=fuse tier={tier}'
+    if marker not in text.splitlines():
+        fail(label, f'missing explicit tier marker: {marker}')
+    if not expect_fallback:
+        return
+    prefix = 'stoop: overlay tier=fuse-userns unavailable: '
+    stages = ('unshare user namespace', 'uid_map', 'deny setgroups', 'gid_map',
+              'unshare mount and PID namespaces', 'make mounts private',
+              'open /dev/fuse', 'mount FUSE')
+    stage_pattern = re.compile(r'(?:' + '|'.join(map(re.escape, stages)) + r'):[ \t]*\S')
+    denial_pattern = re.compile(
+        r'operation not permitted|permission denied|os error (?:1|13)(?!\d)|\b(?:EPERM|EACCES)\b',
+        re.IGNORECASE)
+    reasons = [line[len(prefix):] for line in text.splitlines() if line.startswith(prefix)]
+    if not any(stage_pattern.search(reason) and denial_pattern.search(reason) for reason in reasons):
+        fail(label, f'missing stage-specific userns permission refusal: {reasons}')
 
 
 def unescape(value):
@@ -201,8 +263,7 @@ def run_case(label, store, expect_record, zero=False):
     if expect_record:
         if not re.search(r'^stoop: recorded [0-9]+ inputs for ci$', text, re.MULTILINE):
             fail(label, 'missing recorded proof')
-        if 'stoop: overlay frontend=fuse tier=fuse-sudo' not in text.splitlines():
-            fail(label, 'missing explicit FUSE sudo tier marker')
+        assert_tier(label, text)
         if not re.search(r'^stoop: fuse INIT offered=0x[0-9a-fA-F]+ accepted=0x[0-9a-fA-F]+$',
                          text, re.MULTILINE):
             fail(label, 'missing FUSE INIT offered and accepted flags')
@@ -213,6 +274,10 @@ def run_case(label, store, expect_record, zero=False):
             fail(label, 'workload did not see its FUSE mount')
         if text.count('WORKLOAD_FD_OK role=repeat') != 1 or text.count('WORKLOAD_FD_OK role=worker') != 3:
             fail(label, 'descriptor checks did not run in every workload process')
+        if tier == 'fuse-userns' and (
+                text.count('WORKLOAD_USERNS_OK role=repeat ') != 1
+                or text.count('WORKLOAD_USERNS_OK role=worker ') != 3):
+            fail(label, 'user namespace checks did not run in every workload process')
     else:
         if 'stoop: skip ci:' not in text or 'WORKLOAD_FD_OK' in text:
             fail(label, 'expected a skip without starting the workload')
@@ -330,11 +395,16 @@ def signal_case(name, sig, before):
                 time.sleep(0.1)
             text = log.read_text(encoding='utf-8', errors='replace')
             print(f'--- {name} before signal\n{text}', end='', flush=True)
-            required = ('stoop: overlay frontend=fuse tier=fuse-sudo',
+            assert_tier(name, text)
+            required = (
                         'WORKLOAD_MOUNT_OK type=fuse.stoop source=stoop',
                         'WORKLOAD_FD_OK role=hold', 'WORKLOAD_FD_OK role=grandchild')
             if any(item not in text.splitlines() for item in required):
                 fail(name, 'missing mount or descriptor evidence')
+            if tier == 'fuse-userns' and (
+                    text.count('WORKLOAD_USERNS_OK role=hold ') != 1
+                    or text.count('WORKLOAD_USERNS_OK role=grandchild ') != 1):
+                fail(name, 'user namespace checks did not run in every workload process')
             if not re.search(r'^stoop: fuse INIT offered=0x[0-9a-fA-F]+ accepted=0x[0-9a-fA-F]+$',
                              text, re.MULTILINE):
                 fail(name, 'missing FUSE INIT flags')
@@ -429,8 +499,8 @@ try:
     signal_case('normal-exit', None, baseline)
     signal_case('sigterm', signal.SIGTERM, baseline)
     signal_case('sigkill', signal.SIGKILL, baseline)
-    print('PASS fuse-sudo proof', flush=True)
+    print(f'PASS {tier} proof', flush=True)
 except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
-    print(f'FAIL fuse-sudo proof: {error}', file=sys.stderr, flush=True)
+    print(f'FAIL {tier} proof: {error}', file=sys.stderr, flush=True)
     raise SystemExit(1)
 PY
