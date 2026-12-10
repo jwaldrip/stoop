@@ -356,12 +356,28 @@ fn stopped_relay_fails_open_without_changing_exit_status() {
 #[test]
 fn traced_child_does_not_inherit_relay_credentials_or_url() {
     let fixture = Fixture::new(false);
+    let checkout = fixture.root.join("checkout");
+    fs::create_dir(&checkout).unwrap();
+    support::git(&checkout, &["init", "-q"]);
+    fs::write(checkout.join("input"), b"relay-child\n").unwrap();
+    support::git(&checkout, &["add", "--", "input"]);
     let output = fixture
         .command()
+        .current_dir(&checkout)
         .env("STOOP_PASS_MODE", "off")
         .env("ACTIONS_ID_TOKEN_REQUEST_URL", REQUEST_URL)
         .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", TOKEN)
-        .args(["run", "--key", "env-check", "--", "/usr/bin/env"])
+        .args([
+            "run",
+            "--root",
+            ".",
+            "--key",
+            "env-check",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat input && exec /usr/bin/env",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -369,9 +385,17 @@ fn traced_child_does_not_inherit_relay_credentials_or_url() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(output.stdout.starts_with(b"relay-child\n"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("stoop: recorded "),
-        "the child was not proven traced and recorded"
+        stderr
+            .lines()
+            .any(|line| line.starts_with("stoop: recorded ")),
+        "expected a recorded child: {}",
+        stderr
+            .lines()
+            .find(|line| line.starts_with("stoop: not "))
+            .unwrap_or("no refusal reported")
     );
     for secret in [TOKEN, REQUEST_URL, SERVICE_URL] {
         assert!(!output
