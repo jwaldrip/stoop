@@ -151,12 +151,12 @@ pub trait Host: Send + Sync {
     }
     /// A FUSE client released a file it opened. The last release drops its descriptor.
     fn release(&self, _node: Node) {}
-    /// A frontend that sends no opens (NFSv3 and SMB decide opens from access checks and never
-    /// send one) calls this once when it starts. A host that holds descriptors then serves a
-    /// by-name data request from the file's owner even when its mode forbids the access, the way
-    /// the kernel NFS server does. A frontend that sends opens never calls it: FUSE truncate by
-    /// path on a read-only file must fail there, and the host's own open is the permission check.
-    fn declare_no_opens(&self) {}
+    /// A frontend that sends no opens sets this while it serves the host and clears it when it stops.
+    /// NFSv3 is one. While it is set, a host that holds descriptors serves a by-name data request as
+    /// the file's owner when the mode refuses the access, as the kernel NFS server does. FUSE sends
+    /// opens and never sets it: a truncate by path on a read-only file must fail there, and the
+    /// host's own open is the permission check.
+    fn set_no_opens(&self, _on: bool) {}
     fn create(
         &self,
         dir: Node,

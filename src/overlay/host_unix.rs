@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn component(name: &OsStr) -> io::Result<CString> {
@@ -273,7 +274,7 @@ pub(crate) struct UnixHost {
     table: Mutex<Table>,
     recorder: Recorder,
     /// Set by a frontend that sends no opens: its by-name data paths may use the owner override.
-    owner_override: bool,
+    owner_override: AtomicBool,
     hidden: HashSet<PathBuf>,
 }
 
@@ -431,16 +432,22 @@ impl UnixHost {
         Ok(Self {
             table: Mutex::new(table),
             recorder: Recorder::new(root),
-            owner_override: false,
+            owner_override: AtomicBool::new(false),
             hidden,
         })
     }
 
     /// A frontend that sends no opens (NFS) turns the owner override on for its by-name data paths.
     /// A FUSE host never does: its opens arrive, and a truncate by path must fail as it does natively.
-    pub(crate) fn with_owner_override(mut self) -> Self {
-        self.owner_override = true;
+    pub(crate) fn with_owner_override(self) -> Self {
+        self.owner_override.store(true, Ordering::Relaxed);
         self
+    }
+
+    /// Whether the owner override is on. Tests read it to prove the declaration arrived or was cleared.
+    #[cfg(test)]
+    pub(crate) fn no_opens(&self) -> bool {
+        self.owner_override.load(Ordering::Relaxed)
     }
 
     pub(crate) fn with_ignore(mut self, ignore: &crate::ignore::Ignore) -> Self {
@@ -649,12 +656,73 @@ impl UnixHost {
 
     /// Opens a node's current name for one call and keeps nothing. A names-only listing leaves
     /// files without a handle, so a read or a mode change opens the file here instead.
-    #[allow(clippy::unnecessary_cast)]
     fn open_current(&self, entry: &Entry, flags: i32) -> io::Result<File> {
         let (_, alias) = self.current(entry)?;
+        self.open_at_checked(entry, &alias, flags)
+    }
+
+    /// Opens a named file and checks that it is still the node's inode.
+    #[allow(clippy::unnecessary_cast)]
+    fn open_at_checked(&self, entry: &Entry, alias: &Alias, flags: i32) -> io::Result<File> {
         let file = self.checked(open_at(&alias.parent, &alias.name, flags, 0))?;
         let opened = stat_fd(&file)?;
         if (opened.st_dev as u64, opened.st_ino) != entry.identity {
+            return Err(errno(libc::ESTALE));
+        }
+        Ok(file)
+    }
+
+    /// Opens a named file for a by-name data request: a read, a write, a truncate or a sync. A
+    /// frontend that sends no opens leaves access to the mode checks, so when the owner override is
+    /// on and the open is refused to the file's owner, the owner is served as the kernel NFS server
+    /// serves it. A FUSE host never sets the override: its own open is the permission check.
+    fn open_for_data(&self, entry: &Entry, alias: &Alias, flags: i32) -> io::Result<File> {
+        match self.open_at_checked(entry, alias, flags) {
+            Err(err)
+                if err.raw_os_error() == Some(libc::EACCES)
+                    && self.owner_override.load(Ordering::Relaxed) =>
+            {
+                self.open_as_owner(entry, alias, flags)
+            }
+            result => result,
+        }
+    }
+
+    /// Opens a node's current name for a by-name data request, with the owner override.
+    fn open_named_for_data(&self, entry: &Entry, flags: i32) -> io::Result<File> {
+        let (_, alias) = self.current(entry)?;
+        self.open_for_data(entry, &alias, flags)
+    }
+
+    /// Opens a file its owner may not open, for a frontend that sends no opens. The owner bit the
+    /// request needs is added while the open runs, and the exact old mode goes back through the
+    /// descriptor that changed it, whether or not the open worked. The mode change goes through a
+    /// descriptor identified first, so a name swapped in the meantime cannot send the bit elsewhere.
+    #[allow(clippy::unnecessary_cast)]
+    fn open_as_owner(&self, entry: &Entry, alias: &Alias, flags: i32) -> io::Result<File> {
+        let needed: u32 = match flags & libc::O_ACCMODE {
+            libc::O_RDONLY => 0o400,
+            libc::O_WRONLY => 0o200,
+            _ => 0o600,
+        };
+        let holder = self
+            .checked(open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0))
+            .or_else(|_| self.checked(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)))?;
+        let held = stat_fd(&holder)?;
+        if (held.st_dev as u64, held.st_ino) != entry.identity {
+            return Err(errno(libc::ESTALE));
+        }
+        if held.st_uid != unsafe { libc::geteuid() } {
+            return Err(errno(libc::EACCES));
+        }
+        let old = (held.st_mode & 0o7777) as u32;
+        set_fd_mode(&holder, old | needed)?;
+        let opened = self.checked(open_at(&alias.parent, &alias.name, flags, 0));
+        let restored = set_fd_mode(&holder, old);
+        let file = opened?;
+        restored?;
+        let now = stat_fd(&file)?;
+        if (now.st_dev as u64, now.st_ino) != entry.identity {
             return Err(errno(libc::ESTALE));
         }
         Ok(file)
@@ -993,6 +1061,10 @@ impl Host for UnixHost {
         read_link_at(&alias.parent, &alias.name)
     }
 
+    fn set_no_opens(&self, on: bool) {
+        self.owner_override.store(on, Ordering::Relaxed);
+    }
+
     fn read(&self, node: Node, offset: u64, buffer: &mut [u8]) -> io::Result<(usize, bool)> {
         let mut table = self.table.lock().unwrap();
         let entry = table
@@ -1004,7 +1076,7 @@ impl Host for UnixHost {
         }
         let fd = match &entry.handle {
             Some(fd) => Arc::clone(fd),
-            None => match self.open_current(entry, libc::O_RDONLY) {
+            None => match self.open_named_for_data(entry, libc::O_RDONLY) {
                 Ok(file) => Arc::new(file),
                 Err(err) => {
                     // Without a pinned descriptor the bytes of a replaced or removed file cannot be
@@ -1141,7 +1213,7 @@ impl Host for UnixHost {
         let file = match (&entry.handle, current) {
             (Some(handle), _) => Arc::clone(handle),
             (None, Ok((_, alias))) => {
-                Arc::new(self.checked(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0))?)
+                Arc::new(self.open_for_data(entry, &alias, libc::O_WRONLY)?)
             }
             (None, Err(_)) => return Err(errno(libc::ESTALE)),
         };
@@ -1186,8 +1258,9 @@ impl Host for UnixHost {
                 Arc::clone(file)
             } else {
                 let (expected, alias) = self.current(entry)?;
-                let file = open_at(&alias.parent, &alias.name, libc::O_RDONLY, 0)
-                    .or_else(|_| open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0))?;
+                let file = self
+                    .open_for_data(entry, &alias, libc::O_RDONLY)
+                    .or_else(|_| self.open_for_data(entry, &alias, libc::O_WRONLY))?;
                 let actual = stat_fd(&file)?;
                 if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino) {
                     self.recorder
@@ -1309,7 +1382,7 @@ impl Host for UnixHost {
                     let (_, alias) = named
                         .as_ref()
                         .map_err(|err| errno(err.raw_os_error().unwrap_or(libc::ESTALE)))?;
-                    Arc::new(open_at(&alias.parent, &alias.name, libc::O_WRONLY, 0)?)
+                    Arc::new(self.open_for_data(entry, alias, libc::O_WRONLY)?)
                 }
             };
             if unsafe { libc::ftruncate(fd.as_raw_fd(), size) } != 0 {

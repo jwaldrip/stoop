@@ -86,6 +86,7 @@ struct Active {
     sockets: Arc<Mutex<std::collections::HashMap<u64, Box<dyn Connection>>>>,
     thread: Option<JoinHandle<()>>,
     socket_path: Option<SocketPath>,
+    host: Arc<dyn Host>,
 }
 impl Running for Active {
     fn endpoint(&self) -> &Endpoint {
@@ -98,11 +99,15 @@ impl Running for Active {
                 let _ = socket.shutdown();
             }
         }
-        if let Some(thread) = self.thread.take() {
-            thread
+        let joined = match self.thread.take() {
+            Some(thread) => thread
                 .join()
-                .map_err(|_| io::Error::other("NFS listener thread panicked"))?;
-        }
+                .map_err(|_| io::Error::other("NFS listener thread panicked")),
+            None => Ok(()),
+        };
+        // The owner override ends with the server, even when its listener thread panicked.
+        self.host.set_no_opens(false);
+        joined?;
         self.socket_path.take();
         Ok(())
     }
@@ -115,8 +120,6 @@ impl Drop for Active {
 
 impl Server for NfsServer {
     fn start(host: Arc<dyn Host>, bind: Bind) -> io::Result<Box<dyn Running>> {
-        // NFSv3 sends no opens, so the host serves its by-name data requests as the owner.
-        host.declare_no_opens();
         let mut random = [0u8; 16];
         SystemRandom::new()
             .fill(&mut random)
@@ -163,8 +166,15 @@ impl Server for NfsServer {
         let stop = Arc::new(AtomicBool::new(false));
         let sockets: Arc<Mutex<std::collections::HashMap<u64, Box<dyn Connection>>>> =
             Arc::new(Mutex::new(std::collections::HashMap::new()));
-        let host = Arc::new(super::virtual_host::VirtualHost::new(host));
-        let shared = Arc::new(super::protocol::State::new(host, endpoint.secret.clone())?);
+        host.set_no_opens(true);
+        let served = Arc::new(super::virtual_host::VirtualHost::new(Arc::clone(&host)));
+        let shared = match super::protocol::State::new(served, endpoint.secret.clone()) {
+            Ok(shared) => Arc::new(shared),
+            Err(error) => {
+                host.set_no_opens(false);
+                return Err(error);
+            }
+        };
         let stopped = Arc::clone(&stop);
         let controls = Arc::clone(&sockets);
         let thread = thread::spawn(move || {
@@ -227,6 +237,7 @@ impl Server for NfsServer {
             sockets,
             thread: Some(thread),
             socket_path,
+            host,
         }))
     }
 }
