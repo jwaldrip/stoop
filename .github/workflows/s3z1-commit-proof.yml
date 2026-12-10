@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   compile:
-    name: Compile tracer-removal commits (${{ matrix.runner }})
+    name: Compile Z1 commits (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
@@ -20,16 +20,110 @@ jobs:
         with:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
-      - name: Compile each commit
+      - name: Compile every Z1 commit
         shell: bash
         run: |
           set -euo pipefail
-          for sha in a5d889da01432fecc1d732ab19e7b830fbe5f57c 8bf4a67aa7dcace8d4c89e7354f8698de303802b 1f5b5b73e30c6e7bc2b72ded0fe03c4cda672f09; do
+          for sha in 444eb979e364414f7680ebe160394e6408985e5d dc65a22ccdcc15ad50921964fa5d17599e686fd1 22698d3f49f74222d9db43dd27f3ee90f282c444 7f08c13ad4fc7225fb9e872dfa110023f4173930 7b0349aad07bb4abc400977c31205ad43bb70f2c a613b79d5e7e47560e6dba32d2477fe19fd61570 08ae0d1d09e02438bcddf23a1d1aa01505e5ddd5 a5d889da01432fecc1d732ab19e7b830fbe5f57c 8bf4a67aa7dcace8d4c89e7354f8698de303802b 1f5b5b73e30c6e7bc2b72ded0fe03c4cda672f09 17a6799393698e0d6eee90acb491c35c46c09168 fc49a5cd7f9b340c15e3ce7a7f756d8884c00433 03a8a1acbab05b27fe10fbca0287b7f4de26c8e7 8acb119c9865dfdbe19bddd4bcd30100477c228e a6944245574fa8ae74858b7a05069ae61459f51f 20e87bdc0e7a1d0e06d1d16a849d2b704598ca5e; do
             git switch --detach "$sha"
             echo "CHECKING_COMMIT $sha"
             cargo check --locked --all-targets
             echo "COMPILED_COMMIT $sha"
           done
+
+  linux-paths:
+    name: Overlay affected paths (${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [fuse-sudo, nfs-sudo]
+    runs-on: ubuntu-24.04
+    env:
+      STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 20e87bdc0e7a1d0e06d1d16a849d2b704598ca5e
+      - uses: dtolnay/rust-toolchain@stable
+      - run: sudo apt-get update && sudo apt-get install -y fuse3 nfs-common
+      - name: Run affected integration paths
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          run_case() {
+            local target="$1" test="$2" ignored="${3:-}"
+            echo "RUN_CASE $target::$test"
+            args=(--exact --nocapture)
+            if [ "$ignored" = ignored ]; then args+=(--ignored); fi
+            log="$RUNNER_TEMP/$target-$test.log"
+            cargo test --locked --test "$target" "$test" -- "${args[@]}" > "$log" 2>&1
+            status=$?
+            cat "$log"
+            if [ "$status" -ne 0 ] || ! grep -qE '^test result: ok\. 1 passed; 0 failed;' "$log"; then
+              echo "FAIL_CASE $target::$test status=$status"
+              failed=1
+            else
+              echo "PASS_CASE $target::$test"
+            fi
+          }
+          run_case provenance old_tracer_proof_is_replaced_by_reusable_overlay_proof
+          run_case overlay_cli default_overlay_records_then_reuses_a_proof
+          run_case overlay_cli doctor_reports_the_overlay_probe
+          run_case read_identity bind_mount_entry_change_does_not_refuse_the_original_listing ignored
+          run_case read_identity chmod_directory_through_bind_alias_is_recorded ignored
+          run_case roles_e2e unavailable_overlay_keeps_prior_proof_for_record_and_check_runs
+          run_case roles_e2e unavailable_overlay_without_a_prior_proof_leaves_store_absent
+          exit "$failed"
+
+  negative-control:
+    name: Old proof assertion negative control
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 20e87bdc0e7a1d0e06d1d16a849d2b704598ca5e
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Assert an old proof is not already an overlay proof
+        shell: bash
+        run: |
+          set -uo pipefail
+          sed -i '/let old_proof = fs::read(&proof_path).unwrap();/a\    assert!(String::from_utf8_lossy(\&old_proof).contains("overlay-"), "negative control: old proof has no overlay provenance");' tests/provenance.rs
+          cargo test --locked --test provenance old_tracer_proof_is_replaced_by_reusable_overlay_proof -- --exact --nocapture > "$RUNNER_TEMP/negative.log" 2>&1
+          status=$?
+          cat "$RUNNER_TEMP/negative.log"
+          if [ "$status" -eq 0 ] || ! grep -Fq 'negative control: old proof has no overlay provenance' "$RUNNER_TEMP/negative.log"; then
+            echo "negative control failed to reject the old proof: status=$status"
+            exit 1
+          fi
+          echo 'OLD_PROOF_NEGATIVE_CONTROL_REJECTED'
+
+  macos-suite:
+    name: Full macOS suite and doctor output
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 20e87bdc0e7a1d0e06d1d16a849d2b704598ca5e
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run full suite
+        shell: bash
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/s3z1-macos-suite.log"
+          cargo test --locked --no-fail-fast > "$log" 2>&1
+          status=$?
+          awk '/^test result:/ {for (i=1;i<=NF;i++) {if ($i=="passed;") p+=$(i-1); if ($i=="failed;") f+=$(i-1); if ($i=="ignored;") g+=$(i-1)}} END {printf "MACOS_TOTAL passed=%d failed=%d ignored=%d\n", p, f, g}' "$log"
+          grep -E '^test .* \.\.\. ignored' "$log" || true
+          grep -E '^test .* \.\.\. FAILED|^failures:|^error:' "$log" || true
+          cargo test --locked --test overlay_cli doctor_reports_the_overlay_probe -- --exact --nocapture || status=1
+          if [ "$status" -ne 0 ]; then tail -n 500 "$log"; fi
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s3z1-macos-suite-log
+          path: ${{ runner.temp }}/s3z1-macos-suite.log
 
   windows-guard:
     name: Unsupported Windows guard negative control
@@ -37,7 +131,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 1f5b5b73e30c6e7bc2b72ded0fe03c4cda672f09
+          ref: 20e87bdc0e7a1d0e06d1d16a849d2b704598ca5e
       - uses: dtolnay/rust-toolchain@stable
       - name: Require guard to fail on supported Windows
         shell: pwsh
