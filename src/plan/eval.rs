@@ -1844,6 +1844,43 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::RulesChanged);
     }
 
+    fn fixture_with_ignored_tracked_name() -> Fixture {
+        let mut f = Fixture::new();
+        fs::write(f.root.join("dir/ign"), b"ignored").unwrap();
+        fs::write(f.root.join(".stoopignore"), "ign\n").unwrap();
+        commit_paths(&mut f, &["dir", ".stoopignore"]);
+        f
+    }
+
+    #[test]
+    fn tracked_name_excluded_by_stoopignore_is_left_out_of_the_planned_listing() {
+        let rules = crate::ignore::Ignore::from_text(Some("ign\n"), &[], &[]);
+        let unfiltered = crate::ignore::Ignore::new(&[], None, &[]);
+        let mut f = fixture_with_ignored_tracked_name();
+        let names = crate::input::TrackedNames::read(&f.root).unwrap();
+        let dir = f.root.join("dir");
+        let listed = names.listing_id(&f.root, &dir, &rules).unwrap();
+        let counted = names.listing_id(&f.root, &dir, &unfiltered).unwrap();
+        assert_ne!(
+            listed, counted,
+            "the rule must exclude dir/ign from the listing"
+        );
+
+        // The recorder saved the listing under the committed rule. The planner drops dir/ign too,
+        // so its listing matches and the job is skipped.
+        let mut saved = proof(vec![input("dir", &listed)]);
+        saved.ignore = Some(rules.patterns());
+        f.install(vec![saved]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+
+        // Control: a listing that still counts dir/ign differs from the planner's, so nothing is skipped.
+        let mut f = fixture_with_ignored_tracked_name();
+        let mut saved = proof(vec![input("dir", &counted)]);
+        saved.ignore = Some(rules.patterns());
+        f.install(vec![saved]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
     #[test]
     fn shell_flags_are_compared_with_the_saved_ignore_set() {
         let mut f = Fixture::new();
