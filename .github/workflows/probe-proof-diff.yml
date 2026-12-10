@@ -1,0 +1,55 @@
+name: Probe proof diff (never merge)
+
+# One-off: record_e2e under ptrace and under the overlay, with every recorded proof printed
+# for passing tests too, so the two observers' proofs can be compared test by test
+# (inputs, outputs, priors, removed, unplannable). Runs only on its own probe branch.
+on:
+  push:
+    branches: [probe/s3-proof-diff]
+
+permissions:
+  contents: read
+
+env:
+  STOOP_REPORT: "off"
+
+jobs:
+  proofs:
+    name: record_e2e proofs, both observers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common make zsh fish dash jq
+      - name: Build
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin stoop
+          cargo test --locked --no-run --test record_e2e --message-format=json > "$RUNNER_TEMP/build.json"
+          jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null and .target.name == "record_e2e")
+                 | .executable' "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/exe"
+          cat "$RUNNER_TEMP/exe"
+      - name: Run under each observer
+        run: |
+          set +e
+          set -u
+          export CARGO_MANIFEST_DIR="$PWD"
+          CARGO="$(rustup which cargo)"
+          export CARGO
+          exe=$(cat "$RUNNER_TEMP/exe")
+          mkdir -p "$RUNNER_TEMP/logs"
+          timeout --kill-after=30 1500 "$exe" --show-output > "$RUNNER_TEMP/logs/ptrace.log" 2>&1 < /dev/null
+          echo "ptrace exit=$? $(grep -E '^test result:' "$RUNNER_TEMP/logs/ptrace.log" | tail -1)"
+          STOOP_OBSERVER=overlay timeout --kill-after=30 1500 "$exe" --show-output > "$RUNNER_TEMP/logs/overlay.log" 2>&1 < /dev/null
+          echo "overlay exit=$? $(grep -E '^test result:' "$RUNNER_TEMP/logs/overlay.log" | tail -1)"
+          echo "proof lines: ptrace $(grep -c PROBE-PROOF "$RUNNER_TEMP/logs/ptrace.log") overlay $(grep -c PROBE-PROOF "$RUNNER_TEMP/logs/overlay.log")"
+          echo "loopback mounts left: $(grep -c '127.0.0.1' /proc/self/mountinfo || true)"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: proof-diff-logs
+          path: ${{ runner.temp }}/logs
+          retention-days: 3
