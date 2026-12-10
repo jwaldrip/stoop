@@ -126,7 +126,21 @@ impl State {
                     Err(22)
                 } else {
                     node.map_or(Err(10001), |n| {
-                        match self.host.create(n, &name, kind, create_mode != 0) {
+                        let created = if proc == 8 && create_mode == 0 {
+                            match self.host.create(n, &name, kind.clone(), true) {
+                                Ok(created) => Ok((created, true)),
+                                Err(error) if status(&error) == 17 => self
+                                    .host
+                                    .create(n, &name, kind, false)
+                                    .map(|created| (created, false)),
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            self.host
+                                .create(n, &name, kind, create_mode != 0)
+                                .map(|created| (created, true))
+                        };
+                        match created {
                             Ok(created) => Ok(created),
                             Err(error) if status(&error) == 17 => {
                                 match self.host.lookup(n, &name) {
@@ -135,7 +149,7 @@ impl State {
                                             verifiers.get(&existing.0) == Some(&v)
                                         }) =>
                                     {
-                                        Ok(existing)
+                                        Ok((existing, false))
                                     }
                                     Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
                                         Err(22)
@@ -148,13 +162,21 @@ impl State {
                     })
                 };
                 match result {
-                    Ok((child, mut a)) => {
+                    Ok(((child, mut a), created)) => {
                         if let Some(verifier) = verifier {
                             if verifiers.len() >= 1024 {
                                 verifiers.clear();
                             }
                             verifiers.insert(child, verifier);
                         }
+                        let set = if proc == 8 && create_mode == 0 && !created {
+                            SetAttr {
+                                size: set.size,
+                                ..SetAttr::default()
+                            }
+                        } else {
+                            set
+                        };
                         if set.size.is_some()
                             || set.uid.is_some()
                             || set.gid.is_some()

@@ -364,6 +364,16 @@ impl UnixHost {
         })
     }
 
+    pub(crate) fn with_ignore(mut self, ignore: &crate::ignore::Ignore) -> Self {
+        self.recorder.set_ignore(ignore);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_bytes_used(&self) -> u64 {
+        self.recorder.prior_bytes_used()
+    }
+
     fn is_hidden(&self, path: &Path) -> bool {
         self.hidden.iter().any(|hidden| path.starts_with(hidden))
     }
@@ -525,7 +535,9 @@ impl UnixHost {
         parent: Option<(u64, u64)>,
         created_dir: bool,
     ) -> PendingChange {
-        if !self.recorder.was_written(&alias.path) {
+        let capture_prior =
+            !self.recorder.is_ignored(&alias.path) && !self.recorder.was_written(&alias.path);
+        if capture_prior {
             let current = match stat {
                 Some(stat) => observed(stat, alias),
                 None => Ok(Seen::Absent),
@@ -539,10 +551,10 @@ impl UnixHost {
         }
         PendingChange {
             path: alias.path.clone(),
-            prior: if self.recorder.was_written(&alias.path) {
-                None
-            } else {
+            prior: if capture_prior {
                 self.snapshot(alias, stat)
+            } else {
+                None
             },
             inode: stat.map(|s| (s.st_dev as u64, s.st_ino)),
             parent,
@@ -949,13 +961,24 @@ impl Host for UnixHost {
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
             Err(err) => return Err(err),
         };
+        if matches!(&kind, NewKind::File { .. })
+            && old
+                .as_ref()
+                .is_some_and(|stat| exclusive || stat.st_mode & libc::S_IFMT != libc::S_IFREG)
+        {
+            return Err(errno(libc::EEXIST));
+        }
         let parent_id = table.get(dir)?.identity;
-        let change = self.before_change(
-            &alias,
-            old.as_ref(),
-            Some(parent_id),
-            old.is_none() && matches!(kind, NewKind::Dir { .. }),
-        );
+        let change = if old.is_some() && matches!(&kind, NewKind::File { .. }) {
+            None
+        } else {
+            Some(self.before_change(
+                &alias,
+                old.as_ref(),
+                Some(parent_id),
+                old.is_none() && matches!(kind, NewKind::Dir { .. }),
+            ))
+        };
         let mut created = old.is_none();
         let result = match &kind {
             NewKind::File { mode } => {
@@ -1014,10 +1037,18 @@ impl Host for UnixHost {
                     )
                 })
             }
-            NewKind::Socket { mode } => socket_at(&alias.parent, &alias.name, *mode),
+            NewKind::Socket { mode } => {
+                socket_at(&alias.parent, &alias.name, *mode).map_err(|error| {
+                    if error.raw_os_error() == Some(libc::EADDRINUSE) {
+                        errno(libc::EEXIST)
+                    } else {
+                        error
+                    }
+                })
+            }
         };
         result?;
-        if created {
+        if let (true, Some(change)) = (created, change) {
             self.commit_changes(vec![change]);
         }
         drop(table);
@@ -1034,13 +1065,23 @@ impl Host for UnixHost {
         }
         let stat = stat_at(&alias.parent, &alias.name)?;
         let change = self.before_change(&alias, Some(&stat), Some(table.get(dir)?.identity), false);
-        syscall_result(unsafe {
+        if let Err(error) = syscall_result(unsafe {
             libc::unlinkat(
                 alias.parent.as_raw_fd(),
                 alias.name.as_ptr(),
                 if rmdir { libc::AT_REMOVEDIR } else { 0 },
             )
-        })?;
+        }) {
+            if rmdir
+                && matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+                )
+            {
+                self.recorder.nonempty_directory_removal(&alias.path);
+            }
+            return Err(error);
+        }
         self.commit_changes(vec![change]);
         let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
         if let Some(node) = table.by_inode.get(&identity).copied() {
@@ -1057,6 +1098,20 @@ impl Host for UnixHost {
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
         let mut table = self.table.lock().unwrap();
         if table.get(from_dir)?.export != table.get(to_dir)?.export {
+            let aliases = table.directory(from_dir).and_then(|(parent, path)| {
+                let source = Self::alias(parent, path, from)?;
+                let (parent, path) = table.directory(to_dir)?;
+                Ok((source, Self::alias(parent, path, to)?))
+            });
+            if let Ok((source, target)) = aliases {
+                if !self.is_hidden(&source.path)
+                    && !self.is_hidden(&target.path)
+                    && stat_at(&source.parent, &source.name)
+                        .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+                {
+                    self.recorder.directory_rename(&source.path, &target.path);
+                }
+            }
             return Err(errno(libc::EXDEV));
         }
         let (source, source_path) = table.directory(from_dir)?;
@@ -1067,6 +1122,9 @@ impl Host for UnixHost {
             return Err(errno(libc::EACCES));
         }
         let source_stat = stat_at(&source.parent, &source.name)?;
+        if source_stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            self.recorder.directory_rename(&source.path, &target.path);
+        }
         let target_stat = match stat_at(&target.parent, &target.name) {
             Ok(stat) => Some(stat),
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,

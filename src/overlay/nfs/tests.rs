@@ -206,6 +206,277 @@ fn rpc_export_secret_readdirplus_and_shutdown() {
     fs::remove_dir_all(root).unwrap();
 }
 
+mod create_tests {
+    use super::*;
+    use crate::overlay::host_unix::UnixHost;
+    use std::ffi::CString;
+    use std::net::{Ipv4Addr, TcpStream};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::xdr::{read_record, write_record, Decoder, Encoder};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct RpcFixture {
+        root: PathBuf,
+        host: Arc<UnixHost>,
+        server: Box<dyn Running>,
+        socket: TcpStream,
+        handle: Vec<u8>,
+    }
+
+    impl RpcFixture {
+        fn new() -> Self {
+            let target = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target");
+            fs::create_dir_all(&target).unwrap();
+            let root = target.join(format!(
+                "stoop-nfs-create-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("file"), b"original").unwrap();
+            fs::create_dir(root.join("directory")).unwrap();
+            symlink("file", root.join("link")).unwrap();
+            symlink("missing", root.join("dangling")).unwrap();
+            let fifo = CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+            let host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
+            let server = NfsServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+            let mut socket =
+                TcpStream::connect((Ipv4Addr::LOCALHOST, server.endpoint().port.unwrap())).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut args = Encoder::default();
+            args.opaque(format!("{}/0", server.endpoint().secret).as_bytes())
+                .unwrap();
+            let response = Self::call(&mut socket, 100005, 1, &args.data);
+            let mut decoded = Decoder::new(&response);
+            assert_eq!(decoded.u32().unwrap(), 0);
+            let handle = decoded.opaque(64).unwrap().to_vec();
+            Self {
+                root,
+                host,
+                server,
+                socket,
+                handle,
+            }
+        }
+
+        fn call(socket: &mut TcpStream, program: u32, procedure: u32, args: &[u8]) -> Vec<u8> {
+            let mut request = Encoder::default();
+            for word in [42, 0, 2, program, 3, procedure, 0, 0, 0, 0] {
+                request.u32(word);
+            }
+            request.data.extend_from_slice(args);
+            write_record(socket, &request.data).unwrap();
+            let response = read_record(socket).unwrap();
+            let mut head = Decoder::new(&response);
+            for word in [42, 1, 0, 0, 0, 0] {
+                assert_eq!(head.u32().unwrap(), word);
+            }
+            response[24..].to_vec()
+        }
+
+        fn args(&self, name: &str) -> Encoder {
+            let mut args = Encoder::default();
+            args.opaque(&self.handle).unwrap();
+            args.opaque(name.as_bytes()).unwrap();
+            args
+        }
+
+        fn status(&mut self, procedure: u32, args: Encoder) -> u32 {
+            let response = Self::call(&mut self.socket, 100003, procedure, &args.data);
+            Decoder::new(&response).u32().unwrap()
+        }
+
+        fn create(&mut self, name: &str, mode: u32) -> u32 {
+            let mut args = self.args(name);
+            args.u32(mode);
+            empty_attrs(&mut args);
+            self.status(8, args)
+        }
+    }
+
+    impl Drop for RpcFixture {
+        fn drop(&mut self) {
+            self.server.shutdown().unwrap();
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+
+    fn empty_attrs(args: &mut Encoder) {
+        for _ in 0..6 {
+            args.u32(0);
+        }
+    }
+
+    #[test]
+    fn unchecked_create_existing_regular_file_succeeds() {
+        let mut fixture = RpcFixture::new();
+        assert_eq!(fixture.create("file", 0), 0);
+        assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn unchecked_create_existing_symlink_returns_exist() {
+        let mut fixture = RpcFixture::new();
+        assert_eq!(fixture.create("link", 0), 17);
+        assert_eq!(
+            fs::read_link(fixture.root.join("link")).unwrap(),
+            PathBuf::from("file")
+        );
+        assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn create_existing_other_nonregular_objects_returns_exist() {
+        let mut fixture = RpcFixture::new();
+        for (name, mode) in [
+            ("directory", 0),
+            ("link", 1),
+            ("directory", 1),
+            ("dangling", 0),
+            ("fifo", 0),
+            ("fifo", 1),
+        ] {
+            assert_eq!(
+                fixture.create(name, mode),
+                17,
+                "CREATE mode {mode} on {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_namespace_creates_on_existing_names_return_exist() {
+        let mut fixture = RpcFixture::new();
+        for procedure in [9, 10, 11] {
+            let mut args = fixture.args("file");
+            if procedure == 11 {
+                args.u32(7);
+            }
+            empty_attrs(&mut args);
+            if procedure == 10 {
+                args.opaque(b"target").unwrap();
+            }
+            assert_eq!(fixture.status(procedure, args), 17, "procedure {procedure}");
+        }
+        assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"original");
+    }
+
+    #[test]
+    fn mknod_socket_on_existing_name_returns_exist() {
+        let mut fixture = RpcFixture::new();
+        let mut args = fixture.args("file");
+        args.u32(6);
+        empty_attrs(&mut args);
+        assert_eq!(fixture.status(11, args), 17);
+    }
+
+    fn unchecked_with_mode(fixture: &mut RpcFixture, size: Option<u64>, set_mtime: bool) -> u32 {
+        let mut args = fixture.args("file");
+        args.u32(0);
+        args.u32(1);
+        args.u32(0o644);
+        args.u32(0);
+        args.u32(0);
+        if let Some(size) = size {
+            args.u32(1);
+            args.u64(size);
+        } else {
+            args.u32(0);
+        }
+        args.u32(0);
+        if set_mtime {
+            args.u32(2);
+            args.u32(1);
+            args.u32(0);
+        } else {
+            args.u32(0);
+        }
+        fixture.status(8, args)
+    }
+
+    #[test]
+    fn unchecked_create_truncates_existing_file_without_changing_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = RpcFixture::new();
+        let path = fixture.root.join("file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unchecked_with_mode(&mut fixture, Some(0), false), 0);
+        assert_eq!(fixture.host.prior_bytes_used(), 8);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(fs::read(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unchecked_create_without_size_preserves_existing_content_and_attributes() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = RpcFixture::new();
+        let path = fixture.root.join("file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(unchecked_with_mode(&mut fixture, None, true), 0);
+        assert_eq!(fixture.host.prior_bytes_used(), 0);
+        let metadata = fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o755);
+        assert_eq!(metadata.modified().unwrap(), modified);
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+    }
+
+    #[test]
+    fn unchecked_create_ignores_existing_file_owner_and_group() {
+        use std::os::unix::fs::MetadataExt;
+        let mut fixture = RpcFixture::new();
+        let path = fixture.root.join("file");
+        let before = fs::metadata(&path).unwrap();
+        let mut args = fixture.args("file");
+        args.u32(0);
+        args.u32(0);
+        args.u32(1);
+        args.u32(u32::MAX - 1);
+        args.u32(1);
+        args.u32(u32::MAX - 1);
+        args.u32(0);
+        args.u32(0);
+        args.u32(0);
+        assert_eq!(fixture.status(8, args), 0);
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    }
+
+    #[test]
+    fn unchecked_create_new_file_applies_mode_and_size() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fixture = RpcFixture::new();
+        let mut args = fixture.args("new");
+        args.u32(0);
+        args.u32(1);
+        args.u32(0o600);
+        args.u32(0);
+        args.u32(0);
+        args.u32(1);
+        args.u64(2);
+        args.u32(0);
+        args.u32(0);
+        assert_eq!(fixture.status(8, args), 0);
+        let path = fixture.root.join("new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&path).unwrap(), [0, 0]);
+    }
+}
+
 fn timed(command: &mut Command, deadline: Duration) -> io::Result<Output> {
     let mut child = command
         .stdout(Stdio::piped())

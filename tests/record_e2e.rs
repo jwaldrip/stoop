@@ -1840,6 +1840,11 @@ fn a_truncated_executable_records_its_content_and_mode() {
         prior(&p, "run.sh"),
         Some(format!("x:{}", hash(b"echo hi\n")))
     );
+    let outputs = pairs(&p, "outputs");
+    assert!(
+        outputs.contains(&("run.sh".into(), format!("x:{}", hash(b"y\n")))),
+        "{outputs:?}"
+    );
 }
 
 #[test]

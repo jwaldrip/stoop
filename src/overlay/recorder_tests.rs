@@ -290,3 +290,289 @@ fn host_uses_captured_path_for_environment_detection() {
         "stdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+#[test]
+fn own_child_creation_before_directory_setattr_is_not_a_veto() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.0.join("dir")).unwrap();
+    let host = fixture.host();
+    let dir = lookup_path(&host, "dir");
+    host.list(dir, false).unwrap();
+    host.create(
+        dir,
+        OsStr::new("child"),
+        crate::overlay::NewKind::File { mode: 0o600 },
+        true,
+    )
+    .unwrap();
+    host.setattr(
+        dir,
+        &crate::overlay::SetAttr {
+            mode: Some(0o700),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(host.finish().unsound.is_empty());
+}
+
+#[test]
+fn own_child_removal_before_directory_removal_is_not_a_veto() {
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.0.join("dir")).unwrap();
+    std::fs::write(fixture.0.join("dir/child"), b"child").unwrap();
+    let host = fixture.host();
+    let root = host.root(0);
+    let dir = lookup_path(&host, "dir");
+    host.list(dir, false).unwrap();
+    host.remove(dir, OsStr::new("child"), false).unwrap();
+    host.remove(root, OsStr::new("dir"), true).unwrap();
+    assert!(host.finish().unsound.is_empty());
+}
+
+#[test]
+fn external_file_change_before_host_write_is_a_veto() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("file");
+    std::fs::write(&path, b"original").unwrap();
+    let host = fixture.host();
+    let file = lookup_path(&host, "file");
+    let mut bytes = [0; 16];
+    host.read(file, 0, &mut bytes).unwrap();
+    std::fs::write(&path, b"outside change").unwrap();
+    host.write(file, 0, b"inside").unwrap();
+    let trace = host.finish();
+    assert!(
+        trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with("overlay input changed before write:")),
+        "{:?}",
+        trace.unsound
+    );
+}
+
+#[test]
+fn external_child_creation_before_directory_setattr_is_a_veto() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("dir");
+    std::fs::create_dir(&path).unwrap();
+    let host = fixture.host();
+    let dir = lookup_path(&host, "dir");
+    host.list(dir, false).unwrap();
+    std::fs::write(path.join("outside"), b"outside").unwrap();
+    host.setattr(
+        dir,
+        &crate::overlay::SetAttr {
+            mode: Some(0o700),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let trace = host.finish();
+    assert!(
+        trace
+            .unsound
+            .iter()
+            .any(|reason| reason.starts_with("overlay input changed before write:")),
+        "{:?}",
+        trace.unsound
+    );
+}
+
+#[test]
+fn ignored_writes_and_removals_do_not_capture_priors_or_outputs() {
+    let fixture = Fixture::new();
+    for dir in ["ignored", "launch-only"] {
+        std::fs::create_dir(fixture.0.join(dir)).unwrap();
+        std::fs::write(fixture.0.join(dir).join("report"), b"previous").unwrap();
+    }
+    let mut ignore = Ignore::from_text(Some("ignored"), &[], &[]);
+    ignore.exclude_folder("launch-only");
+    let host = fixture.host().with_ignore(&ignore);
+    for dir in ["ignored", "launch-only"] {
+        let file = lookup_path(&host, &format!("{dir}/report"));
+        let mut bytes = [0; 8];
+        host.read(file, 0, &mut bytes).unwrap();
+        host.write(file, 0, b"updated").unwrap();
+    }
+    assert_eq!(host.prior_bytes_used(), 0);
+    let dir = lookup_path(&host, "ignored");
+    host.remove(dir, OsStr::new("report"), false).unwrap();
+    let trace = host.finish();
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+    for key in ["ignored/report", "launch-only/report"] {
+        let path = fixture.0.join(key);
+        assert!(trace.written.contains(&path));
+        assert!(trace.file_command_writes.contains(&path));
+        assert!(!trace.keys.contains_key(&path));
+        assert!(!trace.priors.contains_key(key));
+        assert!(!trace.bound_priors.contains(key));
+    }
+    let proof = crate::run::assemble(&fixture.0, &fixture.0, &trace, &ignore).unwrap();
+    assert!(!proof
+        .outputs
+        .iter()
+        .any(|output| { output.path == "ignored/report" || output.path == "launch-only/report" }));
+}
+
+#[test]
+fn nonignored_write_captures_prior_and_output() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("report");
+    std::fs::write(&path, b"previous").unwrap();
+    let prior = crate::input::identify(&path, true, false).unwrap();
+    let ignore = Ignore::from_text(Some("other"), &[], &[]);
+    let host = fixture.host().with_ignore(&ignore);
+    let file = lookup_path(&host, "report");
+    let mut bytes = [0; 8];
+    host.read(file, 0, &mut bytes).unwrap();
+    host.write(file, 0, b"updated").unwrap();
+    assert_eq!(host.prior_bytes_used(), 8);
+    let trace = host.finish();
+    assert_eq!(trace.keys.get(&path).map(String::as_str), Some("report"));
+    assert_eq!(trace.priors.get("report"), Some(&prior));
+    assert!(trace.bound_priors.contains("report"));
+    let proof = crate::run::assemble(&fixture.0, &fixture.0, &trace, &ignore).unwrap();
+    assert!(proof.outputs.iter().any(|output| output.path == "report"));
+}
+
+#[test]
+fn ignored_git_attribute_write_remains_in_the_mutation_footprint() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join(".gitattributes");
+    std::fs::write(&path, b"*.txt text\n").unwrap();
+    let ignore = Ignore::from_text(Some(".gitattributes"), &[], &[]);
+    let host = fixture.host().with_ignore(&ignore);
+    let file = lookup_path(&host, ".gitattributes");
+    host.write(file, 0, b"*.txt -text\n").unwrap();
+    assert_eq!(host.prior_bytes_used(), 0);
+    let trace = host.finish();
+    assert!(trace.written.contains(&path));
+    assert!(trace.file_command_writes.contains(&path));
+    assert!(trace.footprint.entries.contains(&path));
+    assert!(!trace.keys.contains_key(&path));
+    assert!(!trace.priors.contains_key(".gitattributes"));
+}
+
+#[cfg(unix)]
+#[test]
+fn external_child_change_after_own_entry_change_is_not_distinguishable() {
+    let fixture = Fixture::new();
+    let path = fixture.0.join("dir");
+    std::fs::create_dir(&path).unwrap();
+    let host = fixture.host();
+    let dir = lookup_path(&host, "dir");
+    host.list(dir, false).unwrap();
+    host.create(
+        dir,
+        OsStr::new("own"),
+        crate::overlay::NewKind::File { mode: 0o600 },
+        true,
+    )
+    .unwrap();
+    std::fs::write(path.join("outside"), b"outside").unwrap();
+    host.setattr(
+        dir,
+        &crate::overlay::SetAttr {
+            mode: Some(0o700),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let trace = host.finish();
+    assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+}
+
+#[test]
+fn directory_renames_are_unplannable_with_or_without_a_target() {
+    let fixture = Fixture::new();
+    for dir in ["nested/first", "nested/second", "nested/existing"] {
+        std::fs::create_dir_all(fixture.0.join(dir)).unwrap();
+    }
+    std::fs::write(fixture.0.join("nested/first/file"), b"first").unwrap();
+    std::fs::write(fixture.0.join("nested/second/file"), b"second").unwrap();
+    let host = fixture.host();
+    let dir = lookup_path(&host, "nested");
+    host.rename(dir, OsStr::new("first"), dir, OsStr::new("moved"))
+        .unwrap();
+    host.rename(dir, OsStr::new("second"), dir, OsStr::new("existing"))
+        .unwrap();
+    let trace = host.finish();
+    for reason in [
+        "it renamed the directory nested/first to nested/moved",
+        "it renamed the directory nested/second to nested/existing",
+    ] {
+        assert!(
+            trace.unplannable.iter().any(|actual| actual == reason),
+            "{:?}",
+            trace.unplannable
+        );
+    }
+}
+
+#[test]
+fn nonempty_directory_removal_is_unplannable() {
+    let fixture = Fixture::new();
+    std::fs::create_dir_all(fixture.0.join("nested/dir")).unwrap();
+    std::fs::write(fixture.0.join("nested/dir/child"), b"child").unwrap();
+    let host = fixture.host();
+    let parent = lookup_path(&host, "nested");
+    let error = host.remove(parent, OsStr::new("dir"), true).unwrap_err();
+    #[cfg(unix)]
+    assert!(matches!(
+        error.raw_os_error(),
+        Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+    ));
+    #[cfg(windows)]
+    assert_eq!(error.raw_os_error(), Some(145));
+    let trace = host.finish();
+    assert!(
+        trace
+            .unplannable
+            .iter()
+            .any(|reason| reason == "it removed the non-empty directory nested/dir"),
+        "{:?}",
+        trace.unplannable
+    );
+}
+
+#[test]
+fn file_rename_and_empty_directory_removal_remain_plannable() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.0.join("source"), b"file").unwrap();
+    std::fs::create_dir(fixture.0.join("empty")).unwrap();
+    let host = fixture.host();
+    let root = host.root(0);
+    host.rename(root, OsStr::new("source"), root, OsStr::new("target"))
+        .unwrap();
+    host.remove(root, OsStr::new("empty"), true).unwrap();
+    assert!(host.finish().unplannable.is_empty());
+}
+
+#[test]
+fn cross_export_directory_rename_is_refused_and_unplannable() {
+    let fixture = Fixture::new();
+    let first = fixture.0.join("first");
+    let second = fixture.0.join("second");
+    std::fs::create_dir_all(first.join("source")).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    let host = TestHost::new(&[first, second], []).unwrap();
+    assert!(host
+        .rename(
+            host.root(0),
+            OsStr::new("source"),
+            host.root(1),
+            OsStr::new("target")
+        )
+        .is_err());
+    let trace = host.finish();
+    assert!(
+        trace
+            .unplannable
+            .iter()
+            .any(|reason| reason.starts_with("it renamed the directory source to ")),
+        "{:?}",
+        trace.unplannable
+    );
+}

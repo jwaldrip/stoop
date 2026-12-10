@@ -1,5 +1,6 @@
 //! Per-run observations shared by the filesystem frontends.
 
+use crate::ignore::Ignore;
 use crate::trace::identity::{self, ListSeen, Observation, Seen};
 use crate::trace::Trace;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ pub(crate) struct Recorder {
     trace: Mutex<Trace>,
     root: PathBuf,
     path_dirs: Vec<PathBuf>,
+    ignore: Option<Ignore>,
     prior_bytes: Mutex<u64>,
 }
 
@@ -47,8 +49,39 @@ impl Recorder {
             trace: Mutex::new(trace),
             root,
             path_dirs,
+            ignore: None,
             prior_bytes: Mutex::new(0),
         }
+    }
+
+    pub(crate) fn set_ignore(&mut self, ignore: &Ignore) {
+        self.ignore = Some(ignore.clone());
+    }
+
+    pub(crate) fn is_ignored(&self, path: &Path) -> bool {
+        let Some(ignore) = &self.ignore else {
+            return false;
+        };
+        let relative = path.strip_prefix(&self.root).unwrap_or(path);
+        if cfg!(windows) || relative.to_str().is_some() {
+            return ignore.is_ignored(&crate::pathutil::to_key(&self.root, path));
+        }
+        let inside = path.starts_with(&self.root);
+        path.ancestors()
+            .take_while(|ancestor| !inside || ancestor.starts_with(&self.root))
+            .filter(|ancestor| {
+                ancestor
+                    .strip_prefix(&self.root)
+                    .unwrap_or(ancestor)
+                    .to_str()
+                    .is_some()
+            })
+            .any(|ancestor| ignore.is_ignored(&crate::pathutil::to_key(&self.root, ancestor)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prior_bytes_used(&self) -> u64 {
+        *self.prior_bytes.lock().unwrap()
     }
 
     pub(crate) fn touch(&self, path: &Path, seen: Seen, content: bool) {
@@ -189,6 +222,36 @@ impl Recorder {
         }
     }
 
+    fn proof_key(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        if self.is_ignored(path)
+            || relative
+                .components()
+                .any(|part| crate::pathutil::is_git_name(part.as_os_str()))
+        {
+            return None;
+        }
+        relative.to_str()?;
+        Some(crate::pathutil::to_key(&self.root, path))
+    }
+
+    pub(crate) fn directory_rename(&self, from: &Path, to: &Path) {
+        let from_key = self.proof_key(from);
+        let to_key = self.proof_key(to);
+        if from_key.is_none() && to_key.is_none() {
+            return;
+        }
+        let from_key = from_key.unwrap_or_else(|| crate::pathutil::to_key(&self.root, from));
+        let to_key = to_key.unwrap_or_else(|| crate::pathutil::to_key(&self.root, to));
+        self.unplannable(format!("it renamed the directory {from_key} to {to_key}"));
+    }
+
+    pub(crate) fn nonempty_directory_removal(&self, path: &Path) {
+        if let Some(key) = self.proof_key(path) {
+            self.unplannable(format!("it removed the non-empty directory {key}"));
+        }
+    }
+
     /// Detect a changed input before a write makes the ordinary post-run comparison ineligible.
     pub(crate) fn verify_before_change(&self, path: &Path, current: &Seen) {
         let mut trace = self.trace.lock().unwrap();
@@ -199,7 +262,21 @@ impl Recorder {
             .seen
             .as_ref()
             .and_then(|seen| seen.get(path))
-            .is_some_and(|first| &first.seen != current);
+            .is_some_and(|first| {
+                if let Seen::Dir(stat) = current {
+                    let post = identity::Post::Dir {
+                        stat: *stat,
+                        names: None,
+                    };
+                    if matches!(
+                        identity::skip(&trace.footprint, Some(first), path, true, &post),
+                        Some(identity::Skip::OwnEntries)
+                    ) {
+                        return false;
+                    }
+                }
+                &first.seen != current
+            });
         if changed {
             let reason = format!("overlay input changed before write: {}", path.display());
             if !trace.unsound.contains(&reason) {

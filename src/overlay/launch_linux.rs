@@ -288,8 +288,10 @@ fn setup(req: &Request) -> io::Result<()> {
             if !status.success() {
                 return Err(io::Error::other(format!("NFS mount failed: {status}")));
             }
-            eprintln!("stoop: mounted NFS with mount helper");
-        } else {
+            if req.env.iter().any(|(key, _)| key == b"STOOP_DEBUG") {
+                eprintln!("stoop: mounted NFS with mount helper");
+            }
+        } else if req.env.iter().any(|(key, _)| key == b"STOOP_DEBUG") {
             eprintln!("stoop: mounted NFS with mount(2)");
         }
     }

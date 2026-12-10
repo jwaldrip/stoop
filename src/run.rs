@@ -7154,7 +7154,12 @@ fn overlay_result(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::io::Result<Trace> {
+fn launch_overlay(
+    cx: &RunCx<'_>,
+    argv: &[OsString],
+    real_root: &Path,
+    ignore: &Ignore,
+) -> std::io::Result<Trace> {
     use crate::overlay::launch::{LaunchSpec, Launcher, ObservedRoot, StdioMode};
     use crate::overlay::{Bind, Host, Server};
     use std::os::unix::fs::DirBuilderExt;
@@ -7181,10 +7186,9 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
     let socket = directory.join("nfs");
     let mut hidden = view.hidden.clone();
     hidden.push(directory);
-    let host = Arc::new(crate::overlay::host_unix::UnixHost::new(
-        &view.roots,
-        hidden,
-    )?);
+    let host = Arc::new(
+        crate::overlay::host_unix::UnixHost::new(&view.roots, hidden)?.with_ignore(ignore),
+    );
     let host_for_server: Arc<dyn Host> = host.clone();
     #[cfg(target_os = "macos")]
     let bind = Bind::UnixSocket(socket);
@@ -7254,7 +7258,12 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
 }
 
 #[cfg(windows)]
-fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::io::Result<Trace> {
+fn launch_overlay(
+    cx: &RunCx<'_>,
+    argv: &[OsString],
+    real_root: &Path,
+    ignore: &Ignore,
+) -> std::io::Result<Trace> {
     use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
     use crate::overlay::Host;
 
@@ -7265,9 +7274,11 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
     crate::overlay::launch_windows::sweep(&view.roots)
         .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch roots sweep: {e}")))?;
     let host = Arc::new(
-        crate::overlay::host_windows::WindowsHost::new(&view.roots, view.hidden.clone()).map_err(
-            |e| std::io::Error::new(e.kind(), format!("overlay launch host creation: {e}")),
-        )?,
+        crate::overlay::host_windows::WindowsHost::new(&view.roots, view.hidden.clone())
+            .map_err(|e| {
+                std::io::Error::new(e.kind(), format!("overlay launch host creation: {e}"))
+            })?
+            .with_ignore(ignore),
     );
     let server_host: Arc<dyn Host> = host.clone();
     let spec = LaunchSpec {
@@ -7383,7 +7394,7 @@ fn launch_traced(
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             if overlay_requested(cx.o) {
-                launch_overlay(cx, argv, real_root)
+                launch_overlay(cx, argv, real_root, &launch_ignore)
             } else {
                 legacy()
             }
