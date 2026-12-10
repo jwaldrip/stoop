@@ -285,6 +285,35 @@ impl Recorder {
         }
     }
 
+    #[cfg(any(windows, test))]
+    pub(crate) fn needs_listing_verification(&self, path: &Path, current: &Seen) -> bool {
+        listing_needs_verification(&self.trace.lock().unwrap(), path, current)
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn verify_listing_before_change(
+        &self,
+        path: &Path,
+        current: &Seen,
+        names: &[std::ffi::OsString],
+    ) {
+        let mut trace = self.trace.lock().unwrap();
+        if !listing_needs_verification(&trace, path, current) {
+            return;
+        }
+        let expected = trace.listings[path].names.as_ref().unwrap();
+        let changed = expected.len() != names.len()
+            || names
+                .iter()
+                .any(|name| !expected.contains(name.as_encoded_bytes()));
+        if changed {
+            let reason = format!("overlay input changed before write: {}", path.display());
+            if !trace.unsound.contains(&reason) {
+                trace.unsound.push(reason);
+            }
+        }
+    }
+
     pub(crate) fn finish(self) -> Trace {
         self.trace.into_inner().unwrap()
     }
@@ -292,6 +321,32 @@ impl Recorder {
     pub(crate) fn was_written(&self, path: &Path) -> bool {
         self.trace.lock().unwrap().written.contains(path)
     }
+}
+
+#[cfg(any(windows, test))]
+fn listing_needs_verification(trace: &Trace, path: &Path, current: &Seen) -> bool {
+    let Seen::Dir(stat) = current else {
+        return false;
+    };
+    if trace.written.contains(path)
+        || !trace
+            .listings
+            .get(path)
+            .is_some_and(|listing| listing.names.is_some())
+    {
+        return false;
+    }
+    let Some(first) = trace.seen.as_ref().and_then(|seen| seen.get(path)) else {
+        return false;
+    };
+    let post = identity::Post::Dir {
+        stat: *stat,
+        names: None,
+    };
+    !matches!(
+        identity::skip(&trace.footprint, Some(first), path, true, &post),
+        Some(identity::Skip::OwnEntries)
+    )
 }
 
 fn is_environment_command(name: &std::ffi::OsStr) -> bool {
