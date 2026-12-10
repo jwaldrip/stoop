@@ -1105,6 +1105,13 @@ if [ "${STOOP_REVIEW_INPUT_ONLY:-0}" = 1 ]; then
   mount_check_input_count
   exit "$failed"
 fi
+if [ "${STOOP_REVIEW_MAC_WORDING_ONLY:-0}" = 1 ]; then
+  descendant_outlives_macos
+  detached_open_file_macos
+  detached_open_file_macos 1
+  control_descendant_free
+  exit "$failed"
+fi
 
 macos_clean_unmount_samples
 macos_long_unmount_samples

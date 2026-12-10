@@ -1,0 +1,22 @@
+name: Temporary macOS refusal wording probe
+on:
+  push:
+    branches: [fix/s3-mac-wording-probe]
+permissions:
+  contents: read
+jobs:
+  wording:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install timeout utility
+        run: brew install coreutils
+      - name: Build observer
+        # stoop: unwrapped -- the binary under test is the observer
+        run: cargo build --locked --bin stoop --features fault-injection
+      - name: Exercise both refusals and the no-debug hint
+        # stoop: unwrapped -- this probe exercises the observer
+        run: STOOP_REVIEW_MAC_WORDING_ONLY=1 bash scripts/overlay-review-launch.sh "$PWD/target/debug/stoop" macos
