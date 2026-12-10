@@ -7092,6 +7092,8 @@ struct OverlayLaunchEvidence {
     file_commands: crate::gha::file_commands::Snapshot,
     #[cfg(target_os = "linux")]
     oid_epoch: Option<Arc<crate::oid_attrs::Epoch>>,
+    #[cfg(target_os = "linux")]
+    oid_watch: Option<crate::oid_attrs::WatchSnapshot>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -7099,12 +7101,18 @@ impl OverlayLaunchEvidence {
     fn capture(real_root: &Path) -> Self {
         #[cfg(target_os = "linux")]
         let oid_epoch = crate::oid_attrs::capture(real_root).map(Arc::new);
+        #[cfg(target_os = "linux")]
+        let oid_watch = oid_epoch
+            .as_deref()
+            .and_then(|epoch| crate::oid_attrs::WatchSnapshot::capture(&epoch.watch));
         #[cfg(not(target_os = "linux"))]
         let _ = real_root;
         Self {
             file_commands: crate::gha::file_commands::Snapshot::capture(),
             #[cfg(target_os = "linux")]
             oid_epoch,
+            #[cfg(target_os = "linux")]
+            oid_watch,
         }
     }
 
@@ -7113,6 +7121,10 @@ impl OverlayLaunchEvidence {
         #[cfg(target_os = "linux")]
         {
             if let Some(epoch) = self.oid_epoch.as_deref() {
+                trace.oid_attrs_changed |= self
+                    .oid_watch
+                    .as_ref()
+                    .is_none_or(|before| before.changed(&epoch.watch));
                 trace.oid_attrs_changed |= crate::oid_attrs::writes_invalidate(
                     epoch,
                     trace.written.iter().chain(&trace.created_dirs),
