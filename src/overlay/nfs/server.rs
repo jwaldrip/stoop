@@ -149,6 +149,12 @@ impl Server for NfsServer {
                 std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
                 (Listener::Unix(listener), None, Some(guard))
             }
+            Bind::Fuse { .. } => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "NFS requires a network or Unix socket",
+                ));
+            }
         };
         listener.nonblocking()?;
         let endpoint = Endpoint { bind, port, secret };

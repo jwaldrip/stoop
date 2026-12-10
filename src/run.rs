@@ -1950,12 +1950,46 @@ pub(crate) fn maintenance_env() -> Vec<(OsString, OsString)> {
     entries
 }
 
+thread_local! {
+    static FRESH_MAINTENANCE_ENV: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only the active guard's exact maintenance settings can be ignored by an OID capture.
+pub(crate) fn guarded_maintenance_env_is_clean() -> bool {
+    if !FRESH_MAINTENANCE_ENV.with(std::cell::Cell::get) {
+        return false;
+    }
+    let Some(count) = std::env::var_os("GIT_CONFIG_COUNT") else {
+        return false;
+    };
+    let Some(count) = count.to_str() else {
+        return false;
+    };
+    if count.is_empty()
+        || !count.bytes().all(|byte| byte.is_ascii_digit())
+        || (count.len() > 1 && count.starts_with('0'))
+        || count.parse::<usize>().ok() != Some(GIT_MAINTENANCE_OPTIONS.len())
+    {
+        return false;
+    }
+    GIT_MAINTENANCE_OPTIONS
+        .iter()
+        .enumerate()
+        .all(|(index, (key, value))| {
+            std::env::var_os(format!("GIT_CONFIG_KEY_{index}")).as_deref() == Some(OsStr::new(key))
+                && std::env::var_os(format!("GIT_CONFIG_VALUE_{index}")).as_deref()
+                    == Some(OsStr::new(value))
+        })
+}
+
 /// The tracer inherits these edits at fork/exec and the parent restores them afterwards.
-struct LaunchEnvGuard(Vec<(OsString, Option<OsString>)>);
+pub(crate) struct LaunchEnvGuard(Vec<(OsString, Option<OsString>)>, bool);
 
 impl LaunchEnvGuard {
-    fn apply(edits: &[crate::shim::runtimes::EnvEdit]) -> Self {
+    pub(crate) fn apply(edits: &[crate::shim::runtimes::EnvEdit]) -> Self {
         use crate::shim::runtimes::EnvEdit;
+        let fresh =
+            !std::env::vars_os().any(|(key, _)| key.as_encoded_bytes().starts_with(b"GIT_CONFIG_"));
         let mut previous = Vec::new();
         for (key, value) in maintenance_env() {
             previous.push((key.clone(), std::env::var_os(&key)));
@@ -1972,7 +2006,8 @@ impl LaunchEnvGuard {
                 EnvEdit::Unset(key) => std::env::remove_var(key),
             }
         }
-        Self(previous)
+        let was_fresh = FRESH_MAINTENANCE_ENV.with(|state| state.replace(fresh));
+        Self(previous, was_fresh)
     }
 }
 
@@ -1985,6 +2020,7 @@ impl Drop for LaunchEnvGuard {
                 std::env::remove_var(key);
             }
         }
+        FRESH_MAINTENANCE_ENV.with(|state| state.set(self.1));
     }
 }
 
@@ -7052,6 +7088,53 @@ mod overlay_view_tests {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+struct OverlayLaunchEvidence {
+    file_commands: crate::gha::file_commands::Snapshot,
+    #[cfg(target_os = "linux")]
+    oid_epoch: Option<Arc<crate::oid_attrs::Epoch>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+impl OverlayLaunchEvidence {
+    fn capture(real_root: &Path) -> Self {
+        #[cfg(target_os = "linux")]
+        let oid_epoch = crate::oid_attrs::capture(real_root).map(Arc::new);
+        #[cfg(not(target_os = "linux"))]
+        let _ = real_root;
+        Self {
+            file_commands: crate::gha::file_commands::Snapshot::capture(),
+            #[cfg(target_os = "linux")]
+            oid_epoch,
+        }
+    }
+
+    fn finish(self, trace: &mut Trace) {
+        trace.unsound.extend(self.file_commands.changed());
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(epoch) = self.oid_epoch.as_deref() {
+                trace.oid_attrs_changed |= crate::oid_attrs::writes_invalidate(
+                    epoch,
+                    trace.written.iter().chain(&trace.created_dirs),
+                );
+            }
+            if std::env::var_os("STOOP_DEBUG").is_some() {
+                eprintln!(
+                    "stoop: overlay OID evidence: captured={} changed={}",
+                    self.oid_epoch.is_some(),
+                    trace.oid_attrs_changed,
+                );
+            }
+            trace.oid_epoch = self.oid_epoch;
+        }
+        #[cfg(test)]
+        {
+            trace.oid_epoch_captured = true;
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn overlay_result(
     result: Result<std::process::ExitStatus, crate::overlay::launch::LaunchError>,
     shutdown: std::io::Result<()>,
@@ -7069,11 +7152,103 @@ fn overlay_result(
         Err(error) => Ok((error.status, Some(error.source.to_string()))),
     }
 }
+#[cfg(target_os = "linux")]
+fn launch_linux_overlay(
+    spec: &crate::overlay::launch::LaunchSpec,
+    host: Arc<dyn crate::overlay::Host>,
+) -> (
+    Result<std::process::ExitStatus, crate::overlay::launch::LaunchError>,
+    std::io::Result<()>,
+) {
+    use crate::overlay::launch::{LaunchError, Launcher};
+    use crate::overlay::{Bind, Server};
+
+    const ORDER: [&str; 4] = ["fuse-userns", "fuse-sudo", "nfs-sudo", "fuse-host"];
+    let selected = std::env::var("STOOP_OVERLAY_TIERS").unwrap_or_else(|_| ORDER.join(","));
+    let mut reasons = Vec::new();
+    for tier in selected.split(',').map(str::trim) {
+        let (result, shutdown) = match tier {
+            "fuse-sudo" => (
+                crate::overlay::launch_linux::launch_fuse(spec, host.clone()),
+                Ok(()),
+            ),
+            "nfs-sudo" => match crate::overlay::nfs::NfsServer::start(
+                host.clone(),
+                Bind::Loopback { port: None },
+            ) {
+                Ok(mut server) => {
+                    let result =
+                        crate::overlay::launch_linux::LinuxLauncher.launch(spec, server.as_mut());
+                    let shutdown = server.shutdown();
+                    drop(server);
+                    if result.is_ok() && std::env::var_os("STOOP_DEBUG").is_some() {
+                        eprintln!("stoop: overlay frontend=nfs tier=nfs-sudo");
+                    }
+                    (result, shutdown)
+                }
+                Err(source) => (
+                    Err(LaunchError {
+                        source,
+                        child_started: false,
+                        teardown_failed: false,
+                        status: None,
+                    }),
+                    Ok(()),
+                ),
+            },
+            "fuse-host" => (
+                crate::overlay::launch_fuse_host::launch(spec, host.clone()),
+                Ok(()),
+            ),
+            "fuse-userns" => (
+                crate::overlay::launch_linux::launch_fuse_userns(spec, host.clone()),
+                Ok(()),
+            ),
+            _ => {
+                reasons.push(format!("{tier}: unknown overlay tier"));
+                continue;
+            }
+        };
+        match &result {
+            Err(error)
+                if !error.child_started
+                    && !error.teardown_failed
+                    && error.status.is_none()
+                    && shutdown.is_ok() =>
+            {
+                if std::env::var_os("STOOP_DEBUG").is_some() {
+                    eprintln!("stoop: overlay tier={tier} unavailable: {}", error.source);
+                }
+                reasons.push(format!("{tier}: {}", error.source));
+            }
+            _ => return (result, shutdown),
+        }
+    }
+    (
+        Err(LaunchError {
+            source: std::io::Error::other(format!(
+                "overlay could not start: {}",
+                reasons.join("; ")
+            )),
+            child_started: false,
+            teardown_failed: false,
+            status: None,
+        }),
+        Ok(()),
+    )
+}
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::io::Result<Trace> {
-    use crate::overlay::launch::{LaunchSpec, Launcher, ObservedRoot, StdioMode};
-    use crate::overlay::{Bind, Host, Server};
+fn launch_overlay(
+    cx: &RunCx<'_>,
+    argv: &[OsString],
+    real_root: &Path,
+    ignore: &Ignore,
+) -> std::io::Result<Trace> {
+    use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
+    use crate::overlay::Host;
+    #[cfg(target_os = "macos")]
+    use crate::overlay::{launch::Launcher, Bind, Server};
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::process::ExitStatusExt;
 
@@ -7083,6 +7258,7 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
             let _ = std::fs::remove_dir(&self.0);
         }
     }
+    let evidence = OverlayLaunchEvidence::capture(real_root);
     let view = overlay_view(real_root, cx.store.path())?;
     let mut random = [0u8; 12];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
@@ -7097,19 +7273,12 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
     let socket = directory.join("nfs");
     let mut hidden = view.hidden.clone();
     hidden.push(directory);
-    let host = Arc::new(crate::overlay::host_unix::UnixHost::new(
-        &view.roots,
-        hidden,
-    )?);
+    let host = Arc::new(
+        crate::overlay::host_unix::UnixHost::new(&view.roots, hidden)?.with_ignore(ignore),
+    );
     let host_for_server: Arc<dyn Host> = host.clone();
-    #[cfg(target_os = "macos")]
-    let bind = Bind::UnixSocket(socket);
     #[cfg(target_os = "linux")]
-    let bind = {
-        let _ = socket;
-        Bind::Loopback { port: None }
-    };
-    let mut server = crate::overlay::nfs::NfsServer::start(host_for_server, bind)?;
+    let _ = socket;
     let spec = LaunchSpec {
         argv: argv.to_vec(),
         env: vec![],
@@ -7129,11 +7298,16 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
         stderr: StdioMode::Inherit,
     };
     #[cfg(target_os = "macos")]
-    let result = crate::overlay::launch_unix::MacLauncher.launch(&spec, server.as_mut());
+    let (result, shutdown) = {
+        let mut server =
+            crate::overlay::nfs::NfsServer::start(host_for_server, Bind::UnixSocket(socket))?;
+        let result = crate::overlay::launch_unix::MacLauncher.launch(&spec, server.as_mut());
+        let shutdown = server.shutdown();
+        drop(server);
+        (result, shutdown)
+    };
     #[cfg(target_os = "linux")]
-    let result = crate::overlay::launch_linux::LinuxLauncher.launch(&spec, server.as_mut());
-    let shutdown = server.shutdown();
-    drop(server);
+    let (result, shutdown) = launch_linux_overlay(&spec, host_for_server);
     let hidden = host.hidden().clone();
     let (status, mut refusal) = overlay_result(result, shutdown)?;
     let (code, kind) = match status {
@@ -7165,23 +7339,32 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
             .unsound
             .push(format!("overlay teardown or observation failed: {reason}"));
     }
+    evidence.finish(&mut trace);
     Ok(trace)
 }
 
 #[cfg(windows)]
-fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::io::Result<Trace> {
+fn launch_overlay(
+    cx: &RunCx<'_>,
+    argv: &[OsString],
+    real_root: &Path,
+    ignore: &Ignore,
+) -> std::io::Result<Trace> {
     use crate::overlay::launch::{LaunchSpec, ObservedRoot, StdioMode};
     use crate::overlay::Host;
 
     crate::overlay::launch_windows::sweep(&[real_root.to_path_buf()])
         .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch root sweep: {e}")))?;
+    let evidence = OverlayLaunchEvidence::capture(real_root);
     let view = overlay_view(real_root, cx.store.path())?;
     crate::overlay::launch_windows::sweep(&view.roots)
         .map_err(|e| std::io::Error::new(e.kind(), format!("overlay launch roots sweep: {e}")))?;
     let host = Arc::new(
-        crate::overlay::host_windows::WindowsHost::new(&view.roots, view.hidden.clone()).map_err(
-            |e| std::io::Error::new(e.kind(), format!("overlay launch host creation: {e}")),
-        )?,
+        crate::overlay::host_windows::WindowsHost::new(&view.roots, view.hidden.clone())
+            .map_err(|e| {
+                std::io::Error::new(e.kind(), format!("overlay launch host creation: {e}"))
+            })?
+            .with_ignore(ignore),
     );
     let server_host: Arc<dyn Host> = host.clone();
     let spec = LaunchSpec {
@@ -7230,6 +7413,7 @@ fn launch_overlay(cx: &RunCx<'_>, argv: &[OsString], real_root: &Path) -> std::i
             .unsound
             .push(format!("overlay teardown or observation failed: {reason}"));
     }
+    evidence.finish(&mut trace);
     Ok(trace)
 }
 
@@ -7296,7 +7480,7 @@ fn launch_traced(
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
             if overlay_requested(cx.o) {
-                launch_overlay(cx, argv, real_root)
+                launch_overlay(cx, argv, real_root, &launch_ignore)
             } else {
                 legacy()
             }
