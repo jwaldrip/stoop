@@ -20,7 +20,7 @@ jobs:
       - name: Checkout fix
         uses: actions/checkout@v4
         with:
-          ref: 2ea1d570369b8ace81f685224d7b4facfce627f7
+          ref: db35b2955a9a71682d61865692b4957fce582297
           path: fix
       - name: Checkout timing control
         if: matrix.case == 'ordinary'
