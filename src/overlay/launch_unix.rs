@@ -474,6 +474,115 @@ fn working_in(roots: &[PathBuf], ours: &[i32]) -> io::Result<Vec<Occupant>> {
     Ok(occupants)
 }
 
+fn holder_detail(holders: &[(String, i32)]) -> String {
+    let names = holders
+        .iter()
+        .take(3)
+        .map(|(name, pid)| format!("{name} (pid {pid})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = if holders.len() > 3 {
+        format!(" and {} more", holders.len() - 3)
+    } else {
+        String::new()
+    };
+    format!("held open by: {names}{more}")
+}
+
+fn bounded_holder_detail(scan: io::Result<Vec<(String, i32)>>) -> Option<String> {
+    match scan {
+        Ok(holders) if holders.is_empty() => {
+            Some("held open by a process this user cannot see".to_owned())
+        }
+        Ok(holders) => Some(holder_detail(&holders)),
+        Err(_) => None,
+    }
+}
+
+fn scan_holders(
+    root: &Path,
+    control: &UnixStream,
+    ours: &[i32],
+    debug: bool,
+) -> io::Result<Vec<(String, i32)>> {
+    let root = root.to_path_buf();
+    let output = match run_watched(control, Some(Duration::from_secs(3)), move |_| {
+        Command::new("/usr/sbin/lsof")
+            .args(["-n", "-P", "-w", "+c", "0", "-Fpc", "+f", "--"])
+            .current_dir("/")
+            .arg(root)
+            .output()
+    })? {
+        Watched::Done(output) => output?,
+        Watched::TimedOut => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "holder scan timed out",
+            ))
+        }
+        Watched::OwnerExited(_) => return Err(io::Error::other("owner exited during holder scan")),
+    };
+    if debug {
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            eprintln!("stoop: busy holder: {line}");
+        }
+        for line in String::from_utf8_lossy(&output.stderr).lines() {
+            eprintln!("stoop: busy holder: {line}");
+        }
+        eprintln!("stoop: busy holder: lsof exit {}", output.status);
+    }
+    if !output.status.success()
+        && !(output.status.code() == Some(1)
+            && output.stdout.is_empty()
+            && output.stderr.is_empty())
+    {
+        return Err(io::Error::other("holder scan failed"));
+    }
+    let mut holders = Vec::new();
+    let mut pid = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(raw) = line.strip_prefix('p') {
+            pid = raw.parse::<i32>().ok();
+        } else if let (Some(name), Some(pid)) = (line.strip_prefix('c'), pid) {
+            if !ours.contains(&pid) && !holders.iter().any(|(_, p)| *p == pid) {
+                let name: String = name.chars().filter(|c| !c.is_control()).collect();
+                let name = Path::new(&name)
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                holders.push((name, pid));
+            }
+        }
+    }
+    Ok(holders)
+}
+
+fn retry_clean_unmount(
+    limit: Duration,
+    mut elapsed: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+    mut attempt: impl FnMut(Duration) -> io::Result<()>,
+) -> io::Result<bool> {
+    loop {
+        let remaining = limit.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        sleep(Duration::from_millis(50).min(remaining));
+        let remaining = limit.saturating_sub(elapsed());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        match attempt(remaining) {
+            Ok(()) => return Ok(true),
+            Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {}
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn guard(args: &[OsString]) -> io::Result<()> {
     let mut index = 0;
     let fd: i32 = arg(args, &mut index)?
@@ -686,9 +795,9 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                                     let more = if holders.len() > 3 {
                                         format!(" and {} more", holders.len() - 3)
                                     } else { String::new() };
-                                    let _ = writeln!(control, "detail held open by: {names}{more}");
+                                    let _ = writeln!(control, "detail still running: {names}{more}");
                                     failure = Some(format!(
-                                        "{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY
+                                        "{NOT_RECORDED}a process started by the command is still running"
                                     ))
                                 }
                                 Err(e) => {
@@ -733,110 +842,51 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                     // In 27 observed Spotlight holds the longest clear time was 869 ms.
                     // Two seconds is 2.30 times that maximum; scans took 32 to 145 ms.
                     let started = Instant::now();
-                    let deadline = started + Duration::from_secs(2);
-                    let scan_root = root.clone();
-                    let scan = run_watched(&control, Some(Duration::from_secs(3)), move |_| {
-                        Command::new("/usr/sbin/lsof")
-                            .args(["-n", "-P", "-w", "+c", "0", "-Fpc", "+f", "--"])
-                            .current_dir("/")
-                            .arg(scan_root)
-                            .output()
+                    let limit = Duration::from_secs(2);
+                    let first = scan_holders(root, &control, &ours, debug);
+                    if failure.is_none() {
+                        match first {
+                            Ok(holders) if !holders.is_empty() => {
+                                let _ = writeln!(control, "detail {}", holder_detail(&holders));
+                            }
+                            Ok(_) => {
+                                let _ = writeln!(control, "retried elapsed_ms=0");
+                                match retry_clean_unmount(
+                                    limit,
+                                    || started.elapsed(),
+                                    std::thread::sleep,
+                                    |remaining| {
+                                        try_unmount_clean(root, &socket, &control, remaining)
+                                    },
+                                ) {
+                                    Ok(true) => {
+                                        let _ = writeln!(
+                                            control,
+                                            "retried elapsed_ms={}",
+                                            started.elapsed().as_millis()
+                                        );
+                                        continue;
+                                    }
+                                    Ok(false) => {
+                                        if let Some(detail) = bounded_holder_detail(scan_holders(
+                                            root, &control, &ours, debug,
+                                        )) {
+                                            let _ = writeln!(control, "detail {detail}");
+                                        }
+                                    }
+                                    Err(error) => {
+                                        failure = Some(format!(
+                                            "{NOT_RECORDED}cannot determine whether the overlay mount is busy: {error}"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    failure.get_or_insert_with(|| {
+                        format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY)
                     });
-                    let mut holders = Vec::new();
-                    let mut scan_ok = false;
-                    if let Ok(Watched::Done(Ok(output))) = scan {
-                        if debug {
-                            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                                eprintln!("stoop: busy holder: {line}");
-                            }
-                            for line in String::from_utf8_lossy(&output.stderr).lines() {
-                                eprintln!("stoop: busy holder: {line}");
-                            }
-                            eprintln!("stoop: busy holder: lsof exit {}", output.status);
-                        }
-                        scan_ok = output.status.success()
-                            || (output.status.code() == Some(1)
-                                && output.stdout.is_empty()
-                                && output.stderr.is_empty());
-                        let mut pid = None;
-                        for line in String::from_utf8_lossy(&output.stdout).lines() {
-                            if let Some(raw) = line.strip_prefix('p') {
-                                pid = raw.parse::<i32>().ok();
-                            } else if let (Some(name), Some(pid)) = (line.strip_prefix('c'), pid) {
-                                if !ours.contains(&pid) && !holders.iter().any(|(_, p)| *p == pid) {
-                                    let name: String =
-                                        name.chars().filter(|c| !c.is_control()).collect();
-                                    let name = Path::new(&name)
-                                        .file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .into_owned();
-                                    holders.push((name, pid));
-                                }
-                            }
-                        }
-                    }
-                    if !holders.is_empty() {
-                        let names = holders
-                            .iter()
-                            .take(3)
-                            .map(|(name, pid)| format!("{name} (pid {pid})"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        let more = if holders.len() > 3 {
-                            format!(" and {} more", holders.len() - 3)
-                        } else {
-                            String::new()
-                        };
-                        let _ = writeln!(control, "detail held open by: {names}{more}");
-                    }
-                    if !holders.is_empty() || !scan_ok || failure.is_some() {
-                        failure.get_or_insert_with(|| {
-                            format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY)
-                        });
-                    } else {
-                        let _ = writeln!(control, "retried elapsed_ms=0");
-                        let mut unmounted = false;
-                        loop {
-                            if Instant::now() >= deadline {
-                                let _ = writeln!(
-                                    control,
-                                    "detail held open by a process this user cannot see"
-                                );
-                                failure =
-                                    Some(format!("{NOT_RECORDED}{}", super::launch::CHECKOUT_BUSY));
-                                break;
-                            }
-                            std::thread::sleep(
-                                Duration::from_millis(50)
-                                    .min(deadline.saturating_duration_since(Instant::now())),
-                            );
-                            match try_unmount_clean(
-                                root,
-                                &socket,
-                                &control,
-                                deadline.saturating_duration_since(Instant::now()),
-                            ) {
-                                Ok(()) => {
-                                    let _ = writeln!(
-                                        control,
-                                        "retried elapsed_ms={}",
-                                        started.elapsed().as_millis()
-                                    );
-                                    unmounted = true;
-                                    break;
-                                }
-                                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {}
-                                Err(error) => {
-                                    failure = Some(format!("{NOT_RECORDED}cannot determine whether the overlay mount is busy: {error}"));
-                                    break;
-                                }
-                            }
-                        }
-                        if unmounted {
-                            continue;
-                        }
-                    }
                 }
                 Err(error) => {
                     failure.get_or_insert_with(|| {
@@ -1435,6 +1485,99 @@ fn covers(roots: &[PathBuf], path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn simulated_retry(
+        outcomes: &[u8],
+        initial: Duration,
+        attempt_time: Duration,
+    ) -> (io::Result<bool>, usize, Duration) {
+        use std::cell::Cell;
+        let elapsed = Cell::new(initial);
+        let attempts = Cell::new(0);
+        let result = retry_clean_unmount(
+            Duration::from_millis(200),
+            || elapsed.get(),
+            |delay| elapsed.set(elapsed.get() + delay),
+            |_| {
+                let index = attempts.get();
+                attempts.set(index + 1);
+                elapsed.set(elapsed.get() + attempt_time);
+                match outcomes.get(index).copied().unwrap_or(1) {
+                    0 => Ok(()),
+                    1 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                    2 => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                    3 => Err(io::Error::from(io::ErrorKind::TimedOut)),
+                    _ => unreachable!(),
+                }
+            },
+        );
+        (result, attempts.get(), elapsed.get())
+    }
+
+    #[test]
+    fn busy_retry_unit_succeeds_on_first_attempt() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[0], Duration::ZERO, Duration::from_millis(10));
+        assert!(result.unwrap());
+        assert_eq!(attempts, 1);
+        assert_eq!(elapsed, Duration::from_millis(60));
+    }
+
+    #[test]
+    fn busy_retry_unit_succeeds_after_busy_attempts() {
+        let (result, attempts, _) =
+            simulated_retry(&[1, 1, 0], Duration::ZERO, Duration::from_millis(10));
+        assert!(result.unwrap());
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn busy_retry_unit_stops_when_busy_at_bound() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[], Duration::ZERO, Duration::from_millis(10));
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 3);
+        assert_eq!(elapsed, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn busy_retry_unit_preserves_non_busy_error() {
+        let (result, attempts, _) =
+            simulated_retry(&[2], Duration::ZERO, Duration::from_millis(10));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn busy_retry_unit_attempt_cut_off_by_deadline_is_busy() {
+        let (result, attempts, elapsed) =
+            simulated_retry(&[3], Duration::ZERO, Duration::from_millis(150));
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 1);
+        assert_eq!(elapsed, Duration::from_millis(200));
+    }
+
+    #[test]
+    fn busy_retry_unit_exceeds_bound_by_at_most_one_attempt() {
+        let attempt_time = Duration::from_millis(500);
+        let (result, attempts, elapsed) = simulated_retry(&[1], Duration::ZERO, attempt_time);
+        assert!(!result.unwrap());
+        assert_eq!(attempts, 1);
+        assert!(elapsed <= Duration::from_millis(200) + attempt_time);
+    }
+
+    #[test]
+    fn busy_retry_unit_bounded_holder_detail_requires_a_successful_scan() {
+        assert_eq!(
+            bounded_holder_detail(Ok(vec![])).as_deref(),
+            Some("held open by a process this user cannot see")
+        );
+        assert_eq!(
+            bounded_holder_detail(Ok(vec![("reader".into(), 12)])).as_deref(),
+            Some("held open by: reader (pid 12)")
+        );
+        assert_eq!(bounded_holder_detail(Err(io::Error::other("scan"))), None);
+    }
 
     fn entry(target: &str, source: &str) -> libc::statfs {
         let mut entry: libc::statfs = unsafe { std::mem::zeroed() };
