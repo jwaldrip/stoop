@@ -134,6 +134,7 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
         run_env.pop("STOOP_OVERLAY_TIERS", None)
     command = [str(binary), "run", "--root", str(root), "--store", str(store), "--key", key,
                "--observer", mode, "--", *argv]
+    tracked = fixtures.tracked_snapshot(root)
     first = run(command, root, run_env, log.with_name(log.name + "-record.log"))
     hang = getattr(first, "hang", None)
     proof, path = (None, None) if hang else proof_at(store, key)
@@ -141,6 +142,8 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
         snapshot = log.parent.parent / "proofs" / f"{log.name}.json"
         snapshot.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, snapshot)
+        if tracked != fixtures.tracked_snapshot(root):
+            raise RuntimeError("Git index changed during recording; cannot compare proof")
         path = snapshot
     second = (None, "", 0.0) if hang else run(command, root, run_env, log.with_name(log.name + "-skip.log"))
     hang = hang or getattr(second, "hang", None)
@@ -154,7 +157,7 @@ def observed(binary, label, argv, root, env, store, log, mode, tier=None, run=No
               "started": started, "proof_recorded": proof is not None, "reason": reason, "tier": actual_tier,
               "command_ran": "MATRIX_WORKLOAD_OK" in first[1],
               "skipped": "stoop: skip " in replay_outer,
-              "record_seconds": first[2], "skip_seconds": second[2]}
+              "record_seconds": first[2], "skip_seconds": second[2], "tracked_snapshot": tracked}
     if inner is not None:
         result["inner"] = {
             "tier": selected_tier(inner),

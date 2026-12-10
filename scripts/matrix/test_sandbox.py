@@ -33,7 +33,7 @@ if result.returncode:
 if not (mode == 'overlay' and os.environ.get('FAKE_STOCK') == '1'):
     path.parent.mkdir(parents=True, exist_ok=True)
     inputs = [] if mode == 'overlay' and os.environ.get('FAKE_MISS') == '1' else [{{'path': 'd/input.txt', 'id': 'f:abc'}}]
-    provenance = {{'tracer': 'ptrace-seccomp' if mode == 'ptrace' else ('overlay-fuse' if os.environ.get('FAKE_WRONG_TRACER') == '1' else 'overlay-nfs'), 'contract': 2}}
+    provenance = {{'tracer': 'ptrace-seccomp' if mode == 'ptrace' else ('overlay-nfs' if os.environ.get('FAKE_WRONG_TRACER') == '1' else 'overlay-fuse'), 'contract': 2}}
     path.write_text(json.dumps({{'proofs': [{{'argv': command, 'cwd': '', 'provenance': provenance,
                                                   'inputs': inputs, 'outputs': [], 'priors': []}}]}}))
 '''
@@ -94,7 +94,7 @@ class SandboxTests(unittest.TestCase):
             with patch.object(sandbox, "EXTRA_WORKLOADS", ()), patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0", "FAKE_WRONG_TRACER": "1"}):
                 wrong = sandbox.phase(binary, seed, base / "wrong-tracer", "ubuntu-24.04", "lifted")
                 self.assertTrue(any("expected fuse-userns record" in failure for failure in wrong["failures"]))
-                self.assertEqual(lifted["rows"][0]["overlay"]["tracer"], "overlay-nfs")
+                self.assertEqual(lifted["rows"][0]["overlay"]["tracer"], "overlay-fuse")
 
 
 if __name__ == "__main__":

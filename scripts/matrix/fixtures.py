@@ -62,6 +62,36 @@ def _archive(source, target):
         raise RuntimeError("git archive failed")
 
 
+def tracked_snapshot(root):
+    """Snapshot the checkout index before an observer records a proof."""
+    root = Path(os.path.abspath(os.path.normpath(root)))
+    if not (root / ".git").exists():
+        return {"git": False}
+    env = {name: value for name, value in os.environ.items()
+           if not name.startswith("GIT_") and name not in {"EDITOR", "VISUAL", "PAGER"}}
+    env.update({"GIT_CEILING_DIRECTORIES": str(root.parent), "GIT_TERMINAL_PROMPT": "0",
+                "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""})
+    command = ["git", "-C", str(root), "--no-pager", "--no-optional-locks",
+               "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+               "-c", "maintenance.auto=false", "-c", "protocol.allow=never",
+               "ls-files", "--stage", "-z"]
+    result = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if result.returncode:
+        raise RuntimeError("cannot snapshot Git index: " + result.stderr.decode(errors="replace").strip())
+    files = sorted({os.fsdecode(record.split(b"\t", 1)[1]) for record in result.stdout.split(b"\0")
+                    if b"\t" in record})
+    nested = []
+    for directory, dirs, _files in os.walk(root, followlinks=False):
+        dirs[:] = [name for name in dirs if name != ".git"]
+        for name in tuple(dirs):
+            candidate = Path(directory) / name
+            if (candidate / ".git").exists():
+                nested.append(candidate.relative_to(root).as_posix())
+                dirs.remove(name)
+    return {"git": True, "files": files, "nested": sorted(nested),
+            "folds": sys.platform == "darwin" or (root / ".GIT").exists()}
+
+
 def prepare(source, seed, workloads=WORKLOADS):
     source, seed = Path(source), Path(seed)
     seed.mkdir(parents=True, exist_ok=False)

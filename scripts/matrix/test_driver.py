@@ -184,7 +184,7 @@ class FixtureTests(unittest.TestCase):
             base = Path(temp)
             evidence = base / "evidence"
             evidence.mkdir()
-            proof = {"provenance": {"tracer": "overlay-nfs", "contract": 2}, "inputs": []}
+            proof = {"provenance": {"tracer": "overlay-fuse", "contract": 2}, "inputs": []}
             control = {"read_recorded": True, "write_recorded": True, "input_change_reran": True,
                        "output_reflects_change": True}
             def observed(_binary, label, _argv, _root, _env, _store, _log, observer, _tier):
@@ -258,7 +258,7 @@ class FixtureTests(unittest.TestCase):
                 return 0, line, 0.1
             def proof_at(store, _key, latest=False):
                 mode = store.name
-                tracer = "overlay-nfs" if mode == "overlay" else "ptrace-seccomp"
+                tracer = "overlay-fuse" if mode == "overlay" else "ptrace-seccomp"
                 return {"view": "stable", "provenance": {"tracer": tracer, "contract": 2}}, store / "proof.json"
             with patch.object(linux, "execute", side_effect=execute), patch.object(linux, "proof_at", side_effect=proof_at):
                 result = {"observations": {}, "failures": []}
@@ -275,6 +275,21 @@ class FixtureTests(unittest.TestCase):
                 broken = {"observations": {}, "failures": []}
                 linux.tool_boundary(base / "stoop", base / "bad", broken, env)
                 self.assertIn("tool-boundary overlay", broken["failures"][0])
+    @unittest.skipUnless(shutil.which("git"), "git is unavailable")
+    def test_tracked_snapshot_distinguishes_index_changes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            (root / "tracked.txt").write_text("tracked")
+            (root / "untracked.txt").write_text("untracked")
+            subprocess.run(["git", "-C", str(root), "add", "tracked.txt"], check=True)
+            first = fixtures.tracked_snapshot(root)
+            self.assertEqual(first["files"], ["tracked.txt"])
+            (root / "untracked.txt").write_text("changed")
+            self.assertEqual(fixtures.tracked_snapshot(root), first)
+            subprocess.run(["git", "-C", str(root), "add", "untracked.txt"], check=True)
+            self.assertNotEqual(fixtures.tracked_snapshot(root), first)
+
     def test_restored_fixture_matches_then_detects_changed_bytes(self):
         source = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temp:
