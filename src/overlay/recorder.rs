@@ -222,6 +222,36 @@ impl Recorder {
         }
     }
 
+    fn proof_key(&self, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(&self.root).ok()?;
+        if self.is_ignored(path)
+            || relative
+                .components()
+                .any(|part| crate::pathutil::is_git_name(part.as_os_str()))
+        {
+            return None;
+        }
+        relative.to_str()?;
+        Some(crate::pathutil::to_key(&self.root, path))
+    }
+
+    pub(crate) fn directory_rename(&self, from: &Path, to: &Path) {
+        let from_key = self.proof_key(from);
+        let to_key = self.proof_key(to);
+        if from_key.is_none() && to_key.is_none() {
+            return;
+        }
+        let from_key = from_key.unwrap_or_else(|| crate::pathutil::to_key(&self.root, from));
+        let to_key = to_key.unwrap_or_else(|| crate::pathutil::to_key(&self.root, to));
+        self.unplannable(format!("it renamed the directory {from_key} to {to_key}"));
+    }
+
+    pub(crate) fn nonempty_directory_removal(&self, path: &Path) {
+        if let Some(key) = self.proof_key(path) {
+            self.unplannable(format!("it removed the non-empty directory {key}"));
+        }
+    }
+
     /// Detect a changed input before a write makes the ordinary post-run comparison ineligible.
     pub(crate) fn verify_before_change(&self, path: &Path, current: &Seen) {
         let mut trace = self.trace.lock().unwrap();

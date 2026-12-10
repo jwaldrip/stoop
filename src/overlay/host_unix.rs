@@ -1033,7 +1033,15 @@ impl Host for UnixHost {
                     )
                 })
             }
-            NewKind::Socket { mode } => socket_at(&alias.parent, &alias.name, *mode),
+            NewKind::Socket { mode } => {
+                socket_at(&alias.parent, &alias.name, *mode).map_err(|error| {
+                    if error.raw_os_error() == Some(libc::EADDRINUSE) {
+                        errno(libc::EEXIST)
+                    } else {
+                        error
+                    }
+                })
+            }
         };
         result?;
         if created {
@@ -1053,13 +1061,23 @@ impl Host for UnixHost {
         }
         let stat = stat_at(&alias.parent, &alias.name)?;
         let change = self.before_change(&alias, Some(&stat), Some(table.get(dir)?.identity), false);
-        syscall_result(unsafe {
+        if let Err(error) = syscall_result(unsafe {
             libc::unlinkat(
                 alias.parent.as_raw_fd(),
                 alias.name.as_ptr(),
                 if rmdir { libc::AT_REMOVEDIR } else { 0 },
             )
-        })?;
+        }) {
+            if rmdir
+                && matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+                )
+            {
+                self.recorder.nonempty_directory_removal(&alias.path);
+            }
+            return Err(error);
+        }
         self.commit_changes(vec![change]);
         let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
         if let Some(node) = table.by_inode.get(&identity).copied() {
@@ -1076,6 +1094,20 @@ impl Host for UnixHost {
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()> {
         let mut table = self.table.lock().unwrap();
         if table.get(from_dir)?.export != table.get(to_dir)?.export {
+            let aliases = table.directory(from_dir).and_then(|(parent, path)| {
+                let source = Self::alias(parent, path, from)?;
+                let (parent, path) = table.directory(to_dir)?;
+                Ok((source, Self::alias(parent, path, to)?))
+            });
+            if let Ok((source, target)) = aliases {
+                if !self.is_hidden(&source.path)
+                    && !self.is_hidden(&target.path)
+                    && stat_at(&source.parent, &source.name)
+                        .is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
+                {
+                    self.recorder.directory_rename(&source.path, &target.path);
+                }
+            }
             return Err(errno(libc::EXDEV));
         }
         let (source, source_path) = table.directory(from_dir)?;
@@ -1086,6 +1118,9 @@ impl Host for UnixHost {
             return Err(errno(libc::EACCES));
         }
         let source_stat = stat_at(&source.parent, &source.name)?;
+        if source_stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            self.recorder.directory_rename(&source.path, &target.path);
+        }
         let target_stat = match stat_at(&target.parent, &target.name) {
             Ok(stat) => Some(stat),
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,

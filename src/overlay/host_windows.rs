@@ -1517,12 +1517,15 @@ impl Host for WindowsHost {
         let id = file_id(&file)?;
         self.parent_change(&alias, false);
         let change = self.before_change(&alias, Some(&file), Some(parent), false);
-        if let Err(error) = set_info(&file, 21, &0x13u32.to_ne_bytes()) {
-            if matches!(error.raw_os_error(), Some(50 | 87)) {
-                set_info(&file, 4, &[1])?;
-            } else {
-                return Err(error);
+        let result = match set_info(&file, 21, &0x13u32.to_ne_bytes()) {
+            Err(error) if matches!(error.raw_os_error(), Some(50 | 87)) => set_info(&file, 4, &[1]),
+            result => result,
+        };
+        if let Err(error) = result {
+            if rmdir && error.raw_os_error() == Some(145) {
+                self.recorder.nonempty_directory_removal(&alias.path);
             }
+            return Err(error);
         }
         self.commit_change(change);
         drop(file);
@@ -1543,12 +1546,26 @@ impl Host for WindowsHost {
         let (source, export, source_parent) = self.alias(from_dir, from)?;
         let (target, target_export, target_parent) = self.alias(to_dir, to)?;
         if export != target_export {
+            if let Ok(file) =
+                open_relative(&source.parent, &source.name, NAMESPACE_SOURCE_ACCESS, 1, 0)
+            {
+                if file
+                    .metadata()
+                    .is_ok_and(|meta| metadata_kind(&meta) == Kind::Dir)
+                {
+                    self.recorder.directory_rename(&source.path, &target.path);
+                }
+            }
             return Err(io::Error::from_raw_os_error(17));
         }
         if source.path == target.path {
             return Ok(());
         }
         let file = open_relative(&source.parent, &source.name, NAMESPACE_SOURCE_ACCESS, 1, 0)?;
+        let source_metadata = file.metadata()?;
+        if metadata_kind(&source_metadata) == Kind::Dir {
+            self.recorder.directory_rename(&source.path, &target.path);
+        }
         let previous = match open_relative(&target.parent, &target.name, 0x0010_0081, 1, 0) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -1582,7 +1599,7 @@ impl Host for WindowsHost {
         let source_change = self.before_change(&source, Some(&file), Some(source_parent), false);
         let target_change =
             self.before_change(&target, previous.as_ref(), Some(target_parent), false);
-        if file.metadata()?.is_dir() {
+        if source_metadata.is_dir() {
             self.rename_directory(&source, &target, &file, &target_directory)?;
         } else {
             rename_native(
