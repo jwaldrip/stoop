@@ -74,6 +74,13 @@ pub fn preserve_observer(command: &mut Command) {
     }
 }
 
+#[cfg(unix)]
+#[path = "../../src/overlay_test_support.rs"]
+mod overlay_test_support;
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use overlay_test_support::fail_overlay_start;
+
 pub trait ClearStoopEnv {
     fn clear_stoop_env(&mut self) -> &mut Self;
 }

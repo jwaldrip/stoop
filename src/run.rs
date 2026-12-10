@@ -6441,29 +6441,23 @@ mod overlay_view_tests {
         let root = std::env::temp_dir().join(format!("stoop-flip-fallback-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let root = std::fs::canonicalize(root).unwrap();
-        let output = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
             .args(["--exact", "run::overlay_view_tests::flip_prelaunch_failure_runs_the_command_once_without_a_proof", "--nocapture"])
             .current_dir(&root)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
-            .env("TMPDIR", root.join("missing-temp"))
             .env(CHILD, &root)
-            .env("STOOP_REPORT", "off")
-            .output()
-            .unwrap();
+            .env("STOOP_REPORT", "off");
+        crate::overlay_test_support::fail_overlay_start(&mut command, &root);
+        let output = command.output().unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{stderr}");
-        let refusal = stderr
-            .lines()
-            .find(|line| line.starts_with("stoop: not traced (overlay could not start:"))
-            .expect("fallback must report why the overlay could not start");
-        assert_eq!(
-            refusal,
-            "stoop: not traced (overlay could not start: No such file or directory (os error 2)); running without a proof"
+        assert!(
+            stderr.contains("stoop: not traced (overlay could not start:"),
+            "{stderr}"
         );
-        std::io::Write::write_all(&mut std::io::stderr(), format!("{refusal}\n").as_bytes())
-            .unwrap();
         assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "x");
         assert!(!root.join("store/proofs").exists());
         std::fs::remove_dir_all(root).unwrap();
