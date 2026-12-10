@@ -60,6 +60,11 @@ impl LateWrites {
         self.latest.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_latest_for_test(&self, when: u64) {
+        self.latest.store(when, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn counts_after(&self, ended: u64) -> (usize, usize) {
         let samples = self.samples.lock().unwrap_or_else(|e| e.into_inner());
         samples

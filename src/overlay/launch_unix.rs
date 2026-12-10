@@ -94,21 +94,30 @@ impl MacLauncher {
         let ignore_late = std::env::var_os("STOOP_TEST_IGNORE_LATE_WRITES").is_some();
         #[cfg(not(feature = "fault-injection"))]
         let ignore_late = false;
-        if retried && !ignore_late && (ended == 0 || late.latest() > ended) {
-            let (status, teardown_failed) = match result {
-                Ok(status) => (Some(status), false),
-                Err(error) => (error.status, error.teardown_failed),
-            };
+        let Ok(status) = result else {
+            return result;
+        };
+        if ended == 0 {
             return Err(LaunchError {
                 source: io::Error::other(format!(
-                    "{NOT_RECORDED}a request to change the checkout arrived after the command ended while another process still held it open"
+                    "{NOT_RECORDED}overlay watchdog omitted command end timestamp"
                 )),
                 child_started: true,
-                teardown_failed,
-                status,
+                teardown_failed: false,
+                status: Some(status),
             });
         }
-        result
+        if !ignore_late && late.latest() > ended {
+            return Err(LaunchError {
+                source: io::Error::other(format!(
+                    "{NOT_RECORDED}a request to change the checkout finished after the command ended"
+                )),
+                child_started: true,
+                teardown_failed: false,
+                status: Some(status),
+            });
+        }
+        Ok(status)
     }
 }
 
@@ -783,6 +792,10 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                             command_status = Some(status);
                             let ended = super::nfs::monotonic_nanos().unwrap_or(0);
                             let _ = writeln!(control, "status {} {ended}", status.into_raw());
+                            #[cfg(feature = "fault-injection")]
+                            if let Some(path) = std::env::var_os("STOOP_TEST_OVERLAY_ENDED_PATH") {
+                                let _ = std::fs::write(path, format!("{ended}\n"));
+                            }
                             // The unmount would leave a process the command started working in the
                             // backing tree, so the proof is refused while one of them still runs.
                             match &live_descendants(child.id() as i32) {
@@ -838,8 +851,11 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             match try_unmount_clean(root, &socket, &control, MOUNT_CHECK_LIMIT) {
                 Ok(()) => continue,
                 Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
-                    // The bound limits attempt starts; a hung final attempt can add one
-                    // MOUNT_CHECK_LIMIT watchdog interval.
+                    // Measured natural mds clears across 49 events: 100 to 869 ms (27 prior
+                    // events: 189 to 869 ms; 22 later events: 100 to 314 ms). The 2,000 ms
+                    // start bound is 2.30x the 869 ms maximum. It limits attempt starts only;
+                    // a started attempt runs under MOUNT_CHECK_LIMIT, so worst-case wait on a
+                    // silent server is 2 s plus MOUNT_CHECK_LIMIT.
                     let started = Instant::now();
                     let limit = Duration::from_secs(2);
                     if failure.is_none() {
@@ -1803,5 +1819,123 @@ mod tests {
         assert_eq!(found[0].name, "sleep");
         assert_eq!(found[0].folder, folder);
         assert!(excluded.unwrap().is_empty());
+    }
+
+    #[test]
+    fn settle_refuses_late_write_without_retry() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for retried in [false, true] {
+            let launcher = MacLauncher::default();
+            launcher.ended.store(100, Ordering::SeqCst);
+            launcher.retried.store(retried, Ordering::SeqCst);
+            let late = crate::overlay::nfs::LateWrites::default();
+            late.set_latest_for_test(101);
+            let err = launcher
+                .settle(Ok(ExitStatus::from_raw(7 << 8)), &late)
+                .unwrap_err();
+            assert!(err.child_started);
+            assert!(!err.teardown_failed);
+            assert_eq!(err.status, Some(ExitStatus::from_raw(7 << 8)));
+            assert_eq!(
+                err.source.to_string(),
+                format!(
+                    "{NOT_RECORDED}a request to change the checkout finished after the command ended"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn settle_allows_mutations_at_or_before_command_end() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for retried in [false, true] {
+            for when in [0, 99, 100] {
+                let launcher = MacLauncher::default();
+                launcher.ended.store(100, Ordering::SeqCst);
+                launcher.retried.store(retried, Ordering::SeqCst);
+                let late = crate::overlay::nfs::LateWrites::default();
+                late.set_latest_for_test(when);
+                let status = launcher
+                    .settle(Ok(ExitStatus::from_raw(5 << 8)), &late)
+                    .unwrap();
+                assert_eq!(status, ExitStatus::from_raw(5 << 8));
+            }
+        }
+    }
+
+    #[test]
+    fn settle_refuses_missing_end_timestamp_separately() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for (retried, when) in [(false, 0), (false, 50), (true, 0), (true, 50)] {
+            let launcher = MacLauncher::default();
+            launcher.retried.store(retried, Ordering::SeqCst);
+            let late = crate::overlay::nfs::LateWrites::default();
+            late.set_latest_for_test(when);
+            let err = launcher
+                .settle(Ok(ExitStatus::from_raw(3 << 8)), &late)
+                .unwrap_err();
+            assert!(err.child_started);
+            assert!(!err.teardown_failed);
+            assert_eq!(err.status, Some(ExitStatus::from_raw(3 << 8)));
+            assert_eq!(
+                err.source.to_string(),
+                format!("{NOT_RECORDED}overlay watchdog omitted command end timestamp")
+            );
+        }
+    }
+
+    #[test]
+    fn settle_preserves_existing_launch_or_teardown_error() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let teardown_err = LaunchError {
+            source: io::Error::other("teardown failed"),
+            child_started: true,
+            teardown_failed: true,
+            status: Some(ExitStatus::from_raw(9 << 8)),
+        };
+        let launcher = MacLauncher::default();
+        launcher.retried.store(true, Ordering::SeqCst);
+        let late = crate::overlay::nfs::LateWrites::default();
+        late.set_latest_for_test(500);
+        let err = launcher.settle(Err(teardown_err), &late).unwrap_err();
+        assert!(err.child_started);
+        assert!(err.teardown_failed);
+        assert_eq!(err.status, Some(ExitStatus::from_raw(9 << 8)));
+        assert_eq!(err.source.to_string(), "teardown failed");
+
+        let start_err = LaunchError {
+            source: io::Error::other("owner exited before command"),
+            child_started: false,
+            teardown_failed: false,
+            status: None,
+        };
+        let err = MacLauncher::default()
+            .settle(Err(start_err), &late)
+            .unwrap_err();
+        assert!(!err.child_started);
+        assert!(!err.teardown_failed);
+        assert_eq!(err.status, None);
+        assert_eq!(err.source.to_string(), "owner exited before command");
+
+        let busy_err = LaunchError {
+            source: io::Error::other(format!(
+                "{NOT_RECORDED}{}",
+                crate::overlay::launch::CHECKOUT_BUSY
+            )),
+            child_started: true,
+            teardown_failed: false,
+            status: Some(ExitStatus::from_raw(0)),
+        };
+        launcher.ended.store(100, Ordering::SeqCst);
+        let err = launcher.settle(Err(busy_err), &late).unwrap_err();
+        assert_eq!(err.status, Some(ExitStatus::from_raw(0)));
+        assert_eq!(
+            err.source.to_string(),
+            format!("{NOT_RECORDED}{}", crate::overlay::launch::CHECKOUT_BUSY)
+        );
     }
 }
