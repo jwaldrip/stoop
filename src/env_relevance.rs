@@ -533,33 +533,6 @@ fn direct_reason(
     }
 }
 
-/// The words of a command line, each with whether it may name a dump program. A word is not one
-/// when a command only tests or lists paths and so never runs it, as with `[ -e ./tools/printenv ]`,
-/// `stat` or `ls`. Every other word may be one, so a form this matcher does not recognise still
-/// counts.
-fn dump_candidates(mention: &str) -> Vec<(&str, bool)> {
-    const LOOKUPS: &[&str] = &[
-        "[", "basename", "dirname", "file", "ls", "readlink", "stat", "test",
-    ];
-    const PREFIXES: &[&str] = &["!", "do", "elif", "else", "if", "then", "until", "while"];
-    let mut words = Vec::new();
-    for segment in
-        mention.split(|c: char| matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '`' | '\n'))
-    {
-        // Whether the segment's command only looks at its operands, known once its name is read.
-        let mut lookup: Option<bool> = None;
-        for word in segment.split_whitespace() {
-            if lookup.is_none() && !PREFIXES.contains(&word) {
-                lookup = Some(LOOKUPS.contains(&word));
-                words.push((word, true));
-            } else {
-                words.push((word, !lookup.unwrap_or(false)));
-            }
-        }
-    }
-    words
-}
-
 pub(crate) fn record(
     root: &Path,
     inputs: &[Input],
@@ -568,17 +541,17 @@ pub(crate) fn record(
     forced: &[String],
     observed: &BTreeMap<String, &'static str>,
 ) -> EnvRelevance {
-    // Environment dumps expose every name, including names absent from input files. A name that a
-    // test, a stat or a listing only looks at (`[ -e ./tools/printenv ]`) is never run, so it is not
-    // a dump. Any other mention counts, as before.
-    let tokens = dump_candidates(mention);
-    let words: Vec<&str> = tokens.iter().map(|(word, _)| *word).collect();
+    // Environment dumps expose every name, including names absent from input files.
+    let words: Vec<_> = mention
+        .split(|c: char| {
+            c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '`')
+        })
+        .filter(|word| !word.is_empty())
+        .collect();
     let dumps_environment = words.iter().enumerate().any(|(i, word)| {
         let program = word.rsplit('/').next();
-        let counts = tokens[i].1;
-        (counts && program == Some("printenv"))
-            || (counts
-                && program == Some("env")
+        program == Some("printenv")
+            || (program == Some("env")
                 && !{
                     let mut index = i + 1;
                     while words.get(index).is_some_and(|arg| {
@@ -1567,22 +1540,15 @@ mod tests {
     }
 
     #[test]
-    fn a_name_only_looked_at_is_not_a_dump_and_a_run_one_is() {
+    fn a_spelled_dump_counts_even_when_only_looked_at() {
         let candidates = names(&["OTHER"]);
-        let looked_at =
-            "if [ -e ./tools/printenv ]; then echo present > result; else echo absent > result; fi";
-        assert!(!record(Path::new("."), &[], &candidates, looked_at, &[]).full_environment);
-        assert!(!record(Path::new("."), &[], &candidates, "stat printenv", &[]).full_environment);
-        for command in [
-            "printenv",
-            "/usr/bin/env",
-            "if true; then printenv; fi",
-            "env printenv",
-            "[ -e x ] && printenv",
-        ] {
+        for command in ["[ -e ./tools/printenv ]", "stat printenv"] {
             let proof = record(Path::new("."), &[], &candidates, command, &[]);
             assert!(proof.full_environment, "{command}");
         }
+        // A name built from parts is not spelled in the command text, so it is not a mention.
+        let built = r#"p=./tools/print; [ -e "${p}env" ]"#;
+        assert!(!record(Path::new("."), &[], &candidates, built, &[]).full_environment);
     }
 
     #[test]
