@@ -27,13 +27,18 @@ case "$TIER" in
     ;;
 esac
 if command -v timeout >/dev/null 2>&1; then
-  TIMEOUT=timeout
+  TIMEOUT="$(command -v timeout)"
 elif command -v gtimeout >/dev/null 2>&1; then
-  TIMEOUT=gtimeout
+  TIMEOUT="$(command -v gtimeout)"
 else
   echo "FAIL harness no timeout command; install coreutils" >&2
   exit 2
 fi
+# The probe and the commands it runs resolve names through PATH. A host-wide mount
+# left on a PATH directory (a tool root) would break those lookups, so the whole run
+# uses system directories only. The observed view then holds the checkout alone.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
 
 T="$(mktemp -d "${RUNNER_TEMP:-/tmp}/overlay-review-launch.XXXXXX")"
 TIERS="$TIER"
@@ -54,10 +59,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# A host-wide FUSE mount outlives a killed run until its guard tears it down. The
-# mount may sit on a PATH directory (a tool root), and a stale mount there stops every
-# later command from starting, so wait for the mounts to go before the next case.
-# Mounts still present after the limit are unmounted, so the next case starts clean.
+# A host-wide FUSE mount outlives a killed run until its guard tears it down. Wait for
+# the mounts to go before the next case. Mounts still present after the limit are
+# unmounted, so the next case starts clean.
 settle() {
   local limit="${1:-60}" waited=0 mounts mount
   [ -r /proc/self/mountinfo ] || return 0
@@ -410,7 +414,9 @@ guard_death() {
     h3="$(cat "$heartbeat" 2>/dev/null)"
     sleep 2
     h4="$(cat "$heartbeat" 2>/dev/null)"
-    if [ "$h3" != "$h4" ]; then
+    if [ -z "$h3" ] || [ -z "$h4" ]; then
+      fail "harness: the heartbeat could not be read after the guard was killed"
+    elif [ "$h3" != "$h4" ]; then
       fail "the command kept writing after its guard was killed (heartbeat $h3 then $h4)"
     fi
   fi
