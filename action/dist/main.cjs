@@ -69103,6 +69103,15 @@ function cacheBackend() {
   };
 }
 
+// src/lib/child-env.js
+var OIDC_REQUEST = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
+var RUNTIME = ["ACTIONS_RUNTIME_TOKEN"];
+function childEnv(env, { oidc = false, platform: platform2 = process.platform } = {}) {
+  const withheld = new Set(oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]);
+  const name = platform2 === "win32" ? (key) => key.toUpperCase() : (key) => key;
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
+}
+
 // src/lib/exit.js
 function drain(stream) {
   return new Promise((resolve3) => {
@@ -69363,7 +69372,7 @@ async function shimResult(actionDir, binDir, windows, fields) {
   return { shim: true, file, ...fields };
 }
 async function installSupplied(binary, env, binDir, windows, target) {
-  const { stdout } = await runBinary(binary, ["--version"], { env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+  const { stdout } = await runBinary(binary, ["--version"], { env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
   const match3 = /^stoop\s+(\S+)\s*$/.exec(stdout);
   if (!match3) throw new Error("the binary did not report a stoop version");
   const version3 = match3[1].replace(/[^A-Za-z0-9._-]/g, "_");
@@ -69390,11 +69399,11 @@ async function installRelease({ env, binDir, release, assetTarget, target, testB
   try {
     const archivePath = import_node_path.default.join(work, "release.tar.gz");
     await (0, import_promises2.writeFile)(archivePath, archive, { mode: 384 });
-    await execFile("tar", ["-xzf", archivePath, "-C", work, "stoop"], { timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+    await execFile("tar", ["-xzf", archivePath, "-C", work, "stoop"], { env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     const extracted = import_node_path.default.join(work, "stoop");
     if (!(await (0, import_promises2.lstat)(extracted)).isFile()) throw new Error("release stoop is not a regular file");
     await (0, import_promises2.chmod)(extracted, 365);
-    const { stdout } = await runBinary(extracted, ["--version"], { timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
+    const { stdout } = await runBinary(extracted, ["--version"], { env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true });
     if (stdout.trim() !== `stoop ${release.version}`) throw new Error("release version mismatch");
     const file = import_node_path.default.join(binDir, "stoop");
     await clearLaunchers(binDir);
@@ -69885,7 +69894,7 @@ async function verified(file, env, staged, scope, signal) {
     const output = await runBinary(
       file,
       ["store", "verify", "--store", staged, "--scope", scope],
-      { env, signal, timeout: COMMAND_TIMEOUT_MS2, windowsHide: true }
+      { env: childEnv(env), signal, timeout: COMMAND_TIMEOUT_MS2, windowsHide: true }
     );
     signal.throwIfAborted();
     echo(output);

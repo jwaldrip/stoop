@@ -1,6 +1,7 @@
 name: Shim python
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths: &shim_python_paths
       - 'shims/python/**'
       - 'src/shim/**'
@@ -58,6 +59,7 @@ jobs:
           if-no-files-found: warn
 
   coverage-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     name: CPython unprivileged diagnostic
     runs-on: macos-latest
     env:
@@ -94,6 +96,7 @@ jobs:
         # stoop: unwrapped -- these tests start stoop's tracer, which cannot run under another tracer
         run: cargo test --features fault-injection --test shim_python -- --nocapture
   macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: macos-latest
     env:
       STOOP_REQUIRE_SHIM_PYTHON: '1'
@@ -135,7 +138,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+        runner: >-
+          ${{ fromJSON(
+              github.event_name == 'pull_request' && github.event.pull_request.draft &&
+              '["ubuntu-latest","ubuntu-24.04-arm"]' ||
+              '["ubuntu-latest","ubuntu-24.04-arm","macos-latest"]'
+            ) }}
     runs-on: ${{ matrix.runner }}
     env:
       STOOP_REQUIRE_SHIM_PYTHON: '1'

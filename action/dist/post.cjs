@@ -69143,6 +69143,15 @@ function echo(output) {
 `);
 }
 
+// src/lib/child-env.js
+var OIDC_REQUEST = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
+var RUNTIME = ["ACTIONS_RUNTIME_TOKEN"];
+function childEnv(env, { oidc = false, platform: platform2 = process.platform } = {}) {
+  const withheld = new Set(oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]);
+  const name = platform2 === "win32" ? (key) => key.toUpperCase() : (key) => key;
+  return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
+}
+
 // src/lib/install.js
 var import_node_child_process = require("node:child_process");
 var import_node_util5 = require("node:util");
@@ -69292,9 +69301,9 @@ async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
     clearTimeout(timer);
   }
 }
-async function run(file, args, env) {
+async function run(file, args, env, { oidc = false } = {}) {
   try {
-    const result = await runBinary(file, args, { env, timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+    const result = await runBinary(file, args, { env: childEnv(env, { oidc }), timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
     echo(result);
     return result.stdout;
   } catch (error2) {
@@ -69351,7 +69360,7 @@ async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
   if (!oversized) {
     await (0, import_promises3.rm)(import_node_path2.default.join(state3.store, "attest-v1.json"), { force: true });
     if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
-      await attempt(coreApi, "attest", () => run(state3.file, ["store", "attest", "--scope", state3.scope], env));
+      await attempt(coreApi, "attest", () => run(state3.file, ["store", "attest", "--scope", state3.scope], env, { oidc: true }));
     }
     await resetIfOversized();
   }
