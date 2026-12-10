@@ -1,0 +1,132 @@
+[
+  {
+    "kind": "failed-portable",
+    "source_run": 48583680284,
+    "source_artifact": "matrix-portable-macos-latest-1/results.json",
+    "runner": "macos-latest",
+    "measurements": {
+      "make": {
+        "nfs": {
+          "execution_count": 2,
+          "outcomes": {
+            "record": "success",
+            "skip": "success"
+          },
+          "paired_same_step": true,
+          "paired_seconds": {
+            "record": 0.46731004200000825,
+            "skip": 0.13840020899999672
+          },
+          "record": null,
+          "records": [],
+          "requested_observer": "overlay",
+          "requested_tier": "nfs",
+          "skip": null,
+          "step_names": {
+            "record": "overlay make record",
+            "skip": "overlay make skip"
+          }
+        }
+      }
+    },
+    "failures": [
+      "make nfs: same-step record/replay did not both succeed and skip",
+      "make nfs: outcomes success/success, executions 2; expected 1",
+      "make nfs: no unique proof"
+    ],
+    "checks": {},
+    "observations": {}
+  },
+  {
+    "kind": "startup-proof",
+    "source_run": 48583680284,
+    "source_artifact": "matrix-startup-macos-latest/proofs/overlay/01/startup.json",
+    "runner": "macos-latest",
+    "measurements": {
+      "startup": {
+        "nfs": {
+          "requested_observer": "overlay",
+          "requested_tier": "nfs",
+          "records": [
+            {
+              "tracer": "overlay-nfs",
+              "tier": "nfs",
+              "contract": 2,
+              "input_count": 6,
+              "duration_ms": 228,
+              "arch": "aarch64"
+            }
+          ]
+        }
+      }
+    },
+    "failures": [],
+    "checks": {},
+    "observations": {}
+  },
+  {
+    "kind": "failed-portable",
+    "source_run": 48583680284,
+    "source_artifact": "matrix-portable-macos-15-intel-1/results.json",
+    "runner": "macos-15-intel",
+    "measurements": {
+      "make": {
+        "nfs": {
+          "execution_count": 2,
+          "outcomes": {
+            "record": "success",
+            "skip": "success"
+          },
+          "paired_same_step": true,
+          "paired_seconds": {
+            "record": 0.741457058999913,
+            "skip": 0.2833502800001497
+          },
+          "record": null,
+          "records": [],
+          "requested_observer": "overlay",
+          "requested_tier": "nfs",
+          "skip": null,
+          "step_names": {
+            "record": "overlay make record",
+            "skip": "overlay make skip"
+          }
+        }
+      }
+    },
+    "failures": [
+      "make nfs: same-step record/replay did not both succeed and skip",
+      "make nfs: outcomes success/success, executions 2; expected 1",
+      "make nfs: no unique proof"
+    ],
+    "checks": {},
+    "observations": {}
+  },
+  {
+    "kind": "startup-proof",
+    "source_run": 48583680284,
+    "source_artifact": "matrix-startup-macos-15-intel/proofs/overlay/01/startup.json",
+    "runner": "macos-15-intel",
+    "measurements": {
+      "startup": {
+        "nfs": {
+          "requested_observer": "overlay",
+          "requested_tier": "nfs",
+          "records": [
+            {
+              "tracer": "overlay-nfs",
+              "tier": "nfs",
+              "contract": 2,
+              "input_count": 6,
+              "duration_ms": 169,
+              "arch": "x86_64"
+            }
+          ]
+        }
+      }
+    },
+    "failures": [],
+    "checks": {},
+    "observations": {}
+  }
+]
