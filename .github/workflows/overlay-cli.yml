@@ -32,16 +32,31 @@ jobs:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        tier: [fuse-sudo, nfs-sudo, fuse-host]
     runs-on: ${{ matrix.runner }}
+    env:
+      STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install NFS client utilities
-        run: sudo apt-get update && sudo apt-get install -y nfs-common make
+      - name: Install overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
       - name: Build stoop
         id: build
-        run: cargo build --bin stoop
-      - name: Run the CLI proof through sudo helper
-        run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop"
+        run: cargo build --locked --bin stoop
+      - name: Prove an unavailable tier fails
+        if: matrix.runner == 'ubuntu-24.04' && matrix.tier == 'fuse-sudo'
+        run: |
+          log="$RUNNER_TEMP/unavailable-tier.log"
+          if bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" unavailable-control >"$log" 2>&1; then
+            cat "$log"
+            echo "FAIL unavailable tier was accepted"
+            exit 1
+          fi
+          cat "$log"
+          grep -qF 'FAIL requested tier unavailable-control did not start' "$log"
+          echo "PASS unavailable tier was rejected"
+      - name: Run the CLI proof on the selected tier
+        run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
       - name: Run overlay parity proof
         run: bash scripts/overlay-parity-proof.sh "$PWD/target/debug/stoop"
       - name: Run overlay regression tests
