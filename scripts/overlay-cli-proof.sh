@@ -52,9 +52,13 @@ run() { # run <label> <expected> -- stoop args...
 run_command() { # run_command <label> <expected> <root> <store> <key> <command>...
   local label="$1" expect="$2" root="$3" store="$4" key="$5"; shift 5
   local out="$T/$label.out"
-  (cd "$root" && env -i PATH="$PATH" HOME="$T/home" XDG_CONFIG_HOME="$T/config" \
-    GITHUB_OUTPUT="$GITHUB_OUTPUT" STOOP_STORE="$store" STOOP_DEBUG=1 \
-    STOOP_OVERLAY_TIERS="$STOOP_OVERLAY_TIERS" \
+  local -a environment=("PATH=$PATH" "HOME=$T/home" "XDG_CONFIG_HOME=$T/config"
+    "GITHUB_OUTPUT=$GITHUB_OUTPUT" "STOOP_STORE=$store" "STOOP_DEBUG=1"
+    "STOOP_OVERLAY_TIERS=$STOOP_OVERLAY_TIERS")
+  if [ "${RUNNER_TOOL_CACHE+x}" ]; then
+    environment+=("RUNNER_TOOL_CACHE=$RUNNER_TOOL_CACHE")
+  fi
+  (cd "$root" && env -i "${environment[@]}" \
     "$BIN" run --root "$root" --observer overlay --key "$key" -- "$@") > "$out" 2>&1
   local rc=$?
   echo "--- $label exit=$rc"
@@ -108,6 +112,32 @@ else
   cat "$GITHUB_OUTPUT"
   fail=1
 fi
+
+# Tool directories are outside the observed checkout even when on PATH.
+tool_a="$T/tool-a"
+tool_b="$T/tool-b"
+mkdir -p "$tool_a/bin" "$tool_b/bin"
+printf 'tool input one\n' > "$tool_a/bin/tool-input"
+tool_path="$tool_a/bin:$tool_b/bin:$PATH"
+PATH="$tool_path" RUNNER_TOOL_CACHE="$tool_a" \
+  run_command tool-root-record "stoop: recorded " "$I" "$T/tool-store" tool-root \
+  /bin/sh -c 'cat in "$1" >/dev/null' sh "$tool_a/bin/tool-input"
+printf 'tool input changed\n' > "$tool_a/bin/tool-input"
+PATH="$tool_path" RUNNER_TOOL_CACHE="$tool_a" \
+  run_command tool-file-still-skips "stoop: skip tool-root:" "$I" "$T/tool-store" tool-root \
+  /bin/sh -c 'cat in "$1" >/dev/null' sh "$tool_a/bin/tool-input"
+PATH="$tool_path" RUNNER_TOOL_CACHE="$tool_b" \
+  run_command tool-root-still-skips "stoop: skip tool-root:" "$I" "$T/tool-store" tool-root \
+  /bin/sh -c 'cat in "$1" >/dev/null' sh "$tool_a/bin/tool-input"
+for label in tool-file-still-skips tool-root-still-skips; do
+  if grep -qF "view changed" "$T/$label.out"; then
+    echo "FAIL $label reported a changed view"
+    cat "$T/$label.out"
+    fail=1
+  else
+    echo "PASS $label did not change the view"
+  fi
+done
 
 # An unrelated external write must remain cacheable.
 control='printf x >> "$1"; printf "control-executed\n"'
