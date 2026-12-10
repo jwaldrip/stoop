@@ -205,10 +205,12 @@ jobs:
       - name: A fixture run under real DTrace (known results, nothing recorded)
         env:
           STOOP_REQUIRE_DTRACE: "1"
+          STOOP_OBSERVER: dtrace
         run: cargo test --test macos_diagnostic -- --nocapture --test-threads=1
       - name: Recording through DTrace, with negative controls
         env:
           STOOP_REQUIRE_DTRACE: "1"
+          STOOP_OBSERVER: dtrace
         run: cargo test --test macos_record -- --nocapture --test-threads=1
 
   windows:

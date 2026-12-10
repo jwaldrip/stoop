@@ -155,9 +155,7 @@ fn assert_cold(provenance: Option<serde_json::Value>, linux_reason: &str) {
 
 #[test]
 fn a_different_os_cannot_use_the_proof() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let mut p = current();
     p["os"] = if std::env::consts::OS == "linux" {
         "macos"
@@ -170,9 +168,7 @@ fn a_different_os_cannot_use_the_proof() {
 
 #[test]
 fn a_different_architecture_cannot_use_the_proof() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let mut p = current();
     p["arch"] = if std::env::consts::ARCH == "x86_64" {
         "aarch64"
@@ -185,9 +181,7 @@ fn a_different_architecture_cannot_use_the_proof() {
 
 #[test]
 fn a_different_tracer_or_version_cannot_use_the_proof() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let mut p = current();
     p["tracer"] = "another-tracer".into();
     assert_cold(Some(p), "provenance changed");
@@ -198,9 +192,7 @@ fn a_different_tracer_or_version_cannot_use_the_proof() {
 
 #[test]
 fn version_14_unix_peer_proofs_are_cold() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let mut p = current();
     p["version"] = 14.into();
     assert_cold(Some(p), "provenance changed");
@@ -208,17 +200,13 @@ fn version_14_unix_peer_proofs_are_cold() {
 
 #[test]
 fn legacy_proofs_without_provenance_are_cold() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     assert_cold(None, "no proof yet");
 }
 
 #[test]
 fn version_eight_store_is_cold_to_a_version_nine_reader() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     let file = w.proof("spike", Some(current()));
     let current_list = w.stoop(&["ls"]);
@@ -247,9 +235,7 @@ fn version_eight_store_is_cold_to_a_version_nine_reader() {
 )))]
 #[test]
 fn no_tracer_runs_once_even_with_a_matching_proof() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     let proof = w.proof("spike", Some(current()));
     let before = fs::read(&proof).unwrap();
@@ -274,9 +260,7 @@ fn no_tracer_runs_once_even_with_a_matching_proof() {
 )))]
 #[test]
 fn no_tracer_explains_that_it_would_run() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     w.proof("spike", Some(current()));
     let result = explanation(&w);
@@ -295,9 +279,7 @@ fn no_tracer_explains_that_it_would_run() {
 ))]
 #[test]
 fn matching_platform_still_uses_a_proof() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     w.proof("spike", Some(current()));
     let out = explanation(&w);
@@ -308,9 +290,7 @@ fn matching_platform_still_uses_a_proof() {
 
 #[test]
 fn legacy_proof_without_network_option_is_cold() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
+    let _tracer = support::pin_tracer_for_unavailable_case();
     let w = Workspace::new();
     let path = w.proof("spike", Some(current()));
     if cfg!(all(

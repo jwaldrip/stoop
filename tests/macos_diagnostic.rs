@@ -3,6 +3,8 @@
 //! `STOOP_REQUIRE_DTRACE` is set, which makes a missing tracer a failure.
 #![cfg(target_os = "macos")]
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -67,7 +69,17 @@ impl Work {
     fn stoop(&self, script: &str, mode: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_stoop"))
             .args([
-                "run", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", script,
+                "run",
+                "--observer",
+                "dtrace",
+                "--root",
+                ".",
+                "--key",
+                "t",
+                "--",
+                "/bin/sh",
+                "-c",
+                script,
             ])
             .current_dir(&self.dir)
             .env("STOOP_STORE", self.dir.join("store"))
@@ -110,6 +122,9 @@ fn listed(stderr: &str, verb: &str) -> Vec<String> {
 
 #[test]
 fn a_fixture_with_a_tree_and_failed_lookups_is_observed_in_full_and_never_recorded() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let name = "a_fixture_with_a_tree_and_failed_lookups_is_observed_in_full_and_never_recorded";
     if skip(name) {
         return;
@@ -215,6 +230,9 @@ fn a_fixture_with_a_tree_and_failed_lookups_is_observed_in_full_and_never_record
 
 #[test]
 fn a_tracer_killed_mid_run_returns_the_status_and_says_the_report_is_unsound() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let name = "a_tracer_killed_mid_run_returns_the_status_and_says_the_report_is_unsound";
     if skip(name) {
         return;
@@ -252,6 +270,9 @@ fn a_tracer_killed_mid_run_returns_the_status_and_says_the_report_is_unsound() {
 
 #[test]
 fn check_role_runs_the_diagnostic_without_recording_or_changing_the_decision() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if skip("check_role_runs_the_diagnostic_without_recording_or_changing_the_decision") {
         return;
     }
@@ -260,7 +281,17 @@ fn check_role_runs_the_diagnostic_without_recording_or_changing_the_decision() {
         let script = format!("cat in.txt >/dev/null; printf ran; exit {status}");
         let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
             .args([
-                "run", "--root", ".", "--key", "t", "--", "/bin/sh", "-c", &script,
+                "run",
+                "--observer",
+                "dtrace",
+                "--root",
+                ".",
+                "--key",
+                "t",
+                "--",
+                "/bin/sh",
+                "-c",
+                &script,
             ])
             .current_dir(&w.dir)
             .env("STOOP_STORE", w.dir.join("store"))
@@ -294,6 +325,9 @@ fn check_role_runs_the_diagnostic_without_recording_or_changing_the_decision() {
 
 #[test]
 fn an_opt_in_without_passwordless_sudo_says_unknown_and_runs_the_command_once() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     if tracer_usable() {
         eprintln!("skipped: `sudo -n dtrace` works here, so the no-sudo path cannot run");
         return;
@@ -312,6 +346,9 @@ fn an_opt_in_without_passwordless_sudo_says_unknown_and_runs_the_command_once() 
 
 #[test]
 fn without_the_switch_the_command_runs_untraced_as_before() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let w = Work::new("off");
     let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
         .args([
@@ -330,6 +367,9 @@ fn without_the_switch_the_command_runs_untraced_as_before() {
 
 #[test]
 fn a_switch_value_that_is_not_utf8_is_not_an_opt_in() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     use std::os::unix::ffi::OsStrExt;
     let w = Work::new("nonutf8");
     let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
@@ -371,6 +411,9 @@ int main(int argc, char **argv) {
 
 #[test]
 fn a_child_started_by_posix_spawn_in_another_directory_is_placed_by_its_file_action() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let name = "a_child_started_by_posix_spawn_in_another_directory_is_placed_by_its_file_action";
     if skip(name) {
         return;
@@ -410,6 +453,9 @@ fn a_child_started_by_posix_spawn_in_another_directory_is_placed_by_its_file_act
 
 #[test]
 fn a_newline_in_a_file_name_makes_the_run_unsound_and_lists_no_half_of_it() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let name = "a_newline_in_a_file_name_makes_the_run_unsound_and_lists_no_half_of_it";
     if skip(name) {
         return;

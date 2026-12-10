@@ -165,7 +165,12 @@ pub fn pin_tracer() -> Option<TracerPin> {
         );
         return None;
     }
-    Some(TracerPin(TRACER_PINNED.with(|pinned| pinned.replace(true))))
+    Some(pin_tracer_for_unavailable_case())
+}
+
+/// These tests exercise an unsupported observer on macOS as well as ptrace on Linux.
+pub fn pin_tracer_for_unavailable_case() -> TracerPin {
+    TracerPin(TRACER_PINNED.with(|pinned| pinned.replace(true)))
 }
 
 impl Drop for TracerPin {
