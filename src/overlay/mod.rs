@@ -158,6 +158,22 @@ pub trait Host: Send + Sync {
         kind: NewKind,
         exclusive: bool,
     ) -> io::Result<(Node, Attr)>;
+    /// A FUSE client created this file and opened it for writing, with the flags of its open.
+    /// The creating descriptor is the one the host keeps, so the writes that follow reach the
+    /// file even when its mode forbids writing. The default creates and then opens by name, which
+    /// is what protocol servers need: they keep nothing.
+    fn create_open(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
+        flags: u32,
+    ) -> io::Result<(Node, Attr)> {
+        let (node, attr) = self.create(dir, name, kind, exclusive)?;
+        self.open(node, flags)?;
+        Ok((node, attr))
+    }
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()>;
     fn rename(&self, from_dir: Node, from: &OsStr, to_dir: Node, to: &OsStr) -> io::Result<()>;
     /// Atomically rename with Linux RENAME_NOREPLACE, RENAME_EXCHANGE or RENAME_WHITEOUT flags.

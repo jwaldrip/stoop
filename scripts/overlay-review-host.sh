@@ -102,11 +102,13 @@ native() {
   if [ -f "$keep" ]; then mv -f -- "$keep" "$W/result"; fi
 }
 
-# stoop_run <iteration> <tier> <command> [soft descriptor limit]: one observed run.
+# stoop_run <iteration> <tier> <command> [soft] [hard]: one observed run. A hard limit below the
+# soft one stops the command raising its own soft limit, so a leaked descriptor cannot hide.
 stoop_run() {
-  local iteration="$1" tier="$2" command="$3" limit="${4:-}"
+  local iteration="$1" tier="$2" command="$3" soft="${4:-}" hard="${5:-}"
   local out="$T/$case_name/$iteration" guard=
-  if [ -n "$limit" ]; then guard="ulimit -n $limit && "; fi
+  if [ -n "$hard" ]; then guard="ulimit -Hn $hard && "; fi
+  if [ -n "$soft" ]; then guard="${guard}ulimit -n $soft && "; fi
   (cd "$W" && env -u STOOP_OFF -u STOOP_FULL STOOP_DEBUG=1 STOOP_OVERLAY_TIERS="$tier" \
     sh -c "${guard}exec \"\$0\" run --root \"\$1\" --store \"\$2\" --observer overlay --key review-$case_name -- /bin/sh -c \"\$3\"" \
     "$BIN" "$W" "$T/$case_name/store" "$command") >"$out.out" 2>"$out.err"
@@ -442,10 +444,111 @@ case_f14r_limit() {
   finish
 }
 
+# F14R-2: a pinned descriptor serves the command the way a native descriptor does. Each case runs
+# the same shell command natively and under the overlay, and the results must match. The FUSE
+# tiers are the subject; the NFS tiers, which keep no descriptor, are the control.
+case_f14r2_unlink_read() {
+  begin f14r2-unlink-read
+  printf 'old\n' >"$W/kept"
+  local command='exec 3<kept && rm kept && cat <&3 > result'
+  native before "$command"
+  clean result
+  stoop_run 1 "$TIER" "$command"
+  expect_tier 1 "$TIER"
+  expect_recorded 1
+  expect_result 1 before
+  finish
+}
+
+# Opened for append, then the name is replaced by a rename: the write through the old descriptor
+# lands in the old inode, and reading that inode back gives the bytes the command wrote.
+case_f14r2_replace_then_write() {
+  begin f14r2-replace-then-write
+  printf 'old\n' >"$W/kept"
+  local command='exec 3>>kept && printf new > tmp && mv tmp kept && printf more >&3 && cat kept > result'
+  native before "$command"
+  clean result
+  stoop_run 1 "$TIER" "$command"
+  expect_tier 1 "$TIER"
+  expect_recorded 1
+  expect_result 1 before
+  finish
+}
+
+# A file created with mode 0444 takes its writes from the descriptor that created it, and git
+# writes its objects this way. The commit must go through inside the run.
+case_f14r2_create_0444_commit() {
+  begin f14r2-create-0444
+  git -C "$W" init -q . 2>/dev/null
+  git -C "$W" config user.email proof@example.invalid
+  git -C "$W" config user.name proof
+  local command='(umask 222; exec 3>obj; printf abc >&3; exec 3>&-) && git add obj && git -c commit.gpgsign=false commit -q -m proof && git log --oneline -1 > result'
+  native before "$command"
+  rm -rf -- "$W/.git"
+  git -C "$W" init -q .
+  git -C "$W" config user.email proof@example.invalid
+  git -C "$W" config user.name proof
+  clean result obj
+  stoop_run 1 "$TIER" "$command"
+  expect_tier 1 "$TIER"
+  expect_recorded 1
+  if [ "$(cat -- "$W/obj" 2>/dev/null)" != abc ]; then
+    bad "the 0444 file did not take the write through its creating descriptor"
+  fi
+  finish
+}
+
+# A read-only open of the running stoop binary. O_RDWR on a running executable is ETXTBSY, so
+# the read must succeed through a read-only pin.
+case_f14r2_running_binary() {
+  begin f14r2-running-binary
+  local command="cmp \"$BIN\" \"$BIN\" && echo same > result"
+  clean result
+  stoop_run 1 "$TIER" "$command"
+  expect_tier 1 "$TIER"
+  if [ "$(cat -- "$T/$case_name/1.result" 2>/dev/null)" != same ]; then
+    bad "cmp of the running binary failed under the overlay"
+  fi
+  finish
+}
+
+# Five thousand creates, one after another, with the HARD limit at 1024: a create that holds its
+# descriptor until release would exhaust it. The command cannot raise the hard limit.
+case_f14r2_create_hard_limit() {
+  begin f14r2-create-hard-limit
+  local command='i=0; while [ $i -lt 5000 ]; do printf x > f$i; i=$((i+1)); done; ls | wc -l > result'
+  native before "$command"
+  clean result
+  stoop_run 1 "$TIER" "$command" "" 1024
+  expect_tier 1 "$TIER"
+  expect_recorded 1
+  expect_result 1 before
+  finish
+}
+
+# The 3,000-file read walk again, under the same HARD limit of 1024.
+case_f14r2_walk_hard_limit() {
+  begin f14r2-walk-hard-limit
+  make_tree
+  local command='find tree -type f -exec cat {} + | wc -c > result'
+  native before "$command"
+  clean result
+  stoop_run 1 "$TIER" "$command" "" 1024
+  expect_tier 1 "$TIER"
+  expect_recorded 1
+  expect_result 1 before
+  finish
+}
 case_f14
 case_f14_control
 case_f14r
 case_f14r_limit
+case_f14r2_unlink_read
+case_f14r2_replace_then_write
+case_f14r2_create_0444_commit
+case_f14r2_running_binary
+case_f14r2_create_hard_limit
+case_f14r2_walk_hard_limit
 case_f15
 case_f15_control
 case_f6
