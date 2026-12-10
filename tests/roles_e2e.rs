@@ -1178,6 +1178,14 @@ fn failed_record_without_proofs_leaves_proof_store_untouched() {
     }
 }
 
+fn assert_overlay_start_failed(err: &str) {
+    let line = err
+        .lines()
+        .find(|line| line.starts_with("stoop: not traced (overlay could not start:"))
+        .unwrap_or_else(|| panic!("missing overlay startup refusal: {err}"));
+    println!("{line}");
+}
+
 #[test]
 fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
     let work = Workspace::new();
@@ -1186,10 +1194,9 @@ fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
     fs::write(work.root.join("input"), b"changed").unwrap();
     for (check, fail) in [(false, false), (false, true), (true, false), (true, true)] {
         let options: &[&str] = if check { &["--no-record"] } else { &[] };
-        let output = work
-            .command("run", options, SCRIPT)
-            .env("STOOP_SHIMS", "node")
-            .env("STOOP_SHIM_HOME", "relative")
+        let mut command = work.command("run", options, SCRIPT);
+        support::fail_overlay_start(&mut command, &work.base);
+        let output = command
             .env("CONTROL", if fail { "fail" } else { "pass" })
             .output()
             .unwrap();
@@ -1201,12 +1208,7 @@ fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
         );
         assert!(work.root.join("marker").exists(), "{err}");
         if !check {
-            assert!(
-                err.contains(
-                    "overlay could not start: runtime hook home must be an absolute UTF-8 path"
-                ),
-                "{err}"
-            );
+            assert_overlay_start_failed(&err);
         }
         assert_eq!(fs::read(work.proof_path()).unwrap(), before, "{err}");
         fs::remove_file(work.root.join("marker")).unwrap();
@@ -1216,18 +1218,11 @@ fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
 #[test]
 fn unavailable_overlay_without_a_prior_proof_leaves_store_absent() {
     let work = Workspace::new();
-    let output = work
-        .command("run", &[], SCRIPT)
-        .env("STOOP_SHIMS", "node")
-        .env("STOOP_SHIM_HOME", "relative")
-        .env("CONTROL", "fail")
-        .output()
-        .unwrap();
+    let mut command = work.command("run", &[], SCRIPT);
+    support::fail_overlay_start(&mut command, &work.base);
+    let output = command.env("CONTROL", "fail").output().unwrap();
     let err = stderr(&output);
     assert_eq!(output.status.code(), Some(17), "{err}");
-    assert!(
-        err.contains("overlay could not start: runtime hook home must be an absolute UTF-8 path"),
-        "{err}"
-    );
+    assert_overlay_start_failed(&err);
     assert!(!work.store.exists(), "store was created: {err}");
 }
