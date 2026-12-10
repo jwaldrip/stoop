@@ -91,6 +91,14 @@ struct VirtualTree<'a> {
     ignore: Option<crate::ignore::Ignore>,
 }
 impl VirtualTree<'_> {
+    /// Whether the planned commit holds nothing at `path`, where the tracked rule applies (see
+    /// `input::tracked_listing_applies`): no file, link, submodule, or directory with entries beneath it.
+    fn absent_from_tree(&self, path: &str) -> bool {
+        crate::input::tracked_listing_applies(self.tree.root(), &self.tree.root().join(path))
+            && self.tree.entry(path).is_none()
+            && self.tree.child_names_raw(path).is_empty()
+    }
+
     fn erased_at(&self, path: &str) -> bool {
         self.erased.contains(path)
             || path
@@ -195,6 +203,11 @@ impl VirtualTree<'_> {
             return Err("git metadata is not represented by the commit tree".into());
         }
         let state = self.state(p)?;
+        // A path the tracked rule dropped is held as absent from git (T7). The planned commit decides it,
+        // so an untracked output of an earlier step does not make it appear.
+        if expected == "a" && self.absent_from_tree(p) {
+            return Ok(Answer::plain("a".into()));
+        }
         Ok(match state {
             State::Absent => Answer::plain("a".into()),
             State::File(Identity::Recorded(id)) | State::Link(Identity::Recorded(id)) => {
@@ -1846,24 +1859,103 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_command_that_read_an_untracked_file_is_proved_by_its_tracked_inputs() {
+    fn a_command_that_read_an_untracked_file_is_held_as_absent_from_git() {
         use crate::overlay::Host;
         let mut f = Fixture::new();
         fs::write(f.root.join("dir/b"), b"untracked").unwrap();
+        // The host reports physical paths, and macOS /var is /private/var: use the physical root.
+        let root = std::fs::canonicalize(&f.root).unwrap();
         let host =
-            crate::overlay::host_unix::UnixHost::new(std::slice::from_ref(&f.root), []).unwrap();
+            crate::overlay::host_unix::UnixHost::new(std::slice::from_ref(&root), []).unwrap();
         let (dir, _) = host
             .lookup(host.root(0), std::ffi::OsStr::new("dir"))
             .unwrap();
         let (file, _) = host.lookup(dir, std::ffi::OsStr::new("b")).unwrap();
         host.read(file, 0, &mut [0u8; 16]).unwrap();
         let ignore = crate::ignore::Ignore::new(&[], None, &[]);
-        let recorded = crate::run::assemble(&f.root, &f.root, &host.finish(), &ignore).unwrap();
-        assert!(!recorded.inputs.iter().any(|input| input.path == "dir/b"));
+        let recorded = crate::run::assemble(&root, &root, &host.finish(), &ignore).unwrap();
+        let held = recorded.inputs.iter().find(|input| input.path == "dir/b");
+        assert_eq!(held.map(|input| input.id.as_str()), Some("a"));
         f.install(vec![proof(recorded.inputs)]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
         fs::write(f.root.join("dir/b"), b"changed").unwrap();
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        commit_paths(&mut f, &["dir/b"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
+    fn an_input_held_as_absent_from_git_ignores_an_earlier_untracked_output() {
+        let mut f = Fixture::new();
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("dist", "a"), input("dist/x", "a")]);
+        first.outputs.push(input("dist", "d"));
+        first.outputs.push(input("dist/x", &file_id(b"built")));
+        f.install(vec![first, proof(vec![input("dist", "a")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+    }
+
+    #[test]
+    fn an_input_held_as_absent_from_git_counts_a_path_the_tree_holds() {
+        let mut f = Fixture::new();
+        fs::create_dir_all(f.root.join("src")).unwrap();
+        fs::write(f.root.join("src/gen"), b"tracked").unwrap();
+        commit_paths(&mut f, &["src/gen"]);
+        f.install(vec![proof(vec![input("src/gen", "a")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
+    fn a_tracked_name_an_earlier_step_removed_still_reads_as_absent() {
+        let mut f = Fixture::new();
+        fs::write(f.root.join("old.txt"), b"tracked").unwrap();
+        commit_paths(&mut f, &["old.txt"]);
+        let mut first = proof(vec![]);
+        first.removed.push("old.txt".into());
+        f.install(vec![first, proof(vec![input("old.txt", "a")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+    }
+
+    #[test]
+    fn a_nested_repository_name_keeps_the_earlier_step_output() {
+        let mut f = Fixture::new();
+        let nested = f.root.join("sub");
+        fs::create_dir(&nested).unwrap();
+        git(&nested, &["init", "-q"]);
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("sub", "a"), input("sub/x", "a")]);
+        first.outputs.push(input("sub", "d"));
+        first.outputs.push(input("sub/x", &file_id(b"made")));
+        f.install(vec![first, proof(vec![input("sub/x", "a")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
+    fn an_untracked_output_prior_proves_until_git_tracks_the_path() {
+        let mut f = Fixture::new();
+        fs::create_dir(f.root.join("cache")).unwrap();
+        fs::write(f.root.join("cache/out"), b"restored").unwrap();
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("cache", "a"), input("cache/out", "a")]);
+        first.outputs.push(input("cache", "d"));
+        first.outputs.push(input("cache/out", &file_id(b"built")));
+        f.install(vec![first]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        commit_paths(&mut f, &["cache/out"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::PriorChanged);
+    }
+
+    #[test]
+    fn a_tracked_output_prior_still_binds_its_bytes() {
+        let mut f = Fixture::new();
+        let mut first = proof(vec![]);
+        first.priors = Some(vec![input("dir/a", &file_id(b"tracked"))]);
+        first.outputs.push(input("dir/a", &file_id(b"built")));
+        f.install(vec![first]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(f.root.join("dir/a"), b"changed").unwrap();
+        commit_paths(&mut f, &["dir/a"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::PriorChanged);
     }
 
     fn fixture_with_ignored_tracked_name() -> Fixture {

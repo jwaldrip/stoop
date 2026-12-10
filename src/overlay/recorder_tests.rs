@@ -1132,11 +1132,13 @@ fn under(path: &str, dir: &str) -> bool {
 
 #[cfg(unix)]
 #[test]
-fn review_e1_1_untracked_file_read_is_not_an_input() {
+fn review_e1_1_untracked_file_read_is_held_as_absent_from_git() {
     let fixture = git_checkout(&[("d/a", b"tracked"), ("d/b", b"untracked")], &["d/a"]);
     let recorded = record_with(&fixture, |host| read_path(host, "d/b")).unwrap();
-    assert!(
-        !input_has(&recorded.inputs, "d/b"),
+    let held = recorded.inputs.iter().find(|input| input.path == "d/b");
+    assert_eq!(
+        held.map(|input| input.id.as_str()),
+        Some("a"),
         "{:?}",
         input_paths(&recorded.inputs)
     );
@@ -1160,7 +1162,7 @@ fn control_e1_1_tracked_file_read_is_an_input_and_its_change_runs() {
 
 #[cfg(unix)]
 #[test]
-fn review_e1_2_untracked_directory_is_not_an_input() {
+fn review_e1_2_untracked_directory_is_held_as_absent_from_git() {
     let fixture = git_checkout(
         &[
             ("d/a", b"tracked"),
@@ -1174,14 +1176,13 @@ fn review_e1_2_untracked_directory_is_not_an_input() {
         read_path(host, "gen/x");
     })
     .unwrap();
-    assert!(
-        !recorded
-            .inputs
-            .iter()
-            .any(|input| under(&input.path, "gen")),
-        "{:?}",
-        input_paths(&recorded.inputs)
-    );
+    let held: Vec<(&str, &str)> = recorded
+        .inputs
+        .iter()
+        .filter(|input| under(&input.path, "gen"))
+        .map(|input| (input.path.as_str(), input.id.as_str()))
+        .collect();
+    assert_eq!(held, [("gen", "a")], "{:?}", input_paths(&recorded.inputs));
     std::fs::write(fixture.0.join("gen/x"), b"regenerated").unwrap();
     assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
 }
@@ -1311,14 +1312,16 @@ fn control_e1_4_writing_outside_git_is_an_output() {
 
 #[cfg(unix)]
 #[test]
-fn review_e1_6_attribute_listing_records_tracked_entries_only() {
+fn review_e1_6_attribute_listing_holds_untracked_entries_as_absent_from_git() {
     let fixture = git_checkout(&[("d/a", b"tracked"), ("d/b", b"untracked")], &["d/a"]);
     let recorded = record_with(&fixture, |host| {
         host.list(walk(host, "d"), true).unwrap();
     })
     .unwrap();
-    assert!(
-        !input_has(&recorded.inputs, "d/b"),
+    let held = recorded.inputs.iter().find(|input| input.path == "d/b");
+    assert_eq!(
+        held.map(|input| input.id.as_str()),
+        Some("a"),
         "{:?}",
         input_paths(&recorded.inputs)
     );
@@ -1443,4 +1446,172 @@ fn control_e1_9_absent_input_mismatches_when_the_name_exists_and_is_tracked() {
     std::fs::write(fixture.0.join("d/missing"), b"tracked").unwrap();
     git_ok(&fixture.0, &["add", "--", "d/missing"]);
     assert!(!crate::input::verify(&fixture.0, std::slice::from_ref(&absent), true).is_empty());
+}
+
+// Overlay decision T7: a candidate the tracked rule drops is held through its top-most untracked
+// prefix, so a later `git add` of the candidate changes the proof.
+
+#[cfg(unix)]
+fn held_as_absent(inputs: &[crate::input::Input], path: &str) -> bool {
+    inputs
+        .iter()
+        .any(|input| input.path == path && input.id == "a")
+}
+
+#[cfg(unix)]
+#[test]
+fn review_t7_untracked_directory_is_one_input_for_all_its_touches() {
+    let fixture = git_checkout(
+        &[
+            ("src/a.rs", b"tracked"),
+            ("node_modules/x/index.js", b"dependency"),
+            ("node_modules/y/readme", b"dependency"),
+        ],
+        &["src/a.rs"],
+    );
+    let recorded = record_with(&fixture, |host| {
+        list_path(host, "node_modules/x");
+        read_path(host, "node_modules/x/index.js");
+        lookup_absent(host, "node_modules/y/package.json");
+    })
+    .unwrap();
+    let held: Vec<&str> = recorded
+        .inputs
+        .iter()
+        .filter(|input| under(&input.path, "node_modules"))
+        .map(|input| input.path.as_str())
+        .collect();
+    assert_eq!(
+        held,
+        ["node_modules"],
+        "{:?}",
+        input_paths(&recorded.inputs)
+    );
+    assert!(held_as_absent(&recorded.inputs, "node_modules"));
+    assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+    git_ok(&fixture.0, &["add", "--", "node_modules/x/index.js"]);
+    assert!(!crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn review_t7_absent_name_under_an_untracked_directory_is_held_by_that_directory() {
+    let fixture = git_checkout(
+        &[("src/a.rs", b"tracked"), (".cargo/notes", b"untracked")],
+        &["src/a.rs"],
+    );
+    let recorded = record_with(&fixture, |host| {
+        lookup_absent(host, ".cargo/config.toml");
+    })
+    .unwrap();
+    assert!(
+        held_as_absent(&recorded.inputs, ".cargo"),
+        "{:?}",
+        input_paths(&recorded.inputs)
+    );
+    assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+    std::fs::write(fixture.0.join(".cargo/config.toml"), b"[build]\n").unwrap();
+    git_ok(&fixture.0, &["add", "--", ".cargo/config.toml"]);
+    assert!(!crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn control_t7_a_nested_repository_is_counted_and_holds_no_marker() {
+    let fixture = git_checkout(&[("src/a.rs", b"tracked")], &["src/a.rs"]);
+    let nested = fixture.0.join("sub");
+    std::fs::create_dir(&nested).unwrap();
+    git_ok(&nested, &["init", "-q"]);
+    std::fs::write(nested.join("x"), b"nested").unwrap();
+    let recorded = record_with(&fixture, |host| read_path(host, "sub/x")).unwrap();
+    assert!(
+        input_has(&recorded.inputs, "sub/x") && !held_as_absent(&recorded.inputs, "sub"),
+        "{:?}",
+        input_paths(&recorded.inputs)
+    );
+    std::fs::write(nested.join("x"), b"changed").unwrap();
+    assert!(!crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn review_t7_a_held_path_that_disappears_from_disk_still_proves() {
+    let fixture = git_checkout(
+        &[("src/a.rs", b"tracked"), (".cargo/notes", b"untracked")],
+        &["src/a.rs"],
+    );
+    let recorded = record_with(&fixture, |host| read_path(host, ".cargo/notes")).unwrap();
+    assert!(
+        held_as_absent(&recorded.inputs, ".cargo"),
+        "{:?}",
+        input_paths(&recorded.inputs)
+    );
+    std::fs::remove_dir_all(fixture.0.join(".cargo")).unwrap();
+    assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+}
+
+// Overlay decision T8: a path git does not track binds no prior. Its prior is recorded as absent, so a
+// restored or stale file never stops a proof from being reused.
+
+#[cfg(unix)]
+#[test]
+fn review_t8_untracked_output_records_its_prior_as_absent_and_binds_nothing() {
+    let fixture = git_checkout(
+        &[("src/a.rs", b"tracked"), ("cache/out", b"stale")],
+        &["src/a.rs"],
+    );
+    let recorded = record_with(&fixture, |host| {
+        read_path(host, "cache/out");
+        host.write(walk(host, "cache/out"), 0, b"fresh").unwrap();
+    })
+    .unwrap();
+    let prior = recorded
+        .priors
+        .iter()
+        .find(|input| input.path == "cache/out");
+    assert_eq!(
+        prior.map(|input| input.id.as_str()),
+        Some("a"),
+        "{:?}",
+        input_paths(&recorded.priors)
+    );
+    assert!(
+        !input_has(&recorded.inputs, "cache/out"),
+        "{:?}",
+        input_paths(&recorded.inputs)
+    );
+    assert!(recorded
+        .outputs
+        .iter()
+        .any(|output| output.path == "cache/out" && output.id.starts_with("f:")));
+}
+
+#[cfg(unix)]
+#[test]
+fn control_t8_tracked_output_keeps_its_prior_and_binds_it() {
+    let fixture = git_checkout(&[("src/a.rs", b"tracked")], &["src/a.rs"]);
+    let prior = crate::input::identify(&fixture.0.join("src/a.rs"), true, false).unwrap();
+    let recorded = record_with(&fixture, |host| {
+        read_path(host, "src/a.rs");
+        host.write(walk(host, "src/a.rs"), 0, b"fresh").unwrap();
+    })
+    .unwrap();
+    let bound = recorded
+        .priors
+        .iter()
+        .find(|input| input.path == "src/a.rs");
+    assert_eq!(
+        bound.map(|input| input.id.as_str()),
+        Some(prior.as_str()),
+        "{:?}",
+        input_paths(&recorded.priors)
+    );
+    assert!(
+        recorded
+            .inputs
+            .iter()
+            .any(|input| input.path == "src/a.rs" && input.id == prior),
+        "{:?}",
+        input_paths(&recorded.inputs)
+    );
 }

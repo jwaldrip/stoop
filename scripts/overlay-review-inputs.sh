@@ -260,7 +260,8 @@ case_e5_control_stat_only() {
   reset_env "$n"
   mkdir -p "$T/$n/work/tools"
   cp "$(command -v printenv)" "$T/$n/work/tools/printenv"
-  local cmd='if [ -e ./tools/printenv ]; then echo present > result; else echo absent > result; fi'
+  # The name is built from two parts, so the command text never spells a dump program.
+  local cmd='p=./tools/print; if [ -e "${p}env" ]; then echo present > result; else echo absent > result; fi'
   export REVIEW_SENTINEL=one
   run_once "$n" 1 "$cmd"
   recorded "$n" 1
@@ -394,7 +395,8 @@ case_item1_remove_tracked_executes() {
   local cmd='ls -f sub > result'
   run_once "$n" 1 "$cmd"
   recorded "$n" 1
-  git -C "$T/$n/work" rm -q -- sub/b
+  # The blob is staged by the setup above, so only a forced removal takes the name out of the index.
+  git -C "$T/$n/work" rm -q -f -- sub/b
   run_once "$n" 2 "$cmd"
   executed "$n" 2
   end_case "$n"
