@@ -26,7 +26,7 @@
 
 <h2 id="example">Example</h2>
 <p>This command names <code>APP_MODE</code>, so changing its value prevents a skip:</p>
-<pre><code>APP_MODE=pass stoop run --key demo -- sh -c 'test "$APP_MODE" = pass'
-APP_MODE=fail stoop explain --key demo -- sh -c 'test "$APP_MODE" = pass'</code></pre>
-<p>The second command reports:</p>
-<pre><code>stoop: would run demo: env `APP_MODE` changed</code></pre>
+<pre><code>APP_MODE=pass stoop run --key env-demo --env APP_MODE -- sh -c 'test "$APP_MODE" = pass'
+APP_MODE=fail stoop explain --key env-demo --env APP_MODE -- sh -c 'test "$APP_MODE" = pass'</code></pre>
+<p>The second command reports this line, captured from the overlay on Linux:</p>
+<pre><code>stoop: would run env-demo: env `APP_MODE` changed</code></pre>

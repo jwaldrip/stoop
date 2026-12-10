@@ -12,29 +12,32 @@
 </div>
 
 <h2 id="first-run">Wrap a command</h2>
-<p>Put <code>stoop run --</code> in front of anything you'd run in CI. The first time, there is no proof, so it runs and records:</p>
-<pre><code><span class="p">$</span> stoop run -- cargo build
-stoop: run cargo-46fcb2881638d3cc: no proof yet
-stoop: recorded 668 inputs for cargo-46fcb2881638d3cc</code></pre>
+<p>Put <code>stoop run --</code> in front of a command. This example reads a tracked <code>sample.txt</code> in a Git checkout. The first time, there is no proof, so it runs and records:</p>
+<pre><code><span class="p">$</span> stoop run --key demo -- cat sample.txt
+stoop: run demo: no proof yet
+hello overlay
+stoop: recorded 1 inputs for demo</code></pre>
 <p>Run it again with nothing changed and it skips:</p>
-<pre><code><span class="p">$</span> stoop run -- cargo build
-stoop: skip cargo-46fcb2881638d3cc: 668 inputs unchanged since 1s ago (289ms)</code></pre>
-<p><code>run</code> is the default, so <code>stoop -- cargo build</code> does the same. The exit code is the command's own, and 0 on a skip.</p>
+<pre><code><span class="p">$</span> stoop run --key demo -- cat sample.txt
+stoop: skip demo: 1 inputs unchanged since 0s ago (6ms); the recorded run took 123ms</code></pre>
+<p><code>run</code> is the default, so <code>stoop --key demo -- cat sample.txt</code> does the same. The exit code is the command's own, and 0 on a skip.</p>
 <p>Proofs live in <code>.stoop/</code> at the repository root. Add it to <code>.gitignore</code>; it is a cache, not source.</p>
 
 <h2 id="explain">Ask before it runs</h2>
 <p><code>stoop explain</code> says what would happen without running anything. It exits 0 when the command would be skipped and 1 when it would run, so scripts can branch on it.</p>
-<pre><code><span class="p">$</span> echo '// tweak' &gt;&gt; src/ignore.rs
-<span class="p">$</span> stoop explain -- cargo build
-proof 1 (1s ago):
-  changed: src/ignore.rs
-stoop: would run cargo-46fcb2881638d3cc: src/ignore.rs changed</code></pre>
-<p>Every line above is real output from the earlier observer, captured from a fresh clone of stoop building itself on Linux.</p>
+<pre><code><span class="p">$</span> printf "changed\n" &gt; sample.txt
+<span class="p">$</span> stoop explain --key demo -- cat sample.txt
+stoop: dir "."
+proof 1 (0s ago):
+  changed: sample.txt
+stoop: would run demo: input sample.txt changed</code></pre>
+<p>The run, skip and explanation are excerpts captured from the overlay on Linux x86-64 at integration commit <code>f693a77c</code>. The explanation omits environment diagnostics.</p>
 
 <h2 id="manage">Look at what it kept</h2>
 <pre><code><span class="p">$</span> stoop ls
-cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294
-<span class="p">$</span> stoop forget cargo-46fcb2881638d3cc</code></pre>
+demo	1 proofs	1 inputs	created 1796927697	dir "."	platform "linux/x86_64 overlay-fuse/v2"	took 123ms</code></pre>
+<p>The captured listing omits the outputs-store location. To remove the key:</p>
+<pre><code><span class="p">$</span> stoop forget demo</code></pre>
 <p>Each key keeps up to 8 proofs. <code>forget</code> drops all of them for that key.</p>
 
 <h2 id="restore">Restore selected outputs</h2>

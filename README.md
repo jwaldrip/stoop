@@ -35,11 +35,11 @@ CI reruns every step on every push. Most of those steps read the same files they
 A stoop is a peregrine's hunting dive: it folds in, ignores the rest of the sky, and drops on the one thing that matters. **stoop** does that for CI. It picks out the step whose inputs moved and skips the rest.
 
 <p align="center">
-  <img src="assets/demo-terminal-light.png#gh-light-mode-only" alt="Terminal: stoop runs cargo build and records 668 inputs, skips the same build in 289 ms, then explains that an edit to src/ignore.rs means the build would run." width="760">
-  <img src="assets/demo-terminal-dark.png#gh-dark-mode-only" alt="Terminal: stoop runs cargo build and records 668 inputs, skips the same build in 289 ms, then explains that an edit to src/ignore.rs means the build would run." width="760">
+  <img src="assets/demo-terminal-light.png#gh-light-mode-only" alt="Terminal: stoop records a tracked file, skips an unchanged run, then explains that an edit makes the command run." width="760">
+  <img src="assets/demo-terminal-dark.png#gh-dark-mode-only" alt="Terminal: stoop records a tracked file, skips an unchanged run, then explains that an edit makes the command run." width="760">
 </p>
 
-<p align="center"><sub>Captured from the earlier observer, not the overlay: a fresh clone of stoop building itself, Linux arm64 in a throwaway container, stoop at <code>c9082e1</code>. Only cargo's progress lines are cut.</sub></p>
+<p align="center"><sub>Captured from the overlay on Linux x86-64 at integration commit <code>f693a77c</code>. Environment diagnostics are omitted from the explanation.</sub></p>
 
 ## How it works
 
