@@ -214,6 +214,39 @@ fn touch_ahead(path: &Path) {
     assert!(status.success());
 }
 
+#[test]
+fn inherited_stdout_in_checkout_runs_twice_without_a_proof() {
+    let case = Case::new("inherited-stdout");
+    let contents = b"the output must survive both runs\n";
+    case.file("in.txt", contents);
+    let destination = case.root().join("out.txt");
+    let mut logs = Vec::new();
+    for _ in 0..2 {
+        let mut command = support::stoop();
+        clean(&mut command);
+        let out = command
+            .args(["run", "--root"])
+            .arg(case.root())
+            .args(["--key", "inherited-stdout", "--", "cat", "in.txt"])
+            .current_dir(case.root())
+            .stdout(Stdio::from(File::create(&destination).unwrap()))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        logs.push(stderr(&out));
+    }
+    assert_eq!(fs::read(&destination).unwrap(), contents, "{logs:?}");
+    for log in &logs {
+        assert!(
+            log.contains("stoop: not traced (descriptor 1 is a file inside the checkout that was opened before the run: ")
+                && log.contains("); running without a proof"),
+            "{log}"
+        );
+    }
+    assert!(!case.proof("inherited-stdout").exists(), "{logs:?}");
+}
+
 // Inputs the command must not be able to change under it.
 
 #[test]
