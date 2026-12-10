@@ -211,6 +211,15 @@ class WindowsRefusalTests(unittest.TestCase):
                         broken = portable.collect("windows-2022", {})
                         self.assertIn("native nested_overlay: unsupported-build inner control failed", broken["failures"])
 
+class PortableCollectorTests(unittest.TestCase):
+    def test_collect_cli_fails_on_recorded_collector_failures(self):
+        argv = ["portable.py", "collect", "--runner", "macos-latest"]
+        with patch.object(sys, "argv", argv), patch.object(portable, "collect", return_value={"failures": []}):
+            self.assertEqual(portable.main(), 0)
+        with patch.object(sys, "argv", argv), patch.object(portable, "collect", return_value={"failures": ["no proof"]}):
+            self.assertEqual(portable.main(), 1)
+
+
 class FixtureTests(unittest.TestCase):
     def test_nested_overlay_forces_the_inner_observer(self):
         env = {"MATRIX_BINARY": "/fake/stoop", "MATRIX_INNER_STORE": "/tmp/fake-store"}

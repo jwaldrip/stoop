@@ -60,17 +60,41 @@ class GateTests(unittest.TestCase):
         self.assertEqual(missing.returncode, 1)
         self.assertIn('macos-latest: no measured overlay row', missing.stdout)
         data['runner'] = 'ubuntu-slim'
-        data['observations']['untraced-fallback'] = [{
-            'workload': 'make', 'record_exit': 0, 'replay_exit': 0, 'reason': ['unavailable']}]
+        fallback = {'classification': 'ran without a proof on this runner', 'record_exit': 0, 'skip_exit': 0,
+                    'command_ran': True, 'replay_command_ran': True,
+                    'reason': ['not traced; running without a proof'],
+                    'replay_reason': ['not traced; running without a proof']}
+        data['measurements']['build']['auto']['runs'] = [fallback]
         self.assertEqual(run_gate(data).returncode, 0)
-        data['observations']['untraced-fallback'][0]['reason'] = []
+        fallback['reason'] = []
         self.assertEqual(run_gate(data).returncode, 1)
         data['runner'] = 'windows-2022'
+        data['measurements']['build']['auto'].pop('runs')
+        data['measurements']['build']['auto']['unsupported_control'] = {'passed': True, 'proof': False, 'job': False}
         data['observations']['windows-unsupported'] = {
             mode: {'passed': True, 'proof': False, 'job': False} for mode in ('default', 'auto', 'overlay')}
         self.assertEqual(run_gate(data).returncode, 0)
         data['observations']['windows-unsupported']['overlay']['proof'] = True
         self.assertEqual(run_gate(data).returncode, 1)
+
+    def test_each_required_pair_rejects_missing_or_untraced_runs(self):
+        data = results()
+        data['runner'] = 'macos-latest'
+        good = data['measurements']['build']['auto']
+        data['measurements']['other'] = {'nfs': {
+            'requested_observer': 'overlay', 'requested_tier': 'nfs', 'records': []}}
+        failure = run_gate(data)
+        self.assertEqual(failure.returncode, 1)
+        self.assertIn('macos-latest: no measured overlay row for other / nfs', failure.stdout)
+        del data['measurements']['other']
+        good['runs'] = [{'reason': ['stoop: not traced; running without a proof'], 'replay_reason': []}]
+        failure = run_gate(data)
+        self.assertEqual(failure.returncode, 1)
+        self.assertIn('macos-latest: build / auto: unexpected untraced run', failure.stdout)
+        good['runs'] = [{'reason': [], 'replay_reason': []}, {'reason': [], 'replay_reason': []}]
+        failure = run_gate(data)
+        self.assertEqual(failure.returncode, 1)
+        self.assertIn('1 proof records for 2 proof-required runs', failure.stdout)
 
     def test_missing_is_visible_and_optional_until_required(self):
         data = results()

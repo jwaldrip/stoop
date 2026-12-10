@@ -28,19 +28,30 @@ def _requested_mode(mode):
     return None, None
 
 
-def _expected_untraced_platform(result):
-    runner = result.get("runner")
-    observations = result.get("observations")
-    if not isinstance(observations, dict):
+def _slim_fallback_run(run):
+    if not isinstance(run, dict):
         return False
+    def explains(lines):
+        return isinstance(lines, list) and any(isinstance(line, str) and "not traced" in line
+                                                and "running without a proof" in line for line in lines)
+    return (run.get("classification") == "ran without a proof on this runner"
+            and run.get("record_exit") == 0 and run.get("skip_exit") == 0
+            and run.get("command_ran") is True and run.get("replay_command_ran") is True
+            and explains(run.get("reason")) and explains(run.get("replay_reason")))
+
+
+def _expected_untraced_pair(result, data):
+    runner = result.get("runner")
     if runner == "ubuntu-slim":
-        fallbacks = observations.get("untraced-fallback")
-        return (isinstance(fallbacks, list) and bool(fallbacks)
-                and all(isinstance(item, dict) and item.get("record_exit") == 0
-                        and item.get("replay_exit") == 0 and item.get("reason") for item in fallbacks))
+        runs = data.get("runs")
+        return isinstance(runs, list) and bool(runs) and all(_slim_fallback_run(run) for run in runs)
     if runner == "windows-2022":
-        controls = observations.get("windows-unsupported")
-        return (isinstance(controls, dict)
+        observations = result.get("observations")
+        controls = observations.get("windows-unsupported") if isinstance(observations, dict) else None
+        pair = data.get("unsupported_control")
+        return (isinstance(pair, dict) and pair.get("passed") is True
+                and pair.get("proof") is False and pair.get("job") is False
+                and isinstance(controls, dict)
                 and all(isinstance(controls.get(mode), dict) and controls[mode].get("passed") is True
                         and controls[mode].get("proof") is False and controls[mode].get("job") is False
                         for mode in ("default", "auto", "overlay")))
@@ -49,16 +60,15 @@ def _expected_untraced_platform(result):
 
 def _tracer_findings(result):
     measurements = result.get("measurements")
+    runner = result.get("runner", "unknown platform")
     if measurements is None or measurements == {}:
-        message = f"{result.get('runner', 'unknown platform')}: no measured overlay row"
-        return (["tracer: not measured"], [], True) if _expected_untraced_platform(result) else (
-            ["tracer: not measured", message], [message], True)
+        message = f"{runner}: no measured overlay row"
+        return [message], [message], True
     if not isinstance(measurements, dict):
-        return ["tracer: invalid measurements"], ["tracer: invalid measurements"], False
+        return [f"{runner}: invalid measurements"], [f"{runner}: invalid measurements"], False
     findings, failures = [], []
     missing = False
     seen_tracer = False
-    seen_measured = False
     for workload, modes in sorted(measurements.items()):
         if not isinstance(modes, dict):
             message = f"{workload}: invalid modes"
@@ -68,16 +78,45 @@ def _tracer_findings(result):
         for mode, data in sorted(modes.items()):
             if mode == "native":
                 continue
-            label = f"{workload} / {mode}"
+            label = f"{runner}: {workload} / {mode}"
             seen_tracer = True
             if not isinstance(data, dict):
                 message = f"{label}: invalid measurement"
                 findings.append(message)
                 failures.append(message)
                 continue
+            allowed_untraced = _expected_untraced_pair(result, data)
+            runs = data.get("runs", [])
+            if not isinstance(runs, list):
+                message = f"{label}: invalid runs"
+                findings.append(message)
+                failures.append(message)
+                continue
+            for run in runs:
+                if not isinstance(run, dict):
+                    message = f"{label}: invalid run"
+                    findings.append(message)
+                    failures.append(message)
+                    continue
+                for key in ("reason", "replay_reason"):
+                    reasons = run.get(key, [])
+                    if not isinstance(reasons, list) or any(not isinstance(line, str) for line in reasons):
+                        message = f"{label}: invalid {key}"
+                        findings.append(message)
+                        failures.append(message)
+                        continue
+                    for line in reasons:
+                        if ("not traced" in line.lower() or "running without a proof" in line.lower()) and not (
+                                allowed_untraced or (runner == "ubuntu-slim" and _slim_fallback_run(run))):
+                            message = f"{label}: unexpected untraced run: {line}"
+                            findings.append(message)
+                            failures.append(message)
             records = data.get("records")
             if records is None or records == []:
-                findings.append(f"{label} tracer: not measured")
+                if not allowed_untraced:
+                    message = f"{runner}: no measured overlay row for {workload} / {mode}"
+                    findings.append(message)
+                    failures.append(message)
                 missing = True
                 continue
             if not isinstance(records, list):
@@ -85,7 +124,11 @@ def _tracer_findings(result):
                 findings.append(message)
                 failures.append(message)
                 continue
-            seen_measured = True
+            expected_records = sum(not (runner == "ubuntu-slim" and _slim_fallback_run(run)) for run in runs)
+            if runs and len(records) != expected_records:
+                message = f"{label}: {len(records)} proof records for {expected_records} proof-required runs"
+                findings.append(message)
+                failures.append(message)
             observer = data.get("requested_observer")
             tier = data.get("requested_tier")
             mode_observer, mode_tier = _requested_mode(mode)
@@ -129,12 +172,10 @@ def _tracer_findings(result):
                     findings.append(message)
                     failures.append(message)
     if not seen_tracer:
-        findings.append("tracer: not measured")
-        missing = True
-    if not seen_measured and not _expected_untraced_platform(result):
-        message = f"{result.get('runner', 'unknown platform')}: no measured overlay row"
+        message = f"{runner}: no measured overlay row"
         findings.append(message)
         failures.append(message)
+        missing = True
     return findings, failures, missing
 
 
@@ -160,7 +201,7 @@ def inspect(result):
         failures.append("invalid failures list")
     else:
         for error in errors:
-            message = f"run failure: {error}"
+            message = f"run failure: {result.get('runner', 'unknown platform')}: {error}"
             findings.append(message)
             failures.append(message)
     checks = result.get("checks", {})

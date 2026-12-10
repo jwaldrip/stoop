@@ -77,6 +77,8 @@ jobs:
         with:
           python-version: '3.12'
       - run: PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=scripts/matrix python3 -m unittest discover -s scripts/matrix -p 'test_*.py'
+      - name: Exercise macOS artifact gate controls
+        run: PYTHONDONTWRITEBYTECODE=1 python3 scripts/matrix/macos_gate_controls.py
   build_linux_x86:
     name: Release binary (ubuntu-24.04)
     runs-on: ${{ matrix.target.runner }}

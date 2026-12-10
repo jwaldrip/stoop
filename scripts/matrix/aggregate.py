@@ -146,9 +146,11 @@ def combine(artifacts, expected, jobs):
                         if mode not in row:
                             row[mode] = copy.deepcopy(data)
                             row[mode]["records"] = []
+                            row[mode]["runs"] = []
                             row[mode]["record_samples"] = []
                             row[mode]["skip_samples"] = []
                         target = row[mode]
+                        target["runs"].extend(copy.deepcopy(data.get("runs", [])))
                         for record in data.get("records", []):
                             record = copy.deepcopy(record)
                             record["proof_artifact"] = artifact.parent.name

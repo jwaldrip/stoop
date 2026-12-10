@@ -176,6 +176,17 @@ def collect(runner, steps):
                     pair = json.loads(pair_path.read_text(encoding="utf-8"))
                     item["paired_seconds"] = {phase: pair[phase]["seconds"] for phase in ("record", "skip")}
                     item["paired_same_step"] = True
+                    def refusal_lines(output):
+                        outer, _ = linux.nested_parts(output)
+                        return [line for line in outer.splitlines()
+                                if line.startswith("stoop:") and
+                                ("not traced" in line.lower() or "running without a proof" in line.lower())]
+                    run = {"reason": refusal_lines(pair["record"].get("output", "")),
+                           "replay_reason": refusal_lines(pair["skip"].get("output", ""))}
+                    item["runs"] = [run]
+                    for stage, reasons in (("record", run["reason"]), ("skip", run["replay_reason"])):
+                        for reason in reasons:
+                            result["failures"].append(f"{workload} {label}: {stage} ran without proof: {reason}")
                     if pair["record"]["exit"] or pair["skip"]["exit"] or not pair["skip"]["skipped"]:
                         result["failures"].append(f"{workload} {label}: same-step record/replay did not both succeed and skip")
                 else:
@@ -288,7 +299,11 @@ def main():
             return run_step(options.observer, options.workload, options.phase)
         elif options.operation == "collect":
             steps = json.loads(os.environ.get("MATRIX_STEPS_JSON", "{}"))
-            collect(options.runner, steps)
+            result = collect(options.runner, steps)
+            for failure in result.get("failures", []):
+                print(f"portable matrix: {options.runner}: {failure}", file=sys.stderr)
+            if result.get("failures"):
+                return 1
         else:
             if not options.binary or not options.expected_phase:
                 raise ValueError("refusal needs --binary and --expected-phase")
