@@ -2207,7 +2207,6 @@ mod linux {
     fn fingerprint(runtime: &str) -> String {
         let mut hash = blake3::Hasher::new();
         for bytes in [
-            &include_bytes!("../src/trace/linux.rs")[..],
             &include_bytes!("../src/trace/mod.rs")[..],
             &include_bytes!("../src/shim/session.rs")[..],
             &include_bytes!("../src/shim/assets.rs")[..],

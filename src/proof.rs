@@ -152,15 +152,12 @@ impl Proof {
         format!("s-{}", blake3::hash(&bytes).to_hex())
     }
 
-    /// Build the indexed start-state pathset. Ambiguous or socket facts stay local.
+    /// Build the indexed start-state pathset. Ambiguous or unknown facts stay local.
     #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn shared_index(&self) -> Option<(crate::pass::Pathset, String)> {
         let mut paths = BTreeMap::new();
         for input in self.inputs.iter().chain(self.priors.iter().flatten()) {
-            if matches!(
-                input.id.as_str(),
-                crate::input::SOCKET_ABSENT | crate::input::SOCKET_ROOT
-            ) {
+            if !crate::input::known_id(&input.id) {
                 return None;
             }
             let key = (input.path.clone(), input.id.starts_with("dl:"));
@@ -1093,7 +1090,7 @@ mod tests {
             cwd: Some(String::new()),
             scope: None,
             shell_identity: None,
-            provenance: Some(Provenance::current()),
+            provenance: Some(Provenance::overlay()),
             env: BTreeMap::new(),
             inputs: vec![Input {
                 path: "a".into(),
@@ -1787,79 +1784,6 @@ mod tests {
         assert_ne!(overlay.signature("key"), other.signature("key"));
         assert!(!same_proof(&legacy, &overlay));
         assert!(!same_proof(&overlay, &other));
-    }
-
-    #[test]
-    fn socket_absence_is_bound_to_proof_digest() {
-        let original = proof("a");
-        let mut with_socket = original.clone();
-        with_socket.inputs.push(Input {
-            path: "/tmp/service.sock".into(),
-            id: crate::input::SOCKET_ABSENT.into(),
-            oid: None,
-            oid_basis: None,
-        });
-        assert_ne!(original.digest(), with_socket.digest());
-        assert!(!same_proof(&original, &with_socket));
-        let mut bound = with_socket.clone();
-        bound.inputs.push(Input {
-            path: "/checkout/one".into(),
-            id: crate::input::SOCKET_ROOT.into(),
-            oid: None,
-            oid_basis: None,
-        });
-        let mut relocated = bound.clone();
-        relocated.inputs.last_mut().unwrap().path = "/checkout/two".into();
-        assert_ne!(bound.digest(), relocated.digest());
-        assert!(!same_proof(&bound, &relocated));
-        let saved = serde_json::to_vec(&with_socket).unwrap();
-        let decoded: Proof = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(decoded.digest(), with_socket.digest());
-        assert!(same_proof(&decoded, &with_socket));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn imported_socket_absence_remains_a_checked_input() {
-        let remote = store("socket-remote");
-        let local = store("socket-local");
-        fs::create_dir_all(remote.path()).unwrap();
-        let path = fs::canonicalize(remote.path()).unwrap().join("s");
-        let mut recorded = proof("a");
-        recorded.inputs = vec![
-            Input {
-                path: path.to_str().unwrap().to_owned(),
-                id: crate::input::SOCKET_ABSENT.into(),
-                oid: None,
-                oid_basis: None,
-            },
-            Input {
-                path: fs::canonicalize(remote.path())
-                    .unwrap()
-                    .to_str()
-                    .unwrap()
-                    .into(),
-                id: crate::input::SOCKET_ROOT.into(),
-                oid: None,
-                oid_basis: None,
-            },
-        ];
-        remote.save("k", recorded.clone()).unwrap();
-        assert_eq!(local.import("k", &remote.export("k").unwrap()).unwrap(), 1);
-        let imported = local.load("k").remove(0);
-        assert_eq!(imported.digest(), recorded.digest());
-        assert!(crate::input::verify(remote.path(), &imported.inputs, true).is_empty());
-        assert_eq!(
-            crate::input::verify(local.path(), &imported.inputs, true)[0].why,
-            "socket proof belongs to another checkout"
-        );
-        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
-        let mismatch = crate::input::verify(remote.path(), &imported.inputs, true);
-        assert_eq!(mismatch.len(), 1);
-        assert_eq!(mismatch[0].path, path.to_str().unwrap());
-        drop(listener);
-        fs::remove_dir_all(remote.path()).unwrap();
-        fs::remove_dir_all(local.path()).unwrap();
     }
 
     #[test]

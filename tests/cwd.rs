@@ -96,7 +96,7 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "tracer": "ptrace-seccomp",
-            "version": tracer_version::TRACER_VERSION
+            "version": 15
         },
         "env": {"PATH": blake3::hash(b"/usr/bin:/bin").to_hex().to_string()},
         "env_relevance": {

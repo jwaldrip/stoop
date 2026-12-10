@@ -164,7 +164,7 @@ fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
                 "tracer": "ptrace-seccomp",
-                "version": tracer_version::TRACER_VERSION
+                "version": 15
             },
             "env": {"PATH": blake3::hash(b"/usr/bin:/bin").to_hex().to_string()},
             "env_relevance": {

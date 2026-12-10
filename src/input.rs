@@ -7,7 +7,6 @@
 //! - `d`         directory that was looked at, not listed
 //! - `dl:<hash>` directory whose entries were listed
 //! - `l:<text>`  symbolic link (its target is recorded as a separate input)
-//! - `socket:absent` an absolute Unix socket lookup that returned ENOENT
 
 use crate::pathutil::from_key;
 use crate::trace::identity::{self, Post};
@@ -30,75 +29,11 @@ pub struct Input {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oid_basis: Option<crate::oid_attrs::OidBasis>,
 }
-/// Unlike ordinary absent inputs, this fact follows links and applies outside the root.
-pub(crate) const SOCKET_ABSENT: &str = "socket:absent";
-/// The canonical checkout that owns the absolute socket names in a proof.
-pub(crate) const SOCKET_ROOT: &str = "socket:root";
-
-pub(crate) fn socket_root_mismatch<'a>(
-    root: &Path,
-    inputs: impl Iterator<Item = &'a Input> + Clone,
-) -> Option<Mismatch> {
-    let fact = inputs.clone().find(|input| input.id == SOCKET_ABSENT)?;
-    let mut markers = inputs.filter(|input| input.id == SOCKET_ROOT);
-    let marker = markers.next();
-    let current = fs::canonicalize(root).ok();
-    if markers.next().is_none()
-        && marker.is_some_and(|marker| current.as_deref() == Some(Path::new(&marker.path)))
-    {
-        return None;
-    }
-    Some(Mismatch {
-        path: fact.path.clone(),
-        why: "socket proof belongs to another checkout",
-    })
-}
-/// Check each named component without following symlinks.
-pub(crate) fn route_is_symlink_free(path: &Path) -> bool {
-    if !path.is_absolute() || path.starts_with("/proc") {
-        return false;
-    }
-    let mut prefix = PathBuf::new();
-    for component in path.components() {
-        if component == std::path::Component::ParentDir {
-            prefix.pop();
-        } else {
-            prefix.push(component.as_os_str());
-        }
-        if prefix.starts_with("/proc") {
-            return false;
-        }
-        match fs::symlink_metadata(&prefix) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return false,
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
-            Err(_) => return false,
-        }
-    }
-    true
-}
-
-fn socket_stat_mismatch(result: io::Result<fs::Metadata>) -> Option<&'static str> {
-    match result {
-        Ok(_) => Some("appeared"),
-        Err(error) if error.raw_os_error() == Some(libc::ENOENT) => None,
-        Err(_) => Some("unreadable"),
-    }
-}
-
-pub(crate) fn socket_mismatch(input: &Input) -> Option<Mismatch> {
-    let path = Path::new(&input.path);
-    let why = if !path.is_absolute() {
-        "unreadable"
-    } else if !route_is_symlink_free(path) {
-        "route changed"
-    } else {
-        socket_stat_mismatch(fs::metadata(path))?
-    };
-    Some(Mismatch {
-        path: input.path.clone(),
-        why,
-    })
+pub(crate) fn known_id(id: &str) -> bool {
+    matches!(id, "a" | "d" | "u")
+        || ["f:", "x:", "dl:", "l:"]
+            .iter()
+            .any(|prefix| id.starts_with(prefix))
 }
 
 /// Identity of a regular file: a hash of its bytes, and whether any execute bit is set.
@@ -771,24 +706,18 @@ pub fn verify_with(
     all: bool,
     ignore: &crate::ignore::Ignore,
 ) -> Vec<Mismatch> {
-    if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
-        return vec![mismatch];
-    }
     let names = std::sync::OnceLock::new();
     let stop = AtomicBool::new(false);
     let results = par_map(inputs, |inp| {
         if !all && stop.load(Ordering::Relaxed) {
             return None;
         }
-        if inp.id == SOCKET_ROOT {
-            return None;
-        }
-        if inp.id == SOCKET_ABSENT {
-            let diff = socket_mismatch(inp);
-            if diff.is_some() {
-                stop.store(true, Ordering::Relaxed);
-            }
-            return diff;
+        if !known_id(&inp.id) {
+            stop.store(true, Ordering::Relaxed);
+            return Some(Mismatch {
+                path: inp.path.clone(),
+                why: "changed",
+            });
         }
         let inside = !inp.path.starts_with('/');
         let listed = inp.id.starts_with("dl:");
@@ -851,94 +780,21 @@ mod tests {
         d
     }
 
-    fn seen_input(path: &str, id: impl Into<String>) -> Input {
-        Input {
-            path: path.to_owned(),
-            id: id.into(),
-            oid: None,
-            oid_basis: None,
-        }
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn socket_absence_requires_a_clean_route_and_enoent() {
-        use std::os::unix::fs::symlink;
-        let d = fs::canonicalize(tmp("socket-absence")).unwrap();
-        let socket = d.join("s");
-        let fact = seen_input(socket.to_str().unwrap(), SOCKET_ABSENT);
-        let root = seen_input(d.to_str().unwrap(), SOCKET_ROOT);
-        let inputs = [fact, root];
-        assert!(verify(&d, &inputs, true).is_empty());
-        assert_eq!(
-            verify(&d, &inputs[..1], true)[0].why,
-            "socket proof belongs to another checkout"
-        );
-        let other = tmp("socket-other-checkout");
-        assert_eq!(
-            verify(&other, &inputs, true)[0].why,
-            "socket proof belongs to another checkout"
-        );
-        fs::remove_dir_all(other).unwrap();
-        assert!(route_is_symlink_free(&d.join("missing-parent/s")));
-        assert!(!route_is_symlink_free(Path::new("relative.sock")));
-        #[cfg(target_os = "linux")]
-        {
-            // The proc policy, not a symlink or an unrelated I/O error, rejects these paths.
-            assert!(fs::symlink_metadata("/proc").unwrap().is_dir());
-            assert!(fs::symlink_metadata("/proc/1").unwrap().is_dir());
-            let missing = Path::new("/proc/1/stoop-socket-proof-missing");
-            assert_eq!(
-                fs::symlink_metadata(missing).unwrap_err().raw_os_error(),
-                Some(libc::ENOENT)
-            );
-            assert!(!route_is_symlink_free(missing));
-            assert!(fs::symlink_metadata("/tmp").unwrap().is_dir());
-            assert!(!route_is_symlink_free(Path::new(
-                "/tmp/../proc/1/stoop-socket-proof-missing"
-            )));
+    fn unknown_input_id_is_changed() {
+        let root = tmp("unknown-input-id");
+        for id in ["future:kind", "socket:absent", "socket:root"] {
+            let input = Input {
+                path: "missing".into(),
+                id: id.into(),
+                oid: None,
+                oid_basis: None,
+            };
+            let result = verify(&root, &[input], true);
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].why, "changed");
         }
-        assert!(socket_mismatch(&seen_input(
-            d.join("missing-parent/s").to_str().unwrap(),
-            SOCKET_ABSENT
-        ))
-        .is_none());
-        symlink("/proc/self/cwd/s", &socket).unwrap();
-        assert_eq!(verify(&d, &inputs, true)[0].why, "route changed");
-        fs::remove_file(&socket).unwrap();
-        symlink(d.join("missing-target"), &socket).unwrap();
-        assert_eq!(socket_mismatch(&inputs[0]).unwrap().why, "route changed");
-        fs::remove_file(&socket).unwrap();
-        fs::create_dir(d.join("other")).unwrap();
-        symlink(d.join("other"), d.join("parent")).unwrap();
-        let parent_link = seen_input(d.join("parent/s").to_str().unwrap(), SOCKET_ABSENT);
-        assert_eq!(socket_mismatch(&parent_link).unwrap().why, "route changed");
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        assert_eq!(
-            verify(&d, &inputs, true)
-                .into_iter()
-                .map(|m| (m.path, m.why))
-                .collect::<Vec<_>>(),
-            vec![(socket.to_str().unwrap().to_owned(), "appeared")]
-        );
-        drop(listener);
-        fs::remove_file(&socket).unwrap();
-        fs::write(&socket, b"not a directory").unwrap();
-        let nested = seen_input(socket.join("s").to_str().unwrap(), SOCKET_ABSENT);
-        assert_eq!(socket_mismatch(&nested).unwrap().why, "route changed");
-        for error in [libc::ENOTDIR, libc::EACCES] {
-            assert_eq!(
-                socket_stat_mismatch(Err(io::Error::from_raw_os_error(error))),
-                Some("unreadable")
-            );
-        }
-        assert_eq!(
-            socket_mismatch(&seen_input("relative.sock", SOCKET_ABSENT))
-                .unwrap()
-                .why,
-            "unreadable"
-        );
-        fs::remove_dir_all(d).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// On macOS a tracked name answers under its decomposed spelling: APFS and HFS+ compare names after

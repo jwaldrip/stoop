@@ -137,10 +137,11 @@ impl Fixture {
             .unwrap();
         let mut proof = store.load(proof_key).remove(0);
         if current_semantics {
-            // Exercise the recorded input shapes under current planner rules. The saved
-            // v12 fixture itself remains unchanged and is tested separately as too old.
-            proof.provenance.as_mut().unwrap().version =
-                crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
+            // Keep the historical inputs while using current overlay provenance.
+            let provenance = proof.provenance.as_mut().unwrap();
+            provenance.tracer = "overlay-nfs".into();
+            provenance.version = crate::trace::version::OVERLAY_VERSION;
+            provenance.contract = Some(2);
             proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
                 hook_floor: Some(Default::default()),
                 hook_enumeration_floor: Some(false),
@@ -309,9 +310,10 @@ fn pre_option_recorded_fixture_is_cold() {
         .into_iter()
         .find(|proof| {
             proof.allow_network.is_none()
-                && proof.provenance.as_ref().is_some_and(|p| {
-                    p.version == crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION
-                })
+                && proof
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|p| p.version == crate::trace::version::OVERLAY_VERSION)
         })
         .unwrap();
     let mut job = f.jobs.load("job-test").remove(0);

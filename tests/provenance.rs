@@ -96,7 +96,7 @@ fn current() -> serde_json::Value {
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "tracer": "ptrace-seccomp",
-        "version": tracer_version::TRACER_VERSION
+        "version": 15
     })
 }
 
@@ -189,7 +189,7 @@ fn a_different_tracer_or_version_cannot_use_the_proof() {
     p["tracer"] = "another-tracer".into();
     assert_cold(Some(p), "provenance changed");
     let mut p = current();
-    p["version"] = (tracer_version::TRACER_VERSION + 1).into();
+    p["version"] = (15 + 1).into();
     assert_cold(Some(p), "provenance changed");
 }
 

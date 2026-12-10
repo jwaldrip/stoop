@@ -76,7 +76,7 @@ pub(crate) fn doctor() -> Vec<String> {
         }
         Err(reason) => lines.push(format!("runtime hooks selected: none ({reason})")),
     }
-    if !crate::trace::supported() {
+    if !crate::overlay::available() {
         lines.push("runtime hooks are off without a complete tracer; set STOOP_SHIM_DIAGNOSTIC=1 for diagnostics only".into());
     }
     lines

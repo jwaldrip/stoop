@@ -1,8 +1,6 @@
 //! Placeholder parsing for commands that run in full.
 
 pub(crate) mod config;
-#[cfg(test)]
-mod registry;
 pub(crate) mod store;
 
 use super::safe;

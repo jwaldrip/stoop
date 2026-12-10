@@ -20,6 +20,7 @@ mod ledger;
 #[cfg(unix)]
 mod mcp;
 mod metrics;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod oid_attrs;
 mod outputs;
 mod overlay;

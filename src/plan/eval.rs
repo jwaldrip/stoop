@@ -440,7 +440,7 @@ fn known_github(name: &str) -> bool {
     name == "GITHUB_JOB" || crate::gha::context::VERIFIED_VARS.contains(&name)
 }
 
-use crate::trace::version::{MIN_PLANNABLE_OVERLAY_VERSION, MIN_PLANNABLE_RECORDER_VERSION};
+use crate::trace::version::MIN_PLANNABLE_OVERLAY_VERSION;
 
 /// Resolve only runner labels whose platform is known without executing the job.
 fn declared_platform(runs_on: &serde_json::Value) -> Option<(&'static str, &'static str)> {
@@ -461,26 +461,16 @@ fn declared_platform(runs_on: &serde_json::Value) -> Option<(&'static str, &'sta
     }
 }
 
-fn is_overlay_proof(proof: &Proof) -> bool {
-    proof
-        .provenance
-        .as_ref()
-        .is_some_and(|p| p.tracer.starts_with("overlay-"))
-}
-
 fn proof_platform(proof: &Proof, spec: &JobSpec, record: &JobRecord) -> Result<(), &'static str> {
     let p = proof.provenance.as_ref().ok_or("proof lacks provenance")?;
     let overlay = p.tracer.starts_with("overlay-");
-    let floor = if overlay {
-        MIN_PLANNABLE_OVERLAY_VERSION
-    } else {
-        MIN_PLANNABLE_RECORDER_VERSION
-    };
+    let floor = MIN_PLANNABLE_OVERLAY_VERSION;
     if p.version < floor {
         return Err("recorder too old: re-record");
     }
     if p.os != "linux"
-        || !(p.tracer == "ptrace-seccomp" || (overlay && p.contract == Some(2)))
+        || !overlay
+        || p.contract != Some(2)
         || !matches!(p.arch.as_str(), "x86_64" | "aarch64")
     {
         return Err("proof uses an unsupported platform or tracer");
@@ -802,18 +792,6 @@ fn evaluate(
                 format!("step {index}: probe cannot be evaluated"),
             );
         }
-        if !is_overlay_proof(proof)
-            && !crate::proof::satisfies_environment_floor(
-                proof,
-                &crate::proof::environment_floor(&loaded),
-                crate::proof::hook_enumeration_floor(&loaded),
-            )
-        {
-            return decision(
-                Code::Unplannable,
-                format!("step {index}: runtime hook dependencies are not bound by its proof"),
-            );
-        }
         proofs.push(loaded.swap_remove(proof_index));
     }
     evidence.steps = steps.len();
@@ -904,26 +882,7 @@ fn evaluate(
                 return $result
             };
         }
-        if let Some(input) = proof
-            .inputs
-            .iter()
-            .find(|input| input.id == crate::input::SOCKET_ABSENT)
-        {
-            stop!(decision(
-                Code::Unplannable,
-                format!(
-                    "step {index}: socket absence {} is host state the planner cannot check",
-                    input.path
-                ),
-            ));
-        }
         for input in &proof.inputs {
-            if input.id == crate::input::SOCKET_ROOT {
-                stop!(decision(
-                    Code::Unplannable,
-                    format!("step {index}: socket checkout {}", input.path)
-                ));
-            }
             if input.path.contains('\u{fffd}')
                 || input.path.chars().any(char::is_control)
                 || !(input.id == "a"
@@ -1288,12 +1247,9 @@ fn evaluate(
     Decision {
         skip: true,
         code: Code::Proved,
-        detail: if proofs.iter().any(is_overlay_proof) {
+        detail:
             "repository inputs match; outside inputs, environment, network and time are assumed"
-        } else {
-            "repository inputs match; outside inputs and environment are assumed"
-        }
-        .into(),
+                .into(),
         evidence: None,
         mismatches: Vec::new(),
         refusals: Vec::new(),
@@ -1552,9 +1508,9 @@ mod tests {
             provenance: Some(crate::trace::Provenance {
                 os: "linux".into(),
                 arch: "x86_64".into(),
-                tracer: "ptrace-seccomp".into(),
-                version: MIN_PLANNABLE_RECORDER_VERSION,
-                contract: None,
+                tracer: "overlay-nfs".into(),
+                version: MIN_PLANNABLE_OVERLAY_VERSION,
+                contract: Some(2),
             }),
             env: BTreeMap::new(),
             inputs,
@@ -1672,18 +1628,15 @@ mod tests {
     }
 
     #[test]
-    fn ptrace_current_version_keeps_its_planning_detail() {
+    fn old_tracer_provenance_is_not_plannable() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
-        p.provenance.as_mut().unwrap().version = crate::trace::version::TRACER_VERSION;
+        let provenance = p.provenance.as_mut().unwrap();
+        provenance.tracer = "ptrace-seccomp".into();
+        provenance.version = 15;
+        provenance.contract = None;
         f.install(vec![p]);
-        let result = f.decide(BTreeMap::new());
-        assert!(result.skip);
-        assert_eq!(result.code, Code::Proved);
-        assert_eq!(
-            result.detail,
-            "repository inputs match; outside inputs and environment are assumed"
-        );
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::ProofPlatform);
     }
 
     #[test]
@@ -1699,62 +1652,34 @@ mod tests {
     }
 
     #[test]
-    fn socket_markers_are_refused_for_every_observer() {
-        for marker in [crate::input::SOCKET_ABSENT, crate::input::SOCKET_ROOT] {
-            for overlay in [false, true] {
-                let mut f = Fixture::new();
-                let mut p = if overlay {
-                    overlay_proof(vec![])
-                } else {
-                    proof(vec![])
-                };
-                f.install(vec![p.clone()]);
-                assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-                p.inputs.push(input("socket", marker));
-                replace_first(&mut f, p);
-                let result = f.decide(BTreeMap::new());
-                assert_eq!(
-                    result.code,
-                    Code::Unplannable,
-                    "{marker} overlay={overlay}: {}",
-                    result.detail
-                );
-            }
+    fn unknown_input_ids_are_unplannable() {
+        for marker in ["future:kind", "socket:absent", "socket:root"] {
+            let mut f = Fixture::new();
+            let mut p = overlay_proof(vec![]);
+            f.install(vec![p.clone()]);
+            assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+            p.inputs.push(input("unknown", marker));
+            replace_first(&mut f, p);
+            assert_eq!(f.decide(BTreeMap::new()).code, Code::Unplannable);
         }
     }
 
     #[test]
-    fn overlay_does_not_require_hook_floors_but_ptrace_does() {
+    fn overlay_does_not_require_hook_floors() {
         for field in ["names", "enumeration", "legacy"] {
-            for overlay in [false, true] {
-                let mut f = Fixture::new();
-                let mut p = if overlay {
-                    overlay_proof(vec![])
-                } else {
-                    proof(vec![])
-                };
-                f.install(vec![p.clone()]);
-                assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
-                let relevance = p.env_relevance.as_mut().unwrap();
-                match field {
-                    "names" => relevance.hook_floor = None,
-                    "enumeration" => relevance.hook_enumeration_floor = None,
-                    "legacy" => relevance.hook_floor_legacy = true,
-                    _ => unreachable!(),
-                }
-                replace_first(&mut f, p);
-                let result = f.decide(BTreeMap::new());
-                assert_eq!(
-                    result.code,
-                    if overlay {
-                        Code::Proved
-                    } else {
-                        Code::Unplannable
-                    },
-                    "{field} overlay={overlay}: {}",
-                    result.detail
-                );
+            let mut f = Fixture::new();
+            let mut p = overlay_proof(vec![]);
+            f.install(vec![p.clone()]);
+            assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+            let relevance = p.env_relevance.as_mut().unwrap();
+            match field {
+                "names" => relevance.hook_floor = None,
+                "enumeration" => relevance.hook_enumeration_floor = None,
+                "legacy" => relevance.hook_floor_legacy = true,
+                _ => unreachable!(),
             }
+            replace_first(&mut f, p);
+            assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved, "{field}");
         }
     }
 
@@ -2169,62 +2094,25 @@ mod tests {
         assert_eq!(decision.code, Code::OldProof, "{}", decision.detail);
     }
 
-    fn assert_socket_absence_is_unplannable(mut f: Fixture, socket: std::path::PathBuf) {
-        let name = socket.to_str().unwrap().to_owned();
-        let mut inputs = vec![input(&name, crate::input::SOCKET_ABSENT)];
-        if socket.parent() == Some(f.root.as_path()) {
-            inputs.push(input("s", "a"));
-        }
-        f.install(vec![proof(inputs)]);
-        let missing = f.decide(BTreeMap::new());
-        assert!(!missing.skip);
-        assert_eq!(missing.code, Code::Unplannable);
-        assert!(missing.detail.contains(&name), "{}", missing.detail);
-        assert!(missing
-            .detail
-            .contains("host state the planner cannot check"));
-        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let appeared = f.decide(BTreeMap::new());
-        assert!(!appeared.skip);
-        assert_eq!(appeared.code, Code::Unplannable);
-        assert!(appeared.detail.contains(&name), "{}", appeared.detail);
-        drop(listener);
-        fs::remove_file(socket).unwrap();
-    }
-
-    #[test]
-    fn outside_socket_absence_is_unplannable() {
-        let f = Fixture::new();
-        let socket = f.root.with_extension("sock");
-        assert_socket_absence_is_unplannable(f, socket);
-    }
-
-    #[test]
-    fn in_repository_socket_absence_is_unplannable() {
-        let f = Fixture::new();
-        let socket = f.root.join("s");
-        assert_socket_absence_is_unplannable(f, socket);
-    }
-
     #[test]
     fn proof_platform_is_bound_to_declared_or_recorded_job_platform() {
         let cases = [
             (
                 "ubuntu-24.04-arm",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 None,
                 Code::ProofPlatform,
             ),
             ("ubuntu-latest", None, None, Code::ProofPlatform),
             (
                 "custom-runner",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 Some(("Linux", "X64")),
                 Code::Proved,
             ),
             (
                 "custom-runner",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 Some(("Linux", "ARM64")),
                 Code::ProofPlatform,
             ),
@@ -2236,7 +2124,7 @@ mod tests {
             ),
             (
                 "custom-runner",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 None,
                 Code::ProofPlatform,
             ),
@@ -2248,25 +2136,25 @@ mod tests {
             ),
             (
                 "windows-latest",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 None,
                 Code::ProofPlatform,
             ),
             (
                 "custom-runner",
-                Some(("linux", "x86_64", "ptrace-seccomp")),
+                Some(("linux", "x86_64", "overlay-nfs")),
                 Some(("Windows", "X64")),
                 Code::ProofPlatform,
             ),
             (
                 "custom-runner",
-                Some(("linux", "riscv64", "ptrace-seccomp")),
+                Some(("linux", "riscv64", "overlay-nfs")),
                 Some(("Linux", "riscv64")),
                 Code::ProofPlatform,
             ),
             (
                 "custom-runner",
-                Some(("windows", "x86_64", "ptrace-seccomp")),
+                Some(("windows", "x86_64", "overlay-nfs")),
                 Some(("Windows", "X64")),
                 Code::ProofPlatform,
             ),
@@ -2279,8 +2167,8 @@ mod tests {
                 os: os.into(),
                 arch: arch.into(),
                 tracer: tracer.into(),
-                version: MIN_PLANNABLE_RECORDER_VERSION,
-                contract: None,
+                version: MIN_PLANNABLE_OVERLAY_VERSION,
+                contract: Some(2),
             });
             f.install(vec![p]);
             if let Some((os, arch)) = host {
@@ -2296,7 +2184,7 @@ mod tests {
 
     #[test]
     fn older_recorder_semantics_are_not_plannable() {
-        let current = crate::trace::version::TRACER_VERSION;
+        let current = crate::trace::version::OVERLAY_VERSION;
         for (version, expected) in [(current - 1, Code::ProofPlatform), (current, Code::Proved)] {
             let mut f = Fixture::new();
             let mut p = proof(vec![]);
@@ -2317,16 +2205,19 @@ mod tests {
     fn version_14_unix_peer_proofs_are_not_plannable() {
         let mut f = Fixture::new();
         let mut p = proof(vec![]);
-        p.provenance.as_mut().unwrap().version = 14;
+        let provenance = p.provenance.as_mut().unwrap();
+        provenance.version = 14;
+        provenance.tracer = "ptrace-seccomp".into();
+        provenance.contract = None;
         f.install(vec![p]);
         let result = f.decide(BTreeMap::new());
         assert_eq!(result.code, Code::ProofPlatform, "{}", result.detail);
-        assert!(result.detail.contains("recorder too old: re-record"));
+        assert!(result.detail.contains("unsupported platform or tracer"));
     }
 
     #[test]
     fn older_recorder_is_blocked_on_custom_runner_host_fallback() {
-        let current = crate::trace::version::TRACER_VERSION;
+        let current = crate::trace::version::OVERLAY_VERSION;
         for (version, expected) in [(current - 1, Code::ProofPlatform), (current, Code::Proved)] {
             let mut f = Fixture::new();
             f.spec.runs_on = serde_json::json!("custom-runner");
@@ -2350,10 +2241,10 @@ mod tests {
     }
 
     #[test]
-    fn recorder_semantics_floor_tracks_the_production_tracer_version() {
+    fn recorder_semantics_floor_tracks_the_overlay_version() {
         assert_eq!(
-            MIN_PLANNABLE_RECORDER_VERSION,
-            crate::trace::version::TRACER_VERSION
+            MIN_PLANNABLE_OVERLAY_VERSION,
+            crate::trace::version::OVERLAY_VERSION
         );
     }
 

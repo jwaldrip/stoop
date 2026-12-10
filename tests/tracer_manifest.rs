@@ -196,7 +196,19 @@ fn tests_in_file(
         assert_eq!(depth, 0, "unclosed test {path}::{name}");
         let id = format!("{path}::{name}");
         all.insert(id.clone());
-        if has_tracer_pin(&tokens[start + 1..end - 1]) {
+        let removed = tokens[i + 4..function].windows(5).any(|part| {
+            matches!(
+                part,
+                [
+                    Token::Symbol(b'#'),
+                    Token::Symbol(b'['),
+                    Token::Word("ignore"),
+                    Token::Symbol(b'='),
+                    Token::String("removed in Z1" | "removed in Z2"),
+                ]
+            )
+        });
+        if removed || has_tracer_pin(&tokens[start + 1..end - 1]) {
             pinned.insert(id);
         }
         i = end;

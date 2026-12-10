@@ -44,10 +44,6 @@ pub enum Observer {
     #[default]
     Auto,
     Overlay,
-    #[cfg(test)]
-    Ptrace,
-    #[cfg(any(test, target_os = "macos"))]
-    Dtrace,
 }
 
 #[derive(Clone, Default)]
@@ -804,14 +800,7 @@ fn reported_reason_code(reason_code: &'static str, why: &str) -> &'static str {
 
 #[cfg(test)]
 fn tracer_fixture_opts() -> Opts {
-    Opts {
-        observer: if cfg!(target_os = "macos") {
-            Observer::Dtrace
-        } else {
-            Observer::Ptrace
-        },
-        ..Opts::default()
-    }
+    Opts::default()
 }
 
 #[cfg(test)]
@@ -874,9 +863,9 @@ mod env_diagnostics_tests {
         }))
         .unwrap();
         proof.cwd = Some(String::new());
-        proof.provenance = Some(trace::Provenance::current());
+        proof.provenance = Some(trace::Provenance::overlay());
         proof.allow_network = Some(false);
-        if trace::supported() {
+        if crate::overlay::available() {
             proof.ignore = Some(
                 crate::ignore::catalog_ignore(&root, &[], &[])
                     .unwrap()
@@ -927,7 +916,7 @@ mod env_diagnostics_tests {
             &crate::ignore::Ignore::recorded(saved[0].ignore.as_deref())
         )
         .is_empty());
-        if trace::supported() {
+        if crate::overlay::available() {
             assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, Some(0));
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -1190,9 +1179,9 @@ mod env_diagnostics_tests {
         .unwrap();
         for proof in [&mut old, &mut newer] {
             proof.cwd = Some(String::new());
-            proof.provenance = Some(trace::Provenance::current());
+            proof.provenance = Some(trace::Provenance::overlay());
             proof.allow_network = Some(false);
-            if trace::supported() {
+            if crate::overlay::available() {
                 proof.ignore = Some(
                     crate::ignore::catalog_ignore(&root, &[], &[])
                         .unwrap()
@@ -1235,7 +1224,7 @@ mod env_diagnostics_tests {
             })
         };
         assert_eq!(hit(&cx).unwrap().created, 2);
-        if trace::supported() {
+        if crate::overlay::available() {
             assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, Some(0));
         }
         cx.env_now = env(&[("GITHUB_DYNAMIC", "changed")]);
@@ -1243,7 +1232,7 @@ mod env_diagnostics_tests {
             hit(&cx).is_none(),
             "a weaker earlier proof supplied a stale hit"
         );
-        if trace::supported() {
+        if crate::overlay::available() {
             assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, None);
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -1277,9 +1266,9 @@ mod env_diagnostics_tests {
             &command_mentions(&opts),
         ));
         older.cwd = Some(String::new());
-        older.provenance = Some(trace::Provenance::current());
+        older.provenance = Some(trace::Provenance::overlay());
         older.allow_network = Some(false);
-        if trace::supported() {
+        if crate::overlay::available() {
             older.ignore = Some(
                 crate::ignore::catalog_ignore(&root, &[], &[])
                     .unwrap()
@@ -1328,7 +1317,7 @@ mod env_diagnostics_tests {
         let floor = crate::proof::environment_floor(&proofs);
         assert!(crate::proof::hook_enumeration_floor(&proofs));
         assert!(!has_environment_floor(&older, &floor, true, &opts));
-        if trace::supported() {
+        if crate::overlay::available() {
             assert_eq!(lookup_until(&cx, "k", 0).unwrap().hit_idx, None);
         }
         std::fs::remove_dir_all(root).unwrap();
@@ -1356,7 +1345,7 @@ mod env_diagnostics_tests {
                     argv: vec!["/usr/bin/false".into()],
                     literal: true,
                     no_metrics: true,
-                    observer: Observer::Ptrace,
+                    observer: Observer::Auto,
                     quiet: true,
                     ..Opts::default()
                 },
@@ -2021,6 +2010,7 @@ thread_local! {
 }
 
 /// Only the active guard's exact maintenance settings can be ignored by an OID capture.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn guarded_maintenance_env_is_clean() -> bool {
     if !FRESH_MAINTENANCE_ENV.with(std::cell::Cell::get) {
         return false;
@@ -3324,7 +3314,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         plain_argv: o.argv.clone(),
     });
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if overlay_requested(&o) && !env_switch("STOOP_OFF", true) {
+    if !env_switch("STOOP_OFF", true) {
         let refusal = match inherited_checkout_descriptor(&root) {
             Ok(Some((fd, path))) => Some(format!(
                 "descriptor {fd} is a file inside the checkout that was opened before the run: {}",
@@ -3497,15 +3487,10 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         }
     }
     if !observer_available(&o) {
-        let reason = if overlay_requested(&o) {
-            observer_launch_error(
-                &o,
-                &crate::overlay::unavailable_reason()
-                    .unwrap_or_else(|| trace::UNAVAILABLE.to_owned()),
-            )
-        } else {
-            trace::UNAVAILABLE.to_owned()
-        };
+        let reason = observer_launch_error(
+            &o,
+            &crate::overlay::unavailable_reason().unwrap_or_else(|| trace::UNAVAILABLE.to_owned()),
+        );
         if !explain && !o.no_record && env_switch("STOOP_SHIM_DIAGNOSTIC", false) {
             if let Some(outcome) = shim_diagnostic(&o, &cwd, &key) {
                 return outcome;
@@ -4869,21 +4854,6 @@ fn publish_shared(
             "command does not match its shared key".into(),
         ));
     }
-    if proof
-        .inputs
-        .iter()
-        .chain(proof.priors.iter().flatten())
-        .any(|input| {
-            matches!(
-                input.id.as_str(),
-                crate::input::SOCKET_ABSENT | crate::input::SOCKET_ROOT
-            )
-        })
-    {
-        return Err(SharedPublishError::LocalOnly(
-            "socket-absence facts are not shared yet".into(),
-        ));
-    }
     let (pathset, content) = proof
         .shared_index()
         .ok_or_else(|| SharedPublishError::LocalOnly("proof has an unshareable pathset".into()))?;
@@ -6084,13 +6054,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
     };
     let command_started = Instant::now();
-    let trace = match launch_traced(
-        cx,
-        &o.argv,
-        &ignore,
-        &real_root,
-        o.allow_network || !o.probes.is_empty(),
-    ) {
+    let trace = match launch_traced(cx, &o.argv, &ignore, &real_root) {
         Ok(t) => t,
         Err(e) => {
             if !o.quiet {
@@ -6662,25 +6626,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
 }
 
-fn trace_scope<'a>(root: &'a Path, real_root: &Path, ignore: &'a Ignore) -> trace::Scope<'a> {
-    trace::Scope {
-        root,
-        real_root: real_root.to_path_buf(),
-        ignore,
-        observe_reads: false,
-        consumption_candidates: None,
-        unit_floor: false,
-        oid_epoch: cfg!(target_os = "linux")
-            .then(|| crate::oid_attrs::capture(real_root))
-            .flatten()
-            .map(Arc::new),
-    }
-}
-
-fn overlay_requested(options: &Opts) -> bool {
-    matches!(options.observer, Observer::Auto | Observer::Overlay)
-}
-
 fn network_option_changed(proof: &Proof, options: &Opts) -> bool {
     proof.view.is_none() && proof.allow_network != Some(options.allow_network)
 }
@@ -6689,46 +6634,19 @@ fn recorded_allow_network(options: &Opts, trace: &Trace) -> bool {
     options.allow_network || trace.overlay_view.is_some()
 }
 
-fn observer_launch_error(options: &Opts, reason: &str) -> String {
-    if overlay_requested(options) {
-        format!("overlay could not start: {reason}")
-    } else {
-        reason.to_owned()
-    }
+fn observer_launch_error(_options: &Opts, reason: &str) -> String {
+    format!("overlay could not start: {reason}")
 }
 
-fn recorded_provenance(options: &Opts, trace: &Trace) -> trace::Provenance {
-    if trace.overlay_view.is_some() {
-        let mut provenance = trace::Provenance::overlay();
-        if let Some(frontend) = trace.overlay_frontend {
-            provenance.tracer = frontend.into();
-        }
-        return provenance;
+fn recorded_provenance(_options: &Opts, trace: &Trace) -> trace::Provenance {
+    let mut provenance = trace::Provenance::overlay();
+    if let Some(frontend) = trace.overlay_frontend {
+        provenance.tracer = frontend.into();
     }
-    #[cfg(target_os = "macos")]
-    if options.observer == Observer::Dtrace {
-        return trace::Provenance::dtrace();
-    }
-    let _ = options;
-    trace::Provenance::current()
+    provenance
 }
-fn observer_available(options: &Opts) -> bool {
-    match options.observer {
-        Observer::Auto | Observer::Overlay => crate::overlay::available(),
-        #[cfg(test)]
-        Observer::Ptrace => cfg!(target_os = "linux") && trace::supported(),
-        #[cfg(any(test, target_os = "macos"))]
-        Observer::Dtrace => {
-            #[cfg(target_os = "macos")]
-            {
-                trace::macos::capability().is_ok()
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                false
-            }
-        }
-    }
+fn observer_available(_options: &Opts) -> bool {
+    crate::overlay::available()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6743,56 +6661,33 @@ fn observer_matches(
     proof: &Proof,
     current_view: &std::cell::OnceCell<Option<String>>,
 ) -> ObserverMatch {
-    if overlay_requested(cx.o) {
-        if !proof
-            .provenance
-            .as_ref()
-            .is_some_and(trace::Provenance::is_overlay_match)
+    if !proof
+        .provenance
+        .as_ref()
+        .is_some_and(trace::Provenance::is_overlay_match)
+    {
+        return ObserverMatch::ProvenanceChanged;
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        let view = current_view.get_or_init(|| {
+            overlay_view(cx.root, cx.store.path())
+                .ok()
+                .map(|view| view.hash)
+        });
+        if view
+            .as_deref()
+            .is_some_and(|view| proof.view.as_deref() == Some(view))
         {
-            return ObserverMatch::ProvenanceChanged;
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        {
-            let view = current_view.get_or_init(|| {
-                overlay_view(cx.root, cx.store.path())
-                    .ok()
-                    .map(|view| view.hash)
-            });
-            return if view
-                .as_deref()
-                .is_some_and(|view| proof.view.as_deref() == Some(view))
-            {
-                ObserverMatch::Match
-            } else {
-                ObserverMatch::ViewChanged
-            };
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        {
-            let _ = current_view;
-            return ObserverMatch::ViewChanged;
+            ObserverMatch::Match
+        } else {
+            ObserverMatch::ViewChanged
         }
     }
-    #[cfg(target_os = "macos")]
-    let provenance_matches = if cx.o.observer == Observer::Dtrace {
-        proof.provenance.as_ref().is_some_and(|p| {
-            p.os == std::env::consts::OS
-                && p.arch == std::env::consts::ARCH
-                && p.tracer == trace::macos::tracer_name()
-                && p.version == trace::macos::TRACER_VERSION
-                && p.contract.is_none()
-        })
-    } else {
-        proof.provenance.as_ref().is_some_and(|p| p.is_current())
-    };
-    #[cfg(not(target_os = "macos"))]
-    let provenance_matches = proof.provenance.as_ref().is_some_and(|p| p.is_current());
-    if !provenance_matches || !observer_available(cx.o) {
-        ObserverMatch::ProvenanceChanged
-    } else if proof.view.is_some() {
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = (cx, current_view);
         ObserverMatch::ViewChanged
-    } else {
-        ObserverMatch::Match
     }
 }
 
@@ -7002,16 +6897,6 @@ mod overlay_view_tests {
             compute_view(&view),
             "2f03b2bd4f2982c54d4f63b6997e10604f8604cc981d5d075a9c679c994c73ed"
         );
-    }
-
-    #[test]
-    fn flip_auto_and_overlay_select_the_overlay() {
-        for observer in [Observer::Auto, Observer::Overlay] {
-            assert!(overlay_requested(&Opts {
-                observer,
-                ..Opts::default()
-            }));
-        }
     }
 
     #[test]
@@ -7280,7 +7165,7 @@ mod overlay_view_tests {
             "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": [],
             "provenance": {
                 "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
-                "tracer": "ptrace-seccomp", "version": trace::version::TRACER_VERSION
+                "tracer": "ptrace-seccomp", "version": 15
             },
             "allow_network": false
         }))
@@ -7854,59 +7739,28 @@ fn launch_traced(
     argv: &[OsString],
     ignore: &Ignore,
     real_root: &Path,
-    allow_network: bool,
 ) -> std::io::Result<Trace> {
     let launch = prepare_shims();
     let mut launch_ignore = ignore.clone();
     if let Some(shims) = &launch {
         shims.exclude(&mut launch_ignore, cx.root);
     }
-    let trace_scope = (!cx.o.no_record && !overlay_requested(cx.o))
-        .then(|| trace_scope(cx.root, real_root, &launch_ignore));
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
     let mut result = {
         let edits = launch.as_ref().map_or(&[][..], |shims| shims.edits());
         let _environment = LaunchEnvGuard::apply(edits);
-        let legacy = || {
-            #[cfg(target_os = "macos")]
-            if cx.o.observer == Observer::Dtrace {
-                return if let Some(shims) = &launch {
-                    trace::macos::record_with_shim(
-                        argv,
-                        cx.cwd,
-                        allow_network,
-                        trace_scope.as_ref(),
-                        shims.events(),
-                    )
-                } else {
-                    trace::macos::record(argv, cx.cwd, allow_network, trace_scope.as_ref())
-                };
-            }
-            if let Some(shims) = &launch {
-                trace::run_with_shim(
-                    argv,
-                    cx.cwd,
-                    allow_network,
-                    trace_scope.as_ref(),
-                    false,
-                    shims.events(),
-                )
-            } else {
-                trace::run(argv, cx.cwd, allow_network, trace_scope.as_ref(), false)
-            }
-        };
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
         {
-            if overlay_requested(cx.o) {
-                launch_overlay(cx, argv, real_root, &launch_ignore)
-            } else {
-                legacy()
-            }
+            launch_overlay(cx, argv, real_root, &launch_ignore)
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         {
-            legacy()
+            let _ = (cx, argv, real_root, &launch_ignore);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                trace::UNAVAILABLE,
+            ))
         }
     };
     match &mut result {
@@ -8223,18 +8077,11 @@ fn build_priors_with(trace: &Trace, held_absent: &BTreeSet<String>) -> Vec<Input
                     oid_basis: None,
                 };
             }
-            let basis = (!trace.oid_attrs_changed)
-                .then(|| trace.prior_oid_bases.get(path))
-                .flatten();
-            let oid = basis
-                .filter(|basis| basis.allows_oid())
-                .and_then(|_| trace.prior_oids.get(path).cloned());
-            let oid_basis = basis.cloned();
             Input {
                 path: path.clone(),
                 id: id.clone(),
-                oid,
-                oid_basis,
+                oid: None,
+                oid_basis: None,
             }
         })
         .collect()
@@ -8760,14 +8607,6 @@ mod flag_tests {
     }
 
     #[test]
-    fn whole_launch_scope_has_no_unit_floor() {
-        let root = std::path::Path::new("/");
-        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
-        let whole = super::trace_scope(root, root, &ignore);
-        assert!(!whole.unit_floor);
-    }
-
-    #[test]
     fn env_hash_matches_env_hashes() {
         let names = vec![
             "STOOP_S0B_ENV_PRESENT".to_string(),
@@ -9203,43 +9042,9 @@ mod tests {
     }
 
     #[test]
-    fn prior_oid_requires_unchanged_attributes_and_a_basis() {
+    fn overlay_priors_have_no_blob_id_or_basis() {
         let mut trace = Trace::default();
         trace.priors.insert("file".into(), "f:hash".into());
-        trace.prior_oids.insert("file".into(), "sha1:blob".into());
-        let prior = build_priors(&trace).pop().unwrap();
-        assert_eq!(prior.oid, None);
-        assert_eq!(prior.oid_basis, None);
-
-        let basis = crate::oid_attrs::OidBasis {
-            text: "unspecified".into(),
-            eol: "unspecified".into(),
-            crlf: "unspecified".into(),
-            filter: "unspecified".into(),
-            ident: "unspecified".into(),
-            working_tree_encoding: "unspecified".into(),
-            export_subst: "unspecified".into(),
-            autocrlf: "unset".into(),
-        };
-        trace.prior_oid_bases.insert("file".into(), basis.clone());
-        let prior = build_priors(&trace).pop().unwrap();
-        assert_eq!(prior.oid.as_deref(), Some("sha1:blob"));
-        assert_eq!(prior.oid_basis, Some(basis));
-
-        let mut converted = trace.prior_oid_bases["file"].clone();
-        converted.eol = "crlf".into();
-        trace
-            .prior_oid_bases
-            .insert("file".into(), converted.clone());
-        let prior = build_priors(&trace).pop().unwrap();
-        assert_eq!(prior.oid, None);
-        assert_eq!(prior.oid_basis, Some(converted.clone()));
-        trace.prior_oids.remove("file");
-        let prior = build_priors(&trace).pop().unwrap();
-        assert_eq!(prior.oid, None);
-        assert_eq!(prior.oid_basis, Some(converted));
-
-        trace.oid_attrs_changed = true;
         let prior = build_priors(&trace).pop().unwrap();
         assert_eq!(prior.oid, None);
         assert_eq!(prior.oid_basis, None);
@@ -9916,7 +9721,7 @@ mod lookup_seen_tests {
         }))
         .unwrap();
         proof.cwd = Some(String::new());
-        proof.provenance = Some(trace::Provenance::current());
+        proof.provenance = Some(trace::Provenance::overlay());
         proof.allow_network = Some(false);
         proof.ignore = Some(Ignore::new(&[], Some(&dir.join(".stoopignore")), &[]).patterns());
         let store = Store::new(dir.join("store"));
@@ -10095,7 +9900,7 @@ mod lookup_seen_tests {
             cwd: Some(String::new()),
             scope: None,
             shell_identity: None,
-            provenance: Some(trace::Provenance::current()),
+            provenance: Some(trace::Provenance::overlay()),
             env,
             inputs: vec![],
             outputs: vec![],
@@ -10208,7 +10013,7 @@ mod restored_lookup_tests {
             "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
         }))
         .unwrap();
-        proof.provenance = Some(trace::Provenance::current());
+        proof.provenance = Some(trace::Provenance::overlay());
         proof.outputs = vec![output("out"), output("out/file"), output("outside-output")];
         let store_path = root.join(".stoop");
         let outputs_path = store_path.join("outputs");
@@ -10448,7 +10253,7 @@ mod reason_override_tests {
                 "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
             }))
             .unwrap();
-            proof.provenance = Some(trace::Provenance::current());
+            proof.provenance = Some(trace::Provenance::overlay());
             proof.env = env.clone();
             proof.allow_network = Some(false);
             proof.env_relevance = Some(crate::env_relevance::record_all(
@@ -10494,7 +10299,7 @@ mod reason_override_tests {
         };
         // An unsupported tracer deliberately rejects every lookup. Exercise the matched
         // finish branch directly there; supported hosts must produce the hit via lookup.
-        let mut lookup = if !hooked_miss && !trace::supported() {
+        let mut lookup = if !hooked_miss && !crate::overlay::available() {
             let proofs = store.load("k");
             assert_eq!(proofs.len(), 1);
             Lookup {
@@ -10613,7 +10418,7 @@ mod role_fallback_tests {
     #[ignore = "removed in Z1"]
     fn unreadable_role_switches_fail_safe() {
         use std::os::unix::ffi::OsStringExt;
-        let observer = Observer::Ptrace;
+        let observer = Observer::Auto;
         if let Some(name) = std::env::var_os("STOOP_BAD_SWITCH_CHILD") {
             let name = name.to_str().unwrap();
             let fixture = Fixture::new();
@@ -10665,7 +10470,7 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         let before = f.bytes();
-        let observer = Observer::Ptrace;
+        let observer = Observer::Auto;
         let outcome = f.run(observer, false, "exit 7");
         assert_eq!(outcome.status, 7);
         assert_eq!(f.bytes(), before);
@@ -10687,7 +10492,7 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         std::fs::remove_dir_all(f.0.join("store")).unwrap();
-        let observer = Observer::Ptrace;
+        let observer = Observer::Auto;
         let outcome = f.run(observer, false, "exit 7");
         assert_eq!(outcome.status, 7);
         assert!(!f.0.join("store").exists(), "empty store was created");
@@ -10704,7 +10509,7 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         let before = f.bytes();
-        let observer = Observer::Ptrace;
+        let observer = Observer::Auto;
         let outcome = f.run(observer, true, "exit 7");
         assert_eq!(outcome.status, 7);
         assert_eq!(f.bytes(), before);
@@ -10723,7 +10528,7 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         let before = f.bytes();
-        let observer = Observer::Ptrace;
+        let observer = Observer::Auto;
         let outcome = f.run(observer, false, "exit 0");
         assert_eq!(outcome.status, 0);
         assert_eq!(f.bytes(), before);
@@ -10741,7 +10546,7 @@ mod role_fallback_tests {
         }
         let f = Fixture::new();
         let before = f.bytes();
-        let observer = Observer::Ptrace;
+        let observer = Observer::Auto;
         let outcome = f.run(observer, true, "exit 0");
         assert_eq!(outcome.status, 0);
         assert_eq!(f.bytes(), before);

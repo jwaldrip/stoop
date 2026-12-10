@@ -90,10 +90,10 @@ fn sh_key(script: &str, job: &str) -> String {
 }
 
 fn fixture_proof_digest(ignore: &Value, allow_network: Option<bool>) -> String {
-    let version = tracer_version::TRACER_VERSION;
+    let version = tracer_version::OVERLAY_VERSION;
     let option = serde_json::to_string(&allow_network).unwrap();
     let bytes = format!(
-        r#"[[],[],[],{{}},{{}},[],{ignore},{option},[],[],"",null,{{"os":"linux","arch":"x86_64","tracer":"ptrace-seccomp","version":{version}}},{{"env_relevance":{{"reasons":{{}},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[],"hook_enumeration_floor":false}}}}]"#
+        r#"[[],[],[],{{}},{{}},[],{ignore},{option},[],[],"",null,{{"os":"linux","arch":"x86_64","tracer":"overlay-nfs","version":{version},"contract":2}},{{"env_relevance":{{"reasons":{{}},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[],"hook_enumeration_floor":false}}}}]"#
     );
     format!("p-{}", &blake3::hash(bytes.as_bytes()).to_hex()[..32])
 }
@@ -184,9 +184,8 @@ impl Fixture {
             .unwrap()
             .as_secs();
         let sha = git(&self.source, &["rev-parse", "HEAD"]);
-        let version = tracer_version::TRACER_VERSION;
-        let provenance =
-            json!({"os":"linux", "arch":"x86_64", "tracer":"ptrace-seccomp", "version":version});
+        let version = tracer_version::OVERLAY_VERSION;
+        let provenance = json!({"os":"linux", "arch":"x86_64", "tracer":"overlay-nfs", "version":version, "contract":2});
         let ignore = json!([
             "/proc",
             "/sys",
