@@ -22,7 +22,8 @@ impl Workspace {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        support::git(&dir, &["init", "-q"]);
         Self(fs::canonicalize(dir).unwrap())
     }
 
@@ -146,7 +147,12 @@ fn old_tracer_proof_is_replaced_by_reusable_overlay_proof() {
     assert_ne!(new_proof, old_proof);
     let document: serde_json::Value = serde_json::from_slice(&new_proof).unwrap();
     let provenance = &document["proofs"][0]["provenance"];
-    assert_eq!(provenance["tracer"], "overlay-nfs");
+    assert!(
+        provenance["tracer"]
+            .as_str()
+            .is_some_and(|tracer| tracer.starts_with("overlay-")),
+        "{provenance}"
+    );
     assert_eq!(provenance["version"], tracer_version::OVERLAY_VERSION);
     assert_eq!(provenance["contract"], 2);
 

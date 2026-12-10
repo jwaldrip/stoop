@@ -37,7 +37,6 @@ jobs:
           jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name)\t\(.executable)"' "$RUNNER_TEMP/build.json" | sort > "$RUNNER_TEMP/targets.tsv"
       - name: Run test targets under overlay
         env:
-          STOOP_OBSERVER: overlay
           STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
           SHARD: ${{ matrix.shard }}
         run: |
@@ -60,6 +59,24 @@ jobs:
             if [ "$rc" -ne 0 ]; then failed=1; fi
           done < "$RUNNER_TEMP/targets.tsv"
           exit "$failed"
+      - name: Run bind-mount alias tests
+        if: matrix.shard == 0
+        env:
+          STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          sudo -n true
+          executable="$(awk -F '\t' '$1 == "read_identity" { print $2; exit }' "$RUNNER_TEMP/targets.tsv")"
+          test -n "$executable"
+          for name in bind_mount_entry_change_does_not_refuse_the_original_listing chmod_directory_through_bind_alias_is_recorded; do
+            log="$RUNNER_TEMP/logs/bind-$name.log"
+            if ! "$executable" --exact "$name" --ignored --nocapture > "$log" 2>&1; then
+              cat "$log"
+              exit 1
+            fi
+            cat "$log"
+            grep -Eq '^test result: ok\. 1 passed;' "$log"
+          done
       - name: Upload per-target logs
         if: always()
         uses: actions/upload-artifact@v4

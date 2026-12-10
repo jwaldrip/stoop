@@ -147,7 +147,7 @@ jobs:
 
   macos:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    name: build and unit tests (macOS, untraced)
+    name: build and tests (macOS, overlay default)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

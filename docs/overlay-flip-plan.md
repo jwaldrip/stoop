@@ -1,3 +1,5 @@
+This is the historical plan, including its pre-flip descriptions and gates. The Z1 tree removes the development observer switch and the old observers; the plan's remaining Z2 work is separate.
+
 This spec was written by a planner on the configured plan model, without editing, mounting, pushing or calling a GitHub write API. The delivery owner amended it on 2026-12-09 after the maintainer answered its questions. The amendments are applied in place below; this section records them.
 
 **The maintainer's answers** (ask of 2026-12-09, result `{"q1":"none","q2":"together"}`; the full record is §6).

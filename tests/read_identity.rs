@@ -997,7 +997,7 @@ fn missing_parent_write_does_not_hide_external_edit() {
 
 #[test]
 #[ignore = "requires sudo mount --bind on an isolated Linux CI runner"]
-fn chmod_directory_through_bind_alias_keeps_v9_recording() {
+fn chmod_directory_through_bind_alias_is_recorded() {
     use std::os::unix::fs::PermissionsExt;
     struct Mount(PathBuf);
     impl Drop for Mount {

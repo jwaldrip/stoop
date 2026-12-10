@@ -1,5 +1,7 @@
 # Overlay observer design
 
+This is a historical design snapshot of the named wave 3 commit, not the current observer selection. In the Z1 tree, the overlay is the only observer; `auto` and `overlay` select it, and the former development selectors are removed.
+
 This record describes the overlay as it stands at commit `2d14b0ce`, the head of the wave 3 integration branch ([PR #326](https://github.com/jwaldrip/stoop/pull/326)) when this revision was written. The source under `src/` and `tests/` at that commit is the same as at `2d2d07e6`; the later commit changes only `scripts/overlay-cli-proof.sh`. `origin/main` at `dc04f34f` does not have this code yet: its overlay source is the wave 2 integration at `b3c7b538`. The released observer is still the syscall tracer: ptrace on Linux, and DTrace on macOS only when `STOOP_MACOS_TRACE=dtrace` is set. On this commit, `--observer overlay` selects the overlay. `auto` uses the tracer on Linux. On macOS, `auto` runs without a proof unless `STOOP_MACOS_TRACE=dtrace` is set (`observer_available` in `src/run.rs`, lines 6548 to 6550; `supported` in `src/trace/mod.rs`, lines 50 to 60). The default changes only in the release described in [the flip plan](overlay-flip-plan.md).
 
 A claim that depends on an open pull request names that pull request. A requirement that the flip adds, and that this commit does not have, is marked as a requirement.
