@@ -169,6 +169,7 @@ fi
 STOOP_OVERLAY_TIERS=nfs-sudo \
   run_command nfs-reuses-fuse "stoop: skip interchange:" "$I" "$T/fuse-store" interchange \
   /bin/sh -c 'cat in >/dev/null'
+grep -F 'stoop: skip interchange:' "$T/nfs-reuses-fuse.out" || true
 
 STOOP_OVERLAY_TIERS=nfs-sudo \
   run_command nfs-record "stoop: recorded " "$I" "$T/nfs-store" interchange \
@@ -183,6 +184,7 @@ fi
 STOOP_OVERLAY_TIERS="$fuse_tier" \
   run_command fuse-reuses-nfs "stoop: skip interchange:" "$I" "$T/nfs-store" interchange \
   /bin/sh -c 'cat in >/dev/null'
+grep -F 'stoop: skip interchange:' "$T/fuse-reuses-nfs.out" || true
 
 # The empty checkout has no inputs for an executable outside the checkout.
 run_command noop-record "stoop: recorded " "$NOOP" "$T/noop-store" noop /bin/true
