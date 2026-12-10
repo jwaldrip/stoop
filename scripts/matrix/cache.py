@@ -29,6 +29,7 @@ class WorkloadCache:
                 shutil.copytree(Path(seed) / ".matrix-cache-seeds" / "npm", npm)
             self.paths["npm"] = npm
             self.env["npm_config_cache"] = str(npm)
+            self.env["npm_config_offline"] = "true"
         except BaseException:
             shutil.rmtree(self.base)
             raise
