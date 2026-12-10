@@ -1096,6 +1096,7 @@ fn symlink_targets_use_physical_path_attributes() {
 
 #[test]
 fn changing_attribute_sources_drops_previously_captured_oids() {
+    let mut failures = Vec::new();
     for (name, mutation) in [
         ("root", "printf '# changed\\n' > .gitattributes"),
         ("nested", "printf '# changed\\n' > nested/.gitattributes"),
@@ -1137,11 +1138,13 @@ fn changing_attribute_sources_drops_previously_captured_oids() {
             Some(format!("f:{}", hash(b"before\n")).as_str())
         );
         for (field, item) in [("input", input), ("prior", prior)] {
-            assert!(item["oid"].is_null(), "{name} {field}: {item}");
-            assert!(item.get("oid_basis").is_none(), "{name} {field}: {item}");
+            if !item["oid"].is_null() || item.get("oid_basis").is_some() {
+                failures.push(format!("{name} {field}: {item}"));
+            }
         }
         w.clean();
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
