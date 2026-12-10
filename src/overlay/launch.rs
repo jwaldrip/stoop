@@ -9,6 +9,8 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::ExitStatus;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use super::Running;
 
@@ -61,3 +63,66 @@ pub struct LaunchError {
     /// Completed child status, retained even if teardown failed.
     pub status: Option<ExitStatus>,
 }
+
+/// How long a mounted root may take to answer the mount check before its tier is reported
+/// unavailable. The value comes from the healthy checks logged under STOOP_DEBUG.
+pub(crate) const MOUNT_CHECK_LIMIT: Duration = Duration::from_millis(10_000);
+
+/// The name looked up under each root by the mount check. Any answer proves the server is
+/// there, so the name is not expected to exist.
+pub(crate) const MOUNT_CHECK_NAME: &str = ".stoop-mount-check";
+
+/// The outcome of the mount check.
+pub(crate) enum MountCheck {
+    Answered(Duration),
+    TimedOut(Duration),
+    Failed(io::Error),
+}
+
+/// Stats each root and looks up `MOUNT_CHECK_NAME` under it, on a worker thread, and waits
+/// at most `limit`. A server that stops answering blocks the worker, not the caller. The
+/// caller then reports the tier unavailable, and its process exits or unmounts the root,
+/// which ends the worker.
+pub(crate) fn check_mounts(roots: Vec<PathBuf>, limit: Duration) -> MountCheck {
+    let started = Instant::now();
+    let (sender, receiver) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("overlay-mount-check".into())
+        .spawn(move || {
+            let result = roots.iter().try_for_each(|root| {
+                std::fs::metadata(root)?;
+                match std::fs::symlink_metadata(root.join(MOUNT_CHECK_NAME)) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                    _ => Ok(()),
+                }
+            });
+            let _ = sender.send(result);
+        });
+    if let Err(error) = spawned {
+        return MountCheck::Failed(error);
+    }
+    match receiver.recv_timeout(limit) {
+        Ok(Ok(())) => MountCheck::Answered(started.elapsed()),
+        Ok(Err(error)) => MountCheck::Failed(error),
+        Err(RecvTimeoutError::Timeout) => MountCheck::TimedOut(limit),
+        Err(RecvTimeoutError::Disconnected) => {
+            MountCheck::Failed(io::Error::other("mount check stopped"))
+        }
+    }
+}
+
+/// The check as a launcher reports it: the elapsed time when it passed, else the reason.
+pub(crate) fn mount_check_result(check: MountCheck) -> io::Result<Duration> {
+    match check {
+        MountCheck::Answered(elapsed) => Ok(elapsed),
+        MountCheck::TimedOut(limit) => Err(io::Error::other(format!(
+            "mount did not answer within {} ms",
+            limit.as_millis()
+        ))),
+        MountCheck::Failed(error) => Err(io::Error::other(format!("mount check failed: {error}"))),
+    }
+}
+
+/// The prefix of a reason that refuses the proof while the command keeps its status. The
+/// launcher uses it for a refusal it chose, such as a process that outlived the command.
+pub(crate) const NOT_RECORDED: &str = "not recorded: ";

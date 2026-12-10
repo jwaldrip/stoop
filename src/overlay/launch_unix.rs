@@ -65,7 +65,9 @@ impl Drop for SignalGuard {
     }
 }
 
-use super::launch::{LaunchError, LaunchSpec, Launcher, StdioMode};
+use super::launch::{
+    LaunchError, LaunchSpec, Launcher, StdioMode, MOUNT_CHECK_LIMIT, MOUNT_CHECK_NAME, NOT_RECORDED,
+};
 use super::{Bind, Running};
 
 pub(crate) struct MacLauncher;
@@ -534,13 +536,27 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             }
         }
     }
-    // Opening a root is the first access macOS privacy controls can refuse. Like the
-    // command start below, it blocks for as long as the server stays silent.
+    // Opening a root and looking under it is the first access macOS privacy controls can refuse.
+    // A server that stops answering stops the tier here, within the mount check limit.
     if failure.is_none() {
         let roots: Vec<PathBuf> = mounted.iter().map(|(root, _)| root.clone()).collect();
-        match run_watched(&control, move |_| probe(&roots)) {
-            Ok(Watched::Done(Ok(()))) => {}
+        let checked = std::time::Instant::now();
+        match run_watched(&control, Some(MOUNT_CHECK_LIMIT), move |_| probe(&roots)) {
+            Ok(Watched::Done(Ok(()))) => {
+                if debug {
+                    eprintln!(
+                        "stoop: mount check answered in {:.2} ms",
+                        checked.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
             Ok(Watched::Done(Err(reason))) => failure = Some(reason),
+            Ok(Watched::TimedOut) => {
+                failure = Some(format!(
+                    "mount did not answer within {} ms",
+                    MOUNT_CHECK_LIMIT.as_millis()
+                ))
+            }
             Ok(Watched::OwnerExited(_)) => failure = Some("owner exited before command".into()),
             Err(e) => failure = Some(e.to_string()),
         }
@@ -580,13 +596,28 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             if debug {
                 eprintln!("stoop: overlay starting command");
             }
-            match run_watched(&control, start) {
+            match run_watched(&control, None, start) {
                 Ok(Watched::Done(Ok(mut child))) => {
                     let _ = writeln!(control, "pid {}", child.id());
                     match wait_child(&mut child, &control, Duration::MAX, true) {
                         Ok(Some(status)) => {
                             command_status = Some(status);
                             let _ = writeln!(control, "status {}", status.into_raw());
+                            // The unmount would leave a process the command started working in the
+                            // backing tree, so the proof is refused while one of them still runs.
+                            match live_descendants(child.id() as i32) {
+                                Ok(0) => {}
+                                Ok(_) => {
+                                    failure = Some(format!(
+                                        "{NOT_RECORDED}a process started by the command is still running"
+                                    ))
+                                }
+                                Err(e) => {
+                                    failure = Some(format!(
+                                        "{NOT_RECORDED}cannot tell whether a process started by the command is still running: {e}"
+                                    ))
+                                }
+                            }
                         }
                         Ok(None) => failure = Some("owner exited during command".into()),
                         Err(e) => failure = Some(e.to_string()),
@@ -595,6 +626,10 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                 Ok(Watched::Done(Err(e))) => {
                     let _ = control.write_all(b"not_started\n");
                     failure = Some(e.to_string());
+                }
+                Ok(Watched::TimedOut) => {
+                    let _ = control.write_all(b"not_started\n");
+                    failure = Some("command did not start".into());
                 }
                 Ok(Watched::OwnerExited(pending)) => {
                     failure = Some("owner exited while the command was starting".into());
@@ -710,14 +745,19 @@ enum Watched<T> {
     /// The invoking process exited first. The receiver yields the result once removing
     /// the mounts has released the worker.
     OwnerExited(mpsc::Receiver<T>),
+    /// The work did not finish within its limit. Its worker stays blocked until the mount
+    /// is removed, and the caller removes it.
+    TimedOut,
 }
 
-/// Runs `work` on another thread while this thread keeps watching the invoking process.
+/// Runs `work` on another thread while this thread keeps watching the invoking process,
+/// and gives up after `limit` when one is given.
 ///
 /// The mounts are hard: once the server stops answering, any access below a root blocks
 /// until the mount is removed, and only this thread removes it.
 fn run_watched<T: Send + 'static>(
     control: &UnixStream,
+    limit: Option<Duration>,
     work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
 ) -> io::Result<Watched<T>> {
     let (sender, receiver) = mpsc::channel();
@@ -728,10 +768,15 @@ fn run_watched<T: Send + 'static>(
         .spawn(move || {
             let _ = sender.send(work(&seen));
         })?;
+    let deadline = limit.map(|limit| std::time::Instant::now() + limit);
     loop {
         match receiver.recv_timeout(Duration::from_millis(25)) {
             Ok(value) => return Ok(Watched::Done(value)),
             Err(mpsc::RecvTimeoutError::Timeout) => {
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    abandoned.store(true, Ordering::SeqCst);
+                    return Ok(Watched::TimedOut);
+                }
                 if !owner_alive(control).unwrap_or(false) {
                     abandoned.store(true, Ordering::SeqCst);
                     return Ok(Watched::OwnerExited(receiver));
@@ -744,8 +789,75 @@ fn run_watched<T: Send + 'static>(
     }
 }
 
-/// Every mounted root must open before the command starts. `stat` still succeeds when
-/// macOS privacy controls deny a network volume, so only an open shows the denial.
+/// The zombie state of a process, as `pbi_status` reports it.
+const SZOMB: u32 = 5;
+
+/// Every process id on the machine.
+fn process_ids() -> io::Result<Vec<i32>> {
+    let mut pids: Vec<i32> = Vec::new();
+    loop {
+        let estimate = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if estimate <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        pids.resize(estimate as usize + 64, 0);
+        let bytes = i32::try_from(pids.len() * std::mem::size_of::<i32>())
+            .map_err(|_| io::Error::other("process table too large"))?;
+        let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
+        if listed <= 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (listed as usize) < pids.len() {
+            pids.truncate(listed as usize);
+            return Ok(pids);
+        }
+    }
+}
+
+/// Processes the command started that are still running: members of its process group, and
+/// processes started by those members. A process that leaves the group is not seen here.
+fn live_descendants(command: i32) -> io::Result<usize> {
+    let mut table = Vec::new();
+    for pid in process_ids()? {
+        if pid <= 0 {
+            continue;
+        }
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+        let got = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        // Another user's process, or one that has exited, reports nothing.
+        if got != size || info.pbi_status == SZOMB {
+            continue;
+        }
+        table.push((pid, info.pbi_ppid as i32, info.pbi_pgid as i32));
+    }
+    let mut members = std::collections::HashSet::from([command]);
+    loop {
+        let before = members.len();
+        for &(pid, parent, group) in &table {
+            if group == command || members.contains(&parent) {
+                members.insert(pid);
+            }
+        }
+        if members.len() == before {
+            break;
+        }
+    }
+    members.remove(&command);
+    Ok(members.len())
+}
+
+/// Every mounted root must open, and a lookup under it must be answered, before the command
+/// starts. `stat` still succeeds when macOS privacy controls deny a network volume, so only an
+/// open shows the denial. The lookup shows that the server answers requests, not only opens.
 fn probe(roots: &[PathBuf]) -> Result<(), String> {
     for root in roots {
         match std::fs::File::open(root) {
@@ -759,6 +871,14 @@ fn probe(roots: &[PathBuf]) -> Result<(), String> {
             Err(error) => {
                 return Err(format!(
                     "overlay mount at {} cannot be opened: {error}",
+                    root.display()
+                ));
+            }
+        }
+        if let Err(error) = std::fs::symlink_metadata(root.join(MOUNT_CHECK_NAME)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "overlay mount at {} did not answer a lookup: {error}",
                     root.display()
                 ));
             }

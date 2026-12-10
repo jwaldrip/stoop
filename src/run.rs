@@ -7347,9 +7347,14 @@ fn launch_overlay(
     trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
     if let Some(reason) = refusal {
-        trace
-            .unsound
-            .push(format!("overlay teardown or observation failed: {reason}"));
+        // A refusal the launcher chose keeps its own wording; a teardown or observation failure
+        // is labelled as one.
+        match reason.strip_prefix(crate::overlay::launch::NOT_RECORDED) {
+            Some(chosen) => trace.unsound.push(chosen.to_owned()),
+            None => trace
+                .unsound
+                .push(format!("overlay teardown or observation failed: {reason}")),
+        }
     }
     evidence.finish(&mut trace);
     Ok(trace)

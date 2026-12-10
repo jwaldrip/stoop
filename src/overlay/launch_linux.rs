@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use super::launch::{LaunchError, LaunchSpec, Launcher, StdioMode};
+use super::launch::{
+    check_mounts, mount_check_result, LaunchError, LaunchSpec, Launcher, StdioMode,
+    MOUNT_CHECK_LIMIT,
+};
 use super::Running;
 
 pub struct LinuxLauncher;
@@ -290,13 +293,15 @@ fn launch_request(
     } else {
         None
     };
-    // Once the helper has permission to spawn, a lost response cannot safely retry.
-    let mut started = req.fuse;
+    // `started` is set only by the line the first process writes once its command has spawned.
+    // Anything earlier is a start failure, which the launcher reports so the caller can try
+    // another tier or run the command without an overlay.
+    let mut started = false;
     let mut server_error = None;
     let mut reader = BufReader::new(stream);
-    // `started` is set conservatively before authorizing a FUSE child.
     let mut status = None;
     let mut clean = false;
+    let mut first_error: Option<String> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).map_err(|e| {
@@ -324,10 +329,8 @@ fn launch_request(
         } else if line == "clean" {
             clean = true;
         } else if let Some(message) = line.strip_prefix("error ") {
-            let _ = helper.wait();
-            let mut error = failure(io::Error::other(message.to_owned()), started, started);
-            error.status = status.map(ExitStatus::from_raw);
-            return Err(error);
+            // The helper still finishes its teardown, so keep reading until it closes the socket.
+            first_error.get_or_insert_with(|| message.to_owned());
         }
     }
     let helper_status = helper.wait().map_err(|e| {
@@ -335,9 +338,18 @@ fn launch_request(
         error.status = status.map(ExitStatus::from_raw);
         error
     })?;
-    if !helper_status.success() || !clean {
+    let confirmed = clean && helper_status.success();
+    if let Some(message) = first_error {
+        // The mounts live in the helper's own namespace, which is gone once the helper has
+        // exited. Before the command started, that is teardown enough, so the tier falls through.
+        let teardown_failed = (started && !confirmed) || server_error.is_some();
+        let mut error = failure(io::Error::other(message), started, teardown_failed);
+        error.status = status.map(ExitStatus::from_raw);
+        return Err(error);
+    }
+    if !confirmed {
         let mut error = failure(
-            io::Error::other("NFS helper did not confirm teardown"),
+            io::Error::other("helper did not confirm teardown"),
             started,
             started,
         );
@@ -351,7 +363,7 @@ fn launch_request(
     }
     status.map(ExitStatus::from_raw).ok_or_else(|| {
         failure(
-            io::Error::other("NFS helper did not report command status"),
+            io::Error::other("helper did not report command status"),
             started,
             started,
         )
@@ -517,6 +529,20 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         "",
     )
     .map_err(|error| stage_error("mount proc", error))?;
+    // The check answers from the command's own mount namespace, before anything starts. A
+    // mount whose server never answers stops the tier here, so the command cannot hang on it.
+    let roots: Vec<PathBuf> = req
+        .roots
+        .iter()
+        .map(|(root, _)| PathBuf::from(OsString::from_vec(root.clone())))
+        .collect();
+    let elapsed = mount_check_result(check_mounts(roots, MOUNT_CHECK_LIMIT))?;
+    if req.env.iter().any(|(key, _)| key == b"STOOP_DEBUG") {
+        eprintln!(
+            "stoop: mount check answered in {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
     let mut child = Command::new(OsString::from_vec(req.argv[0].clone()));
     child.args(req.argv[1..].iter().cloned().map(OsString::from_vec));
     child.env_clear();
@@ -555,8 +581,10 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
             Ok(())
         });
     }
-    writeln!(control, "started")?;
     let mut child = child.spawn()?;
+    // Written only once the command exists. A spawn or pre-exec failure is a start failure,
+    // so the launcher reports it as one and the caller runs the command without the overlay.
+    writeln!(control, "started")?;
     let status = child.wait()?;
     writeln!(control, "status {}", status.into_raw())?;
     Ok(())

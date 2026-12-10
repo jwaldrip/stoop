@@ -464,7 +464,8 @@ fn launch_with_signals(
         Ok(b'E') => {
             let _ = server.shutdown();
             drop(server);
-            return Err(reported_failure(&mut stream, &mut child, true));
+            // The guard reports whether its command started. A failed mount check stops it before that.
+            return Err(reported_failure(&mut stream, &mut child, false));
         }
         Ok(_) => Err(io::Error::other("invalid FUSE guard command response")),
         Err(error) => Err(error),

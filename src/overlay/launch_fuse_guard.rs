@@ -1090,6 +1090,19 @@ fn guard(mut control: UnixStream) -> i32 {
         }
         control.write_all(b"G")?;
         owner_ack(&mut control, b'R')?;
+        // The server answers from here on. Check the roots before the command can reach them,
+        // so a mount that accepts the handshake and never answers cannot hang the command.
+        let elapsed =
+            crate::overlay::launch::mount_check_result(crate::overlay::launch::check_mounts(
+                roots.clone(),
+                crate::overlay::launch::MOUNT_CHECK_LIMIT,
+            ))?;
+        if std::env::var_os("STOOP_DEBUG").is_some() {
+            eprintln!(
+                "stoop: mount check answered in {:.2} ms",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
         owner_state(&control, false)?;
         started = true;
         let (raw, command_error, abandoned) = run_command(&control, &req, &mut mounts);
