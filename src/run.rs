@@ -6636,56 +6636,19 @@ struct OverlayView {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn add_observed_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) -> bool {
-    if roots
-        .iter()
-        .any(|root| candidate.starts_with(root) || root.starts_with(&candidate))
-    {
-        if std::env::var_os("STOOP_DEBUG").is_some() {
-            eprintln!(
-                "stoop: overlay dropped overlapping root {}",
-                candidate.display()
-            );
-        }
-        return false;
-    }
-    roots.push(candidate);
-    true
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct ViewInput {
     checkout: PathBuf,
-    tool_roots: Vec<PathBuf>,
     shim_root: Option<PathBuf>,
     store: PathBuf,
-    macos: bool,
-    ci: Option<OsString>,
     path_mode: Option<&'static [u8]>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl ViewInput {
-    fn includes_tool_roots(&self) -> bool {
-        !self.macos
-            || self
-                .ci
-                .as_deref()
-                .and_then(OsStr::to_str)
-                .is_some_and(|ci| ci == "1" || ci.eq_ignore_ascii_case("true"))
-    }
-
+    /// The checkout is the only observed root. The runtime-hook home is the one further root, when set.
     fn roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.checkout.clone()];
-        if self.includes_tool_roots() {
-            roots.extend(self.tool_roots.iter().cloned());
-        }
         roots.extend(self.shim_root.iter().cloned());
-        roots[1..].sort_unstable_by(|left, right| {
-            left.as_os_str()
-                .as_encoded_bytes()
-                .cmp(right.as_os_str().as_encoded_bytes())
-        });
         roots
     }
 }
@@ -6742,45 +6705,14 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
         .map_err(|e| std::io::Error::new(e.kind(), format!("overlay view root sweep: {e}")))?;
     let root = std::fs::canonicalize(root)?;
     let mut input = ViewInput {
-        checkout: root.clone(),
-        tool_roots: Vec::new(),
+        checkout: root,
         shim_root: None,
         store: store.to_path_buf(),
-        macos: cfg!(target_os = "macos"),
-        ci: std::env::var_os("CI"),
         #[cfg(windows)]
         path_mode: Some(crate::overlay::launch_windows::PATH_MODE.policy_text()),
         #[cfg(not(windows))]
         path_mode: None,
     };
-    let mut roots = vec![root];
-    if input.includes_tool_roots() {
-        let mut candidates = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            candidates.extend([home.join(".cargo"), home.join(".npm"), home.join(".rustup")]);
-        }
-        if let Some(cache) = std::env::var_os("RUNNER_TOOL_CACHE") {
-            candidates.push(PathBuf::from(cache));
-        }
-        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default();
-        for candidate in candidates {
-            let selected = path_dirs.iter().any(|path| path.starts_with(&candidate))
-                || (candidate.ends_with(".rustup")
-                    && path_dirs
-                        .iter()
-                        .any(|path| path.components().any(|part| part.as_os_str() == ".cargo")));
-            if !selected {
-                continue;
-            }
-            let Ok(candidate) = std::fs::canonicalize(candidate) else {
-                continue;
-            };
-            add_observed_root(&mut roots, candidate);
-        }
-    }
     let shim_selection = std::env::var_os("STOOP_SHIMS");
     let shims_enabled = crate::shim::runtimes::select(shim_selection.as_deref(), false)
         .is_ok_and(|runtimes| !runtimes.is_empty());
@@ -6796,8 +6728,8 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
                 "runtime hook home is inside the hidden proof store",
             ));
         }
-        if !roots.iter().any(|root| shim_root.starts_with(root)) {
-            if roots.iter().any(|root| root.starts_with(&shim_root)) {
+        if !shim_root.starts_with(&input.checkout) {
+            if input.checkout.starts_with(&shim_root) {
                 return Err(std::io::Error::other(
                     "runtime hook home overlaps an observed root",
                 ));
@@ -6805,7 +6737,6 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
             input.shim_root = Some(shim_root);
         }
     }
-    input.tool_roots = roots.into_iter().skip(1).collect();
     let roots = input.roots();
     #[cfg(windows)]
     crate::overlay::launch_windows::sweep(&roots)
@@ -6824,24 +6755,18 @@ mod overlay_view_tests {
     fn input(checkout: impl Into<PathBuf>, store: impl Into<PathBuf>) -> ViewInput {
         ViewInput {
             checkout: checkout.into(),
-            tool_roots: vec![PathBuf::from("/tools/b"), PathBuf::from("/tools/a")],
             shim_root: None,
             store: store.into(),
-            macos: false,
-            ci: None,
             path_mode: None,
         }
     }
 
     #[test]
-    fn overlay_view_moves_with_checkout_but_tracks_tool_root_paths() {
+    fn overlay_view_moves_with_the_checkout() {
         let first = input("/a/x", "/a/x/.stoop");
-        let mut moved = input("/b/y", "/b/y/.stoop");
+        let moved = input("/b/y", "/b/y/.stoop");
         assert_eq!(compute_view(&first), compute_view(&moved));
-        moved.tool_roots.reverse();
-        assert_eq!(compute_view(&first), compute_view(&moved));
-        moved.tool_roots[0] = PathBuf::from("/tools/other");
-        assert_ne!(compute_view(&first), compute_view(&moved));
+        assert_eq!(moved.roots(), vec![PathBuf::from("/b/y")]);
     }
 
     #[test]
@@ -6878,52 +6803,36 @@ mod overlay_view_tests {
         assert_ne!(compute_view(&inside), compute_view(&outside_a));
         assert_eq!(compute_view(&outside_a), compute_view(&outside_b));
 
+        // Tool directories are no longer observed roots, so a store under one is outside every root.
         let tool_store = input("/a/x", "/tools/a/cache/.stoop");
         assert_ne!(compute_view(&inside), compute_view(&tool_store));
-        assert_ne!(compute_view(&outside_a), compute_view(&tool_store));
+        assert_eq!(compute_view(&outside_a), compute_view(&tool_store));
     }
 
     #[test]
-    fn overlay_view_macos_tool_roots_require_ci_but_keep_shim_home() {
+    fn overlay_view_keeps_the_shim_home_as_a_further_root() {
         let mut view = input("/a/x", "/a/x/.stoop");
-        view.macos = true;
         assert_eq!(view.roots(), vec![PathBuf::from("/a/x")]);
         let checkout_only = compute_view(&view);
-        for value in ["true", "TRUE", "TrUe", "1"] {
-            view.ci = Some(value.into());
-            assert_eq!(view.roots().len(), 3);
-            assert_ne!(compute_view(&view), checkout_only);
-        }
-        for value in ["false", "0", "", "yes"] {
-            view.ci = Some(value.into());
-            assert_eq!(view.roots(), vec![PathBuf::from("/a/x")]);
-            assert_eq!(compute_view(&view), checkout_only);
-        }
-        view.ci = None;
         view.shim_root = Some(PathBuf::from("/shim"));
         assert_eq!(
             view.roots(),
             vec![PathBuf::from("/a/x"), PathBuf::from("/shim")]
         );
         assert_ne!(compute_view(&view), checkout_only);
-        view.macos = false;
-        assert_eq!(view.roots().len(), 4);
     }
 
     #[test]
     fn overlay_view_pins_byte_encoding() {
         let view = ViewInput {
             checkout: PathBuf::from("checkout"),
-            tool_roots: vec![PathBuf::from("tool-b"), PathBuf::from("tool-a")],
-            shim_root: None,
+            shim_root: Some(PathBuf::from("shim-home")),
             store: PathBuf::from("checkout/.stoop"),
-            macos: false,
-            ci: None,
             path_mode: Some(b"windows-drive-letter\0"),
         };
         assert_eq!(
             compute_view(&view),
-            "72a598351df80753ed31cf173f3017556468fe15d30f600e273cab9e72badfca"
+            "2f03b2bd4f2982c54d4f63b6997e10604f8604cc981d5d075a9c679c994c73ed"
         );
     }
 
@@ -8264,37 +8173,6 @@ fn build_inputs_with(
 
 #[cfg(test)]
 mod flag_tests {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn observed_roots_keep_checkout_and_drop_overlaps() {
-        use std::path::PathBuf;
-        let mut roots = vec![PathBuf::from("/work/checkout")];
-        assert!(!super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/work/checkout")
-        ));
-        assert!(!super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/work")
-        ));
-        assert!(!super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/work/checkout/nested")
-        ));
-        assert!(super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/cache")
-        ));
-        assert!(!super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/cache/tools")
-        ));
-        assert_eq!(
-            roots,
-            vec![PathBuf::from("/work/checkout"), PathBuf::from("/cache")]
-        );
-    }
-
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn overlay_error_never_retries_a_started_command() {
