@@ -684,6 +684,65 @@ mod review_tests {
         );
     }
 
+    /// A5: a file unlinked while open still takes truncate and mode changes through its pin. Its
+    /// name is gone, so only the pinned descriptor can answer for it.
+    #[test]
+    fn review_f14r2_unlinked_open_file_truncates_and_chmods_through_its_pin() {
+        let tree = Tree::new("a5pin");
+        std::fs::write(tree.0.join("kept"), b"abcdef").unwrap();
+        let unix = Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let host: Arc<dyn Host> = unix.clone();
+        let (node, _) = host.lookup(host.root(0), OsStr::new("kept")).unwrap();
+        host.open(node, libc::O_RDWR as u32).unwrap();
+        std::fs::remove_file(tree.0.join("kept")).unwrap();
+        let truncated = host
+            .setattr(
+                node,
+                &SetAttr {
+                    size: Some(3),
+                    ..SetAttr::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            truncated.size, 3,
+            "truncate reaches the unlinked file through its pin"
+        );
+        let chmodded = host
+            .setattr(
+                node,
+                &SetAttr {
+                    mode: Some(0o600),
+                    ..SetAttr::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            chmodded.mode & 0o7777,
+            0o600,
+            "chmod reaches the unlinked file through its pin"
+        );
+        let mut buf = [0u8; 8];
+        let (read, _) = host.read(node, 0, &mut buf).unwrap();
+        assert_eq!(
+            &buf[..read],
+            b"abc",
+            "the truncated bytes are the unlinked inode's"
+        );
+        let owner = host.setattr(
+            node,
+            &SetAttr {
+                uid: Some(0),
+                ..SetAttr::default()
+            },
+        );
+        assert!(
+            owner.is_err(),
+            "a name-based change to an unlinked file is refused"
+        );
+        host.release(node);
+    }
+
     fn open_body(flags: u32) -> Vec<u8> {
         let mut body = Vec::new();
         put_u32(&mut body, flags);

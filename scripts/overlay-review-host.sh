@@ -549,6 +549,22 @@ case_f14r2_walk_hard_limit() {
   expect_result 1 before
   finish
 }
+# A5: a file unlinked while open still takes a truncate and a chmod through its pin. The command
+# reaches the unlinked file through the shell's own descriptor (/proc/$$, since /proc/self in a
+# child process names the child), then reads the bytes and the mode back through it.
+case_f14r2_unlinked_pin() {
+  begin f14r2-unlinked-pin
+  printf 'abcdef\n' >"$W/kept"
+  local command='exec 3<>kept && rm kept && chmod 600 /proc/$$/fd/3 && truncate -s 3 /proc/$$/fd/3 && { cat <&3; stat -c %a /proc/$$/fd/3; } > result'
+  native before "$command"
+  clean result
+  printf 'abcdef\n' >"$W/kept"
+  stoop_run 1 "$TIER" "$command"
+  expect_tier 1 "$TIER"
+  expect_result 1 before
+  finish
+}
+
 case_f14
 case_f14_control
 case_f14r
@@ -559,6 +575,7 @@ case_f14r2_create_0444_commit
 case_f14r2_running_binary
 case_f14r2_create_hard_limit
 case_f14r2_walk_hard_limit
+case_f14r2_unlinked_pin
 case_f15
 case_f15_control
 case_f6

@@ -1220,6 +1220,14 @@ impl Host for UnixHost {
         // an unlinked or replaced name does not stop either. Name-based changes still need a name.
         let pinned = entry.handle.clone();
         let named = self.current(entry);
+        if named.is_err()
+            && (set.uid.is_some()
+                || set.gid.is_some()
+                || set.atime.is_some()
+                || set.mtime.is_some())
+        {
+            return Err(errno(libc::ESTALE));
+        }
         let mut changes = match &named {
             Ok((stat, _)) => Some(
                 entry
@@ -1259,7 +1267,15 @@ impl Host for UnixHost {
             }
             self.commit_once(&mut changes);
         }
-        let (stat, alias) = named?;
+        let (stat, alias) = match named {
+            Ok(found) => found,
+            // Only the pin can answer for a file whose name is gone. Mode and size already reached
+            // it above; the name-based changes were refused before anything ran.
+            Err(err) => {
+                let pin = pinned.ok_or(err)?;
+                return attrs(&stat_fd(&pin)?);
+            }
+        };
         if (set.uid.is_some() || set.gid.is_some())
             && unsafe {
                 libc::fchownat(
