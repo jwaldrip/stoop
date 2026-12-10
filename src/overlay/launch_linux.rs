@@ -62,10 +62,9 @@ fn no_new_privs() -> bool {
 
 fn userns_error(stage: &str, error: io::Error) -> io::Error {
     if matches!(error.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)) {
-        let apparmor = std::fs::read_to_string(
-            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
-        )
-        .is_ok_and(|value| value.trim() == "1");
+        let apparmor =
+            std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+                .is_ok_and(|value| value.trim() == "1");
         let detail = if apparmor {
             "unprivileged user namespaces are restricted; kernel.apparmor_restrict_unprivileged_userns=1"
         } else {
