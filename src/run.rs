@@ -8275,13 +8275,18 @@ fn build_inputs_with(
     #[cfg(test)]
     let epoch = epoch.or(synthetic_epoch.as_ref());
     // A listed directory inside this checkout's own repository is identified by the names Git tracks
-    // there, minus the names the ignore rules exclude (see `input::tracked_listing_id`).
+    // there, minus the names the ignore rules exclude (see `input::TrackedNames`). One reading of the
+    // index serves all of them, and that reading happens only when such a directory exists.
     let mut tracked: BTreeMap<PathBuf, String> = BTreeMap::new();
-    for (path, _, inside, listed, _, _) in &cands {
-        if *listed && *inside {
-            if let Some(id) =
-                crate::input::tracked_listing_id(root, path, ignore).map_err(NotRecorded::Other)?
-            {
+    if cands.iter().any(|(path, _, inside, listed, _, _)| {
+        *listed && *inside && crate::input::tracked_listing_applies(root, path)
+    }) {
+        let names = crate::input::TrackedNames::read(root).map_err(NotRecorded::Other)?;
+        for (path, _, inside, listed, _, _) in &cands {
+            if *listed && *inside && crate::input::tracked_listing_applies(root, path) {
+                let id = names
+                    .listing_id(root, path, ignore)
+                    .map_err(NotRecorded::Other)?;
                 tracked.insert(path.clone(), id);
             }
         }

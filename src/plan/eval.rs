@@ -260,7 +260,7 @@ impl VirtualTree<'_> {
                     self.tree.root().join(p)
                 };
                 // Where the listing is the tracked names, an untracked name is not in it (see
-                // `input::tracked_listing_id`); elsewhere every name on disk is.
+                // `input::TrackedNames`); elsewhere every name on disk is.
                 if !crate::input::tracked_listing_applies(self.tree.root(), &dir) {
                     let overlay_prefix = String::from_utf8(prefix.clone()).expect("UTF-8 path");
                     for (path, _) in self
@@ -2415,13 +2415,14 @@ mod tests {
     fn listing_matches_runtime_tracked_names() {
         let mut f = Fixture::new();
         let tracked = |f: &Fixture| {
-            crate::input::tracked_listing_id(
-                &f.root,
-                &f.root.join("dir"),
-                &crate::ignore::Ignore::new(&[], None, &[]),
-            )
-            .unwrap()
-            .unwrap()
+            crate::input::TrackedNames::read(&f.root)
+                .unwrap()
+                .listing_id(
+                    &f.root,
+                    &f.root.join("dir"),
+                    &crate::ignore::Ignore::new(&[], None, &[]),
+                )
+                .unwrap()
         };
         let initial = tracked(&f);
         let mut first = proof(vec![input("dir", &initial)]);

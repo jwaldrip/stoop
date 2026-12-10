@@ -253,81 +253,100 @@ pub(crate) fn tracked_listing_applies(root: &Path, dir: &Path) -> bool {
             .all(|ancestor| !ancestor.join(".git").exists())
 }
 
-/// The `dl:` identity of a listed directory inside the checkout's own Git repository: the names the
-/// index tracks directly under it, without the names `ignore` excludes. A directory outside that
-/// repository keeps every name on disk, so this returns `None` for it: no `.git` at the checkout
-/// root, or a nested repository at or above the directory.
-pub(crate) fn tracked_listing_id(
-    root: &Path,
-    dir: &Path,
-    ignore: &crate::ignore::Ignore,
-) -> Result<Option<String>, String> {
-    if !tracked_listing_applies(root, dir) {
-        return Ok(None);
-    }
-    let Ok(rel) = dir.strip_prefix(root) else {
-        return Ok(None);
-    };
-    let rel = rel
-        .to_str()
-        .ok_or("a listed directory path is not valid UTF-8")?
-        .replace(std::path::MAIN_SEPARATOR, "/");
-    let pathspec = if rel.is_empty() { "." } else { rel.as_str() };
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["--literal-pathspecs", "ls-files", "-z", "--cached", "--"])
-        .arg(pathspec)
-        .output()
-        .map_err(|error| format!("cannot list the Git index: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("cannot list the Git index under {rel}"));
-    }
-    let prefix = if rel.is_empty() {
-        String::new()
-    } else {
-        format!("{rel}/")
-    };
-    let mut names = std::collections::BTreeSet::new();
-    for path in output.stdout.split(|byte| *byte == 0) {
-        let Some(rest) = path.strip_prefix(prefix.as_bytes()) else {
-            continue;
-        };
-        let name = rest.split(|byte| *byte == b'/').next().unwrap_or_default();
-        if name.is_empty() {
-            continue;
-        }
-        let text = std::str::from_utf8(name)
-            .map_err(|_| format!("a tracked name under {rel} is not valid UTF-8"))?;
-        let key = if rel.is_empty() {
-            text.to_owned()
-        } else {
-            format!("{rel}/{text}")
-        };
-        // A tracked name the working tree no longer holds is gone from the listing.
-        if fs::symlink_metadata(dir.join(text)).is_ok() && !ignore.is_ignored(&key) {
-            names.insert(name.to_vec());
-        }
-    }
-    let mut names: Vec<Vec<u8>> = names.into_iter().collect();
-    Ok(Some(format!("dl:{}", list_hash_of_names(&mut names))))
+/// The git-tracked names of every directory in a checkout, from one reading of its index. A listed
+/// directory inside the checkout's own repository is identified by these names (see
+/// `tracked_listing_applies`), minus the names `ignore` excludes and those no longer on disk.
+pub(crate) struct TrackedNames {
+    dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>,
 }
 
-/// The identity a listed directory has now. Inside this checkout's own repository it is the
-/// tracked-name listing the recorder stores; elsewhere, or when the path is not a directory, it is
-/// the identity `identify` reads.
+/// The largest `ls-files` listing one reading of the index may return.
+const INDEX_LISTING_BYTES: usize = 512 << 20;
+
+impl TrackedNames {
+    /// Reads the index once, through the bounded probe. An unreadable index is an error, and the
+    /// caller neither records nor reuses a listing of tracked names.
+    pub(crate) fn read(root: &Path) -> Result<Self, String> {
+        let listing = crate::gitprobe::output(
+            root,
+            &["ls-files", "--stage", "-z"],
+            &[],
+            INDEX_LISTING_BYTES,
+        )
+        .ok_or("cannot list the Git index")?;
+        let mut dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>> =
+            std::collections::BTreeMap::new();
+        for record in listing.split(|byte| *byte == 0) {
+            // Each record is `<mode> <object> <stage>`, a tab, then the path.
+            let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
+                continue;
+            };
+            let mut parent: Vec<u8> = Vec::new();
+            for component in record[tab + 1..].split(|byte| *byte == b'/') {
+                dirs.entry(parent.clone())
+                    .or_default()
+                    .insert(component.to_vec());
+                if !parent.is_empty() {
+                    parent.push(b'/');
+                }
+                parent.extend_from_slice(component);
+            }
+        }
+        Ok(Self { dirs })
+    }
+
+    /// The names directly under `rel` (empty for the root), in byte order.
+    pub(crate) fn names(&self, rel: &str) -> impl Iterator<Item = &Vec<u8>> {
+        self.dirs.get(rel.as_bytes()).into_iter().flatten()
+    }
+
+    /// The `dl:` identity of a listed directory inside this checkout's repository.
+    pub(crate) fn listing_id(
+        &self,
+        root: &Path,
+        dir: &Path,
+        ignore: &crate::ignore::Ignore,
+    ) -> Result<String, String> {
+        let rel = dir
+            .strip_prefix(root)
+            .map_err(|_| "a listed directory is outside the checkout".to_owned())?
+            .to_str()
+            .ok_or("a listed directory path is not valid UTF-8")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        for name in self.names(&rel) {
+            let text = std::str::from_utf8(name)
+                .map_err(|_| format!("a tracked name under {rel} is not valid UTF-8"))?;
+            let key = if rel.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{rel}/{text}")
+            };
+            // A tracked name the working tree no longer holds is gone from the listing.
+            if fs::symlink_metadata(dir.join(text)).is_ok() && !ignore.is_ignored(&key) {
+                names.push(name.clone());
+            }
+        }
+        Ok(format!("dl:{}", list_hash_of_names(&mut names)))
+    }
+}
+
+/// The identity a listed directory has now. A directory inside this checkout's own repository is
+/// identified by the tracked names in `index`, which an operation reads at most once; any other
+/// directory, and any path that is not a directory, by the identity `identify` reads.
 fn listed_id_now(
     root: &Path,
     path: &Path,
     inside: bool,
     ignore: &crate::ignore::Ignore,
+    index: &std::sync::OnceLock<Result<TrackedNames, String>>,
 ) -> Option<String> {
-    if inside && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
-        match tracked_listing_id(root, path, ignore) {
-            Ok(Some(id)) => return Some(id),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
+    if inside
+        && tracked_listing_applies(root, path)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
+    {
+        let tracked = index.get_or_init(|| TrackedNames::read(root));
+        return tracked.as_ref().ok()?.listing_id(root, path, ignore).ok();
     }
     identify(path, inside, true)
 }
@@ -572,6 +591,7 @@ pub fn verify_with(
     if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
         return vec![mismatch];
     }
+    let names = std::sync::OnceLock::new();
     let stop = AtomicBool::new(false);
     let results = par_map(inputs, |inp| {
         if !all && stop.load(Ordering::Relaxed) {
@@ -591,7 +611,7 @@ pub fn verify_with(
         let listed = inp.id.starts_with("dl:");
         let path = from_key(root, &inp.path);
         let now = if listed {
-            listed_id_now(root, &path, inside, ignore)
+            listed_id_now(root, &path, inside, ignore, &names)
         } else {
             identify(&path, inside, false)
         };
@@ -658,6 +678,7 @@ pub fn verify_seen_with(
     if let Some(mismatch) = socket_root_mismatch(root, inputs.iter()) {
         return vec![mismatch];
     }
+    let names = std::sync::OnceLock::new();
     let stop = AtomicBool::new(false);
     let known = &*seen;
     let results = par_map(inputs, |inp| {
@@ -682,7 +703,7 @@ pub fn verify_seen_with(
                 let inside = !inp.path.starts_with('/');
                 let path = from_key(root, &inp.path);
                 read = Some(if listed {
-                    listed_id_now(root, &path, inside, ignore)
+                    listed_id_now(root, &path, inside, ignore, &names)
                 } else {
                     identify(&path, inside, false)
                 });
@@ -1503,5 +1524,39 @@ mod post_hash_tests {
         };
         assert!(!identity::matches(&observation, &post, None));
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tracked_names_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_index_refuses_to_verify_a_tracked_listing() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "stoop-tracked-names-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("dir")).unwrap();
+        fs::write(root.join("dir/a"), b"a").unwrap();
+        let listing = format!("dl:{}", list_hash_of_names(&mut [b"a".to_vec()]));
+        let input = Input {
+            path: "dir".to_owned(),
+            id: listing,
+            oid: None,
+            oid_basis: None,
+        };
+
+        assert!(TrackedNames::read(&root).is_err());
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let mismatches = verify_with(&root, std::slice::from_ref(&input), true, &ignore);
+        assert_eq!(mismatches.len(), 1);
+        assert_eq!(mismatches[0].why, "unreadable");
+        fs::remove_dir_all(root).unwrap();
     }
 }
