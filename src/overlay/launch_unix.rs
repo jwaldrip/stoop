@@ -647,6 +647,21 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     }
     let mut teardown_failed = false;
     for (root, reported_mounted) in mounted.iter().rev() {
+        if command_status.is_some() && *reported_mounted {
+            match try_unmount_clean(root, &socket, &control) {
+                Ok(()) => continue,
+                Err(error) if error.raw_os_error() == Some(libc::EBUSY) => {
+                    failure.get_or_insert_with(|| {
+                        format!("{NOT_RECORDED}a process started by the command is still running")
+                    });
+                }
+                Err(error) => {
+                    failure.get_or_insert_with(|| {
+                        format!("{NOT_RECORDED}cannot determine whether the overlay mount is busy: {error}")
+                    });
+                }
+            }
+        }
         if let Err(e) = unmount(root, &socket, *reported_mounted) {
             teardown_failed = true;
             let _ = writeln!(control, "teardown {e}");
@@ -941,6 +956,34 @@ fn mount_position(entries: &[libc::statfs], root: &Path, socket: &Path) -> Mount
         (false, _) => MountPosition::Absent,
         (true, true) => MountPosition::Top,
         (true, false) => MountPosition::Covered,
+    }
+}
+
+/// Ask the kernel whether the mount is busy before forced teardown. Do not let
+/// a silent NFS server block the guard indefinitely.
+fn try_unmount_clean(root: &Path, socket: &Path, control: &UnixStream) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    match mount_position(&mount_table()?, root, socket) {
+        MountPosition::Top => {}
+        MountPosition::Absent => return Err(io::Error::other("overlay mount disappeared")),
+        MountPosition::Covered => return Err(io::Error::other("overlay mount is covered")),
+    }
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other("NUL in mount path"))?;
+    match run_watched(control, Some(MOUNT_CHECK_LIMIT), move |_| {
+        if unsafe { libc::unmount(path.as_ptr(), 0) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    })? {
+        Watched::Done(result) => result,
+        Watched::OwnerExited(_) => Err(io::Error::other("owner exited during unmount")),
+        Watched::TimedOut => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "unmount did not answer",
+        )),
     }
 }
 

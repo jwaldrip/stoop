@@ -701,6 +701,39 @@ descendant_outlives_macos() {
   finish
 }
 
+# A detached process leaves the command's group but still holds an overlay file.
+# The kernel's ordinary unmount must report it busy before forced teardown.
+detached_open_file_macos() {
+  begin detached-open-file-refused
+  if [ "$TIER" != macos ]; then
+    not_applicable "$CASE" "macOS only"
+    return
+  fi
+  printf 'input\n' > "$W/config"
+  cat > "$D/hold.pl" <<'PERL'
+use strict;
+use warnings;
+use POSIX qw(setsid);
+setsid() >= 0 or die "setsid: $!";
+open(my $held, '<', $ARGV[0]) or die "open: $!";
+chdir('/') or die "chdir: $!";
+open(my $ready, '>', $ARGV[1]) or die "ready: $!";
+print $ready "$$\n";
+close($ready);
+sleep 30;
+PERL
+  local script="perl '$D/hold.pl' '$W/config' '$D/ready' & i=0; while [ ! -s '$D/ready' ] && [ \$i -lt 100 ]; do sleep .1; i=\$((i + 1)); done; test -s '$D/ready' && echo first > result"
+  run_stoop "$D/run.err" 45 "$script"
+  local rc=$?
+  if [ -s "$D/ready" ]; then kill "$(cat "$D/ready")" 2>/dev/null || true; fi
+  if [ "$rc" -ne 0 ] || [ "$(cat "$W/result" 2>/dev/null)" != first ] ||
+     ! has "$D/run.err" '^stoop: not recorded: a process started by the command is still running'; then
+    fail "a detached process holding an overlay file did not refuse the proof (exit $rc)"
+    evidence "$D/run.err"
+  fi
+  finish
+}
+
 control_descendant_free() {
   begin control-descendant-free-run-skips
   run_stoop "$D/first.err" 120 'echo first > result'
@@ -867,6 +900,7 @@ guard_death
 control_fuse_host
 descendant_outlives_linux
 descendant_outlives_macos
+detached_open_file_macos
 control_descendant_free
 
 echo "overall: $([ "$failed" -eq 0 ] && echo PASS || echo FAIL) tier=$TIER"

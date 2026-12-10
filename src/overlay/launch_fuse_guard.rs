@@ -938,6 +938,24 @@ fn run_command(
     }
     if pid == 0 {
         drop(read_end);
+        // The guard is the command's parent. Arm the death signal before exec and
+        // close the race where the guard died before the signal was installed.
+        let armed = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+        if armed != 0 || unsafe { libc::getppid() } != guard {
+            let errno = if armed != 0 {
+                unsafe { *libc::__errno_location() }
+            } else {
+                libc::ESRCH
+            };
+            unsafe {
+                libc::write(
+                    write_end.as_raw_fd(),
+                    (&errno as *const i32).cast(),
+                    std::mem::size_of::<i32>(),
+                );
+                libc::_exit(127);
+            }
+        }
         for signal in super::FORWARDED_SIGNALS {
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = libc::SIG_DFL;
