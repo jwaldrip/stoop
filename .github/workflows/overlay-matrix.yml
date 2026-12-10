@@ -1126,7 +1126,7 @@ jobs:
           output_name="${output_name}_OUTPUT"
           printf 'matrix=seen\n' >> "${!output_name}"
           printf 'executed\n' >> "$RUNNER_TEMP/matrix-portable/file-command-marker"
-      - name: Unsupported Windows fallback
+      - name: Unsupported Windows baseline
         if: ${{ !cancelled() && matrix.target.runner == 'windows-2022' }}
         run: python scripts/matrix/portable.py refusal --binary "${{ runner.temp }}/matrix-bin/${{ matrix.target.binary }}"
       - name: Collect portable results
