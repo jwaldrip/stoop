@@ -1540,6 +1540,18 @@ mod tests {
     }
 
     #[test]
+    fn a_spelled_dump_counts_even_when_only_looked_at() {
+        let candidates = names(&["OTHER"]);
+        for command in ["[ -e ./tools/printenv ]", "stat printenv"] {
+            let proof = record(Path::new("."), &[], &candidates, command, &[]);
+            assert!(proof.full_environment, "{command}");
+        }
+        // A name built from parts is not spelled in the command text, so it is not a mention.
+        let built = r#"p=./tools/print; [ -e "${p}env" ]"#;
+        assert!(!record(Path::new("."), &[], &candidates, built, &[]).full_environment);
+    }
+
+    #[test]
     fn executable_script_environment_dump_counts_all_names() {
         let fixture = Fixture::new();
         let mut input = fixture.file("script", b"#!/bin/sh\nexport -p > result\n");

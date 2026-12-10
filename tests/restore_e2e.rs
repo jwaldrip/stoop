@@ -690,12 +690,12 @@ fn recorder_refuses_invalid_utf8_before_capture() {
         "mkdir out; touch \"out/$(printf '\\377')\"",
     );
     passed(&output);
-    assert!(
-        stderr(&output)
-            .contains("not recorded: it used a path in the repository that is not valid UTF-8"),
-        "{}",
-        stderr(&output)
-    );
+    let expected = if support::observer() == support::Observer::Overlay {
+        "not recorded: overlay write path is not valid UTF-8"
+    } else {
+        "not recorded: it used a path in the repository that is not valid UTF-8"
+    };
+    assert!(stderr(&output).contains(expected), "{}", stderr(&output));
     assert!(!work.0.join(".stoop/proofs/capture.json").exists());
 }
 
@@ -1402,13 +1402,33 @@ fn mutant_holding_the_store_lock_after_a_failed_restore_deadlocks() {
         "{}",
         stderr(&result)
     );
-    assert!(
-        stderr(&result).contains("stored 2 outputs"),
-        "{}",
-        stderr(&result)
-    );
+    if support::observer() == support::Observer::Overlay {
+        assert!(
+            stderr(&result).contains("not restorable: could not write the outputs store"),
+            "{}",
+            stderr(&result)
+        );
+        assert_eq!(fs::read(object_path(&work, b"hi")).unwrap(), b"ho");
+        assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
+        fs::remove_file(object_path(&work, b"hi")).unwrap();
+        fs::remove_dir_all(work.0.join("out")).unwrap();
+        let repaired = bounded_run(&work, &script, &[]);
+        passed(&repaired);
+        assert!(
+            stderr(&repaired).contains("stored 2 outputs"),
+            "{}",
+            stderr(&repaired)
+        );
+        assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xxx");
+    } else {
+        assert!(
+            stderr(&result).contains("stored 2 outputs"),
+            "{}",
+            stderr(&result)
+        );
+        assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
+    }
     assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
-    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
 }
 
 #[test]
@@ -1681,7 +1701,7 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
         .write(true)
         .open(work.0.join(".stoop/outputs/v1/lock"))
         .unwrap();
-    let script = "mkdir out; printf value > out/a; printf x >> counter/runs; printf done > counter/capture-done; while [ ! -f counter/capture-go ]; do sleep 0.01; done";
+    let script = "mkdir out; printf value > out/a; printf x >> counter/runs; printf done > counter/capture-done; IFS= read -r signal; test \"$signal\" = go";
     let mut capture = test_stoop()
         .current_dir(&work.0)
         .args([
@@ -1706,6 +1726,7 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
         .env_remove("STOOP_OUTPUTS_STORE")
         .env_remove("STOOP_OFF")
         .env_remove("STOOP_SYNC")
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -1726,7 +1747,8 @@ fn concurrent_capture_and_prune_keep_the_new_capture_restorable() {
     // only after its command reaches the marker, then let the command finish.
     // SAFETY: lock is a valid descriptor owned by this test.
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
-    fs::write(work.0.join("counter/capture-go"), b"go").unwrap();
+    use std::io::Write;
+    capture.stdin.take().unwrap().write_all(b"go\n").unwrap();
     let mut pruning = test_stoop()
         .current_dir(&work.0)
         .args(["prune", "--outputs", "--grace", "0"])

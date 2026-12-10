@@ -19,7 +19,7 @@ pub(crate) fn safe(text: &str) -> String {
 }
 
 use crate::ignore::Ignore;
-use crate::input::{identify_post, par_map, verify, verify_seen, Input, Seen};
+use crate::input::{identify_post, par_map, verify_seen_with, verify_with, Input, Seen};
 use crate::metrics::measure::Measure;
 use crate::pathutil::{absolutize, cwd_key, is_git_name, to_key, Physical};
 #[cfg(test)]
@@ -908,7 +908,13 @@ mod env_diagnostics_tests {
         };
         let environment = relevant_environment(&cx, &saved[0]).unwrap();
         assert_eq!(environment.saved, environment.current);
-        assert!(verify(&root, &saved[0].inputs, true).is_empty());
+        assert!(verify_with(
+            &root,
+            &saved[0].inputs,
+            true,
+            &crate::ignore::Ignore::recorded(saved[0].ignore.as_deref())
+        )
+        .is_empty());
         if trace::supported() {
             assert_eq!(lookup_until(&cx, "k", false, 0).unwrap().hit_idx, Some(0));
         }
@@ -2907,6 +2913,67 @@ fn run_internal(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     outcome
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn inherited_checkout_descriptor(root: &Path) -> std::io::Result<Option<(i32, PathBuf)>> {
+    let root = std::fs::canonicalize(root)?;
+    for fd in crate::overlay::launch::inherited_descriptors()? {
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::EBADF) {
+                continue;
+            }
+            return Err(error);
+        }
+        let kind = stat.st_mode & libc::S_IFMT;
+        if kind != libc::S_IFREG && kind != libc::S_IFDIR {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        let path = std::fs::read_link(format!("/proc/self/fd/{fd}"))?;
+        #[cfg(target_os = "macos")]
+        let path = {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = [0u8; libc::PATH_MAX as usize];
+            if unsafe { libc::fcntl(fd, libc::F_GETPATH, bytes.as_mut_ptr()) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let len = bytes
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or_else(|| std::io::Error::other("descriptor path is not NUL terminated"))?;
+            PathBuf::from(OsString::from_vec(bytes[..len].to_vec()))
+        };
+        if path.starts_with(&root) {
+            return Ok(Some((fd, path)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod inherited_descriptor_tests {
+    use super::*;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    #[test]
+    fn inherited_checkout_file_is_detected_but_cloexec_file_is_not() {
+        let root = std::env::temp_dir().join(format!("stoop-fd-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = std::fs::File::create(root.join("config")).unwrap();
+        assert!(inherited_checkout_descriptor(&root).unwrap().is_none());
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+        assert!(fd >= 0);
+        let inherited = unsafe { OwnedFd::from_raw_fd(fd) };
+        let found = inherited_checkout_descriptor(&root).unwrap().unwrap();
+        assert_eq!(found.0, inherited.as_raw_fd());
+        assert_eq!(found.1, std::fs::canonicalize(root.join("config")).unwrap());
+        drop(inherited);
+        drop(file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     let (observer, warning) = resolve_observer(&o, std::env::var_os("STOOP_OBSERVER").as_deref());
     o.observer = observer;
@@ -3279,6 +3346,36 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
     set_launch_state(LaunchState::Deciding {
         plain_argv: o.argv.clone(),
     });
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if o.observer == Observer::Overlay && !env_switch("STOOP_OFF", true) {
+        let refusal = match inherited_checkout_descriptor(&root) {
+            Ok(Some((fd, path))) => Some(format!(
+                "descriptor {fd} is a file inside the checkout that was opened before the run: {}",
+                path.display()
+            )),
+            Ok(None) => None,
+            Err(error) => Some(format!("cannot inspect inherited descriptors: {error}")),
+        };
+        if let Some(reason) = refusal {
+            if !o.quiet {
+                if explain {
+                    eprintln!("stoop: would run without a proof: {}", safe(&reason));
+                } else {
+                    eprintln!(
+                        "stoop: not traced ({}); running without a proof",
+                        safe(&reason)
+                    );
+                }
+            }
+            return Outcome {
+                status: if explain { 1 } else { plain(&o.argv, &[]) },
+                key,
+                measure: Default::default(),
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
+    }
     #[cfg(feature = "fault-injection")]
     if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("before") {
         if let Some(path) = std::env::var_os("STOOP_TEST_PANIC_WAIT") {
@@ -4166,13 +4263,14 @@ fn verify_outside_restore(
     outputs: &[Input],
     plan: &crate::outputs::RestorePlan,
     explain: bool,
+    ignore: &crate::ignore::Ignore,
 ) -> Vec<(String, &'static str)> {
     let mut diffs = Vec::new();
     for output in outputs {
         if plan.covers(&output.path) {
             continue;
         }
-        for mismatch in verify(root, std::slice::from_ref(output), explain) {
+        for mismatch in verify_with(root, std::slice::from_ref(output), explain, ignore) {
             diffs.push((
                 format!("output {}", mismatch.path),
                 if mismatch.why == "removed" {
@@ -4250,7 +4348,13 @@ fn restore_candidate(
         },
         deadline,
     )?;
-    let diffs = verify_outside_restore(cx.root, &proof.outputs, &plan, cx.explain);
+    let diffs = verify_outside_restore(
+        cx.root,
+        &proof.outputs,
+        &plan,
+        cx.explain,
+        &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+    );
     if let Some((path, reason)) = diffs.first() {
         return Err(crate::outputs::RestoreError::Invalid(
             format!("{path} {reason}").trim_end().to_string(),
@@ -4271,7 +4375,14 @@ fn revalidate_after_wait(
     if deadline.is_some_and(|end| Instant::now() >= end) {
         return Err("lookup deadline expired".into());
     }
-    if !verify(cx.root, &proof.inputs, true).is_empty() {
+    if !verify_with(
+        cx.root,
+        &proof.inputs,
+        true,
+        &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+    )
+    .is_empty()
+    {
         return Err("input changed during pass lookup".into());
     }
     if shared {
@@ -4280,7 +4391,15 @@ fn revalidate_after_wait(
             return Err("input or prior changed during pass lookup".into());
         }
     }
-    if !restoring && !verify(cx.root, &proof.outputs, true).is_empty() {
+    if !restoring
+        && !verify_with(
+            cx.root,
+            &proof.outputs,
+            true,
+            &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+        )
+        .is_empty()
+    {
         return Err("output changed during pass lookup".into());
     }
     if !crate::ignore::catalog_ignore(cx.root, &cx.o.ignore, &cx.o.transient)
@@ -5086,7 +5205,12 @@ fn lookup_worker(
                 // Environment misses cannot promote diagnostic input reads into
                 // stale-cache witnesses. Only an input-only displayed miss may
                 // retain the changed input for the recording decision.
-                let input_diffs = verify(root, &p.inputs, true);
+                let input_diffs = verify_with(
+                    root,
+                    &p.inputs,
+                    true,
+                    &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                );
                 let (mut diffs, first, environment_changed) =
                     environment_input_differences(env, input_diffs);
                 let options_changed = p.allow_network != Some(o.allow_network)
@@ -5104,12 +5228,21 @@ fn lookup_worker(
                 if options_changed {
                     diffs.insert(0, ("options".to_owned(), "changed"));
                 }
-                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
-                    (
-                        format!("output {}", m.path),
-                        if m.why == "removed" { "missing" } else { m.why },
+                diffs.extend(
+                    verify_with(
+                        root,
+                        &p.outputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
                     )
-                }));
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    }),
+                );
                 diffs
             } else if environment.as_ref().is_some_and(|env| {
                 let excluded_now = env.excluded.iter().collect::<BTreeSet<_>>();
@@ -5140,9 +5273,20 @@ fn lookup_worker(
                 vec![("options".to_string(), "changed")]
             } else {
                 let input_diffs = if record {
-                    verify_seen(root, &p.inputs, true, &mut seen)
+                    verify_seen_with(
+                        root,
+                        &p.inputs,
+                        true,
+                        &mut seen,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                    )
                 } else {
-                    verify(root, &p.inputs, true)
+                    verify_with(
+                        root,
+                        &p.inputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                    )
                 };
                 if !input_diffs.is_empty() {
                     candidate_reason = "input";
@@ -5200,15 +5344,20 @@ fn lookup_worker(
                     }
                 }
                 if d.is_empty() && candidate.is_none() {
-                    d = verify(root, &p.outputs, true)
-                        .into_iter()
-                        .map(|m| {
-                            (
-                                format!("output {}", m.path),
-                                if m.why == "removed" { "missing" } else { m.why },
-                            )
-                        })
-                        .collect();
+                    d = verify_with(
+                        root,
+                        &p.outputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                    )
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    })
+                    .collect();
                     if !d.is_empty() {
                         candidate_reason = "output";
                     }
@@ -5216,12 +5365,21 @@ fn lookup_worker(
                 d
             };
             if candidate_reason == "input" {
-                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
-                    (
-                        format!("output {}", m.path),
-                        if m.why == "removed" { "missing" } else { m.why },
+                diffs.extend(
+                    verify_with(
+                        root,
+                        &p.outputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
                     )
-                }));
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    }),
+                );
             }
             if !diffs.is_empty()
                 && !matches!(candidate_reason, "input" | "output")
@@ -5234,16 +5392,30 @@ fn lookup_worker(
                     diffs.extend(environment_differences(&env.saved, &env.current, usize::MAX).0);
                 }
                 diffs.extend(
-                    verify(root, &p.inputs, true)
-                        .into_iter()
-                        .map(|m| (format!("input {}", m.path), m.why)),
-                );
-                diffs.extend(verify(root, &p.outputs, true).into_iter().map(|m| {
-                    (
-                        format!("output {}", m.path),
-                        if m.why == "removed" { "missing" } else { m.why },
+                    verify_with(
+                        root,
+                        &p.inputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
                     )
-                }));
+                    .into_iter()
+                    .map(|m| (format!("input {}", m.path), m.why)),
+                );
+                diffs.extend(
+                    verify_with(
+                        root,
+                        &p.outputs,
+                        true,
+                        &crate::ignore::Ignore::recorded(p.ignore.as_deref()),
+                    )
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            format!("output {}", m.path),
+                            if m.why == "removed" { "missing" } else { m.why },
+                        )
+                    }),
+                );
             }
             if let Some(id) = missing_runtime_hook {
                 diffs.push((format!("runtime hook {id}"), "off when recorded"));
@@ -6050,7 +6222,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     shim_exclude(&mut ignore, root);
     match assemble(root, &real_root, &trace, &ignore) {
         Ok(Assembled {
-            inputs,
+            mut inputs,
             outputs,
             removed,
             priors,
@@ -6061,7 +6233,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             for stat in &mut stats {
                 stat.consumed &= candidates.contains(&stat.key);
             }
-            let n = inputs.len();
             let maintenance = maintenance_count();
             let generated = maintenance.map(maintenance_slot_names);
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
@@ -6151,6 +6322,31 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 &trace.file_command_writes,
                 trace.shim_verified_root.as_deref(),
             ));
+            // The Actions event payload is a proof input when the command can read it: env-relevance
+            // names GITHUB_EVENT_PATH. The payload is outside the observed roots, so only this input lets
+            // the planner compare the payload it finds at the next run with the one this run saw.
+            match event_payload_input(&relevance.reasons, env_str("GITHUB_EVENT_PATH").as_deref()) {
+                Ok(Some(input)) => {
+                    if inputs.iter().all(|known| known.path != input.path) {
+                        inputs.push(input);
+                        inputs.sort_by(|a, b| a.path.cmp(&b.path));
+                    }
+                }
+                Ok(None) => {}
+                Err(why) => {
+                    if !o.quiet {
+                        eprintln!("stoop: not recorded: {why}");
+                    }
+                    return Outcome {
+                        status,
+                        key,
+                        measure: Default::default(),
+                        report: Report::default(),
+                        how: How::Unrecorded(why),
+                    };
+                }
+            }
+            let n = inputs.len();
             let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
             let mut env: BTreeMap<_, _> = cx
                 .env_now
@@ -6465,10 +6661,16 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
         Err(why) => {
             if !o.quiet {
+                let reason = why.to_string();
                 eprintln!(
                     "stoop: not recorded: {}",
-                    crate::shim::events::refusal_for_display(&why.to_string(), redact_paths())
+                    crate::shim::events::refusal_for_display(&reason, redact_paths())
                 );
+                if reason == crate::overlay::launch::CHECKOUT_BUSY
+                    && std::env::var_os("STOOP_DEBUG").is_none()
+                {
+                    eprintln!("stoop: set STOOP_DEBUG=1 to list the processes holding it");
+                }
             }
         }
     }
@@ -6636,56 +6838,19 @@ struct OverlayView {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn add_observed_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) -> bool {
-    if roots
-        .iter()
-        .any(|root| candidate.starts_with(root) || root.starts_with(&candidate))
-    {
-        if std::env::var_os("STOOP_DEBUG").is_some() {
-            eprintln!(
-                "stoop: overlay dropped overlapping root {}",
-                candidate.display()
-            );
-        }
-        return false;
-    }
-    roots.push(candidate);
-    true
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 struct ViewInput {
     checkout: PathBuf,
-    tool_roots: Vec<PathBuf>,
     shim_root: Option<PathBuf>,
     store: PathBuf,
-    macos: bool,
-    ci: Option<OsString>,
     path_mode: Option<&'static [u8]>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl ViewInput {
-    fn includes_tool_roots(&self) -> bool {
-        !self.macos
-            || self
-                .ci
-                .as_deref()
-                .and_then(OsStr::to_str)
-                .is_some_and(|ci| ci == "1" || ci.eq_ignore_ascii_case("true"))
-    }
-
+    /// The checkout is the only observed root. The runtime-hook home is the one further root, when set.
     fn roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.checkout.clone()];
-        if self.includes_tool_roots() {
-            roots.extend(self.tool_roots.iter().cloned());
-        }
         roots.extend(self.shim_root.iter().cloned());
-        roots[1..].sort_unstable_by(|left, right| {
-            left.as_os_str()
-                .as_encoded_bytes()
-                .cmp(right.as_os_str().as_encoded_bytes())
-        });
         roots
     }
 }
@@ -6742,45 +6907,14 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
         .map_err(|e| std::io::Error::new(e.kind(), format!("overlay view root sweep: {e}")))?;
     let root = std::fs::canonicalize(root)?;
     let mut input = ViewInput {
-        checkout: root.clone(),
-        tool_roots: Vec::new(),
+        checkout: root,
         shim_root: None,
         store: store.to_path_buf(),
-        macos: cfg!(target_os = "macos"),
-        ci: std::env::var_os("CI"),
         #[cfg(windows)]
         path_mode: Some(crate::overlay::launch_windows::PATH_MODE.policy_text()),
         #[cfg(not(windows))]
         path_mode: None,
     };
-    let mut roots = vec![root];
-    if input.includes_tool_roots() {
-        let mut candidates = Vec::new();
-        if let Some(home) = std::env::var_os("HOME") {
-            let home = PathBuf::from(home);
-            candidates.extend([home.join(".cargo"), home.join(".npm"), home.join(".rustup")]);
-        }
-        if let Some(cache) = std::env::var_os("RUNNER_TOOL_CACHE") {
-            candidates.push(PathBuf::from(cache));
-        }
-        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
-            .map(|path| std::env::split_paths(&path).collect())
-            .unwrap_or_default();
-        for candidate in candidates {
-            let selected = path_dirs.iter().any(|path| path.starts_with(&candidate))
-                || (candidate.ends_with(".rustup")
-                    && path_dirs
-                        .iter()
-                        .any(|path| path.components().any(|part| part.as_os_str() == ".cargo")));
-            if !selected {
-                continue;
-            }
-            let Ok(candidate) = std::fs::canonicalize(candidate) else {
-                continue;
-            };
-            add_observed_root(&mut roots, candidate);
-        }
-    }
     let shim_selection = std::env::var_os("STOOP_SHIMS");
     let shims_enabled = crate::shim::runtimes::select(shim_selection.as_deref(), false)
         .is_ok_and(|runtimes| !runtimes.is_empty());
@@ -6796,8 +6930,8 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
                 "runtime hook home is inside the hidden proof store",
             ));
         }
-        if !roots.iter().any(|root| shim_root.starts_with(root)) {
-            if roots.iter().any(|root| root.starts_with(&shim_root)) {
+        if !shim_root.starts_with(&input.checkout) {
+            if input.checkout.starts_with(&shim_root) {
                 return Err(std::io::Error::other(
                     "runtime hook home overlaps an observed root",
                 ));
@@ -6805,7 +6939,6 @@ fn overlay_view(root: &Path, store: &Path) -> std::io::Result<OverlayView> {
             input.shim_root = Some(shim_root);
         }
     }
-    input.tool_roots = roots.into_iter().skip(1).collect();
     let roots = input.roots();
     #[cfg(windows)]
     crate::overlay::launch_windows::sweep(&roots)
@@ -6824,24 +6957,18 @@ mod overlay_view_tests {
     fn input(checkout: impl Into<PathBuf>, store: impl Into<PathBuf>) -> ViewInput {
         ViewInput {
             checkout: checkout.into(),
-            tool_roots: vec![PathBuf::from("/tools/b"), PathBuf::from("/tools/a")],
             shim_root: None,
             store: store.into(),
-            macos: false,
-            ci: None,
             path_mode: None,
         }
     }
 
     #[test]
-    fn overlay_view_moves_with_checkout_but_tracks_tool_root_paths() {
+    fn overlay_view_moves_with_the_checkout() {
         let first = input("/a/x", "/a/x/.stoop");
-        let mut moved = input("/b/y", "/b/y/.stoop");
+        let moved = input("/b/y", "/b/y/.stoop");
         assert_eq!(compute_view(&first), compute_view(&moved));
-        moved.tool_roots.reverse();
-        assert_eq!(compute_view(&first), compute_view(&moved));
-        moved.tool_roots[0] = PathBuf::from("/tools/other");
-        assert_ne!(compute_view(&first), compute_view(&moved));
+        assert_eq!(moved.roots(), vec![PathBuf::from("/b/y")]);
     }
 
     #[test]
@@ -6878,52 +7005,36 @@ mod overlay_view_tests {
         assert_ne!(compute_view(&inside), compute_view(&outside_a));
         assert_eq!(compute_view(&outside_a), compute_view(&outside_b));
 
+        // Tool directories are no longer observed roots, so a store under one is outside every root.
         let tool_store = input("/a/x", "/tools/a/cache/.stoop");
         assert_ne!(compute_view(&inside), compute_view(&tool_store));
-        assert_ne!(compute_view(&outside_a), compute_view(&tool_store));
+        assert_eq!(compute_view(&outside_a), compute_view(&tool_store));
     }
 
     #[test]
-    fn overlay_view_macos_tool_roots_require_ci_but_keep_shim_home() {
+    fn overlay_view_keeps_the_shim_home_as_a_further_root() {
         let mut view = input("/a/x", "/a/x/.stoop");
-        view.macos = true;
         assert_eq!(view.roots(), vec![PathBuf::from("/a/x")]);
         let checkout_only = compute_view(&view);
-        for value in ["true", "TRUE", "TrUe", "1"] {
-            view.ci = Some(value.into());
-            assert_eq!(view.roots().len(), 3);
-            assert_ne!(compute_view(&view), checkout_only);
-        }
-        for value in ["false", "0", "", "yes"] {
-            view.ci = Some(value.into());
-            assert_eq!(view.roots(), vec![PathBuf::from("/a/x")]);
-            assert_eq!(compute_view(&view), checkout_only);
-        }
-        view.ci = None;
         view.shim_root = Some(PathBuf::from("/shim"));
         assert_eq!(
             view.roots(),
             vec![PathBuf::from("/a/x"), PathBuf::from("/shim")]
         );
         assert_ne!(compute_view(&view), checkout_only);
-        view.macos = false;
-        assert_eq!(view.roots().len(), 4);
     }
 
     #[test]
     fn overlay_view_pins_byte_encoding() {
         let view = ViewInput {
             checkout: PathBuf::from("checkout"),
-            tool_roots: vec![PathBuf::from("tool-b"), PathBuf::from("tool-a")],
-            shim_root: None,
+            shim_root: Some(PathBuf::from("shim-home")),
             store: PathBuf::from("checkout/.stoop"),
-            macos: false,
-            ci: None,
             path_mode: Some(b"windows-drive-letter\0"),
         };
         assert_eq!(
             compute_view(&view),
-            "72a598351df80753ed31cf173f3017556468fe15d30f600e273cab9e72badfca"
+            "2f03b2bd4f2982c54d4f63b6997e10604f8604cc981d5d075a9c679c994c73ed"
         );
     }
 
@@ -7092,6 +7203,8 @@ struct OverlayLaunchEvidence {
     file_commands: crate::gha::file_commands::Snapshot,
     #[cfg(target_os = "linux")]
     oid_epoch: Option<Arc<crate::oid_attrs::Epoch>>,
+    #[cfg(target_os = "linux")]
+    oid_watch: Option<crate::oid_attrs::WatchSnapshot>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -7099,12 +7212,18 @@ impl OverlayLaunchEvidence {
     fn capture(real_root: &Path) -> Self {
         #[cfg(target_os = "linux")]
         let oid_epoch = crate::oid_attrs::capture(real_root).map(Arc::new);
+        #[cfg(target_os = "linux")]
+        let oid_watch = oid_epoch
+            .as_deref()
+            .and_then(|epoch| crate::oid_attrs::WatchSnapshot::capture(&epoch.watch));
         #[cfg(not(target_os = "linux"))]
         let _ = real_root;
         Self {
             file_commands: crate::gha::file_commands::Snapshot::capture(),
             #[cfg(target_os = "linux")]
             oid_epoch,
+            #[cfg(target_os = "linux")]
+            oid_watch,
         }
     }
 
@@ -7113,6 +7232,10 @@ impl OverlayLaunchEvidence {
         #[cfg(target_os = "linux")]
         {
             if let Some(epoch) = self.oid_epoch.as_deref() {
+                trace.oid_attrs_changed |= self
+                    .oid_watch
+                    .as_ref()
+                    .is_none_or(|before| before.changed(&epoch.watch));
                 trace.oid_attrs_changed |= crate::oid_attrs::writes_invalidate(
                     epoch,
                     trace.written.iter().chain(&trace.created_dirs),
@@ -7159,6 +7282,7 @@ fn launch_linux_overlay(
 ) -> (
     Result<std::process::ExitStatus, crate::overlay::launch::LaunchError>,
     std::io::Result<()>,
+    Option<&'static str>,
 ) {
     use crate::overlay::launch::{LaunchError, Launcher};
     use crate::overlay::{Bind, Server};
@@ -7209,6 +7333,20 @@ fn launch_linux_overlay(
                 continue;
             }
         };
+        if let Err(error) = &result {
+            if !error.child_started
+                && !error.teardown_failed
+                && error.status.is_none()
+                && shutdown.is_ok()
+                && error
+                    .source
+                    .to_string()
+                    .starts_with(crate::overlay::launch::COMMAND_START_FAILED)
+            {
+                // The caller returns the error before it reads the frontend.
+                return (result, shutdown, None);
+            }
+        }
         match &result {
             Err(error)
                 if !error.child_started
@@ -7221,7 +7359,14 @@ fn launch_linux_overlay(
                 }
                 reasons.push(format!("{tier}: {}", error.source));
             }
-            _ => return (result, shutdown),
+            _ => {
+                let frontend = if tier == "nfs-sudo" {
+                    "overlay-nfs"
+                } else {
+                    "overlay-fuse"
+                };
+                return (result, shutdown, Some(frontend));
+            }
         }
     }
     (
@@ -7235,6 +7380,7 @@ fn launch_linux_overlay(
             status: None,
         }),
         Ok(()),
+        None,
     )
 }
 
@@ -7267,7 +7413,13 @@ fn launch_overlay(
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    let directory = std::env::temp_dir().join(format!("stoop-{name}"));
+    let temporary = std::env::temp_dir();
+    let temporary = if temporary.is_absolute() {
+        temporary
+    } else {
+        cx.cwd.join(temporary)
+    };
+    let directory = std::fs::canonicalize(temporary)?.join(format!("stoop-{name}"));
     std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let _directory_guard = SocketDir(directory.clone());
     let socket = directory.join("nfs");
@@ -7307,7 +7459,7 @@ fn launch_overlay(
         (result, shutdown)
     };
     #[cfg(target_os = "linux")]
-    let (result, shutdown) = launch_linux_overlay(&spec, host_for_server);
+    let (result, shutdown, overlay_frontend) = launch_linux_overlay(&spec, host_for_server);
     let hidden = host.hidden().clone();
     let (status, mut refusal) = overlay_result(result, shutdown)?;
     let (code, kind) = match status {
@@ -7334,10 +7486,19 @@ fn launch_overlay(
     trace.overlay_hidden = hidden;
     trace.overlay_roots = view.roots;
     trace.overlay_view = Some(view.hash);
+    #[cfg(target_os = "linux")]
+    {
+        trace.overlay_frontend = overlay_frontend;
+    }
     if let Some(reason) = refusal {
-        trace
-            .unsound
-            .push(format!("overlay teardown or observation failed: {reason}"));
+        // A refusal the launcher chose keeps its own wording; a teardown or observation failure
+        // is labelled as one.
+        match reason.strip_prefix(crate::overlay::launch::NOT_RECORDED) {
+            Some(chosen) => trace.unsound.push(chosen.to_owned()),
+            None => trace
+                .unsound
+                .push(format!("overlay teardown or observation failed: {reason}")),
+        }
     }
     evidence.finish(&mut trace);
     Ok(trace)
@@ -7625,10 +7786,93 @@ pub(crate) struct Assembled {
     pub(crate) inputs: Vec<Input>,
     pub(crate) outputs: Vec<Input>,
     removed: Vec<String>,
-    priors: Vec<Input>,
+    pub(crate) priors: Vec<Input>,
     read_reasons: Vec<String>,
     write_reasons: Vec<String>,
     stats: Vec<RecordedStat>,
+}
+
+/// The Actions event payload as a proof input, when the command can read it. `reasons` names
+/// GITHUB_EVENT_PATH by env-relevance evidence (a mention in the command or in a file it runs, a
+/// forced name, or an observation). The payload sits outside the observed roots, so this input is
+/// the only record the planner has of the payload the run read.
+fn event_payload_input(
+    reasons: &BTreeMap<String, String>,
+    payload: Option<&str>,
+) -> Result<Option<Input>, String> {
+    if !reasons.contains_key("GITHUB_EVENT_PATH") {
+        return Ok(None);
+    }
+    let Some(path) = payload.filter(|path| !path.is_empty()) else {
+        return Ok(None);
+    };
+    if !Path::new(path).is_absolute() {
+        return Err("the event payload path is relative, so its content cannot be recorded".into());
+    }
+    let id = match crate::input::identify(Path::new(path), true, false) {
+        Some(id) if id == "a" || id.starts_with("f:") || id.starts_with("x:") => id,
+        _ => {
+            return Err(
+                "the event payload is not a regular file, so its content cannot be recorded".into(),
+            )
+        }
+    };
+    Ok(Some(Input {
+        path: path.to_owned(),
+        id,
+        oid: None,
+        oid_basis: None,
+    }))
+}
+
+#[cfg(test)]
+mod event_payload_tests {
+    use super::*;
+
+    fn relevant() -> BTreeMap<String, String> {
+        BTreeMap::from([(
+            "GITHUB_EVENT_PATH".to_owned(),
+            "named in command".to_owned(),
+        )])
+    }
+
+    #[test]
+    fn review_e1_relevant_event_payload_is_a_proof_input() {
+        let dir = std::env::temp_dir().join(format!("stoop-e1-relevant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = dir.join("event.json");
+        std::fs::write(&payload, br#"{"sel":"a"}"#).unwrap();
+        let path = payload.to_string_lossy().into_owned();
+        let input = event_payload_input(&relevant(), Some(&path))
+            .unwrap()
+            .expect("a payload the command can read is a proof input");
+        assert_eq!(input.path, path);
+        assert_eq!(
+            Some(input.id),
+            crate::input::identify(&payload, true, false)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn control_e1_unnamed_event_payload_is_not_a_proof_input() {
+        let input = event_payload_input(&BTreeMap::new(), Some("/runner/event.json")).unwrap();
+        assert!(input.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_e1_event_payload_that_is_a_link_is_refused() {
+        let dir = std::env::temp_dir().join(format!("stoop-e1-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.json");
+        std::fs::write(&target, b"{}").unwrap();
+        let link = dir.join("event.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let path = link.to_string_lossy().into_owned();
+        assert!(event_payload_input(&relevant(), Some(&path)).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 pub(crate) fn assemble(
@@ -7668,6 +7912,7 @@ pub(crate) fn assemble_with(
         mut inputs,
         reasons: read_reasons,
         stats,
+        held_absent,
     } = build_inputs_with(root, &mut phys, trace, ignore, &written, root_listing)?;
     for path in &trace.socket_absences {
         let Some(name) = path.to_str() else {
@@ -7703,8 +7948,9 @@ pub(crate) fn assemble_with(
     if !trace.socket_absences.is_empty() {
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    let (outputs, removed, write_reasons, verified) = build_outputs(real_root, &written, trace);
-    let priors = build_priors(trace);
+    let (outputs, removed, write_reasons, verified) =
+        build_outputs(real_root, &written, trace, &held_absent);
+    let priors = build_priors_with(trace, &held_absent);
     if !verified.is_empty() {
         let original_len = inputs.len();
         for key in verified {
@@ -7755,8 +8001,12 @@ fn build_outputs(
     real_root: &Path,
     written: &BTreeSet<String>,
     trace: &Trace,
+    held_absent: &BTreeSet<String>,
 ) -> (Vec<Input>, Vec<String>, Vec<String>, Vec<String>) {
-    let keys: Vec<&String> = written.iter().collect();
+    let keys: Vec<&String> = written
+        .iter()
+        .filter(|key| !key.split('/').any(|part| is_git_name(OsStr::new(part))))
+        .collect();
     let ids = par_map(&keys, |k| {
         identify_post(&real_root.join(k.as_str()), true, false, false, false)
     });
@@ -7771,7 +8021,8 @@ fn build_outputs(
                 (id.starts_with("f:") || id.starts_with("x:"))
                     && trace.priors.get(key).is_some_and(|prior| prior != id)
             });
-        if direct || landing_verified(trace, key, output_id, &post) {
+        if (direct || landing_verified(trace, key, output_id, &post)) && !held_absent.contains(key)
+        {
             verified.push(key.clone());
         }
         match id.map(|(id, _)| id) {
@@ -7793,11 +8044,26 @@ fn build_outputs(
 }
 
 /// The state of each in-scope path before the run first wrote it, sorted by path.
+#[cfg(all(test, unix))]
 pub fn build_priors(trace: &Trace) -> Vec<Input> {
+    build_priors_with(trace, &BTreeSet::new())
+}
+
+/// `build_priors`, with the paths in `held_absent` (T8) recorded as absent, since they bind nothing.
+fn build_priors_with(trace: &Trace, held_absent: &BTreeSet<String>) -> Vec<Input> {
     trace
         .priors
         .iter()
+        .filter(|(path, _)| !path.split('/').any(|part| is_git_name(OsStr::new(part))))
         .map(|(path, id)| {
+            if held_absent.contains(path) {
+                return Input {
+                    path: path.clone(),
+                    id: "a".to_owned(),
+                    oid: None,
+                    oid_basis: None,
+                };
+            }
             let basis = (!trace.oid_attrs_changed)
                 .then(|| trace.prior_oid_bases.get(path))
                 .flatten();
@@ -7942,6 +8208,7 @@ struct BuiltInputs {
     inputs: Vec<Input>,
     reasons: Vec<String>,
     stats: Vec<RecordedStat>,
+    held_absent: BTreeSet<String>,
 }
 
 /// `build_inputs`, with the root listing decided by the caller. Only unit proofs pass `Record`.
@@ -7984,7 +8251,6 @@ fn build_inputs_with(
             .filter_map(|p| p.parent().map(Path::to_path_buf)),
     );
     let mut reasons: Vec<String> = Vec::new();
-    let mut reads_git = false;
     // (path, key, lexical inside, entries listed, physical key, read by content)
     let mut cands: Vec<(PathBuf, String, bool, bool, Option<String>, bool)> = Vec::new();
     for (lex, touch) in &trace.touched {
@@ -7999,11 +8265,10 @@ fn build_inputs_with(
                 }
                 let pkey = to_key(phys.real(), pp);
                 if pkey != key {
-                    if rel.components().any(|c| is_git_name(c.as_os_str())) {
-                        if !ignore.is_ignored(&pkey) {
-                            reads_git = true;
-                        }
-                    } else if ignore.is_ignored(&pkey) {
+                    // `.git` is never an input, an output or a refusal (G1), so it is skipped here.
+                    if rel.components().any(|c| is_git_name(c.as_os_str()))
+                        || ignore.is_ignored(&pkey)
+                    {
                     } else if written.contains(&pkey) {
                         reasons.push(format!("it read {pkey} through {key} and also wrote it"));
                     } else {
@@ -8056,7 +8321,6 @@ fn build_inputs_with(
             continue;
         }
         if inside && key.split('/').any(|c| is_git_name(OsStr::new(c))) {
-            reads_git = true;
             continue;
         }
         let physical_key = physical
@@ -8075,6 +8339,11 @@ fn build_inputs_with(
     // A symlink hides a second file: record where it points, whether or not the link is
     // ignored (an alias under an ignored /tmp can point into the repository).
     for (lex, touch) in &trace.touched {
+        // A link the overlay saw read with readlink is not followed by the command here. A process that
+        // follows it reads the target through its own lookups and reads, and those record it.
+        if touch.readlinked {
+            continue;
+        }
         if trace.magic_links.contains(lex) {
             continue;
         }
@@ -8101,9 +8370,6 @@ fn build_inputs_with(
                     return Err("it used a path in the repository that is not valid UTF-8".into());
                 };
                 if rel.components().any(|c| is_git_name(c.as_os_str())) {
-                    if !ignore.is_ignored(tkey) {
-                        reads_git = true;
-                    }
                     continue;
                 }
                 if ignore.is_ignored(tkey) {
@@ -8141,9 +8407,6 @@ fn build_inputs_with(
             }
         }
     }
-    if reads_git {
-        return Err("it reads .git, so a skip could hide a history change (add `.git` to .stoopignore if that read cannot change the result)".into());
-    }
     // All known paths share the snapshot taken before the command started. A
     // changed attribute source makes both its OIDs and its evidence stale.
     let epoch = trace
@@ -8160,6 +8423,76 @@ fn build_inputs_with(
         };
     #[cfg(test)]
     let epoch = epoch.or(synthetic_epoch.as_ref());
+    // Where this checkout is a git repository, its index decides which paths count (T1 to T4): a path
+    // counts only when git tracks it, a name that is absent counts against git, and nothing under
+    // `.git` counts. One reading of the index serves every decision, and an unreadable index means the
+    // run is not recorded.
+    let names = if root.join(".git").exists() {
+        Some(crate::input::TrackedNames::read(root).map_err(NotRecorded::Other)?)
+    } else {
+        None
+    };
+    // A path the tracked rule holds as absent from git binds no prior (T8): its prior is recorded as
+    // absent, so a restored or stale file never stops a proof from being reused. `.git` never counts.
+    let held_absent: BTreeSet<String> = match &names {
+        Some(names) => trace
+            .priors
+            .keys()
+            .chain(written.iter())
+            .filter(|key| !key.split('/').any(|part| is_git_name(OsStr::new(part))))
+            .filter(|key| crate::input::held_absent(names, &real_root, key.as_str()))
+            .cloned()
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    // A candidate the tracked rule drops is held through its top-most untracked prefix, so a later `git
+    // add` of it changes the proof (T7). Nothing under `.git` gets a marker (G1), and neither does an
+    // ignored path.
+    let mut markers: BTreeSet<String> = BTreeSet::new();
+    if let Some(names) = &names {
+        cands.retain(|(path, key, inside, listed, physical_key, _)| {
+            if !*inside || !crate::input::tracked_listing_applies(root, path) {
+                return true;
+            }
+            let rel = physical_key.as_deref().unwrap_or(key.as_str());
+            if rel == "." {
+                return true;
+            }
+            if rel.split('/').any(|part| is_git_name(OsStr::new(part))) {
+                return false;
+            }
+            let abs = match physical_key {
+                Some(physical) => real_root.join(physical),
+                None => path.clone(),
+            };
+            if crate::input::counts_as_tracked(names, rel, &abs, *listed) {
+                return true;
+            }
+            let base = if physical_key.is_some() {
+                real_root.as_path()
+            } else {
+                root
+            };
+            let marker = crate::input::untracked_marker(names, base, rel);
+            if !ignore.is_ignored(&marker) {
+                markers.insert(marker);
+            }
+            false
+        });
+    }
+    // A listed directory inside this checkout's own repository is identified by the names Git tracks
+    // there, minus the names the ignore rules exclude (see `input::TrackedNames::listing_id`).
+    let mut tracked: BTreeMap<PathBuf, String> = BTreeMap::new();
+    if let Some(names) = &names {
+        for (path, _, inside, listed, _, _) in &cands {
+            if *listed && *inside && crate::input::tracked_listing_applies(root, path) {
+                let id = names
+                    .listing_id(root, path, ignore)
+                    .map_err(NotRecorded::Other)?;
+                tracked.insert(path.clone(), id);
+            }
+        }
+    }
     let ids = par_map(&cands, |(path, key, inside, listed, physical_key, _)| {
         let basis = physical_key
             .as_ref()
@@ -8173,6 +8506,16 @@ fn build_inputs_with(
             .get(path)
             .is_some_and(|listing| listing.names.is_some());
         let (id, post) = identify_post(path, *inside, *listed, with_oid, need_names);
+        // A listed directory inside this checkout's own repository has the tracked-name identity. An
+        // absent or non-directory input keeps the identity `identify_post` read.
+        let id = match (*listed, tracked.get(path)) {
+            (true, Some(listed_id))
+                if id.as_ref().is_some_and(|(kind, _)| kind.starts_with("dl:")) =>
+            {
+                Some((listed_id.clone(), None))
+            }
+            _ => id,
+        };
         let id = id.map(|(id, oid)| {
             // Evidence describes a file's attributes even when conversion or a
             // length-changing read prevents a raw Git OID from being emitted.
@@ -8230,6 +8573,16 @@ fn build_inputs_with(
             }
         }
     }
+    for marker in markers {
+        if seen.insert(marker.clone()) {
+            out.push(Input {
+                path: marker,
+                id: "a".to_owned(),
+                oid: None,
+                oid_basis: None,
+            });
+        }
+    }
     if debug {
         skipped
             .sort_by(|(a, _), (b, _)| a.starts_with('/').cmp(&b.starts_with('/')).then(a.cmp(b)));
@@ -8247,42 +8600,12 @@ fn build_inputs_with(
         inputs: out,
         reasons,
         stats: stats.into_values().collect(),
+        held_absent,
     })
 }
 
 #[cfg(test)]
 mod flag_tests {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn observed_roots_keep_checkout_and_drop_overlaps() {
-        use std::path::PathBuf;
-        let mut roots = vec![PathBuf::from("/work/checkout")];
-        assert!(!super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/work/checkout")
-        ));
-        assert!(!super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/work")
-        ));
-        assert!(!super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/work/checkout/nested")
-        ));
-        assert!(super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/cache")
-        ));
-        assert!(!super::add_observed_root(
-            &mut roots,
-            PathBuf::from("/cache/tools")
-        ));
-        assert_eq!(
-            roots,
-            vec![PathBuf::from("/work/checkout"), PathBuf::from("/cache")]
-        );
-    }
-
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn overlay_error_never_retries_a_started_command() {
@@ -8817,6 +9140,7 @@ mod tests {
         trace.touched.insert(
             root.join("file.txt"),
             trace::Touch {
+                readlinked: false,
                 read: true,
                 listed: false,
                 content: false,
@@ -8920,6 +9244,7 @@ mod tests {
         trace.touched.insert(
             root.join("sub/file.txt"),
             trace::Touch {
+                readlinked: false,
                 read: true,
                 listed: false,
                 content: false,
@@ -9547,26 +9872,26 @@ mod direct_promotion_tests {
         let mut trace = Trace::default();
         trace.priors.insert("f".into(), "f:before".into());
 
-        let (outputs, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (outputs, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert!(verified.is_empty());
         trace.bound_priors.insert("f".into());
-        let (_, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert_eq!(verified, ["f"]);
 
         trace.priors.insert("f".into(), outputs[0].id.clone());
-        let (_, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert!(verified.is_empty(), "equal IDs retain the legacy proof");
         trace.priors.remove("f");
-        let (_, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert!(verified.is_empty(), "a missing prior cannot be promoted");
 
         trace.priors.insert("f".into(), "f:before".into());
         std::fs::remove_file(&path).unwrap();
-        let (_, removed, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, removed, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert_eq!(removed, ["f"]);
         assert!(verified.is_empty(), "a removed output cannot be promoted");
         std::fs::create_dir(&path).unwrap();
-        let (_, _, _, verified) = build_outputs(&root, &written, &trace);
+        let (_, _, _, verified) = build_outputs(&root, &written, &trace, &BTreeSet::new());
         assert!(verified.is_empty(), "a directory cannot be promoted");
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -10151,11 +10476,24 @@ mod restored_lookup_tests {
         )
         .unwrap();
         fs::remove_file(root.join("outside-output")).unwrap();
-        let diffs = verify_outside_restore(&root, &proof.outputs, &plan, false);
+        let diffs = verify_outside_restore(
+            &root,
+            &proof.outputs,
+            &plan,
+            false,
+            &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+        );
         assert_eq!(diffs, [("output outside-output".to_owned(), "missing")]);
         assert!(!root.join("out").exists());
         fs::write(root.join("outside-output"), b"keep").unwrap();
-        assert!(verify_outside_restore(&root, &proof.outputs, &plan, false).is_empty());
+        assert!(verify_outside_restore(
+            &root,
+            &proof.outputs,
+            &plan,
+            false,
+            &crate::ignore::Ignore::recorded(proof.ignore.as_deref()),
+        )
+        .is_empty());
         let mut hit = Lookup {
             proofs: vec![proof],
             hit_idx: Some(0),

@@ -15,6 +15,17 @@ pub(crate) struct Recorder {
     path_dirs: Vec<PathBuf>,
     ignore: Option<Ignore>,
     prior_bytes: Mutex<u64>,
+    /// Folders the run renamed away from, in the order they moved.
+    renamed: Mutex<Vec<PathBuf>>,
+}
+
+/// Whether a prior identity names an empty regular file, executable or not.
+fn empty_file_id(prior: &str) -> bool {
+    let empty = blake3::hash(b"").to_hex().to_string();
+    prior
+        .strip_prefix("f:")
+        .or_else(|| prior.strip_prefix("x:"))
+        .is_some_and(|hash| hash == empty)
 }
 
 impl Recorder {
@@ -51,6 +62,7 @@ impl Recorder {
             path_dirs,
             ignore: None,
             prior_bytes: Mutex::new(0),
+            renamed: Mutex::new(Vec::new()),
         }
     }
 
@@ -88,9 +100,10 @@ impl Recorder {
         // Do not read the filesystem here because an observed root may already be mounted.
         let reads_environment = matches!(&seen, Seen::File(..) | Seen::Symlink(..))
             && path.file_name().is_some_and(is_environment_command)
-            && path
-                .parent()
-                .is_some_and(|parent| self.path_dirs.iter().any(|dir| dir == parent));
+            && (content
+                || path
+                    .parent()
+                    .is_some_and(|parent| self.path_dirs.iter().any(|dir| dir == parent)));
         let mut trace = self.trace.lock().unwrap();
         if !trace.touched.contains_key(path) && trace.touched.len() >= MAX_PATHS {
             if trace.unsound.is_empty() {
@@ -114,6 +127,57 @@ impl Recorder {
                 appeared: false,
             });
         trace.reads_full_environment |= reads_environment;
+    }
+
+    /// Whether the run tracks this name. An ignored or git name binds nothing.
+    pub(crate) fn tracks(&self, path: &Path) -> bool {
+        self.proof_key(path).is_some()
+    }
+
+    /// Whether a folder the run renamed away from sits above this name.
+    pub(crate) fn under_renamed(&self, path: &Path) -> bool {
+        self.renamed
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|from| path.starts_with(from))
+    }
+
+    /// Records a folder the run renamed away from, so the names under it are not taken as unmoved.
+    fn note_renamed(&self, from: &Path) {
+        let mut renamed = self.renamed.lock().unwrap();
+        if !renamed.iter().any(|known| known == from) {
+            renamed.push(from.to_path_buf());
+        }
+    }
+
+    /// Binds the prior the run stored for an original name whose inode the command read after the name moved. The stored
+    /// prior is the one captured when the run changed the name, and it binds as it was captured. Returns whether the run
+    /// stored one, so a caller knows whether the name is bound.
+    pub(crate) fn bind_stored_prior(&self, path: &Path) -> bool {
+        let Some(key) = self.proof_key(path) else {
+            return false;
+        };
+        let mut trace = self.trace.lock().unwrap();
+        if !trace.priors.contains_key(&key) {
+            return false;
+        }
+        trace.keys.insert(path.to_path_buf(), key.clone());
+        let touch = trace.touched.entry(path.to_path_buf()).or_default();
+        touch.read = true;
+        touch.content = true;
+        trace.bound_priors.insert(key);
+        true
+    }
+
+    /// The overlay read this link with readlink, which does not follow it.
+    pub(crate) fn mark_readlinked(&self, path: &Path) {
+        let mut trace = self.trace.lock().unwrap();
+        trace
+            .touched
+            .entry(path.to_path_buf())
+            .or_default()
+            .readlinked = true;
     }
 
     /// `list` records its complete returned snapshot, even if the protocol only pages part of it.
@@ -177,9 +241,12 @@ impl Recorder {
                 let bind_enabled = std::env::var_os("STOOP_TEST_NO_BOUND_PRIORS").is_none();
                 #[cfg(not(feature = "fault-injection"))]
                 let bind_enabled = true;
+                // A kernel can answer a read of an empty file as end of file from its attributes, so the
+                // overlay sees no read to bind. An empty prior is bound whether or not a read was seen.
+                let empty = empty_file_id(&prior);
                 if bind_enabled
                     && first_change
-                    && trace.touched.get(path).is_some_and(|touch| touch.content)
+                    && (empty || trace.touched.get(path).is_some_and(|touch| touch.content))
                 {
                     trace.bound_priors.insert(key.clone());
                 }
@@ -236,6 +303,7 @@ impl Recorder {
     }
 
     pub(crate) fn directory_rename(&self, from: &Path, to: &Path) {
+        self.note_renamed(from);
         let from_key = self.proof_key(from);
         let to_key = self.proof_key(to);
         if from_key.is_none() && to_key.is_none() {

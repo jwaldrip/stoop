@@ -13,10 +13,106 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-/// Start a run that writes its pid to `pidfile` and then sleeps for a minute. `exec` keeps the pid.
-/// Returns the pid once the command has started.
-fn start_sleeping_run(m: &mut Mcp, id: i64, pidfile: &Path) -> u32 {
-    let script = format!("echo $$ > {}; exec sleep 60", pidfile.display());
+// Resolve the host PID by the unique shell argv, not a PID printed inside a namespace.
+fn host_pid(marker: &str) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "comm=", "-o", "command="])
+            .output()
+            .expect("ps runs");
+        assert!(output.status.success());
+        let suffix = format!(" {marker}");
+        let matches: Vec<u32> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| line.ends_with(&suffix))
+            .filter_map(|line| {
+                let mut columns = line.split_whitespace();
+                let pid = columns.next()?.parse().ok()?;
+                let executable = columns.next()?;
+                (executable.rsplit('/').next() == Some("sh")).then_some(pid)
+            })
+            .collect();
+        if let [pid] = matches.as_slice() {
+            return *pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cannot identify process {marker}: {matches:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HostTree {
+    shell: u32,
+    sleeper: u32,
+}
+
+fn host_tree(marker: &str) -> HostTree {
+    let shell = host_pid(marker);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let output = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="])
+            .output()
+            .expect("ps runs");
+        assert!(output.status.success());
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let mut fields = line.split_whitespace();
+            let Some(pid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(parent) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Some(command) = fields.next() else {
+                continue;
+            };
+            if parent == shell && command.rsplit('/').next() == Some("sleep") {
+                return HostTree {
+                    shell,
+                    sleeper: pid,
+                };
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sleep child of {shell} did not start"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_tree_gone(tree: HostTree, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    loop {
+        if process_gone(tree.shell) && process_gone(tree.sleeper) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn start_sleeping_run(m: &mut Mcp, id: i64, pidfile: &Path) -> HostTree {
+    let marker = format!(
+        "stoop-mcp-{}-{id}-{}",
+        std::process::id(),
+        pidfile
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+    );
+    let script = format!(
+        "echo started > {}; exec sh -c 'while :; do sleep 60; done' {marker}",
+        pidfile.display()
+    );
     m.send(&json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -26,8 +122,8 @@ fn start_sleeping_run(m: &mut Mcp, id: i64, pidfile: &Path) -> u32 {
             json!({"argv": ["sh", "-c", script], "timeout_s": 120}),
         )),
     }));
-    let text = wait_for_file(pidfile, Duration::from_secs(20)).expect("the command started");
-    text.trim().parse().expect("the command wrote its pid")
+    wait_for_file(pidfile, Duration::from_secs(20)).expect("the command started");
+    host_tree(&marker)
 }
 
 #[test]
@@ -45,7 +141,7 @@ fn stdin_ending_mid_call_cancels_it_and_leaves_nothing_running() {
         started.elapsed()
     );
     assert!(
-        wait_gone(pid, Duration::from_secs(5)),
+        wait_tree_gone(pid, Duration::from_secs(5)),
         "the command outlived the server"
     );
     let answered = assert_protocol_only(&lines)
@@ -68,7 +164,7 @@ fn sigterm_stops_the_command_and_exits() {
         "the server exits with the signal status"
     );
     assert!(
-        wait_gone(pid, Duration::from_secs(5)),
+        wait_tree_gone(pid, Duration::from_secs(5)),
         "SIGTERM left the command running"
     );
 }
@@ -83,7 +179,7 @@ fn sighup_stops_the_command_and_exits() {
     let (code, _) = m.finish();
     assert_eq!(code, Some(128 + libc::SIGHUP));
     assert!(
-        wait_gone(pid, Duration::from_secs(5)),
+        wait_tree_gone(pid, Duration::from_secs(5)),
         "SIGHUP left the command running"
     );
 }
@@ -99,7 +195,7 @@ fn sigkill_of_the_server_still_stops_the_command() {
     let (code, _) = m.finish();
     assert_eq!(code, None, "the server was killed by a signal");
     assert!(
-        wait_gone(pid, Duration::from_secs(10)),
+        wait_tree_gone(pid, Duration::from_secs(10)),
         "SIGKILL of the server left the command running"
     );
 }
@@ -109,8 +205,12 @@ fn cancelling_a_run_kills_the_commands_whole_process_group() {
     let dir = temp_dir("life-group");
     let childfile = dir.join("child.txt");
     let mut m = Mcp::spawn(&["--allow-run"], &dir);
-    // The command starts a background sleep in its own group and waits for it.
-    let script = format!("sleep 60 & echo $! > {}; wait", childfile.display());
+    // The uniquely named background shell allows the host to find it across PID namespaces.
+    let marker = format!("stoop-mcp-group-{}", std::process::id());
+    let script = format!(
+        "sh -c 'echo started > {}; while :; do sleep 60; done' {marker} & wait",
+        childfile.display()
+    );
     m.send(&json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -120,17 +220,14 @@ fn cancelling_a_run_kills_the_commands_whole_process_group() {
             json!({"argv": ["sh", "-c", script], "timeout_s": 120}),
         )),
     }));
-    let child: u32 = wait_for_file(&childfile, Duration::from_secs(20))
-        .expect("the background process started")
-        .trim()
-        .parse()
-        .expect("its pid");
+    wait_for_file(&childfile, Duration::from_secs(20)).expect("the background process started");
+    let child = host_tree(&marker);
     m.notify(
         "notifications/cancelled",
         json!({"requestId": 1, "reason": "test"}),
     );
     assert!(
-        wait_gone(child, Duration::from_secs(5)),
+        wait_tree_gone(child, Duration::from_secs(5)),
         "the background process survived the cancellation"
     );
     let (code, _) = m.finish();
@@ -165,7 +262,7 @@ fn a_queued_request_cancelled_before_its_turn_is_never_answered() {
         !messages.iter().any(|message| message["id"] == json!(2)),
         "the cancelled queued request was answered: {lines:?}"
     );
-    assert!(wait_gone(pid, Duration::from_secs(5)));
+    assert!(wait_tree_gone(pid, Duration::from_secs(5)));
 }
 
 #[test]
@@ -182,7 +279,7 @@ fn stdin_closing_mid_call_answers_nothing_queued() {
     let (code, lines) = m.finish();
     assert_eq!(code, Some(0), "stdin ended: the server exits 0");
     assert!(
-        wait_gone(pid, Duration::from_secs(5)),
+        wait_tree_gone(pid, Duration::from_secs(5)),
         "the command outlived the server"
     );
     let messages = assert_protocol_only(&lines);

@@ -16,6 +16,7 @@ pub struct ShimFixture {
     pub store: PathBuf,
     pub home: PathBuf,
     base: PathBuf,
+    tracer: bool,
 }
 
 pub struct ShimCapture {
@@ -55,6 +56,7 @@ impl ShimFixture {
             store,
             home,
             base,
+            tracer: crate::support::tracer_pinned(),
         }
     }
 
@@ -168,7 +170,10 @@ impl ShimFixture {
             .env("STOOP_LEARN_VOLATILE", "0")
             .env_remove("GITHUB_STOOP_PROBE")
             .env_remove("STOOP_TEST_TRACE_DROP")
-            .args([subcommand, "--root", ".", "--key", key])
+            .arg(subcommand);
+        crate::support::add_tracer(&mut command, self.tracer);
+        command
+            .args(["--root", ".", "--key", key])
             .args(options)
             .arg("--");
         #[cfg(target_os = "macos")]
@@ -291,8 +296,9 @@ impl ShimFixture {
             .env_remove("PYTHONNOUSERSITE")
             .env_remove("LD_LIBRARY_PATH")
             .env_remove("GITHUB_STOOP_PROBE")
-            .args([subcommand, "--root", ".", "--key", key, "--"])
-            .args(argv);
+            .arg(subcommand);
+        crate::support::add_tracer(&mut command, self.tracer);
+        command.args(["--root", ".", "--key", key, "--"]).args(argv);
         #[cfg(all(target_os = "linux", feature = "fault-injection"))]
         command.env("STOOP_TEST_TRACE_TAP", tap);
         #[cfg(not(all(target_os = "linux", feature = "fault-injection")))]

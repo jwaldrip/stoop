@@ -37,6 +37,10 @@ impl Workspace {
         fs::write(root.join("input"), b"first").unwrap();
         Self { base, root, store }
     }
+    fn init_git(&self) {
+        common::git(&self.root, &["init", "-q"]);
+        common::git(&self.root, &["add", "--", "input"]);
+    }
 
     fn command(&self, action: &str, opts: &[&str], script: &str) -> Command {
         let mut command = support::stoop();
@@ -341,7 +345,7 @@ fn a_whole_command_recorded_under_shadow_skips_without_it() {
     let work = Workspace::new();
     let first = work.run(&[], SCRIPT, &[("STOOP_SHADOW", "1")]);
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );
@@ -589,7 +593,7 @@ fn hook_shadow_reuses_the_old_full_environment_guard() {
         .output()
         .unwrap();
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );
@@ -637,7 +641,7 @@ fn hook_force_includes_a_noisy_environment_name() {
         .output()
         .unwrap();
     assert!(
-        first.status.success() && stderr(&first).contains("recorded"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
         "{}",
         stderr(&first)
     );
@@ -675,12 +679,7 @@ fn local_drop_warns_that_sync_copies_may_be_used_again() {
             .status()
             .unwrap()
             .success());
-        assert!(Command::new("git")
-            .args(["init", "-q"])
-            .arg(&work.root)
-            .status()
-            .unwrap()
-            .success());
+        work.init_git();
         assert!(Command::new("git")
             .arg("-C")
             .arg(&work.root)
@@ -838,12 +837,7 @@ fn refused_key_bypasses_synced_proof_and_late_refusal_stops_a_hit() {
         .status()
         .unwrap()
         .success());
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .arg(&work.root)
-        .status()
-        .unwrap()
-        .success());
+    work.init_git();
     assert!(Command::new("git")
         .arg("-C")
         .arg(&work.root)
@@ -1123,12 +1117,7 @@ fn check_role_can_use_a_remote_proof_without_writing_its_store() {
         .status()
         .unwrap()
         .success());
-    assert!(Command::new("git")
-        .args(["init", "-q"])
-        .arg(&work.root)
-        .status()
-        .unwrap()
-        .success());
+    work.init_git();
     assert!(Command::new("git")
         .arg("-C")
         .arg(&work.root)

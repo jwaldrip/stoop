@@ -102,6 +102,36 @@ echo input-one > "$W1/in"
 echo input-two > "$W2/in"
 echo unused-one > "$W1/unused"
 printf 'all:\n\tcat in > out\n' > "$W1/Makefile"
+# Owner rule on NFS. macOS has only the NFS tier, and git writes its objects read-only. A file
+# created 0444 through a truncating redirect, or through an exclusive create, takes its write from
+# its owner, and git commits its bytes. Each case runs natively, then observed; the results must match.
+owner_rule_case() {
+  local label=$1 command=$2 native="$T/owner-$1.native" root="$T/owner-$1"
+  rm -rf "$native" "$root"
+  mkdir -p "$native" "$root"
+  for dir in "$native" "$root"; do
+    git -C "$dir" init -q .
+    git -C "$dir" config user.email proof@example.invalid
+    git -C "$dir" config user.name proof
+  done
+  (cd "$native" && bash -c "$command") >"$T/$label.native.out" 2>&1 || {
+    cat "$T/$label.native.out" >&2
+    die "$label: the native run failed"
+  }
+  local out="$T/$label.out"
+  (cd "$root" && STOOP_STORE="$T/store-$label" exec "$BIN" run --root "$root" --observer overlay --key "$label" -- bash -c "$command") >"$out" 2>&1 || {
+    cat "$out" >&2
+    die "$label: the observed run failed"
+  }
+  for file in result content; do
+    cmp -s "$root/$file" "$native/$file" || die "$label: observed $file differs from the native run"
+  done
+  assert_clean "$label"
+  echo "PASS $label: 0444 file created, written and committed under the NFS overlay, matching the native run"
+}
+owner_rule_case owner-0444-truncating-redirect '(umask 222; printf abc > obj) && git add obj && git -c commit.gpgsign=false commit -q -m proof && git log --format=%s -1 > result && cat obj > content'
+owner_rule_case owner-0444-exclusive-create '(umask 222; set -C; printf abc > obj) && git add obj && git -c commit.gpgsign=false commit -q -m proof && git log --format=%s -1 > result && cat obj > content'
+
 run_expected record recorded "$W1" "$T/store-one" ordinary /usr/bin/make
 run_expected skip 'skip ordinary' "$W1" "$T/store-one" ordinary /usr/bin/make
 printf 'input-one-changed\n' > "$W1/in"
@@ -215,33 +245,46 @@ sleep 3
 echo "PASS owner-died-during-start: command never started and the guard exited"
 
 start_long_run "$W1" "$T/store-active" active "$T/active-ready" "$T/active-release" "$T/active.out"
-for variant in same-root shared-cargo; do
+# Tool folders are not observed. Only the checkout is mounted, so a run in another checkout
+# shares nothing with the active one and records beside it; a second run in the same
+# checkout still finds the root locked and runs without a proof.
+if own_mounts | grep -Fq " on $HOME/.cargo "; then own_mounts >&2; die "a tool folder was mounted"; fi
+for variant in same-root other-checkout; do
   root="$W1"
   [[ "$variant" == same-root ]] || root="$W2"
   out="$T/$variant.out"
-  (cd "$root" && STOOP_STORE="$T/store-$variant" "$BIN" run --root "$root" --observer overlay --key "$variant" -- \
+  # exec: a subshell left waiting in the checkout would make the overlay stand down.
+  (cd "$root" && STOOP_STORE="$T/store-$variant" exec "$BIN" run --root "$root" --observer overlay --key "$variant" -- \
     /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/$variant-runs") >"$out" 2>&1 || {
-      cat "$out" >&2; die "$variant fallback failed";
+      cat "$out" >&2; die "$variant failed beside an active run";
     }
-  contains "$out" 'running without a proof' "$variant"
-  contains "$out" 'cannot lock overlay root' "$variant"
+  if [[ "$variant" == same-root ]]; then
+    contains "$out" 'running without a proof' "$variant"
+    contains "$out" 'cannot lock overlay root' "$variant"
+  else
+    contains "$out" recorded "$variant"
+    if grep -Fq 'cannot lock overlay root' "$out"; then
+      cat "$out" >&2; die "$variant shared a lock with another checkout"
+    fi
+  fi
   [[ $(wc -l < "$T/$variant-runs" | tr -d ' ') == 1 ]] || die "$variant command did not run exactly once"
   kill -0 "$OWNER" 2>/dev/null || die "$variant interrupted the first owner"
   own_mounts | grep -Fq " on $W1 " || die "$variant removed the first checkout mount"
-  own_mounts | grep -Fq " on $HOME/.cargo " || die "$variant removed the shared cargo mount"
-  echo "PASS $variant: fallback left the first mounts in place"
+  if own_mounts | grep -Fq " on $W2 "; then own_mounts >&2; die "$variant left a mount on the second checkout"; fi
+  echo "PASS $variant: the first run's mount stayed in place"
 done
 : > "$T/active-release"
 wait "$OWNER" || { cat "$T/active.out" >&2; die "active run failed"; }
 OWNER="" CHILD=""
 contains "$T/active.out" recorded 'active run'
 assert_clean active-run
-for variant in same-root shared-cargo; do
-  root="$W1"
-  [[ "$variant" == same-root ]] || root="$W2"
-  run_expected "$variant-after" recorded "$root" "$T/store-$variant" "$variant" \
-    /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/$variant-runs"
-  [[ $(wc -l < "$T/$variant-runs" | tr -d ' ') == 2 ]] || die "$variant did not run once after the lock was released"
-done
+run_expected same-root-after recorded "$W1" "$T/store-same-root" same-root \
+  /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/same-root-runs"
+[[ $(wc -l < "$T/same-root-runs" | tr -d ' ') == 2 ]] || die "same-root did not run once after the lock was released"
+# The proof recorded beside the active run is reused, and a change in a tool folder is not an input.
+printf 'new-tool\n' > "$HOME/.cargo/bin/unused-tool"
+run_expected other-checkout-after 'skip other-checkout' "$W2" "$T/store-other-checkout" other-checkout \
+  /bin/sh -c '/bin/cat in >/dev/null; printf "run\n" >> "$1"' sh "$T/other-checkout-runs"
+[[ $(wc -l < "$T/other-checkout-runs" | tr -d ' ') == 1 ]] || die "other-checkout ran again although its proof was recorded"
 
 echo 'PASS macOS overlay proof'

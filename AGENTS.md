@@ -19,4 +19,5 @@
 
 - `stoop` is a binary crate: `cargo test --locked --bin stoop <filter>`.
 - Do not mount the overlay on a developer Mac. Linux overlay tests run in CI.
+- The Linux overlay regression job in `.github/workflows/overlay-cli.yml` sets `STOOP_OBSERVER=overlay` for selected tests. The variable selects the observer for child `stoop` runs unless a test explicitly selects one. Until the flip, `auto` uses the tracer on Linux. On macOS, `auto` runs without a proof unless `STOOP_MACOS_TRACE=dtrace` is set. Tests specific to ptrace or DTrace must select the observer they exercise.
 - `shims/COVERAGE.md` records two source fingerprints that `tests/shim_coverage.rs` recomputes. A merge conflict there is the fingerprint lines only; recompute them on the merged tree.
