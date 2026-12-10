@@ -519,8 +519,6 @@ pub(super) fn cleanup_stale() -> io::Result<()> {
 struct Mounted {
     id: u64,
     root: PathBuf,
-    comm: UnixStream,
-    helper: Child,
 }
 
 fn new_mount(
@@ -547,11 +545,7 @@ fn spawn_mount(binary: &File, root: &Path) -> io::Result<(Child, UnixStream)> {
     let fd = child_comm.as_raw_fd();
     let mut command = helper_command(binary);
     command
-        .args([
-            "-o",
-            "fsname=stoop,subtype=stoop,default_permissions,auto_unmount",
-            "--",
-        ])
+        .args(["-o", "fsname=stoop,subtype=stoop,default_permissions", "--"])
         .arg(root)
         .env("_FUSE_COMMFD", fd.to_string())
         .stdin(Stdio::null())
@@ -624,14 +618,32 @@ fn mount_one(
     let before: HashSet<_> = mountinfo()?.into_iter().map(|entry| entry.id).collect();
     let (mut helper, comm) = spawn_mount(binary, root)?;
     let received = receive_mount_fd(control, &mut helper, &comm);
-    if received.is_err() && stop_helper(&mut helper).is_err() {
-        *uncertain = true;
-    }
+    drop(comm);
+    let outcome = match received {
+        Ok(fd) => {
+            let waited = wait_child(&mut helper, MOUNT_TIMEOUT, Some(control));
+            if waited.is_err() && stop_helper(&mut helper).is_err() {
+                *uncertain = true;
+            }
+            waited.and_then(|status| {
+                if status.success() {
+                    Ok(fd)
+                } else {
+                    Err(io::Error::other("fusermount3 could not mount FUSE"))
+                }
+            })
+        }
+        Err(error) => {
+            if stop_helper(&mut helper).is_err() {
+                *uncertain = true;
+            }
+            Err(error)
+        }
+    };
     let candidate = match mountinfo().and_then(|entries| new_mount(&entries, &before, root, uid)) {
         Ok(candidate) => candidate,
         Err(error) => {
             *uncertain = true;
-            let _ = stop_helper(&mut helper);
             return Err(error);
         }
     };
@@ -639,24 +651,18 @@ fn mount_one(
         mounts.push(Mounted {
             id,
             root: root.to_path_buf(),
-            comm,
-            helper,
         });
     } else {
-        if received.is_ok() {
+        if outcome.is_ok() {
             *uncertain = true;
         }
-        let _ = stop_helper(&mut helper);
-        return received.and_then(|_| {
+        return outcome.and_then(|_| {
             Err(io::Error::other(
                 "fusermount3 sent a descriptor without a mount",
             ))
         });
     }
-    let fd = received?;
-    if mounts.last_mut().unwrap().helper.try_wait()?.is_some() {
-        return Err(io::Error::other("fusermount3 auto-unmount helper exited"));
-    }
+    let fd = outcome?;
     owner_state(control, true)?;
     control.write_all(b"M")?;
     super::super::fdpass::send_fd(control, fd.as_raw_fd())?;
@@ -665,17 +671,11 @@ fn mount_one(
 
 fn teardown(binary: &File, mounts: &mut Vec<Mounted>, uid: u32) -> io::Result<()> {
     let mut error = None;
-    while let Some(mut mount) = mounts.pop() {
+    while let Some(mount) = mounts.pop() {
         let result = unmount(binary, mount.id, &mount.root, uid, None);
         if let Err(e) = result {
             error.get_or_insert(e);
         }
-        // Stop the auto-unmounter before closing its socket, including if a foreign
-        // mount now covers ours. It must not unmount a replacement by pathname.
-        if let Err(e) = stop_helper(&mut mount.helper) {
-            error.get_or_insert(e);
-        }
-        drop(mount.comm);
         match mountinfo() {
             Ok(entries) if !mount_present(&entries, mount.id) => (),
             Ok(_) => {
@@ -909,11 +909,7 @@ fn owner_ack(control: &mut UnixStream, expected: u8) -> io::Result<()> {
     }
 }
 
-fn run_command(
-    control: &UnixStream,
-    req: &Request,
-    mounts: &mut [Mounted],
-) -> (Option<i32>, Option<String>, bool) {
+fn run_command(control: &UnixStream, req: &Request) -> (Option<i32>, Option<String>, bool) {
     let mut cmd = match command(req) {
         Ok(cmd) => cmd,
         Err(error) => return (None, Some(error.to_string()), false),
@@ -1064,22 +1060,6 @@ fn run_command(
             error = Some(io::Error::last_os_error().to_string());
             break;
         }
-        for mount in mounts.iter_mut() {
-            match mount.helper.try_wait() {
-                Ok(None) => (),
-                Ok(Some(_)) => {
-                    error = Some("fusermount3 auto-unmount helper exited".into());
-                    break;
-                }
-                Err(e) => {
-                    error = Some(e.to_string());
-                    break;
-                }
-            }
-        }
-        if error.is_some() {
-            break;
-        }
         let _ = poll_fd(control.as_raw_fd(), POLL_MS);
     }
     #[cfg(feature = "fault-injection")]
@@ -1150,7 +1130,7 @@ fn guard(mut control: UnixStream) -> i32 {
         }
         owner_state(&control, false)?;
         started = true;
-        let (raw, command_error, abandoned) = run_command(&control, &req, &mut mounts);
+        let (raw, command_error, abandoned) = run_command(&control, &req);
         status = raw;
         owner_gone = abandoned;
         if abandoned {
@@ -1313,7 +1293,7 @@ mod tests {
                 stderr_null: true,
             };
             let (_owner, control) = UnixStream::pair().unwrap();
-            let (status, error, abandoned) = run_command(&control, &request, &mut []);
+            let (status, error, abandoned) = run_command(&control, &request);
             let _ = signaler.kill();
             let _ = signaler.wait();
             assert!(!abandoned);

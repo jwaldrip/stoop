@@ -641,7 +641,9 @@ jobs:
   # Diagnostic push #1 after Step 2 update: exact strace on doctor and passing
   # stoop run, fusermount3 -u -z output, auto_unmount behavior on guard death
   # and mount without auto_unmount, plus /tmp control with profile loaded.
+  # Disabled after Run 4 (48630435556, 1e20fa36).
   diagnose:
+    if: github.event_name == 'workflow_dispatch'
     name: fuse-host trace and /tmp control (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -914,6 +916,87 @@ jobs:
           bash "$RUNNER_TEMP/probe-report.sh" leftovers
           rm -rf -- "$tmp_root" 2>/dev/null || true
           test "$doc_rc" -eq 0 && test "$cli_rc" -eq 0
+      - name: Print mounts and kernel messages at the end
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" kernel
+
+  # Experimental candidate fix on probe/s3-ubuntu-2604 only: omits auto_unmount
+  # from spawn_mount so fusermount3 exits during mount_one without leaving a
+  # root-owned helper for stop_helper to SIGKILL.
+  experiment:
+    name: fuse-host no-auto_unmount experiment (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    env:
+      STOOP_OVERLAY_TIERS: fuse-host
+    steps:
+      - uses: actions/checkout@v4
+      - *write_report
+      - name: Print boot and apt sources before any install
+        if: ${{ !cancelled() }}
+        run: bash "$RUNNER_TEMP/probe-report.sh" boot
+      # Copied from overlay-cli.yml, job cli.
+      - name: Install overlay dependencies (as overlay-cli.yml cli does)
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y nfs-common fuse3 make
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !cancelled() }}
+        with:
+          components: clippy
+      - name: Check clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Run guard unit tests
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --bin stoop overlay::launch_fuse_guard::tests -- --nocapture
+      # Copied from overlay-cli.yml, job cli.
+      - name: Build stoop
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --bin stoop
+      - name: Confirm AppArmor fusermount3 profile is loaded on 26.04
+        if: ${{ !cancelled() }}
+        run: sudo -n aa-status 2>&1 | grep -E 'profiles are|fusermount3' || true
+      # Copied from overlay-cli.yml, job cli.
+      - name: Check overlay doctor
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PWD/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor.log"
+          grep -Fx "stoop: overlay $STOOP_OVERLAY_TIERS: available (probe content recorded)" "$RUNNER_TEMP/doctor.log"
+      - *doctor_across_tiers
+      # Copied from overlay-cli.yml, job cli.
+      - name: Run the CLI proof on the selected tier
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: bash scripts/overlay-cli-proof.sh "$PWD/target/debug/stoop" "$STOOP_OVERLAY_TIERS"
+      # Copied from overlay-linux.yml, job conformance.
+      - name: Compare the selected overlay with native filesystem behavior
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          STOOP_OVERLAY_TIERS: fuse-host
+          STOOP_CONFORMANCE_BIN: ${{ github.workspace }}/target/debug/stoop
+        run: cargo test --locked --bin stoop overlay::nfs::tests::linux_mount_conformance -- --ignored --exact --nocapture
+      # Copied from overlay-fuse.yml, job fuse-host.
+      - name: Build the proof binary
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --bin stoop --features fault-injection
+      # Copied from overlay-fuse.yml, job fuse-host.
+      - name: Exercise the host FUSE observer
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: bash scripts/overlay-fuse-host-proof.sh "$PWD/target/debug/stoop"
+      # Copied from overlay-cli.yml, job launch-review.
+      - name: Run the launch review cases
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: bash scripts/overlay-review-launch.sh "$PWD/target/debug/stoop" fuse-host
       - name: Print mounts and kernel messages at the end
         if: ${{ !cancelled() }}
         run: bash "$RUNNER_TEMP/probe-report.sh" kernel
