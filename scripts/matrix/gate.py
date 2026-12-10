@@ -171,7 +171,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="+", type=Path)
     parser.add_argument("--require-all", action="store_true", help="fail if a correctness check was not measured")
+    parser.add_argument("--draft-macos-skipped", action="store_true",
+                        help="report macOS omitted from a draft pull request")
     args = parser.parse_args(argv)
+    if args.draft_macos_skipped:
+        print("macOS: not run because the pull request is a draft")
     failed = False
     unreadable = False
     for path in args.results:

@@ -5,6 +5,7 @@ import argparse
 import copy
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import statistics
 import sys
@@ -15,11 +16,15 @@ import fixtures
 
 
 def jobs_api(repository, run, attempt):
+    token = os.environ.get("GITHUB_TOKEN")
+    if not token:
+        raise ValueError("GITHUB_TOKEN is required to read workflow job timings")
     page, jobs = 1, []
     while True:
         url = (f"https://api.github.com/repos/{repository}/actions/runs/{run}/attempts/"
                f"{attempt}/jobs?per_page=100&page={page}")
         request = Request(url, headers={"Accept": "application/vnd.github+json",
+                                       "Authorization": f"Bearer {token}",
                                        "X-GitHub-Api-Version": "2022-11-28",
                                        "User-Agent": "stoop-overlay-matrix"})
         with urlopen(request, timeout=30) as response:
@@ -89,7 +94,7 @@ def combine(artifacts, expected, jobs):
             startup = startups.get(runner, (None, {}))[1]
             combined.append({"runner": runner, "not_run": True, "measurements": {},
                              "startup": startup.get("modes", {}), "observations": {},
-                             "checks": {}, "failures": ["platform rows not run: no results artifact"]})
+                             "checks": {}, "failures": [f"{runner}: platform rows not run: no results artifact"]})
             continue
         entries = groups[runner]
         first = entries[0][1]

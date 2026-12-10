@@ -19,10 +19,12 @@ on:
         default: ""
         type: string
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
       - '.github/workflows/overlay-matrix.yml'
       - 'scripts/matrix/**'
 permissions:
+  actions: read
   contents: read
 concurrency:
   group: overlay-matrix-${{ github.event_name }}-${{ github.ref }}
@@ -34,6 +36,7 @@ jobs:
       linux: ${{ steps.matrix.outputs.linux }}
       portable: ${{ steps.matrix.outputs.portable }}
       expected: ${{ steps.matrix.outputs.expected }}
+      macos_draft_skipped: ${{ steps.matrix.outputs.macos_draft_skipped }}
       repeats: ${{ steps.matrix.outputs.repeats }}
       tiers: ${{ steps.matrix.outputs.tiers }}
       seed: ${{ steps.matrix.outputs.seed }}
@@ -57,6 +60,7 @@ jobs:
           persist-credentials: false
       - id: matrix
         env:
+          MATRIX_PR_DRAFT: ${{ github.event.pull_request.draft }}
           MATRIX_REPEATS: ${{ github.event_name == 'pull_request' && '1' || inputs.repeats }}
           MATRIX_TIERS: ${{ github.event_name == 'pull_request' && 'auto' || inputs.tiers }}
           MATRIX_EXTRA_A: ${{ inputs.linux_extra_a }}
@@ -1205,6 +1209,7 @@ jobs:
       - name: Join results and render report
         shell: bash
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           MATRIX_EXPECTED: ${{ needs.select.outputs.expected }}
         run: |
           set -euo pipefail
@@ -1212,10 +1217,14 @@ jobs:
           python scripts/matrix/report.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee "$RUNNER_TEMP/matrix-report.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Check correctness
         shell: bash
+        env:
+          MATRIX_MACOS_DRAFT_SKIPPED: ${{ needs.select.outputs.macos_draft_skipped }}
         run: |
           set -euo pipefail
           printf '\n## Correctness findings\n\n' | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/matrix-report.md"
-          python scripts/matrix/gate.py "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/matrix-report.md"
+          gate_args=()
+          if [[ "$MATRIX_MACOS_DRAFT_SKIPPED" == 'true' ]]; then gate_args+=(--draft-macos-skipped); fi
+          python scripts/matrix/gate.py "${gate_args[@]}" "$RUNNER_TEMP"/matrix-final/runner-*/results.json | tee -a "$GITHUB_STEP_SUMMARY" "$RUNNER_TEMP/matrix-report.md"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:

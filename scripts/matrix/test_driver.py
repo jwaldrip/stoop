@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 import sys
@@ -21,20 +23,45 @@ import workload
 
 class SelectionTests(unittest.TestCase):
     def test_pull_request_forces_one_repeat_and_fixed_slim_runner(self):
-        data = selection.selection("pull_request", "19", "fuse-sudo", "private-a", "private-b")
+        data = selection.selection("pull_request", "19", "fuse-sudo", "private-a", "private-b", False)
         self.assertEqual(data["repeats"], [1])
         self.assertEqual(data["tiers"], "auto,nfs-sudo")
         self.assertIn("ubuntu-slim", data["expected"])
         self.assertNotIn("private-a", data["expected"])
         self.assertEqual(len([item for item in data["reuse"] if item["runner"] == "ubuntu-slim"]), 3)
 
+    def test_only_draft_pull_requests_omit_macos(self):
+        for event, draft, skipped in (("pull_request", True, True), ("pull_request", False, False),
+                                      ("push", True, False), ("workflow_dispatch", False, False)):
+            with self.subTest(event=event, draft=draft):
+                data = selection.selection(event, "1", "auto", "", "", draft)
+                self.assertEqual(data["macos_draft_skipped"], skipped)
+                for runner in ("macos-latest", "macos-15-intel"):
+                    self.assertEqual(runner in data["expected"], not skipped)
+                    self.assertEqual(any(item["runner"] == runner for item in data["portable"]), not skipped)
+                self.assertIn("windows-2022", data["expected"])
+
+    def test_selection_uses_event_draft_state_and_rejects_missing_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            for draft in ("true", "false"):
+                output.write_text("")
+                env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_OUTPUT": str(output), "MATRIX_PR_DRAFT": draft}
+                with patch.dict(os.environ, env, clear=True):
+                    self.assertEqual(selection.main(), 0)
+                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
+                self.assertEqual(json.loads(values["macos_draft_skipped"]), draft == "true")
+                self.assertEqual("macos-latest" in json.loads(values["expected"]), draft == "false")
+            with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "pull_request"}, clear=True):
+                self.assertEqual(selection.main(), 1)
+
     def test_dispatch_preserves_forced_tiers_and_optional_labels(self):
-        data = selection.selection("workflow_dispatch", "2", "fuse-sudo,nfs-sudo", "extra-a", "")
+        data = selection.selection("workflow_dispatch", "2", "fuse-sudo,nfs-sudo", "extra-a", "", False)
         self.assertEqual(data["repeats"], [1, 2])
         self.assertEqual(data["tiers"], "auto,fuse-sudo,nfs-sudo")
         self.assertIn("extra-a", data["expected"])
         with self.assertRaises(ValueError):
-            selection.selection("workflow_dispatch", "1", "unknown", "", "")
+            selection.selection("workflow_dispatch", "1", "unknown", "", "", False)
 
 
 class WorkflowDependencyTests(unittest.TestCase):
@@ -420,12 +447,65 @@ class FixtureTests(unittest.TestCase):
 
 
 class AggregateTests(unittest.TestCase):
+    def test_jobs_api_authenticates_and_surfaces_refusal(self):
+        def service(request, timeout):
+            if request.get_header("Authorization") != "Bearer valid":
+                raise aggregate.HTTPError(request.full_url, 403, "rate limit exceeded", {}, None)
+            return io.BytesIO(b'{"jobs":[{"name":"fixture","steps":[]}]}')
+        with patch.object(aggregate, "urlopen", side_effect=service):
+            with patch.dict(os.environ, {"GITHUB_TOKEN": "valid"}):
+                self.assertEqual(aggregate.jobs_api("owner/repo", "123", "1")["fixture"]["steps"], [])
+            with patch.dict(os.environ, {"GITHUB_TOKEN": "invalid"}):
+                with self.assertRaisesRegex(aggregate.HTTPError, "403") as refusal:
+                    aggregate.jobs_api("owner/repo", "123", "1")
+                refusal.exception.close()
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaisesRegex(ValueError, "GITHUB_TOKEN"):
+                    aggregate.jobs_api("owner/repo", "123", "1")
+
     def test_missing_platform_is_not_run_and_fails_the_gate(self):
         with tempfile.TemporaryDirectory() as temp:
             result = aggregate.combine(Path(temp), ["macos-latest"], {})[0]
             self.assertTrue(result["not_run"])
             self.assertIn("not run", report.render(result))
             self.assertTrue(gate.inspect(result)[1])
+
+    def test_missing_macos_is_omitted_only_for_drafts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            draft = selection.selection("pull_request", "1", "auto", "", "", True)
+            ready = selection.selection("pull_request", "1", "auto", "", "", False)
+            for runner in draft["expected"]:
+                folder = root / f"matrix-{runner}"
+                folder.mkdir()
+                tier = "smb" if runner.startswith("windows-") else "fuse-userns"
+                tracer = "overlay-smb" if tier == "smb" else "overlay-fuse"
+                data = {"runner": runner, "measurements": {"make": {"auto": {
+                            "requested_observer": "overlay", "requested_tier": "auto",
+                            "records": [{"tier": tier, "tracer": tracer, "contract": 2}]}}},
+                        "startup": {}, "observations": {}, "failures": [],
+                        "checks": {key: [{"name": "control", "passed": True}] for key in gate.CHECKS}}
+                (folder / "results.json").write_text(json.dumps(data))
+                if runner in {"ubuntu-24.04", "ubuntu-24.04-arm"}:
+                    (folder / "sandbox.json").write_text(json.dumps({"runner": runner, "phases": []}))
+            for selected in (draft, ready):
+                results = aggregate.combine(root, selected["expected"], {})
+                paths = []
+                for index, result in enumerate(results):
+                    path = root / f"output-{index}.json"
+                    path.write_text(json.dumps(result))
+                    paths.append(str(path))
+                output = io.StringIO()
+                arguments = (["--draft-macos-skipped"] if selected["macos_draft_skipped"] else []) + paths
+                with contextlib.redirect_stdout(output):
+                    status = gate.main(arguments)
+                if selected["macos_draft_skipped"]:
+                    self.assertEqual(status, 0)
+                    self.assertIn("macOS: not run because the pull request is a draft", output.getvalue())
+                else:
+                    self.assertEqual(status, 1)
+                    self.assertIn("macos-latest: platform rows not run", output.getvalue())
+                    self.assertIn("macos-15-intel: platform rows not run", output.getvalue())
 
     def test_split_slim_artifacts_retain_workloads_and_proof_origins(self):
         with tempfile.TemporaryDirectory() as temp:

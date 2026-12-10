@@ -10,7 +10,7 @@ import sys
 TIERS = {"auto", "fuse-userns", "fuse-sudo", "nfs-sudo", "fuse-host"}
 
 
-def selection(event, repeats, tiers, extra_a, extra_b):
+def selection(event, repeats, tiers, extra_a, extra_b, is_draft):
     if event == "pull_request":
         repeats, tiers, extra_a, extra_b = "1", "auto", "", ""
     count = int(repeats or "5")
@@ -47,8 +47,14 @@ def selection(event, repeats, tiers, extra_a, extra_b):
         scenarios = ("fresh", "moved", "recloned") if item["runner"] in {entry["runner"] for entry in linux_reuse} else ("fresh",)
         for scenario in scenarios:
             reuse.append({**item, "scenario": scenario})
+    macos_draft_skipped = event == "pull_request" and is_draft
+    if macos_draft_skipped:
+        names = [name for name in names if not name.startswith("macos-")]
+        portable = [item for item in portable if not item["runner"].startswith("macos-")]
+        seed = [item for item in seed if not item["runner"].startswith("macos-")]
+        reuse = [item for item in reuse if not item["runner"].startswith("macos-")]
     result = {"linux": linux, "portable": portable, "expected": names, "repeats": list(range(1, count + 1)),
-              "tiers": ",".join(values), "seed": seed, "reuse": reuse}
+              "tiers": ",".join(values), "seed": seed, "reuse": reuse, "macos_draft_skipped": macos_draft_skipped}
     platforms = {"linux_x86": "matrix-bin-linux-x86_64", "linux_arm": "matrix-bin-linux-arm64",
                  "mac_arm": "matrix-bin-macos-arm64", "mac_x86": "matrix-bin-macos-x86_64",
                  "windows": "matrix-bin-windows-x86_64"}
@@ -63,9 +69,13 @@ def selection(event, repeats, tiers, extra_a, extra_b):
 
 def main():
     try:
-        data = selection(os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("MATRIX_REPEATS", "5"),
+        event = os.environ.get("GITHUB_EVENT_NAME", "")
+        draft = os.environ.get("MATRIX_PR_DRAFT", "")
+        if event == "pull_request" and draft not in {"true", "false"}:
+            raise ValueError("pull_request event is missing its draft state")
+        data = selection(event, os.environ.get("MATRIX_REPEATS", "5"),
                          os.environ.get("MATRIX_TIERS", "auto"), os.environ.get("MATRIX_EXTRA_A", ""),
-                         os.environ.get("MATRIX_EXTRA_B", ""))
+                         os.environ.get("MATRIX_EXTRA_B", ""), draft == "true")
         with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
             for key, value in data.items():
                 encoded = value if key == "tiers" else json.dumps(value, separators=(",", ":"))
