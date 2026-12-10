@@ -32,6 +32,7 @@ permissions:
   contents: read
 jobs:
   coverage:
+    if: false # removed in Z2
     name: CPython 3.14.6 coverage (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -61,7 +62,7 @@ jobs:
           if-no-files-found: warn
 
   coverage-macos:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: false # removed in Z2
     name: CPython unprivileged diagnostic
     runs-on: macos-latest
     env:

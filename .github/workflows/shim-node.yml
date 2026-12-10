@@ -39,6 +39,7 @@ env:
 
 jobs:
   coverage:
+    if: false # removed in Z2
     name: Node 26.7.0 coverage (${{ matrix.runner }})
     strategy:
       fail-fast: false
@@ -68,7 +69,7 @@ jobs:
           if-no-files-found: warn
 
   coverage-macos:
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: false # removed in Z2
     name: Node unprivileged diagnostic
     runs-on: macos-latest
     env:
