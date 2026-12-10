@@ -319,6 +319,12 @@ fn serve(
     let mut seen_request = false;
     let mut pending = None;
     let mut buffer = vec![0u8; MAX_REQUEST];
+    // Probe only: answer each request on this thread, with no handoff to a worker.
+    let inline = cfg!(feature = "fault-injection")
+        && std::env::var_os("STOOP_FUSE_INLINE").is_some_and(|v| v == "1");
+    if std::env::var_os("STOOP_DEBUG").is_some() {
+        eprintln!("stoop: fuse inline={inline}");
+    }
     while !stop.load(Ordering::Acquire) {
         while let Ok(reply) = replies_rx.try_recv() {
             if let Err(error) = write_response(raw, &reply, &stop) {
@@ -396,6 +402,31 @@ fn serve(
             break;
         }
         seen_request = true;
+        if inline {
+            let flight = {
+                let mut requests = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                if requests.stopping {
+                    break;
+                }
+                requests.in_flight += 1;
+                InFlight(Arc::clone(&gate))
+            };
+            let reply = process(&state, &buffer[..count as usize]);
+            drop(flight);
+            if let Some(reply) = reply {
+                if let Err(error) = write_response(raw, &reply, &stop) {
+                    let terminal = connection_gone(&error);
+                    let mut requests = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                    requests
+                        .reply_error
+                        .get_or_insert_with(|| format!("FUSE reply failed: {error}"));
+                    if terminal {
+                        return;
+                    }
+                }
+            }
+            continue;
+        }
         pending = Some(buffer[..count as usize].to_vec());
     }
 }

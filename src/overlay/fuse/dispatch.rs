@@ -89,11 +89,12 @@ fn attr(out: &mut Vec<u8>, id: u64, a: &Attr) {
 }
 
 fn entry(state: &State, id: u64, a: &Attr) -> Vec<u8> {
+    let directory = a.kind == Kind::Dir;
     let mut out = Vec::with_capacity(128);
     put_u64(&mut out, id);
     put_u64(&mut out, 0);
-    put_u64(&mut out, state.cache_validity());
-    put_u64(&mut out, state.cache_validity());
+    put_u64(&mut out, state.entry_validity(directory));
+    put_u64(&mut out, state.attr_validity(directory));
     put_u32(&mut out, 0);
     put_u32(&mut out, 0);
     attr(&mut out, id, a);
@@ -102,13 +103,13 @@ fn entry(state: &State, id: u64, a: &Attr) -> Vec<u8> {
 
 fn negative_entry(state: &State) -> Vec<u8> {
     let mut out = vec![0; 128];
-    out[16..24].copy_from_slice(&state.cache_validity().to_ne_bytes());
+    out[16..24].copy_from_slice(&state.negative_validity().to_ne_bytes());
     out
 }
 
 fn attributes(state: &State, id: u64, a: &Attr) -> Vec<u8> {
     let mut out = Vec::with_capacity(104);
-    put_u64(&mut out, state.cache_validity());
+    put_u64(&mut out, state.attr_validity(a.kind == Kind::Dir));
     put_u32(&mut out, 0);
     put_u32(&mut out, 0);
     attr(&mut out, id, a);
@@ -161,6 +162,9 @@ fn init(state: &State, body: &[u8]) -> io::Result<Vec<u8>> {
     let mut supported = wire::FUSE_ASYNC_READ | wire::FUSE_BIG_WRITES;
     if minor >= 23 {
         supported |= wire::FUSE_NO_OPEN_SUPPORT;
+    }
+    if state.auto_invalidate() {
+        supported |= wire::FUSE_AUTO_INVAL_DATA;
     }
     let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     if minor >= 28 && page_size > 0 {

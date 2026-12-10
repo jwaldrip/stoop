@@ -8,6 +8,7 @@ pub const MAX_IO: usize = 1024 * 1024;
 pub const MAX_REQUEST: usize = MAX_IO + 4096;
 pub const FUSE_ASYNC_READ: u32 = 1 << 0;
 pub const FUSE_BIG_WRITES: u32 = 1 << 5;
+pub const FUSE_AUTO_INVAL_DATA: u32 = 1 << 12;
 pub const FUSE_NO_OPEN_SUPPORT: u32 = 1 << 17;
 pub const FUSE_MAX_PAGES: u32 = 1 << 22;
 pub const FOPEN_KEEP_CACHE: u32 = 1 << 1;

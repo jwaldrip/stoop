@@ -39,11 +39,14 @@ jobs:
       fail-fast: false
       matrix:
         config:
-          - { name: fuse-sudo-cached, tier: fuse-sudo, zero: "" }
-          - { name: fuse-sudo-zero, tier: fuse-sudo, zero: "1" }
-          - { name: fuse-userns-cached, tier: fuse-userns, zero: "" }
-          - { name: fuse-userns-zero, tier: fuse-userns, zero: "1" }
-          - { name: nfs-sudo-default, tier: nfs-sudo, zero: "" }
+          - { name: fuse-sudo-cached, tier: fuse-sudo, validity: cached, inline: "", wait: "12" }
+          - { name: fuse-sudo-cached-inline, tier: fuse-sudo, validity: cached, inline: "1", wait: "12" }
+          - { name: fuse-sudo-zero-inline, tier: fuse-sudo, validity: zero, inline: "1", wait: "30" }
+          - { name: fuse-sudo-bounded, tier: fuse-sudo, validity: bounded, inline: "", wait: "30" }
+          - { name: fuse-sudo-bounded-inline, tier: fuse-sudo, validity: bounded, inline: "1", wait: "30" }
+          - { name: fuse-sudo-files-fresh, tier: fuse-sudo, validity: files-fresh, inline: "", wait: "30" }
+          - { name: fuse-sudo-files-fresh-inline, tier: fuse-sudo, validity: files-fresh, inline: "1", wait: "30" }
+          - { name: fuse-userns-bounded-inline, tier: fuse-userns, validity: bounded, inline: "1", wait: "30" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -57,17 +60,18 @@ jobs:
       - name: Probe
         env:
           STOOP_OVERLAY_TIERS: ${{ matrix.config.tier }}
-          ZERO: ${{ matrix.config.zero }}
+          STOOP_FUSE_VALIDITY: ${{ matrix.config.validity }}
+          STOOP_FUSE_INLINE: ${{ matrix.config.inline }}
+          PROBE_MAX_WAIT: ${{ matrix.config.wait }}
         run: |
           set +e
           chmod +x bin/stoop
-          echo "kernel: $(uname -r)"
-          echo "tier: $STOOP_OVERLAY_TIERS  zero cache: ${ZERO:-no}"
-          if [ -n "$ZERO" ]; then export STOOP_FUSE_ZERO_CACHE=1; fi
+          echo "kernel: $(uname -r)  HZ: $(getconf CLK_TCK)  cpus: $(nproc)"
+          echo "tier: $STOOP_OVERLAY_TIERS  validity: $STOOP_FUSE_VALIDITY  inline: ${STOOP_FUSE_INLINE:-no}"
           echo "::group::which tier and validity actually started"
           mkdir -p "$RUNNER_TEMP/check/w" && ( cd "$RUNNER_TEMP/check/w" && git init -q . && echo x > f \
             && STOOP_DEBUG=1 STOOP_STORE="$RUNNER_TEMP/check/store" "$GITHUB_WORKSPACE/bin/stoop" run --root . --observer overlay --key t -- \
-               sh -c 'awk -v r="$PWD" "\$5==r {print \"MOUNT\", \$0}" /proc/self/mountinfo; cat f' 2>&1 | grep -E 'MOUNT|validity|tier|mounted|not recorded|recorded|without' )
+               sh -c 'awk -v r="$PWD" "\$5==r {print \"MOUNT\", \$0}" /proc/self/mountinfo; cat f' 2>&1 | grep -E 'MOUNT|validity|inline|INIT|tier|mounted|not recorded|recorded|without' )
           echo "::endgroup::"
           echo "::group::control without stoop"
           bash scripts/probe-outside-writer.sh "$PWD/bin/stoop" plain

@@ -59,24 +59,50 @@ impl Directory {
     }
 }
 
+/// Probe only: how long the kernel may trust what the server told it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Validity {
+    /// Everything for a day, absent names included (the branch default).
+    Cached,
+    /// Nothing.
+    Zero,
+    /// Names and attributes for one second, absent names never.
+    Bounded,
+    /// Directories for one second; other names, their attributes and absent names never.
+    FilesFresh,
+}
+
 pub struct State {
     pub host: Arc<dyn Host>,
     inodes: Mutex<Inodes>,
     directories: Mutex<HashMap<u64, Arc<Directory>>>,
     next_handle: Mutex<u64>,
     flags: AtomicU32,
-    cache_valid_seconds: u64,
+    validity: Validity,
 }
 
 impl State {
     pub fn new(host: Arc<dyn Host>, export: u32) -> Self {
         let root = host.root(export);
         #[cfg(feature = "fault-injection")]
-        let zero_cache = std::env::var_os("STOOP_FUSE_ZERO_CACHE").is_some_and(|v| v == "1");
+        let validity = match std::env::var("STOOP_FUSE_VALIDITY").as_deref() {
+            Ok("zero") => Validity::Zero,
+            Ok("bounded") => Validity::Bounded,
+            Ok("files-fresh") => Validity::FilesFresh,
+            _ if std::env::var_os("STOOP_FUSE_ZERO_CACHE").is_some_and(|v| v == "1") => {
+                Validity::Zero
+            }
+            _ => Validity::Cached,
+        };
         #[cfg(not(feature = "fault-injection"))]
-        let zero_cache = false;
+        let validity = Validity::Cached;
         if std::env::var_os("STOOP_DEBUG").is_some() {
-            let mode = if zero_cache { "zero" } else { "cached" };
+            let mode = match validity {
+                Validity::Cached => "cached",
+                Validity::Zero => "zero",
+                Validity::Bounded => "bounded",
+                Validity::FilesFresh => "files-fresh",
+            };
             eprintln!("stoop: fuse validity={mode}");
         }
         Self {
@@ -85,12 +111,36 @@ impl State {
             directories: Mutex::new(HashMap::new()),
             next_handle: Mutex::new(0),
             flags: AtomicU32::new(0),
-            cache_valid_seconds: if zero_cache { 0 } else { 86_400 },
+            validity,
         }
     }
 
-    pub fn cache_validity(&self) -> u64 {
-        self.cache_valid_seconds
+    /// Seconds the kernel may trust a name that exists.
+    pub fn entry_validity(&self, directory: bool) -> u64 {
+        match self.validity {
+            Validity::Cached => 86_400,
+            Validity::Zero => 0,
+            Validity::Bounded => 1,
+            Validity::FilesFresh => u64::from(directory),
+        }
+    }
+
+    /// Seconds the kernel may trust attributes.
+    pub fn attr_validity(&self, directory: bool) -> u64 {
+        self.entry_validity(directory)
+    }
+
+    /// Seconds the kernel may trust that a name is absent.
+    pub fn negative_validity(&self) -> u64 {
+        match self.validity {
+            Validity::Cached => 86_400,
+            _ => 0,
+        }
+    }
+
+    /// Whether the kernel drops cached file content when fresh attributes show a change.
+    pub fn auto_invalidate(&self) -> bool {
+        matches!(self.validity, Validity::Bounded | Validity::FilesFresh)
     }
 
     pub fn set_flags(&self, flags: u32) {

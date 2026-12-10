@@ -45,6 +45,19 @@ def negative():
     for p in paths:
         os.path.exists(p + ".missing")
     return len(paths)
+def stat_one():
+    for _ in range(20000):
+        os.stat(paths[0])
+    return 20000
+def read_one():
+    for _ in range(20000):
+        with open(paths[0], "rb") as h:
+            h.read()
+    return 20000
+def missing_one():
+    for _ in range(20000):
+        os.path.exists(paths[0] + ".missing")
+    return 20000
 phase("walk-cold", walk)
 phase("stat-after-walk", stat_all)
 phase("read-cold", read_all)
@@ -53,6 +66,9 @@ phase("stat-warm-2", stat_all)
 phase("read-warm", read_all)
 phase("negative-cold", negative)
 phase("negative-warm", negative)
+phase("stat-one-file", stat_one)
+phase("read-one-file", read_one)
+phase("missing-one-name", missing_one)
 PY
 echo "== plain (no stoop)"
 python3 "$base/bench.py" tree
