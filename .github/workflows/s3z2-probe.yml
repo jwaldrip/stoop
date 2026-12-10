@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 17c3aacf8fb660e8c49a49add449bf5179e546ea
+          ref: 4b64c577a4d6bf259f15f3ad31e5c6a2c115e421
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run the full suite
@@ -52,3 +52,18 @@ jobs:
           name: s3z2-macos-suite
           path: ${{ runner.temp }}/s3z2-macos.log
           if-no-files-found: error
+
+  failure-invalidation:
+    name: failed forced run on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4b64c577a4d6bf259f15f3ad31e5c6a2c115e421
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --bin stoop failed_forced_run_invalidates_prior_proof -- --nocapture
