@@ -764,6 +764,13 @@ impl Host for UnixHost {
         let fd = entry.handle.as_ref().ok_or_else(|| errno(libc::EACCES))?;
         let stat = stat_fd(fd)?;
         entry.content_read = true;
+        if entry.aliases.is_empty() {
+            // A rename or unlink removed every name of this inode while the command held it open, so
+            // these bytes belong to a file that no path names. The proof cannot bind them: refuse.
+            self.recorder.veto(
+                "a command read a file through a descriptor after the file was replaced or removed",
+            );
+        }
         self.record(entry, &stat, true);
         let offset = libc::off_t::try_from(offset).map_err(|_| errno(libc::EOVERFLOW))?;
         let count = unsafe {
