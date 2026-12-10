@@ -19,6 +19,8 @@ jobs:
         mode: [timing-control, instrumented]
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - name: Prepare unchanged control source
         if: matrix.mode == 'timing-control'
