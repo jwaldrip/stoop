@@ -38,6 +38,7 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     env:
+      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_PYTHON: '1'
     steps:
       - uses: actions/checkout@v4
@@ -63,6 +64,7 @@ jobs:
     name: CPython unprivileged diagnostic
     runs-on: macos-latest
     env:
+      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_PYTHON: '1'
     steps:
       - uses: actions/checkout@v4
@@ -83,6 +85,7 @@ jobs:
         python: ['3.8', '3.14']
     runs-on: ${{ matrix.runner }}
     env:
+      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_PYTHON: '1'
     steps:
       - uses: actions/checkout@v4
@@ -99,6 +102,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: macos-latest
     env:
+      STOOP_OBSERVER: dtrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_PYTHON: '1'
       STOOP_MACOS_TRACE: dtrace
       STOOP_REQUIRE_DTRACE: '1'
@@ -121,6 +125,7 @@ jobs:
   windows:
     runs-on: windows-latest
     env:
+      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_PYTHON: '1'
       STOOP_SHIM_DIAGNOSTIC: '1'
     steps:
@@ -146,6 +151,7 @@ jobs:
             ) }}
     runs-on: ${{ matrix.runner }}
     env:
+      STOOP_OBSERVER: ${{ matrix.runner == 'macos-latest' && 'dtrace' || 'ptrace' }} # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_PYTHON: '1'
     steps:
       - uses: actions/checkout@v4

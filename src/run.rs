@@ -7329,7 +7329,7 @@ mod overlay_view_tests {
             format!("overlay could not start: {tiers}")
         );
         let tracer = Opts {
-            observer: Observer::Ptrace,
+            observer: resolve_observer(&Opts::default(), Some(OsStr::new("ptrace"))).0,
             ..Opts::default()
         };
         assert_eq!(

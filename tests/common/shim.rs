@@ -135,6 +135,9 @@ impl ShimFixture {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &self.root);
+            if let Some(observer) = std::env::var_os("STOOP_OBSERVER") {
+                command.env("STOOP_OBSERVER", observer);
+            }
             #[cfg(target_os = "macos")]
             command.env("STOOP_MACOS_TRACE", "dtrace");
         }
@@ -187,6 +190,13 @@ impl ShimFixture {
             .args(argv);
         #[cfg(not(target_os = "macos"))]
         command.args(argv);
+        #[cfg(windows)]
+        if env
+            .iter()
+            .any(|(name, value)| *name == "STOOP_SHIM_DIAGNOSTIC" && *value == "1")
+        {
+            command.env("STOOP_OBSERVER", "ptrace");
+        }
         for (name, value) in env {
             command.env(name, value);
         }
@@ -303,6 +313,13 @@ impl ShimFixture {
         command.env("STOOP_TEST_TRACE_TAP", tap);
         #[cfg(not(all(target_os = "linux", feature = "fault-injection")))]
         let _ = tap;
+        #[cfg(windows)]
+        if env
+            .iter()
+            .any(|(name, value)| *name == "STOOP_SHIM_DIAGNOSTIC" && *value == "1")
+        {
+            command.env("STOOP_OBSERVER", "ptrace");
+        }
         for (name, value) in env {
             command.env(name, value);
         }

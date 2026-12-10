@@ -1443,6 +1443,7 @@ fn fake_windows_diagnostic_reports_names_and_never_records() {
             &argv,
             &[
                 ("STOOP_SHIM_DIAGNOSTIC", "1"),
+                ("STOOP_OBSERVER", "ptrace"),
                 ("STOOP_SHIM_TEST_EMITTER", "1"),
             ],
         );

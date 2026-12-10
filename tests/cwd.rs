@@ -51,6 +51,9 @@ fn stoop(cwd: &Path, args: &[&str], store: Option<&Path>) -> Output {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .args(args);
+    if support::tracer_pinned() {
+        cmd.env("STOOP_OBSERVER", "ptrace");
+    }
     if let Some(store) = store {
         cmd.env("STOOP_STORE", store);
     }
@@ -125,6 +128,7 @@ fn write_proof(store: &Path, key: &str, cwd: Option<&str>) {
 
 #[test]
 fn legacy_proof_without_option_is_a_miss() {
+    let _tracer = support::pin_tracer();
     let w = Workspace::new();
     let root = w.repo("legacy-option");
     let sub = w.dir("legacy-option/sub");
@@ -333,6 +337,7 @@ fn non_utf8_directories_do_not_share_keys() {
 
 #[test]
 fn explicitly_named_proofs_cannot_skip_from_another_directory() {
+    let _tracer = support::pin_tracer();
     let w = Workspace::new();
     let root = w.repo("repo");
     let a = w.dir("repo/a");
@@ -354,7 +359,29 @@ fn explicitly_named_proofs_cannot_skip_from_another_directory() {
 }
 
 #[test]
+fn observer_selection_matches_the_default_and_platform() {
+    use support::Observer::*;
+    assert_eq!(support::observer_for(None, "linux", false), Overlay);
+    assert_eq!(support::observer_for(Some("auto"), "macos", false), Overlay);
+    assert_eq!(support::observer_for(None, "windows", false), Unavailable);
+    assert_eq!(support::observer_for(None, "windows", true), Overlay);
+    assert_eq!(
+        support::observer_for(Some("ptrace"), "linux", false),
+        Ptrace
+    );
+    assert_eq!(
+        support::observer_for(Some("dtrace"), "macos", false),
+        Dtrace
+    );
+    assert_eq!(
+        support::observer_for(Some("ptrace"), "windows", true),
+        Unavailable
+    );
+}
+
+#[test]
 fn legacy_proof_without_a_directory_cannot_hide_a_command() {
+    let _tracer = support::pin_tracer();
     let w = Workspace::new();
     let root = w.repo("repo");
     let sub = w.dir("repo/sub");
@@ -369,6 +396,7 @@ fn legacy_proof_without_a_directory_cannot_hide_a_command() {
 
 #[test]
 fn explain_and_ls_name_the_directory() {
+    let _tracer = support::pin_tracer();
     let w = Workspace::new();
     let root = w.repo("repo");
     let sub = w.dir("repo/sub");

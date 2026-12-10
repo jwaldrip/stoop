@@ -13,8 +13,8 @@ concurrency:
 
 jobs:
   overlay-tests:
-    # Runs the whole test suite under the overlay until the flip makes that the default.
-    if: github.head_ref == 'feat/s3t-tests-under-overlay' || github.head_ref == 'integrate/s3-wave3'
+    # Keep both forced tiers until ordinary test jobs cover them.
+    if: github.head_ref == 'feat/s3t-tests-under-overlay' || github.head_ref == 'integrate/s3-wave3' || github.head_ref == 'feat/s3x-flip'
     name: overlay tests ${{ matrix.tier }} shard ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120

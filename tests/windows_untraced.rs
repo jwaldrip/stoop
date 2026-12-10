@@ -1,5 +1,5 @@
-//! Windows runs a command untraced: stoop never records, never skips, and passes the command's
-//! exit code, working directory, environment and output through.
+//! An unavailable observer runs commands without proofs and preserves their behavior.
+//! The Windows 2022 overlay refusal itself is exercised by overlay_windows_unsupported.ps1.
 #![cfg(windows)]
 
 use std::fs;
@@ -27,6 +27,7 @@ impl Work {
             .args(args)
             .current_dir(cwd)
             .env("STOOP_STORE", self.dir.join("store"))
+            .env("STOOP_OBSERVER", "ptrace")
             .env_remove("STOOP_OFF")
             .env_remove("STOOP_FULL")
             .env_remove("GITHUB_ACTIONS")
@@ -53,6 +54,7 @@ fn the_exit_code_comes_through_and_the_run_says_it_was_not_traced() {
     assert_eq!(out.status.code(), Some(3), "{stderr}");
     assert!(stderr.contains("no compatible tracer"), "{stderr}");
     assert!(stderr.contains("not traced"), "{stderr}");
+    assert!(stderr.contains("26100"), "{stderr}");
     assert!(
         !w.dir.join("store").join("proofs").exists(),
         "a proof was written"
@@ -118,6 +120,7 @@ fn the_working_directory_environment_and_output_pass_through() {
         ])
         .current_dir(w.dir.join("sub"))
         .env("STOOP_STORE", w.dir.join("store"))
+        .env("STOOP_OBSERVER", "ptrace")
         .env("STOOP_WIN_VAR", "hello-from-env")
         .env_remove("STOOP_OFF")
         .env_remove("GITHUB_ACTIONS")
@@ -157,6 +160,7 @@ fn stoop_sh_runs_the_script_under_bash_and_returns_its_status() {
         .args(["sh", &script.to_str().unwrap().replace('\\', "/")])
         .current_dir(&w.dir)
         .env("STOOP_STORE", w.dir.join("store"))
+        .env("STOOP_OBSERVER", "ptrace")
         .env("PATH", path)
         .env_remove("STOOP_OFF")
         .env_remove("GITHUB_ACTIONS")
@@ -187,6 +191,7 @@ fn publishing_shell_runs_without_publishing_job_records() {
         .args(["sh", &script.to_str().unwrap().replace('\\', "/")])
         .current_dir(&w.dir)
         .env("STOOP_STORE", w.dir.join("store"))
+        .env("STOOP_OBSERVER", "ptrace")
         .env("RUNNER_TEMP", &w.dir)
         .env("GITHUB_ACTIONS", "true")
         .env("STOOP_SYNC", "git")

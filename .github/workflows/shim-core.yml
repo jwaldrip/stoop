@@ -44,6 +44,7 @@ jobs:
         runner: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     env:
+      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_FAKE: '1'
       STOOP_REQUIRE_PATH_SHIM_SHELLS: dash,bash,zsh,busybox
     steps:
@@ -101,6 +102,7 @@ jobs:
     name: Core recording (macOS DTrace)
     runs-on: macos-latest
     env:
+      STOOP_OBSERVER: dtrace # Z2 removes this shim workflow.
       STOOP_MACOS_TRACE: dtrace
       STOOP_REQUIRE_DTRACE: '1'
       STOOP_REQUIRE_SHIM_FAKE: '1'
@@ -130,6 +132,7 @@ jobs:
     name: Fake diagnostic (Windows, untraced)
     runs-on: windows-latest
     env:
+      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
       STOOP_REQUIRE_SHIM_FAKE: '1'
     steps:
       - uses: actions/checkout@v4
@@ -146,6 +149,8 @@ jobs:
   budget:
     name: Core setup budget
     runs-on: ubuntu-latest
+    env:
+      STOOP_OBSERVER: ptrace # Z2 removes this shim workflow.
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

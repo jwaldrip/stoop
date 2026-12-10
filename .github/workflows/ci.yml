@@ -80,8 +80,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install the shells the hook tests run under
-        run: sudo apt-get update && sudo apt-get install -y zsh fish dash
+      - name: Install shells and overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y zsh fish dash fuse3 nfs-common
       - name: Probe x32 and userfaultfd controls
         run: |
           cargo test --test e2e userfaultfd_
@@ -158,8 +158,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install the shells the hook tests run under
-        run: sudo apt-get update && sudo apt-get install -y zsh fish dash
+      - name: Install shells and overlay dependencies
+        run: sudo apt-get update && sudo apt-get install -y zsh fish dash fuse3 nfs-common
       - name: Probe userfaultfd controls
         run: |
           cargo test --test e2e userfaultfd_

@@ -75,19 +75,48 @@ pub enum Observer {
     Unavailable,
 }
 
-pub fn observer() -> Observer {
-    match std::env::var("STOOP_OBSERVER").as_deref() {
-        Ok("overlay") => Observer::Overlay,
-        Ok("ptrace") => Observer::Ptrace,
-        Ok("dtrace") => Observer::Dtrace,
-        _ if cfg!(target_os = "linux") => Observer::Ptrace,
-        _ if cfg!(target_os = "macos")
-            && std::env::var("STOOP_MACOS_TRACE").as_deref() == Ok("dtrace") =>
-        {
-            Observer::Dtrace
+pub fn observer_for(value: Option<&str>, os: &str, windows_supported: bool) -> Observer {
+    match value {
+        Some("ptrace") if os == "linux" => Observer::Ptrace,
+        Some("dtrace") if os == "macos" => Observer::Dtrace,
+        Some("ptrace" | "dtrace") => Observer::Unavailable,
+        _ if os == "linux" || os == "macos" || (os == "windows" && windows_supported) => {
+            Observer::Overlay
         }
         _ => Observer::Unavailable,
     }
+}
+
+#[cfg(windows)]
+fn windows_overlay_supported() -> bool {
+    #[repr(C)]
+    struct Version {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(version: *mut Version) -> i32;
+    }
+    let mut version: Version = unsafe { std::mem::zeroed() };
+    version.size = std::mem::size_of::<Version>() as u32;
+    unsafe { RtlGetVersion(&mut version) >= 0 && version.build >= 26100 }
+}
+
+pub fn observer() -> Observer {
+    #[cfg(windows)]
+    let windows_supported = windows_overlay_supported();
+    #[cfg(not(windows))]
+    let windows_supported = false;
+    observer_for(
+        std::env::var("STOOP_OBSERVER").ok().as_deref(),
+        std::env::consts::OS,
+        windows_supported,
+    )
 }
 
 thread_local! {
