@@ -243,6 +243,7 @@ fn launch_request(
         };
         failure(error, false, false)
     })?;
+    crate::overlay::host_unix::raise_descriptor_limit();
     let stream = loop {
         match listener.accept() {
             Ok((stream, _)) => break stream,

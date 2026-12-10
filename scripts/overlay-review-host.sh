@@ -12,6 +12,7 @@
 # exits nonzero when any case fails.
 set -u
 umask 022
+echo "runner limits: soft=$(ulimit -Sn) hard=$(ulimit -Hn)"
 
 BIN="$1"
 TIER="$2"
@@ -400,8 +401,51 @@ case_f12
 case_f12_control
 case_f13
 case_f13_control
+# F14R: a walk over more files than the soft limit must not exhaust the observer. The tree has
+# 3,000 files in 300 directories, and the command reads every file once.
+make_tree() {
+  local d f
+  mkdir -p "$W/tree"
+  for d in $(seq -w 1 300); do
+    mkdir -p "$W/tree/d$d"
+    for f in $(seq -w 1 10); do printf '%s\n' "$d$f" >"$W/tree/d$d/f$f"; done
+  done
+}
+
+case_f14r() {
+  begin f14r-walk-3000-files
+  make_tree
+  local command='find tree -type f -exec cat {} + | wc -c > result'
+  native before "$command"
+  clean result
+  stoop_run 1 "$TIER" "$command" 1024
+  expect_tier 1 "$TIER"
+  expect_recorded 1
+  expect_result 1 before
+  finish
+}
+
+# F14R: the observer's own limit must not reach the command. Started with 1024, the command
+# must see 1024 when it asks, without setting the limit itself.
+case_f14r_limit() {
+  begin f14r-command-limit
+  local command='ulimit -Sn > result'
+  clean result
+  stoop_run 1 "$TIER" "$command" 1024
+  expect_tier 1 "$TIER"
+  expect_recorded 1
+  local got
+  got="$(cat "$T/$case_name/1.result" 2>/dev/null)"
+  if [ "$got" != 1024 ]; then
+    bad "the command saw soft limit ${got:-none}, not the 1024 it started with"
+  fi
+  finish
+}
+
 case_f14
 case_f14_control
+case_f14r
+case_f14r_limit
 case_f15
 case_f15_control
 case_f6

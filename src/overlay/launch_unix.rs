@@ -216,6 +216,7 @@ impl Launcher for MacLauncher {
             });
         }
         let mut intermediate = guard.spawn().map_err(|e| fail(e, false, false, None))?;
+        crate::overlay::host_unix::raise_descriptor_limit();
         drop(child_control);
         let _ = intermediate.wait();
         let reader = control
