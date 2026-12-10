@@ -94,7 +94,7 @@ foreach ($victim in @('stoop', 'watchdog', 'command')) {
     if ($drivesAfter -contains $mappedDrive) { throw "Drive survived ${victim}: $mappedDrive; drives: $drivesAfter" }
     $network = @(net.exe use)
     Write-Host "${victim}: network mappings after sweep: $($network -join ' | ')"
-    $mapping = @($network | Where-Object { $_ -match '\\\\127\.0\.0\.1\\ovnfs(?:\s|$)' })
+    $mapping = @($network | Where-Object { $_ -match '\\\\(?:127\.0\.0\.1|(?:0{1,4}-){7}0{0,3}1\.ipv6-literal\.net)\\ovnfs(?:\s|$)' })
     if ($mapping.Count) { throw "Mapping survived ${victim}: $mapping" }
     Write-Host "TERMINATION_OK $victim"
 }

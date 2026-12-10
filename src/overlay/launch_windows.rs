@@ -116,13 +116,11 @@ mod tests {
         }
     }
 
-    #[test]
-    #[ignore = "requires the Windows SMB redirector"]
-    fn maps_windows_loopback_smb() {
+    fn check_loopback_smb(ipv6: bool) {
         use crate::overlay::smb::server::SmbServer;
         use crate::overlay::{Bind, Host, Server};
         use std::ffi::OsStr;
-        use std::net::{Ipv4Addr, SocketAddr};
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
         use std::sync::Arc;
 
         let root = std::env::temp_dir().join(format!("stoop-smb-address-{}", std::process::id()));
@@ -132,22 +130,34 @@ mod tests {
             crate::overlay::host_windows::WindowsHost::new(std::slice::from_ref(&root), [])
                 .unwrap(),
         );
+        let address = if ipv6 {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        } else {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        };
+        let remote = if ipv6 {
+            format!(
+                r"\\{}\ovnfs",
+                super::runner::random_name(&mut Vec::new()).unwrap()
+            )
+        } else {
+            r"\\127.0.0.1\ovnfs".to_owned()
+        };
         let mut server = SmbServer::start(
             Arc::clone(&host),
-            Bind::Address(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            Bind::Address(SocketAddr::from((address, 0))),
         )
         .unwrap();
         let port = server.endpoint().port.unwrap();
-        let remote = r"\\127.0.0.1\ovnfs";
         let result = super::mapping::connect(
             OsStr::new("Z:"),
-            OsStr::new(remote),
+            OsStr::new(&remote),
             port,
             &server.endpoint().secret,
         )
         .and_then(|()| {
             let read = std::fs::read("Z:\\source.txt");
-            let disconnected = super::mapping::disconnect(OsStr::new("Z:"), OsStr::new(remote));
+            let disconnected = super::mapping::disconnect(OsStr::new("Z:"), OsStr::new(&remote));
             let bytes = read?;
             disconnected?;
             if bytes != b"source" {
@@ -155,11 +165,23 @@ mod tests {
             }
             Ok(())
         });
-        eprintln!("SMB address probe 127.0.0.1:{port}: {result:?}");
+        eprintln!("SMB address probe {remote} port={port}: {result:?}");
         server.shutdown().unwrap();
         drop(server);
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
         result.unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the Windows SMB redirector"]
+    fn maps_windows_loopback_smb() {
+        check_loopback_smb(false);
+    }
+
+    #[test]
+    #[ignore = "requires the Windows SMB redirector and IPv6 loopback"]
+    fn maps_windows_ipv6_loopback_smb() {
+        check_loopback_smb(true);
     }
 }

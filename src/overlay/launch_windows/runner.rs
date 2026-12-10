@@ -73,13 +73,21 @@ fn ipv6_name(bits: u16) -> String {
     format!("{}.ipv6-literal.net", groups.join("-"))
 }
 
-fn random_name() -> io::Result<String> {
+fn unique_name(mut bits: u16, used: &mut Vec<u16>) -> String {
+    while used.contains(&bits) {
+        bits = bits.wrapping_add(1);
+    }
+    used.push(bits);
+    ipv6_name(bits)
+}
+
+pub(super) fn random_name(used: &mut Vec<u16>) -> io::Result<String> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut bytes = [0; 2];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| io::Error::other("random generator failed"))?;
-    Ok(ipv6_name(u16::from_ne_bytes(bytes)))
+    Ok(unique_name(u16::from_ne_bytes(bytes), used))
 }
 
 fn loopback_listener(
@@ -270,9 +278,10 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
     debug(format_args!("watchdog armed"));
     let setup = (|| -> io::Result<()> {
         let attempts = if ipv6 { 4 } else { 1 };
+        let mut used_names = Vec::with_capacity(attempts);
         for attempt in 1..=attempts {
             let name = if ipv6 {
-                random_name()?
+                random_name(&mut used_names)?
             } else {
                 "127.0.0.1".into()
             };
@@ -455,6 +464,17 @@ mod tests {
         assert_eq!(names.len(), 65_536);
         assert!(names.contains("0-0-0-0-0-0-0-1.ipv6-literal.net"));
         assert!(names.contains("0000-0000-0000-0000-0000-0000-0000-0001.ipv6-literal.net"));
+    }
+
+    #[test]
+    fn name_collisions_do_not_repeat_an_attempt() {
+        let mut used = Vec::new();
+        let first = unique_name(u16::MAX, &mut used);
+        let second = unique_name(u16::MAX, &mut used);
+        let third = unique_name(0, &mut used);
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_eq!(used, vec![u16::MAX, 0, 1]);
     }
 
     #[test]
