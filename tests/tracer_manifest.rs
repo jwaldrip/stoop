@@ -284,3 +284,38 @@ fn a_macos_pin_selects_dtrace_only_where_the_job_selected_it() {
         "dtrace"
     );
 }
+
+#[cfg(target_os = "macos")]
+fn exercise_unselected_macos_pin() {
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
+    panic!("an unselected DTrace pin must not enter the test body");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_pin_skips_when_dtrace_is_not_selected() {
+    const CHILD: &str = "STOOP_TEST_UNSELECTED_PIN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        exercise_unselected_macos_pin();
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "macos_pin_skips_when_dtrace_is_not_selected",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env_remove("STOOP_MACOS_TRACE")
+        .env_remove("STOOP_OBSERVER")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("tracer test skipped: macOS DTrace was not selected"),
+        "{stderr}"
+    );
+}

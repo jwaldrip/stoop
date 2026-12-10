@@ -440,7 +440,9 @@ fn a_write_through_a_hard_link_after_the_read_is_not_recorded() {
 
 #[test]
 fn an_outside_root_input_rewritten_mid_run_is_not_recorded() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("t13");
     let outside = case.outside("data.txt", b"alpha-one\n");
     age();
@@ -462,7 +464,9 @@ fn an_outside_root_input_rewritten_mid_run_is_not_recorded() {
 
 #[test]
 fn an_outside_root_input_deleted_mid_run_is_not_recorded() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("t14");
     let outside = case.outside("data.txt", b"alpha-one\n");
     age();
@@ -503,7 +507,9 @@ fn a_symlink_retargeted_mid_run_is_not_recorded() {
 
 #[test]
 fn a_path_that_appears_is_read_and_disappears_is_not_recorded() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("t16");
     fs::create_dir_all(case.root().join("gen")).unwrap();
     let first = case.fifo("t16-one.fifo");
@@ -669,7 +675,9 @@ fn a_hard_link_write_skips_the_read_twin_by_inode() {
 
 #[test]
 fn outside_link_route_is_skipped() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("x4");
     let file = case.outside("real/f", b"before\n");
     let real = file.parent().unwrap();
@@ -734,7 +742,9 @@ fn inherited_writable_descriptor_skips_its_inode() {
 
 #[test]
 fn a_read_beneath_an_outside_renamed_directory_is_skipped_as_own_path() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("x6");
     let file = case.outside("d/f", b"before\n");
     let dir = file.parent().unwrap();
@@ -756,7 +766,9 @@ fn a_read_beneath_an_outside_renamed_directory_is_skipped_as_own_path() {
 
 #[test]
 fn an_unobserved_outside_link_target_keeps_v9_behavior() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("x7");
     let outside = case.outside("f", b"before\n");
     symlink(&outside, case.root().join("link")).unwrap();
@@ -794,7 +806,9 @@ fn a_racy_target_reached_through_a_link_is_hashed_at_the_read() {
 
 #[test]
 fn received_descriptor_uncertainty_skips_comparison() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("x8");
     case.file("src/a", b"before\n");
     let out = run(
@@ -892,7 +906,9 @@ fn read_probe_does_not_change_the_atime_seen_by_the_tracee() {
 
 #[test]
 fn listing_probe_does_not_change_directory_atime_seen_by_the_tracee() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("review-directory-atime");
     case.file("d/x", b"x\n");
     let before = set_old_atime(&case.root().join("d"));
@@ -1000,7 +1016,9 @@ fn bind_mount_entry_change_does_not_refuse_the_original_listing() {
 
 #[test]
 fn overlapping_symlink_retarget_and_blocked_write_skip_comparison() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("review-overlap");
     case.file("src/b", b"before\n");
     let blocked = case.fifo("review-blocked.fifo");
@@ -1200,7 +1218,9 @@ fn missing_parent_write_does_not_hide_external_edit() {
 
 #[test]
 fn concurrent_symlink_creation_skips_comparison() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("review-symlink-create");
     case.file("input", b"before\n");
     let out = run(
@@ -1252,7 +1272,9 @@ fn chmod_directory_through_bind_alias_keeps_v9_recording() {
 
 #[test]
 fn concurrent_symlink_rename_skips_comparison() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("review-symlink-rename");
     case.file("input", b"before\n");
     symlink("input", case.root().join("link")).unwrap();
@@ -1272,7 +1294,9 @@ fn concurrent_symlink_rename_skips_comparison() {
 
 #[test]
 fn concurrent_symlink_source_hard_link_skips_comparison() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("review-symlink-source-link");
     case.file("input", b"before\n");
     symlink("input", case.root().join("source")).unwrap();
@@ -1340,7 +1364,9 @@ fn a_directory_rename_without_a_hard_link_keeps_comparison() {
 
 #[test]
 fn a_directory_rename_and_a_hard_link_in_one_run_skip_comparison() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("review-rename-link");
     case.file("input", b"before\n");
     case.file("d/x", b"x\n");
@@ -1361,7 +1387,9 @@ fn a_directory_rename_and_a_hard_link_in_one_run_skip_comparison() {
 
 #[test]
 fn a_directory_exchange_and_a_hard_link_in_one_run_skip_comparison() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("review-exchange-link");
     case.file("input", b"before\n");
     case.file("left/x", b"x\n");
@@ -1384,7 +1412,9 @@ fn a_directory_exchange_and_a_hard_link_in_one_run_skip_comparison() {
 
 #[test]
 fn a_hard_link_from_an_explicit_directory_descriptor_with_a_live_task_skips_comparison() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let case = Case::new("review-dirfd-link");
     case.file("input", b"before\n");
     case.file("d/source", b"source\n");
@@ -2012,7 +2042,9 @@ fn direct_foreign_edit_before_write_keeps_foreign_prior() {
 
 #[test]
 fn direct_promotion_copies_the_git_oid_and_its_basis() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     for (key, aged) in [("direct-oid-aged", true), ("direct-oid-racy", false)] {
         let case = Case::new(key);
         case.file("f", b"start\n");

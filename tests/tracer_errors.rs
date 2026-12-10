@@ -8,7 +8,9 @@ use std::process::Command;
 
 #[test]
 fn wait_failure_after_exec_never_runs_the_command_twice() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let root = std::env::temp_dir().join(format!("stoop-wait-failure-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();

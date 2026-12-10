@@ -151,8 +151,21 @@ thread_local! {
 
 pub struct TracerPin(bool);
 
-pub fn pin_tracer() -> TracerPin {
-    TracerPin(TRACER_PINNED.with(|pinned| pinned.replace(true)))
+pub fn pin_tracer() -> Option<TracerPin> {
+    #[cfg(target_os = "macos")]
+    if macos_pinned_observer(
+        std::env::var("STOOP_MACOS_TRACE").ok().as_deref(),
+        std::env::var("STOOP_OBSERVER").ok().as_deref(),
+    ) != "dtrace"
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "tracer test skipped: macOS DTrace was not selected"
+        );
+        return None;
+    }
+    Some(TracerPin(TRACER_PINNED.with(|pinned| pinned.replace(true))))
 }
 
 impl Drop for TracerPin {
@@ -167,9 +180,8 @@ pub fn tracer_pinned() -> bool {
 
 /// The observer a pinned test asks for on macOS.
 ///
-/// DTrace is opt-in there. A job that did not select it expects the run to
-/// stay untraced, so the pin passes an explicit `auto`: that keeps the default
-/// selection and still overrides an observer exported by the job.
+/// DTrace is opt-in. When it is not selected, `pin_tracer` skips the test
+/// rather than running it under the default overlay.
 pub fn macos_pinned_observer(macos_trace: Option<&str>, observer: Option<&str>) -> &'static str {
     if macos_trace == Some("dtrace") || observer == Some("dtrace") {
         "dtrace"

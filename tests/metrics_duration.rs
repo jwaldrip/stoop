@@ -146,7 +146,9 @@ fn traced_recording_is_timed_and_the_skip_and_listing_show_it() {
 ))]
 #[test]
 fn handwritten_legacy_proof_skips_without_a_duration_suffix() {
-    let _tracer = support::pin_tracer();
+    let Some(_tracer) = support::pin_tracer() else {
+        return;
+    };
     let workspace = Workspace::new();
     let path = workspace.proof_file("manual");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
