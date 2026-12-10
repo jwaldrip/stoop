@@ -6,15 +6,15 @@ The Firebase readback at 2026-12-10 03:52:16 UTC listed only the CNAME in `requi
 
 ## Owner setup
 
-After review and before merging, an owner with IAM, zone-policy, and bucket administration rights runs this from the reviewed branch:
+Jason ran the owner bootstrap on 2026-12-10. The first run stopped when the newly created plan service account returned `NOT_FOUND` on readback. Commit `530f78a8` retries reads after creation. The second run exited 0; its final readback showed the bucket, both service accounts, both active pools and their pinned GitHub providers, the DNS role, and project-number variable `632122948866`. To rerun the bootstrap if needed:
 
 ```bash
 bash deploy/terraform/owner-bootstrap.sh
 ```
 
-The script creates the dedicated `stoop-build-dns-tfstate` bucket in `waldrip-net` with uniform access, public access prevention, object versioning and the purpose label `purpose=stoop-dns-tfstate`; two service accounts and WIF pools; the DNS record-writer role; the scoped grants; and the GitHub project-number variable. The shared `waldrip-net-terraform-state` bucket is untouched. The script can be rerun after interruption: it checks existing objects, adds only missing bindings, preserves the zone policy with an etag, retries one stale-etag conflict, and prints a final readback. Existing objects with conflicting security settings cause it to stop. A reused bucket is adopted only when it carries the purpose label, or when it is empty and unlabelled (an interrupted create), and every object in it must sit under `dns/`. The script also refuses a conditional binding it would otherwise broaden, and any binding on a dedicated service account other than its own unconditional workload identity binding.
+The script manages the dedicated `stoop-build-dns-tfstate` bucket in `waldrip-net`, service accounts and WIF pools, the DNS record-writer role, scoped grants, and the GitHub project-number variable. The shared `waldrip-net-terraform-state` bucket is untouched. A reused bucket must carry the purpose label `purpose=stoop-dns-tfstate` or be empty and unlabeled; every object must be under `dns/`. The script stops on conflicting settings or bindings, preserves the zone policy with an etag, and retries one stale-etag conflict.
 
-In repository Settings, Environments, create `stoop-dns-production`: require Jason (`jwaldrip`, user ID `43164`) as sole reviewer, allow self-review, disable administrator bypass, and restrict deployment branches to `main` through a custom branch policy. The workflow checks those settings before authentication and again after approval. Inspect the main-run preview, verify four unchanged imports and one CNAME creation, and approve the environment job. Apply regenerates and guards the plan, compares its fingerprint to the preview, checks for a metrics record collision and a superseded DNS tree, then applies the saved plan.
+The `stoop-dns-production` environment is configured with Jason (`jwaldrip`, user ID `43164`) as its sole required reviewer, self-review allowed, administrator bypass disabled, and one custom branch policy allowing `main`. The workflow checks these settings before authentication and after approval. Inspect the main-run preview and verify four unchanged imports and one CNAME creation before approving the environment job. Apply regenerates and guards the plan, compares its fingerprint to the preview, checks for DNS collisions and a superseded tree, then applies the saved plan.
 
 | Identity | Grant | Scope |
 |---|---|---|
