@@ -385,6 +385,7 @@ nfs_setup_failure() {
   ran="$(cat "$W/ran" 2>/dev/null || echo missing)"
   if [ "$rc" -ne 7 ] || [ "$ran" != RAN ] ||
      ! has "$D/fault.err" 'not traced \(overlay could not start: nfs-sudo:' ||
+     ! has "$D/fault.err" 'injected NFS setup failure' ||
      ! has "$D/fault.err" 'running without a proof' ||
      has "$D/fault.err" '^stoop: recorded '; then
     fail "setup failure did not run without a proof (exit $rc, ran $ran)"
