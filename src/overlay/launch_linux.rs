@@ -284,7 +284,10 @@ fn launch_request(
         let setup = (|| -> io::Result<Box<dyn Running>> {
             stream.set_read_timeout(Some(Duration::from_secs(15)))?;
             let line = read_control_line(&mut stream)?;
-            if let Some(error) = line.strip_prefix("error ") {
+            if let Some(error) = line
+                .strip_prefix("error ")
+                .or_else(|| line.strip_prefix("no_mount "))
+            {
                 return Err(io::Error::other(error.to_owned()));
             }
             if line != format!("fds {}", req.roots.len()) {
@@ -363,6 +366,9 @@ fn launch_request(
             })?;
         } else if line == "clean" {
             clean = true;
+        } else if let Some(message) = line.strip_prefix("no_mount ") {
+            clean = true;
+            first_error.get_or_insert_with(|| message.to_owned());
         } else if let Some(message) = line.strip_prefix("error ") {
             // Release an unanswered FUSE request before waiting for init to exit. Errors only
             // arrive before the command starts, so the server is always closed here.
@@ -746,19 +752,26 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
     let mut bytes = vec![0; size as usize];
     control.read_exact(&mut bytes)?;
     let req: Request = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    #[cfg(feature = "fault-injection")]
-    if !req.forward_fds.is_empty()
-        && req
-            .env
-            .iter()
-            .any(|(key, _)| key == b"STOOP_TEST_FD_RECEIVE_FAIL")
-    {
-        eprintln!("stoop: test fault injected inherited descriptor receive failure");
-        return Err(io::Error::other(
-            "injected inherited descriptor receive failure",
-        ));
+    let installed = (|| -> io::Result<()> {
+        #[cfg(feature = "fault-injection")]
+        if !req.forward_fds.is_empty()
+            && req
+                .env
+                .iter()
+                .any(|(key, _)| key == b"STOOP_TEST_FD_RECEIVE_FAIL")
+        {
+            eprintln!("stoop: test fault injected inherited descriptor receive failure");
+            return Err(io::Error::other(
+                "injected inherited descriptor receive failure",
+            ));
+        }
+        install_forwarded_descriptors(control, &req.forward_fds)
+    })();
+    if let Err(error) = installed {
+        // No mounts or command have been created at this point.
+        writeln!(control, "no_mount {error}")?;
+        return Ok(());
     }
-    install_forwarded_descriptors(control, &req.forward_fds)?;
     let devices = setup(&req)?;
     if req.fuse {
         use std::os::fd::AsRawFd;
