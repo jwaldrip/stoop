@@ -40,7 +40,8 @@ if not (mode == 'overlay' and os.environ.get('FAKE_STOCK') == '1'):
 
 
 class SandboxTests(unittest.TestCase):
-    def test_stock_fallback_and_lifted_dominance_with_negative_control(self):
+    @patch.object(sandbox, "userns_restriction", side_effect=("1", "0", "0"))
+    def test_stock_fallback_and_lifted_dominance_with_negative_control(self, _restriction):
         source = Path(__file__).resolve().parents[2]
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
@@ -53,12 +54,14 @@ class SandboxTests(unittest.TestCase):
             with patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, env):
                 stock = sandbox.phase(binary, seed, base / "stock", "ubuntu-24.04", "stock")
                 self.assertEqual(stock["failures"], [])
+                self.assertEqual(stock["apparmor_userns"], "1")
                 self.assertFalse(stock["rows"][0]["overlay"]["proof_recorded"])
                 self.assertTrue(stock["rows"][0]["overlay"]["command_ran"])
                 self.assertIn("sandbox blocked", stock["rows"][0]["overlay"]["reason"][0])
             with patch.object(fixtures, "WORKLOADS", ("rmdir-nonempty",)), patch.dict(os.environ, {**env, "FAKE_STOCK": "0"}):
                 lifted = sandbox.phase(binary, seed, base / "lifted", "ubuntu-24.04", "lifted")
                 self.assertEqual(lifted["failures"], [])
+                self.assertEqual(lifted["apparmor_userns"], "0")
                 self.assertEqual(lifted["rows"][0]["overlay"]["tier"], "fuse-userns")
                 self.assertTrue(lifted["rows"][0]["overlay"]["skipped"])
                 self.assertEqual(lifted["dominance"][0]["violations"], [])
@@ -79,6 +82,8 @@ class SandboxTests(unittest.TestCase):
             self.assertEqual(gate.inspect(result)[1], [])
             self.assertIn("fuse-userns", report.render(result))
             self.assertIn("sandbox blocked", report.render(result))
+            self.assertIn("stock (apparmor_userns=1)", report.render(result))
+            self.assertIn("lifted (apparmor_userns=0)", report.render(result))
             path.write_text(json.dumps({"runner": "ubuntu-24.04", "phases": [stock, broken]}))
             result = aggregate.combine(artifacts, ["ubuntu-24.04"], {})[0]
             self.assertTrue(gate.inspect(result)[1])

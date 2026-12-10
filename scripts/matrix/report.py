@@ -116,7 +116,8 @@ def render(result):
                     return (f"proof={bool(item.get('proof'))}; ran={item.get('command_ran')}; "
                             f"exit={item.get('record_exit')}; skipped={item.get('skipped')}")
                 trace, overlay = row.get("ptrace", {}), row.get("overlay", {})
-                cells = [phase.get("phase", "unknown"), row.get("workload", "unknown"),
+                phase_label = f"{phase.get('phase', 'unknown')} (apparmor_userns={phase.get('apparmor_userns')})"
+                cells = [phase_label, row.get("workload", "unknown"),
                          state(trace), state(overlay), overlay.get("tier") or "not measured",
                          "; ".join(overlay.get("reason", [])) or "-",
                          row.get("dominance_violations", "not measured")]

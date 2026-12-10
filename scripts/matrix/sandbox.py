@@ -18,10 +18,21 @@ def _write(path, value):
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def userns_restriction():
+    try:
+        return Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip()
+    except OSError:
+        return None
+
+
 def phase(binary, seed, work, runner, name):
     evidence = work / "evidence"
     evidence.mkdir(parents=True, exist_ok=False)
-    results = {"runner": runner, "phase": name, "rows": [], "dominance": [], "failures": []}
+    restriction = userns_restriction()
+    results = {"runner": runner, "phase": name, "apparmor_userns": restriction,
+               "rows": [], "dominance": [], "failures": []}
+    if name == "lifted" and restriction != "0":
+        results["failures"].append(f"lifted: unprivileged-userns restriction is {restriction!r}, expected 0")
     env = linux.environment(binary)
     env["CARGO_TARGET_DIR"] = os.environ["MATRIX_CARGO_TARGET"]
     for workload in fixtures.WORKLOADS:
