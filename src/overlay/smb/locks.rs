@@ -149,6 +149,20 @@ impl Locks {
             .get(&link)
             .map(|value| value.location.clone())
     }
+    pub(super) fn probe_opens(&self) {
+        if std::env::var_os("STOOP_PROBE_DIAG").is_none() {
+            return;
+        }
+        let opens = self.opens.lock().unwrap();
+        eprintln!("S3PROBE SMB open count={}", opens.entries.len());
+        for open in &opens.entries {
+            let path = opens.links.get(&open.link).map(|link| &link.location.path);
+            eprintln!(
+                "S3PROBE SMB open node={:?} owner={} link={} path={path:?} access={:#x} share={:#x} disposition={} delete_on_close={}",
+                open.node, open.owner, open.link, open.access, open.share, open.disposition, open.delete_on_close
+            );
+        }
+    }
     pub(super) fn set_location(&self, link: u64, location: Location) {
         if let Some(value) = self.opens.lock().unwrap().links.get_mut(&link) {
             value.location = location;

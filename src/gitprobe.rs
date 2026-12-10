@@ -357,13 +357,34 @@ fn run(mut command: Command, input: &[u8], max_bytes: usize, timeout: Duration) 
         let _ = child.wait();
     }
 
+    let diagnostic = std::env::var_os("STOOP_PROBE_DIAG").is_some()
+        && command.get_args().any(|arg| arg == "ls-files");
     let deadline = Instant::now().checked_add(timeout)?;
+    if diagnostic {
+        eprintln!(
+            "S3PROBE git command={command:?} inherited_cwd={:?} PATH={:?}",
+            std::env::current_dir(),
+            std::env::var_os("PATH")
+        );
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if diagnostic {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .creation_flags(CREATE_NO_WINDOW);
-    let mut child = command.spawn().ok()?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            if diagnostic {
+                eprintln!("S3PROBE git spawn failed: {error:?}");
+            }
+            return None;
+        }
+    };
     let stdin = child.stdin.take();
     let Some(mut stdout) = child.stdout.take() else {
         kill(&mut child);
@@ -401,7 +422,12 @@ fn run(mut command: Command, input: &[u8], max_bytes: usize, timeout: Duration) 
     };
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success().then_some(out),
+            Ok(Some(status)) => {
+                if diagnostic {
+                    eprintln!("S3PROBE git exit={status}");
+                }
+                return status.success().then_some(out);
+            }
             Ok(None) => {}
             Err(_) => {
                 kill(&mut child);

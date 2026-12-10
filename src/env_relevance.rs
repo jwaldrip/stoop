@@ -715,6 +715,9 @@ pub(crate) fn current(
     forced: &[String],
 ) -> Option<BTreeMap<String, String>> {
     if saved.mention_hash != mention_hash(mention) {
+        if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+            eprintln!("S3PROBE relevance mention hash changed mention={mention:?}");
+        }
         return None;
     }
     if saved.hook_enumeration_floor == Some(true) {

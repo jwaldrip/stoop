@@ -842,6 +842,34 @@ impl WindowsHost {
     ) -> io::Result<()> {
         let mut table = self.table.lock().unwrap();
         let mut first = self.first.lock().unwrap();
+        if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+            eprintln!(
+                "S3PROBE host rename {} -> {}",
+                source.path.display(),
+                target.path.display()
+            );
+            for (node, entry) in &table.entries {
+                for alias in &entry.aliases {
+                    if alias.path.starts_with(&source.path) {
+                        eprintln!(
+                            "S3PROBE host entry node={node:?} kind={:?} path={} handle={:?} refs={} parent_handle={:?} parent_refs={}",
+                            entry.kind, alias.path.display(), entry.handle.as_raw_handle(),
+                            Arc::strong_count(&entry.handle), alias.parent.as_raw_handle(), Arc::strong_count(&alias.parent)
+                        );
+                    }
+                }
+            }
+            for (path, observed) in &*first {
+                if path.starts_with(&source.path) {
+                    eprintln!(
+                        "S3PROBE host first path={} parent_handle={:?} refs={}",
+                        path.display(),
+                        observed.alias.parent.as_raw_handle(),
+                        Arc::strong_count(&observed.alias.parent)
+                    );
+                }
+            }
+        }
         let mut detached = table
             .entries
             .iter()
@@ -883,6 +911,23 @@ impl WindowsHost {
         for (node, _, _, _) in &detached {
             table.entries.get_mut(node).unwrap().handle = Arc::clone(&source.parent);
         }
+        if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+            eprintln!(
+                "S3PROBE host detached count={} entries={detached:?}",
+                detached.len()
+            );
+            for (node, entry) in &table.entries {
+                for alias in &entry.aliases {
+                    if alias.path.starts_with(&source.path) {
+                        eprintln!(
+                            "S3PROBE host retained node={node:?} kind={:?} path={} handle={:?} refs={} parent_handle={:?} parent_refs={}",
+                            entry.kind, alias.path.display(), entry.handle.as_raw_handle(),
+                            Arc::strong_count(&entry.handle), alias.parent.as_raw_handle(), Arc::strong_count(&alias.parent)
+                        );
+                    }
+                }
+            }
+        }
 
         let result = rename_native(
             file,
@@ -891,6 +936,9 @@ impl WindowsHost {
             &target.path,
             &target.name,
         );
+        if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+            eprintln!("S3PROBE host NtSetInformationFile class=65 result={result:?}");
+        }
         let moved = result.is_ok();
         let mut reopened_directories = HashMap::<usize, Arc<File>>::new();
         let mut lost = Vec::new();

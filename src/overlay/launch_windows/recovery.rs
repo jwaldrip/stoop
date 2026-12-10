@@ -16,6 +16,9 @@ extern "system" {
 }
 
 fn marker(root: &Path) -> io::Result<PathBuf> {
+    if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+        eprintln!("S3PROBE recovery marker root={}", root.display());
+    }
     let name = root
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "root has no name"))?;

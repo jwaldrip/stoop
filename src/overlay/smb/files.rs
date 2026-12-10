@@ -1166,6 +1166,13 @@ impl Files {
                     data.get(20..20usize.checked_add(len).ok_or(INVALID)?)
                         .ok_or(INVALID)?,
                 )?;
+                if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+                    eprintln!(
+                        "S3PROBE SMB rename request class={} source={} target={} access={:#x}",
+                        b[3], o.path, path, o.access
+                    );
+                    manager.probe_opens();
+                }
                 let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
                 if parts.is_empty()
                     || parts
@@ -1214,7 +1221,16 @@ impl Files {
                         return Err(0xc0000022);
                     }
                     host.rename(o.parent, OsStr::new(&o.name), target, OsStr::new(name))
-                        .map_err(err)?;
+                        .map_err(|error| {
+                            let detail = format!("{error:?}");
+                            let status = err(error);
+                            if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+                                eprintln!(
+                                    "S3PROBE SMB rename host_error={detail} ntstatus={status:#010x}"
+                                );
+                            }
+                            status
+                        })?;
                     manager.emit(o.export, &o.path, if o.dir { 2 } else { 1 });
                     o.parent = target;
                     o.name = name.to_owned();

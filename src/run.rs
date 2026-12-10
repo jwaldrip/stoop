@@ -4137,7 +4137,30 @@ fn env_policy(
 /// unless the same name was forced with --env, matching the existing CLI policy.
 pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvComparison> {
     let relevance = proof.env_relevance.as_ref()?;
-    if !file_command_targets_match(cx.root, relevance) {
+    let targets_match = file_command_targets_match(cx.root, relevance);
+    if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+        eprintln!(
+            "S3PROBE compare GITHUB_ACTION={:?}",
+            std::env::var_os("GITHUB_ACTION")
+        );
+    }
+    if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+        let active: Vec<_> = [
+            "GITHUB_OUTPUT",
+            "GITHUB_ENV",
+            "GITHUB_PATH",
+            "GITHUB_STATE",
+            "GITHUB_STEP_SUMMARY",
+        ]
+        .into_iter()
+        .filter(|name| std::env::var_os(name).is_some())
+        .collect();
+        eprintln!(
+            "S3PROBE relevance root={} targets_match={} write_targets={:?} active_action_paths={active:?}",
+            cx.root.display(), targets_match, relevance.write_targets
+        );
+    }
+    if !targets_match {
         return None;
     }
     let o = cx.o;
@@ -6268,6 +6291,13 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     .shim
                     .as_ref()
                     .is_some_and(|evidence| evidence.enumerated.is_some());
+            if std::env::var_os("STOOP_PROBE_DIAG").is_some() {
+                eprintln!(
+                    "S3PROBE record GITHUB_ACTION={:?} hook={} full_environment={} enumerated={} observed={:?}",
+                    std::env::var_os("GITHUB_ACTION"), hook.is_some(),
+                    trace.reads_full_environment, enumerated, observed
+                );
+            }
             let mut relevance = if hook.is_some() || trace.reads_full_environment || enumerated {
                 crate::env_relevance::record_full(
                     root,
