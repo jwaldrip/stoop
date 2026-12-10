@@ -30,6 +30,7 @@ const SESSION_DELETED: u32 = 0xc0000203;
 pub struct SmbServer;
 struct Shared {
     stop: AtomicBool,
+    probe_logoff: AtomicBool,
     host: Arc<dyn Host>,
     secret: String,
     clients: Mutex<HashMap<u64, TcpStream>>,
@@ -85,6 +86,7 @@ impl SmbServer {
             .map_err(|_| io::Error::other("random generator failed"))?;
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
+            probe_logoff: AtomicBool::new(false),
             host,
             secret: secret.clone(),
             clients: Mutex::new(HashMap::new()),
@@ -172,6 +174,19 @@ impl Running for SmbRunning {
         &self.endpoint
     }
     fn shutdown(&mut self) -> io::Result<()> {
+        if std::env::var_os("STOOP_PROBE_WAIT_LOGOFF").is_some() {
+            let start = std::time::Instant::now();
+            while !self.shared.probe_logoff.load(Ordering::Acquire)
+                && start.elapsed() < Duration::from_secs(2)
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            eprintln!(
+                "SMB_PROBE_WAIT_LOGOFF observed={} elapsed_ms={}",
+                self.shared.probe_logoff.load(Ordering::Acquire),
+                start.elapsed().as_millis()
+            );
+        }
         self.shared.stop.store(true, Ordering::Release);
         for (_, client) in self.shared.clients.lock().unwrap().drain() {
             let _ = client.shutdown(Shutdown::Both);
@@ -1554,6 +1569,7 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, preauth: Slot) {
             break;
         }
         if le16(&out, 12) == Some(2) && le32(&out, 8) == Some(0) {
+            shared.probe_logoff.store(true, Ordering::Release);
             break;
         }
         for wait in waits {

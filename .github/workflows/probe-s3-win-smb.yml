@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        recipe: [unit, back-to-back, held-handle, killed-stoop]
+        recipe: [unit, back-to-back, held-handle, killed-stoop, candidate]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -25,6 +25,7 @@ jobs:
         shell: pwsh
         env:
           RECIPE: ${{ matrix.recipe }}
+          PROBE_MODE: ${{ matrix.recipe }}
           STOOP_DEBUG: '1'
           STOOP_SMB_TRACE: '1'
         run: |
@@ -38,6 +39,7 @@ jobs:
           New-Item -ItemType Directory -Path $checkout -Force | Out-Null
           [IO.File]::WriteAllText((Join-Path $checkout 'source.txt'), 'source')
           $script:seq = 0
+          $script:mode = 'control'
           function Start-Launch([string] $command, [string] $signal = '', [string] $release = '') {
             $script:seq++
             $start = [Diagnostics.ProcessStartInfo]::new()
@@ -56,6 +58,15 @@ jobs:
             $start.Environment['STOOP_REPORT'] = 'off'
             $start.Environment['STOOP_DEBUG'] = '1'
             $start.Environment['STOOP_SMB_TRACE'] = '1'
+            if ($script:mode -eq 'address') {
+              $start.Environment['STOOP_PROBE_ADDRESS'] = '127.0.0.2'
+            }
+            if ($script:mode -eq 'retry') {
+              $start.Environment['STOOP_PROBE_RETRY'] = '1'
+            }
+            if ($script:mode -eq 'wait') {
+              $start.Environment['STOOP_PROBE_WAIT_LOGOFF'] = '1'
+            }
             $start.Environment['PROBE_SIGNAL'] = $signal
             $start.Environment['PROBE_RELEASE'] = $release
             $p = [Diagnostics.Process]::Start($start)
@@ -101,6 +112,57 @@ jobs:
             Write-Host "net use: $net"
           }
           $passes = 0; $failures = 0; $invalid = 0
+          if ($env:RECIPE -eq 'candidate') {
+            function Initialize-Stale([int] $index) {
+              $signal = Join-Path $base "candidate-signal-$index"
+              $release = Join-Path $base "candidate-release-$index"
+              $script:mode = 'control'
+              Remove-Item -LiteralPath $signal, $release -Force -ErrorAction SilentlyContinue
+              $victim = Start-Launch $gated $signal $release
+              Wait-Condition { (Test-Path -LiteralPath $signal) -or $victim.Process.HasExited } 30 'candidate seed'
+              if ($victim.Process.HasExited) {
+                $failed = Finish-Launch $victim
+                Write-Host "CANDIDATE_SEED_FAILED code=$($failed.Code) err=$($failed.Err)"
+                return $false
+              }
+              $victim.Process.Kill()
+              $null = $victim.Process.WaitForExit(30000)
+              Wait-Condition { -not (Test-Path -LiteralPath $marker) } 30 'candidate watchdog'
+              $null = Finish-Launch $victim
+              return $true
+            }
+            $sums = @{}
+            foreach ($mode in @('control', 'address', 'retry', 'wait')) {
+              $sums[$mode] = @{ ok = 0; failed = 0; seed_failed = 0 }
+              for ($case = 1; $case -le 20; $case++) {
+                if ($mode -eq 'wait') {
+                  $script:mode = 'wait'
+                  $seedResult = Finish-Launch (Start-Launch $short)
+                  if (-not $seedResult.Ok) {
+                    $sums[$mode].seed_failed++
+                    Write-Host "CANDIDATE_SEED_FAILED mode=$mode round=$case code=$($seedResult.Code) err=$($seedResult.Err)"
+                    continue
+                  }
+                  $seedResult.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_WAIT_LOGOFF|command=Some\((2|4)\)' } | ForEach-Object { Write-Host "CANDIDATE_TRACE $_" }
+                } elseif (-not (Initialize-Stale $case)) {
+                  $sums[$mode].seed_failed++
+                  continue
+                }
+                $script:mode = $mode
+                $answer = Finish-Launch (Start-Launch $short)
+                if ($answer.Ok) { $sums[$mode].ok++ } else { $sums[$mode].failed++ }
+                Write-Host "CANDIDATE_RESULT mode=$mode round=$case ok=$($answer.Ok) code=$($answer.Code) exit=$($answer.Exit)"
+                $answer.Err -split "`n" | Where-Object { $_ -match 'SMB_PROBE_|listening on|mapped [A-Z]:|command=Some\((2|4)\)' } | ForEach-Object { Write-Host "CANDIDATE_TRACE $_" }
+                if (-not $answer.Ok) {
+                  Show-State "candidate mode=$mode round=$case"
+                  & net.exe use '\\127.0.0.1\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
+                  & net.exe use '\\127.0.0.2\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
+                  Start-Sleep -Milliseconds 100
+                }
+              }
+              Write-Host "CANDIDATE_SUMMARY mode=$mode ok=$($sums[$mode].ok) failed=$($sums[$mode].failed) seed_failed=$($sums[$mode].seed_failed) total=20"
+            }
+          } else {
           for ($round = 1; $round -le 20; $round++) {
             Write-Host "ROUND recipe=$env:RECIPE round=$round"
             $holder = $null
@@ -169,6 +231,7 @@ jobs:
             if (-not $result.Ok) {
               & net.exe use '\\127.0.0.1\ovnfs' /delete /y 2>&1 | Out-String | Write-Host
             }
+          }
           }
           Write-Host "SUMMARY recipe=$env:RECIPE passes=$passes failures=$failures invalid=$invalid total=20"
       - name: Report Windows SMB client diagnostics

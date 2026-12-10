@@ -231,7 +231,32 @@ pub(super) fn connect(drive: &OsStr, remote: &OsStr, port: u16, password: &str) 
             size_of::<TransportOption>() as u32,
         )
     };
-    result(unsafe { WNetAddConnection4W(0, &resource, auth.0, auth_len, 4, options, options_len) })
+    let mut status =
+        unsafe { WNetAddConnection4W(0, &resource, auth.0, auth_len, 4, options, options_len) };
+    if std::env::var_os("STOOP_PROBE_RETRY").is_some() {
+        let server_end = remote.iter().skip(2).position(|&c| c == b'\\' as u16);
+        let server = server_end.map(|end| {
+            let mut value = remote[..end + 2].to_vec();
+            value.push(0);
+            value
+        });
+        for attempt in 1..=3 {
+            if status != 67 && status != 1219 {
+                break;
+            }
+            let share_status = unsafe { WNetCancelConnection2W(remote.as_ptr(), 0, 1) };
+            let server_status = server
+                .as_ref()
+                .map(|name| unsafe { WNetCancelConnection2W(name.as_ptr(), 0, 1) });
+            eprintln!("SMB_PROBE_RETRY attempt={attempt} initial={status} cancel_share={share_status} cancel_server={server_status:?}");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            status = unsafe {
+                WNetAddConnection4W(0, &resource, auth.0, auth_len, 4, options, options_len)
+            };
+            eprintln!("SMB_PROBE_RETRY_RESULT attempt={attempt} status={status}");
+        }
+    }
+    result(status)
 }
 
 /// Disconnect only if the drive still points to this run's share.

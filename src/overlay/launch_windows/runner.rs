@@ -136,7 +136,17 @@ fn launch_inner(spec: &LaunchSpec, host: Arc<dyn Host>) -> Result<ExitStatus, La
             None,
         ));
     }
-    let address = Ipv4Addr::LOCALHOST;
+    let address = match std::env::var("STOOP_PROBE_ADDRESS") {
+        Ok(value) => value.parse::<Ipv4Addr>().map_err(|source| {
+            error(
+                io::Error::new(io::ErrorKind::InvalidInput, source),
+                false,
+                false,
+                None,
+            )
+        })?,
+        Err(_) => Ipv4Addr::LOCALHOST,
+    };
     let bind = SocketAddr::from((address, 0));
     let mut server =
         SmbServer::start(host, Bind::Address(bind)).map_err(|e| error(e, false, false, None))?;
