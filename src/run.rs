@@ -2920,8 +2920,8 @@ fn run_core(mut o: Opts, explain: bool, observe_runners: bool) -> Outcome {
         eprintln!("{warning}");
     }
     #[cfg(target_os = "macos")]
-    if overlay_requested(&o) && std::env::var_os("STOOP_MACOS_TRACE").is_some() {
-        eprintln!("stoop: STOOP_MACOS_TRACE is ignored by the overlay observer");
+    if std::env::var_os("STOOP_MACOS_TRACE").is_some() {
+        eprintln!("stoop: STOOP_MACOS_TRACE is ignored");
     }
     let initial_key = o.key.clone().unwrap_or_default();
     if o.argv.is_empty() {
@@ -6601,7 +6601,7 @@ fn trace_scope<'a>(
         observe_reads: consumption_candidates.is_some(),
         consumption_candidates,
         unit_floor: false,
-        oid_epoch: trace::supported()
+        oid_epoch: cfg!(target_os = "linux")
             .then(|| crate::oid_attrs::capture(real_root))
             .flatten()
             .map(Arc::new),
@@ -6997,6 +6997,183 @@ mod overlay_view_tests {
         assert!(trace::Provenance::overlay().is_overlay_match());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn flip_overlay_is_available_without_tracer_opt_in() {
+        const CHILD: &str = "STOOP_TEST_FLIP_AVAILABLE";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(crate::overlay::available());
+            assert_eq!(crate::overlay::unavailable_reason(), None);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run::overlay_view_tests::flip_overlay_is_available_without_tracer_opt_in",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("STOOP_MACOS_TRACE")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn flip_golden_overlay_proof_digest_and_signature() {
+        let proof: Proof =
+            serde_json::from_str(include_str!("../tests/fixtures/overlay/golden-proof.json"))
+                .unwrap();
+        assert_eq!(
+            proof.provenance.as_ref().unwrap().version,
+            trace::version::OVERLAY_VERSION
+        );
+        assert_eq!(proof.digest(), "p-b5b69ce535fbea942ee5b6bc0f01135c");
+        assert_eq!(
+            proof.signature("golden"),
+            "s-4892c2966a4ed15f6a21a68c53ee8e560a3a16c1ea169c9898535063f1e8b688"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flip_prelaunch_failure_runs_the_command_once_without_a_proof() {
+        const CHILD: &str = "STOOP_TEST_FLIP_PRELAUNCH_FAILURE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let store = root.join("store");
+            // A relative shim home is rejected by overlay_view before any mount is attempted.
+            let error = overlay_view(&root, &store).err().unwrap();
+            assert!(error
+                .to_string()
+                .contains("runtime hook home must be an absolute UTF-8 path"));
+            let outcome = run_internal(
+                Opts {
+                    root: Some(root),
+                    store: Some(store),
+                    key: Some("fallback".into()),
+                    argv: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "printf x >> marker; exit 7".into(),
+                    ],
+                    literal: true,
+                    no_metrics: true,
+                    ..Opts::default()
+                },
+                false,
+                false,
+            );
+            assert_eq!(outcome.status, 7);
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("stoop-flip-fallback-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "run::overlay_view_tests::flip_prelaunch_failure_runs_the_command_once_without_a_proof", "--nocapture"])
+            .current_dir(&root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &root)
+            .env(CHILD, &root)
+            .env("STOOP_SHIMS", "node")
+            .env("STOOP_SHIM_HOME", "relative")
+            .env("STOOP_REPORT", "off")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("stoop: not traced (overlay could not start: runtime hook home must be an absolute UTF-8 path); running without a proof"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(root.join("marker")).unwrap(), "x");
+        assert!(!root.join("store/proofs").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn flip_overlay_proof_is_reused_with_either_network_flag() {
+        const CHILD: &str = "STOOP_TEST_FLIP_NETWORK_LOOKUP";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "run::overlay_view_tests::flip_overlay_proof_is_reused_with_either_network_flag", "--nocapture"])
+                .env(CHILD, "1")
+                .env("STOOP_SHIMS", "off")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("stoop-flip-network-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let store = Store::new(root.join("store"));
+        let options = Opts::default();
+        let relevance = crate::env_relevance::record(
+            &root,
+            &[],
+            &[],
+            &command_mentions(&options),
+            &[],
+            &BTreeMap::new(),
+        );
+        let mut proof: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": [],
+            "env_relevance": relevance
+        }))
+        .unwrap();
+        proof.provenance = Some(trace::Provenance::overlay());
+        proof.view = Some(overlay_view(&root, store.path()).unwrap().hash);
+        proof.allow_network = Some(true);
+        proof.ignore = Some(
+            crate::ignore::catalog_ignore(&root, &[], &[])
+                .unwrap()
+                .patterns(),
+        );
+        store.save("network", proof).unwrap();
+        let rel_cwd = String::new();
+        let scope = None;
+        let hook = None;
+        let full_reason = None;
+        let salt = None;
+        for allow_network in [false, true] {
+            let options = Opts {
+                allow_network,
+                ..Opts::default()
+            };
+            let cx = RunCx {
+                o: &options,
+                cwd: &root,
+                root: &root,
+                rel_cwd: &rel_cwd,
+                scope: &scope,
+                store: &store,
+                hook: &hook,
+                full_reason: &full_reason,
+                max_age: 0,
+                bypass: false,
+                explain: false,
+                observe_runners: false,
+                env_now: BTreeMap::new(),
+                env_excluded: Vec::new(),
+                env_learned: Vec::new(),
+                salt: &salt,
+                remote: None,
+            };
+            let result = lookup_until(&cx, "network", false, 0).unwrap();
+            assert_eq!(result.hit_idx, Some(0), "{}", result.why);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn flip_overlay_network_option_does_not_invalidate_a_proof() {
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
@@ -7036,6 +7213,12 @@ mod overlay_view_tests {
             observer_launch_error(&options, "another process is in the root"),
             "overlay could not start: another process is in the root"
         );
+        let tiers =
+            "fuse-userns: denied; fuse-sudo: unavailable; nfs-sudo: denied; fuse-host: unavailable";
+        assert_eq!(
+            observer_launch_error(&Opts::default(), tiers),
+            format!("overlay could not start: {tiers}")
+        );
         let tracer = Opts {
             observer: Observer::Ptrace,
             ..Opts::default()
@@ -7044,6 +7227,102 @@ mod overlay_view_tests {
             observer_launch_error(&tracer, "tracer error"),
             "tracer error"
         );
+    }
+
+    #[test]
+    fn flip_old_tracer_proof_reports_provenance_changed() {
+        let root =
+            std::env::temp_dir().join(format!("stoop-flip-provenance-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store::new(root.join("store"));
+        let options = Opts::default();
+        let rel_cwd = String::new();
+        let scope = None;
+        let hook = None;
+        let full_reason = None;
+        let salt = None;
+        let cx = RunCx {
+            o: &options,
+            cwd: &root,
+            root: &root,
+            rel_cwd: &rel_cwd,
+            scope: &scope,
+            store: &store,
+            hook: &hook,
+            full_reason: &full_reason,
+            max_age: 0,
+            bypass: false,
+            explain: false,
+            observe_runners: false,
+            env_now: BTreeMap::new(),
+            env_excluded: Vec::new(),
+            env_learned: Vec::new(),
+            salt: &salt,
+            remote: None,
+        };
+        let old: Proof = serde_json::from_value(serde_json::json!({
+            "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": [],
+            "provenance": {
+                "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
+                "tracer": "ptrace-seccomp", "version": trace::version::TRACER_VERSION
+            },
+            "allow_network": false
+        }))
+        .unwrap();
+        store.save("old", old.clone()).unwrap();
+        let mut overlay = old;
+        overlay.provenance = Some(trace::Provenance::overlay());
+        overlay.view = Some("matching-view".into());
+        let current_view = std::cell::OnceCell::new();
+        current_view.set(Some("matching-view".to_owned())).unwrap();
+        assert_eq!(
+            observer_matches(&cx, &overlay, &current_view),
+            ObserverMatch::Match
+        );
+        let result = lookup_until(&cx, "old", false, 0).unwrap();
+        assert_eq!(result.hit_idx, None);
+        assert_eq!(result.why, "provenance changed");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn flip_macos_trace_env_notice_does_not_change_the_observer() {
+        const CHILD: &str = "STOOP_TEST_FLIP_MACOS_NOTICE";
+        if let Some(value) = std::env::var_os(CHILD) {
+            let observer = if value == "dtrace" {
+                Observer::Dtrace
+            } else {
+                Observer::Auto
+            };
+            let outcome = run_core(
+                Opts {
+                    observer,
+                    ..Opts::default()
+                },
+                false,
+                false,
+            );
+            assert_eq!(outcome.status, 2);
+            return;
+        }
+        for (observer, notices) in [("auto", 1), ("dtrace", 1)] {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "run::overlay_view_tests::flip_macos_trace_env_notice_does_not_change_the_observer", "--nocapture"])
+                .env(CHILD, observer)
+                .env("STOOP_MACOS_TRACE", "dtrace")
+                .env_remove("STOOP_OBSERVER")
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            let stderr = String::from_utf8(result.stderr).unwrap();
+            assert_eq!(
+                stderr.matches("STOOP_MACOS_TRACE is ignored").count(),
+                notices,
+                "{stderr}"
+            );
+            assert!(!stderr.contains("STOOP_DTRACE_"), "{stderr}");
+        }
     }
 
     #[test]
@@ -7586,7 +7865,7 @@ fn launch_traced(
         let _environment = LaunchEnvGuard::apply(edits);
         let legacy = || {
             #[cfg(target_os = "macos")]
-            if cx.o.observer == Observer::Dtrace && !trace::macos::requested() {
+            if cx.o.observer == Observer::Dtrace {
                 return if let Some(shims) = &launch {
                     trace::macos::record_with_shim(
                         argv,

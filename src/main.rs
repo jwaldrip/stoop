@@ -123,8 +123,8 @@ OPTIONS
   --env NAME        count this variable, even if it is not mentioned
   --ignore-env NAME exempt a variable (unless also named by --env)
   --no-learn-volatile  do not update the local volatility history
-  --allow-network   accepted for compatibility; the overlay never tracks network access
-  --observer KIND   select auto, overlay, ptrace, or dtrace
+  --allow-network   the overlay never tracks network access; allow it with a tracer
+  --observer KIND   select auto, overlay, ptrace, or dtrace (auto uses overlay)
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
   --probe CMD       external state to verify: CMD's output must match for a skip

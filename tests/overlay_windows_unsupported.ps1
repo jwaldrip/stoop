@@ -38,7 +38,7 @@ foreach ($mode in @('default', 'auto', 'overlay')) {
         Write-Host $result.ErrorText
         Write-Host $result.Out
         if ($result.Code -ne $exitCode -or $result.Out -notmatch 'COMMAND_RAN') {
-            throw "$mode did not run the command with exit $exitCode: exit $($result.Code)"
+            throw "$mode did not run the command with exit ${exitCode}: exit $($result.Code)"
         }
         if ($result.ErrorText -notmatch 'not traced \(overlay could not start: unsupported Windows build \d+; the overlay needs build 26100 or later\); running without a proof') {
             throw "$mode did not explain the unsupported Windows build"

@@ -31,9 +31,9 @@ pub fn available() -> bool {
 pub fn unavailable_reason() -> Option<String> {
     #[cfg(windows)]
     {
-        return launch_windows::require_supported_build()
+        launch_windows::require_supported_build()
             .err()
-            .map(|error| error.to_string());
+            .map(|error| error.to_string())
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
