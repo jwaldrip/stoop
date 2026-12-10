@@ -34,6 +34,14 @@ class ReuseFixtureTests(unittest.TestCase):
         self.assertNotIn("MATRIX_RUNNER", first)
         self.assertNotIn("Fabric_Id", first)
 
+    def test_fallback_requires_command_exit_and_every_tier(self):
+        reason = ("stoop: not traced (overlay could not start: fuse-userns: x; fuse-sudo: x; "
+                  "nfs-sudo: x; fuse-host: x); running without a proof")
+        self.assertEqual(reuse.fallback_reason(0, reason + "\nREUSE_EXECUTED"), reason)
+        self.assertIsNone(reuse.fallback_reason(1, reason + "\nREUSE_EXECUTED"))
+        self.assertIsNone(reuse.fallback_reason(0, reason))
+        self.assertIsNone(reuse.fallback_reason(0, reason.replace("fuse-host:", "missing") + "\nREUSE_EXECUTED"))
+
     def test_windows_reduced_path_keeps_discovered_git(self):
         from types import SimpleNamespace
         fake_os = SimpleNamespace(name="nt", pathsep=";", environ={"SystemRoot": "C:/Windows"})

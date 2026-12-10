@@ -55,6 +55,16 @@ def valid(proof, mode):
     return tracer == "ptrace-seccomp" if mode == "ptrace" else (
         tracer.startswith("overlay-") and provenance.get("contract") == 2)
 
+def fallback_reason(code, output):
+    if code != 0 or "REUSE_EXECUTED" not in output:
+        return None
+    tiers = ("fuse-userns", "fuse-sudo", "nfs-sudo", "fuse-host")
+    return next((line for line in output.splitlines()
+                 if "not traced (overlay could not start:" in line
+                 and "); running without a proof" in line
+                 and all(f"{tier}:" in line for tier in tiers)), None)
+
+
 
 def seed(binary, folder, modes):
     root = folder / "checkout"
@@ -84,6 +94,8 @@ def seed(binary, folder, modes):
                    and valid(original, mode))
         results[mode] = {"passed": success, "record_exit": first_code, "record_output": first,
                          "repeat_exit": second_code, "repeat_output": second,
+                         "fallback": mode == "overlay" and original is None
+                         and bool(fallback_reason(first_code, first)) and bool(fallback_reason(second_code, second)),
                          "tracer": (original or {}).get("provenance", {}).get("tracer")}
     (folder / "seed.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     archive_path = folder.parent / "reuse-seed.tar.gz"
@@ -125,8 +137,14 @@ def replay(binary, archive_path, folder, scenario, modes):
         code, output = execute(args(binary, root, mode, helper), root, env)
         passed = (seed_results.get(mode, {}).get("passed") is True and valid(original, mode)
                   and code == 0 and "stoop: skip " in output and "REUSE_EXECUTED" not in output)
-        checks.append({"name": f"{scenario} / {mode}", "passed": passed,
-                       "detail": f"exit={code}; output={output}", "tracer": (original or {}).get("provenance", {}).get("tracer")})
+        item = {"name": f"{scenario} / {mode}", "passed": passed,
+                "detail": f"exit={code}; output={output}", "tracer": (original or {}).get("provenance", {}).get("tracer")}
+        reason = fallback_reason(code, output)
+        if (os.environ.get("MATRIX_RUNNER") == "ubuntu-slim" and mode == "overlay" and original is None
+                and seed_results.get(mode, {}).get("fallback") is True and reason):
+            item["classification"] = "ran without a proof on this runner"
+            item["fallback_reason"] = reason
+        checks.append(item)
     return checks
 
 

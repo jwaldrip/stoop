@@ -161,7 +161,13 @@ def combine(artifacts, expected, jobs):
                     for phase in ("record", "skip"):
                         source = "paired process time.perf_counter" if data.get("paired_same_step") else "GitHub Actions jobs API, 1 s resolution"
                         data[phase] = stats(data.pop(phase + "_samples"), source)
-        result["checks"]["reuse"].extend(reuses.get(runner, []))
+        for check in reuses.get(runner, []):
+            if runner == "ubuntu-slim" and check.get("classification") == "ran without a proof on this runner":
+                result["observations"].setdefault("untraced-fallback", []).append({
+                    "workload": "reuse " + check["name"], "tier": "auto", "record_exit": 0,
+                    "replay_exit": 0, "reason": [check["fallback_reason"]]})
+            else:
+                result["checks"]["reuse"].append(check)
         if runner in startups:
             artifact, startup = startups[runner]
             for mode, data in startup.get("modes", {}).items():
