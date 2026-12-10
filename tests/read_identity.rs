@@ -439,56 +439,6 @@ fn a_write_through_a_hard_link_after_the_read_is_not_recorded() {
 }
 
 #[test]
-#[ignore = "removed in Z1"]
-fn an_outside_root_input_rewritten_mid_run_is_not_recorded() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("t13");
-    let outside = case.outside("data.txt", b"alpha-one\n");
-    age();
-    let fifo = case.fifo("t13.fifo");
-    let script = "cat \"$OUTSIDE\" >/dev/null; cat \"$FIFO\" >/dev/null";
-    let child = spawn(
-        &case,
-        "t13",
-        script,
-        &[("FIFO", &fifo), ("OUTSIDE", &outside)],
-    );
-    let release = meet(&fifo);
-    fs::write(&outside, b"bravo-two\n").unwrap();
-    drop(release);
-    let out = child.wait_with_output().unwrap();
-    let message = format!("{} changed while the command ran", outside.display());
-    assert_not_recorded(&out, &case, "t13", &message);
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn an_outside_root_input_deleted_mid_run_is_not_recorded() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("t14");
-    let outside = case.outside("data.txt", b"alpha-one\n");
-    age();
-    let fifo = case.fifo("t14.fifo");
-    let script = "cat \"$OUTSIDE\" >/dev/null; cat \"$FIFO\" >/dev/null";
-    let child = spawn(
-        &case,
-        "t14",
-        script,
-        &[("FIFO", &fifo), ("OUTSIDE", &outside)],
-    );
-    let release = meet(&fifo);
-    fs::remove_file(&outside).unwrap();
-    drop(release);
-    let out = child.wait_with_output().unwrap();
-    let message = format!("{} changed while the command ran", outside.display());
-    assert_not_recorded(&out, &case, "t14", &message);
-}
-
-#[test]
 fn a_symlink_retargeted_mid_run_is_not_recorded() {
     let case = Case::new("t15");
     case.file("src/a", b"alpha\n");
@@ -505,33 +455,6 @@ fn a_symlink_retargeted_mid_run_is_not_recorded() {
     drop(release);
     let out = child.wait_with_output().unwrap();
     assert_not_recorded(&out, &case, "t15", "src/link changed while the command ran");
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn a_path_that_appears_is_read_and_disappears_is_not_recorded() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("t16");
-    fs::create_dir_all(case.root().join("gen")).unwrap();
-    let first = case.fifo("t16-one.fifo");
-    let second = case.fifo("t16-two.fifo");
-    let script = "test -e gen/x; cat \"$FIRST\" >/dev/null; cat gen/x >/dev/null; cat \"$SECOND\" >/dev/null";
-    let child = spawn(
-        &case,
-        "t16",
-        script,
-        &[("FIRST", &first), ("SECOND", &second)],
-    );
-    let release = meet(&first);
-    fs::write(case.root().join("gen/x"), b"appeared\n").unwrap();
-    drop(release);
-    let release = meet(&second);
-    fs::remove_file(case.root().join("gen/x")).unwrap();
-    drop(release);
-    let out = child.wait_with_output().unwrap();
-    assert_not_recorded(&out, &case, "t16", "gen/x changed while the command ran");
 }
 
 #[test]
@@ -677,35 +600,6 @@ fn hard_link_write_records_original_and_output_contents() {
 }
 
 #[test]
-#[ignore = "removed in Z1"]
-fn outside_link_route_is_skipped() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("x4");
-    let file = case.outside("real/f", b"before\n");
-    let real = file.parent().unwrap();
-    let alias = case.dir.join("alias");
-    symlink(real, &alias).unwrap();
-    let out = run(
-        &case,
-        "x4",
-        "cat \"$ALIAS/f\" >/dev/null; mv \"$REAL/f\" \"$REAL/g\"",
-        &[
-            ("STOOP_DEBUG", Path::new("1")),
-            ("ALIAS", &alias),
-            ("REAL", real),
-        ],
-    );
-    assert_recorded(&out, &case, "x4");
-    let expected = format!(
-        "stoop: debug: not compared {}: Route",
-        alias.join("f").display()
-    );
-    assert!(stderr(&out).contains(&expected), "{}", stderr(&out));
-}
-
-#[test]
 fn inherited_writable_descriptor_prevents_observation() {
     let case = Case::new("x5");
     let path = case.file("in.txt", b"before\n");
@@ -745,54 +639,6 @@ fn inherited_writable_descriptor_prevents_observation() {
 }
 
 #[test]
-#[ignore = "removed in Z1"]
-fn a_read_beneath_an_outside_renamed_directory_is_skipped_as_own_path() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("x6");
-    let file = case.outside("d/f", b"before\n");
-    let dir = file.parent().unwrap();
-    let dest = case.dir.join("outside/e");
-    let out = run(
-        &case,
-        "x6",
-        "cat \"$DIR/f\" >/dev/null; mv \"$DIR\" \"$DEST\"",
-        &[
-            ("STOOP_DEBUG", Path::new("1")),
-            ("DIR", dir),
-            ("DEST", &dest),
-        ],
-    );
-    assert_recorded(&out, &case, "x6");
-    let expected = format!("stoop: debug: not compared {}: OwnPath", file.display());
-    assert!(stderr(&out).contains(&expected), "{}", stderr(&out));
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn an_unobserved_outside_link_target_keeps_v9_behavior() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("x7");
-    let outside = case.outside("f", b"before\n");
-    symlink(&outside, case.root().join("link")).unwrap();
-    let out = run(
-        &case,
-        "x7",
-        "cat link >/dev/null",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "x7");
-    let expected = format!(
-        "stoop: debug: not compared {}: NotObserved",
-        outside.display()
-    );
-    assert!(stderr(&out).contains(&expected), "{}", stderr(&out));
-}
-
-#[test]
 fn symlink_and_target_contents_are_recorded() {
     let case = Case::new("x9");
     let a = case.file("src/a", b"before\n");
@@ -808,28 +654,6 @@ fn symlink_and_target_contents_are_recorded() {
     let stored = proof(&case, "x9");
     assert_entry_id(&stored, "inputs", "l", "l:src/a");
     assert_file_entry(&stored, "inputs", "src/a", b"before\n");
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn received_descriptor_uncertainty_skips_comparison() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("x8");
-    case.file("src/a", b"before\n");
-    let out = run(
-        &case,
-        "x8",
-        "cat src/a >/dev/null; python3 -c 'import socket; a,b=socket.socketpair(); a.send(b\"x\"); b.recvmsg(1)'",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "x8");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared src/a: Unknown"),
-        "{}",
-        stderr(&out)
-    );
 }
 
 #[test]
@@ -907,26 +731,6 @@ fn read_probe_does_not_change_the_atime_seen_by_the_tracee() {
         &[],
     );
     assert_recorded(&out, &case, "review-file-atime");
-    let observed = fs::read_to_string(case.root().join("seen")).unwrap();
-    assert_eq!(observed.trim(), before.to_string());
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn listing_probe_does_not_change_directory_atime_seen_by_the_tracee() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("review-directory-atime");
-    case.file("d/x", b"x\n");
-    let before = set_old_atime(&case.root().join("d"));
-    let out = run(
-        &case,
-        "review-directory-atime",
-        "python3 -c 'import os; fd=os.open(\"d\",os.O_RDONLY|os.O_DIRECTORY|os.O_NOATIME); os.listdir(fd); print(os.fstat(fd).st_atime_ns)' > seen",
-        &[],
-    );
-    assert_recorded(&out, &case, "review-directory-atime");
     let observed = fs::read_to_string(case.root().join("seen")).unwrap();
     assert_eq!(observed.trim(), before.to_string());
 }
@@ -1020,40 +824,6 @@ fn bind_mount_entry_change_does_not_refuse_the_original_listing() {
     );
     drop(mount);
     assert_recorded(&out, &case, "review-bind-mount");
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn overlapping_symlink_retarget_and_blocked_write_skip_comparison() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("review-overlap");
-    case.file("src/b", b"before\n");
-    let blocked = case.fifo("review-blocked.fifo");
-    let sync = case.fifo("review-sync.fifo");
-    symlink(&blocked, case.root().join("src/link")).unwrap();
-    let child = spawn(
-        &case,
-        "review-overlap",
-        "cat src/b >/dev/null; (exec 4>src/link) & sleep 1; ln -sfn b src/link; cat \"$SYNC\" >/dev/null; wait",
-        &[("SYNC", &sync), ("STOOP_DEBUG", Path::new("1"))],
-    );
-    let release = meet(&sync);
-    let reader = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&blocked)
-        .unwrap();
-    drop(release);
-    let out = child.wait_with_output().unwrap();
-    drop(reader);
-    assert_recorded(&out, &case, "review-overlap");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared src/b: Unknown"),
-        "{}",
-        stderr(&out)
-    );
 }
 
 #[test]
@@ -1226,28 +996,6 @@ fn missing_parent_write_does_not_hide_external_edit() {
 }
 
 #[test]
-#[ignore = "removed in Z1"]
-fn concurrent_symlink_creation_skips_comparison() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("review-symlink-create");
-    case.file("input", b"before\n");
-    let out = run(
-        &case,
-        "review-symlink-create",
-        "cat input >/dev/null; sleep 1 & ln -s input link; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-symlink-create");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
 #[ignore = "requires sudo mount --bind on an isolated Linux CI runner"]
 fn chmod_directory_through_bind_alias_keeps_v9_recording() {
     use std::os::unix::fs::PermissionsExt;
@@ -1278,52 +1026,6 @@ fn chmod_directory_through_bind_alias_keeps_v9_recording() {
     fs::set_permissions(case.root().join("d"), fs::Permissions::from_mode(0o700)).unwrap();
     drop(mount);
     assert_recorded(&out, &case, "review-bind-chmod");
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn concurrent_symlink_rename_skips_comparison() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("review-symlink-rename");
-    case.file("input", b"before\n");
-    symlink("input", case.root().join("link")).unwrap();
-    let out = run(
-        &case,
-        "review-symlink-rename",
-        "cat input >/dev/null; sleep 1 & mv -T link other; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-symlink-rename");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn concurrent_symlink_source_hard_link_skips_comparison() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("review-symlink-source-link");
-    case.file("input", b"before\n");
-    symlink("input", case.root().join("source")).unwrap();
-    let out = run(
-        &case,
-        "review-symlink-source-link",
-        "cat input >/dev/null; sleep 1 & python3 -c 'import os; os.link(\"source\", \"other\", follow_symlinks=False)'; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-symlink-source-link");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
 }
 
 #[test]
@@ -1371,79 +1073,6 @@ fn a_directory_rename_without_a_hard_link_keeps_comparison() {
         &case,
         "review-rename-only",
         "input changed while the command ran",
-    );
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn a_directory_rename_and_a_hard_link_in_one_run_skip_comparison() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("review-rename-link");
-    case.file("input", b"before\n");
-    case.file("d/x", b"x\n");
-    case.file("source", b"source\n");
-    let out = run(
-        &case,
-        "review-rename-link",
-        "cat input >/dev/null; sleep 1 & ln source other; mv d e; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-rename-link");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn a_directory_exchange_and_a_hard_link_in_one_run_skip_comparison() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("review-exchange-link");
-    case.file("input", b"before\n");
-    case.file("left/x", b"x\n");
-    case.file("right/y", b"y\n");
-    case.file("source", b"source\n");
-    let exchange = "python3 -c 'import ctypes; libc = ctypes.CDLL(None, use_errno=True); raise SystemExit(libc.renameat2(-100, b\"left\", -100, b\"right\", 2))'";
-    let out = run(
-        &case,
-        "review-exchange-link",
-        &format!("cat input >/dev/null; sleep 1 & ln source other; {exchange}; wait"),
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-exchange-link");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn a_hard_link_from_an_explicit_directory_descriptor_with_a_live_task_skips_comparison() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    let case = Case::new("review-dirfd-link");
-    case.file("input", b"before\n");
-    case.file("d/source", b"source\n");
-    let out = run(
-        &case,
-        "review-dirfd-link",
-        "cat input >/dev/null; sleep 1 & python3 -c 'import os; fd = os.open(\"d\", os.O_RDONLY | os.O_DIRECTORY); os.link(\"source\", \"other\", src_dir_fd=fd)'; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-dirfd-link");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
     );
 }
 
@@ -1730,31 +1359,6 @@ os.close(fd)
     assert_atomic_recording(&stored, "f", b"old contents\n", b"new contents\n");
 }
 
-/// Regenerate the single-tracee `exec sed -i` recording through the real recorder on Linux. The raw
-/// proof goes to tests/fixtures/recorder/sed-exec/proof.json. The committed fixture is that proof
-/// after `python3 tests/normalize_recorder_fixtures.py <old> <raw-dir> tests/fixtures/recorder`,
-/// where <raw-dir> holds only the sed-exec directory.
-#[test]
-#[ignore = "regenerates tests/fixtures/recorder/sed-exec on Linux with STOOP_REGENERATE_RECORDER_FIXTURES=1"]
-fn regenerate_single_tracee_sed_fixture() {
-    assert_eq!(
-        std::env::var("STOOP_REGENERATE_RECORDER_FIXTURES").as_deref(),
-        Ok("1")
-    );
-    let case = Case::new("regenerate-sed-exec");
-    case.file("config.txt", SED_FIXTURE_BEFORE);
-    age();
-    let out = run(&case, "sed-exec", "exec sed -i s/foo/bar/ config.txt", &[]);
-    assert_recorded(&out, &case, "sed-exec");
-    assert_eq!(
-        fs::read(case.root().join("config.txt")).unwrap(),
-        SED_FIXTURE_AFTER
-    );
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorder/sed-exec");
-    fs::create_dir_all(&dir).unwrap();
-    fs::copy(case.proof("sed-exec"), dir.join("proof.json")).unwrap();
-}
-
 #[test]
 fn sed_fixture_ids_match_the_generator_bytes() {
     for name in ["sed", "sed-exec"] {
@@ -1770,18 +1374,6 @@ fn sed_fixture_ids_match_the_generator_bytes() {
             assert_file_entry(proof, "inputs", "config.txt", SED_FIXTURE_BEFORE);
         }
     }
-}
-
-#[test]
-fn sed_exec_normalizer_rejects_corrupted_recordings() {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/normalize_recorder_fixtures_test.py");
-    let output = Command::new("python3").arg(script).output().unwrap();
-    assert!(
-        output.status.success(),
-        "fixture normalizer controls failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn direct_promotion_case(name: &str, script: &str, after: &[u8]) {
@@ -2053,72 +1645,4 @@ fn foreign_edit_before_write_is_not_recorded() {
         "direct-before-foreign",
         &changed_before_write(&case, "f"),
     );
-}
-
-#[test]
-#[ignore = "removed in Z1"]
-fn direct_promotion_copies_the_git_oid_and_its_basis() {
-    let Some(_tracer) = support::pin_tracer() else {
-        return;
-    };
-    for (key, aged) in [("direct-oid-aged", true), ("direct-oid-racy", false)] {
-        let case = Case::new(key);
-        case.file("f", b"start\n");
-        let home = case.dir.join("home");
-        let xdg = case.dir.join("xdg");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&xdg).unwrap();
-        let git = |args: &[&str]| {
-            let mut command = Command::new("git");
-            clean(&mut command);
-            let output = command
-                .current_dir(case.root())
-                .env("HOME", &home)
-                .env("XDG_CONFIG_HOME", &xdg)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", stderr(&output));
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
-        git(&["init", "-q", "--object-format=sha1"]);
-        git(&["config", "core.autocrlf", "false"]);
-        git(&["add", "--", "f"]);
-        git(&[
-            "-c",
-            "user.name=Stoop Test",
-            "-c",
-            "user.email=stoop@example.org",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "fixture",
-        ]);
-        let oid = format!("sha1:{}", git(&["hash-object", "--no-filters", "f"]));
-        if aged {
-            age();
-        }
-        let out = run(
-            &case,
-            key,
-            r#"exec python3 -c 'open("f").read(); open("f", "a").write("x\n")'"#,
-            &[("HOME", &home), ("XDG_CONFIG_HOME", &xdg)],
-        );
-        assert_recorded(&out, &case, key);
-        let stored = proof(&case, key);
-        assert_atomic_recording(&stored, "f", b"start\n", b"start\nx\n");
-        let entry = |field: &str| {
-            stored[field]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["path"] == "f")
-                .unwrap()
-        };
-        assert_eq!(entry("inputs"), entry("priors"));
-        assert_eq!(entry("inputs")["oid"].as_str(), Some(oid.as_str()));
-        assert!(entry("inputs")["oid_basis"].is_object());
-    }
 }

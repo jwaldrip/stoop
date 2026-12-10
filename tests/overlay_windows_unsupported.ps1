@@ -20,7 +20,6 @@ function Invoke-Observer([string] $mode, [int] $exitCode) {
     foreach ($arg in $arguments) { $start.ArgumentList.Add($arg) }
     $start.Environment['STOOP_SHIMS'] = 'off'
     $start.Environment['STOOP_REPORT'] = 'off'
-    $start.Environment.Remove('STOOP_OBSERVER') | Out-Null
     $process = [Diagnostics.Process]::Start($start)
     $stdout = $process.StandardOutput.ReadToEndAsync()
     $stderr = $process.StandardError.ReadToEndAsync()
