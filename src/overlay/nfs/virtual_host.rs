@@ -555,4 +555,72 @@ mod review_tests {
         let (count, _) = host.read(node, 0, &mut buffer).unwrap();
         assert_eq!(&buffer[..count], b"real");
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn successful_real_mutations_update_the_shared_clock() {
+        use std::sync::atomic::Ordering;
+
+        let tree = Tree::new();
+        let inner: Arc<dyn Host> =
+            Arc::new(UnixHost::new(std::slice::from_ref(&tree.0), []).unwrap());
+        let late = Arc::new(super::super::LateWrites::default());
+        let host = VirtualHost::counting(inner, Arc::clone(&late));
+        let root = host.root(0);
+        macro_rules! changed {
+            ($call:expr) => {{
+                late.latest.store(0, Ordering::SeqCst);
+                let result = $call.unwrap();
+                assert!(late.latest() > 0, "successful mutation was not timed");
+                result
+            }};
+        }
+        let (file, _) = changed!(host.create(
+            root,
+            OsStr::new("file"),
+            NewKind::File { mode: 0o644 },
+            true
+        ));
+        changed!(host.write(file, 0, b"content"));
+        changed!(host.setattr(
+            file,
+            &SetAttr {
+                mode: Some(0o600),
+                ..SetAttr::default()
+            }
+        ));
+        changed!(host.link(file, root, OsStr::new("link")));
+        changed!(host.rename(root, OsStr::new("link"), root, OsStr::new("moved")));
+        let (dir, _) =
+            changed!(host.create(root, OsStr::new("dir"), NewKind::Dir { mode: 0o755 }, true));
+        changed!(host.create(
+            dir,
+            OsStr::new("symlink"),
+            NewKind::Symlink {
+                target: OsString::from("../file")
+            },
+            true
+        ));
+        changed!(host.remove(dir, OsStr::new("symlink"), false));
+        changed!(host.remove(root, OsStr::new("dir"), true));
+        changed!(host.remove(root, OsStr::new("moved"), false));
+
+        late.latest.store(0, Ordering::SeqCst);
+        host.setattr(file, &SetAttr::default()).unwrap();
+        let mut bytes = [0; 8];
+        host.read(file, 0, &mut bytes).unwrap();
+        let (sidecar, _) = host
+            .create(
+                root,
+                OsStr::new("._file"),
+                NewKind::File { mode: 0o600 },
+                true,
+            )
+            .unwrap();
+        host.write(sidecar, 0, b"virtual").unwrap();
+        assert_eq!(
+            late.latest(),
+            0,
+            "reads, empty setattr and virtual writes are not checkout changes"
+        );
+    }
 }
