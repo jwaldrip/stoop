@@ -30,7 +30,7 @@ Unit tests drive the lookup against real stored proofs and logs. `tests/log_repl
 
 ## Migration
 
-Proofs from before this feature, from terminal runs, and from opted-out runs have no log. A capturing run cannot skip on them, so the first CI run after upgrading reruns each step. A log refused by the guard or capture limits causes each later run requiring it to execute again. Older readers may still skip old-format proofs without replaying a log; proof version remains unchanged.
+Proofs from before this feature, from terminal runs, and from opted-out runs have no log. A capturing run cannot skip on them, so the first CI run after upgrading reruns each step. A log refused by the guard or capture limits causes each later run requiring it to execute again. Older readers may still skip old-format proofs without replaying a log; proof version remains unchanged. A copied or moved checkout cannot replay a log either: its outputs store is bound to the proof store it was made for, so it runs each time while logs are on. `--no-outputs` keeps the portable skip.
 
 ## Risks
 
