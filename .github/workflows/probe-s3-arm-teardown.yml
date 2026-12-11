@@ -9,14 +9,13 @@ permissions:
   contents: read
 
 jobs:
-  jest-teardown:
-    name: Passive historical teardown diagnostics (ARM)
+  full-order-teardown:
+    name: Full-order historical teardown diagnostics (ARM)
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -24,51 +23,58 @@ jobs:
       - name: Record source identity
         run: |
           set -eu
-          echo 'Probe only; no release or historical comparison'
+          echo 'Full-order diagnostic only; this is not the strict comparison'
           git show -s --format='CHECKED_OUT_SHA=%H%nCHECKED_OUT_PARENTS=%P%nSUBJECT=%s' HEAD
           git merge-base --is-ancestor 2c5e80ddacdc729282811a4d0f71acae32138302 HEAD
           echo 'Files different from candidate:'
           git diff --name-status 2c5e80ddacdc729282811a4d0f71acae32138302 HEAD
-      - name: Install benchmark prerequisites
+      - name: Install measurement prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools nfs-common
           rustup target add aarch64-unknown-linux-musl
-      - name: Build original and passive-diagnostic historical binaries
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build passive-diagnostic reference at 45032cc8
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/s3-arm-diag-target
+          CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-before-target
         run: |
           set -eu
           base=45032cc8e3df186da6885d1b30566d9c02921448
           git fetch --no-tags --depth=1 origin "$base"
           test "$(git rev-parse FETCH_HEAD)" = "$base"
           echo "HISTORICAL_SOURCE_SHA=$base"
-          mkdir "$RUNNER_TEMP/s3-arm-reference-src"
-          git archive "$base" | tar -x -C "$RUNNER_TEMP/s3-arm-reference-src"
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/s3-arm-reference-src/Cargo.toml" --target aarch64-unknown-linux-musl --bin stoop
-          cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/stoop" "$RUNNER_TEMP/s3-arm-reference-original"
-          python3 scripts/probe-s3-arm-teardown.py patch "$RUNNER_TEMP/s3-arm-reference-src/src/overlay/launch_linux.rs"
-          cargo build --locked --release --manifest-path "$RUNNER_TEMP/s3-arm-reference-src/Cargo.toml" --target aarch64-unknown-linux-musl --bin stoop
-          cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/stoop" "$RUNNER_TEMP/s3-arm-reference-diagnostic"
-      - name: Build standard candidate control
+          mkdir "$RUNNER_TEMP/stoop-before-src"
+          git archive "$base" | tar -x -C "$RUNNER_TEMP/stoop-before-src"
+          python3 scripts/probe-s3-arm-teardown.py patch "$RUNNER_TEMP/stoop-before-src/src/overlay/launch_linux.rs"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/stoop-before-src/Cargo.toml" \
+            --target aarch64-unknown-linux-musl --bin stoop
+      - name: Build standard release
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/s3-arm-diag-target
+          CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-release
+        run: cargo build --locked --release --target aarch64-unknown-linux-musl --bin stoop
+      - name: Build optimized cache baseline
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-instrumented
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
+        run: cargo build --locked --release --target aarch64-unknown-linux-musl --bin stoop --features fault-injection
+      - name: Record binary identities
         run: |
-          set -eu
-          cargo build --locked --release --target aarch64-unknown-linux-musl --bin stoop
-          cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release/stoop" "$RUNNER_TEMP/s3-arm-candidate-standard"
-          shasum -a 256 "$RUNNER_TEMP/s3-arm-reference-original" "$RUNNER_TEMP/s3-arm-reference-diagnostic" "$RUNNER_TEMP/s3-arm-candidate-standard"
-      - name: Run bounded Jest diagnostic and controls
+          sha256sum "$RUNNER_TEMP/stoop-before-target/aarch64-unknown-linux-musl/release/stoop" \
+            "$RUNNER_TEMP/stoop-release/aarch64-unknown-linux-musl/release/stoop" \
+            "$RUNNER_TEMP/stoop-instrumented/aarch64-unknown-linux-musl/release/stoop"
+      - name: Record access outcomes
+        run: python3 scripts/overlay-fuse-access.py "$RUNNER_TEMP/stoop-release/aarch64-unknown-linux-musl/release/stoop"
+      - name: Record workload timings
         run: |
-          python3 scripts/probe-s3-arm-teardown.py run \
-            "$RUNNER_TEMP/s3-arm-candidate-standard" \
-            "$RUNNER_TEMP/s3-arm-reference-diagnostic" \
-            "$RUNNER_TEMP/s3-arm-reference-original" \
-            "$RUNNER_TEMP/s3-arm-diag-results"
+          echo 'The before binary has passive failure-only logging; these results are diagnostic, not an official strict comparison.'
+          python3 scripts/overlay-fuse-measure.py "$RUNNER_TEMP/stoop-release/aarch64-unknown-linux-musl/release/stoop" \
+            --before-stoop "$RUNNER_TEMP/stoop-before-target/aarch64-unknown-linux-musl/release/stoop" \
+            --instrumented-stoop "$RUNNER_TEMP/stoop-instrumented/aarch64-unknown-linux-musl/release/stoop" \
+            --output-dir "$RUNNER_TEMP/stoop-overlay-measure"
       - name: Upload diagnostic output
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: s3-arm-teardown-diagnostic
-          path: ${{ runner.temp }}/s3-arm-diag-results/
+          name: s3-arm-full-order-teardown-diagnostic
+          path: ${{ runner.temp }}/stoop-overlay-measure/
           if-no-files-found: warn
