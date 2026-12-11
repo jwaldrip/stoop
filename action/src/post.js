@@ -128,7 +128,7 @@ async function publishOutputs(state, env, cacheApi) {
   await publishBundles({
     cacheApi, base: state.base,
     list: () => run(state.file, ['outputs', 'list', ...stores], env, {quiet: true}),
-    bundleArgs: (manifest, directory) => ['outputs', 'bundle', manifest, '--into', directory, ...stores],
+    bundleArgs: (content, directory) => ['outputs', 'bundle', content, '--into', directory, ...stores],
     run: (args, timeout) => run(state.file, args, env, {timeout}),
   });
 }

@@ -16,6 +16,11 @@ pub struct Restore {
     pub bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac: Option<String>,
+    /// What the outputs are, apart from the proof that recorded them (`o-` and a digest of every
+    /// path, kind and content in them). It names the cache entry that holds them; the manifest
+    /// digest above still decides whether they are this proof's outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
 }
 
 #[cfg(unix)]
@@ -412,11 +417,11 @@ pub(crate) fn transfer_shared(
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum BundleError {
-    /// Nothing is stored under the manifest: never uploaded, evicted or expired.
+    /// Nothing is stored under the outputs' content digest: never uploaded, evicted or expired.
     Miss,
     /// The relay or the local store failed, so what the storage holds is unknown.
     Unavailable(String),
-    /// The relay returned something that does not match the manifest.
+    /// The relay returned something that does not match the outputs the proof recorded.
     Refused(String),
     Expired,
 }
@@ -445,9 +450,10 @@ impl From<RestoreError> for BundleError {
     }
 }
 
-/// Fetch the bundle of the proof's manifest from an outputs relay into the local outputs store.
-/// Ok means the manifest and every object it names are in the store, each verified against its
-/// digest. It is not a decision to skip: a restore still compares and installs from the store.
+/// Fetch the bundle of the proof's outputs from an outputs relay into the local outputs store.
+/// Ok means the proof's manifest, rebuilt from the bundle, and every object it names are in the
+/// store, each verified against its digest. It is not a decision to skip: a restore still
+/// compares and installs from the store.
 #[cfg(unix)]
 pub(crate) fn fetch_bundle(
     request: RestoreRequest<'_>,
@@ -506,11 +512,12 @@ pub fn prune(
     }
 }
 
-/// One manifest and the objects it names: what a bundle of the proof's outputs holds. `bytes`
-/// counts the objects, not the manifest.
+/// A set of outputs and the objects it names: what a bundle holds. `content` is the digest that
+/// names the set by what is in it, so recordings of the same bytes share it. `bytes` counts the
+/// objects, not the manifest.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Bundle {
-    pub manifest: String,
+    pub content: String,
     pub objects: u64,
     pub bytes: u64,
 }
@@ -531,21 +538,21 @@ pub fn list_bundles(
     }
 }
 
-/// Writes the bundle of one manifest into `into`, an empty private directory, in the layout the
-/// outputs store itself uses. Every member is verified against its digest on the way.
+/// Writes the bundle with this content digest into `into`, an empty private directory, in the
+/// layout the outputs store itself uses. Every member is verified against its digest on the way.
 pub fn export_bundle(
     root: &Path,
     proof_store: &Path,
     outputs: &Path,
     explicit: bool,
-    manifest: &str,
+    content: &str,
     into: &Path,
 ) -> Result<Bundle, String> {
     #[cfg(unix)]
-    return unix::export_bundle(root, proof_store, outputs, explicit, manifest, into);
+    return unix::export_bundle(root, proof_store, outputs, explicit, content, into);
     #[cfg(not(unix))]
     {
-        let _ = (root, proof_store, outputs, explicit, manifest, into);
+        let _ = (root, proof_store, outputs, explicit, content, into);
         Err("outputs bundles are unavailable on this platform".into())
     }
 }
@@ -2042,6 +2049,7 @@ mod unix {
             .flat_map(|r| &r.entries)
             .filter_map(|e| e.size)
             .sum();
+        let content = content_key(&roots)?;
         let mut file = temp(&store.tmp).map_err(store_error)?;
         let manifest = Manifest {
             format: "stoop.outputs/1",
@@ -2064,6 +2072,7 @@ mod unix {
                 entries,
                 bytes,
                 mac: None,
+                content: Some(content),
             },
             _lock: store.lock,
         })
@@ -2650,6 +2659,10 @@ mod unix {
             || restore.entries > MAX_ENTRIES
             || restore.bytes > MAX_BYTES
             || !restore.manifest.strip_prefix("m-").is_some_and(hash_text)
+            || restore
+                .content
+                .as_deref()
+                .is_some_and(|content| !content.strip_prefix("o-").is_some_and(hash_text))
         {
             return Err(damaged());
         }
@@ -2955,11 +2968,11 @@ mod unix {
         Ok(())
     }
 
-    /// The objects a stored manifest names, each once. The manifest's own bytes must hash to its
-    /// name and be in the format this version writes; anything else is a damaged manifest.
-    fn manifest_objects(store: &Store, hash: &str) -> Result<BTreeSet<String>, String> {
+    /// Reads one manifest file under the parse budget and returns it with the digest of its bytes.
+    /// The format must be the one this version writes. Whether the digest is the right one is for
+    /// the caller to say.
+    fn parse_manifest_file(file: File) -> Result<(LoadedManifest, String), String> {
         use serde::de::DeserializeSeed;
-        let file = store_member(&store.manifests, hash, true).map_err(store_error)?;
         if file.metadata().map_err(store_error)?.len() > MAX_MANIFEST as u64 {
             return Err(store_error("manifest exceeds the size limit"));
         }
@@ -2980,12 +2993,16 @@ mod unix {
             decoder.end().map_err(store_error)?;
             manifest
         };
-        if reader.hash.finalize().to_hex().as_str() != hash || manifest.format != "stoop.outputs/1"
-        {
+        if manifest.format != "stoop.outputs/1" {
             return Err(store_error("damaged outputs manifest"));
         }
+        Ok((manifest, reader.hash.finalize().to_hex().to_string()))
+    }
+
+    /// The objects a set of outputs names, each once. An entry this version does not write is damage.
+    fn named_objects(roots: &[Root]) -> Result<BTreeSet<String>, String> {
         let mut objects = BTreeSet::new();
-        for entry in manifest.roots.into_iter().flat_map(|root| root.entries) {
+        for entry in roots.iter().flat_map(|root| &root.entries) {
             if let Some(hash) = entry
                 .id
                 .strip_prefix("f:")
@@ -3002,6 +3019,28 @@ mod unix {
         Ok(objects)
     }
 
+    /// Names a set of outputs by what is in it, not by the proof that recorded it: the same paths
+    /// holding the same bytes make the same name, whoever recorded them and whenever. A cache
+    /// entry holding these outputs is named by it, so a rebuild that changes no output costs no
+    /// new entry.
+    fn content_key(roots: &[Root]) -> Result<String, String> {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"stoop.outputs.content/1\0");
+        serde_json::to_writer(&mut hasher, roots).map_err(store_error)?;
+        Ok(format!("o-{}", hasher.finalize().to_hex()))
+    }
+
+    /// The objects a stored manifest names, each once. The manifest's own bytes must hash to its
+    /// name and be in the format this version writes; anything else is a damaged manifest.
+    fn manifest_objects(store: &Store, hash: &str) -> Result<BTreeSet<String>, String> {
+        let file = store_member(&store.manifests, hash, true).map_err(store_error)?;
+        let (manifest, digest) = parse_manifest_file(file)?;
+        if digest != hash {
+            return Err(store_error("damaged outputs manifest"));
+        }
+        named_objects(&manifest.roots)
+    }
+
     /// Parse every manifest that will remain, including unmarked manifests protected by grace.
     fn referenced_objects<'a>(
         store: &Store,
@@ -3015,9 +3054,24 @@ mod unix {
         Ok(())
     }
 
-    /// The manifests a stored proof names whose every object the store still holds: what a
-    /// bundle can be made of. A manifest that is damaged or incomplete is left out, because a
-    /// bundle of it could never restore.
+    /// A stored manifest's content key and the objects it names. The manifest's own bytes must
+    /// hash to its name: a damaged manifest is an error.
+    fn stored_content(store: &Store, hash: &str) -> Result<(String, BTreeSet<String>), String> {
+        let file = store_member(&store.manifests, hash, true).map_err(store_error)?;
+        let (manifest, digest) = parse_manifest_file(file)?;
+        if digest != hash {
+            return Err(store_error("damaged outputs manifest"));
+        }
+        Ok((
+            content_key(&manifest.roots)?,
+            named_objects(&manifest.roots)?,
+        ))
+    }
+
+    /// The sets of outputs a stored proof names whose manifest and every object the store still
+    /// holds: what a bundle can be made of. A manifest that is damaged or incomplete is left out,
+    /// because a bundle of it could never restore. Manifests that record the same outputs, the
+    /// same paths holding the same bytes as a rebuild makes, are one bundle.
     pub(super) fn list_bundles(
         root: &Path,
         proof_store: &Path,
@@ -3034,14 +3088,17 @@ mod unix {
         let objects = members(&store.objects, false)?;
         let mut marked = BTreeSet::new();
         proof_marks(proof_store, MAX_PROOF_FILE, &manifests, &mut marked)?;
-        let mut bundles = Vec::new();
+        let mut bundles: BTreeMap<String, Bundle> = BTreeMap::new();
         for manifest in &manifests {
             if !marked.contains(manifest.hash.as_str()) {
                 continue;
             }
-            let Ok(named) = manifest_objects(&store, &manifest.hash) else {
+            let Ok((content, named)) = stored_content(&store, &manifest.hash) else {
                 continue;
             };
+            if bundles.contains_key(&content) {
+                continue;
+            }
             let mut bytes = 0u64;
             let mut complete = true;
             for object in &named {
@@ -3054,14 +3111,18 @@ mod unix {
                 }
             }
             if complete {
-                bundles.push(Bundle {
-                    manifest: manifest.hash.clone(),
-                    objects: named.len() as u64,
-                    bytes,
-                });
+                let digest = content.strip_prefix("o-").unwrap_or(&content).to_owned();
+                bundles.insert(
+                    content,
+                    Bundle {
+                        content: digest,
+                        objects: named.len() as u64,
+                        bytes,
+                    },
+                );
             }
         }
-        Ok(bundles)
+        Ok(bundles.into_values().collect())
     }
 
     /// Copies one store member into `into`, in the store's own layout, hashing as it goes.
@@ -3122,25 +3183,39 @@ mod unix {
         Ok(total)
     }
 
-    /// Copies a manifest and every object it names into `into`, which must be an empty private
-    /// directory the caller owns. Each member is hashed on the way, so a damaged store file is
-    /// refused here and never published under a name it does not have. On an error `into` may hold
-    /// part of the bundle; the caller removes it.
+    /// Copies the outputs with this content digest into `into`, which must be an empty private
+    /// directory the caller owns: one manifest that records them and every object it names, in
+    /// the outputs store's own layout. Each member is hashed on the way, so a damaged store file
+    /// is refused here and never published under a name it does not have. Whoever fetches the
+    /// bundle rebuilds the manifest for their own proof, so which recording's manifest travels
+    /// does not matter. On an error `into` may hold part of the bundle; the caller removes it.
     pub(super) fn export_bundle(
         root: &Path,
         proof_store: &Path,
         outputs: &Path,
         explicit: bool,
-        manifest: &str,
+        content: &str,
         into: &Path,
     ) -> Result<Bundle, String> {
-        if !hash_text(manifest) {
-            return Err("not a manifest digest".into());
+        if !hash_text(content) {
+            return Err("not a content digest".into());
         }
         let Some(store) = existing_store(root, proof_store, outputs, explicit)? else {
             return Err("there is no outputs store".into());
         };
-        let named = manifest_objects(&store, manifest)?;
+        let wanted = format!("o-{content}");
+        let mut found = None;
+        for manifest in members(&store.manifests, true)? {
+            if let Ok((key, named)) = stored_content(&store, &manifest.hash) {
+                if key == wanted {
+                    found = Some((manifest.hash, named));
+                    break;
+                }
+            }
+        }
+        let Some((manifest, named)) = found else {
+            return Err("the outputs store holds no outputs with that content digest".into());
+        };
         let destination = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -3169,9 +3244,9 @@ mod unix {
                 .filter(|total| *total <= MAX_BYTES)
                 .ok_or("the bundle exceeds the 4 GiB limit")?;
         }
-        copy_out(&store, into, manifest, true, MAX_MANIFEST as u64)?;
+        copy_out(&store, into, &manifest, true, MAX_MANIFEST as u64)?;
         Ok(Bundle {
-            manifest: manifest.to_owned(),
+            content: content.to_owned(),
             objects: named.len() as u64,
             bytes,
         })
@@ -3573,8 +3648,58 @@ mod unix {
         result.map_err(SharedTransferError::Failed)
     }
 
-    /// A relay's bundle is untrusted input: nothing is installed unless its bytes hash to the name
-    /// the manifest gives them, and a restore then verifies every object again.
+    /// The one manifest a bundle holds, whichever recording made it. Anything but exactly one
+    /// regular manifest file is a bundle stoop does not take.
+    fn read_bundle_manifest(dir: &Path) -> Result<LoadedManifest, BundleError> {
+        let unreadable =
+            |error: io::Error| BundleError::Unavailable(format!("cannot read the bundle: {error}"));
+        let refused = |what: &str| BundleError::Refused(what.to_owned());
+        let shards = match fs::read_dir(dir.join("manifests")) {
+            Ok(shards) => shards,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(refused("the bundle has no manifest"));
+            }
+            Err(error) => return Err(unreadable(error)),
+        };
+        let mut found: Option<PathBuf> = None;
+        for shard in shards {
+            let shard = shard.map_err(unreadable)?.path();
+            if !fs::symlink_metadata(&shard).map_err(unreadable)?.is_dir() {
+                return Err(refused("the bundle's manifests are not in directories"));
+            }
+            for file in fs::read_dir(&shard).map_err(unreadable)? {
+                if found.replace(file.map_err(unreadable)?.path()).is_some() {
+                    return Err(refused("the bundle holds more than one manifest"));
+                }
+            }
+        }
+        let Some(path) = found else {
+            return Err(refused("the bundle has no manifest"));
+        };
+        let metadata = fs::symlink_metadata(&path).map_err(unreadable)?;
+        if !metadata.is_file() || metadata.len() > MAX_MANIFEST as u64 {
+            return Err(refused(
+                "the bundle's manifest is not a regular file within its size limit",
+            ));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(unreadable)?;
+        parse_manifest_file(file)
+            .map(|(manifest, _)| manifest)
+            .map_err(|error| {
+                BundleError::Refused(format!("the bundle's manifest is damaged: {error}"))
+            })
+    }
+
+    /// A relay's bundle is untrusted input. It is asked for by what the outputs are, not by the
+    /// manifest of one recording, so the manifest it holds belongs to someone else's proof. This
+    /// proof's manifest is rebuilt from the bundle's outputs under this proof's own key and core,
+    /// and is installed only if it hashes to the digest the proof recorded. Each object is
+    /// installed only if its bytes hash to the name the manifest gives it, and a restore then
+    /// verifies every object again.
     pub(super) fn fetch_bundle(
         request: RestoreRequest<'_>,
         relay: &crate::outputs_relay::Client,
@@ -3595,6 +3720,11 @@ mod unix {
             .manifest
             .strip_prefix("m-")
             .expect("validated manifest");
+        // A proof recorded before bundles were named by their content has none to ask for.
+        let Some(content) = restore.content.as_deref() else {
+            return Err(BundleError::Miss);
+        };
+        let wanted = content.strip_prefix("o-").expect("validated content");
         let open = || {
             Store::open_mode(root, proof_store, outputs, explicit, true, None, deadline).map_err(
                 |error| {
@@ -3611,7 +3741,7 @@ mod unix {
         let staging = BundleStaging::new(&relay.incoming())
             .map_err(|error| BundleError::Unavailable(format!("cannot stage a bundle: {error}")))?;
         relay
-            .fetch(hash, &staging.path, deadline)
+            .fetch(wanted, &staging.path, deadline)
             .map_err(|error| match error {
                 FetchError::Miss => BundleError::Miss,
                 FetchError::Unavailable(message) => BundleError::Unavailable(message),
@@ -3619,15 +3749,35 @@ mod unix {
                 FetchError::Expired => BundleError::Expired,
             })?;
         check_deadline(deadline)?;
+        let theirs = read_bundle_manifest(&staging.path)?;
+        if content_key(&theirs.roots).map_err(BundleError::Refused)? != content {
+            return Err(BundleError::Refused(
+                "the bundle holds other outputs than the proof names".into(),
+            ));
+        }
         let store = open()?;
-        copy_member(
-            &store,
-            &staging.path,
-            hash,
-            true,
-            MAX_MANIFEST as u64,
-            deadline,
-        )?;
+        let mut file =
+            temp(&store.tmp).map_err(|error| BundleError::Unavailable(store_error(error)))?;
+        let rebuilt = write_manifest(
+            &mut file.file,
+            &Manifest {
+                format: "stoop.outputs/1",
+                key,
+                core: proof.core(),
+                roots: theirs.roots,
+            },
+            restore.roots.first().map_or("<output>", String::as_str),
+            MAX_MANIFEST,
+        )
+        .map_err(BundleError::Refused)?;
+        if rebuilt != hash {
+            return Err(BundleError::Refused(
+                "the bundle's outputs are not the ones this proof recorded".into(),
+            ));
+        }
+        store
+            .install(file, &rebuilt, true)
+            .map_err(BundleError::Unavailable)?;
         let manifest = load_manifest(&store, proof, key, &ParseBudget::default(), deadline)?;
         let mut seen = BTreeSet::new();
         for entry in manifest.roots.iter().flat_map(|root| &root.entries) {
@@ -4333,6 +4483,11 @@ mod unix {
             }
         }
         fn captured_roots(fixture: &Fixture, roots: &[(&str, &[u8])]) -> Proof {
+            captured_as(fixture, Fixture::proof(), roots)
+        }
+
+        /// Records `roots` for a proof that is already what it is, apart from its restore.
+        fn captured_as(fixture: &Fixture, mut proof: Proof, roots: &[(&str, &[u8])]) -> Proof {
             let names: Vec<String> = roots.iter().map(|(name, _)| (*name).to_owned()).collect();
             let prepared = prepare(&fixture.0, &names).unwrap();
             let mut trace = Trace::default();
@@ -4344,7 +4499,6 @@ mod unix {
             }
             let store = fixture.0.join(".stoop");
             let outputs = store.join("outputs");
-            let mut proof = Fixture::proof();
             let captured = capture_impl(Capture {
                 root: &fixture.0,
                 proof_store: &store,
@@ -4786,6 +4940,8 @@ mod unix {
                     return;
                 };
                 assert_eq!(request["op"], "fetch");
+                assert!(request["content"].as_str().is_some_and(hash_text));
+                assert!(request.get("manifest").is_none());
                 let into = PathBuf::from(request["into"].as_str().unwrap());
                 if let Some(body) = handler(&into) {
                     stream
@@ -4870,20 +5026,24 @@ mod unix {
             )
         }
 
-        fn exported(fixture: &Fixture, manifest: &str, into: &Path) -> Result<Bundle, String> {
+        fn exported(fixture: &Fixture, content: &str, into: &Path) -> Result<Bundle, String> {
             let proof_store = fixture.0.join(".stoop");
             export_bundle(
                 &fixture.0,
                 &proof_store,
                 &proof_store.join("outputs"),
                 false,
-                manifest,
+                content,
                 into,
             )
         }
 
-        fn manifest_digest(restore: &Restore) -> &str {
-            restore.manifest.strip_prefix("m-").unwrap()
+        fn content_digest(restore: &Restore) -> &str {
+            restore
+                .content
+                .as_deref()
+                .and_then(|content| content.strip_prefix("o-"))
+                .unwrap()
         }
 
         #[test]
@@ -4900,7 +5060,7 @@ mod unix {
             assert_eq!(
                 listed(&fixture).unwrap(),
                 vec![Bundle {
-                    manifest: manifest_digest(&named).to_owned(),
+                    content: content_digest(&named).to_owned(),
                     objects: 1,
                     bytes: 5,
                 }]
@@ -4917,7 +5077,7 @@ mod unix {
             let proof = captured_roots(&producer, &[("out", b"payload")]);
             let restore = proof.restore.clone().unwrap();
             let into = private_directory(&producer, "bundle");
-            let made = exported(&producer, manifest_digest(&restore), &into).unwrap();
+            let made = exported(&producer, content_digest(&restore), &into).unwrap();
             assert_eq!((made.objects, made.bytes), (1, 7));
             // The layout is the store's own and holds nothing else.
             let mut members = Vec::new();
@@ -4953,7 +5113,7 @@ mod unix {
             let fixture = Fixture::new();
             let proof = captured_roots(&fixture, &[("out", b"payload")]);
             let restore = proof.restore.clone().unwrap();
-            let digest = manifest_digest(&restore).to_owned();
+            let digest = content_digest(&restore).to_owned();
             let stored = object(&fixture, b"payload");
 
             // A damaged store file is never published under the name it does not have.
@@ -4990,10 +5150,154 @@ mod unix {
 
             let error =
                 exported(&fixture, "not-a-digest", &private_directory(&fixture, "a")).unwrap_err();
-            assert!(error.contains("not a manifest digest"), "{error}");
+            assert!(error.contains("not a content digest"), "{error}");
             assert!(
                 exported(&fixture, &"0".repeat(64), &private_directory(&fixture, "b")).is_err()
             );
+        }
+
+        #[test]
+        fn recordings_of_identical_bytes_share_one_content_key_and_one_listed_bundle() {
+            let fixture = Fixture::new();
+            let one = capture_for_prune(&fixture, "one", b"same", true);
+            let two = capture_for_prune(&fixture, "two", b"same", true);
+            let three = capture_for_prune(&fixture, "three", b"same", true);
+            // Control: the recordings are three different manifests, one per proof key.
+            assert_ne!(one.manifest, two.manifest);
+            assert_ne!(two.manifest, three.manifest);
+            assert!(one
+                .content
+                .as_deref()
+                .is_some_and(|content| content.starts_with("o-")));
+            assert_eq!(one.content, two.content);
+            assert_eq!(two.content, three.content);
+            let listed_once = listed(&fixture).unwrap();
+            assert_eq!(listed_once.len(), 1, "{listed_once:?}");
+            assert_eq!(listed_once[0].content, content_digest(&one));
+            // A changed byte is a different set of outputs.
+            let changed = capture_for_prune(&fixture, "four", b"sAme", true);
+            assert_ne!(changed.content, one.content);
+            assert_eq!(listed(&fixture).unwrap().len(), 2);
+        }
+
+        #[test]
+        fn a_fresh_proof_restores_from_a_bundle_exported_from_another_recording() {
+            let producer = Fixture::new();
+            let recorder = Fixture::new();
+            let consumer = Fixture::new();
+            let first = captured_roots(&producer, &[("out", b"payload")]);
+            // The same outputs under a proof that differs, as another run of the same job does.
+            let mut variant = Fixture::proof();
+            variant.env.insert("VARIANT".into(), "2".into());
+            let second = captured_as(&recorder, variant, &[("out", b"payload")]);
+            let (one, two) = (
+                first.restore.clone().unwrap(),
+                second.restore.clone().unwrap(),
+            );
+            assert_ne!(first.core(), second.core());
+            assert_ne!(
+                one.manifest, two.manifest,
+                "the recordings are not the same manifest"
+            );
+            assert_eq!(one.content, two.content);
+            let into = private_directory(&producer, "bundle");
+            exported(&producer, content_digest(&one), &into).unwrap();
+            let copy = into.clone();
+            let (client, server) = one_shot_relay(&consumer, move |target| {
+                fs::create_dir(target).unwrap();
+                copy_tree(&copy.join("objects"), &target.join("objects"));
+                copy_tree(&copy.join("manifests"), &target.join("manifests"));
+                Some(r#"{"status":"hit"}"#.into())
+            });
+            fetch(&consumer, &second, &client, None).unwrap();
+            server.join().unwrap();
+            plan_until(&consumer, &second, None)
+                .unwrap()
+                .restore(None)
+                .unwrap();
+            assert_eq!(fs::read(consumer.0.join("out/file")).unwrap(), b"payload");
+            // The manifest that was installed is the consumer's own recording, not the producer's.
+            assert!(manifest_path(&consumer, &two).is_file());
+            assert!(!manifest_path(&consumer, &one).exists());
+        }
+
+        #[test]
+        fn a_bundle_of_other_outputs_or_of_two_manifests_is_refused() {
+            let other = Fixture::new();
+            let other_proof = captured_roots(&other, &[("out", b"different")]);
+            let other_manifest = manifest_path(&other, other_proof.restore.as_ref().unwrap());
+            let name = other_manifest.file_name().unwrap().to_owned();
+            let shard = other_manifest
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_owned();
+            let bytes = fs::read(&other_manifest).unwrap();
+            let (consumer, _, _) = refused_bundle(
+                move |into| {
+                    fs::remove_dir_all(into.join("manifests")).unwrap();
+                    let dir = into.join("manifests").join(&shard);
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join(&name), &bytes).unwrap();
+                },
+                "other outputs than the proof names",
+            );
+            assert!(!object(&consumer, b"payload").exists());
+            refused_bundle(
+                |into| {
+                    let dir = into.join("manifests").join("ab");
+                    fs::create_dir_all(&dir).unwrap();
+                    fs::write(dir.join("extra.json"), b"{}").unwrap();
+                },
+                "more than one manifest",
+            );
+        }
+
+        #[test]
+        fn a_bundle_is_refused_unless_it_rebuilds_the_manifest_the_proof_recorded() {
+            let producer = Fixture::new();
+            let consumer = Fixture::new();
+            let mut proof = captured_roots(&producer, &[("out", b"payload")]);
+            proof.restore.as_mut().unwrap().manifest = format!("m-{}", "0".repeat(64));
+            let source = producer.0.join(".stoop/outputs/v1");
+            let (client, server) = one_shot_relay(&consumer, move |into| {
+                fs::create_dir(into).unwrap();
+                copy_tree(&source.join("objects"), &into.join("objects"));
+                copy_tree(&source.join("manifests"), &into.join("manifests"));
+                Some(r#"{"status":"hit"}"#.into())
+            });
+            let error = fetch(&consumer, &proof, &client, None).unwrap_err();
+            server.join().unwrap();
+            assert!(
+                matches!(&error, BundleError::Refused(message) if message.contains("not the ones this proof recorded")),
+                "{error:?}"
+            );
+            assert!(!object(&consumer, b"payload").exists());
+            assert_eq!(
+                fs::read_dir(consumer.0.join("incoming")).unwrap().count(),
+                0
+            );
+        }
+
+        #[test]
+        fn a_proof_without_a_content_digest_is_a_miss_the_relay_is_never_asked() {
+            let producer = Fixture::new();
+            let consumer = Fixture::new();
+            let mut proof = captured_roots(&producer, &[("out", b"payload")]);
+            proof.restore.as_mut().unwrap().content = None;
+            // No relay listens here: a fetch that reached for one would be Unavailable, not a miss.
+            let client = crate::outputs_relay::Client::for_test(consumer.0.join("absent.sock"));
+            assert_eq!(
+                fetch(&consumer, &proof, &client, None),
+                Err(BundleError::Miss)
+            );
+            // A content digest that is not one is a damaged proof, not a question for the relay.
+            proof.restore.as_mut().unwrap().content = Some("o-junk".into());
+            assert!(matches!(
+                fetch(&consumer, &proof, &client, None),
+                Err(BundleError::Refused(_))
+            ));
         }
 
         #[test]
@@ -6672,6 +6976,7 @@ mod unix {
                     entries: entries.len() as u64,
                     bytes: 0,
                     mac: None,
+                    content: None,
                 };
                 let manifest = LoadedManifest {
                     format: "stoop.outputs/1".into(),
@@ -7147,6 +7452,7 @@ mod unix {
                 entries: count,
                 bytes: 0,
                 mac: None,
+                content: None,
             };
             (manifest, restore, proof)
         }

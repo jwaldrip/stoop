@@ -1,7 +1,7 @@
 //! The client of a per-job outputs relay.
 //!
 //! A relay is a local process that holds a job's storage credentials (the GitHub Action starts one
-//! that talks to the Actions cache). stoop never sees those credentials. It names the manifest it
+//! that talks to the Actions cache). stoop never sees those credentials. It names the outputs it
 //! needs and a fresh directory it chose, and the relay either fills that directory with the bundle
 //! or says why it could not. Frames are the same as the pass relay's: a four-byte big-endian length
 //! followed by UTF-8 JSON, one request and one response per connection.
@@ -25,7 +25,7 @@ pub(crate) struct Client {
 #[derive(Serialize)]
 struct FetchRequest<'a> {
     op: &'static str,
-    manifest: &'a str,
+    content: &'a str,
     into: &'a str,
 }
 
@@ -72,11 +72,11 @@ impl Client {
         )
     }
 
-    /// Asks the relay to put the bundle for `manifest` (64 hex digits) into `into`, which must not
+    /// Asks the relay to put the bundle of the outputs with this content digest (64 hex digits) into `into`, which must not
     /// exist yet and must be a direct child of `incoming()`.
     pub(crate) fn fetch(
         &self,
-        manifest: &str,
+        content: &str,
         into: &Path,
         deadline: Option<Instant>,
     ) -> Result<(), FetchError> {
@@ -99,7 +99,7 @@ impl Client {
             &mut stream,
             &FetchRequest {
                 op: "fetch",
-                manifest,
+                content,
                 into: into_text,
             },
             end,
@@ -239,11 +239,11 @@ mod tests {
         let contract: serde_json::Value =
             serde_json::from_str(include_str!("../action/shared/outputs-relay-frames.json"))
                 .unwrap();
-        let manifest = contract["request"]["manifest"].as_str().unwrap().to_owned();
+        let content = contract["request"]["content"].as_str().unwrap().to_owned();
         let into = contract["request"]["into"].as_str().unwrap().to_owned();
         let request = serde_json::to_value(FetchRequest {
             op: "fetch",
-            manifest: &manifest,
+            content: &content,
             into: &into,
         })
         .unwrap();
@@ -252,7 +252,7 @@ mod tests {
         for entry in contract["responses"].as_array().unwrap() {
             let frame = entry["frame"].to_string();
             let client = serve(&dir, move |stream| reply(stream, &frame));
-            let result = client.fetch(&manifest, Path::new(&into), None);
+            let result = client.fetch(&content, Path::new(&into), None);
             let expected = entry["result"].as_str().unwrap();
             let matched = matches!(
                 (expected, &result),

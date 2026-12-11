@@ -7,7 +7,7 @@ import {bundleDirectory, bundleKey, bundlePaths} from '../src/lib/outputs-relay.
 import {parseList, publishBundles, PUBLISH_LIMITS} from '../src/lib/outputs-publish.js';
 
 const hex = (digit) => digit.repeat(64);
-const line = (manifest, objects, bytes) => `${manifest}\t${objects}\t${bytes}`;
+const line = (content, objects, bytes) => `${content}\t${objects}\t${bytes}`;
 let root;
 
 test.before(async () => { root = await mkdtemp(path.join(os.tmpdir(), 'stoop-publish-')); });
@@ -37,7 +37,7 @@ async function fixture(listing, {cached = [], resolve, save, bundle, limits, now
       calls.push(`resolve ${keys.key.slice(-4)}`);
       cacheApi.lookups.push({keys, paths});
       if (resolve) return resolve(keys);
-      return cached.some((manifest) => keys.key === bundleKey(manifest)) ? {key: keys.key, location: 'https://cache.invalid/x'} : null;
+      return cached.some((content) => keys.key === bundleKey(content)) ? {key: keys.key, location: 'https://cache.invalid/x'} : null;
     },
     async save(paths, key) {
       calls.push(`save ${key.slice(-4)}`);
@@ -54,28 +54,28 @@ async function fixture(listing, {cached = [], resolve, save, bundle, limits, now
   };
   const options = {
     list: async () => (typeof listing === 'function' ? listing() : listing),
-    bundleArgs: (manifest, directory) => ['bundle', manifest, '--into', directory],
+    bundleArgs: (content, directory) => ['bundle', content, '--into', directory],
     run, cacheApi, base, limits, now,
   };
   return {options, calls, cacheApi, base};
 }
 
-test('the list is read exactly: a line that is not manifest, objects, bytes is ignored, and the smallest bundle comes first', () => {
+test('the list is read exactly: a line that is not content, objects, bytes is ignored, and the smallest bundle comes first', () => {
   const parsed = parseList([
     line(hex('b'), 2, 300), line(hex('a'), 1, 300), line(hex('c'), 1, 5), '',
     `${hex('d')}\t1`, `${hex('e')}\t1\t2\textra`, line('E'.repeat(64), 1, 2), line('f'.repeat(63), 1, 2),
     line(hex('0'), 'x', 2), line(hex('1'), 1, '-3'), line(hex('2'), 1, ''), ' ' + line(hex('3'), 1, 2),
   ].join('\n'));
   assert.deepEqual(parsed, [
-    {manifest: hex('c'), objects: 1, bytes: 5},
-    {manifest: hex('a'), objects: 1, bytes: 300},
-    {manifest: hex('b'), objects: 2, bytes: 300},
+    {content: hex('c'), objects: 1, bytes: 5},
+    {content: hex('a'), objects: 1, bytes: 300},
+    {content: hex('b'), objects: 2, bytes: 300},
   ]);
   assert.deepEqual(parseList(''), []);
   assert.deepEqual(parseList('stoop: something else\r\n'), []);
 });
 
-test('a bundle is looked up, made and saved in that order, under its manifest key, and the directory is gone afterwards', async () => {
+test('a bundle is looked up, made and saved in that order, under its content key, and the directory is gone afterwards', async () => {
   const f = await fixture([line(hex('a'), 1, 10), line(hex('b'), 2, 20)].join('\n'));
   const {result, lines} = await printed(() => publishBundles(f.options));
   assert.deepEqual(result, {saved: 2, cached: 0, skipped: 0, failed: 0});

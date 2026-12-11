@@ -19,7 +19,7 @@ const windows = process.platform === 'win32';
 const originalEnv = {...process.env};
 const here = path.dirname(fileURLToPath(import.meta.url));
 const relayScript = path.join(here, '..', 'src', 'relay.js');
-const MANIFEST = 'ab'.repeat(32);
+const CONTENT = 'ab'.repeat(32);
 let root;
 
 test.before(async () => {
@@ -71,7 +71,7 @@ async function fetchWith(env, request, cacheApi, extra = {}) {
   return {response, order};
 }
 
-const good = (env) => ({op: 'fetch', manifest: MANIFEST, into: env.into});
+const good = (env) => ({op: 'fetch', content: CONTENT, into: env.into});
 
 test('a hit resolves, downloads and unpacks in that order into the directory the CLI chose', async () => {
   const env = await layout('hit');
@@ -79,7 +79,7 @@ test('a hit resolves, downloads and unpacks in that order into the directory the
   const {response, order} = await fetchWith(env, good(env), cache);
   assert.deepEqual(response, {status: 'hit'});
   assert.deepEqual([...cache.calls, ...order], ['resolve', 'download', 'unpack']);
-  assert.equal(cache.lastKeys.key, `stoop-outputs-v1-${MANIFEST}`);
+  assert.equal(cache.lastKeys.key, `stoop-outputs-v2-${CONTENT}`);
   assert.equal(cache.lastKeys.prefix, cache.lastKeys.key);
   assert.deepEqual(cache.lastPaths, bundlePaths(env.base));
   assert.equal(await readFile(path.join(env.into, 'unpacked'), 'utf8'), 'x');
@@ -88,7 +88,7 @@ test('a hit resolves, downloads and unpacks in that order into the directory the
 
 test('a miss, including a longer key the cache offers instead, downloads nothing', async () => {
   const env = await layout('miss');
-  for (const found of [null, undefined, {key: `${bundleKey(MANIFEST)}-other`, location: 'x'}]) {
+  for (const found of [null, undefined, {key: `${bundleKey(CONTENT)}-other`, location: 'x'}]) {
     const cache = fakeCache({async resolve() { cache.calls.push('resolve'); return found; }});
     const {response, order} = await fetchWith(env, good(env), cache);
     assert.deepEqual(response, {status: 'miss'});
@@ -121,15 +121,15 @@ test('a request that does not name a fresh child of the incoming directory is re
   const env = await layout('refused');
   await mkdir(path.join(env.incoming, 'fetch-2-0'));
   const requests = [
-    {op: 'put', manifest: MANIFEST, into: env.into},
-    {op: 'fetch', manifest: 'AB'.repeat(32), into: env.into},
-    {op: 'fetch', manifest: 'ab', into: env.into},
-    {op: 'fetch', manifest: MANIFEST, into: path.join(env.dir, 'elsewhere', 'fetch-1-0')},
-    {op: 'fetch', manifest: MANIFEST, into: `${env.incoming}/../incoming/fetch-9-9`},
-    {op: 'fetch', manifest: MANIFEST, into: path.join(env.incoming, 'objects')},
-    {op: 'fetch', manifest: MANIFEST, into: path.join(env.incoming, 'fetch-2-0')},
-    {op: 'fetch', manifest: MANIFEST, into: 'fetch-1-0'},
-    {op: 'fetch', manifest: MANIFEST},
+    {op: 'put', content: CONTENT, into: env.into},
+    {op: 'fetch', content: 'AB'.repeat(32), into: env.into},
+    {op: 'fetch', content: 'ab', into: env.into},
+    {op: 'fetch', content: CONTENT, into: path.join(env.dir, 'elsewhere', 'fetch-1-0')},
+    {op: 'fetch', content: CONTENT, into: `${env.incoming}/../incoming/fetch-9-9`},
+    {op: 'fetch', content: CONTENT, into: path.join(env.incoming, 'objects')},
+    {op: 'fetch', content: CONTENT, into: path.join(env.incoming, 'fetch-2-0')},
+    {op: 'fetch', content: CONTENT, into: 'fetch-1-0'},
+    {op: 'fetch', content: CONTENT},
     null,
   ];
   for (const request of requests) {
@@ -335,20 +335,20 @@ test('a bundle saved through the real toolkit is fetched back, unpacked, with th
     Object.assign(env, {workspace, base, work: path.join(env.dir, 'relay', 'work')});
     useService(cache, {RUNNER_TEMP: path.join(env.dir, 'temp'), GITHUB_WORKSPACE: workspace});
     const bundle = bundleDirectory(base);
-    await mkdir(path.join(bundle, 'manifests', MANIFEST.slice(0, 2)), {recursive: true});
+    await mkdir(path.join(bundle, 'manifests', CONTENT.slice(0, 2)), {recursive: true});
     await mkdir(path.join(bundle, 'objects', '01'), {recursive: true});
-    await writeFile(path.join(bundle, 'manifests', MANIFEST.slice(0, 2), `${MANIFEST.slice(2)}.json`), '{"manifest":true}');
+    await writeFile(path.join(bundle, 'manifests', CONTENT.slice(0, 2), `${CONTENT.slice(2)}.json`), '{"content":true}');
     await writeFile(path.join(bundle, 'objects', '01', 'cd'.repeat(31)), 'object bytes');
     const backend = cacheBackend();
-    assert.equal(await backend.save(bundlePaths(base), bundleKey(MANIFEST)), 1);
+    assert.equal(await backend.save(bundlePaths(base), bundleKey(CONTENT)), 1);
     await rm(bundle, {recursive: true, force: true});
     const response = await fetchBundle({request: good(env), cacheApi: backend, base, work: env.work,
       incoming: env.incoming, workspace});
     assert.deepEqual(response, {status: 'hit'});
-    assert.equal(await readFile(path.join(env.into, 'manifests', MANIFEST.slice(0, 2), `${MANIFEST.slice(2)}.json`), 'utf8'), '{"manifest":true}');
+    assert.equal(await readFile(path.join(env.into, 'manifests', CONTENT.slice(0, 2), `${CONTENT.slice(2)}.json`), 'utf8'), '{"content":true}');
     assert.equal(await readFile(path.join(env.into, 'objects', '01', 'cd'.repeat(31)), 'utf8'), 'object bytes');
-    // Nothing stored under another manifest: a miss.
-    const other = {op: 'fetch', manifest: 'cd'.repeat(32), into: path.join(env.incoming, 'fetch-1-1')};
+    // Nothing stored under another content: a miss.
+    const other = {op: 'fetch', content: 'cd'.repeat(32), into: path.join(env.incoming, 'fetch-1-1')};
     assert.deepEqual(await fetchBundle({request: other, cacheApi: backend, base, work: env.work,
       incoming: env.incoming, workspace}), {status: 'miss'});
   } finally {
@@ -376,7 +376,7 @@ test('a relay started by a step that then exits keeps serving real frames, gets 
     assert.ok(relay.pid > 0, stdout);
     // The starter has exited; the relay still answers, and it reaches the cache with the token it was given.
     const into = path.join(relay.dir, 'incoming', 'fetch-1-0');
-    const answer = await exchange(relay.socket, {op: 'fetch', manifest: MANIFEST, into});
+    const answer = await exchange(relay.socket, {op: 'fetch', content: CONTENT, into});
     assert.deepEqual(answer, {status: 'miss'});
     assert.ok(cache.authorizations.includes('Bearer fixture-token'), `the token reached the cache: ${cache.authorizations}`);
     if (process.platform === 'linux') {

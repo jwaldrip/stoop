@@ -1,7 +1,7 @@
 {
   "request": {
     "op": "fetch",
-    "manifest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "content": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "into": "/tmp/stoop/relay/incoming/fetch-1-0"
   },
   "responses": [

@@ -1610,6 +1610,7 @@ mod tests {
             entries: 1,
             bytes: 2,
             mac: None,
+            content: None,
         };
         let mut restore_only = neither.clone();
         restore_only.restore = Some(restore.clone());
@@ -1879,6 +1880,7 @@ mod tests {
             entries: 1,
             bytes: 2,
             mac: None,
+            content: None,
         });
         assert_eq!(base.core(), v.core());
         assert_ne!(
