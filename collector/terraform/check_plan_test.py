@@ -566,18 +566,44 @@ class PassesPlanGuardTest(unittest.TestCase):
             mutate(bad)
             self.assertNotEqual(check("runtime", bad).returncode, 0)
 
-    def test_existing_service_can_enable_with_specific_quota(self):
+    def test_hosted_deployment_never_enables_passes(self):
+        # A fully consistent enabled plan (variable, output and environment agree) is still refused.
+        for actions in (["create"], ["update"], ["no-op"]):
+            with self.subTest(actions=actions):
+                candidate = self.candidate()
+                candidate["variables"]["passes_enabled"]["value"] = True
+                candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 2147483648
+                change = candidate["resource_changes"][-1]["change"]
+                change["actions"] = actions
+                env = change["after"]["template"][0]["containers"][0]["env"]
+                next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "true"
+                next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":null}'
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("the hosted deployment never enables shared passes", result.stderr)
+        # The disabled service, with a specific quota, is still accepted.
         candidate = self.candidate()
-        candidate["variables"]["passes_enabled"]["value"] = True
         candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 2147483648
-        change = candidate["resource_changes"][-1]["change"]
-        change["actions"] = ["update"]
-        env = change["after"]["template"][0]["containers"][0]["env"]
-        next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "true"
+        env = candidate["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"]
         next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":null}'
         self.assertEqual(check("runtime", candidate).returncode, 0)
-        candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 0
-        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+    def test_no_storage_resource_is_allowed_for_passes(self):
+        for kind in ("google_storage_bucket", "google_storage_bucket_object", "google_storage_bucket_iam_member"):
+            with self.subTest(kind=kind):
+                candidate = self.candidate()
+                candidate["resource_changes"].append(change(kind, {"name": "stoop-metrics-passes"}))
+                self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+    def test_unprovisioning_would_delete_the_service_and_is_refused(self):
+        # Setting STOOP_PASSES_PROVISIONED=false plans a delete of the existing stoop-passes service.
+        candidate = self.candidate()
+        candidate["variables"]["passes_provisioned"]["value"] = False
+        change = candidate["resource_changes"][-1]["change"]
+        change["actions"], change["after"] = ["delete"], None
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("deletion of this resource type is not allowed", result.stderr)
 
 
 if __name__ == "__main__":

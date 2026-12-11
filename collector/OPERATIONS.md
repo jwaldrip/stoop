@@ -4,6 +4,8 @@ The main-branch deployment rail runs for pushes that change collector inputs aft
 
 ## Shared passes setup
 
+**Hosted policy.** The stoop-hosted deployment serves metrics only. Shared passes are a component for customers to deploy in their own project. The hosted pipeline may keep a `stoop-passes` service that is disabled, never an enabled one: `check-plan.py` refuses any plan with `passes_enabled` true, allows no storage bucket or bucket IAM resource in either root, and the deploy job's "Verify passes service stays disabled" step requires the service revision to match the commit and image and its `POST /v1/pathsets` to answer 410 with `Cache-Control: no-store` from the container. `/healthz` is not a usable probe on `run.app`: Google Frontend reserves it and answers with its own 404 page, so the container never sees it. Setting `STOOP_PASSES_PROVISIONED` to false would plan a delete of the existing `stoop-passes` service, which `check-plan.py` refuses (only Firestore indexes may be deleted); retiring the service needs its own reviewed change. The service account and bucket made by `passes-apply` are outside Terraform and are untouched by any plan.
+
 The passes runtime starts only after the owner provisions its private bucket and identity. Run these from the repository root in the authenticated owner session:
 
 ```bash
