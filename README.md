@@ -128,7 +128,7 @@ stoop run --restore dist -- npm run build
 stoop prune --outputs
 ```
 
-Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext in the output store and any shared cache. See the [restore limits](https://stoop.build/docs/cli.html#opt-restore).
+Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext in the output store and any shared cache. A secret guard refuses to capture a proof's outputs when a file appears to hold a secret (the value of a secret-named environment variable, the shape of a common credential, or a name like `.env`), and records the proof without outputs instead. See the [restore limits](https://stoop.build/docs/cli.html#opt-restore) and the [secret guard](https://stoop.build/docs/cli.html#opt-secret-guard).
 
 ## Experimental job planning
 

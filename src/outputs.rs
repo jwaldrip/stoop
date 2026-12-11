@@ -502,6 +502,8 @@ mod unix {
         second_names: usize,
         refused: bool,
         deadline: Option<std::time::Instant>,
+        /// Set for the first walk of a capture, which reads every file before any byte is stored.
+        guard: Option<std::sync::Arc<crate::capture_guard::Guard>>,
     }
 
     impl WalkBudget {
@@ -514,6 +516,7 @@ mod unix {
                 second_names: 0,
                 deadline: None,
                 refused: false,
+                guard: None,
             }
         }
 
@@ -1380,6 +1383,13 @@ mod unix {
         Ok(format!("l:{target}"))
     }
 
+    /// The refusal for a path the secret guard stopped. It names the path and the rule, never a value.
+    fn secret_refusal(path: &str, reason: &str) -> String {
+        format!(
+            "{path} was not captured because {reason}; a path that matches by accident can be allowed with STOOP_CAPTURE_ALLOW"
+        )
+    }
+
     struct Walk<'a> {
         root: &'a str,
         root_made_dir: bool,
@@ -1465,6 +1475,13 @@ mod unix {
             if kind == libc::S_IFDIR && depth > 255 {
                 return Err(format!("{} exceeds 255 directory levels", self.root));
             }
+            let guard = self.budget.guard.clone().filter(|_| !self.budget.second);
+            if let Some(reason) = guard
+                .as_ref()
+                .and_then(|guard| guard.path_refusal(&path, kind == libc::S_IFDIR))
+            {
+                return Err(secret_refusal(&path, &reason));
+            }
             if path == self.root {
                 if kind == libc::S_IFLNK {
                     return Err(format!("{} is a symbolic link", self.root));
@@ -1509,6 +1526,7 @@ mod unix {
                     return Err("outputs exceed 4294967296 bytes".into());
                 }
                 let mut source = file;
+                let mut scanner = guard.as_ref().and_then(|guard| guard.scanner(&path));
                 let mut hasher = blake3::Hasher::new();
                 let mut temp = self
                     .store
@@ -1527,6 +1545,12 @@ mod unix {
                     read += n as u64;
                     if read > size {
                         return Err(changed());
+                    }
+                    if let Some(reason) = scanner
+                        .as_mut()
+                        .and_then(|scanner| scanner.feed(&self.buffer[..n]))
+                    {
+                        return Err(secret_refusal(&path, &reason));
                     }
                     hasher.update(&self.buffer[..n]);
                     if let Some(temp) = &mut temp {
@@ -1883,6 +1907,9 @@ mod unix {
         )?;
         // Snapshot every declared entry, including ignored ones. The latter are not proof outputs.
         let mut budget = WalkBudget::new(limit);
+        budget.guard = Some(std::sync::Arc::new(
+            crate::capture_guard::Guard::from_process_env()?,
+        ));
         let snapshot = walk_budget(root, prepared, trace, None, None, &mut budget)?;
         let expected: BTreeMap<String, Entry> = snapshot
             .into_iter()
