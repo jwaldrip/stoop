@@ -6,7 +6,7 @@
 set -eu
 if [ -f e2e-input ]; then cat e2e-input > /dev/null; fi
 mkdir -p out/sub
-printf 'run %s\n' "$E2E_TOKEN" > out/a
+printf 'run %s\n' "$E2E_NONCE" > out/a
 printf 'second file\n' > out/sub/b
 chmod +x out/sub/b
 ln -s a out/link

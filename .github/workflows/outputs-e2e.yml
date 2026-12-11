@@ -23,8 +23,9 @@ concurrency:
 permissions:
   contents: read
 env:
-  # Every job's bytes carry this, so only a bundle saved by this run can satisfy a later job.
-  E2E_TOKEN: ${{ github.run_id }}-${{ github.run_attempt }}
+  # Every job's bytes carry this, so only a bundle saved by this run can satisfy a later job. Its name
+  # must not look like a secret's: the guard refuses a file that holds the value of a secret-named variable.
+  E2E_NONCE: ${{ github.run_id }}-${{ github.run_attempt }}
 jobs:
   build:
     name: Outputs build
@@ -135,6 +136,47 @@ jobs:
           echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
           echo 'Recorded again under another proof; the post step finds the bundle already saved'
 
+  guard:
+    name: Outputs guard
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-outputs-${{ github.run_attempt }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - name: Set up stoop
+        uses: ./
+        with:
+          binary: target/release/stoop
+          scope: outputs-e2e-guard
+      - name: An output that holds a secret-named value is refused and nothing is stored
+        env:
+          # A value 8 bytes or longer under a name the guard takes for a secret.
+          E2E_GUARD_TOKEN: guard-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/guard.log"
+          trap 'cat "$log" >&2 || true' ERR
+          ./action/fixtures/outputs-e2e-guard.sh 2> "$log"
+          cat "$log"
+          # The command ran and the proof was recorded, without outputs.
+          grep -Fq 'stoop: run outputs-e2e-guard' "$log"
+          grep -Fq 'stoop: recorded ' "$log"
+          # The refusal names the path and the variable, never the value.
+          # shellcheck disable=SC2016
+          grep -Fq 'not restorable: out/a was not captured because it holds the value of $E2E_GUARD_TOKEN' "$log"
+          if grep -Fq "$E2E_GUARD_TOKEN" "$log"; then exit 1; fi
+          if grep -Fq 'stored ' "$log"; then exit 1; fi
+          test -f out/a
+          test "$(jq -r '.proofs[0].restore // "none"' "$STOOP_STORE/proofs/outputs-e2e-guard.json")" = none
+          # No byte of the proof entered the outputs store, and nothing is there for the cache to save.
+          test -z "$(stoop outputs list --store "$STOOP_STORE" --outputs-store "$STOOP_OUTPUTS_STORE")"
+          test -z "$(find "$STOOP_OUTPUTS_STORE" -type f \( -path '*/objects/*' -o -path '*/manifests/*' \) 2>/dev/null)"
+          echo 'The guard refused the capture and stored nothing'
+
   restore:
     name: Outputs restore
     needs: [record, republish]
@@ -165,7 +207,7 @@ jobs:
           grep -Fq 'stoop: skip outputs-e2e' "$log"
           grep -Fq 'restored 5 outputs' "$log"
           test ! -e .e2e-marker
-          test "$(cat out/a)" = "run $E2E_TOKEN"
+          test "$(cat out/a)" = "run $E2E_NONCE"
           test "$(cat out/sub/b)" = 'second file'
           test -x out/sub/b
           test "$(readlink out/link)" = a
@@ -215,7 +257,7 @@ jobs:
           grep -Fq 'stoop: skip outputs-e2e-again' "$log"
           grep -Fq 'restored 5 outputs' "$log"
           test ! -e .e2e-marker
-          test "$(cat out/a)" = "run $E2E_TOKEN"
+          test "$(cat out/a)" = "run $E2E_NONCE"
           echo 'A fresh job restored from the bundle the first recording saved, under the second recording'"'"'s proof'
 
   evict:
@@ -260,7 +302,7 @@ jobs:
           grep -Fq 'the outputs are not in the cache' "$log"
           if grep -Fq 'stoop: skip outputs-e2e' "$log"; then exit 1; fi
           test -f .e2e-marker
-          test "$(cat out/a)" = "run $E2E_TOKEN"
+          test "$(cat out/a)" = "run $E2E_NONCE"
           echo 'With the bundle evicted the proof did not skip: the command ran'
 
   cleanup:
