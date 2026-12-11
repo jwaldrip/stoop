@@ -116,15 +116,18 @@ jobs:
           set -euo pipefail
           log="$RUNNER_TEMP/e2e.log"
           trap 'cat "$log" >&2 || true' ERR
-          # The command reads this file, so it is an input of the proof and changes the proof, not the outputs.
+          # A proof of its own for the same outputs: another key, and an input the first one did not read.
+          export E2E_KEY=outputs-e2e-again
           printf 'second recording\n' > e2e-input
           ./action/fixtures/outputs-e2e-run.sh 2> "$log"
           cat "$log"
-          grep -Fq 'stoop: run outputs-e2e' "$log"
+          grep -Fq 'stoop: run outputs-e2e-again' "$log"
           grep -Fq 'stored 5 outputs' "$log"
           test -f .e2e-marker
           content="$(stoop outputs list --store "$STOOP_STORE" --outputs-store "$STOOP_OUTPUTS_STORE" | cut -f1)"
-          manifest="$(jq -r '.proofs[0].restore.manifest' "$STOOP_STORE/proofs/outputs-e2e.json")"
+          manifest="$(jq -r '.proofs[0].restore.manifest' "$STOOP_STORE/proofs/outputs-e2e-again.json")"
+          echo "content=$content recorded=$RECORDED_CONTENT"
+          echo "manifest=$manifest recorded=$RECORDED_MANIFEST"
           # The same bytes make the same bundle however they were recorded, and this recording is
           # not the first one, so the cache already holds the bundle and nothing new is saved.
           test "$content" = "$RECORDED_CONTENT"
@@ -201,14 +204,15 @@ jobs:
           test ! -e "$STOOP_OUTPUTS_STORE"
           test ! -e out
           # This job's proof is the second recording's. The only bundle in the cache was made from the first.
-          test "$(jq -r '.proofs[0].restore.manifest' "$STOOP_STORE/proofs/outputs-e2e.json")" = "$REPUBLISHED_MANIFEST"
+          export E2E_KEY=outputs-e2e-again
+          test "$(jq -r '.proofs[0].restore.manifest' "$STOOP_STORE/proofs/outputs-e2e-again.json")" = "$REPUBLISHED_MANIFEST"
           test "$REPUBLISHED_MANIFEST" != "$RECORDED_MANIFEST"
           key="stoop-outputs-v2-$CONTENT"
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF" --jq .total_count)" = 1
           printf 'second recording\n' > e2e-input
           ./action/fixtures/outputs-e2e-run.sh 2> "$log"
           cat "$log"
-          grep -Fq 'stoop: skip outputs-e2e' "$log"
+          grep -Fq 'stoop: skip outputs-e2e-again' "$log"
           grep -Fq 'restored 5 outputs' "$log"
           test ! -e .e2e-marker
           test "$(cat out/a)" = "run $E2E_TOKEN"
