@@ -3,8 +3,6 @@ name: spike cache
 # Spike, not shipped: measures the GitHub cache service through stoop's own cache backend, and whether a
 # detached process survives between steps. Runs only on the spike branch.
 on:
-  push:
-    branches: [spike/gh-cache]
   workflow_dispatch:
 
 permissions:

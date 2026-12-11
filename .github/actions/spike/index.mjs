@@ -179,6 +179,20 @@ async function sidecarCall() {
   out({step: 'call', ...result});
 }
 
-const phases = {lifecycle, probes, usage, mode, 'sidecar-start': sidecarStart, 'sidecar-call': sidecarCall};
+async function scope() {
+  const b = await backend();
+  const dir = path.join(temp, 'spike-scope');
+  const key = `spike-scope-${input('tag')}`;
+  blob(dir, 1);
+  out({step: 'env', ACTIONS_CACHE_MODE: process.env.ACTIONS_CACHE_MODE ?? '(unset)', event: process.env.GITHUB_EVENT_NAME, ref: process.env.GITHUB_REF, attempt: process.env.GITHUB_RUN_ATTEMPT, pr: process.env.GITHUB_REF_NAME});
+  const probe = await timed('probe', () => b.resolve({key, prefix: key}, [dir]));
+  out({step: 'probe', key, hit: Boolean(probe.value), error: probe.error, ms: probe.ms});
+  if (!probe.value) {
+    const save = await timed('save', () => b.save([dir], key));
+    out({step: 'save', key, id: save.value, error: save.error});
+  }
+}
+
+const phases = {scope, lifecycle, probes, usage, mode, 'sidecar-start': sidecarStart, 'sidecar-call': sidecarCall};
 if (!phases[phase]) throw new Error(`unknown phase ${phase}`);
 await phases[phase]();

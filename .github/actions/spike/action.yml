@@ -8,6 +8,10 @@ inputs:
     required: false
     default: '1'
     description: Size of the random blob for lifecycle
+  tag:
+    required: false
+    default: ''
+    description: Cache key tag for scope
   token:
     required: false
     default: ''

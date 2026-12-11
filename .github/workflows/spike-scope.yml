@@ -1,0 +1,25 @@
+name: spike scope
+
+# Spike, not shipped: which refs can read a cache entry another ref wrote.
+on:
+  push:
+    branches: [spike/gh-cache]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - run: npm ci --prefix action
+      - uses: ./.github/actions/spike
+        with:
+          phase: scope
+          tag: v1
