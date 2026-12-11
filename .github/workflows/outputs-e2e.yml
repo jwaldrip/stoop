@@ -1,7 +1,7 @@
 name: Outputs
 # Output bundles through the real Actions cache: a record job saves a bundle, a fresh job restores
 # from it without running the command, and after the entry is deleted through the cache API the
-# proof no longer skips and the command runs again. A later recording saves its own bundle and a
+# proof no longer skips and the command runs again. A later recording saves the bundle again and a
 # fresh job restores from that. Everything runs inside one workflow run, in the cache scope of its
 # own ref, which is the scope a pull request can use.
 on:
@@ -175,13 +175,13 @@ jobs:
           cat "$log"
           grep -Fq 'stoop: run outputs-e2e' "$log"
           test -f .e2e-marker
-          # A manifest names its own proof, so a new recording has a new bundle even for the same bytes.
+          # The same command under the same proof makes the same manifest, so the bundle saved again is the evicted one.
           manifest="$(stoop outputs list --store "$STOOP_STORE" --outputs-store "$STOOP_OUTPUTS_STORE" | cut -f1)"
           test "${#manifest}" = 64
           case "$manifest" in *[!0-9a-f]*) exit 1 ;; esac
-          test "$manifest" != "$RECORDED"
+          test "$manifest" = "$RECORDED"
           echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
-          echo 'Recorded again; the post step saves this recording'"'"'s bundle'
+          echo 'Recorded again; the post step saves the bundle again'
 
   verify:
     name: Outputs verify
