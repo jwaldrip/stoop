@@ -84,12 +84,24 @@ fn socket_path() -> Result<PathBuf, String> {
     Ok(PathBuf::from(root).join("stoop/relay.sock"))
 }
 
+const HOSTED_REFUSAL: &str =
+    "stoop does not host shared passes; deploy your own (https://stoop.build/docs/ci.html)";
+
+/// A service origin the relay may talk to: a valid origin that is not one stoop serves.
+fn checked_origin(url: &str) -> Result<&str, String> {
+    let origin = http::service_origin(url).ok_or("invalid service origin")?;
+    if http::stoop_hosted(origin) {
+        return Err(HOSTED_REFUSAL.into());
+    }
+    Ok(origin)
+}
+
 fn start(url: &OsStr) -> Result<(), String> {
     let url = url
         .to_str()
         .ok_or("invalid service origin")?
         .trim_end_matches('/');
-    http::service_origin(url).ok_or("invalid service origin")?;
+    checked_origin(url)?;
     let startup = Startup {
         service_url: url.to_owned(),
         curl: resolve_curl()?,
@@ -279,9 +291,7 @@ fn serve_child() -> i32 {
 }
 
 fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
-    let origin = http::service_origin(&startup.service_url)
-        .ok_or("invalid service origin")?
-        .to_owned();
+    let origin = checked_origin(&startup.service_url)?.to_owned();
     if !startup.curl.is_absolute()
         || !std::fs::metadata(&startup.curl).is_ok_and(|meta| meta.is_file())
     {
@@ -2583,6 +2593,29 @@ mod tests {
         assert_eq!(
             http::service_origin("https://user@passes.example.org"),
             None
+        );
+    }
+
+    #[test]
+    fn the_relay_refuses_stoop_hosted_origins_before_anything_starts() {
+        for hosted in ["https://metrics.stoop.build", "https://stoop.build:443"] {
+            assert_eq!(
+                checked_origin(hosted),
+                Err(HOSTED_REFUSAL.to_string()),
+                "{hosted}"
+            );
+        }
+        assert_eq!(
+            checked_origin("https://passes.example.org"),
+            Ok("https://passes.example.org")
+        );
+        assert_eq!(
+            checked_origin("https://stoop.build.example.com"),
+            Ok("https://stoop.build.example.com")
+        );
+        assert_eq!(
+            checked_origin("https://passes.example.org/path"),
+            Err("invalid service origin".to_string())
         );
     }
 }

@@ -340,6 +340,28 @@ pub(crate) fn service_origin(url: &str) -> Option<&str> {
     Some(url)
 }
 
+/// Whether `url` names a host stoop itself serves. Shared passes are never hosted there: a
+/// stoop-owned origin must not receive a customer's proofs, path lists or output objects, so the
+/// relay refuses it. A lookalike such as `stoop.build.example.com` or `notstoop.build` is another
+/// party's host and is not refused.
+#[cfg(unix)]
+pub(crate) fn stoop_hosted(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if authority.starts_with('[') {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or_default()
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "stoop.build" || host.ends_with(".stoop.build")
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -367,5 +389,35 @@ mod tests {
         );
         assert_eq!(result, Err("HTTP request timed out"));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stoop_served_hosts_are_recognised_and_lookalikes_are_not() {
+        for hosted in [
+            "https://stoop.build",
+            "https://stoop.build:443",
+            "https://metrics.stoop.build",
+            "https://passes.metrics.stoop.build",
+            "https://STOOP.BUILD",
+            "https://Metrics.Stoop.Build",
+            "https://stoop.build.",
+            "https://stoop.build/v1/reports",
+            "https://user@stoop.build",
+        ] {
+            assert!(stoop_hosted(hosted), "{hosted}");
+        }
+        // Control: another party's host must pass, or the check would refuse everything.
+        for other in [
+            "https://stoop.build.example.com",
+            "https://notstoop.build",
+            "https://stoop-build.example.org",
+            "https://passes.example.org",
+            "https://example.com/stoop.build",
+            "https://example.com?host=stoop.build",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(!stoop_hosted(other), "{other}");
+        }
     }
 }
