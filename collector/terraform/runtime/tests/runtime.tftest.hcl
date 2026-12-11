@@ -38,8 +38,8 @@ run "runtime_resources" {
     error_message = "Cloud Run must receive the exact configuration and secret version 1."
   }
   assert {
-    condition     = !var.reports_accepted && !var.developer_reports_accepted && !var.reads_accepted && !var.auth_routes_accepted && !output.auth_routes_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "DEVELOPER_REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "AUTH_ROUTES_ACCEPTED"]).value == "false"
-    error_message = "Report intake, developer reports, reads, and authenticated routes default off."
+    condition     = var.reports_accepted && !var.developer_reports_accepted && !var.reads_accepted && !var.auth_routes_accepted && !output.auth_routes_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORTS_ACCEPTED"]).value == "true" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "DEVELOPER_REPORTS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "READS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "AUTH_ROUTES_ACCEPTED"]).value == "false"
+    error_message = "Only ordinary report intake defaults on; developer reports, reads, and authenticated routes default off."
   }
   assert {
     condition     = !var.badge_reads_accepted && !output.badge_reads_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "BADGE_READS_ACCEPTED"]).value == "false" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_REPOSITORY_IDS"]).value == "1461965814" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_AUDIENCE"]).value == "https://metrics.stoop.build/v1/reports" && output.report_audience == "https://metrics.stoop.build/v1/reports"
@@ -55,14 +55,14 @@ run "runtime_resources" {
   }
 }
 
-run "reports_on" {
+run "reports_off" {
   command = plan
   variables {
-    reports_accepted = true
+    reports_accepted = false
   }
   assert {
-    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORTS_ACCEPTED"]).value == "true" && output.reports_accepted == true
-    error_message = "The report intake switch must reach Cloud Run and the output."
+    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORTS_ACCEPTED"]).value == "false" && output.reports_accepted == false
+    error_message = "The report intake switch must be able to turn intake off, in Cloud Run and the output."
   }
 }
 

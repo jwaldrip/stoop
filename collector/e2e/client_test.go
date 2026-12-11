@@ -122,8 +122,8 @@ esac
 		t.Fatal(err)
 	}
 	work := t.TempDir()
-	if err := os.Mkdir(filepath.Join(work, ".git"), 0700); err != nil {
-		t.Fatal(err)
+	if out, err := exec.Command("git", "-C", work, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
 	}
 	runner := t.TempDir()
 	for range 2 {

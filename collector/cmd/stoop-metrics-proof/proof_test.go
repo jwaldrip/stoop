@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"flag"
 	"io"
@@ -24,7 +25,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
-const proofToken = "c2VjcmV0.bWFya2Vy.AA"
+const proofToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.eyJldmVudF9uYW1lIjoicHVzaCIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlcG9zaXRvcnkiOiJFeGFtcGxlL1JlcG8iLCJyZXBvc2l0b3J5X2lkIjoiMTIzIiwicmVwb3NpdG9yeV9vd25lcl9pZCI6IjQ1NiIsIndvcmtmbG93X3JlZiI6IkV4YW1wbGUvUmVwby8uZ2l0aHViL3dvcmtmbG93cy9jaS55bWxAcmVmcy9oZWFkcy9tYWluIn0.AA"
 const wrongAudienceToken = "d3Jvbmc.YXVkaWVuY2U.AA"
 
 type proofVerifier struct{}
@@ -54,7 +55,8 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 			r.Body = io.NopCloser(bytes.NewReader(body))
 			authorization := r.Header.Get("Authorization")
 			if (mutate == "report-audience" && authorization == "Bearer "+wrongAudienceToken) ||
-				(mutate == "report-signature" && authorization == "Bearer "+strings.TrimSuffix(proofToken, "AA")+"BA") {
+				(mutate == "report-signature" && authorization == "Bearer "+strings.TrimSuffix(proofToken, "AA")+"BA") ||
+				(mutate == "report-foreign" && foreignClaims(authorization)) {
 				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("X-Content-Type-Options", "nosniff")
 				w.WriteHeader(http.StatusBadRequest)
@@ -133,6 +135,13 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 	}))
 	return server, output
 }
+
+// foreignClaims reports whether the bearer token is the genuine token with rewritten claims.
+func foreignClaims(authorization string) bool {
+	token := strings.TrimPrefix(authorization, "Bearer ")
+	got, want := strings.Split(token, "."), strings.Split(proofToken, ".")
+	return len(got) == 3 && got[0] == want[0] && got[1] != want[1] && got[2] == want[2]
+}
 func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accepted, readsAccepted, authRoutesAccepted, claim bool) error {
 	t.Helper()
 	base, err := parseOrigin(server.URL)
@@ -204,7 +213,7 @@ func TestProofRejectsBrokenResponses(t *testing.T) {
 }
 
 func TestProofRejectsReportVerificationBypasses(t *testing.T) {
-	for _, mutation := range []string{"report-audience", "report-signature"} {
+	for _, mutation := range []string{"report-audience", "report-signature", "report-foreign"} {
 		t.Run(mutation, func(t *testing.T) {
 			server, out := proofServer(t, true, false, false, mutation)
 			defer server.Close()
@@ -212,6 +221,46 @@ func TestProofRejectsReportVerificationBypasses(t *testing.T) {
 				t.Fatal("report verification bypass accepted")
 			}
 		})
+	}
+}
+
+func TestForeignReportTokensRewriteClaimsAndKeepTheSignature(t *testing.T) {
+	parts := strings.Split(proofToken, ".")
+	tokens, err := foreignReportTokens(parts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]string{
+		"foreign repository report": {"repository_id": "1", "repository_owner_id": "2", "repository": "example/foreign"},
+		"foreign branch report":     {"ref": "refs/heads/feature", "event_name": "pull_request"},
+		"foreign workflow report":   {"workflow_ref": "example/foreign/.github/workflows/x.yml@refs/heads/main"},
+	}
+	if len(tokens) != len(want) {
+		t.Fatalf("tokens=%d", len(tokens))
+	}
+	for _, item := range tokens {
+		got := strings.Split(item.token, ".")
+		if len(got) != 3 || got[0] != parts[0] || got[2] != parts[2] || got[1] == parts[1] {
+			t.Fatalf("%s: header and signature must match the genuine token and the claims must differ", item.label)
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(got[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var claims map[string]any
+		if err := json.Unmarshal(raw, &claims); err != nil {
+			t.Fatal(err)
+		}
+		for name, value := range want[item.label] {
+			if claims[name] != value {
+				t.Fatalf("%s: %s=%v", item.label, name, claims[name])
+			}
+		}
+	}
+	for _, bad := range [][]string{{"a", "!", "c"}, {"a", base64.RawURLEncoding.EncodeToString([]byte("not json")), "c"}, {"a", base64.RawURLEncoding.EncodeToString([]byte("{}")), "c"}} {
+		if _, err := foreignReportTokens(bad); err == nil {
+			t.Fatalf("accepted claims %q", bad[1])
+		}
 	}
 }
 func TestDisabledTotalsUsesFreshHostingCacheKey(t *testing.T) {

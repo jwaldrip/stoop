@@ -481,6 +481,8 @@ def check_plan(root, plan):
                     "Cloud Run creation and replacement require reports and totals off")
         if actions != ["delete"]:
             check_after(kind, change.get("after"), change, project, switches, plan)
+    if root == "runtime" and "passes_enabled" in plan.get("variables", {}):
+        require(variable(plan, "passes_enabled") is False, "the hosted deployment never enables shared passes")
     if root == "runtime" and "passes_provisioned" in plan.get("variables", {}):
         provisioned = variable(plan, "passes_provisioned")
         require(type(provisioned) is bool, "passes provisioning must be a known boolean")
