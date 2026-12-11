@@ -32,10 +32,10 @@ variable "commit_sha" {
 }
 
 variable "reports_accepted" {
-  description = "Accept ordinary reports; set false to return 410."
+  description = "Accept ordinary reports from stoop's own repository on main-branch pushes from the approved workflows; set false to return 410. Enabled by the reviewed change that made this default true; check-plan.py rejects enabling it on a created or replaced service."
   type        = bool
   nullable    = false
-  default     = false
+  default     = true
 }
 
 variable "developer_reports_accepted" {

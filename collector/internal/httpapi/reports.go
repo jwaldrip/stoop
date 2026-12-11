@@ -55,7 +55,10 @@ func (p *ReportPolicy) allows(subject oidc.Identity) bool {
 	if subject.OwnerID != p.OwnerID || subject.EventName != "push" || subject.Ref != "refs/heads/main" {
 		return false
 	}
-	return (subject.WorkflowRef == p.CIWorkflow && subject.JobWorkflowRef == "") ||
+	// GitHub may omit job_workflow_ref or set it to the running workflow itself when no reusable
+	// workflow is involved. Either way the job ran in the CI file; a different value means a
+	// called reusable workflow, which is refused.
+	return (subject.WorkflowRef == p.CIWorkflow && (subject.JobWorkflowRef == "" || subject.JobWorkflowRef == p.CIWorkflow)) ||
 		(subject.WorkflowRef == p.CollectorWorkflow && subject.JobWorkflowRef == p.ProofWorkflow)
 }
 

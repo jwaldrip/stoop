@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,6 +86,50 @@ func (p runner) request(ctx context.Context, method, path, contentType, token st
 		return 0, nil, nil, errors.New("invalid response size")
 	}
 	return resp.StatusCode, resp.Header, result, nil
+}
+
+// foreignReportTokens rewrites the claims of a genuine report token so that it names a foreign
+// repository, branch or workflow, and keeps the original signature. The signature then covers
+// different claims, so the collector must refuse each token as unauthenticated. This proves that
+// asserted claims are never trusted on their own. The collector's own tests, with the production
+// policy values, prove that a validly signed token from a foreign identity is refused.
+func foreignReportTokens(parts []string) ([]struct{ label, token string }, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, errors.New("invalid report token")
+	}
+	var claims map[string]any
+	if json.Unmarshal(raw, &claims) != nil || len(claims) == 0 {
+		return nil, errors.New("invalid report token")
+	}
+	var result []struct{ label, token string }
+	for _, foreign := range []struct {
+		label string
+		edit  map[string]any
+	}{
+		{"foreign repository report", map[string]any{"repository": "example/foreign", "repository_id": "1", "repository_owner_id": "2"}},
+		{"foreign branch report", map[string]any{"ref": "refs/heads/feature", "event_name": "pull_request"}},
+		{"foreign workflow report", map[string]any{
+			"workflow_ref":     "example/foreign/.github/workflows/x.yml@refs/heads/main",
+			"job_workflow_ref": "example/foreign/.github/workflows/y.yml@refs/heads/main",
+		}},
+	} {
+		edited := make(map[string]any, len(claims)+len(foreign.edit))
+		for name, value := range claims {
+			edited[name] = value
+		}
+		for name, value := range foreign.edit {
+			edited[name] = value
+		}
+		body, err := json.Marshal(edited)
+		if err != nil {
+			return nil, errors.New("invalid report token")
+		}
+		result = append(result, struct{ label, token string }{
+			foreign.label, parts[0] + "." + base64.RawURLEncoding.EncodeToString(body) + "." + parts[2],
+		})
+	}
+	return result, nil
 }
 func randomBadge() (string, error) {
 	var b [16]byte
@@ -285,10 +330,16 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if _, decodeErr := schema.Decode(invalidBody); decodeErr == nil {
 			return errors.New("unsafe proof body")
 		}
-		for _, negative := range []struct{ label, token string }{
+		negatives := []struct{ label, token string }{
 			{"report audience", wrongAudience},
 			{"report signature", badSignature},
-		} {
+		}
+		foreign, err := foreignReportTokens(parts)
+		if err != nil {
+			return err
+		}
+		negatives = append(negatives, foreign...)
+		for _, negative := range negatives {
 			if _, err = p.check(ctx, negative.label, http.MethodPost, "/v1/reports", "application/json", negative.token, invalidBody, http.StatusUnauthorized, "no-store", ""); err != nil {
 				return err
 			}

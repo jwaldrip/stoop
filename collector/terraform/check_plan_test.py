@@ -380,6 +380,81 @@ class PlanGuardTest(unittest.TestCase):
         malformed["prior_state"]["values"]["outputs"] = []
         self.assert_rejects("runtime", malformed)
 
+    def enabled_intake(self):
+        """The plan the deploy produces once intake is enabled: the existing service updates REPORTS_ACCEPTED."""
+        candidate = plan("runtime", existing=True)
+        candidate["variables"]["reports_accepted"]["value"] = True
+        candidate["prior_state"]["values"]["outputs"]["reports_accepted"] = {"value": False}
+        change = resource(candidate, "google_cloud_run_v2_service")["change"]
+        change["actions"] = ["update"]
+        env = change["after"]["template"][0]["containers"][0]["env"]
+        next(item for item in env if item["name"] == "REPORTS_ACCEPTED")["value"] = "true"
+        return candidate, env
+
+    def test_enabled_intake_plan_is_accepted_only_with_exactly_the_intended_values(self):
+        candidate, env = self.enabled_intake()
+        result = check("runtime", candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("switches: reports_accepted=true, developer_reports_accepted=false, reads_accepted=false, "
+                      "badge_reads_accepted=false, auth_routes_accepted=false", result.stdout)
+        self.assertIn("actions: create=0, update=1, replace=0, delete=0, no-op=4", result.stdout)
+        values = {item["name"]: item.get("value") for item in env}
+        self.assertEqual(values["REPORT_REPOSITORY_IDS"], "1461965814")
+        self.assertEqual(values["REPORT_OWNER_ID"], "43164")
+
+        def set_env(name, value):
+            def edit(candidate, env):
+                next(item for item in env if item["name"] == name)["value"] = value
+            return edit
+
+        def switch(name, env_name):
+            def edit(candidate, env):
+                candidate["variables"][name]["value"] = True
+                next(item for item in env if item["name"] == env_name)["value"] = "true"
+            return edit
+
+        def passes_enabled(candidate, env):
+            candidate["variables"]["passes_enabled"] = {"value": True}
+
+        cases = {
+            "developer reports on": switch("developer_reports_accepted", "DEVELOPER_REPORTS_ACCEPTED"),
+            "reads on": switch("reads_accepted", "READS_ACCEPTED"),
+            "badge reads on": switch("badge_reads_accepted", "BADGE_READS_ACCEPTED"),
+            "auth routes on": switch("auth_routes_accepted", "AUTH_ROUTES_ACCEPTED"),
+            "second repository": set_env("REPORT_REPOSITORY_IDS", "1461965814,1278135054"),
+            "other repository": set_env("REPORT_REPOSITORY_IDS", "1278135054"),
+            "every repository": set_env("REPORT_REPOSITORY_IDS", "*"),
+            "other owner": set_env("REPORT_OWNER_ID", "1"),
+            "other ci workflow": set_env("REPORT_CI_WORKFLOW", "jwaldrip/stoop/.github/workflows/other.yml@refs/heads/main"),
+            "ci workflow on a branch": set_env("REPORT_CI_WORKFLOW", "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/feature"),
+            "other collector workflow": set_env("REPORT_COLLECTOR_WORKFLOW", "other/repo/.github/workflows/collector.yml@refs/heads/main"),
+            "other proof workflow": set_env("REPORT_PROOF_WORKFLOW", "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main"),
+            "other report audience": set_env("REPORT_AUDIENCE", "https://example.com/v1/reports"),
+            "variable and environment disagree": set_env("REPORTS_ACCEPTED", "false"),
+            "extra environment value": lambda c, e: e.append({"name": "EXTRA_SWITCH", "value": "true"}),
+            "passes enabled": passes_enabled,
+        }
+        for label, edit in cases.items():
+            with self.subTest(label=label):
+                candidate, env = self.enabled_intake()
+                edit(candidate, env)
+                self.assert_rejects("runtime", candidate)
+
+    def test_enabled_intake_is_refused_on_a_created_or_replaced_service(self):
+        for actions in (["create"], ["delete", "create"], ["create", "delete"]):
+            with self.subTest(actions=actions):
+                candidate, _ = self.enabled_intake()
+                resource(candidate, "google_cloud_run_v2_service")["change"]["actions"] = actions
+                result = check("runtime", candidate)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("Cloud Run creation and replacement require reports and totals off", result.stderr)
+
+    def test_intake_can_be_switched_back_off(self):
+        candidate = plan("runtime", existing=True)
+        candidate["prior_state"]["values"]["outputs"]["reports_accepted"] = {"value": True}
+        resource(candidate, "google_cloud_run_v2_service")["change"]["actions"] = ["update"]
+        self.assert_accepts("runtime", candidate)
+
     def test_auth_routes_plan_lock_and_wiring(self):
         lock = "claim and delete stay disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)"
         for existing in (False, True):
