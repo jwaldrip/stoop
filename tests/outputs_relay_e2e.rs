@@ -59,12 +59,14 @@ fn digest_path(root: &Path, kind: &str, bytes: &[u8]) -> PathBuf {
     root.join(kind).join(&hash[..2]).join(&hash[2..])
 }
 
+type Damage = Box<dyn Fn(&Path) + Send>;
+
 enum Reply {
     /// Fill `into` from a copy of a recorded outputs store, optionally damaging it first.
     Bundle {
         source: PathBuf,
         delay: Duration,
-        damage: Option<Box<dyn Fn(&Path) + Send>>,
+        damage: Option<Damage>,
     },
     Miss,
     Error(&'static str, &'static str),
@@ -210,7 +212,7 @@ impl Fixture {
     fn relay(&self, reply: Reply) -> Relay {
         Relay::start(&self.relay_dir.0, reply)
     }
-    fn damaged(&self, damage: Option<Box<dyn Fn(&Path) + Send>>) -> Reply {
+    fn damaged(&self, damage: Option<Damage>) -> Reply {
         Reply::Bundle {
             source: self.bucket.0.clone(),
             delay: Duration::ZERO,
