@@ -18,7 +18,15 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.8.0</h2>
+<h2 id="shipped">Released in 0.9.0</h2>
+<ul>
+  <li>The overlay is the only observer on Linux, macOS, and Windows. <code>--observer auto</code> and <code>--observer overlay</code> both select it; another value exits 2. The Linux ptrace and seccomp tracer, the macOS DTrace observer, and the runtime hooks are removed.</li>
+  <li>A refusal before the mount runs the command once without a proof. When a launch or teardown failure leaves command start or cleanup uncertain, stoop does not run it again and can return 1 without a proof.</li>
+  <li>Proofs from the removed observers are not reused. A tracer proof reports <code>provenance changed</code>, and a proof with runtime-hook evidence is discarded on read, so the next eligible run records again. <code>STOOP_SHIMS</code> and <code>STOOP_MACOS_TRACE</code> print one notice, <code>stoop prune --shims</code> exits 2, and the Action's <code>dtrace</code> input is ignored with a notice. To go back, pin the binary and the action to 0.8.0.</li>
+  <li>Known limits: on macOS, a plain step's bash working in the repository root prevents recording (<a href="ci.html#runner-mounts">runner mounts</a>); a folder rename followed by a read can produce a stale skip (<a href="https://github.com/jwaldrip/stoop/issues/330">issue #330</a>); on tested Ubuntu 26.04 images, forced unprivileged <code>fuse-host</code> mounts and runs the command once, then fails to record (<a href="https://github.com/jwaldrip/stoop/issues/352">issue #352</a>). Windows builds still require source; release archives cover Linux and macOS.</li>
+</ul>
+
+<h2 id="release-0-8-0">Released in 0.8.0</h2>
 <ul>
   <li><code>--observer overlay</code> opts into an overlay observer on Linux, macOS, or Windows. The default observer remains the platform tracer. The overlay observes the checkout and, when enabled, the runtime-hook home. Changes to untracked file contents can be missed; external paths, network traffic, time, and randomness are not tracked. A folder rename followed by a read can produce a stale skip (<a href="https://github.com/jwaldrip/stoop/issues/330">issue #330</a>). Windows builds require source; release archives cover Linux and macOS.</li>
   <li>Unit execution was removed. On a miss, recognized changed-unit placeholders and their owning options are removed before the full command runs; <code>--literal</code> preserves them. Old unit settings produce a warning.</li>
