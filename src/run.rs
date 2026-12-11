@@ -4556,6 +4556,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
             if !import_selected(cx.store, key, &bytes, selected.as_deref()) {
                 result.lookup.hit_idx = None;
                 result.lookup.restore = None;
+                result.lookup.log = None;
                 result.lookup.why = "sync import failed".into();
                 result.lookup.reason_code = "other";
             }
@@ -4564,6 +4565,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
             result.lookup.proofs.clear();
             result.lookup.hit_idx = None;
             result.lookup.restore = None;
+            result.lookup.log = None;
             result.lookup.why = "proof refused after failed command".into();
             result.lookup.reason_code = "other";
         }
@@ -6165,20 +6167,23 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 log: None,
             };
             // The log joins the proof before the outputs are captured: a captured set's manifest
-            // binds the proof's identity, and the log's reason to be unplanned is part of it.
-            let mut stored_log: Option<crate::outputs::StoredLog> = None;
+            // binds the proof's identity, and the log's reason to be unplanned is part of it. The
+            // object itself goes into the store after the capture, which holds the store until the
+            // proof is saved, so a store the capture created is opened by the log rather than the
+            // other way round.
+            let mut pending_log: Option<crate::outputs::PendingLog> = None;
             let unkept = match log {
                 Some(Ok(body)) if body.is_empty() => {
                     proof.log = Some(crate::log::LogRef::empty(now()));
                     None
                 }
-                Some(Ok(body)) => match keep_log(o, &real_root, store.path(), &body) {
-                    Ok(stored) => {
+                Some(Ok(body)) => match prepare_log(o, &body) {
+                    Ok(pending) => {
                         proof
                             .unplannable
                             .push(crate::log::LOG_UNPLANNABLE.to_owned());
-                        proof.log = Some(stored.reference.clone());
-                        stored_log = Some(stored);
+                        proof.log = Some(pending.reference.clone());
+                        pending_log = Some(pending);
                         None
                     }
                     Err(reason) => Some(reason),
@@ -6255,6 +6260,19 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     }
                 }
             }
+            // A log that cannot be installed leaves a proof whose log is missing, which a run that
+            // needs it treats as a miss: the command runs again, as it would for any lost object.
+            let stored_log = pending_log.and_then(|pending| {
+                match store_pending_log(o, &real_root, store.path(), pending) {
+                    Ok(stored) => Some(stored),
+                    Err(reason) => {
+                        if !o.quiet {
+                            eprintln!("stoop: log not stored: {}", safe(&reason));
+                        }
+                        None
+                    }
+                }
+            });
             let digest = proof.digest();
             #[cfg(unix)]
             let shared_proof = if hook.is_none() && !explain {
@@ -7632,45 +7650,44 @@ fn launch_traced(
     (result, log)
 }
 
-/// Keeps the log of a run for the proof about to be saved: the secret guard first, then the
-/// outputs store. Either one refusing leaves the proof without a log, which a run that requires
-/// one will not skip on.
+/// Checks a log before a proof names it: the secret guard first, then whether it can be encoded
+/// and whether there is an outputs store to put it in. A log that fails is not kept, and a run
+/// that requires one will not skip on the proof.
 #[cfg(unix)]
-fn keep_log(
-    o: &Opts,
-    root: &Path,
-    proof_store: &Path,
-    body: &crate::log::Body,
-) -> Result<crate::outputs::StoredLog, String> {
+fn prepare_log(o: &Opts, body: &crate::log::Body) -> Result<crate::outputs::PendingLog, String> {
     let guard = std::sync::Arc::new(crate::capture_guard::Guard::from_process_env()?);
     if let Some(reason) = body.secret_reason(&guard) {
         return Err(reason);
     }
+    if o.resolved_outputs.is_none() {
+        return Err("the outputs store is unavailable".into());
+    }
+    crate::outputs::prepare_log(now(), body)
+}
+
+#[cfg(not(unix))]
+fn prepare_log(_: &Opts, _: &crate::log::Body) -> Result<crate::outputs::PendingLog, String> {
+    Err("storing a log is unavailable on this platform".into())
+}
+
+/// Installs the log in the outputs store and holds the store until the proof is saved.
+fn store_pending_log(
+    o: &Opts,
+    root: &Path,
+    proof_store: &Path,
+    pending: crate::outputs::PendingLog,
+) -> Result<crate::outputs::StoredLog, String> {
     let outputs = o
         .resolved_outputs
         .as_ref()
         .ok_or("the outputs store is unavailable")?;
-    crate::outputs::store_log(
-        &crate::outputs::LogStore {
-            root,
-            proof_store,
-            outputs: &outputs.path,
-            explicit: outputs.explicit,
-            implicit_proof: outputs.implicit_proof,
-        },
-        now(),
-        body,
-    )
-}
-
-#[cfg(not(unix))]
-fn keep_log(
-    _: &Opts,
-    _: &Path,
-    _: &Path,
-    _: &crate::log::Body,
-) -> Result<crate::outputs::StoredLog, String> {
-    Err("storing a log is unavailable on this platform".into())
+    pending.store(&crate::outputs::LogStore {
+        root,
+        proof_store,
+        outputs: &outputs.path,
+        explicit: outputs.explicit,
+        implicit_proof: outputs.implicit_proof,
+    })
 }
 
 struct RecordedStat {

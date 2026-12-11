@@ -746,19 +746,51 @@ impl std::fmt::Display for LogError {
     }
 }
 
+/// A log encoded and named, not yet in a store. A proof can name it before the object exists,
+/// which a run needs: the outputs it captures bind the proof, so the proof has to carry its log
+/// first, and the store is locked by the capture until the proof is saved, so the object can only
+/// be installed after it.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct PendingLog {
+    pub reference: crate::log::LogRef,
+    stored: Vec<u8>,
+}
+
+/// Encodes a log and names it. A log that is too large to keep is refused here.
+pub fn prepare_log(created: u64, body: &crate::log::Body) -> Result<PendingLog, String> {
+    let stored = body.encode();
+    if stored.len() > crate::log::MAX_STORED {
+        return Err("the log is larger than a log can be".into());
+    }
+    Ok(PendingLog {
+        reference: body.reference(created, &stored),
+        stored,
+    })
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+impl PendingLog {
+    /// Installs the object in the outputs store, creating the store when it is not there, and
+    /// holds the store until the proof has been saved.
+    pub fn store(self, spec: &LogStore<'_>) -> Result<StoredLog, String> {
+        #[cfg(unix)]
+        return unix::install_log(spec, self);
+        #[cfg(not(unix))]
+        {
+            let _ = spec;
+            Err("storing a log is unavailable on this platform".into())
+        }
+    }
+}
+
 /// Stores the log of a run for the proof that is about to be saved.
+#[cfg(test)]
 pub fn store_log(
     spec: &LogStore<'_>,
     created: u64,
     body: &crate::log::Body,
 ) -> Result<StoredLog, String> {
-    #[cfg(unix)]
-    return unix::store_log(spec, created, body);
-    #[cfg(not(unix))]
-    {
-        let _ = (spec, created, body);
-        Err("storing a log is unavailable on this platform".into())
-    }
+    prepare_log(created, body)?.store(spec)
 }
 
 /// Reads a log from the local outputs store.
@@ -3554,16 +3586,11 @@ mod unix {
 
     /// Stores a log as one object, named by the digest of its stored bytes, and returns what the
     /// proof records. The store's lock stays held, as a capture's does, until the proof is saved.
-    pub(super) fn store_log(
+    pub(super) fn install_log(
         spec: &LogStore<'_>,
-        created: u64,
-        body: &crate::log::Body,
+        pending: PendingLog,
     ) -> Result<StoredLog, String> {
-        let stored = body.encode();
-        if stored.len() > crate::log::MAX_STORED {
-            return Err("the log is larger than a log can be".into());
-        }
-        let reference = body.reference(created, &stored);
+        let PendingLog { reference, stored } = pending;
         let Some(object) = reference.object.clone() else {
             return Ok(StoredLog {
                 reference,
