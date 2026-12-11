@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# Protect an image from registry cleanup with a tag that is created once and never moved.
+# The deploy identity holds roles/artifactregistry.writer, which can create and read tags
+# but not delete them, and `gcloud artifacts docker tags add` deletes an existing tag
+# before recreating it. The tag name therefore carries the digest, so a tag is only ever
+# created, never re-pointed. The cleanup policy keeps every tag with the serving, rollback
+# or candidate prefix.
 set -euo pipefail
 
 if [[ $# != 3 ]]; then
@@ -7,11 +13,12 @@ if [[ $# != 3 ]]; then
 fi
 repo=$1
 digest=$2
-tag=$3
-if [[ ! "$repo" =~ ^us-central1-docker\.pkg\.dev/[a-z][a-z0-9-]{4,28}[a-z0-9]/collector/stoop-metrics$ ]] || [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || [[ "$tag" != 'serving' && "$tag" != 'rollback' && "$tag" != 'candidate' ]]; then
+kind=$3
+if [[ ! "$repo" =~ ^us-central1-docker\.pkg\.dev/[a-z][a-z0-9-]{4,28}[a-z0-9]/collector/stoop-metrics$ ]] || [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || [[ "$kind" != 'serving' && "$kind" != 'rollback' && "$kind" != 'candidate' ]]; then
   echo 'Invalid image or retention tag.' >&2
   exit 2
 fi
+tag="$kind-${digest#sha256:}"
 
 read_tag() {
   local listed
@@ -31,7 +38,11 @@ if [[ "$actual" == */versions/"$digest" ]]; then
   echo "Retention tag $tag already protects the digest."
   exit 0
 fi
-# Repoint the mutable tag, then read it back. Image references remain digests.
+if [[ -n "$actual" ]]; then
+  # Moving a tag needs tags.delete, which the deploy identity must not hold.
+  echo "Retention tag $tag already points at a different image." >&2
+  exit 1
+fi
 gcloud artifacts docker tags add "$repo@$digest" "$repo:$tag" --quiet
 actual="$(read_tag)"
 if [[ "$actual" != */versions/"$digest" ]]; then

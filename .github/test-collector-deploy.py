@@ -834,48 +834,105 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
         self.assertIn("100% of traffic serves the revision", document)
         self.assertIn("Track that expiry separately", document)
 
-    def test_registry_protection_tag_is_read_back(self):
-        marker = self.directory / "tag-added"
+    def test_registry_protection_tag_is_created_once_and_never_moved(self):
+        package = "projects/stoop-example/locations/us-central1/repositories/collector/packages/stoop-metrics"
+        state = self.directory / "tags.json"
+        calls = self.directory / "gcloud-calls"
+        # Models the registry for the deploy identity (roles/artifactregistry.writer): a tag can be created,
+        # but `docker tags add` on an existing tag deletes it first, which needs tags.delete and is denied.
         self._fake(
             "gcloud",
-            r'''#!/usr/bin/env bash
-set -eu
-if [[ "$1 $2 $3 $4" == "artifacts docker tags list" ]]; then
-  if [[ -f "$MARKER" ]]; then printf '%s\n' "$AFTER"; else printf '%s\n' "$BEFORE"; fi
-elif [[ "$1 $2 $3 $4" == "artifacts docker tags add" ]]; then
-  touch "$MARKER"
-else
-  exit 9
-fi
+            r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ["CALLS"], "a") as log:
+    log.write(json.dumps(args) + "\n")
+tags = json.load(open(os.environ["STATE"]))
+package = os.environ["PACKAGE"]
+if args[:4] == ["artifacts", "docker", "tags", "list"]:
+    if os.environ.get("LIST_FAIL"):
+        sys.exit(1)
+    print(os.environ.get("LIST_RAW") or json.dumps(tags))
+elif args[:4] == ["artifacts", "docker", "tags", "add"]:
+    name = args[5].split(":")[1]
+    if any(t["tag"].endswith("/tags/" + name) for t in tags):
+        sys.stderr.write("PERMISSION_DENIED: artifactregistry.tags.delete\n")
+        sys.exit(1)
+    if not os.environ.get("NOOP_ADD"):
+        tags.append({"image": package, "tag": package + "/tags/" + name,
+                     "version": package + "/versions/" + args[4].split("@")[1]})
+        json.dump(tags, open(os.environ["STATE"], "w"))
+else:
+    sys.exit(9)
 ''',
         )
+        old = "sha256:" + "a" * 64
         digest = "sha256:" + "c" * 64
         repo = "us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics"
-        package = "projects/p/locations/l/repositories/r/packages/i"
-        # Real `gcloud artifacts docker tags list --format=json` entry: image, tag, version (no `name`).
-        tagged = json.dumps([{"image": package, "tag": f"{package}/tags/serving",
-                              "version": f"{package}/versions/{digest}"}])
-        legacy = json.dumps([{"name": f"{package}/tags/serving", "version": f"{package}/versions/{digest}"}])
 
-        def run(before, after, image=repo, tag="serving"):
-            marker.unlink(missing_ok=True)
-            return subprocess.run(
-                ["collector/scripts/protect-image.sh", image, digest, tag], cwd=ROOT,
-                env=self.env | {"MARKER": str(marker), "BEFORE": before, "AFTER": after},
-                capture_output=True, text=True, timeout=5, check=False,
+        def entry(name, version):
+            # Real `gcloud artifacts docker tags list --format=json` entry: image, tag, version (no `name`).
+            return {"image": package, "tag": f"{package}/tags/{name}", "version": f"{package}/versions/{version}"}
+
+        def run(tags, image=repo, kind="candidate", target=digest, **extra):
+            state.write_text(json.dumps(tags))
+            calls.unlink(missing_ok=True)
+            result = subprocess.run(
+                ["collector/scripts/protect-image.sh", image, target, kind], cwd=ROOT,
+                env=self.env | {"STATE": str(state), "CALLS": str(calls), "PACKAGE": package} | extra,
+                capture_output=True, text=True, timeout=10, check=False,
             )
+            added = [json.loads(line) for line in calls.read_text().splitlines()
+                     if json.loads(line)[:4] == ["artifacts", "docker", "tags", "add"]] if calls.exists() else []
+            return result, added
 
-        self.assertEqual(run("[]", tagged).returncode, 0)
-        self.assertTrue(marker.exists())
-        self.assertEqual(run(tagged, "[]").returncode, 0)
-        self.assertFalse(marker.exists())
-        self.assertNotEqual(run("[]", "[]").returncode, 0)
-        self.assertNotEqual(run("not json", tagged).returncode, 0)
-        self.assertNotEqual(run("[]", tagged, image="other/repo").returncode, 0)
-        self.assertNotEqual(run("[]", tagged, tag="unexpected").returncode, 0)
-        # Negative control: the former `name`-keyed shape gcloud never emits must not be accepted.
-        self.assertNotEqual(run("[]", legacy).returncode, 0)
-        self.assertNotEqual(run(legacy, "[]").returncode, 0)
+        name = "candidate-" + "c" * 64
+        result, added = run([])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([a[4:] for a in added], [[f"{repo}@{digest}", f"{repo}:{name}", "--quiet"]])
+        self.assertIn(f"{package}/tags/{name}", state.read_text())
+        for kind in ("serving", "rollback"):
+            with self.subTest(kind=kind):
+                result, added = run([], kind=kind)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(added[0][5], f"{repo}:{kind}-{'c' * 64}")
+        # The first failed deploy left a mutable `candidate` on the old image: it is neither read as a match nor moved.
+        legacy = [entry("candidate", old), entry("serving-" + "a" * 64, old)]
+        result, added = run(legacy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(added), 1)
+        self.assertIn(f"{package}/tags/candidate\"", state.read_text())
+        # Already protected: no write at all.
+        result, added = run([entry(name, digest)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(added, [])
+        # Fail closed: the same-named tag points at a different image; it must not be moved.
+        result, added = run([entry(name, old)])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("different image", result.stderr)
+        self.assertEqual(added, [])
+        # Fail closed: the write is accepted but the readback does not show the digest.
+        result, _ = run([], NOOP_ADD="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("readback failed", result.stderr)
+        # Fail closed: unreadable or unexpected listings and invalid input.
+        self.assertNotEqual(run([], LIST_FAIL="1")[0].returncode, 0)
+        self.assertNotEqual(run([], LIST_RAW="not json")[0].returncode, 0)
+        self.assertNotEqual(run([], LIST_RAW='{"tag": "x"}')[0].returncode, 0)
+        self.assertNotEqual(run([], LIST_RAW=json.dumps([entry(name, digest), entry(name, digest)]))[0].returncode, 0)
+        legacy_shape = [{"name": f"{package}/tags/{name}", "version": f"{package}/versions/{digest}"}]
+        self.assertNotEqual(run(legacy_shape)[0].returncode, 0)
+        self.assertNotEqual(run([], LIST_RAW=json.dumps(legacy_shape))[0].returncode, 0)
+        self.assertEqual(run([], image="other/repo")[0].returncode, 2)
+        self.assertEqual(run([], kind="unexpected")[0].returncode, 2)
+        self.assertEqual(run([], target="sha256:short")[0].returncode, 2)
+        # Negative control: the registry model denies re-pointing, which is what the former mutable tag needed.
+        state.write_text(json.dumps([entry("candidate", old)]))
+        moved = subprocess.run(["gcloud", "artifacts", "docker", "tags", "add", f"{repo}@{digest}", f"{repo}:candidate"],
+                               env=self.env | {"STATE": str(state), "CALLS": str(calls), "PACKAGE": package},
+                               capture_output=True, text=True, timeout=10, check=False)
+        self.assertNotEqual(moved.returncode, 0)
+        self.assertIn("tags.delete", moved.stderr)
 
     def test_runtime_deploy_needs_the_readiness_gate(self):
         def job(text, name):
