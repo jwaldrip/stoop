@@ -2079,7 +2079,7 @@ fn the_secret_guard_refuses_a_credentials_file_by_name_unless_the_path_is_allowe
 fn the_secret_guard_refuses_a_private_key_and_captures_a_public_one() {
     let work = Workspace::new();
     let private = format!(
-        "mkdir out; printf '%s\\n' '-----BEGIN {} KEY-----' > out/k",
+        "mkdir out; printf '%s\\n%s\\n' '-----BEGIN {} KEY-----' 'MIIEvQIBADANBgkqhkiG9w0BAQEFAASC' > out/k",
         "RSA PRIVATE"
     );
     let refused = guarded(&work, &private, &[]);
@@ -2099,6 +2099,16 @@ fn the_secret_guard_refuses_a_private_key_and_captures_a_public_one() {
     );
     passed(&public);
     assert!(work.proof().get("restore").is_some(), "{}", stderr(&public));
+
+    // The control: the marker alone, as in a file that parses PEM, is not a key.
+    let work = Workspace::new();
+    let marker = format!(
+        "mkdir out; printf '%s\\n' '-----BEGIN {} KEY-----' > out/k",
+        "RSA PRIVATE"
+    );
+    let alone = guarded(&work, &marker, &[]);
+    passed(&alone);
+    assert!(work.proof().get("restore").is_some(), "{}", stderr(&alone));
 }
 
 #[test]
