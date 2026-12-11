@@ -180,7 +180,7 @@ test('exports the required environment for each mode and role', async () => {
   }
 });
 
-test('the outputs relay is started and exported only for a job that can read the cache', async () => {
+test('the outputs relay is started and exported only for a job that can read the cache', {skip: process.platform === 'win32' && 'the relay is not started on Windows'}, async () => {
   const started = [];
   const start = async (options) => {
     started.push(options);
@@ -213,7 +213,7 @@ test('the outputs relay is started and exported only for a job that can read the
   assert.equal(quiet.coreApi.vars.STOOP_OUTPUTS_RELAY, undefined);
 });
 
-test('a relay that cannot start, or a runner without a cache service, leaves the job running without one', async () => {
+test('a relay that cannot start, or a runner without a cache service, leaves the job running without one', {skip: process.platform === 'win32' && 'the relay is not started on Windows'}, async () => {
   const ctx = await context();
   Object.assign(ctx, {outputsRelay: true, startRelay: async () => ({reason: 'the socket path is too long'})});
   let state;
