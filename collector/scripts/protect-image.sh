@@ -17,10 +17,10 @@ read_tag() {
   local listed
   listed="$(gcloud artifacts docker tags list "$repo" --format=json)"
   jq -er --arg tag "$tag" '
-    if type != "array" or any(.[]; (.name | type) != "string" or (.version | type) != "string") then
+    if type != "array" or any(.[]; (.tag | type) != "string" or (.version | type) != "string") then
       error("invalid tag listing")
     else
-      [.[] | select(.name | endswith("/tags/" + $tag)) | .version] |
+      [.[] | select(.tag | endswith("/tags/" + $tag)) | .version] |
       if length > 1 then error("duplicate tag") elif length == 0 then "" else .[0] end
     end
   ' <<< "$listed"

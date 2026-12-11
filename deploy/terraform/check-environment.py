@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse DNS apply unless the GitHub environment has the owner gate."""
+"""Refuse DNS apply unless the GitHub environment is main-only with no bypass and no human approval."""
 
 import json
 import sys
@@ -17,13 +17,10 @@ def check(environment, policies):
     rules = environment.get("protection_rules")
     if not isinstance(rules, list):
         raise ValueError("environment protection rules missing")
-    reviewers = [rule for rule in rules if isinstance(rule, dict) and rule.get("type") == "required_reviewers"]
-    if len(reviewers) != 1 or reviewers[0].get("prevent_self_review") is not False:
-        raise ValueError("owner review must be required and self-review allowed")
-    members = reviewers[0].get("reviewers")
-    if not isinstance(members, list) or len(members) != 1 or members[0].get("type") != "User" or members[0].get("reviewer", {}).get("id") != 43164:
-        raise ValueError("required reviewer must be Jason")
-    if any(not isinstance(rule, dict) or rule.get("type") not in {"required_reviewers", "branch_policy"} for rule in rules):
+    # The apply is gated by code (guarded plan, fingerprint, collision checks), not a human approval.
+    if any(isinstance(rule, dict) and rule.get("type") == "required_reviewers" for rule in rules):
+        raise ValueError("environment must not require a reviewer")
+    if any(not isinstance(rule, dict) or rule.get("type") != "branch_policy" for rule in rules):
         raise ValueError("unexpected environment protection rule")
     if not isinstance(policies, dict) or policies.get("total_count") != 1:
         raise ValueError("expected one environment branch policy")

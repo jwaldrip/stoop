@@ -40,9 +40,7 @@ def environment():
     return {
         "name": "production", "can_admins_bypass": False,
         "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
-        "protection_rules": [{"type": "required_reviewers", "prevent_self_review": False,
-                              "reviewers": [{"type": "User", "reviewer": {"id": 43164}}]},
-                             {"type": "branch_policy"}],
+        "protection_rules": [{"type": "branch_policy"}],
     }, {"total_count": 1, "branch_policies": [{"name": "main", "type": "branch"}]}
 
 
@@ -179,19 +177,22 @@ class EnvironmentTest(unittest.TestCase):
                 trust.check_environment(env, branches)
 
     def test_rejections(self):
-        def set_rule(env, value): env["protection_rules"][0].update(value)
+        owner_reviewer = {"type": "required_reviewers", "prevent_self_review": False,
+                          "reviewers": [{"type": "User", "reviewer": {"id": 43164}}]}
         cases = {
             "environment name": lambda e, p: e.update(name="staging"),
             "bypass enabled": lambda e, p: e.update(can_admins_bypass=True),
             "bypass missing": lambda e, p: e.pop("can_admins_bypass"),
             "all branches": lambda e, p: e.update(deployment_branch_policy=None),
             "protected branches": lambda e, p: e["deployment_branch_policy"].update(protected_branches=True),
-            "reviewer missing": lambda e, p: set_rule(e, {"reviewers": []}),
-            "reviewer wrong": lambda e, p: e["protection_rules"][0]["reviewers"][0]["reviewer"].update(id=1),
-            "reviewer team": lambda e, p: e["protection_rules"][0]["reviewers"][0].update(type="Team"),
-            "second reviewer": lambda e, p: e["protection_rules"][0]["reviewers"].append({"type": "User", "reviewer": {"id": 9}}),
-            "self-review disallowed": lambda e, p: set_rule(e, {"prevent_self_review": True}),
-            "self-review missing": lambda e, p: e["protection_rules"][0].pop("prevent_self_review"),
+            "legacy owner reviewer": lambda e, p: e["protection_rules"].append(copy.deepcopy(owner_reviewer)),
+            "other reviewer": lambda e, p: e["protection_rules"].append(
+                {**copy.deepcopy(owner_reviewer), "reviewers": [{"type": "User", "reviewer": {"id": 1}}]}),
+            "team reviewer": lambda e, p: e["protection_rules"].append(
+                {**copy.deepcopy(owner_reviewer), "reviewers": [{"type": "Team", "reviewer": {"id": 1}}]}),
+            "empty reviewer rule": lambda e, p: e["protection_rules"].append(
+                {"type": "required_reviewers", "prevent_self_review": False, "reviewers": []}),
+            "rules missing": lambda e, p: e.pop("protection_rules"),
             "extra rule": lambda e, p: e["protection_rules"].append({"type": "deployment_protection_rule"}),
             "delay": lambda e, p: e["protection_rules"].append({"type": "wait_timer", "wait_timer": 1}),
             "second branch": lambda e, p: p.update(total_count=2, branch_policies=p["branch_policies"] + [{"name": "dev", "type": "branch"}]),
