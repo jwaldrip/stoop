@@ -1414,7 +1414,7 @@ test('a bundle that cannot be made or saved costs a note, never the job', {skip:
   const refused = await publishingJob();
   const original = refused.ctx.cacheApi.save;
   refused.ctx.cacheApi.save = async (paths, key) => {
-    if (key.startsWith('stoop-outputs-v1-')) throw new Error('Unable to reserve cache: quota');
+    if (key.startsWith('stoop-outputs-v2-')) throw new Error('Unable to reserve cache: quota');
     return original.call(refused.ctx.cacheApi, paths, key);
   };
   const quota = await capture(() => finish({...refused.ctx, state: refused.state}));

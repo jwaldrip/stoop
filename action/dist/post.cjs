@@ -69280,7 +69280,7 @@ var USTAR_MAGIC = Buffer.from("ustar\0", "ascii");
 var decoder = new TextDecoder("utf-8", { fatal: true });
 
 // src/lib/outputs-relay.js
-var BUNDLE_PREFIX = "stoop-outputs-v1-";
+var BUNDLE_PREFIX = "stoop-outputs-v2-";
 var MAX_REQUEST_BYTES = 64 * 1024;
 var FETCH_LIMITS = {
   maxCompressedBytes: 5 * 1024 ** 3,
@@ -69288,8 +69288,8 @@ var FETCH_LIMITS = {
   maxEntries: 3e5,
   timeoutMs: 6e5
 };
-function bundleKey(manifest) {
-  return `${BUNDLE_PREFIX}${manifest}`;
+function bundleKey(content) {
+  return `${BUNDLE_PREFIX}${content}`;
 }
 function bundleDirectory(base) {
   return import_node_path2.default.join(base, "outputs-bundle");
@@ -69308,7 +69308,7 @@ var PUBLISH_LIMITS = {
   exportMs: 5 * 60 * 1e3,
   saveMs: 5 * 60 * 1e3
 };
-var short = (manifest) => manifest.slice(0, 12);
+var short = (content) => content.slice(0, 12);
 var mib = (bytes) => Math.max(1, Math.ceil(bytes / MIB));
 var note = (text) => console.log(`stoop: outputs: ${safe(text)}`);
 function parseList(text) {
@@ -69316,9 +69316,9 @@ function parseList(text) {
   for (const line of text.split(/\r?\n/)) {
     const fields = line.split("	");
     if (fields.length !== 3 || !/^[0-9a-f]{64}$/.test(fields[0]) || !/^\d{1,15}$/.test(fields[1]) || !/^\d{1,15}$/.test(fields[2])) continue;
-    bundles.push({ manifest: fields[0], objects: Number(fields[1]), bytes: Number(fields[2]) });
+    bundles.push({ content: fields[0], objects: Number(fields[1]), bytes: Number(fields[2]) });
   }
-  return bundles.sort((a, b) => a.bytes - b.bytes || (a.manifest < b.manifest ? -1 : 1));
+  return bundles.sort((a, b) => a.bytes - b.bytes || (a.content < b.content ? -1 : 1));
 }
 function within(operation, ms) {
   let timer;
@@ -69329,7 +69329,7 @@ function within(operation, ms) {
   return Promise.race([pending, late]).finally(() => clearTimeout(timer));
 }
 async function publishOne({ bundle, bundleArgs, run: run2, cacheApi, base, limits }) {
-  const key = bundleKey(bundle.manifest);
+  const key = bundleKey(bundle.content);
   const directory = bundleDirectory(base);
   try {
     const probe = await within(() => cacheApi.resolve({ key, prefix: key }, bundlePaths(base)), limits.probeMs);
@@ -69338,22 +69338,22 @@ async function publishOne({ bundle, bundleArgs, run: run2, cacheApi, base, limit
     await (0, import_promises3.rm)(directory, { recursive: true, force: true });
     await (0, import_promises3.mkdir)(directory, { recursive: true, mode: 448 });
     try {
-      await run2(bundleArgs(bundle.manifest, directory), limits.exportMs);
+      await run2(bundleArgs(bundle.content, directory), limits.exportMs);
     } catch (error2) {
-      note(`bundle ${short(bundle.manifest)} could not be made: ${describe(error2)}`);
+      note(`bundle ${short(bundle.content)} could not be made: ${describe(error2)}`);
       return "failed";
     }
     const saved = await within(() => cacheApi.save(bundlePaths(base), key), limits.saveMs);
     if (saved.timedOut) return "timeout";
     if (saved.error) {
-      note(`bundle ${short(bundle.manifest)} was not saved: ${describe(saved.error)}`);
+      note(`bundle ${short(bundle.content)} was not saved: ${describe(saved.error)}`);
       return "failed";
     }
     if (typeof saved.value !== "number" || !Number.isFinite(saved.value) || saved.value <= 0) {
-      note(`bundle ${short(bundle.manifest)} was not saved (the cache may already hold it, or refused it)`);
+      note(`bundle ${short(bundle.content)} was not saved (the cache may already hold it, or refused it)`);
       return "declined";
     }
-    note(`saved bundle ${short(bundle.manifest)} (${mib(bundle.bytes)} MiB, ${bundle.objects} objects)`);
+    note(`saved bundle ${short(bundle.content)} (${mib(bundle.bytes)} MiB, ${bundle.objects} objects)`);
     return "saved";
   } finally {
     await (0, import_promises3.rm)(directory, { recursive: true, force: true }).catch(() => {
@@ -69376,12 +69376,12 @@ async function publishBundles(options) {
         break;
       }
       if (bundle.bytes > limits.bundleBytes) {
-        note(`bundle ${short(bundle.manifest)} is ${mib(bundle.bytes)} MiB, over the ${mib(limits.bundleBytes)} MiB limit for one bundle; not saved`);
+        note(`bundle ${short(bundle.content)} is ${mib(bundle.bytes)} MiB, over the ${mib(limits.bundleBytes)} MiB limit for one bundle; not saved`);
         result.skipped += 1;
         continue;
       }
       if (spent + bundle.bytes > limits.jobBytes) {
-        note(`bundle ${short(bundle.manifest)} would take this job past ${mib(limits.jobBytes)} MiB; not saved`);
+        note(`bundle ${short(bundle.content)} would take this job past ${mib(limits.jobBytes)} MiB; not saved`);
         result.skipped += 1;
         continue;
       }
@@ -69538,7 +69538,7 @@ async function publishOutputs(state3, env, cacheApi) {
     cacheApi,
     base: state3.base,
     list: () => run(state3.file, ["outputs", "list", ...stores], env, { quiet: true }),
-    bundleArgs: (manifest, directory) => ["outputs", "bundle", manifest, "--into", directory, ...stores],
+    bundleArgs: (content, directory) => ["outputs", "bundle", content, "--into", directory, ...stores],
     run: (args, timeout) => run(state3.file, args, env, { timeout })
   });
 }

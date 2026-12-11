@@ -104,7 +104,7 @@ USAGE
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
   stoop relay start|flush|stop                  share passes within this job
   stoop outputs list [--store DIR] [--outputs-store DIR]  list the output bundles a job can publish
-  stoop outputs bundle HASH --into DIR           copy one verified output bundle into an empty directory
+  stoop outputs bundle DIGEST --into DIR         copy one verified output bundle into an empty directory
   stoop prune --outputs [--grace DUR]            remove unused local outputs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
                           keeps unrecognized files and locked keys if still over size
@@ -1158,7 +1158,7 @@ fn outputs_command(args: &[OsString]) -> i32 {
     }
     let mut options = Opts::default();
     let mut into: Option<PathBuf> = None;
-    let mut manifest: Option<String> = None;
+    let mut content: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         let flag = args[i].to_str().unwrap_or("");
@@ -1182,11 +1182,11 @@ fn outputs_command(args: &[OsString]) -> i32 {
                 eprintln!("stoop: {flag} given twice");
                 return 2;
             }
-        } else if flag.starts_with("--") || action != "bundle" || manifest.is_some() {
+        } else if flag.starts_with("--") || action != "bundle" || content.is_some() {
             eprintln!("stoop: unknown outputs option {}", safe_workflow(flag));
             return 2;
         } else {
-            manifest = Some(flag.strip_prefix("m-").unwrap_or(flag).to_owned());
+            content = Some(flag.strip_prefix("o-").unwrap_or(flag).to_owned());
         }
         i += 1;
     }
@@ -1201,7 +1201,7 @@ fn outputs_command(args: &[OsString]) -> i32 {
         return match outputs::list_bundles(&root, &proof_store, &outputs, explicit) {
             Ok(bundles) => {
                 for bundle in bundles {
-                    println!("{}\t{}\t{}", bundle.manifest, bundle.objects, bundle.bytes);
+                    println!("{}\t{}\t{}", bundle.content, bundle.objects, bundle.bytes);
                 }
                 0
             }
@@ -1211,15 +1211,15 @@ fn outputs_command(args: &[OsString]) -> i32 {
             }
         };
     }
-    let (Some(manifest), Some(into)) = (manifest, into) else {
-        eprintln!("stoop: outputs bundle needs a manifest digest and --into DIR");
+    let (Some(content), Some(into)) = (content, into) else {
+        eprintln!("stoop: outputs bundle needs a content digest and --into DIR");
         return 2;
     };
-    match outputs::export_bundle(&root, &proof_store, &outputs, explicit, &manifest, &into) {
+    match outputs::export_bundle(&root, &proof_store, &outputs, explicit, &content, &into) {
         Ok(bundle) => {
             println!(
                 "stoop: bundled {} ({} objects, {} bytes)",
-                bundle.manifest, bundle.objects, bundle.bytes
+                bundle.content, bundle.objects, bundle.bytes
             );
             0
         }

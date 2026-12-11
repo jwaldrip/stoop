@@ -29,8 +29,8 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 | `stoop summary` | Print CI ledger totals and append a GitHub job summary when available. |
 | `stoop store attest --scope SCOPE` | Request a GitHub OIDC attestation for the selected store and scope. Check the printed result. |
 | `stoop store verify --scope SCOPE` | Verify a store's attestation; exits 1 on refusal. |
-| `stoop outputs list [--store DIR] [--outputs-store DIR]` | Print one tab-separated line per output manifest a stored proof names and the outputs store holds in full: digest, object count, bytes. Used by CI integrations that publish bundles. |
-| `stoop outputs bundle HASH --into DIR [--store DIR] [--outputs-store DIR]` | Copy one manifest and its objects, each verified against its digest, into an empty private directory. Exits 1 on a missing or damaged member. |
+| `stoop outputs list [--store DIR] [--outputs-store DIR]` | Print one tab-separated line per set of outputs a stored proof names and the outputs store holds in full: content digest, object count, bytes. Proofs that recorded the same outputs share a line. Used by CI integrations that publish bundles. |
+| `stoop outputs bundle DIGEST --into DIR [--store DIR] [--outputs-store DIR]` | Copy one manifest that records the outputs with that content digest, and its objects, each verified against its digest, into an empty private directory. Exits 1 on a missing or damaged member. |
 | `stoop mcp` | Serve stoop to an MCP client. See the MCP section. |
 
 Options go before `--`. Everything after `--` is the command. Useful options:

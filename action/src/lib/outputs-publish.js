@@ -19,25 +19,25 @@ export const PUBLISH_LIMITS = {
   saveMs: 5 * 60 * 1000,
 };
 
-const short = (manifest) => manifest.slice(0, 12);
+const short = (content) => content.slice(0, 12);
 const mib = (bytes) => Math.max(1, Math.ceil(bytes / MIB));
 const note = (text) => console.log(`stoop: outputs: ${safe(text)}`);
 
 /**
- * Reads `stoop outputs list`: one `manifest<TAB>objects<TAB>bytes` line per bundle. A line that is
+ * Reads `stoop outputs list`: one `content<TAB>objects<TAB>bytes` line per bundle. A line that is
  * not exactly that is ignored, so garbage can only mean a bundle is not published. The smallest
  * come first, so a tight budget publishes the most bundles.
  * @param {string} text
- * @returns {{manifest: string, objects: number, bytes: number}[]}
+ * @returns {{content: string, objects: number, bytes: number}[]}
  */
 export function parseList(text) {
   const bundles = [];
   for (const line of text.split(/\r?\n/)) {
     const fields = line.split('\t');
     if (fields.length !== 3 || !/^[0-9a-f]{64}$/.test(fields[0]) || !/^\d{1,15}$/.test(fields[1]) || !/^\d{1,15}$/.test(fields[2])) continue;
-    bundles.push({manifest: fields[0], objects: Number(fields[1]), bytes: Number(fields[2])});
+    bundles.push({content: fields[0], objects: Number(fields[1]), bytes: Number(fields[2])});
   }
-  return bundles.sort((a, b) => a.bytes - b.bytes || (a.manifest < b.manifest ? -1 : 1));
+  return bundles.sort((a, b) => a.bytes - b.bytes || (a.content < b.content ? -1 : 1));
 }
 
 /**
@@ -57,7 +57,7 @@ function within(operation, ms) {
 
 /** @returns {Promise<'saved'|'cached'|'declined'|'failed'|'timeout'>} */
 async function publishOne({bundle, bundleArgs, run, cacheApi, base, limits}) {
-  const key = bundleKey(bundle.manifest);
+  const key = bundleKey(bundle.content);
   const directory = bundleDirectory(base);
   try {
     // One lookup says whether the entry is already there, which saves archiving and uploading it.
@@ -68,22 +68,22 @@ async function publishOne({bundle, bundleArgs, run, cacheApi, base, limits}) {
     await rm(directory, {recursive: true, force: true});
     await mkdir(directory, {recursive: true, mode: 0o700});
     try {
-      await run(bundleArgs(bundle.manifest, directory), limits.exportMs);
+      await run(bundleArgs(bundle.content, directory), limits.exportMs);
     } catch (error) {
-      note(`bundle ${short(bundle.manifest)} could not be made: ${describe(error)}`);
+      note(`bundle ${short(bundle.content)} could not be made: ${describe(error)}`);
       return 'failed';
     }
     const saved = await within(() => cacheApi.save(bundlePaths(base), key), limits.saveMs);
     if (saved.timedOut) return 'timeout';
     if (saved.error) {
-      note(`bundle ${short(bundle.manifest)} was not saved: ${describe(saved.error)}`);
+      note(`bundle ${short(bundle.content)} was not saved: ${describe(saved.error)}`);
       return 'failed';
     }
     if (typeof saved.value !== 'number' || !Number.isFinite(saved.value) || saved.value <= 0) {
-      note(`bundle ${short(bundle.manifest)} was not saved (the cache may already hold it, or refused it)`);
+      note(`bundle ${short(bundle.content)} was not saved (the cache may already hold it, or refused it)`);
       return 'declined';
     }
-    note(`saved bundle ${short(bundle.manifest)} (${mib(bundle.bytes)} MiB, ${bundle.objects} objects)`);
+    note(`saved bundle ${short(bundle.content)} (${mib(bundle.bytes)} MiB, ${bundle.objects} objects)`);
     return 'saved';
   } finally {
     await rm(directory, {recursive: true, force: true}).catch(() => {});
@@ -91,10 +91,11 @@ async function publishOne({bundle, bundleArgs, run, cacheApi, base, limits}) {
 }
 
 /**
- * Saves each bundle the job's proofs name as its own cache entry, keyed by the manifest, unless the
- * cache already holds it. It runs after the proof store is saved and never fails the job: whatever
+ * Saves each set of outputs the job's proofs name as its own cache entry, keyed by what is in it
+ * (its content digest), not by the proof that recorded it, unless the cache already holds it. A
+ * rebuild that changes no output is the same entry. It runs after the proof store is saved and never fails the job: whatever
  * goes wrong costs a later run a restore, never correctness.
- * @param {{list: () => Promise<string>, bundleArgs: (manifest: string, directory: string) => string[],
+ * @param {{list: () => Promise<string>, bundleArgs: (content: string, directory: string) => string[],
  *          run: (args: string[], timeoutMs: number) => Promise<unknown>, cacheApi: any, base: string,
  *          limits?: Partial<typeof PUBLISH_LIMITS>, now?: () => number}} options
  * @returns {Promise<{saved: number, cached: number, skipped: number, failed: number}>}
@@ -115,12 +116,12 @@ export async function publishBundles(options) {
         break;
       }
       if (bundle.bytes > limits.bundleBytes) {
-        note(`bundle ${short(bundle.manifest)} is ${mib(bundle.bytes)} MiB, over the ${mib(limits.bundleBytes)} MiB limit for one bundle; not saved`);
+        note(`bundle ${short(bundle.content)} is ${mib(bundle.bytes)} MiB, over the ${mib(limits.bundleBytes)} MiB limit for one bundle; not saved`);
         result.skipped += 1;
         continue;
       }
       if (spent + bundle.bytes > limits.jobBytes) {
-        note(`bundle ${short(bundle.manifest)} would take this job past ${mib(limits.jobBytes)} MiB; not saved`);
+        note(`bundle ${short(bundle.content)} would take this job past ${mib(limits.jobBytes)} MiB; not saved`);
         result.skipped += 1;
         continue;
       }

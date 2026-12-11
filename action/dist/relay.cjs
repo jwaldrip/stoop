@@ -69026,7 +69026,7 @@ async function unpack(archive, stage, store, workspace, overrides = {}) {
 }
 
 // src/lib/outputs-relay.js
-var BUNDLE_PREFIX = "stoop-outputs-v1-";
+var BUNDLE_PREFIX = "stoop-outputs-v2-";
 var MAX_REQUEST_BYTES = 64 * 1024;
 var REQUEST_TIMEOUT_MS = 1e4;
 var FETCH_LIMITS = {
@@ -69036,8 +69036,8 @@ var FETCH_LIMITS = {
   timeoutMs: 6e5
 };
 var MAX_PARALLEL_FETCHES = 2;
-function bundleKey(manifest) {
-  return `${BUNDLE_PREFIX}${manifest}`;
+function bundleKey(content) {
+  return `${BUNDLE_PREFIX}${content}`;
 }
 function bundleDirectory(base) {
   return import_node_path3.default.join(base, "outputs-bundle");
@@ -69062,7 +69062,7 @@ function classify(error2) {
 }
 async function refusal(request, incoming) {
   if (typeof request !== "object" || request === null || request.op !== "fetch") return "unknown operation";
-  if (typeof request.manifest !== "string" || !/^[0-9a-f]{64}$/.test(request.manifest)) return "invalid manifest digest";
+  if (typeof request.content !== "string" || !/^[0-9a-f]{64}$/.test(request.content)) return "invalid content digest";
   const into = request.into;
   if (typeof into !== "string" || !import_node_path3.default.isAbsolute(into) || import_node_path3.default.dirname(into) !== incoming || !/^fetch-\d+-\d+$/.test(import_node_path3.default.basename(into))) {
     return "the staging directory is not a fresh child of the incoming directory";
@@ -69090,7 +69090,7 @@ async function fetchBundle(options) {
   const refused = await refusal(request, incoming);
   if (refused) return failure("unavailable", refused);
   const { maxCompressedBytes, maxUnpackedBytes, maxEntries, timeoutMs } = { ...FETCH_LIMITS, ...limits };
-  const key = bundleKey(request.manifest);
+  const key = bundleKey(request.content);
   let staging;
   try {
     const found = await cacheApi.resolve({ key, prefix: key }, bundlePaths(base));

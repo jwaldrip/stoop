@@ -247,6 +247,10 @@ impl Fixture {
 }
 
 fn invoke(work: &Path, opts: &[&str], env: &[(&str, &str)]) -> Output {
+    invoke_keyed(work, "capture", opts, env)
+}
+
+fn invoke_keyed(work: &Path, key: &str, opts: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = support::stoop();
     command.env_remove("GITHUB_ACTIONS");
     command
@@ -254,7 +258,7 @@ fn invoke(work: &Path, opts: &[&str], env: &[(&str, &str)]) -> Output {
         .args([
             "run",
             "--key",
-            "capture",
+            key,
             "--ignore-env",
             "STOOP_FULL",
             "--ignore-env",
@@ -337,11 +341,9 @@ fn a_bundle_is_verified_installed_and_then_the_run_is_skipped() {
         &fs::read(fixture.work.0.join(".stoop/proofs/capture.json")).unwrap(),
     )
     .unwrap();
-    let manifest = proof["proofs"][0]["restore"]["manifest"].as_str().unwrap();
-    assert_eq!(
-        requests[0]["manifest"],
-        manifest.strip_prefix("m-").unwrap()
-    );
+    let content = proof["proofs"][0]["restore"]["content"].as_str().unwrap();
+    assert_eq!(requests[0]["content"], content.strip_prefix("o-").unwrap());
+    assert!(requests[0].get("manifest").is_none(), "{requests:?}");
     assert!(fixture.incoming_is_empty());
     // Fetched once: the bundle is in the local store now, so the relay is not asked again.
     fs::remove_dir_all(&out).unwrap();
@@ -539,10 +541,10 @@ fn a_bundle_made_by_stoop_outputs_bundle_is_what_a_fresh_runner_restores() {
         &fs::read(fixture.work.0.join(".stoop/proofs/capture.json")).unwrap(),
     )
     .unwrap();
-    let manifest = proof["proofs"][0]["restore"]["manifest"]
+    let content = proof["proofs"][0]["restore"]["content"]
         .as_str()
         .unwrap()
-        .strip_prefix("m-")
+        .strip_prefix("o-")
         .unwrap()
         .to_owned();
 
@@ -551,7 +553,7 @@ fn a_bundle_made_by_stoop_outputs_bundle_is_what_a_fresh_runner_restores() {
     let stdout = String::from_utf8_lossy(&listed.stdout).into_owned();
     let fields: Vec<&str> = stdout.trim_end().split('\t').collect();
     assert_eq!(fields.len(), 3, "{stdout}");
-    assert_eq!((fields[0], fields[2]), (manifest.as_str(), "3"), "{stdout}");
+    assert_eq!((fields[0], fields[2]), (content.as_str(), "3"), "{stdout}");
 
     let export = Dir::new("export");
     let bundle = export.0.join("bundle");
@@ -561,7 +563,7 @@ fn a_bundle_made_by_stoop_outputs_bundle_is_what_a_fresh_runner_restores() {
         &[
             "outputs",
             "bundle",
-            &manifest,
+            &content,
             "--into",
             bundle.to_str().unwrap(),
         ],
@@ -583,7 +585,7 @@ fn a_bundle_made_by_stoop_outputs_bundle_is_what_a_fresh_runner_restores() {
     assert_eq!(fixture.counter(), b"x", "the command must not run: {text}");
     assert_eq!(fs::read(fixture.work.0.join("out/a")).unwrap(), b"hi");
 
-    // The same call refuses a manifest the store does not hold, and leaves no success behind.
+    // The same call refuses a content digest the store does not hold, and leaves no success behind.
     let other = export.0.join("other");
     fs::DirBuilder::new().mode(0o700).create(&other).unwrap();
     let refused = cli(
@@ -597,6 +599,48 @@ fn a_bundle_made_by_stoop_outputs_bundle_is_what_a_fresh_runner_restores() {
         ],
     );
     assert!(!refused.status.success(), "{}", stderr(&refused));
+}
+
+#[test]
+fn recordings_of_the_same_outputs_are_one_bundle_under_one_content_digest() {
+    let fixture = Fixture::new();
+    for key in ["second", "third"] {
+        // The script records its outputs again only when it has never run in this directory.
+        fs::remove_dir_all(fixture.work.0.join("counter")).unwrap();
+        let again = invoke_keyed(&fixture.work.0, key, &[], &[]);
+        passed(&again);
+        assert!(
+            stderr(&again).contains("stored 5 outputs (3 bytes)"),
+            "{}",
+            stderr(&again)
+        );
+        fs::remove_dir_all(fixture.work.0.join("out")).unwrap();
+    }
+    let mut contents = Vec::new();
+    let mut manifests = Vec::new();
+    for key in ["capture", "second", "third"] {
+        let proof: Value = serde_json::from_slice(
+            &fs::read(fixture.work.0.join(format!(".stoop/proofs/{key}.json"))).unwrap(),
+        )
+        .unwrap();
+        let restore = &proof["proofs"][0]["restore"];
+        contents.push(restore["content"].as_str().unwrap().to_owned());
+        manifests.push(restore["manifest"].as_str().unwrap().to_owned());
+    }
+    // Control: three recordings are three manifests, one per proof key.
+    manifests.sort();
+    manifests.dedup();
+    assert_eq!(manifests.len(), 3, "{manifests:?}");
+    contents.dedup();
+    assert_eq!(contents.len(), 1, "{contents:?}");
+    let listed = cli(&fixture.work.0, &["outputs", "list"]);
+    passed(&listed);
+    let stdout = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert_eq!(
+        stdout.split('\t').next().unwrap(),
+        contents[0].strip_prefix("o-").unwrap()
+    );
 }
 
 #[test]

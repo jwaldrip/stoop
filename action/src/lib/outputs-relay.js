@@ -6,8 +6,8 @@ import {safe} from './log.js';
 import {cachePaths} from './store.js';
 import {ArchiveRefusal, unpack} from './unpack.js';
 
-/** One cache entry per output manifest, named by the manifest's own digest. */
-export const BUNDLE_PREFIX = 'stoop-outputs-v1-';
+/** One cache entry per set of outputs, named by the digest of what is in it. */
+export const BUNDLE_PREFIX = 'stoop-outputs-v2-';
 
 const MAX_REQUEST_BYTES = 64 * 1024;
 const REQUEST_TIMEOUT_MS = 10000;
@@ -19,9 +19,9 @@ const FETCH_LIMITS = {
 };
 const MAX_PARALLEL_FETCHES = 2;
 
-/** @param {string} manifest 64 hex digits, the digest of the manifest */
-export function bundleKey(manifest) {
-  return `${BUNDLE_PREFIX}${manifest}`;
+/** @param {string} content 64 hex digits, the content digest of the outputs */
+export function bundleKey(content) {
+  return `${BUNDLE_PREFIX}${content}`;
 }
 
 /**
@@ -64,7 +64,7 @@ export function classify(error) {
  */
 async function refusal(request, incoming) {
   if (typeof request !== 'object' || request === null || request.op !== 'fetch') return 'unknown operation';
-  if (typeof request.manifest !== 'string' || !/^[0-9a-f]{64}$/.test(request.manifest)) return 'invalid manifest digest';
+  if (typeof request.content !== 'string' || !/^[0-9a-f]{64}$/.test(request.content)) return 'invalid content digest';
   const into = request.into;
   if (typeof into !== 'string' || !path.isAbsolute(into) || path.dirname(into) !== incoming
       || !/^fetch-\d+-\d+$/.test(path.basename(into))) {
@@ -80,7 +80,7 @@ async function refusal(request, incoming) {
 }
 
 /**
- * Answers one fetch: the bundle for a manifest, unpacked into the directory the CLI chose. A hit
+ * Answers one fetch: the bundle for a set of outputs, unpacked into the directory the CLI chose. A hit
  * promises files, not trust: the CLI verifies every digest before any file enters its store.
  * @param {{request: any, cacheApi: any, base: string, work: string, incoming: string, workspace: string,
  *          signal?: AbortSignal, unpackArchive?: Function, limits?: object}} options
@@ -91,7 +91,7 @@ export async function fetchBundle(options) {
   const refused = await refusal(request, incoming);
   if (refused) return failure('unavailable', refused);
   const {maxCompressedBytes, maxUnpackedBytes, maxEntries, timeoutMs} = {...FETCH_LIMITS, ...limits};
-  const key = bundleKey(request.manifest);
+  const key = bundleKey(request.content);
   let staging;
   try {
     const found = await cacheApi.resolve({key, prefix: key}, bundlePaths(base));
