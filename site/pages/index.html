@@ -243,7 +243,7 @@ proof 1 (0s ago):
           <span class="k">scope</span>: test
       - <span class="k">run</span>: cargo fmt --check
       - <span class="k">run</span>: cargo test</code></pre>
-        <p class="aside">The action installs stoop and manages its job cache. The recording job needs <code>id-token: write</code> to attest the store that pull requests can use. See the recipe for the trust limits and <a href="docs/ci.html#runner-mounts">the runner notes</a>.</p>
+        <p class="aside">The action installs stoop and manages its job cache. Give the job <code>id-token: write</code> so the action can attest the store it saves. See the recipe for the trust limits and <a href="docs/ci.html#runner-mounts">the runner notes</a>.</p>
       </div>
       <div class="panel" role="tabpanel" id="s2" aria-labelledby="r2">
         <h3 class="vh">GitLab CI</h3>

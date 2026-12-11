@@ -22,25 +22,27 @@ test('mode table, overrides and malformed entries', () => {
   }
 });
 
-test('role table only records first-attempt default-branch trusted events', () => {
-  const payload = {repository: {default_branch: 'main'}};
-  const base = {GITHUB_RUN_ATTEMPT: '1', GITHUB_REF: 'refs/heads/main'};
+test('role follows cache write access, not the ref, the event or the attempt', () => {
   const cases = [
-    ['push', '1', 'refs/heads/main', payload, 'record', false],
-    ['push', '2', 'refs/heads/main', payload, 'check', false],
-    ['pull_request', '1', 'refs/heads/main', payload, 'check', false],
-    ['schedule', '1', 'refs/heads/main', {}, 'record', true],
-    ['workflow_dispatch', '1', 'refs/heads/feature', payload, 'check', false],
-    ['push', '1', 'refs/tags/v0.4.0', payload, 'check', false],
-    ['pull_request_target', '1', 'refs/heads/main', payload, 'check', false],
-    ['merge_group', '1', 'refs/heads/main', payload, 'check', false],
-    ['schedule', '2', 'refs/heads/main', payload, 'check', false],
-    ['push', '1', 'refs/heads/main', {}, 'check', false],
-    ['workflow_dispatch', '1', 'refs/heads/main', payload, 'record', false],
+    [undefined, 'push', 'record', false],
+    [undefined, 'pull_request', 'record', false],
+    ['write', 'merge_group', 'record', false],
+    ['write-only', 'pull_request', 'record', false],
+    ['write', 'pull_request_target', 'record', false],
+    [undefined, 'schedule', 'record', true],
+    ['write', 'workflow_dispatch', 'record', false],
+    ['read', 'pull_request', 'check', false],
+    ['read', 'push', 'check', false],
+    ['read', 'schedule', 'check', false],
+    ['none', 'push', 'check', false],
+    [' NONE ', 'workflow_dispatch', 'check', false],
   ];
-  for (const [event, attempt, ref, body, role, full] of cases) {
-    const actual = resolveRole({...base, GITHUB_EVENT_NAME: event, GITHUB_RUN_ATTEMPT: attempt, GITHUB_REF: ref}, body);
-    assert.deepEqual(actual, {role, full}, `${event} ${attempt} ${ref}`);
+  for (const [cacheMode, event, role, full] of cases) {
+    // The ref and the attempt are varied on purpose: neither may change the answer.
+    for (const [ref, attempt] of [['refs/heads/main', '1'], ['refs/heads/feature', '1'], ['refs/pull/7/merge', '3'], ['refs/tags/v1', '2']]) {
+      const actual = resolveRole({ACTIONS_CACHE_MODE: cacheMode, GITHUB_EVENT_NAME: event, GITHUB_REF: ref, GITHUB_RUN_ATTEMPT: attempt});
+      assert.deepEqual(actual, {role, full}, `${cacheMode} ${event} ${ref} attempt ${attempt}`);
+    }
   }
 });
 

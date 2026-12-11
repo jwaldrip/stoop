@@ -1100,11 +1100,29 @@ fn store_command(args: &[OsString]) -> i32 {
     } else {
         match attest::verify_store(&store, scope) {
             Ok(verified) => {
+                let origin = match (&verified.run_id, &verified.run_attempt, &verified.sha) {
+                    (Some(run), attempt, sha) => format!(
+                        " (run {}{}{})",
+                        safe_workflow(run),
+                        attempt
+                            .as_ref()
+                            .map(|attempt| format!(" attempt {}", safe_workflow(attempt)))
+                            .unwrap_or_default(),
+                        sha.as_ref()
+                            .map(|sha| {
+                                let short: String = sha.chars().take(12).collect();
+                                format!(", commit {}", safe_workflow(&short))
+                            })
+                            .unwrap_or_default()
+                    ),
+                    _ => String::new(),
+                };
                 println!(
-                    "stoop: store verified: recorded by {} on {} at {}",
+                    "stoop: store verified: recorded by {} on {} at {}{}",
                     safe_workflow(&verified.event),
                     safe_workflow(&verified.git_ref),
-                    safe_workflow(&verified.issued_at)
+                    safe_workflow(&verified.issued_at),
+                    origin
                 );
                 0
             }

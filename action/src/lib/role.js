@@ -1,18 +1,14 @@
+import {canWriteCache} from './store.js';
+
 /**
+ * A job records when it can write the cache, and only checks when it cannot (a read-only cache, such as
+ * a fork's). The ref, the event and the attempt do not decide it: a proof is valid for the command and
+ * the inputs it observed, not for the kind of job that made it. A scheduled run also executes every
+ * command, because a file trace cannot see the clock.
  * @param {NodeJS.ProcessEnv} env
- * @param {object} payload
  * @returns {{role: 'record'|'check', full: boolean}}
  */
-export function resolveRole(env, payload) {
-  const event = env.GITHUB_EVENT_NAME;
-  const ref = env.GITHUB_REF ?? '';
-  const repository = payload && typeof payload === 'object' ? payload.repository : undefined;
-  let branch = repository && typeof repository.default_branch === 'string'
-    ? repository.default_branch : '';
-  if (!branch && event === 'schedule' && ref.startsWith('refs/heads/')) {
-    branch = ref.slice('refs/heads/'.length);
-  }
-  const trusted = event === 'push' || event === 'schedule' || event === 'workflow_dispatch';
-  const record = env.GITHUB_RUN_ATTEMPT === '1' && trusted && branch !== '' && ref === `refs/heads/${branch}`;
-  return {role: record ? 'record' : 'check', full: record && event === 'schedule'};
+export function resolveRole(env) {
+  const record = canWriteCache(env.ACTIONS_CACHE_MODE);
+  return {role: record ? 'record' : 'check', full: record && env.GITHUB_EVENT_NAME === 'schedule'};
 }

@@ -1,6 +1,6 @@
 import * as core from '@actions/core';
 import {renameSync} from 'node:fs';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {access, mkdtemp, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {cacheBackend, CacheUnavailable} from './lib/cache-backend.js';
@@ -17,16 +17,6 @@ import {ArchiveRefusal, unpack} from './lib/unpack.js';
 
 const COMMAND_TIMEOUT_MS = 30000;
 const RESTORE_LIMITS = {timeoutMs: 120000, maxCompressedBytes: 300 * 1024 * 1024};
-
-/** @param {NodeJS.ProcessEnv} env */
-async function eventPayload(env) {
-  if (!env.GITHUB_EVENT_PATH) return {};
-  try {
-    return JSON.parse(await readFile(env.GITHUB_EVENT_PATH, 'utf8'));
-  } catch {
-    return {};
-  }
-}
 
 /**
  * Runs an operation for at most `timeoutMs`. Its signal aborts once the call settles, so a late
@@ -115,7 +105,11 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
       check(signal);
       await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), {...limits, signal});
       check(signal);
-      if ((role !== 'record' || env.ACTIONS_ID_TOKEN_REQUEST_URL !== undefined)
+      // An attested store must verify, whoever made it. An unattested one is used only by a job that
+      // cannot attest itself, as before; a job that cannot write the cache always verifies.
+      const attested = await access(path.join(staged, 'attest-v1.json')).then(() => true, () => false);
+      check(signal);
+      if ((role !== 'record' || env.ACTIONS_ID_TOKEN_REQUEST_URL !== undefined || attested)
         && !(await verified(file, env, staged, keys.scope, signal))) {
         check(signal);
         return {storeState: role === 'record' ? 'cold' : 'untrusted', restoredKey};
@@ -187,7 +181,7 @@ function exportEnvironment(coreApi, env, state) {
  * fingerprint failure falls back to the shim, preserving the installed version's cache scope.
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, actionDir: string, inputMode: string,
  *          inputScope: string, inputLookupTimeout?: string, inputDtrace?: string, binary: string,
- *          manifest?: object, payload?: object, testBaseUrl?: string, limits?: object,
+ *          manifest?: object, testBaseUrl?: string, limits?: object,
  *          unpackArchive?: Function}} options
  */
 export async function setup(options) {
@@ -206,7 +200,7 @@ export async function setup(options) {
     warn(coreApi, 'invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job');
     resolved.mode = 'off';
   }
-  const role = resolveRole(env, options.payload ?? (await eventPayload(env)));
+  const role = resolveRole(env);
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
   // No prior step's files may be exposed through STOOP_STORE, even if no restore is attempted.
