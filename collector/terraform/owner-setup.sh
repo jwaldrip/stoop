@@ -277,7 +277,7 @@ list_providers() {
 configure_environment() {
   local environment=$1 count=0
   notice "Create or update the $environment environment."
-  local env_json='{"wait_timer":0,"prevent_self_review":false,"reviewers":[{"type":"User","id":43164}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true},"can_admins_bypass":false}'
+  local env_json='{"wait_timer":0,"prevent_self_review":false,"reviewers":[],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true},"can_admins_bypass":false}'
   if [[ $mode == print ]]; then printf '# '; fi
   printf 'printf %%s %q | ' "$env_json"; show_plain gh api --method PUT "$api/environments/$environment" --input -
   if [[ $mode != print ]]; then

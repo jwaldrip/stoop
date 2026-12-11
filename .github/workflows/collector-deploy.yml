@@ -294,6 +294,10 @@ jobs:
       - uses: google-github-actions/setup-gcloud@e427ad8a34f8676edf47cf7d7925499adf3eb74f # v2
         with:
           version: '580.0.0'
+      - name: Require ready DNS and certificate
+        shell: bash
+        # stoop: unwrapped -- reads the Firebase Hosting custom domain state
+        run: collector/scripts/check-domain-ready.sh "$METRICS_GCP_PROJECT"
       - uses: hashicorp/setup-terraform@b9cd54a3c349d3f38e8881555d616ced269862dd # v3
         with:
           terraform_version: '1.15.8'

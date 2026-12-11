@@ -24,7 +24,7 @@ For the first deployment, a reused blob remains eligible for lifecycle deletion 
 
 An empty bucket, empty Firestore collections, and a Cloud Run service with zero instances incur no storage or idle-instance charge. Uploads, Firestore operations, request handling, and retained bytes are billed under [Cloud Storage](https://cloud.google.com/storage/pricing), [Firestore](https://cloud.google.com/firestore/pricing), and [Cloud Run](https://cloud.google.com/run/pricing) pricing. The fake GCS emulator does not validate signed URL signatures or XML precondition headers. The tests adapt the header to an emulator precondition; production GCS and IAM enforcement remain unproven until owner setup, `passes-verify`, and a live probe.
 
-## Trust and approval
+## Trust and deployment gates
 
 The provider accepts only push runs on `main` from repository ID `1461965814`, owner ID `43164`, through `.github/workflows/collector.yml` and `.github/workflows/collector-deploy.yml`. It maps the immutable subject to:
 
@@ -37,7 +37,32 @@ The provider accepts only push runs on `main` from repository ID `1461965814`, o
 
 The run account's direct `serviceAccountUser` binding is limited to deploy-apply. The trusted human owner and permitted Google-managed agents may also have project or inherited authority. Deploy-apply can deploy code that reads the runtime secret and data. Bootstrap-apply has separate Firestore owner, log configuration and secret-version creation authority. The retired identities `stoop-metrics-apply`, `stoop-metrics-bootstrap`, `stoop-metrics-deploy` and `stoop-metrics-proof`, and the old WIF attributes, receive no grants.
 
-Both environments require reviewer ID `43164`, prohibit administrator bypass and allow only `main`. Self-review is allowed, so this is not an independent-person approval. The repository owner can change the workflow, its variables and the pinned owner secret. IAM checks depend on the human owner, that GitHub owner and reviewer, Google, Workspace super administrators, and the explicitly exempt Google-managed service agents. The checks do not establish the trustworthiness of any of them.
+No environment pauses a deployment for a person. `production-bootstrap` and `production` prohibit administrator bypass, allow only `main`, and carry no required reviewer and no wait timer. The controls are code: the main-only branch policy, the `check-trust.py environment` readback (preflight, bootstrap and deploy each refuse an environment with a reviewer, a timer, an extra rule, another branch or administrator bypass), the cloud trust check, the read-only plan whose action counts each apply must match, and the readiness gate below. The repository owner can change the workflow, its variables and the pinned owner secret. IAM checks depend on the human owner, that GitHub owner, Google, Workspace super administrators, and the explicitly exempt Google-managed service agents. The checks do not establish the trustworthiness of any of them.
+
+The `plan_runtime` job runs `collector/scripts/check-domain-ready.sh` before the plan. It reads the Firebase Hosting custom domain `metrics.stoop.build` with the plan identity's token and fails unless `hostState` is `HOST_ACTIVE`, `ownershipState` is `OWNERSHIP_ACTIVE`, the certificate is `CERT_ACTIVE` and `issues` is empty. An unreadable response, a failed read or a missing domain also fails. `deploy` needs `plan_runtime`, so nothing deploys until the gate passes. It replaces the human check that used to precede the production approval.
+
+### Removing the reviewers (one-time order)
+
+The checkers require the final state, so the owner removes the reviewer rule from `production-bootstrap`, `production` and `stoop-dns-production` once, before merging the change that removes the approvals. Every step that can run before the merge fails closed and changes nothing in the cloud:
+
+```bash
+repo=jwaldrip/stoop
+env_json='{"wait_timer":0,"prevent_self_review":false,"reviewers":[],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true},"can_admins_bypass":false}'
+for environment in production-bootstrap production stoop-dns-production; do
+  printf '%s' "$env_json" | gh api --method PUT "repos/$repo/environments/$environment" --input -
+  gh api "repos/$repo/environments/$environment" > "$tmp/env-$environment.json"
+  gh api "repos/$repo/environments/$environment/deployment-branch-policies" > "$tmp/branches-$environment.json"
+done
+for environment in production-bootstrap production; do
+  python3 collector/terraform/check-trust.py environment "$tmp/env-$environment.json" "$tmp/branches-$environment.json"
+done
+python3 deploy/terraform/check-environment.py "$tmp/env-stoop-dns-production.json" "$tmp/branches-stoop-dns-production.json"
+```
+
+1. Run the block above. The PUT keeps each environment's `main` branch policy and administrator-bypass setting; the readback checks must exit 0 for all three.
+2. Merge the pull request. Its push to `main` runs the new checkers and deploys without a pause once the readiness gate passes.
+
+If the pull request is merged first, the push run fails closed at the environment check (collector preflight, DNS preflight) because reviewers remain. Remove them as above and re-run the failed jobs in the Actions UI. Between step 1 and the merge, a `main` push that still runs the old checker also fails closed at its environment check, before any cloud authentication.
 
 For impersonation-capable project roles, Google service-agent exemptions are limited to these exact principal and predefined-role pairs, where `N` is the project number:
 
@@ -65,7 +90,7 @@ The same-repository `workflow_call` explicitly passes this secret from the calle
 
 The checks read project and ancestor IAM, both effective key restrictions and the unfiltered, paginated source organization policies at every scope, every listed service-account policy and user-managed key inventory, and current role definitions on project, ancestor and service-account bindings. Planned project and account roles are also read and checked before grant, even when no binding exists yet. Effective policies alone can omit conditions, so conditional source policies are rejected. They inspect the reviewed secret, state bucket, custom role and complete provider configuration. These are point-in-time observations, not protection against subsequent changes by the trusted owner, Google or other authorities. The checks do not enumerate all resource-level data-plane grants or indirect authority outside the inspected policies. An unreadable role or policy fails closed.
 
-Plan can read logs, IAM metadata and the two state objects. Its preview copies state to a local backend rather than locking remote state. State or resources can change before apply. Each approved apply regenerates a locked plan and compares action counts to the preview; matching counts do not prove every value is identical.
+Plan can read logs, IAM metadata and the two state objects. Its preview copies state to a local backend rather than locking remote state. State or resources can change before apply. Each apply regenerates a locked plan and compares action counts to the preview; matching counts do not prove every value is identical.
 
 ## Owner setup runbook
 
@@ -105,7 +130,7 @@ collector/terraform/owner-setup.sh apply "$project" "$number" "$bucket"
 
 Setup rejects `CLOUDSDK_AUTH_IMPERSONATE_SERVICE_ACCOUNT` and `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` when set, reads `gcloud config get auth/impersonate_service_account`, and requires exactly one active non-service-account user from `gcloud auth list --filter=status:ACTIVE --format='value(account)'`. It derives the digest locally without logging its input. Before any write, it refuses `METRICS_DEPLOYER`, the legacy owner variable, an existing owner secret, or conflicting values in the four configuration variables. It reads secret metadata, not the secret value. The project number, immutable GitHub subject and pre-existing bucket's uniform access, public access prevention and versioning must match.
 
-Setup inventories both environments and branch policies before changing either. Existing rules must be compatible with reviewer 43164, no custom or extra reviewer/timer, and at most the `main` branch rule.
+Setup inventories both environments and branch policies before changing either. Existing rules must have no wait timer and at most the `main` branch rule; a former sole reviewer 43164 is tolerated here because setup's write removes it.
 
 ### 2. APIs, first cloud trust preflight, then Firebase
 
@@ -165,7 +190,7 @@ The operator needs permission to read and set organization policies at the chose
 For each environment, setup uses the following payload and only adds a `main` policy when absent:
 
 ```bash
-env_json='{"wait_timer":0,"prevent_self_review":false,"reviewers":[{"type":"User","id":43164}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true},"can_admins_bypass":false}'
+env_json='{"wait_timer":0,"prevent_self_review":false,"reviewers":[],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true},"can_admins_bypass":false}'
 for environment in production-bootstrap production; do
   printf '%s' "$env_json" | gh api --method PUT "$api/environments/$environment" --input -
   # Only when the inspected branch-policy list is empty:
@@ -318,9 +343,9 @@ gcloud billing budgets list --billing-project="$project" --billing-account="${bi
 
 #### STOOP-LOGS-01: prerequisite before first deploy
 
-Before approving bootstrap, inventory and read back the project, folder and organization sinks, their destinations and `_Default` bucket retention. The direct Cloud Run and Firebase Hosting routes are public on first deploy. Before approving production, verify Firebase Hosting `webrequests` logging after bootstrap creates the site. Review aggregated sinks, filters and exclusions, and determine every destination that can store or export request logs and its retention.
+Before the main push that starts the first deploy, inventory and read back the project, folder and organization sinks, their destinations and `_Default` bucket retention. The direct Cloud Run and Firebase Hosting routes are public on first deploy. After bootstrap creates the site, verify Firebase Hosting `webrequests` logging before re-running the runtime jobs that the readiness gate stopped. Review aggregated sinks, filters and exclusions, and determine every destination that can store or export request logs and its retention.
 
-Confirm the complete project ancestry from Resource Manager, including whether the project has no folder or organization. Obtain a complete, paginated sink inventory at every applicable scope, list log buckets in every location, and inspect retention at each receiving destination. Inspect the [Cloud Logging integration](https://firebase.google.com/docs/hosting/web-request-logs-and-metrics#link_to_cloud_logging_and_monitor_your_data_usage) to establish which Hosting sites export `webrequests`. If the site does not exist yet, verify its configuration and destinations after bootstrap and before production approval. An empty request-log sample does not prove requests are unlogged. If any scope, inventory, destination or retention cannot be verified, do not approve production.
+Confirm the complete project ancestry from Resource Manager, including whether the project has no folder or organization. Obtain a complete, paginated sink inventory at every applicable scope, list log buckets in every location, and inspect retention at each receiving destination. Inspect the [Cloud Logging integration](https://firebase.google.com/docs/hosting/web-request-logs-and-metrics#link_to_cloud_logging_and_monitor_your_data_usage) to establish which Hosting sites export `webrequests`. If the site does not exist yet, verify its configuration and destinations after bootstrap and before the runtime deploy. An empty request-log sample does not prove requests are unlogged. If any scope, inventory, destination or retention cannot be verified, do not start the runtime deploy.
 
 An integration that shows the first-run **Get started** onboarding wizard, rather than an existing product-export configuration, satisfies the Hosting configuration check as un-onboarded. Do not finish the wizard during verification.
 
@@ -357,7 +382,7 @@ Report intake requires a GitHub Actions OIDC token with audience `https://metric
 
 ### 7. Activate, verify deployment and read back DNS
 
-The push to `main` runs plans and protected applies. Before approving bootstrap, complete the budget, available log inventory, trust and independent review gates. After bootstrap, verify Hosting logging and domain readiness before approving production. Review each environment prompt and plan summary before approval. Never dispatch the release workflow from a workstation.
+The push to `main` runs plans and applies with no approval pause. Before the main push that starts the first deploy, complete the budget, available log inventory, trust and independent review gates. On a first deploy, bootstrap creates the Hosting site and domain, and the readiness gate then stops the run; verify Hosting logging and domain readiness in that stop. Never dispatch the release workflow from a workstation.
 Plan previews list changed resource addresses and attribute names without values; failures report redacted diagnostics, and post-apply drift is listed in the step summary.
 
 Set `rollout_pr` to the reviewed rollout PR number. For the first deployment, use the all-off baseline PR, not an earlier rollout whose merge was superseded. The merge OID, not the current main tip, selects the run. If the merge was superseded, stop and review the later change before using its run. A main push must change a collector input to run both collector gates and reach release; a successful workflow that skipped release is not a deployment.
@@ -371,16 +396,14 @@ export main_sha
 run_id=$(gh run list --repo "$repo" --workflow collector.yml --branch main --limit 100 --json databaseId,headSha,event --jq '.[] | select(.headSha == env.main_sha and .event == "push") | .databaseId' | head -n 1)
 [[ "$run_id" =~ ^[0-9]+$ ]]
 gh run view "$run_id" --repo "$repo" --json headSha,status,conclusion,jobs,url | jq -e --arg sha "$main_sha" '.headSha == $sha'
-gh api "$api/actions/runs/$run_id/pending_deployments"
 ```
 
-When the bootstrap job is required, review its plan summary and approve `production-bootstrap` through GitHub. On a first deployment, wait for that job to create the Hosting custom domain; on later deployments the bootstrap job may be skipped. Do not approve `production` yet. The proof job contacts the public domain after deployment, so DNS and the certificate must be ready before that approval.
+When the bootstrap job is required, it applies its plan without a pause; read the plan summary in the run. On a first deployment it creates the Hosting custom domain, and `plan_runtime` then stops at `Require ready DNS and certificate` until DNS and the certificate are active. On later deployments the bootstrap job may be skipped and the gate passes at once. The proof job contacts the public domain after deployment, which is why readiness is enforced before the runtime deploys.
 
 Read the domain's requested records and compare them with authoritative DNS:
 
 ```bash
 gh run view "$run_id" --repo "$repo" --json headSha,status,conclusion,jobs,url
-gh api "$api/actions/runs/$run_id/pending_deployments"
 token=$(gcloud auth print-access-token)
 curl --silent --show-error --fail-with-body --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "https://firebasehosting.googleapis.com/v1beta1/projects/$project/sites/$project-metrics/customDomains/metrics.stoop.build" > "$tmp/domain.json"
 unset token
@@ -391,10 +414,10 @@ dig +short CNAME metrics.stoop.build
 dig +short A metrics.stoop.build
 dig +short AAAA metrics.stoop.build
 dig +short TXT metrics.stoop.build
-if jq -e '.hostState == "HOST_ACTIVE" and .ownershipState == "OWNERSHIP_ACTIVE" and .cert.state == "CERT_ACTIVE" and ((.issues // []) | length == 0)' "$tmp/domain.json" >/dev/null; then echo 'DNS and certificate ready'; else echo 'STOP: DNS or certificate is not ready; do not approve production.' >&2; fi
+if jq -e '.hostState == "HOST_ACTIVE" and .ownershipState == "OWNERSHIP_ACTIVE" and .cert.state == "CERT_ACTIVE" and ((.issues // []) | length == 0)' "$tmp/domain.json" >/dev/null; then echo 'DNS and certificate ready'; else echo 'STOP: DNS or certificate is not ready; the runtime deploy stops at the readiness gate.' >&2; fi
 ```
 
-Use the DNS owner's approved change path for exactly the records in `requiredDnsUpdates`; do not invent record values. Repeat the domain and DNS readback until it prints `DNS and certificate ready`. Only then review the runtime plan summary and approve `production`.
+Use the DNS owner's approved change path for exactly the records in `requiredDnsUpdates`; do not invent record values. Repeat the domain and DNS readback until it prints `DNS and certificate ready`, then re-run the failed jobs of the run in the Actions UI. The gate passes and the runtime deploys.
 
 ```bash
 gh run watch "$run_id" --repo "$repo" --exit-status
@@ -421,7 +444,7 @@ After containment and DNS readiness, restore through a reviewed main-branch chan
 
 Do not enable CI reporting until the all-off baseline has passed its deployment and logging proof and the separately reviewed change enabling authenticated reports on the existing service has passed deployment proof. Totals remain off. Keep the CI opt-in unset until that change is proven. Reporting jobs have token permission only on default-branch pushes.
 
-This change modifies the plan checker, so preflight requests `production-bootstrap` again even when its plan is a no-op. Review and approve that run's bootstrap plan first, then inspect the runtime plan and approve `production`. Keep `METRICS_CI_REPORT` unset through the deploy and its proof; enabling it is a separate owner action after proof.
+This change modifies the plan checker, so preflight runs `production-bootstrap` again even when its plan is a no-op. It applies without a pause, and the runtime deploy follows the readiness gate. Keep `METRICS_CI_REPORT` unset through the deploy and its proof; enabling it is a separate owner action after proof.
 
 Cloud Run is configured for at most two instances; each instance allows 60 report requests per repository per minute and 300 overall per minute. With two continuously running instances, that repository limit permits a nominal 172,920 requests over 24 hours including the initial bucket, or at most 518,760 document writes if each creates a job with three writes. These process-local limits are not a durable fleet-wide quota: restarts, overlapping revisions and scaling behavior can raise the actual total. Updates can write one document. The 20,000-new-job daily count check can overshoot under concurrency and does not cap updates, reads, retries, or total billing. Review the $25 budget alert and recipients; it is not a spending cap.
 

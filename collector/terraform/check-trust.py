@@ -294,17 +294,11 @@ def check_environment(environment, policies):
         "protected_branches": False, "custom_branch_policies": True,
     }, "environment branch policy differs")
     rules = array(env.get("protection_rules"), "environment protection_rules")
-    reviewers = [r for r in rules if isinstance(r, dict) and r.get("type") == "required_reviewers"]
-    require(len(reviewers) == 1, "environment requires exactly one reviewer rule")
-    require(reviewers[0].get("prevent_self_review") is False, "self review setting differs")
-    require(reviewers[0].get("reviewers") and len(reviewers[0]["reviewers"]) == 1,
-            "environment requires exactly one reviewer")
-    reviewer = obj(reviewers[0]["reviewers"][0], "reviewer")
-    require(reviewer.get("type") == "User" and obj(reviewer.get("reviewer"), "reviewer identity").get("id") == 43164,
-            "environment reviewer differs")
+    # Deployment is gated by code (trust checks, plans, readiness), not by a human approval.
     for rule in rules:
         require(isinstance(rule, dict), "invalid environment rule")
-        require(rule.get("type") in {"required_reviewers", "branch_policy"} or
+        require(rule.get("type") != "required_reviewers", "environment must not require a reviewer")
+        require(rule.get("type") == "branch_policy" or
                 (rule.get("type") == "wait_timer" and rule.get("wait_timer") == 0),
                 "unexpected environment protection rule")
     p = obj(policies, "branch policies")

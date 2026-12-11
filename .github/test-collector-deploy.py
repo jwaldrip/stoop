@@ -789,9 +789,9 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
         heading = "#### STOOP-LOGS-01: prerequisite before first deploy"
         activation = "### 7. Activate, verify deployment and read back DNS"
         required = (
-            "Before approving bootstrap, inventory and read back",
+            "Before the main push that starts the first deploy, inventory and read back",
             "The direct Cloud Run and Firebase Hosting routes are public on first deploy.",
-            "Before approving production, verify Firebase Hosting `webrequests` logging after bootstrap creates the site.",
+            "After bootstrap creates the site, verify Firebase Hosting `webrequests` logging before re-running the runtime jobs that the readiness gate stopped.",
             'gcloud logging sinks list --project="$project"',
             'gcloud logging sinks list --folder="$folder"',
             'gcloud logging sinks list --organization="$org"',
@@ -800,7 +800,7 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
             'logName:"firebasehosting.googleapis.com%2Fwebrequests"',
             "Cloud Logging integration",
             "An empty request-log sample does not prove requests are unlogged.",
-            "If any scope, inventory, destination or retention cannot be verified, do not approve production.",
+            "If any scope, inventory, destination or retention cannot be verified, do not start the runtime deploy.",
         )
 
         def require_gate(text):
@@ -812,7 +812,7 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
             for marker in required:
                 self.assertIn(marker, section)
             self.assertIn(
-                "Before approving bootstrap, complete the budget, available log inventory, trust and independent review gates.",
+                "Before the main push that starts the first deploy, complete the budget, available log inventory, trust and independent review gates.",
                 text[end:],
             )
             return start, end, section
@@ -851,8 +851,11 @@ fi
         )
         digest = "sha256:" + "c" * 64
         repo = "us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics"
-        tagged = json.dumps([{"name": "projects/p/locations/l/repositories/r/packages/i/tags/serving",
-                              "version": f"projects/p/locations/l/repositories/r/packages/i/versions/{digest}"}])
+        package = "projects/p/locations/l/repositories/r/packages/i"
+        # Real `gcloud artifacts docker tags list --format=json` entry: image, tag, version (no `name`).
+        tagged = json.dumps([{"image": package, "tag": f"{package}/tags/serving",
+                              "version": f"{package}/versions/{digest}"}])
+        legacy = json.dumps([{"name": f"{package}/tags/serving", "version": f"{package}/versions/{digest}"}])
 
         def run(before, after, image=repo, tag="serving"):
             marker.unlink(missing_ok=True)
@@ -870,6 +873,146 @@ fi
         self.assertNotEqual(run("not json", tagged).returncode, 0)
         self.assertNotEqual(run("[]", tagged, image="other/repo").returncode, 0)
         self.assertNotEqual(run("[]", tagged, tag="unexpected").returncode, 0)
+        # Negative control: the former `name`-keyed shape gcloud never emits must not be accepted.
+        self.assertNotEqual(run("[]", legacy).returncode, 0)
+        self.assertNotEqual(run(legacy, "[]").returncode, 0)
+
+    def test_runtime_deploy_needs_the_readiness_gate(self):
+        def job(text, name):
+            match = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [a-z_]+:\n|\Z)", text)
+            self.assertIsNotNone(match, name)
+            return match.group(1)
+
+        def gated(text):
+            plan = job(text, "plan_runtime")
+            gate = plan.find("- name: Require ready DNS and certificate")
+            preview = plan.find("- name: Preview runtime plan")
+            self.assertGreaterEqual(gate, 0)
+            self.assertGreater(preview, gate)
+            self.assertIn('collector/scripts/check-domain-ready.sh "$METRICS_GCP_PROJECT"', plan[gate:preview])
+            self.assertIn("service_account: stoop-metrics-plan@", plan[:gate])
+            self.assertIn("needs.plan_runtime.result == 'success'", job(text, "deploy"))
+
+        gated(TEXT)
+        step = re.search(r"(?ms)^      - name: Require ready DNS and certificate\n.*?(?=^      - )", TEXT)
+        self.assertIsNotNone(step)
+        with self.assertRaises(AssertionError):
+            gated(TEXT.replace(step.group(0), "", 1))
+        with self.assertRaises(AssertionError):
+            gated(TEXT.replace("needs.plan_runtime.result == 'success'", "true", 1))
+        self.assertNotIn("required_reviewers", TEXT)
+        self.assertEqual(TEXT.count("python3 collector/terraform/check-trust.py environment"), 3)
+
+    def domain_gate(self, domain, curl_rc=0, token="tok-secret", script=None):
+        self._fake("gcloud", r'''#!/usr/bin/env bash
+set -eu
+if [[ "$*" == "auth print-access-token" ]]; then
+  [[ -n "${MOCK_TOKEN_OK-1}" ]] || exit 9
+  printf '%s\n' "$MOCK_TOKEN"
+else
+  echo "unexpected gcloud command" >&2
+  exit 90
+fi
+''')
+        self._fake("curl", r'''#!/usr/bin/env bash
+set -eu
+printf '%s\n' "$*" > "$CURL_ARGS"
+while [[ $# -gt 0 ]]; do
+  if [[ "$1" == --config ]]; then cat "$2" > "$CURL_CONFIG"; shift; fi
+  shift
+done
+[[ "${CURL_RC:-0}" == 0 ]] || exit "$CURL_RC"
+printf '%s\n' "$MOCK_DOMAIN"
+''')
+        args = self.directory / "curl-args"
+        config = self.directory / "curl-config"
+        env = self.env | {
+            "MOCK_DOMAIN": domain if isinstance(domain, str) else json.dumps(domain),
+            "MOCK_TOKEN": token or "", "MOCK_TOKEN_OK": "" if token is None else "1",
+            "CURL_RC": str(curl_rc), "CURL_ARGS": str(args), "CURL_CONFIG": str(config),
+            "TMPDIR": str(self.directory),
+        }
+        result = subprocess.run(
+            [str(script or ROOT / "collector/scripts/check-domain-ready.sh"), "stoop-example"], cwd=ROOT, env=env,
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        return result, args, config
+
+    @staticmethod
+    def ready_domain(**changes):
+        domain = {"hostState": "HOST_ACTIVE", "ownershipState": "OWNERSHIP_ACTIVE",
+                  "cert": {"state": "CERT_ACTIVE"}, "issues": []}
+        domain.update(changes)
+        return domain
+
+    def test_domain_readiness_gate_passes_only_when_everything_is_active(self):
+        result, args, config = self.domain_gate(self.ready_domain())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "DNS and certificate ready")
+        self.assertIn("/projects/stoop-example/sites/stoop-example-metrics/customDomains/metrics.stoop.build", args.read_text())
+        self.assertIn("Authorization: Bearer tok-secret", config.read_text())
+        self.assertNotIn("tok-secret", args.read_text() + result.stdout + result.stderr)
+        absent_issues = self.ready_domain()
+        absent_issues.pop("issues")
+        self.assertEqual(self.domain_gate(absent_issues)[0].returncode, 0)
+        not_ready = {
+            "host not active": self.ready_domain(hostState="HOST_UNHEALTHY"),
+            "ownership pending": self.ready_domain(ownershipState="OWNERSHIP_PENDING"),
+            "cert pending": self.ready_domain(cert={"state": "CERT_PROPAGATING"}),
+            "cert missing": {k: v for k, v in self.ready_domain().items() if k != "cert"},
+            "host missing": {k: v for k, v in self.ready_domain().items() if k != "hostState"},
+            "issues present": self.ready_domain(issues=[{"code": 3, "message": "DNS mismatch"}]),
+            "issues not a list": self.ready_domain(issues="none"),
+            "cert not an object": self.ready_domain(cert="CERT_ACTIVE"),
+            "not an object": [self.ready_domain()],
+            "empty object": {},
+            "not json": "<html>not json</html>",
+            "empty body": "",
+        }
+        for label, domain in not_ready.items():
+            with self.subTest(label=label):
+                result, _, _ = self.domain_gate(domain)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("STOP:", result.stderr)
+                self.assertNotIn("DNS and certificate ready", result.stdout)
+                self.assertNotIn("DNS mismatch", result.stdout + result.stderr)
+                self.assertNotIn("tok-secret", result.stdout + result.stderr)
+
+    def test_domain_readiness_gate_fails_closed_when_unreadable(self):
+        for label, kwargs in {
+            "read refused": {"curl_rc": 22},
+            "read network error": {"curl_rc": 7},
+            "no token": {"token": None},
+            "empty token": {"token": ""},
+        }.items():
+            with self.subTest(label=label):
+                result, _, _ = self.domain_gate(self.ready_domain(), **kwargs)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn("STOP:", result.stderr)
+                self.assertNotIn("DNS and certificate ready", result.stdout)
+        result = subprocess.run([str(ROOT / "collector/scripts/check-domain-ready.sh")], cwd=ROOT, env=self.env,
+                                capture_output=True, text=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 2)
+        result = subprocess.run([str(ROOT / "collector/scripts/check-domain-ready.sh"), "Bad Project"], cwd=ROOT, env=self.env,
+                                capture_output=True, text=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 2)
+
+    def test_domain_readiness_tests_detect_a_weakened_gate(self):
+        source = (ROOT / "collector/scripts/check-domain-ready.sh").read_text()
+        cases = {
+            '.hostState == "HOST_ACTIVE"': self.ready_domain(hostState="HOST_UNHEALTHY"),
+            '.ownershipState == "OWNERSHIP_ACTIVE"': self.ready_domain(ownershipState="OWNERSHIP_PENDING"),
+            '.cert.state == "CERT_ACTIVE"': self.ready_domain(cert={"state": "CERT_PROPAGATING"}),
+            '((.issues // []) | type == "array" and length == 0)': self.ready_domain(issues=[{"code": 3}]),
+        }
+        for clause, domain in cases.items():
+            with self.subTest(clause=clause):
+                self.assertIn(clause, source)
+                weakened = self.directory / "weakened-domain-check.sh"
+                weakened.write_text(source.replace(clause, "true", 1))
+                weakened.chmod(0o755)
+                self.assertNotEqual(self.domain_gate(domain)[0].returncode, 0)
+                self.assertEqual(self.domain_gate(domain, script=weakened)[0].returncode, 0)
 
     def test_serving_image_rejects_split_traffic(self):
         revision = "stoop-metrics-00001-abc"

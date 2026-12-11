@@ -130,7 +130,7 @@ jobs:
       - name: Recheck protected environment
         env:
           GH_TOKEN: ${{ github.token }}
-        # stoop: unwrapped -- reads current protection after the environment approval.
+        # stoop: unwrapped -- reads current protection before cloud authentication.
         run: |
           set -euo pipefail
           gh api repos/jwaldrip/stoop/environments/stoop-dns-production > "$RUNNER_TEMP/env.json"
