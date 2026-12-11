@@ -126,8 +126,8 @@ OPTIONS
   --root DIR        repository root (default: nearest directory with .git)
   --store DIR       where proofs live (default: <root>/.stoop, or $STOOP_STORE)
   --restore PATH    capture and restore a declared output on a skip (repeatable)
-  --no-outputs      capture and restore only what --restore names; stoop otherwise captures what a
-                    traced run creates (STOOP_NO_OUTPUTS=1)
+  --no-outputs      disable automatic output and log capture; --restore still captures named paths
+                    (STOOP_NO_OUTPUTS=1)
   --outputs-store DIR  where captured outputs live (default: <store>/outputs)
   --outputs        prune the local outputs store instead of remote proofs
   --grace DUR      spare recently modified outputs (default 1h; 0 = no grace)
@@ -217,9 +217,10 @@ BLIND SPOTS
   The overlay observes the repository, not network traffic, the clock, or
   randomness. A networked step can be skipped unless a --probe names the
   external state it depends on. Proofs expire (--max-age) and STOOP_FULL=1
-  re-proves everything, which bounds what the clock can hide. Output the command writes inside the
-  repository must still be in place for a skip, unless named with --restore
-  and absent. List throwaway output in .stoopignore.
+  re-proves everything, which bounds what the clock can hide. Output written inside the
+  repository must still be in place for a skip unless stoop captured it and it is absent.
+  List throwaway output in .stoopignore. On Unix, a non-terminal run captures its log;
+  a skip replays it or runs again if it is unavailable. Logs are plaintext in the store.
   Environment names count when the command or its inputs name them, a runtime
   hook observes them, or they are implicit tool settings. In ordinary runs,
   runner names only count as file mentions inside the repository. A tool can

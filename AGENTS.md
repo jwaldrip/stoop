@@ -20,3 +20,4 @@
 - `stoop` is a binary crate: `cargo test --locked --bin stoop <filter>`.
 - Do not mount the overlay on a developer Mac. Linux overlay tests run in CI.
 - `auto` and `overlay` both select the overlay. The Linux overlay regression workflow uses `STOOP_OVERLAY_TIERS` to select the frontend under test.
+- Integration tests pipe stdout and stderr, so log capture and replay are enabled; assert a skip by its stderr line or a counter.

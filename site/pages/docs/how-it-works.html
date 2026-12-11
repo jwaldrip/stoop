@@ -16,6 +16,7 @@
     <tr><td>Inputs</td><td>Content hashes of tracked files, executable state, absent names, symlink targets and eligible directory listings. Names-only listings count tracked names, except at the repository root.</td></tr>
     <tr><td>Environment</td><td>A hash of each variable's value. See <a href="#env">the environment</a> below.</td></tr>
     <tr><td>Outputs</td><td>What the run left inside the repository, with hashes. A skip needs them in place unless stoop kept a copy: what the run created, or paths named with <code>--restore</code>. Paths the run created and then removed again are listed as removed.</td></tr>
+    <tr><td>Log</td><td>On Unix with both streams non-terminal and outputs enabled, a reference to the command's recorded stdout and stderr. A skip requires and replays it; missing or refused logs make the command run.</td></tr>
     <tr><td>Probes</td><td>For each <code>--probe</code> command, a hash of what it printed.</td></tr>
     <tr><td>Directory and repository</td><td>The working directory relative to the root and, for an external store, a repository identity.</td></tr>
     <tr><td>Platform</td><td>The operating system, architecture, overlay version and observed view.</td></tr>
@@ -31,6 +32,7 @@
 
 <h2 id="compare">The comparison</h2>
 <p>Before running anything, stoop checks the proofs for the key, newest first: platform and overlay view, age, environment, ignore rules, inputs, outputs and probe results. The first match means a skip. If none matches, the command runs and the reason says what differed from the newest proof. <code>stoop explain</code> shows what differed in each proof it checked.</p>
+<p>A recorded log is stored apart from file outputs. <code>stoop ls</code> shows its size, and <code>stoop outputs list</code> lists a non-empty log as a one-object bundle. See <a href="cli.html#opt-log">recorded logs</a> for capture and replay limits.</p>
 <p>File content is checked byte for byte. Whether any Unix execute bit is set is part of a file's identity; other permission bits, owners and timestamps are not.</p>
 
 <h2 id="keys">Keys</h2>

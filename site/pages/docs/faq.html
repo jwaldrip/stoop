@@ -14,6 +14,9 @@
 <h2 id="outputs">Why did a reverted change rebuild?</h2>
 <p>Because the build's earlier proof requires its outputs in place, and the build in between rewrote them. stoop keeps what a run created and puts it back when it is absent, and since 0.4.0 you can name the paths with <code>--restore</code> instead; an existing different path makes the build run. Steps with no outputs in the repository, like tests, lint and type checks, do skip after a revert.</p>
 
+<h2 id="replayed-log">Why did a skipped step print output?</h2>
+<p>On Unix with both streams non-terminal, stoop records an eligible run's log and replays it on a skip. A missing or refused log makes the command run instead. <code>--no-outputs</code> disables log capture; see <a href="cli.html#opt-log">recorded logs</a>.</p>
+
 <h2 id="node">Does it work with Node, Python, Go, Java?</h2>
 <p>It works with programs rather than languages. Requests for tracked files that pass through the mount can count as inputs; untracked files and files outside the repository do not.</p>
 

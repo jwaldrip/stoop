@@ -46,6 +46,8 @@ Set `STOOP_ALLOW_USES` in workflow or job environment to a comma- or newline-sep
 
 The default maximum age is seven days; `stoop plan --max-age` can set a shorter, positive ceiling. A trusted full run should re-prove jobs regularly. The planner does not restore outputs or run probes. A step whose proof kept outputs, by default or with `--restore`, is unplannable.
 
+A step with a non-empty recorded log is also unplannable: `step N: its log is replayed on a skip, which a planned job skip cannot do`. With default capture, eligible planned proofs therefore come from runs with `--no-outputs` or steps that print nothing. As a possible alternative, the plan job could write each skipped job's recording run link to `$GITHUB_STEP_SUMMARY`; this is not implemented, and plan-skips remain off by default.
+
 JSON output has schema `stoop.plan/1`: top-level `workflow`, `path`, `rev`, `plan_job`, `full`, `skip` and `jobs`. Each job has `id`, `gated`, `decision`, `code`, `detail` and `legs`. Each leg includes its key, decision, record, checked counts, assumed input counts and the first mismatch when available. In GitHub format, `skip` is a comma-delimited output such as `,test,`; the full JSON is also emitted when it fits the output limit.
 
 ## Install details

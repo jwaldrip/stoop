@@ -20,6 +20,7 @@ stoop: recorded 1 inputs for demo</code></pre>
 <p>Run it again with nothing changed and it skips:</p>
 <pre><code><span class="p">$</span> stoop run --key demo -- cat sample.txt
 stoop: skip demo: 1 inputs unchanged since 0s ago (6ms); the recorded run took 123ms</code></pre>
+<p>In a terminal this example records no log. In CI on Unix, where both streams are non-terminals, a skip also replays the recorded log. A proof without that log makes a capturing run execute the command again.</p>
 <p><code>run</code> is the default, so <code>stoop --key demo -- cat sample.txt</code> does the same. The exit code is the command's own, and 0 on a skip.</p>
 <p>Proofs live in <code>.stoop/</code> at the repository root. Add it to <code>.gitignore</code>; it is a cache, not source.</p>
 
@@ -46,8 +47,9 @@ demo	1 proofs	1 inputs	created 1796927697	dir "."	platform "linux/x86_64 overlay
 <span class="p">$</span> stoop run --restore dist -- npm run build
 <span class="p">$</span> stoop run --no-outputs -- npm run build
 <span class="p">$</span> stoop prune --outputs</code></pre>
-<p>The second line keeps exactly <code>dist</code> and nothing else; since 0.4.0 that path must be inside the repository and absent before the run. The third keeps nothing, as does <code>STOOP_NO_OUTPUTS=1</code>.</p>
+<p>The second line keeps exactly <code>dist</code> as its file output; since 0.4.0 that path must be inside the repository and absent before the run. The third disables automatic output and log capture, as does <code>STOOP_NO_OUTPUTS=1</code>.</p>
 <p>Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext, so anyone who can restore a shared cache can read them. A secret guard refuses to capture a proof's outputs when a file appears to hold a secret, and records the proof without outputs instead. See the <a href="cli.html#opt-restore">restore options and limits</a> and the <a href="cli.html#opt-secret-guard">secret guard</a>.</p>
+<p>Captured logs are separate from file bundles and are compressed plaintext. <code>--no-outputs</code> and <code>STOOP_NO_OUTPUTS=1</code> disable log capture as well. See <a href="cli.html#opt-log">recorded logs</a> for replay and refusal rules.</p>
 
 <h2 id="not-recorded">When it refuses to record</h2>
 <p>When a mount refuses cleanly before the command starts, stoop runs the command once without a proof and returns its exit status; if a launch or teardown failure leaves command start or cleanup uncertain, it does not retry and can exit 1 without a proof. It also declines to record an unsafe observation, such as a changed probe or a file that differs from an earlier recorded read while keeping its size and whole-second modification time. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
