@@ -4754,7 +4754,10 @@ mod unix {
                     }
                 };
                 stream.set_nonblocking(false).unwrap();
-                let request: serde_json::Value = crate::pass::read_frame(&mut stream).unwrap();
+                // A client whose deadline passed before it asked has nothing to be answered.
+                let Ok(request) = crate::pass::read_frame::<serde_json::Value>(&mut stream) else {
+                    return;
+                };
                 assert_eq!(request["op"], "fetch");
                 let into = PathBuf::from(request["into"].as_str().unwrap());
                 if let Some(body) = handler(&into) {
@@ -4964,6 +4967,16 @@ mod unix {
             assert!(
                 exported(&fixture, &"0".repeat(64), &private_directory(&fixture, "b")).is_err()
             );
+        }
+
+        #[test]
+        fn the_fake_relay_lets_a_client_leave_before_it_asks() {
+            // A client with a short deadline can hang up between connecting and asking, as a
+            // loaded runner makes it do; that is the client's outcome, not a failure of the relay.
+            let fixture = Fixture::new();
+            let (_client, server) = one_shot_relay(&fixture, |_| panic!("nothing was asked"));
+            drop(std::os::unix::net::UnixStream::connect(fixture.0.join("relay.sock")).unwrap());
+            server.join().unwrap();
         }
 
         #[test]
