@@ -70089,6 +70089,14 @@ async function outputsRelay({ options, env, coreApi, cacheApi, actionDir, base }
   console.log(`stoop: outputs relay ready (${safe(import_node_path5.default.basename(started.dir))})`);
   return started;
 }
+async function outputsStore({ options, env, cacheApi, base }) {
+  if (!options.outputsPublish || env.RUNNER_OS === "Windows" || env.STOOP_OUTPUTS_STORE) return void 0;
+  if (!canReadCache(env.ACTIONS_CACHE_MODE) && !canWriteCache(env.ACTIONS_CACHE_MODE)) return void 0;
+  if (cacheApi.available && !cacheApi.available()) return void 0;
+  const store = import_node_path5.default.join(base, "outputs");
+  await (0, import_promises6.rm)(store, { recursive: true, force: true });
+  return { store };
+}
 function exportEnvironment(coreApi, env, state3) {
   const set = (name, value) => {
     env[name] = value;
@@ -70103,6 +70111,7 @@ function exportEnvironment(coreApi, env, state3) {
   if (state3.mode === "off") set("STOOP_OFF", "1");
   if (state3.full) set("STOOP_FULL", "1");
   if (state3.role === "record" && state3.mode !== "off" && !state3.shim) set("STOOP_DROP_ON_FAILURE", "1");
+  if (state3.outputs) set("STOOP_OUTPUTS_STORE", state3.outputs.store);
   if (state3.relay) set("STOOP_OUTPUTS_RELAY", state3.relay.socket);
   set("STOOP_STORE_STATE", state3.storeState);
 }
@@ -70172,6 +70181,7 @@ async function setup(options) {
     }
     if (!installed.shim && resolved.mode !== "off" && validScope(keys.scope)) {
       state3.relay = await outputsRelay({ options, env, coreApi, cacheApi, actionDir, base });
+      state3.outputs = await outputsStore({ options, env, cacheApi, base });
     }
     state3.fingerprint = await fingerprint(store);
   } catch (error2) {
@@ -70207,6 +70217,7 @@ if (typeof require !== "undefined" && require.main === module) {
     cacheApi: cacheBackend(),
     actionDir: import_node_path5.default.resolve(__dirname, ".."),
     outputsRelay: true,
+    outputsPublish: true,
     inputMode: getInput("mode"),
     inputScope: getInput("scope"),
     inputLookupTimeout: getInput("lookup-timeout"),

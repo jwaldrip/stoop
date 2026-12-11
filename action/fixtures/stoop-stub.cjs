@@ -40,4 +40,16 @@ if (args[0] === '--version') {
 } else if (args[0] === 'prune') {
   if (args[1] === '--local' && process.env.STUB_LOCAL_PRUNE_FAIL) process.exit(1);
   console.log('stoop: pruned fixture');
+} else if (args[0] === 'outputs' && args[1] === 'list') {
+  if (process.env.STUB_OUTPUTS_LIST) process.stdout.write(`${process.env.STUB_OUTPUTS_LIST}\n`);
+  process.exit(Number(process.env.STUB_OUTPUTS_LIST_CODE || 0));
+} else if (args[0] === 'outputs' && args[1] === 'bundle') {
+  const into = args[args.indexOf('--into') + 1];
+  if (process.env.STUB_BUNDLE_FAIL) {
+    console.error('stoop: bundle fixture failure');
+    process.exit(1);
+  }
+  fs.mkdirSync(path.join(into, 'objects'), {recursive: true});
+  fs.writeFileSync(path.join(into, 'objects', 'member'), args[2]);
+  console.log(`stoop: bundled ${args[2]}`);
 }

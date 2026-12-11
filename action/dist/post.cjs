@@ -1072,14 +1072,14 @@ var require_util = __commonJS({
         }
         const port = url2.port != null ? url2.port : url2.protocol === "https:" ? 443 : 80;
         let origin = url2.origin != null ? url2.origin : `${url2.protocol || ""}//${url2.hostname || ""}:${port}`;
-        let path16 = url2.path != null ? url2.path : `${url2.pathname || ""}${url2.search || ""}`;
+        let path17 = url2.path != null ? url2.path : `${url2.pathname || ""}${url2.search || ""}`;
         if (origin[origin.length - 1] === "/") {
           origin = origin.slice(0, origin.length - 1);
         }
-        if (path16 && path16[0] !== "/") {
-          path16 = `/${path16}`;
+        if (path17 && path17[0] !== "/") {
+          path17 = `/${path17}`;
         }
-        return new URL(`${origin}${path16}`);
+        return new URL(`${origin}${path17}`);
       }
       if (!isHttpOrHttpsPrefixed(url2.origin || url2.protocol)) {
         throw new InvalidArgumentError("Invalid URL protocol: the URL must start with `http:` or `https:`.");
@@ -1530,39 +1530,39 @@ var require_diagnostics = __commonJS({
       });
       diagnosticsChannel.channel("undici:client:sendHeaders").subscribe((evt) => {
         const {
-          request: { method, path: path16, origin }
+          request: { method, path: path17, origin }
         } = evt;
-        debuglog("sending request to %s %s/%s", method, origin, path16);
+        debuglog("sending request to %s %s/%s", method, origin, path17);
       });
       diagnosticsChannel.channel("undici:request:headers").subscribe((evt) => {
         const {
-          request: { method, path: path16, origin },
+          request: { method, path: path17, origin },
           response: { statusCode }
         } = evt;
         debuglog(
           "received response to %s %s/%s - HTTP %d",
           method,
           origin,
-          path16,
+          path17,
           statusCode
         );
       });
       diagnosticsChannel.channel("undici:request:trailers").subscribe((evt) => {
         const {
-          request: { method, path: path16, origin }
+          request: { method, path: path17, origin }
         } = evt;
-        debuglog("trailers received from %s %s/%s", method, origin, path16);
+        debuglog("trailers received from %s %s/%s", method, origin, path17);
       });
       diagnosticsChannel.channel("undici:request:error").subscribe((evt) => {
         const {
-          request: { method, path: path16, origin },
+          request: { method, path: path17, origin },
           error: error2
         } = evt;
         debuglog(
           "request to %s %s/%s errored - %s",
           method,
           origin,
-          path16,
+          path17,
           error2.message
         );
       });
@@ -1611,9 +1611,9 @@ var require_diagnostics = __commonJS({
         });
         diagnosticsChannel.channel("undici:client:sendHeaders").subscribe((evt) => {
           const {
-            request: { method, path: path16, origin }
+            request: { method, path: path17, origin }
           } = evt;
-          debuglog("sending request to %s %s/%s", method, origin, path16);
+          debuglog("sending request to %s %s/%s", method, origin, path17);
         });
       }
       diagnosticsChannel.channel("undici:websocket:open").subscribe((evt) => {
@@ -1676,7 +1676,7 @@ var require_request = __commonJS({
     var kHandler = /* @__PURE__ */ Symbol("handler");
     var Request = class {
       constructor(origin, {
-        path: path16,
+        path: path17,
         method,
         body: body2,
         headers,
@@ -1691,11 +1691,11 @@ var require_request = __commonJS({
         expectContinue,
         servername
       }, handler) {
-        if (typeof path16 !== "string") {
+        if (typeof path17 !== "string") {
           throw new InvalidArgumentError("path must be a string");
-        } else if (path16[0] !== "/" && !(path16.startsWith("http://") || path16.startsWith("https://")) && method !== "CONNECT") {
+        } else if (path17[0] !== "/" && !(path17.startsWith("http://") || path17.startsWith("https://")) && method !== "CONNECT") {
           throw new InvalidArgumentError("path must be an absolute URL or start with a slash");
-        } else if (invalidPathRegex.test(path16)) {
+        } else if (invalidPathRegex.test(path17)) {
           throw new InvalidArgumentError("invalid request path");
         }
         if (typeof method !== "string") {
@@ -1761,7 +1761,7 @@ var require_request = __commonJS({
         this.completed = false;
         this.aborted = false;
         this.upgrade = upgrade || null;
-        this.path = query ? buildURL(path16, query) : path16;
+        this.path = query ? buildURL(path17, query) : path17;
         this.origin = origin;
         this.idempotent = idempotent == null ? method === "HEAD" || method === "GET" : idempotent;
         this.blocking = blocking == null ? false : blocking;
@@ -6454,7 +6454,7 @@ var require_client_h1 = __commonJS({
       return method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && method !== "TRACE" && method !== "CONNECT";
     }
     function writeH1(client, request) {
-      const { method, path: path16, host, upgrade, blocking, reset } = request;
+      const { method, path: path17, host, upgrade, blocking, reset } = request;
       let { body: body2, headers, contentLength: contentLength2 } = request;
       const expectsPayload = method === "PUT" || method === "POST" || method === "PATCH" || method === "QUERY" || method === "PROPFIND" || method === "PROPPATCH";
       if (util4.isFormDataLike(body2)) {
@@ -6535,7 +6535,7 @@ var require_client_h1 = __commonJS({
       if (blocking) {
         socket[kBlocking] = true;
       }
-      let header = `${method} ${path16} HTTP/1.1\r
+      let header = `${method} ${path17} HTTP/1.1\r
 `;
       if (typeof host === "string") {
         header += `host: ${host}\r
@@ -7064,7 +7064,7 @@ var require_client_h2 = __commonJS({
     }
     function writeH2(client, request) {
       const session = client[kHTTP2Session];
-      const { method, path: path16, host, upgrade, expectContinue, signal, headers: reqHeaders } = request;
+      const { method, path: path17, host, upgrade, expectContinue, signal, headers: reqHeaders } = request;
       let { body: body2 } = request;
       if (upgrade) {
         util4.errorRequest(client, request, new Error("Upgrade not supported for H2"));
@@ -7161,7 +7161,7 @@ var require_client_h2 = __commonJS({
         });
         return true;
       }
-      headers[HTTP2_HEADER_PATH] = path16;
+      headers[HTTP2_HEADER_PATH] = path17;
       headers[HTTP2_HEADER_SCHEME] = "https";
       const expectsPayload = method === "PUT" || method === "POST" || method === "PATCH";
       if (body2 && typeof body2.read === "function") {
@@ -7514,9 +7514,9 @@ var require_redirect_handler = __commonJS({
           return this.handler.onHeaders(statusCode, headers, resume, statusText);
         }
         const { origin, pathname, search } = util4.parseURL(new URL(this.location, this.opts.origin && new URL(this.opts.path, this.opts.origin)));
-        const path16 = search ? `${pathname}${search}` : pathname;
+        const path17 = search ? `${pathname}${search}` : pathname;
         this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
-        this.opts.path = path16;
+        this.opts.path = path17;
         this.opts.origin = origin;
         this.opts.maxRedirections = 0;
         this.opts.query = null;
@@ -8755,10 +8755,10 @@ var require_proxy_agent = __commonJS({
         };
         const {
           origin,
-          path: path16 = "/",
+          path: path17 = "/",
           headers = {}
         } = opts;
-        opts.path = origin + path16;
+        opts.path = origin + path17;
         if (!("host" in headers) && !("Host" in headers)) {
           const { host } = new URL2(origin);
           headers.host = host;
@@ -10730,20 +10730,20 @@ var require_mock_utils = __commonJS({
       }
       return true;
     }
-    function safeUrl(path16) {
-      if (typeof path16 !== "string") {
-        return path16;
+    function safeUrl(path17) {
+      if (typeof path17 !== "string") {
+        return path17;
       }
-      const pathSegments = path16.split("?");
+      const pathSegments = path17.split("?");
       if (pathSegments.length !== 2) {
-        return path16;
+        return path17;
       }
       const qp = new URLSearchParams(pathSegments.pop());
       qp.sort();
       return [...pathSegments, qp.toString()].join("?");
     }
-    function matchKey(mockDispatch2, { path: path16, method, body: body2, headers }) {
-      const pathMatch = matchValue(mockDispatch2.path, path16);
+    function matchKey(mockDispatch2, { path: path17, method, body: body2, headers }) {
+      const pathMatch = matchValue(mockDispatch2.path, path17);
       const methodMatch = matchValue(mockDispatch2.method, method);
       const bodyMatch = typeof mockDispatch2.body !== "undefined" ? matchValue(mockDispatch2.body, body2) : true;
       const headersMatch = matchHeaders(mockDispatch2, headers);
@@ -10765,7 +10765,7 @@ var require_mock_utils = __commonJS({
     function getMockDispatch(mockDispatches, key) {
       const basePath = key.query ? buildURL(key.path, key.query) : key.path;
       const resolvedPath = typeof basePath === "string" ? safeUrl(basePath) : basePath;
-      let matchedMockDispatches = mockDispatches.filter(({ consumed }) => !consumed).filter(({ path: path16 }) => matchValue(safeUrl(path16), resolvedPath));
+      let matchedMockDispatches = mockDispatches.filter(({ consumed }) => !consumed).filter(({ path: path17 }) => matchValue(safeUrl(path17), resolvedPath));
       if (matchedMockDispatches.length === 0) {
         throw new MockNotMatchedError(`Mock dispatch not matched for path '${resolvedPath}'`);
       }
@@ -10803,9 +10803,9 @@ var require_mock_utils = __commonJS({
       }
     }
     function buildKey(opts) {
-      const { path: path16, method, body: body2, headers, query } = opts;
+      const { path: path17, method, body: body2, headers, query } = opts;
       return {
-        path: path16,
+        path: path17,
         method,
         body: body2,
         headers,
@@ -11268,10 +11268,10 @@ var require_pending_interceptors_formatter = __commonJS({
       }
       format(pendingInterceptors) {
         const withPrettyHeaders = pendingInterceptors.map(
-          ({ method, path: path16, data: { statusCode }, persist, times, timesInvoked, origin }) => ({
+          ({ method, path: path17, data: { statusCode }, persist, times, timesInvoked, origin }) => ({
             Method: method,
             Origin: origin,
-            Path: path16,
+            Path: path17,
             "Status code": statusCode,
             Persistent: persist ? PERSISTENT : NOT_PERSISTENT,
             Invocations: timesInvoked,
@@ -15043,11 +15043,11 @@ var require_util4 = __commonJS({
             dataURL += serializeAMimeType(parsed);
           }
           dataURL += ";base64,";
-          const decoder = new StringDecoder2("latin1");
+          const decoder2 = new StringDecoder2("latin1");
           for (const chunk of bytes) {
-            dataURL += btoa2(decoder.write(chunk));
+            dataURL += btoa2(decoder2.write(chunk));
           }
-          dataURL += btoa2(decoder.end());
+          dataURL += btoa2(decoder2.end());
           return dataURL;
         }
         case "Text": {
@@ -15072,11 +15072,11 @@ var require_util4 = __commonJS({
         }
         case "BinaryString": {
           let binaryString = "";
-          const decoder = new StringDecoder2("latin1");
+          const decoder2 = new StringDecoder2("latin1");
           for (const chunk of bytes) {
-            binaryString += decoder.write(chunk);
+            binaryString += decoder2.write(chunk);
           }
-          binaryString += decoder.end();
+          binaryString += decoder2.end();
           return binaryString;
         }
       }
@@ -16150,9 +16150,9 @@ var require_util6 = __commonJS({
         }
       }
     }
-    function validateCookiePath(path16) {
-      for (let i = 0; i < path16.length; ++i) {
-        const code = path16.charCodeAt(i);
+    function validateCookiePath(path17) {
+      for (let i = 0; i < path17.length; ++i) {
+        const code = path17.charCodeAt(i);
         if (code < 32 || // exclude CTLs (0-31)
         code > 126 || // exclude DEL and non-ascii
         code === 59) {
@@ -19072,11 +19072,11 @@ var require_undici = __commonJS({
           if (typeof opts.path !== "string") {
             throw new InvalidArgumentError("invalid opts.path");
           }
-          let path16 = opts.path;
+          let path17 = opts.path;
           if (!opts.path.startsWith("/")) {
-            path16 = `/${path16}`;
+            path17 = `/${path17}`;
           }
-          url2 = new URL(util4.parseOrigin(url2).origin + path16);
+          url2 = new URL(util4.parseOrigin(url2).origin + path17);
         } else {
           if (!opts) {
             opts = typeof url2 === "object" ? url2 : {};
@@ -29248,8 +29248,8 @@ function getIDToken(aud) {
 }
 
 // src/post.js
-var import_promises4 = require("node:fs/promises");
-var import_node_path2 = __toESM(require("node:path"), 1);
+var import_promises5 = require("node:fs/promises");
+var import_node_path3 = __toESM(require("node:path"), 1);
 
 // node_modules/@actions/cache/lib/cache.js
 var path13 = __toESM(require("path"), 1);
@@ -31642,8 +31642,8 @@ var Pattern = class _Pattern {
 
 // node_modules/@actions/glob/lib/internal-search-state.js
 var SearchState = class {
-  constructor(path16, level) {
-    this.path = path16;
+  constructor(path17, level) {
+    this.path = path17;
     this.level = level;
   }
 };
@@ -36741,15 +36741,15 @@ function getRequestUrl(baseUri, operationSpec, operationArguments, fallbackObjec
   let isAbsolutePath = false;
   let requestUrl = replaceAll(baseUri, urlReplacements);
   if (operationSpec.path) {
-    let path16 = replaceAll(operationSpec.path, urlReplacements);
-    if (operationSpec.path === "/{nextLink}" && path16.startsWith("/")) {
-      path16 = path16.substring(1);
+    let path17 = replaceAll(operationSpec.path, urlReplacements);
+    if (operationSpec.path === "/{nextLink}" && path17.startsWith("/")) {
+      path17 = path17.substring(1);
     }
-    if (isAbsoluteUrl(path16)) {
-      requestUrl = path16;
+    if (isAbsoluteUrl(path17)) {
+      requestUrl = path17;
       isAbsolutePath = true;
     } else {
-      requestUrl = appendPath(requestUrl, path16);
+      requestUrl = appendPath(requestUrl, path17);
     }
   }
   const { queryParams, sequenceParams } = calculateQueryParameters(operationSpec, operationArguments, fallbackObject);
@@ -36795,9 +36795,9 @@ function appendPath(url2, pathToAppend) {
   }
   const searchStart = pathToAppend.indexOf("?");
   if (searchStart !== -1) {
-    const path16 = pathToAppend.substring(0, searchStart);
+    const path17 = pathToAppend.substring(0, searchStart);
     const search = pathToAppend.substring(searchStart + 1);
-    newPath = newPath + path16;
+    newPath = newPath + path17;
     if (search) {
       parsedUrl.search = parsedUrl.search ? `${parsedUrl.search}&${search}` : search;
     }
@@ -39677,16 +39677,16 @@ var MatcherView = class {
    * @returns {string|undefined}
    */
   getCurrentTag() {
-    const path16 = this._matcher.path;
-    return path16.length > 0 ? path16[path16.length - 1].tag : void 0;
+    const path17 = this._matcher.path;
+    return path17.length > 0 ? path17[path17.length - 1].tag : void 0;
   }
   /**
    * Get current namespace.
    * @returns {string|undefined}
    */
   getCurrentNamespace() {
-    const path16 = this._matcher.path;
-    return path16.length > 0 ? path16[path16.length - 1].namespace : void 0;
+    const path17 = this._matcher.path;
+    return path17.length > 0 ? path17[path17.length - 1].namespace : void 0;
   }
   /**
    * Get current node's attribute value.
@@ -39694,9 +39694,9 @@ var MatcherView = class {
    * @returns {*}
    */
   getAttrValue(attrName) {
-    const path16 = this._matcher.path;
-    if (path16.length === 0) return void 0;
-    return path16[path16.length - 1].values?.[attrName];
+    const path17 = this._matcher.path;
+    if (path17.length === 0) return void 0;
+    return path17[path17.length - 1].values?.[attrName];
   }
   /**
    * Check if current node has an attribute.
@@ -39704,9 +39704,9 @@ var MatcherView = class {
    * @returns {boolean}
    */
   hasAttr(attrName) {
-    const path16 = this._matcher.path;
-    if (path16.length === 0) return false;
-    const current = path16[path16.length - 1];
+    const path17 = this._matcher.path;
+    if (path17.length === 0) return false;
+    const current = path17[path17.length - 1];
     return current.values !== void 0 && attrName in current.values;
   }
   /**
@@ -39732,18 +39732,18 @@ var MatcherView = class {
    * @returns {number}
    */
   getPosition() {
-    const path16 = this._matcher.path;
-    if (path16.length === 0) return -1;
-    return path16[path16.length - 1].position ?? 0;
+    const path17 = this._matcher.path;
+    if (path17.length === 0) return -1;
+    return path17[path17.length - 1].position ?? 0;
   }
   /**
    * Get current node's repeat counter (occurrence count of this tag name).
    * @returns {number}
    */
   getCounter() {
-    const path16 = this._matcher.path;
-    if (path16.length === 0) return -1;
-    return path16[path16.length - 1].counter ?? 0;
+    const path17 = this._matcher.path;
+    if (path17.length === 0) return -1;
+    return path17[path17.length - 1].counter ?? 0;
   }
   /**
    * Get current node's sibling index (alias for getPosition).
@@ -42993,11 +42993,11 @@ var NativeCRC64 = (() => {
       throw new Error("Module.ENVIRONMENT has been deprecated. To force the environment, use the ENVIRONMENT compile-time option (for example, -sENVIRONMENT=web or -sENVIRONMENT=node)");
     }
     var scriptDirectory = "";
-    function locateFile(path16) {
+    function locateFile(path17) {
       if (Module["locateFile"]) {
-        return Module["locateFile"](path16, scriptDirectory);
+        return Module["locateFile"](path17, scriptDirectory);
       }
-      return scriptDirectory + path16;
+      return scriptDirectory + path17;
     }
     var read_, readAsync, readBinary, setWindowTitle;
     function logExceptionOnExit(e) {
@@ -46050,9 +46050,9 @@ var StorageSharedKeyCredentialPolicy = class extends CredentialPolicy {
    * @param request -
    */
   getCanonicalizedResourceString(request) {
-    const path16 = getURLPath(request.url) || "/";
+    const path17 = getURLPath(request.url) || "/";
     let canonicalizedResourceString = "";
-    canonicalizedResourceString += `/${this.factory.accountName}${path16}`;
+    canonicalizedResourceString += `/${this.factory.accountName}${path17}`;
     const queries = getURLQueries(request.url);
     const lowercaseQueries = {};
     if (queries) {
@@ -46534,9 +46534,9 @@ function storageSharedKeyCredentialPolicy(options) {
     return canonicalizedHeadersStringToSign;
   }
   function getCanonicalizedResourceString(request) {
-    const path16 = getURLPath(request.url) || "/";
+    const path17 = getURLPath(request.url) || "/";
     let canonicalizedResourceString = "";
-    canonicalizedResourceString += `/${options.accountName}${path16}`;
+    canonicalizedResourceString += `/${options.accountName}${path17}`;
     const queries = getURLQueries(request.url);
     const lowercaseQueries = {};
     if (queries) {
@@ -60480,10 +60480,10 @@ var StorageContextClient = class extends StorageClient {
 // node_modules/@azure/storage-blob/dist/esm/utils/utils.common.js
 function escapeURLPath(url2) {
   const urlParsed = new URL(url2);
-  let path16 = urlParsed.pathname;
-  path16 = path16 || "/";
-  path16 = escape2(path16);
-  urlParsed.pathname = path16;
+  let path17 = urlParsed.pathname;
+  path17 = path17 || "/";
+  path17 = escape2(path17);
+  urlParsed.pathname = path17;
   return urlParsed.toString();
 }
 function getProxyUriFromDevConnString(connectionString) {
@@ -60568,9 +60568,9 @@ function escape2(text) {
 }
 function appendToURLPath(url2, name) {
   const urlParsed = new URL(url2);
-  let path16 = urlParsed.pathname;
-  path16 = path16 ? path16.endsWith("/") ? `${path16}${name}` : `${path16}/${name}` : name;
-  urlParsed.pathname = path16;
+  let path17 = urlParsed.pathname;
+  path17 = path17 ? path17.endsWith("/") ? `${path17}${name}` : `${path17}/${name}` : name;
+  urlParsed.pathname = path17;
   return urlParsed.toString();
 }
 function setURLParameter2(url2, name, value) {
@@ -69173,40 +69173,15 @@ function runBinary(file, args, options) {
   return execFile(file, args, options);
 }
 
-// src/lib/relay-launch.js
-var import_promises2 = require("node:fs/promises");
-var sleep2 = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
-async function stopRelay(relay) {
-  if (!relay) return;
-  try {
-    process.kill(relay.pid, "SIGTERM");
-    const until = Date.now() + 2e3;
-    for (; ; ) {
-      try {
-        process.kill(relay.pid, 0);
-      } catch {
-        break;
-      }
-      if (Date.now() >= until) {
-        process.kill(relay.pid, "SIGKILL");
-        break;
-      }
-      await sleep2(25);
-    }
-  } catch {
-  }
-  await (0, import_promises2.rm)(relay.dir, { recursive: true, force: true });
-}
+// src/lib/outputs-publish.js
+var import_promises3 = require("node:fs/promises");
 
-// src/lib/state.js
-function loadState(core) {
-  const value = core.getState("stoop");
-  return value ? JSON.parse(value) : void 0;
-}
+// src/lib/outputs-relay.js
+var import_node_path2 = __toESM(require("node:path"), 1);
 
 // src/lib/store.js
 var import_node_crypto4 = require("node:crypto");
-var import_promises3 = require("node:fs/promises");
+var import_promises2 = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
 
 // shared/metrics-exclusion.json
@@ -69235,7 +69210,7 @@ function cachePaths(store) {
 }
 async function validateCacheMetrics(store) {
   try {
-    const entry = await (0, import_promises3.lstat)(import_node_path.default.join(store, metrics_exclusion_default.directory));
+    const entry = await (0, import_promises2.lstat)(import_node_path.default.join(store, metrics_exclusion_default.directory));
     if (entry.isSymbolicLink()) throw new Error("metrics entry is a symlink");
   } catch (error2) {
     if (error2.code !== "ENOENT") throw error2;
@@ -69243,7 +69218,7 @@ async function validateCacheMetrics(store) {
 }
 async function exceedsStoreSize(store, limit) {
   try {
-    if (!(await (0, import_promises3.lstat)(store)).isDirectory()) throw new Error("store is not a directory");
+    if (!(await (0, import_promises2.lstat)(store)).isDirectory()) throw new Error("store is not a directory");
   } catch (error2) {
     if (error2.code === "ENOENT") return false;
     throw error2;
@@ -69252,9 +69227,9 @@ async function exceedsStoreSize(store, limit) {
   const directories = [store];
   while (directories.length) {
     const directory = directories.pop();
-    for (const entry of await (0, import_promises3.readdir)(directory)) {
+    for (const entry of await (0, import_promises2.readdir)(directory)) {
       const name = import_node_path.default.join(directory, entry);
-      const info2 = await (0, import_promises3.lstat)(name);
+      const info2 = await (0, import_promises2.lstat)(name);
       if (info2.isDirectory()) {
         directories.push(name);
       } else {
@@ -69271,7 +69246,7 @@ async function fingerprint(store) {
   async function visit(dir, relative3) {
     let entries;
     try {
-      entries = await (0, import_promises3.readdir)(dir, { withFileTypes: true });
+      entries = await (0, import_promises2.readdir)(dir, { withFileTypes: true });
     } catch (error2) {
       if (error2.code === "ENOENT") return;
       throw error2;
@@ -69284,7 +69259,7 @@ async function fingerprint(store) {
       if (entry.isDirectory()) {
         await visit(name, rel);
       } else {
-        const info2 = await (0, import_promises3.lstat)(name);
+        const info2 = await (0, import_promises2.lstat)(name);
         files.push([rel, info2.size, info2.mtimeMs]);
       }
     }
@@ -69294,7 +69269,172 @@ async function fingerprint(store) {
   return (0, import_node_crypto4.createHash)("sha256").update(JSON.stringify(files)).digest("hex");
 }
 async function clearStore(store) {
-  await (0, import_promises3.rm)(store, { recursive: true, force: true });
+  await (0, import_promises2.rm)(store, { recursive: true, force: true });
+}
+
+// src/lib/unpack.js
+var DEFAULT_LIMITS = { maxUnpackedBytes: 1024 ** 3, maxEntries: 262144, maxPathBytes: 4096 };
+var GZIP_MAGIC = Buffer.from([31, 139]);
+var ZSTD_MAGIC = Buffer.from([40, 181, 47, 253]);
+var USTAR_MAGIC = Buffer.from("ustar\0", "ascii");
+var decoder = new TextDecoder("utf-8", { fatal: true });
+
+// src/lib/outputs-relay.js
+var BUNDLE_PREFIX = "stoop-outputs-v1-";
+var MAX_REQUEST_BYTES = 64 * 1024;
+var FETCH_LIMITS = {
+  maxCompressedBytes: 5 * 1024 ** 3,
+  maxUnpackedBytes: 4 * 1024 ** 3 + 64 * 1024 ** 2,
+  maxEntries: 3e5,
+  timeoutMs: 6e5
+};
+function bundleKey(manifest) {
+  return `${BUNDLE_PREFIX}${manifest}`;
+}
+function bundleDirectory(base) {
+  return import_node_path2.default.join(base, "outputs-bundle");
+}
+function bundlePaths(base) {
+  return cachePaths(bundleDirectory(base));
+}
+
+// src/lib/outputs-publish.js
+var MIB = 1024 * 1024;
+var PUBLISH_LIMITS = {
+  bundleBytes: 512 * MIB,
+  jobBytes: 2048 * MIB,
+  totalMs: 10 * 60 * 1e3,
+  probeMs: 30 * 1e3,
+  exportMs: 5 * 60 * 1e3,
+  saveMs: 5 * 60 * 1e3
+};
+var short = (manifest) => manifest.slice(0, 12);
+var mib = (bytes) => Math.max(1, Math.ceil(bytes / MIB));
+var note = (text) => console.log(`stoop: outputs: ${safe(text)}`);
+function parseList(text) {
+  const bundles = [];
+  for (const line of text.split(/\r?\n/)) {
+    const fields = line.split("	");
+    if (fields.length !== 3 || !/^[0-9a-f]{64}$/.test(fields[0]) || !/^\d{1,15}$/.test(fields[1]) || !/^\d{1,15}$/.test(fields[2])) continue;
+    bundles.push({ manifest: fields[0], objects: Number(fields[1]), bytes: Number(fields[2]) });
+  }
+  return bundles.sort((a, b) => a.bytes - b.bytes || (a.manifest < b.manifest ? -1 : 1));
+}
+function within(operation, ms) {
+  let timer;
+  const pending = Promise.resolve().then(operation).then((value) => ({ value }), (error2) => ({ error: error2 }));
+  const late = new Promise((resolve3) => {
+    timer = setTimeout(() => resolve3({ timedOut: true }), ms);
+  });
+  return Promise.race([pending, late]).finally(() => clearTimeout(timer));
+}
+async function publishOne({ bundle, bundleArgs, run: run2, cacheApi, base, limits }) {
+  const key = bundleKey(bundle.manifest);
+  const directory = bundleDirectory(base);
+  try {
+    const probe = await within(() => cacheApi.resolve({ key, prefix: key }, bundlePaths(base)), limits.probeMs);
+    if (probe.timedOut) return "timeout";
+    if (!probe.error && probe.value?.key === key) return "cached";
+    await (0, import_promises3.rm)(directory, { recursive: true, force: true });
+    await (0, import_promises3.mkdir)(directory, { recursive: true, mode: 448 });
+    try {
+      await run2(bundleArgs(bundle.manifest, directory), limits.exportMs);
+    } catch (error2) {
+      note(`bundle ${short(bundle.manifest)} could not be made: ${describe(error2)}`);
+      return "failed";
+    }
+    const saved = await within(() => cacheApi.save(bundlePaths(base), key), limits.saveMs);
+    if (saved.timedOut) return "timeout";
+    if (saved.error) {
+      note(`bundle ${short(bundle.manifest)} was not saved: ${describe(saved.error)}`);
+      return "failed";
+    }
+    if (typeof saved.value !== "number" || !Number.isFinite(saved.value) || saved.value <= 0) {
+      note(`bundle ${short(bundle.manifest)} was not saved (the cache may already hold it, or refused it)`);
+      return "declined";
+    }
+    note(`saved bundle ${short(bundle.manifest)} (${mib(bundle.bytes)} MiB, ${bundle.objects} objects)`);
+    return "saved";
+  } finally {
+    await (0, import_promises3.rm)(directory, { recursive: true, force: true }).catch(() => {
+    });
+  }
+}
+async function publishBundles(options) {
+  const { list, bundleArgs, run: run2, cacheApi, base, now = Date.now } = options;
+  const limits = { ...PUBLISH_LIMITS, ...options.limits };
+  const result = { saved: 0, cached: 0, skipped: 0, failed: 0 };
+  try {
+    const bundles = parseList(await list());
+    if (bundles.length === 0) return result;
+    const started = now();
+    let spent = 0;
+    for (const bundle of bundles) {
+      if (now() - started > limits.totalMs) {
+        note("out of time; the remaining bundles are not saved");
+        result.skipped += 1;
+        break;
+      }
+      if (bundle.bytes > limits.bundleBytes) {
+        note(`bundle ${short(bundle.manifest)} is ${mib(bundle.bytes)} MiB, over the ${mib(limits.bundleBytes)} MiB limit for one bundle; not saved`);
+        result.skipped += 1;
+        continue;
+      }
+      if (spent + bundle.bytes > limits.jobBytes) {
+        note(`bundle ${short(bundle.manifest)} would take this job past ${mib(limits.jobBytes)} MiB; not saved`);
+        result.skipped += 1;
+        continue;
+      }
+      const outcome = await publishOne({ bundle, bundleArgs, run: run2, cacheApi, base, limits });
+      if (outcome === "saved") {
+        spent += bundle.bytes;
+        result.saved += 1;
+      } else if (outcome === "cached") {
+        result.cached += 1;
+      } else {
+        result.failed += 1;
+        if (outcome === "timeout") {
+          note("the cache did not answer in time; no more bundles are saved by this job");
+          break;
+        }
+      }
+    }
+    note(`${result.saved} saved, ${result.cached} already in the cache, ${result.skipped} over budget, ${result.failed} not saved`);
+  } catch (error2) {
+    note(`could not publish bundles: ${describe(error2)}`);
+  }
+  return result;
+}
+
+// src/lib/relay-launch.js
+var import_promises4 = require("node:fs/promises");
+var sleep2 = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
+async function stopRelay(relay) {
+  if (!relay) return;
+  try {
+    process.kill(relay.pid, "SIGTERM");
+    const until = Date.now() + 2e3;
+    for (; ; ) {
+      try {
+        process.kill(relay.pid, 0);
+      } catch {
+        break;
+      }
+      if (Date.now() >= until) {
+        process.kill(relay.pid, "SIGKILL");
+        break;
+      }
+      await sleep2(25);
+    }
+  } catch {
+  }
+  await (0, import_promises4.rm)(relay.dir, { recursive: true, force: true });
+}
+
+// src/lib/state.js
+function loadState(core) {
+  const value = core.getState("stoop");
+  return value ? JSON.parse(value) : void 0;
 }
 
 // src/post.js
@@ -69326,10 +69466,10 @@ async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
     clearTimeout(timer);
   }
 }
-async function run(file, args, env, { oidc = false } = {}) {
+async function run(file, args, env, { oidc = false, timeout = COMMAND_TIMEOUT_MS, quiet = false } = {}) {
   try {
-    const result = await runBinary(file, args, { env: childEnv(env, { oidc }), timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
-    echo(result);
+    const result = await runBinary(file, args, { env: childEnv(env, { oidc }), timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+    if (!quiet) echo(result);
     return result.stdout;
   } catch (error2) {
     echo(error2);
@@ -69345,7 +69485,7 @@ async function attempt(coreApi, label, action5) {
 }
 async function exists2(file) {
   try {
-    await (0, import_promises4.access)(file);
+    await (0, import_promises5.access)(file);
     return true;
   } catch {
     return false;
@@ -69362,8 +69502,8 @@ async function summarize(state3, env, coreApi) {
 }
 async function resetStore(store) {
   await clearStore(store);
-  await (0, import_promises4.mkdir)(store, { recursive: true });
-  await (0, import_promises4.writeFile)(import_node_path2.default.join(store, ".gitignore"), "*\n", { flag: "wx" });
+  await (0, import_promises5.mkdir)(store, { recursive: true });
+  await (0, import_promises5.writeFile)(import_node_path3.default.join(store, ".gitignore"), "*\n", { flag: "wx" });
 }
 async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
   await validateCacheMetrics(state3.store);
@@ -69376,24 +69516,36 @@ async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
   const oversized = await resetIfOversized();
   if (!oversized && await fingerprint(state3.store) === state3.fingerprint) {
     console.log("stoop: store unchanged; not saved");
-    return;
+    return true;
   }
   if (!oversized) {
-    await (0, import_promises4.rm)(import_node_path2.default.join(state3.store, "attest-v1.json"), { force: true });
+    await (0, import_promises5.rm)(import_node_path3.default.join(state3.store, "attest-v1.json"), { force: true });
     if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
       await attempt(coreApi, "attest", () => run(state3.file, ["store", "attest", "--scope", state3.scope], env, { oidc: true }));
     }
     await resetIfOversized();
   }
-  await (0, import_promises4.mkdir)(state3.store, { recursive: true });
+  await (0, import_promises5.mkdir)(state3.store, { recursive: true });
   if (await saveBounded(cacheApi, cachePaths(state3.store), state3.key, coreApi, timeoutMs)) {
     console.log(`stoop: saved ${safe(state3.store)} as ${safe(state3.key)}`);
+    return true;
   }
+  return false;
+}
+async function publishOutputs(state3, env, cacheApi) {
+  const stores = ["--store", state3.store, "--outputs-store", state3.outputs.store];
+  await publishBundles({
+    cacheApi,
+    base: state3.base,
+    list: () => run(state3.file, ["outputs", "list", ...stores], env, { quiet: true }),
+    bundleArgs: (manifest, directory) => ["outputs", "bundle", manifest, "--into", directory, ...stores],
+    run: (args, timeout) => run(state3.file, args, env, { timeout })
+  });
 }
 async function finishShim(state3, env, coreApi, cacheApi, timeoutMs) {
   console.log(`stoop: not installed (${safe(state3.reason)})`);
   if (state3.role !== "record") return;
-  if (!await exists2(import_node_path2.default.join(state3.base, "shim-failed"))) return;
+  if (!await exists2(import_node_path3.default.join(state3.base, "shim-failed"))) return;
   await attempt(coreApi, "save", async () => {
     await resetStore(state3.store);
     if (await saveBounded(cacheApi, cachePaths(state3.store), state3.key, coreApi, timeoutMs)) {
@@ -69402,7 +69554,8 @@ async function finishShim(state3, env, coreApi, cacheApi, timeoutMs) {
   });
 }
 async function finish(options) {
-  const { env, coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS } = options;
+  const { coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS } = options;
+  let { env } = options;
   let state3;
   try {
     state3 = options.state ?? loadState(coreApi);
@@ -69422,11 +69575,16 @@ async function finish(options) {
       await finishShim(state3, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
+    if (state3.outputs) env = { ...env, STOOP_OUTPUTS_STORE: state3.outputs.store };
     await attempt(coreApi, "summary", () => summarize(state3, env, coreApi));
     if (state3.role !== "record") return;
     await attempt(coreApi, "prune", () => run(state3.file, ["prune", "--local", "--max-age", "7d", "--max-size", `${MAX_STORE_MIB}M`], env));
     await attempt(coreApi, "prune outputs", () => run(state3.file, ["prune", "--outputs"], env));
-    await attempt(coreApi, "save", () => saveStore(state3, env, coreApi, cacheApi, saveTimeoutMs));
+    let stored = false;
+    await attempt(coreApi, "save", async () => {
+      stored = await saveStore(state3, env, coreApi, cacheApi, saveTimeoutMs);
+    });
+    if (stored && state3.outputs) await attempt(coreApi, "publish outputs", () => publishOutputs(state3, env, cacheApi));
   } catch (error2) {
     warn(coreApi, `stoop post failed: ${describe(error2)}`);
   } finally {

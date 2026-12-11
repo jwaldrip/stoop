@@ -457,6 +457,8 @@ gh variable get METRICS_CI_REPORT --repo jwaldrip/stoop
 
 After the opt-in, observe the next legitimate `lint_main` report in its GitHub Actions run and check the collector's aggregate accepted-CI log counter and the corresponding Firestore job ledger record using its check-run identity. Only then is direct reporter admission proven. The deployment proof uses the reusable Collector workflow and does not prove the direct lint token's claim shape. If the report is refused or no corresponding record is found, leave admission unverified and stop the opt-in before diagnosing.
 
+Observed on 2026-12-11: the `fmt and clippy (Linux main)` job of run 48834043489 (commit `4a9b0199`) printed `stoop: metrics: sent to https://metrics.stoop.build/v1/reports`, which the client prints only after the collector answered a real OIDC-token request with a 2xx. The Firestore job record and the accepted-CI log counter were not read in that check, so those two readbacks remain the proof of record.
+
 To stop CI reporting, remove the opt-in and read back the complete repository variable list:
 
 ```bash

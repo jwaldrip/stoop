@@ -103,6 +103,8 @@ USAGE
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
   stoop relay start|flush|stop                  share passes within this job
+  stoop outputs list [--store DIR] [--outputs-store DIR]  list the output bundles a job can publish
+  stoop outputs bundle HASH --into DIR           copy one verified output bundle into an empty directory
   stoop prune --outputs [--grace DUR]            remove unused local outputs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
                           keeps unrecognized files and locked keys if still over size
@@ -459,7 +461,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor" | "relay"),
+            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor" | "relay"
+            | "outputs"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -490,6 +493,9 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     }
     if cmd == "store" {
         return store_command(&args);
+    }
+    if cmd == "outputs" {
+        return outputs_command(&args);
     }
     if cmd == "summary" {
         if !args.is_empty() {
@@ -1134,6 +1140,92 @@ fn store_command(args: &[OsString]) -> i32 {
                 println!("stoop: store not trusted: {}", safe_workflow(&reason));
                 1
             }
+        }
+    }
+}
+
+/// `stoop outputs list|bundle`: what a CI integration publishes to its own storage. Both read
+/// the proof store and outputs store the run used. `bundle` writes only into the directory it is
+/// given, and verifies every file it copies.
+fn outputs_command(args: &[OsString]) -> i32 {
+    let Some(action) = args.first().and_then(|arg| arg.to_str()) else {
+        eprintln!("stoop: outputs needs list or bundle");
+        return 2;
+    };
+    if action != "list" && action != "bundle" {
+        eprintln!("stoop: outputs needs list or bundle");
+        return 2;
+    }
+    let mut options = Opts::default();
+    let mut into: Option<PathBuf> = None;
+    let mut manifest: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        let flag = args[i].to_str().unwrap_or("");
+        if matches!(flag, "--store" | "--root" | "--outputs-store" | "--into") {
+            if flag == "--into" && action != "bundle" {
+                eprintln!("stoop: --into is for stoop outputs bundle only");
+                return 2;
+            }
+            i += 1;
+            let Some(value) = args.get(i) else {
+                eprintln!("stoop: {flag} needs a value");
+                return 2;
+            };
+            let slot = match flag {
+                "--store" => &mut options.store,
+                "--root" => &mut options.root,
+                "--outputs-store" => &mut options.outputs_store,
+                _ => &mut into,
+            };
+            if slot.replace(PathBuf::from(value)).is_some() {
+                eprintln!("stoop: {flag} given twice");
+                return 2;
+            }
+        } else if flag.starts_with("--") || action != "bundle" || manifest.is_some() {
+            eprintln!("stoop: unknown outputs option {}", safe_workflow(flag));
+            return 2;
+        } else {
+            manifest = Some(flag.strip_prefix("m-").unwrap_or(flag).to_owned());
+        }
+        i += 1;
+    }
+    let (root, proof_store, outputs, explicit) = match run::bundle_paths(&options) {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("stoop: {}", run::safe(&error));
+            return 1;
+        }
+    };
+    if action == "list" {
+        return match outputs::list_bundles(&root, &proof_store, &outputs, explicit) {
+            Ok(bundles) => {
+                for bundle in bundles {
+                    println!("{}\t{}\t{}", bundle.manifest, bundle.objects, bundle.bytes);
+                }
+                0
+            }
+            Err(error) => {
+                eprintln!("stoop: {}", run::safe(&error));
+                1
+            }
+        };
+    }
+    let (Some(manifest), Some(into)) = (manifest, into) else {
+        eprintln!("stoop: outputs bundle needs a manifest digest and --into DIR");
+        return 2;
+    };
+    match outputs::export_bundle(&root, &proof_store, &outputs, explicit, &manifest, &into) {
+        Ok(bundle) => {
+            println!(
+                "stoop: bundled {} ({} objects, {} bytes)",
+                bundle.manifest, bundle.objects, bundle.bytes
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!("stoop: {}", run::safe(&error));
+            1
         }
     }
 }

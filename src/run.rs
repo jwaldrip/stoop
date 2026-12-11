@@ -258,10 +258,23 @@ fn outputs_store_for(
 }
 /// Resolve the same proof and outputs store identities used by capture and restore.
 pub(crate) fn upkeep_paths(o: &Opts) -> Result<(PathBuf, PathBuf, PathBuf, bool), String> {
+    resolve_upkeep_paths(o, o.prune_outputs)
+}
+
+/// The same identities for a command that reads the stores of a repository it did not choose:
+/// an implicit proof store reached through a link is refused.
+pub(crate) fn bundle_paths(o: &Opts) -> Result<(PathBuf, PathBuf, PathBuf, bool), String> {
+    resolve_upkeep_paths(o, true)
+}
+
+fn resolve_upkeep_paths(
+    o: &Opts,
+    refuse_linked_default: bool,
+) -> Result<(PathBuf, PathBuf, PathBuf, bool), String> {
     let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
     let root = root_for(o, &cwd);
     let lexical = lexical_store_for(o, &cwd, &root);
-    if o.prune_outputs && o.store.is_none() && env_str("STOOP_STORE").is_none() {
+    if refuse_linked_default && o.store.is_none() && env_str("STOOP_STORE").is_none() {
         match std::fs::symlink_metadata(&lexical) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err("the implicit proof store is reached through a link".into());

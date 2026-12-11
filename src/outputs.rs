@@ -506,6 +506,50 @@ pub fn prune(
     }
 }
 
+/// One manifest and the objects it names: what a bundle of the proof's outputs holds. `bytes`
+/// counts the objects, not the manifest.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Bundle {
+    pub manifest: String,
+    pub objects: u64,
+    pub bytes: u64,
+}
+
+/// The bundles the local outputs store can supply for the proofs in the proof store.
+pub fn list_bundles(
+    root: &Path,
+    proof_store: &Path,
+    outputs: &Path,
+    explicit: bool,
+) -> Result<Vec<Bundle>, String> {
+    #[cfg(unix)]
+    return unix::list_bundles(root, proof_store, outputs, explicit);
+    #[cfg(not(unix))]
+    {
+        let _ = (root, proof_store, outputs, explicit);
+        Err("outputs bundles are unavailable on this platform".into())
+    }
+}
+
+/// Writes the bundle of one manifest into `into`, an empty private directory, in the layout the
+/// outputs store itself uses. Every member is verified against its digest on the way.
+pub fn export_bundle(
+    root: &Path,
+    proof_store: &Path,
+    outputs: &Path,
+    explicit: bool,
+    manifest: &str,
+    into: &Path,
+) -> Result<Bundle, String> {
+    #[cfg(unix)]
+    return unix::export_bundle(root, proof_store, outputs, explicit, manifest, into);
+    #[cfg(not(unix))]
+    {
+        let _ = (root, proof_store, outputs, explicit, manifest, into);
+        Err("outputs bundles are unavailable on this platform".into())
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -2884,13 +2928,9 @@ mod unix {
         Ok(())
     }
 
-    /// Parse every manifest that will remain, including unmarked manifests protected by grace.
-    fn referenced_objects<'a>(
-        store: &Store,
-        hash: &str,
-        inventory: &'a [Member],
-        objects: &mut BTreeSet<&'a str>,
-    ) -> Result<(), String> {
+    /// The objects a stored manifest names, each once. The manifest's own bytes must hash to its
+    /// name and be in the format this version writes; anything else is a damaged manifest.
+    fn manifest_objects(store: &Store, hash: &str) -> Result<BTreeSet<String>, String> {
         use serde::de::DeserializeSeed;
         let file = store_member(&store.manifests, hash, true).map_err(store_error)?;
         if file.metadata().map_err(store_error)?.len() > MAX_MANIFEST as u64 {
@@ -2917,6 +2957,7 @@ mod unix {
         {
             return Err(store_error("damaged outputs manifest"));
         }
+        let mut objects = BTreeSet::new();
         for entry in manifest.roots.into_iter().flat_map(|root| root.entries) {
             if let Some(hash) = entry
                 .id
@@ -2926,12 +2967,187 @@ mod unix {
                 if !hash_text(hash) {
                     return Err(store_error("invalid object reference"));
                 }
-                mark(inventory, objects, hash);
+                objects.insert(hash.to_owned());
             } else if entry.id != "d" && !entry.id.starts_with("l:") {
                 return Err(store_error("invalid output entry"));
             }
         }
+        Ok(objects)
+    }
+
+    /// Parse every manifest that will remain, including unmarked manifests protected by grace.
+    fn referenced_objects<'a>(
+        store: &Store,
+        hash: &str,
+        inventory: &'a [Member],
+        objects: &mut BTreeSet<&'a str>,
+    ) -> Result<(), String> {
+        for object in manifest_objects(store, hash)? {
+            mark(inventory, objects, &object);
+        }
         Ok(())
+    }
+
+    /// The manifests a stored proof names whose every object the store still holds: what a
+    /// bundle can be made of. A manifest that is damaged or incomplete is left out, because a
+    /// bundle of it could never restore.
+    pub(super) fn list_bundles(
+        root: &Path,
+        proof_store: &Path,
+        outputs: &Path,
+        explicit: bool,
+    ) -> Result<Vec<Bundle>, String> {
+        let Some(store) = existing_store(root, proof_store, outputs, explicit)? else {
+            return Ok(Vec::new());
+        };
+        let manifests = members(&store.manifests, true)?;
+        if manifests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let objects = members(&store.objects, false)?;
+        let mut marked = BTreeSet::new();
+        proof_marks(proof_store, MAX_PROOF_FILE, &manifests, &mut marked)?;
+        let mut bundles = Vec::new();
+        for manifest in &manifests {
+            if !marked.contains(manifest.hash.as_str()) {
+                continue;
+            }
+            let Ok(named) = manifest_objects(&store, &manifest.hash) else {
+                continue;
+            };
+            let mut bytes = 0u64;
+            let mut complete = true;
+            for object in &named {
+                match objects.binary_search_by(|member| member.hash.as_str().cmp(object)) {
+                    Ok(index) => bytes = bytes.saturating_add(objects[index].size),
+                    Err(_) => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                bundles.push(Bundle {
+                    manifest: manifest.hash.clone(),
+                    objects: named.len() as u64,
+                    bytes,
+                });
+            }
+        }
+        Ok(bundles)
+    }
+
+    /// Copies one store member into `into`, in the store's own layout, hashing as it goes.
+    fn copy_out(
+        store: &Store,
+        into: &Path,
+        hash: &str,
+        manifest: bool,
+        limit: u64,
+    ) -> Result<u64, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let what = if manifest { "manifest" } else { "object" };
+        let parent = if manifest {
+            &store.manifests
+        } else {
+            &store.objects
+        };
+        let mut input = store_member(parent, hash, manifest)
+            .map_err(|error| format!("the outputs store has no readable {what} {hash}: {error}"))?;
+        let name = if manifest {
+            format!("{}.json", &hash[2..])
+        } else {
+            hash[2..].to_owned()
+        };
+        let shard = into
+            .join(if manifest { "manifests" } else { "objects" })
+            .join(&hash[..2]);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&shard)
+            .map_err(store_error)?;
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(shard.join(name))
+            .map_err(store_error)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut total = 0u64;
+        loop {
+            let count = input.read(&mut buffer).map_err(store_error)?;
+            if count == 0 {
+                break;
+            }
+            total += count as u64;
+            if total > limit {
+                return Err(format!("the {what} {hash} exceeds its size limit"));
+            }
+            hasher.update(&buffer[..count]);
+            output.write_all(&buffer[..count]).map_err(store_error)?;
+        }
+        if hasher.finalize().to_hex().as_str() != hash {
+            return Err(format!("the {what} {hash} does not match its digest"));
+        }
+        Ok(total)
+    }
+
+    /// Copies a manifest and every object it names into `into`, which must be an empty private
+    /// directory the caller owns. Each member is hashed on the way, so a damaged store file is
+    /// refused here and never published under a name it does not have. On an error `into` may hold
+    /// part of the bundle; the caller removes it.
+    pub(super) fn export_bundle(
+        root: &Path,
+        proof_store: &Path,
+        outputs: &Path,
+        explicit: bool,
+        manifest: &str,
+        into: &Path,
+    ) -> Result<Bundle, String> {
+        if !hash_text(manifest) {
+            return Err("not a manifest digest".into());
+        }
+        let Some(store) = existing_store(root, proof_store, outputs, explicit)? else {
+            return Err("there is no outputs store".into());
+        };
+        let named = manifest_objects(&store, manifest)?;
+        let destination = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(into)
+            .map_err(|error| format!("cannot use {}: {error}", into.display()))?;
+        let metadata = destination.metadata().map_err(store_error)?;
+        // SAFETY: geteuid reads the effective user of this process.
+        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0 {
+            return Err(format!(
+                "{} is not a private directory owned by this user",
+                into.display()
+            ));
+        }
+        if fs::read_dir(into)
+            .map_err(|error| format!("cannot use {}: {error}", into.display()))?
+            .next()
+            .is_some()
+        {
+            return Err(format!("{} is not empty", into.display()));
+        }
+        let mut bytes = 0u64;
+        for object in &named {
+            let size = copy_out(&store, into, object, false, MAX_PROOF_FILE as u64)?;
+            bytes = bytes
+                .checked_add(size)
+                .filter(|total| *total <= MAX_BYTES)
+                .ok_or("the bundle exceeds the 4 GiB limit")?;
+        }
+        copy_out(&store, into, manifest, true, MAX_MANIFEST as u64)?;
+        Ok(Bundle {
+            manifest: manifest.to_owned(),
+            objects: named.len() as u64,
+            bytes,
+        })
     }
 
     fn remove_member(parent: &File, hash: &str, manifest: bool) -> Result<(), String> {
@@ -4605,6 +4821,149 @@ mod unix {
             );
             drop(producer);
             (consumer, proof, error)
+        }
+
+        fn private_directory(fixture: &Fixture, name: &str) -> PathBuf {
+            let dir = fixture.0.join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            dir
+        }
+
+        fn listed(fixture: &Fixture) -> Result<Vec<Bundle>, String> {
+            let proof_store = fixture.0.join(".stoop");
+            list_bundles(
+                &fixture.0,
+                &proof_store,
+                &proof_store.join("outputs"),
+                false,
+            )
+        }
+
+        fn exported(fixture: &Fixture, manifest: &str, into: &Path) -> Result<Bundle, String> {
+            let proof_store = fixture.0.join(".stoop");
+            export_bundle(
+                &fixture.0,
+                &proof_store,
+                &proof_store.join("outputs"),
+                false,
+                manifest,
+                into,
+            )
+        }
+
+        fn manifest_digest(restore: &Restore) -> &str {
+            restore.manifest.strip_prefix("m-").unwrap()
+        }
+
+        #[test]
+        fn only_manifests_a_stored_proof_names_and_the_store_holds_in_full_are_listed() {
+            let fixture = Fixture::new();
+            assert_eq!(
+                listed(&fixture).unwrap(),
+                Vec::new(),
+                "there is no store yet"
+            );
+            let named = capture_for_prune(&fixture, "named", b"alpha", true);
+            // A capture whose proof was never saved names a manifest no proof points at.
+            capture_for_prune(&fixture, "unsaved", b"bravo", false);
+            assert_eq!(
+                listed(&fixture).unwrap(),
+                vec![Bundle {
+                    manifest: manifest_digest(&named).to_owned(),
+                    objects: 1,
+                    bytes: 5,
+                }]
+            );
+            // Without one of its objects a bundle could never restore, so it is not offered.
+            fs::remove_file(object(&fixture, b"alpha")).unwrap();
+            assert_eq!(listed(&fixture).unwrap(), Vec::new());
+        }
+
+        #[test]
+        fn an_exported_bundle_is_what_a_fresh_runner_fetches_and_restores() {
+            let producer = Fixture::new();
+            let consumer = Fixture::new();
+            let proof = captured_roots(&producer, &[("out", b"payload")]);
+            let restore = proof.restore.clone().unwrap();
+            let into = private_directory(&producer, "bundle");
+            let made = exported(&producer, manifest_digest(&restore), &into).unwrap();
+            assert_eq!((made.objects, made.bytes), (1, 7));
+            // The layout is the store's own and holds nothing else.
+            let mut members = Vec::new();
+            for kind in ["manifests", "objects"] {
+                for shard in fs::read_dir(into.join(kind)).unwrap() {
+                    for file in fs::read_dir(shard.unwrap().path()).unwrap() {
+                        let file = file.unwrap().path();
+                        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o777, 0o600);
+                        members.push(file.strip_prefix(&into).unwrap().to_path_buf());
+                    }
+                }
+            }
+            assert_eq!(members.len(), 2, "{members:?}");
+            assert_eq!(fs::read_dir(&into).unwrap().count(), 2);
+            let copy = into.clone();
+            let (client, server) = one_shot_relay(&consumer, move |target| {
+                fs::create_dir(target).unwrap();
+                copy_tree(&copy.join("objects"), &target.join("objects"));
+                copy_tree(&copy.join("manifests"), &target.join("manifests"));
+                Some(r#"{"status":"hit"}"#.into())
+            });
+            fetch(&consumer, &proof, &client, None).unwrap();
+            server.join().unwrap();
+            plan_until(&consumer, &proof, None)
+                .unwrap()
+                .restore(None)
+                .unwrap();
+            assert_eq!(fs::read(consumer.0.join("out/file")).unwrap(), b"payload");
+        }
+
+        #[test]
+        fn an_export_refuses_what_it_cannot_prove_and_a_destination_it_does_not_own() {
+            let fixture = Fixture::new();
+            let proof = captured_roots(&fixture, &[("out", b"payload")]);
+            let restore = proof.restore.clone().unwrap();
+            let digest = manifest_digest(&restore).to_owned();
+            let stored = object(&fixture, b"payload");
+
+            // A damaged store file is never published under the name it does not have.
+            fs::remove_file(&stored).unwrap();
+            fs::write(&stored, b"PAYLOAD").unwrap();
+            fs::set_permissions(&stored, fs::Permissions::from_mode(0o600)).unwrap();
+            let error =
+                exported(&fixture, &digest, &private_directory(&fixture, "damaged")).unwrap_err();
+            assert!(error.contains("does not match its digest"), "{error}");
+            fs::remove_file(&stored).unwrap();
+            let error =
+                exported(&fixture, &digest, &private_directory(&fixture, "missing")).unwrap_err();
+            assert!(error.contains("no readable object"), "{error}");
+            fs::write(&stored, b"payload").unwrap();
+            fs::set_permissions(&stored, fs::Permissions::from_mode(0o600)).unwrap();
+            // Control: with the bytes back, the same call succeeds.
+            exported(&fixture, &digest, &private_directory(&fixture, "intact")).unwrap();
+
+            let not_empty = private_directory(&fixture, "not-empty");
+            fs::write(not_empty.join("stray"), b"x").unwrap();
+            let error = exported(&fixture, &digest, &not_empty).unwrap_err();
+            assert!(error.contains("is not empty"), "{error}");
+
+            let open = private_directory(&fixture, "open");
+            fs::set_permissions(&open, fs::Permissions::from_mode(0o750)).unwrap();
+            let error = exported(&fixture, &digest, &open).unwrap_err();
+            assert!(error.contains("not a private directory"), "{error}");
+
+            let real = private_directory(&fixture, "real");
+            let link = fixture.0.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(exported(&fixture, &digest, &link).is_err());
+            assert_eq!(fs::read_dir(&real).unwrap().count(), 0);
+
+            let error =
+                exported(&fixture, "not-a-digest", &private_directory(&fixture, "a")).unwrap_err();
+            assert!(error.contains("not a manifest digest"), "{error}");
+            assert!(
+                exported(&fixture, &"0".repeat(64), &private_directory(&fixture, "b")).is_err()
+            );
         }
 
         #[test]
