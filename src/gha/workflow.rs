@@ -2692,6 +2692,7 @@ mod tests {
             probes: BTreeMap::new(),
             env_excluded: vec![],
             restore: None,
+            log: None,
             env_learned: None,
             env_relevance: None,
         };

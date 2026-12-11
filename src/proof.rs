@@ -79,6 +79,11 @@ pub struct Proof {
     /// Captured output metadata, absent from proofs made without capture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<crate::outputs::Restore>,
+    /// What the command printed, kept as an output. It is not part of the proof's identity: it
+    /// records what was written, not what was read or written to disk, and a new recording that
+    /// matches an old proof replaces it, log included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log: Option<crate::log::LogRef>,
 }
 
 impl Proof {
@@ -365,6 +370,10 @@ fn merge_imported(proofs: &mut Vec<Proof>, file: ProofFile) -> (usize, bool) {
                 old.duration_ms = proof.duration_ms;
                 enriched = true;
             }
+            if old.log.is_none() && proof.log.is_some() {
+                old.log = proof.log;
+                enriched = true;
+            }
         } else {
             proofs.push(proof);
             added += 1;
@@ -430,6 +439,8 @@ pub struct ProofSummary {
     pub ignored: Vec<String>,
     /// Captured output counts in the newest proof.
     pub restore: Option<(u64, u64)>,
+    /// Size of the newest proof's stored log in bytes, when it has one.
+    pub log: Option<u64>,
 }
 
 pub struct Store {
@@ -973,6 +984,7 @@ impl Store {
                             .restore
                             .as_ref()
                             .map(|restore| (restore.entries, restore.bytes)),
+                        log: p.log.as_ref().map(|log| log.size),
                     });
                 }
             }
@@ -1021,6 +1033,7 @@ mod tests {
             priors: None,
             unplannable: vec![],
             restore: None,
+            log: None,
         }
     }
 
@@ -2001,6 +2014,84 @@ mod tests {
         remote.save("k", zero).unwrap();
         assert_eq!(local.import("k", &remote.export("k").unwrap()).unwrap(), 0);
         assert_eq!(local.load("k")[0].duration_ms, Some(0));
+    }
+
+    fn logged(proof: Proof, object: char) -> Proof {
+        Proof {
+            log: Some(crate::log::LogRef {
+                v: 1,
+                created: 5,
+                object: Some(object.to_string().repeat(64)),
+                size: 9,
+                bytes: 20,
+                elided: 0,
+            }),
+            ..proof
+        }
+    }
+
+    #[test]
+    fn the_log_is_not_part_of_the_proof_identity() {
+        let plain = proof("f:1");
+        let one = logged(proof("f:1"), 'a');
+        let two = logged(proof("f:1"), 'b');
+        assert!(same_proof(&plain, &one));
+        assert!(same_proof(&one, &two));
+        assert_eq!(plain.digest(), one.digest());
+        assert_eq!(plain.core(), two.core());
+        // The control: the identity does move for what the proof does cover.
+        let mut other = proof("f:1");
+        other
+            .unplannable
+            .push(crate::log::LOG_UNPLANNABLE.to_owned());
+        assert_ne!(plain.digest(), other.digest());
+        assert!(!same_proof(&plain, &other));
+    }
+
+    #[test]
+    fn a_new_recording_replaces_a_matching_proof_and_its_log() {
+        let store = store("log-replaced");
+        store.save("k", logged(proof("f:1"), 'a')).unwrap();
+        store.save("k", logged(proof("f:1"), 'b')).unwrap();
+        let loaded = store.load("k");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].log.as_ref().unwrap().object, Some("b".repeat(64)));
+        // A recording made without a log (a terminal run) replaces it too: a proof describes the
+        // latest run, and a run that requires a log will run once and record it again.
+        store.save("k", proof("f:1")).unwrap();
+        assert_eq!(store.load("k")[0].log, None);
+    }
+
+    #[test]
+    fn an_import_gives_its_log_to_a_matching_proof_that_has_none_and_never_takes_one_away() {
+        let local = store("log-import-local");
+        let remote = store("log-import-remote");
+        local.save("k", proof("f:1")).unwrap();
+        remote.save("k", logged(proof("f:1"), 'a')).unwrap();
+        let bytes = remote.export("k").unwrap();
+        let mut pending = vec![proof("f:1")];
+        assert!(merge_import("k", &bytes, &mut pending).unwrap());
+        assert_eq!(
+            pending[0].log.as_ref().unwrap().object,
+            Some("a".repeat(64))
+        );
+        assert!(!merge_import("k", &bytes, &mut pending).unwrap());
+        assert_eq!(local.import("k", &bytes).unwrap(), 0);
+        assert!(local.load("k")[0].log.is_some());
+
+        // The control: a proof that has a log keeps it when the remote copy has another.
+        let other = store("log-import-other");
+        other.save("k", logged(proof("f:1"), 'b')).unwrap();
+        assert_eq!(local.import("k", &other.export("k").unwrap()).unwrap(), 0);
+        assert_eq!(
+            local.load("k")[0].log.as_ref().unwrap().object,
+            Some("a".repeat(64))
+        );
+        // And a proof with no log, imported, does not erase the one held.
+        let bare = store("log-import-bare");
+        bare.save("k", proof("f:1")).unwrap();
+        assert_eq!(local.import("k", &bare.export("k").unwrap()).unwrap(), 0);
+        assert!(local.load("k")[0].log.is_some());
     }
 
     #[test]

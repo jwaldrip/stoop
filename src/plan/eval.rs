@@ -1522,6 +1522,7 @@ mod tests {
             probes: BTreeMap::new(),
             env_excluded: vec![],
             restore: None,
+            log: None,
             env_learned: Some(vec![]),
             env_relevance: Some(crate::env_relevance::EnvRelevance {
                 hook_floor: Some(BTreeSet::new()),

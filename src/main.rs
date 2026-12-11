@@ -20,6 +20,8 @@ mod input;
 mod job;
 mod journal;
 mod ledger;
+#[allow(dead_code)]
+mod log;
 #[cfg(unix)]
 mod mcp;
 mod metrics;
@@ -623,12 +625,15 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 let restore = proof.restore.map_or_else(String::new, |(entries, bytes)| {
                     format!("\trestore {entries} outputs {bytes} bytes")
                 });
+                let log = proof
+                    .log
+                    .map_or_else(String::new, |bytes| format!("\tlog {bytes} bytes"));
                 let duration = proof
                     .duration_ms
                     .map(crate::metrics::format::fmt_duration)
                     .unwrap_or_else(|| "?".to_owned());
                 println!(
-                    "{}\t{} proofs\t{} inputs\tcreated {}\tdir {dirs}\tplatform {platforms}{ignores}{restore}\ttook {duration}",
+                    "{}\t{} proofs\t{} inputs\tcreated {}\tdir {dirs}\tplatform {platforms}{ignores}{restore}{log}\ttook {duration}",
                     proof.key, proof.count, proof.inputs, proof.created
                 );
             }

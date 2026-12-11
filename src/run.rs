@@ -93,6 +93,9 @@ pub struct Opts {
     /// Stoop chooses what to capture from what the run creates: no output is declared and
     /// `no_outputs` is off.
     pub(crate) derive_outputs: bool,
+    /// The command's stdout and stderr are kept as a required output: not opted out, on Unix, and
+    /// neither stream is a terminal. A hooked run never uses it.
+    pub(crate) capture_log: bool,
     pub env: Vec<String>,
     pub ignore: Vec<String>,
     /// Patterns for paths that exist for one run only, such as a CI step's script file. They
@@ -2775,6 +2778,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     // Nothing declared: stoop picks the outputs from what the run creates, unless told not to. That
     // is a default, so a store it cannot resolve costs the outputs, never the run.
     o.derive_outputs = cfg!(unix) && !declared && !o.no_outputs;
+    o.capture_log = cfg!(unix) && !o.no_outputs && crate::log::capturable();
     if declared || o.derive_outputs {
         let lexical_store = lexical_store_for(&o, &cwd, &root);
         let explicit_proof = o.store.is_some() || env_str("STOOP_STORE").is_some();
@@ -6026,6 +6030,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     read_reasons.into_iter().chain(write_reasons).collect(),
                 ),
                 restore: None,
+                log: None,
             };
             let mut captured = None;
             // Nothing was declared: stoop chooses what to capture from what the run created.
@@ -9577,6 +9582,7 @@ mod lookup_seen_tests {
             probes: BTreeMap::new(),
             env_excluded,
             restore: None,
+            log: None,
             env_learned: Some(Vec::new()),
             env_relevance: Some(crate::env_relevance::record_all(
                 &relevance_names,
