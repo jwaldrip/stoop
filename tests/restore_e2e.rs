@@ -1955,3 +1955,179 @@ fn a_proof_imported_after_its_outputs_were_pruned_runs_the_command() {
     );
     assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
 }
+
+const GUARD_SECRET: &str = "s3cr3t-value-0123456789";
+
+fn stored_objects(work: &Workspace) -> usize {
+    fn count(dir: &std::path::Path) -> usize {
+        fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        count(&path)
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+    }
+    count(&work.0.join(".stoop/outputs/v1/objects"))
+}
+
+fn guarded(work: &Workspace, script: &str, extra: &[(&str, &str)]) -> Output {
+    let mut env = vec![("MY_API_TOKEN", GUARD_SECRET)];
+    env.extend_from_slice(extra);
+    work.invoke("run", &["--restore", "out"], script, &env)
+}
+
+#[test]
+fn the_secret_guard_refuses_an_environment_secret_and_stores_no_byte() {
+    let work = Workspace::new();
+    // One clean file and one holding the secret: the whole proof is refused, and nothing is stored.
+    let script =
+        "mkdir out; printf clean > out/a; printf 'token=%s\\n' \"$MY_API_TOKEN\" > out/config";
+    let output = guarded(&work, script, &[]);
+    passed(&output);
+    let text = stderr(&output);
+    assert!(
+        text.contains("not restorable: out/config was not captured because it holds the value of $MY_API_TOKEN"),
+        "{text}"
+    );
+    assert!(
+        !text.contains(GUARD_SECRET),
+        "the value must never be printed: {text}"
+    );
+    assert!(text.contains("stoop: recorded "), "{text}");
+    assert!(work.proof().get("restore").is_none());
+    assert_eq!(stored_objects(&work), 0, "no byte may enter the store");
+
+    // The proof is recorded without outputs, so it skips only while the files are in place.
+    let plain = || work.invoke("run", &[], script, &[("MY_API_TOKEN", GUARD_SECRET)]);
+    let again = plain();
+    passed(&again);
+    assert!(
+        stderr(&again).contains("stoop: skip capture:"),
+        "{}",
+        stderr(&again)
+    );
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let rerun = plain();
+    passed(&rerun);
+    assert!(
+        !stderr(&rerun).contains("stoop: skip"),
+        "{}",
+        stderr(&rerun)
+    );
+
+    // The control: the same run without the secret in the file is captured.
+    let work = Workspace::new();
+    let control = guarded(&work, "mkdir out; printf 'token=none\\n' > out/config", &[]);
+    passed(&control);
+    assert!(
+        work.proof().get("restore").is_some(),
+        "{}",
+        stderr(&control)
+    );
+    assert!(stored_objects(&work) > 0);
+}
+
+#[test]
+fn the_secret_guard_refuses_a_credentials_file_by_name_unless_the_path_is_allowed() {
+    let script = "mkdir out; printf 'A=1\\n' > out/.env";
+    let work = Workspace::new();
+    let refused = guarded(&work, script, &[]);
+    passed(&refused);
+    assert!(
+        stderr(&refused).contains(
+            "not restorable: out/.env was not captured because it is an environment file"
+        ),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(work.proof().get("restore").is_none());
+    assert_eq!(stored_objects(&work), 0);
+
+    let work = Workspace::new();
+    let allowed = guarded(&work, script, &[("STOOP_CAPTURE_ALLOW", "out/.env")]);
+    passed(&allowed);
+    assert!(
+        work.proof().get("restore").is_some(),
+        "{}",
+        stderr(&allowed)
+    );
+
+    // An allowance names one path; another file in the same root is still refused.
+    let work = Workspace::new();
+    let other = guarded(
+        &work,
+        "mkdir out; printf 'A=1\\n' > out/.env; printf 'B=2\\n' > out/.npmrc",
+        &[("STOOP_CAPTURE_ALLOW", "out/.env")],
+    );
+    passed(&other);
+    assert!(
+        stderr(&other).contains("out/.npmrc was not captured because it is a credentials file"),
+        "{}",
+        stderr(&other)
+    );
+    assert!(work.proof().get("restore").is_none());
+}
+
+#[test]
+fn the_secret_guard_refuses_a_private_key_and_captures_a_public_one() {
+    let work = Workspace::new();
+    let private = format!(
+        "mkdir out; printf '%s\\n' '-----BEGIN {} KEY-----' > out/k",
+        "RSA PRIVATE"
+    );
+    let refused = guarded(&work, &private, &[]);
+    passed(&refused);
+    assert!(
+        stderr(&refused).contains("out/k was not captured because it holds a PEM private key"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(work.proof().get("restore").is_none());
+
+    let work = Workspace::new();
+    let public = guarded(
+        &work,
+        "mkdir out; printf '%s\\n' '-----BEGIN PUBLIC KEY-----' > out/k",
+        &[],
+    );
+    passed(&public);
+    assert!(work.proof().get("restore").is_some(), "{}", stderr(&public));
+}
+
+#[test]
+fn stoop_secret_env_names_a_variable_the_guard_would_not_otherwise_know() {
+    let script = "mkdir out; printf '%s\\n' \"$BUILD_FLAVOUR\" > out/flavour";
+    let work = Workspace::new();
+    let unnamed = guarded(&work, script, &[("BUILD_FLAVOUR", "very-private-flavour")]);
+    passed(&unnamed);
+    assert!(
+        work.proof().get("restore").is_some(),
+        "{}",
+        stderr(&unnamed)
+    );
+
+    let work = Workspace::new();
+    let named = guarded(
+        &work,
+        script,
+        &[
+            ("BUILD_FLAVOUR", "very-private-flavour"),
+            ("STOOP_SECRET_ENV", "BUILD_FLAVOUR"),
+        ],
+    );
+    passed(&named);
+    assert!(
+        stderr(&named)
+            .contains("out/flavour was not captured because it holds the value of $BUILD_FLAVOUR"),
+        "{}",
+        stderr(&named)
+    );
+    assert!(work.proof().get("restore").is_none());
+}

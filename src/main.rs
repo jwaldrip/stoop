@@ -2,6 +2,8 @@
 compile_error!("fault-injection is not available in release builds");
 
 mod attest;
+#[cfg(unix)]
+mod capture_guard;
 mod env_relevance;
 mod envopts;
 mod gc;
@@ -170,7 +172,8 @@ ENVIRONMENT
   STOOP_PASS_ENV    comma- or space-separated OIDC request variable names to pass;
                     requires --allow-id-token and disables proof use for the run
   STOOP_RESTORE     output paths to capture and restore, one per line
-  STOOP_NO_OUTPUTS=1  the same as --no-outputs
+  STOOP_CAPTURE_ALLOW  paths whose outputs the secret guard does not check, one pattern per line
+  STOOP_SECRET_ENV  extra variable names whose values must not be captured (comma- or space-separated)
   STOOP_OUTPUTS_STORE  default for --outputs-store
   STOOP_OUTPUTS_RELAY  socket of an outputs relay that supplies output bundles missing from the
                     outputs store; a missing or failing relay runs the command
