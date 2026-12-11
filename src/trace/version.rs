@@ -2,11 +2,9 @@
 //! proofs unsound bumps the block below, and nothing else.
 
 // BEGIN recorder versions
-/// Increment when a change to the tracer invalidates existing observations.
-pub const TRACER_VERSION: u32 = 15;
 /// Version of the overlay observer's recording semantics.
 #[allow(dead_code)] // Integration tests include this module without every recorder.
-pub const OVERLAY_VERSION: u32 = 1;
+pub const OVERLAY_VERSION: u32 = 2;
 /// Overlay semantics older than this floor cannot be planned.
 #[allow(dead_code)]
 pub const MIN_PLANNABLE_OVERLAY_VERSION: u32 = 2;
@@ -15,8 +13,4 @@ pub const MIN_PLANNABLE_OVERLAY_VERSION: u32 = 2;
 // Integration tests include this file by path and do not read every constant.
 #[allow(dead_code)]
 pub const PROOF_VERSION: u32 = 9;
-/// Recorder semantics older than this floor may produce unsound plan proofs.
-/// Raise it together with `TRACER_VERSION` when recorder changes make earlier proofs unsound.
-#[allow(dead_code)]
-pub const MIN_PLANNABLE_RECORDER_VERSION: u32 = 15;
 // END recorder versions

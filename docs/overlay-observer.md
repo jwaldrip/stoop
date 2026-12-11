@@ -1,5 +1,7 @@
 # Overlay observer design
 
+This is a historical design snapshot of the named wave 3 commit, not the current observer selection. In the Z1 tree, the overlay is the only observer; `auto` and `overlay` select it, and the former development selectors are removed.
+
 This record describes the overlay as it stands at commit `2d14b0ce`, the head of the wave 3 integration branch ([PR #326](https://github.com/jwaldrip/stoop/pull/326)) when this revision was written. The source under `src/` and `tests/` at that commit is the same as at `2d2d07e6`; the later commit changes only `scripts/overlay-cli-proof.sh`. `origin/main` at `dc04f34f` does not have this code yet: its overlay source is the wave 2 integration at `b3c7b538`. The released observer is still the syscall tracer: ptrace on Linux, and DTrace on macOS only when `STOOP_MACOS_TRACE=dtrace` is set. On this commit, `--observer overlay` selects the overlay. `auto` uses the tracer on Linux. On macOS, `auto` runs without a proof unless `STOOP_MACOS_TRACE=dtrace` is set (`observer_available` in `src/run.rs`, lines 6548 to 6550; `supported` in `src/trace/mod.rs`, lines 50 to 60). The default changes only in the release described in [the flip plan](overlay-flip-plan.md).
 
 A claim that depends on an open pull request names that pull request. A requirement that the flip adds, and that this commit does not have, is marked as a requirement.
@@ -8,7 +10,7 @@ A claim that depends on an open pull request names that pull request. A requirem
 
 The overlay serves the checkout to the command through a filesystem mount. Each request the command makes reaches a `Host` implementation, which records it and writes through to the real checkout. Before a write, the host saves the path's prior state, so a failed or killed command leaves the checkout as the command left it. The protocol frontends (NFS on Unix, the FUSE server on Linux, SMB on Windows) turn client requests into `Host` calls and record nothing themselves (`src/overlay/mod.rs`, lines 108 to 113).
 
-The checkout is the observed root. A runtime-hook home is a second root only while runtime shims are enabled (`overlay_view` in `src/run.rs`). Tool directories such as `~/.cargo` are outside the view (`ViewInput::roots` in `src/run.rs`).
+At that snapshot, the checkout was the observed root and the runtime-hook home could be a second root. The current overlay observes only the checkout; tool directories such as `~/.cargo` are outside the view.
 
 The proof claims that everything the command read through the view was recorded. The overlay is not a sandbox, and it does not stop a command from reading other paths (`src/overlay/mod.rs`, lines 12 and 13).
 
@@ -149,7 +151,7 @@ The tier order is the delivery owner's design: `fuse-userns`, `fuse-sudo`, `nfs-
 
 These are requirements. This commit does not have them. The release must:
 
-- make the overlay the only observer: `auto` and `overlay` mean the same, and the tracers and shims are removed in the same release;
+- make the overlay the only observer: `auto` and `overlay` mean the same, and the tracers and runtime hooks are removed in the same release;
 - run the command without a proof when the overlay cannot start, report the reasons (including on unsupported Windows builds), and never launch a command twice;
 - record every proof once more after the change, accept `--allow-network` as a no-op, and state that probes name external state;
 - make `stoop doctor` test the overlay: each Linux tier, the Network Volumes hint on macOS, and the Windows build;

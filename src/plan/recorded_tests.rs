@@ -1,6 +1,4 @@
-//! Planner regressions using proof files captured by the real Linux recorder.
-//! Regenerate with `STOOP_REGENERATE_RECORDER_FIXTURES=1 cargo test --test record_e2e
-//! regenerate_planner_recorder_fixtures -- --ignored` on Linux.
+//! Planner regressions using historical proof files captured by the Linux recorder.
 
 use super::eval::{decide, PlanCtx, Prefilter};
 use super::spec::{Code, JobSpec, RecordCheck, StepSpec};
@@ -137,10 +135,11 @@ impl Fixture {
             .unwrap();
         let mut proof = store.load(proof_key).remove(0);
         if current_semantics {
-            // Exercise the recorded input shapes under current planner rules. The saved
-            // v12 fixture itself remains unchanged and is tested separately as too old.
-            proof.provenance.as_mut().unwrap().version =
-                crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION;
+            // Keep the historical inputs while using current overlay provenance.
+            let provenance = proof.provenance.as_mut().unwrap();
+            provenance.tracer = "overlay-nfs".into();
+            provenance.version = crate::trace::version::OVERLAY_VERSION;
+            provenance.contract = Some(2);
             proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
                 hook_floor: Some(Default::default()),
                 hook_enumeration_floor: Some(false),
@@ -309,9 +308,10 @@ fn pre_option_recorded_fixture_is_cold() {
         .into_iter()
         .find(|proof| {
             proof.allow_network.is_none()
-                && proof.provenance.as_ref().is_some_and(|p| {
-                    p.version == crate::trace::version::MIN_PLANNABLE_RECORDER_VERSION
-                })
+                && proof
+                    .provenance
+                    .as_ref()
+                    .is_some_and(|p| p.version == crate::trace::version::OVERLAY_VERSION)
         })
         .unwrap();
     let mut job = f.jobs.load("job-test").remove(0);
@@ -331,7 +331,7 @@ fn recorded_v12_proof_is_not_planned() {
     let decision = f.decision();
     assert!(!decision.skip);
     assert_eq!(decision.code, Code::ProofPlatform);
-    assert!(decision.detail.contains("recorder too old: re-record"));
+    assert!(decision.detail.contains("unsupported platform or tracer"));
 }
 
 #[test]

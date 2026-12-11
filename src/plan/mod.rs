@@ -802,9 +802,9 @@ mod tests {
             provenance: Some(crate::trace::Provenance {
                 os: "linux".into(),
                 arch: "x86_64".into(),
-                tracer: "ptrace-seccomp".into(),
-                version: crate::trace::version::TRACER_VERSION,
-                contract: None,
+                tracer: "overlay-nfs".into(),
+                version: crate::trace::version::OVERLAY_VERSION,
+                contract: Some(2),
             }),
             env: BTreeMap::new(),
             inputs: vec![input::Input {

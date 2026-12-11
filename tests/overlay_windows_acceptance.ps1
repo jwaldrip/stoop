@@ -68,7 +68,6 @@ foreach ($arg in @('run', '--observer', 'overlay', '--root', $checkout, '--store
     $start.ArgumentList.Add($arg)
 }
 $start.Environment['STOOP_ACCEPTANCE_ROOT'] = $checkout
-$start.Environment['STOOP_SHIMS'] = 'off'
 $start.Environment['STOOP_DEBUG'] = '1'
 $start.Environment['STOOP_SMB_TRACE'] = '1'
 $start.Environment['STOOP_REPORT'] = 'off'

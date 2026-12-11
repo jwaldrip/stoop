@@ -17,9 +17,9 @@ export function llmsTxt({ home, guide, docs, install }) {
   return [
     "# stoop",
     "",
-    "> stoop wraps a command, traces every file it reads, and skips it when none of them changed since it last passed.",
+    "> stoop wraps a command, observes the tracked files it reads through an overlay, and skips it when its proof still matches.",
     "",
-    "stoop is a Rust command-line tool. On Linux it records the files a command reads, and on the next run it skips the command when every recorded file still matches. Tracing needs Linux on x86-64 or arm64. Elsewhere stoop runs the command untraced and never skips it.",
+    "stoop is a Rust command-line tool. Linux uses FUSE or NFS, and macOS uses NFS (when no other process works in the repository root). Windows source builds use SMB on build 26100 or later; no Windows release binary exists, and issue #320 tracks paths that can bypass the mapped drive.",
     "",
     "Each page is also served as Markdown at the same address with a .md suffix. llms-full.txt holds the agent guide and every docs page in one file.",
     "",

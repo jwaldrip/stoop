@@ -1073,7 +1073,7 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
 }
 
 #[test]
-fn legacy_job_step_without_network_option_runs_again() {
+fn legacy_job_step_without_network_option_follows_observer_contract() {
     let script = "printf job-ran\\n";
     let w = Ws::new("legacy-option-step", &[script]);
     let options = [
@@ -1094,6 +1094,7 @@ fn legacy_job_step_without_network_option_runs_again() {
     let key = shell_key(script, None);
     let path = w.root.join(".stoop/proofs").join(format!("{key}.json"));
     let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let overlay = file["proofs"][0]["view"].is_string();
     file["proofs"][0]
         .as_object_mut()
         .unwrap()
@@ -1108,15 +1109,17 @@ fn legacy_job_step_without_network_option_runs_again() {
         "legacy proof caused an error: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("options changed"),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("job-ran"),
-        "legacy step was skipped"
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if overlay {
+        assert!(stderr.contains("stoop: skip"), "{stderr}");
+        assert!(out.stdout.is_empty(), "overlay proof unexpectedly reran");
+    } else {
+        assert!(stderr.contains("options changed"), "{stderr}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("job-ran"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -1887,10 +1890,9 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
         String::from_utf8_lossy(&output.stderr)
     );
     let result: Value = serde_json::from_slice(&output.stdout).unwrap();
-    if overlay_planner_refuses_v1(&result) {
-        return;
-    }
     assert_eq!(result["jobs"][0]["code"], "proved", "{result}");
+    assert_eq!(result["jobs"][0]["decision"], "skip", "{result}");
+    assert_eq!(result["skip"], serde_json::json!(["test"]), "{result}");
     fs::write(&jwks, r#"{"keys":[]}"#).unwrap();
     let output = plan.output().unwrap();
     assert!(output.status.success());
@@ -1903,24 +1905,6 @@ fn clean_children_still_publish_an_attestation_the_planner_verifies() {
 /// planner's verifier. `files` are committed beside the workflow. Returns the plan JSON.
 fn plan_recorded_step(name: &str, script: &str, files: &[(&str, &str)]) -> Value {
     plan_recorded_step_with_runner(name, script, files, "github-hosted", "true")
-}
-
-// Slice X raises the overlay recorder to v2; replace this with the planner assertions then.
-fn overlay_planner_refuses_v1(result: &Value) -> bool {
-    if support::observer() != support::Observer::Overlay {
-        return false;
-    }
-    let job = &result["jobs"][0];
-    assert_eq!(job["code"], "proof-platform", "{result}");
-    assert_eq!(job["decision"], "run", "{result}");
-    assert!(
-        job["detail"]
-            .as_str()
-            .unwrap()
-            .contains("recorder too old: re-record"),
-        "{result}"
-    );
-    true
 }
 
 fn plan_recorded_step_with_runner(
@@ -2069,9 +2053,6 @@ fn plan_proves_self_hosted_record_from_protected_branch() {
         "self-hosted",
         "true",
     );
-    if overlay_planner_refuses_v1(&result) {
-        return;
-    }
     assert_eq!(result["jobs"][0]["code"], "proved", "{result}");
     assert_eq!(result["jobs"][0]["decision"], "skip", "{result}");
     assert_eq!(result["skip"], serde_json::json!(["test"]), "{result}");
@@ -2086,9 +2067,6 @@ fn plan_runs_self_hosted_record_from_unprotected_branch() {
         "self-hosted",
         "false",
     );
-    if overlay_planner_refuses_v1(&result) {
-        return;
-    }
     assert_eq!(result["jobs"][0]["code"], "unattested", "{result}");
     assert_eq!(result["jobs"][0]["decision"], "run", "{result}");
     assert!(
@@ -2246,11 +2224,10 @@ fn learned_runner_marker_transition_keeps_the_proof_reusable() {
 #[test]
 fn a_clean_step_records_blob_ids_the_planner_matches() {
     let result = plan_recorded_step("clean-blob-ids", "cat a.txt\n", &[("a.txt", "a\n")]);
-    if overlay_planner_refuses_v1(&result) {
-        return;
-    }
     let job = &result["jobs"][0];
     assert_eq!(job["code"], "proved", "{result}");
+    assert_eq!(job["decision"], "skip", "{result}");
+    assert_eq!(result["skip"], serde_json::json!(["test"]), "{result}");
     assert_eq!(job["legs"][0]["checked"]["by_oid"], 1, "{result}");
     assert_eq!(job["legs"][0]["checked"]["hashed"], 0, "{result}");
     assert_eq!(job["legs"][0]["checked"]["blob_reads"], 0, "{result}");
@@ -2266,11 +2243,10 @@ fn a_write_outside_the_repository_keeps_blob_ids() {
         "cat a.txt; printf x > \"$RUNNER_TEMP/outside\"; mkdir -p \"$RUNNER_TEMP/cache\" && printf x > \"$RUNNER_TEMP/cache/x\"\n",
         &[("a.txt", "a\n")],
     );
-    if overlay_planner_refuses_v1(&result) {
-        return;
-    }
     let job = &result["jobs"][0];
     assert_eq!(job["code"], "proved", "{result}");
+    assert_eq!(job["decision"], "skip", "{result}");
+    assert_eq!(result["skip"], serde_json::json!(["test"]), "{result}");
     assert_eq!(job["legs"][0]["checked"]["by_oid"], 1, "{result}");
     assert_eq!(job["legs"][0]["checked"]["hashed"], 0, "{result}");
 }
@@ -2327,11 +2303,10 @@ fn a_write_to_dev_null_keeps_blob_ids() {
         "cat a.txt > /dev/null\n",
         &[("a.txt", "a\n")],
     );
-    if overlay_planner_refuses_v1(&result) {
-        return;
-    }
     let job = &result["jobs"][0];
     assert_eq!(job["code"], "proved", "{result}");
+    assert_eq!(job["decision"], "skip", "{result}");
+    assert_eq!(result["skip"], serde_json::json!(["test"]), "{result}");
     assert_eq!(job["legs"][0]["checked"]["by_oid"], 1, "{result}");
 }
 

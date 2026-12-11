@@ -51,12 +51,6 @@ if [ "$mode" = stock ]; then
   awk '/^stoop: overlay tier=.* unavailable:/ {print}' "$base/out"
   echo 'PASS unavailable overlay preserves exit 7 and reports all tier reasons'
 
-  # ptrace is the independent observer control until the tracer is removed.
-  "$stoop" run --root . --observer ptrace --key ptrace -- sh -c 'cat f' >"$base/out" 2>&1 || fail 'ptrace record command'
-  require 'ptrace record' '^stoop: recorded [0-9]+ inputs for ptrace$'
-  "$stoop" run --root . --observer ptrace --key ptrace -- sh -c 'cat f' >"$base/out" 2>&1 || fail 'ptrace skip command'
-  require 'ptrace skip' '^stoop: skip ptrace:'
-  echo 'PASS ptrace record and skip control'
 elif [ "$mode" = lifted ]; then
   export STOOP_OVERLAY_TIERS=fuse-userns
   "$stoop" run --root . --observer overlay --key userns -- sh -c 'cat f' >"$base/out" 2>&1 || fail 'userns record command'

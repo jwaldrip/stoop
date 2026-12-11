@@ -5,6 +5,7 @@ on:
     branches: [feat/overlay-s9-windows]
     paths:
       - 'src/**'
+      - 'tests/overlay_cli.rs'
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
       - 'tests/overlay_windows_isolation.ps1'
@@ -12,6 +13,7 @@ on:
       - 'tests/overlay_windows_file_commands.ps1'
       - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
+      - 'tests/windows_untraced.rs'
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
       - 'tests/overlay_windows_defender.ps1'
@@ -26,6 +28,7 @@ on:
       - 'src/overlay/**'
       - 'src/main.rs'
       - 'src/run.rs'
+      - 'tests/overlay_cli.rs'
       - 'tests/overlay_windows_acceptance.ps1'
       - 'tests/overlay_windows_regressions.ps1'
       - 'tests/overlay_windows_isolation.ps1'
@@ -33,6 +36,7 @@ on:
       - 'tests/overlay_windows_file_commands.ps1'
       - 'tests/overlay_windows_git_error.ps1'
       - 'tests/overlay_windows_unsupported.ps1'
+      - 'tests/windows_untraced.rs'
       - 'tests/overlay_windows_termination.ps1'
       - 'tests/overlay_windows_cargo.ps1'
       - 'tests/overlay_windows_defender.ps1'
@@ -69,6 +73,19 @@ jobs:
         env:
           STOOP_SMB_TRACE: '1'
         run: 'cargo test --locked --bin stoop overlay::launch_windows::tests::maps_windows_loopback_smb -- --exact --ignored --nocapture'
+      - name: Check overlay doctor
+        shell: pwsh
+        run: |
+          $output = & "$env:GITHUB_WORKSPACE\target\debug\stoop.exe" doctor 2>&1
+          $code = $LASTEXITCODE
+          $output | ForEach-Object { Write-Host "$_" }
+          if (-not ($output -match 'stoop: Windows build \d+')) { throw 'Doctor omitted the Windows build' }
+          if ('${{ matrix.runner }}' -eq 'windows-2022') {
+            if ($code -ne 1 -or -not ($output -match 'overlay unavailable: unsupported Windows build')) { throw "Doctor accepted an unsupported build: $code" }
+          } else {
+            if ($code -ne 0 -or -not ($output -match 'overlay: available \(probe content recorded\)')) { throw "Doctor did not record the probe: $code" }
+          }
+          exit 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -121,6 +138,16 @@ jobs:
         if: matrix.runner == 'windows-2022'
         shell: pwsh
         run: ./tests/overlay_windows_unsupported.ps1
+      - name: Test unavailable Windows observer
+        if: matrix.runner == 'windows-2022'
+        env:
+          STOOP_REQUIRE_UNSUPPORTED_WINDOWS: '1'
+        # stoop: unwrapped, these tests exercise the observer itself.
+        run: cargo test --locked --test windows_untraced
+      - name: Check default overlay and doctor
+        if: matrix.runner == 'windows-2025'
+        # stoop: unwrapped, this checks the observer itself.
+        run: cargo test --locked --test overlay_cli -- --nocapture
       - name: Exercise Windows launcher
         if: matrix.runner == 'windows-2025'
         # stoop: unwrapped, this exercises stoop as the observer.
@@ -207,12 +234,10 @@ jobs:
         if: always() && matrix.runner == 'windows-2025'
         shell: stoop sh {0}
         env:
-          STOOP_OBSERVER: overlay
           STOOP_STORE: ${{ runner.temp }}\s3m2-shell-store
           STOOP_NO_RECORD: '0'
           STOOP_OFF: '0'
           STOOP_FULL: '0'
-          STOOP_SHIMS: 'off'
           STOOP_REPORT: 'off'
         run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
       - name: Write second Actions output
@@ -220,12 +245,10 @@ jobs:
         if: always() && matrix.runner == 'windows-2025'
         shell: stoop sh {0}
         env:
-          STOOP_OBSERVER: overlay
           STOOP_STORE: ${{ runner.temp }}\s3m2-shell-store
           STOOP_NO_RECORD: '0'
           STOOP_OFF: '0'
           STOOP_FULL: '0'
-          STOOP_SHIMS: 'off'
           STOOP_REPORT: 'off'
         run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
       - name: Verify Actions outputs

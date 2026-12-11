@@ -50,7 +50,6 @@ if (-not (Test-Path -LiteralPath $env:STOOP_ISOLATION_RELEASE)) { throw 'Release
     }
     $start.Environment['STOOP_ISOLATION_SIGNAL'] = $signal
     $start.Environment['STOOP_ISOLATION_RELEASE'] = $release
-    $start.Environment['STOOP_SHIMS'] = 'off'
     $start.Environment['STOOP_DEBUG'] = '1'
     $start.Environment['STOOP_REPORT'] = 'off'
     $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"

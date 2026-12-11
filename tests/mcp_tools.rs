@@ -76,7 +76,11 @@ fn explain_reports_whether_tracing_is_available_on_this_platform() {
     let mut m = Mcp::spawn(&[], &dir);
     let r = call(&mut m, 1, "explain", json!({"argv": ["sh", "-c", "true"]}));
     let traced = sc(result(&r))["traced"].as_bool().unwrap();
-    assert_eq!(traced, cfg!(target_os = "linux"), "{r}");
+    assert_eq!(
+        traced,
+        support::observer() != support::Observer::Unavailable,
+        "{r}"
+    );
     if !traced {
         assert!(
             sc(result(&r))["reason"]
@@ -421,7 +425,7 @@ mod recorded {
             ],
         );
         assert_eq!(code, 0, "{err}");
-        assert!(err.contains("recorded"), "{err}");
+        assert!(err.contains("stoop: recorded "), "{err}");
     }
 
     #[test]

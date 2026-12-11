@@ -1,4 +1,4 @@
-<!--meta {"title": "stoop: run only what matters", "description": "stoop wraps a command, traces every file it reads, and skips it when none of them changed since it last passed. No input lists."}-->
+<!--meta {"title": "stoop: run only what matters", "description": "stoop wraps a command, observes the tracked files it reads, and skips it when its proof still matches."}-->
 <body class="home">
 <a class="skip" href="#main">Skip to the page</a>
 <div data-chrome-progress role="progressbar" aria-label="Reading progress" aria-valuemin="0" aria-valuemax="100"></div>
@@ -30,7 +30,7 @@
   <div class="hero">
     <div class="pitch">
       <h1>Run only what <em>matters.</em></h1>
-      <p class="lede"><strong>stoop</strong> wraps a command and watches every file it reads. The next time, if none of those files changed, it skips the command. If one did, it runs it and learns again. There are no input lists to write and none to keep current.</p>
+      <p class="lede"><strong>stoop</strong> wraps a command and observes the tracked files it uses. The next time, if its proof still matches, it skips the command. Otherwise it runs and records again when it can.</p>
       <div class="install" data-tabs>
         <div role="tablist" aria-label="Install">
           <button role="tab" id="i1" aria-controls="ip1" aria-selected="true">Linux and macOS</button>
@@ -62,7 +62,7 @@
 <pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
 <span class="p">$</span> cargo build --release</code></pre>
         </div>
-        <p>Tracing supports Linux on x86-64 or arm64. Since 0.6.1, macOS can trace with DTrace when <code>STOOP_MACOS_TRACE=dtrace</code> is set and the host permits it. Otherwise macOS and Windows run commands untraced. The installer covers Linux and macOS; on Windows, build from source.</p>
+        <p>Linux uses FUSE or NFS; macOS uses NFS and has a <a href="docs/blind-spots.html#macos-busy">repository-root limit</a>. Windows source builds use SMB on build 26100 or later, but there is no Windows release binary yet: <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. The installer covers Linux and macOS.</p>
       </div>
       <p class="onward"><a href="docs/getting-started.html">Start with the field guide</a></p>
       <p class="tick" data-live="tick" hidden></p>
@@ -70,20 +70,22 @@
 
     <figure class="shot">
       <div class="photo"><img src="images/01-stoop.webp" srcset="images/01-stoop-800.webp 800w, images/01-stoop.webp 1024w" sizes="(max-width: 900px) 100vw, 40vw" width="1024" height="1536" alt="A peregrine falcon in its stoop, wings folded, plunging head first through a cold morning sky above a limestone valley." fetchpriority="high"></div>
-      <div class="term" data-title="linux arm64, stoop c9082e1" role="img" aria-label="Terminal session: stoop runs cargo build and records 668 inputs, skips the same build in 289 milliseconds, then reports that an edit to src/ignore.rs means the build would run.">
-        <div class="cmd">stoop run -- cargo build</div>
-        <div class="out">stoop: run cargo-46fcb2881638d3cc: no proof yet</div>
-        <div class="elide">   … cargo compiles …</div>
-        <div class="out">stoop: recorded 668 inputs for cargo-46fcb2881638d3cc</div>
-        <div class="cmd">stoop run -- cargo build</div>
-        <div class="out hit">stoop: skip cargo-46fcb2881638d3cc: 668 inputs unchanged since 1s ago (289ms)</div>
-        <div class="cmd">echo '// tweak' &gt;&gt; src/ignore.rs</div>
-        <div class="cmd">stoop explain -- cargo build</div>
-        <div class="out">proof 1 (1s ago):
-  changed: src/ignore.rs</div>
-        <div class="out run">stoop: would run cargo-46fcb2881638d3cc: src/ignore.rs changed</div>
+      <div class="term" data-title="linux x86-64, overlay" role="img" aria-label="Terminal session: stoop records a tracked file, skips an unchanged run, then explains why an edit makes the command run.">
+        <div class="cmd">stoop run --key demo -- cat sample.txt</div>
+        <div class="out">stoop: run demo: no proof yet</div>
+        <div class="out">hello overlay</div>
+        <div class="out">stoop: recorded 1 inputs for demo</div>
+        <div class="cmd">stoop run --key demo -- cat sample.txt</div>
+        <div class="out hit">stoop: skip demo: 1 inputs unchanged since 0s ago (6ms); the recorded run took 123ms</div>
+        <div class="cmd">printf "changed\n" &gt; sample.txt</div>
+        <div class="cmd">stoop explain --key demo -- cat sample.txt</div>
+        <div class="out">stoop: dir "."
+proof 1 (0s ago):
+  changed: sample.txt</div>
+        <div class="elide">Environment diagnostics omitted</div>
+        <div class="out run">stoop: would run demo: input sample.txt changed</div>
       </div>
-      <figcaption>Captured, not typed: stoop's own source as a fresh clone, Linux arm64 in a throwaway container, stoop at commit <code>c9082e1</code>. Only cargo's progress lines are cut.</figcaption>
+      <figcaption>Captured from the overlay on Linux x86-64. Environment diagnostics are omitted.</figcaption>
     </figure>
   </div>
 </header>
@@ -91,13 +93,13 @@
 <main id="main">
 <section class="bench" id="numbers">
   <div>
-    <h2>The same build, twice.</h2>
-    <p>The transcript above, timed with the shell's <code>time</code>. A skip still hashes every input byte for byte, the toolchain included. That is the cost of being sure.</p>
+    <h2>The same command, twice.</h2>
+    <p>The transcript above reads a tracked file through the overlay. The <a href="https://github.com/jwaldrip/stoop/blob/main/docs/overlay-measurements.md">overlay measurements</a> show the measured workloads.</p>
   </div>
   <div class="runs">
-    <div class="measure"><p class="t">3.64&thinsp;s</p><div class="track"><span class="fill" style="width:100%"></span></div><p>First run: cargo built the project while stoop traced it, then recorded 668 inputs.</p></div>
-    <div class="measure"><p class="t">0.29&thinsp;s</p><div class="track"><span class="fill skip" style="width:7.97%"></span></div><p>Second run: all 668 inputs unchanged, so the build was skipped.</p></div>
-    <div class="measure"><p class="t">1 line</p><p>A comment appended to <code>src/ignore.rs</code>. <code>stoop explain</code> named the file and exited 1: this would run.</p></div>
+    <div class="measure"><p class="t">Run</p><p>The first command reads the file and records a proof.</p></div>
+    <div class="measure"><p class="t">Skip</p><p>The same command skips while its inputs match.</p></div>
+    <div class="measure"><p class="t">Change</p><p>After the file changes, <code>stoop explain</code> names it and exits 1: the command would run.</p></div>
   </div>
 </section>
 
@@ -117,61 +119,58 @@
     <img src="images/03-ledge-800.webp" srcset="images/03-ledge-800.webp 800w, images/03-ledge.webp 1536w" sizes="(max-width: 900px) 100vw, 55vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a limestone ledge, eye fixed on the valley far below." data-chrome-lightbox>
     <div>
       <h2>It watches what commands read.</h2>
-      <p>Declared inputs drift. Someone adds a config file, a script reads an environment variable, a toolchain updates, and the cache key never hears about it. stoop doesn't ask. It looks.</p>
+      <p>Declared inputs drift. Someone adds a config file or a script reads an environment variable, and the cache key never hears about it. stoop observes the tracked files a command reads through its mount.</p>
     </div>
   </div>
   <div class="beats" data-tabs>
     <div role="tablist" aria-label="How stoop decides" aria-orientation="vertical">
-      <button role="tab" id="b1" aria-controls="q1" aria-selected="true"><span class="n">01</span><span><b>Watch</b><span class="d">ptrace plus a seccomp filter, children included.</span></span></button>
-      <button role="tab" id="b2" aria-controls="q2" aria-selected="false" tabindex="-1"><span class="n">02</span><span><b>Record</b><span class="d">A proof of every byte the passing run read.</span></span></button>
-      <button role="tab" id="b3" aria-controls="q3" aria-selected="false" tabindex="-1"><span class="n">03</span><span><b>Compare</b><span class="d">Hash the same paths; skip only on a match.</span></span></button>
+      <button role="tab" id="b1" aria-controls="q1" aria-selected="true"><span class="n">01</span><span><b>Watch</b><span class="d">Repository requests through a filesystem overlay.</span></span></button>
+      <button role="tab" id="b2" aria-controls="q2" aria-selected="false" tabindex="-1"><span class="n">02</span><span><b>Record</b><span class="d">A proof of the passing run's tracked inputs.</span></span></button>
+      <button role="tab" id="b3" aria-controls="q3" aria-selected="false" tabindex="-1"><span class="n">03</span><span><b>Compare</b><span class="d">Check recorded inputs; skip only on a match.</span></span></button>
       <button role="tab" id="b4" aria-controls="q4" aria-selected="false" tabindex="-1"><span class="n">04</span><span><b>When unsure, run</b><span class="d">A rerun is cheap. A missed failure is not.</span></span></button>
     </div>
     <div class="panels">
       <div class="panel" role="tabpanel" id="q1" aria-labelledby="b1">
         <h3 class="vh">Watch</h3>
-        <p>The command runs under a tracer: ptrace plus a seccomp filter that stops file operations and selected descriptor and connection calls. Every path the process tree opens, executes, looks up or lists is noted, child processes included.</p>
+        <p>stoop serves the repository through a filesystem overlay. It records requests made through the mount, including requests by child processes.</p>
         <dl class="calls">
-          <dt>opened</dt><dd>for reading</dd>
-          <dt>executed</dt><dd>the compiler, the interpreter, a helper script</dd>
+          <dt>opened</dt><dd>for reading; only tracked files count</dd>
+          <dt>attributes</dt><dd>tracked files whose attributes the command receives</dd>
           <dt>looked up</dt><dd>including lookups that found nothing</dd>
-          <dt>listed</dt><dd>as a directory</dd>
-          <dt>followed</dt><dd>as a symlink</dd>
-          <dt>written</dt><dd>created, rewritten, renamed, removed or changed in mode inside the repository</dd>
+          <dt>listed</dt><dd>tracked names, except at the repository root</dd>
+          <dt>followed</dt><dd>as a symlink inside the repository</dd>
+          <dt>written</dt><dd>created, rewritten, renamed or removed inside the repository</dd>
         </dl>
-        <p><a href="docs/how-it-works.html#trace">The trace, in full</a></p>
+        <p><a href="docs/how-it-works.html#trace">The overlay, in full</a></p>
       </div>
       <div class="panel" role="tabpanel" id="q2" aria-labelledby="b2">
         <h3 class="vh">Record</h3>
-        <p>When the command passes, stoop writes a proof: each path with a hash of every byte, files that were looked for and absent, directory listings, symlink targets, the environment, and what the run wrote inside the repository. A failing run records nothing.</p>
-        <div class="term" data-title="captured on Linux" role="img" aria-label="Terminal session: stoop records 668 inputs, then stoop ls lists the key with its proofs and inputs.">
-          <div class="out">stoop: recorded 668 inputs for cargo-46fcb2881638d3cc</div>
+        <p>When the command passes, stoop can write a proof: tracked file contents, absent names, eligible directory listings, relevant environment, and what the run wrote inside the repository. A failing run records nothing.</p>
+        <div class="term" data-title="overlay on Linux" role="img" aria-label="stoop records an input, then stoop ls lists the proof.">
+          <div class="out">stoop: recorded 1 inputs for demo</div>
           <div class="cmd">stoop ls</div>
-          <div class="out">cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294</div>
+          <div class="out">demo	1 proofs	1 inputs	created 1796927697	dir "."	platform "linux/x86_64 overlay-fuse/v2"	took 123ms</div>
         </div>
         <p><a href="docs/how-it-works.html#proof">What a proof holds</a></p>
       </div>
       <div class="panel" role="tabpanel" id="q3" aria-labelledby="b3">
         <h3 class="vh">Compare</h3>
         <p>Next time it hashes the same paths. If inputs and environment match and outputs are in place or eligible for restore, the command is skipped. <code>stoop explain</code> says what would happen without running anything, and exits 1 when it would run.</p>
-        <div class="term" data-title="captured on Linux, exit 1" role="img" aria-label="Terminal session: after an edit to src/ignore.rs, stoop explain names the changed file and says cargo build would run.">
-          <div class="cmd">echo '// tweak' &gt;&gt; src/ignore.rs</div>
-          <div class="cmd">stoop explain -- cargo build</div>
-          <div class="out">proof 1 (1s ago):
-  changed: src/ignore.rs</div>
-          <div class="out run">stoop: would run cargo-46fcb2881638d3cc: src/ignore.rs changed</div>
+        <div class="term" data-title="overlay on Linux, exit 1" role="img" aria-label="After an edit to sample.txt, stoop explain names the changed file and says the command would run.">
+          <div class="cmd">printf "changed\n" &gt; sample.txt</div>
+          <div class="cmd">stoop explain --key demo -- cat sample.txt</div>
+          <div class="out">stoop: dir "."
+proof 1 (0s ago):
+  changed: sample.txt</div>
+          <div class="elide">Environment diagnostics omitted</div>
+          <div class="out run">stoop: would run demo: input sample.txt changed</div>
         </div>
         <p><a href="docs/getting-started.html#explain">Reading explain</a></p>
       </div>
       <div class="panel" role="tabpanel" id="q4" aria-labelledby="b4">
         <h3 class="vh">When unsure, run</h3>
-        <p>No proof, an expired proof, a trace that might be incomplete, a read of <code>.git</code>, or use of the network: the command runs and nothing is recorded. Being wrong costs a rerun, never a missed failure.</p>
-        <div class="term" data-title="captured in a Linux container" role="img" aria-label="Terminal session: a command that fetches a web page runs, and stoop does not record it because it used the network.">
-          <div class="cmd">stoop run -- sh -c "curl -sI https://example.com | head -1"</div>
-          <div class="out">stoop: run sh-5347c74b88ffd993: no proof yet</div>
-          <div class="out">HTTP/2 200</div>
-          <div class="out run">stoop: not recorded: it used the network (connect to 192.168.64.1:53), whose results a file trace cannot see; cover it with --probe, or pass --allow-network to record it anyway</div>
-        </div>
+        <p>A missing or expired proof makes the command run. A clean pre-mount refusal runs the command once without a proof, unsafe observations prevent recording, and an uncertain launch or teardown failure does not retry and can return 1 without a proof.</p>
+        <p>Network activity is outside the overlay. A network-dependent command can still be recorded and skipped, so use a probe when its result depends on external state.</p>
         <p><a href="docs/blind-spots.html">Blind spots and how to cover them</a></p>
       </div>
     </div>
@@ -244,7 +243,7 @@
           <span class="k">scope</span>: test
       - <span class="k">run</span>: cargo fmt --check
       - <span class="k">run</span>: cargo test</code></pre>
-        <p class="aside">The action installs stoop and manages its job cache. The recording job needs <code>id-token: write</code> to attest the store that pull requests can use. See the recipe for the trust limits.</p>
+        <p class="aside">The action installs stoop and manages its job cache. The recording job needs <code>id-token: write</code> to attest the store that pull requests can use. See the recipe for the trust limits and <a href="docs/ci.html#runner-mounts">the runner notes</a>.</p>
       </div>
       <div class="panel" role="tabpanel" id="s2" aria-labelledby="r2">
         <h3 class="vh">GitLab CI</h3>
@@ -310,9 +309,9 @@
     <h2>Inputs and blind spots.</h2>
     <table>
       <tbody>
-        <tr><th scope="row">Files read, executed, looked up or listed</th><td>Traced. Every byte hashed, inside the repository and out, so a changed compiler or lockfile counts.</td></tr>
-        <tr><th scope="row">A file that was absent and appears</th><td>Recorded as absent inside the repository, so a new config file that would be picked up triggers a run.</td></tr>
-        <tr><th scope="row">The environment</th><td>Names count by default; selected runner names may be excluded by scanning traced input bytes. <code>--env NAME</code> forces a name to count; <code>--ignore-env NAME</code> exempts it.</td></tr>
+        <tr><th scope="row">Tracked files</th><td>Count by content when opened, and by attributes when a stat or an attribute-bearing listing returns them. Untracked content never counts. Names-only listings count tracked names, except at the root.</td></tr>
+        <tr><th scope="row">A name absent from Git</th><td>An eligible missing or untracked name is held absent from Git. Adding it to Git triggers a run.</td></tr>
+        <tr><th scope="row">The environment</th><td>Names count when the command or a qualifying input names them, an implicit rule applies, or <code>--env NAME</code> forces them. <code>--ignore-env NAME</code> exempts a name unless forced.</td></tr>
         <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there unchanged, unless named with <code>--restore</code> and absent. Throwaway output goes in <code>.stoopignore</code>.</td></tr>
         <tr><th scope="row">External state you can check</th><td><code>--probe CMD</code>: the command's output is hashed into the proof and must match again before a skip.</td></tr>
       </tbody>
@@ -324,11 +323,11 @@
     </figure>
     <dl class="blind">
       <dt>The network</dt>
-      <dd>A run that connects out is not recorded, and stoop names where it connected. Cover it with a probe, or pass <code>--allow-network</code>.</dd>
+      <dd>A network-dependent run can be recorded and skipped. Use a probe to check the external state it depends on.</dd>
       <dt>The clock and randomness</dt>
-      <dd>Invisible to a file trace. Proofs expire after 7 days, and <code>STOOP_FULL=1</code> re-proves everything. Run that nightly.</dd>
-      <dt>Platforms without tracing</dt>
-      <dd>macOS needs the DTrace opt-in and a supported host. Windows runs the command without recording or skipping.</dd>
+      <dd>Invisible to the overlay. Proofs expire after 7 days, and <code>STOOP_FULL=1</code> re-proves everything.</dd>
+      <dt>Files outside the repository</dt>
+      <dd>Toolchains and other external files are not observed. A toolchain updated in place can leave a proof unchanged.</dd>
     </dl>
     <p><a href="docs/blind-spots.html">Blind spots and how to cover them</a></p>
   </div>
@@ -346,7 +345,7 @@
       <tr><th scope="row">Nx</th><td>Hashes a target's inputs: file sets, runtime values and environment variables named in <code>nx.json</code> or project config. <a class="src" href="https://nx.dev/docs/reference/inputs">nx.dev</a></td><td><code>inputs</code> and <code>namedInputs</code></td></tr>
       <tr><th scope="row">Turborepo</th><td>By default hashes every git-tracked file in the package; the <code>inputs</code> key narrows it. <a class="src" href="https://turborepo.dev/docs/crafting-your-repository/configuring-tasks">turborepo.dev</a></td><td><code>inputs</code> globs</td></tr>
       <tr><th scope="row">actions/cache</th><td>You compose the key, usually from <code>hashFiles()</code> over globs you choose. <a class="src" href="https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching">docs.github.com</a></td><td>The key expression</td></tr>
-      <tr class="us"><th scope="row">stoop</th><td>Traces the files the command actually opened, executed, looked up or listed, and hashes those.</td><td>Nothing. A <code>.stoopignore</code> for noise, if you want one.</td></tr>
+      <tr class="us"><th scope="row">stoop</th><td>Observes tracked files and names accessed through its overlay.</td><td>Nothing. A <code>.stoopignore</code> for noise, if you want one.</td></tr>
     </tbody>
   </table>
 </section>
@@ -360,7 +359,7 @@
     <p>Everything you need to wrap a step, share proofs between runs, and know where the edges are.</p>
     <ol class="contents">
       <li><span class="n">i</span><a href="docs/getting-started.html">Getting started</a><p>Install, the first run, reading <code>explain</code>.</p></li>
-      <li><span class="n">ii</span><a href="docs/how-it-works.html">How it works</a><p>The tracer, proofs, keys, and every reason it refuses to record.</p></li>
+      <li><span class="n">ii</span><a href="docs/how-it-works.html">How it works</a><p>The overlay, proofs, keys, and reasons a run may not be recorded.</p></li>
       <li><span class="n">iii</span><a href="docs/ci.html">CI recipes</a><p>GitHub Actions, GitLab CI, CircleCI, Buildkite, the cache directory and git sync.</p></li>
       <li><span class="n">iv</span><a href="docs/cli.html">CLI reference</a><p>Every command, flag, variable and exit code.</p></li>
       <li><span class="n">v</span><a href="docs/mcp.html">MCP server</a><p>Connect stoop to Claude Code, Cursor or VS Code, and why running commands is opt-in.</p></li>

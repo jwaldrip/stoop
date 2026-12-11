@@ -22,7 +22,6 @@ function Measure-Walk([bool] $overlay, [string] $key) {
         $args = @()
     }
     foreach ($arg in ($args + @('-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', $encoded))) { $start.ArgumentList.Add($arg) }
-    $start.Environment['STOOP_SHIMS'] = 'off'
     $start.Environment['STOOP_DEBUG'] = '1'
     $start.Environment['STOOP_REPORT'] = 'off'
     $start.Environment['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"

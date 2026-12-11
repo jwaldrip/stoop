@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::ClearStoopEnv;
 
 use std::fs;
 use std::path::Path;
@@ -10,7 +11,7 @@ use std::process::Output;
 fn run(binary: &Path, root: &Path, store: &Path, mark: &Path) -> Output {
     let output = support::command(binary)
         .current_dir(root)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", root)
         .env("STOOP_STORE", store)
@@ -47,19 +48,19 @@ fn published_version_eight_and_version_nine_reject_each_others_proofs() {
     };
 
     let first = run(old, &repo, &store, &mark);
-    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    assert!(String::from_utf8_lossy(&first.stderr).contains("stoop: recorded "));
     assert_eq!(version(), 8);
     let warm = run(old, &repo, &store, &mark);
     assert!(String::from_utf8_lossy(&warm.stderr).contains("stoop: skip"));
     assert_eq!(fs::read_to_string(&mark).unwrap(), "x");
     let new = run(Path::new(&current), &repo, &store, &mark);
-    assert!(String::from_utf8_lossy(&new.stderr).contains("recorded"));
+    assert!(String::from_utf8_lossy(&new.stderr).contains("stoop: recorded "));
     assert_eq!(version(), 9);
     assert_eq!(fs::read_to_string(&mark).unwrap(), "xx");
     let warm = run(Path::new(&current), &repo, &store, &mark);
     assert!(String::from_utf8_lossy(&warm.stderr).contains("stoop: skip"));
     let old_again = run(old, &repo, &store, &mark);
-    assert!(String::from_utf8_lossy(&old_again.stderr).contains("recorded"));
+    assert!(String::from_utf8_lossy(&old_again.stderr).contains("stoop: recorded "));
     assert_eq!(version(), 8);
     assert_eq!(fs::read_to_string(&mark).unwrap(), "xxx");
     let warm = run(old, &repo, &store, &mark);

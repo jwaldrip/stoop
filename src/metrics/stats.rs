@@ -180,7 +180,7 @@ fn update(store: &Path, measure: Measure, started: Instant) -> io::Result<()> {
 }
 
 pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
-    if !crate::trace::supported()
+    if !crate::overlay::available()
         || crate::run::env_switch("STOOP_OFF", true)
         || matches!(measure, Measure::None)
     {

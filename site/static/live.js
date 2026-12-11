@@ -118,7 +118,7 @@
     const ledger = el("dl", { class: "ledger" },
       row("Net time saved", signed(w.net_saved_ms), saved(w)),
       name === "last_30_days" ? row("Repositories", count.format(w.projects), "That reported on two or more of these days.") : null,
-      row("Inputs hashed", count.format(w.inputs_checked), "Every skip hashes its inputs first, byte for byte."),
+      row("Inputs checked", count.format(w.inputs_checked), "A skip compares its recorded inputs before the command runs."),
       row("Largest single skip", duration(w.largest_saved_ms), "The most time one skipped command saved."),
       row("Longest unchanged", duration(w.longest_unchanged_s * 1000), "The age of the oldest proof a skip used."));
     const parts = [

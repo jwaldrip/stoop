@@ -1,0 +1,30 @@
+{
+  "v": 9,
+  "key": "legacy",
+  "proofs": [
+    {
+      "created": 1700000000,
+      "argv": ["sh", "-c", "cat input.txt > output.txt"],
+      "cwd": "",
+      "provenance": {"os": "linux", "arch": "x86_64", "tracer": "overlay-fuse", "version": 2, "contract": 2},
+      "env": {},
+      "env_relevance": {
+        "reasons": {"NODE_OPTIONS": "read through the node hook"},
+        "ignored": [],
+        "complete": true,
+        "mention_hash": "b3199d36d434044e6778b77d13f8dbaba32a73d9522c1ae8d0f73ef1ff14e71f",
+        "full_environment": false,
+        "write_targets": [],
+        "runtime_hooks": {"node": 1},
+        "hook_floor": ["NODE_OPTIONS"],
+        "hook_enumeration_floor": false,
+        "active_runtime_hooks": ["node"]
+      },
+      "inputs": [],
+      "outputs": [],
+      "removed": [],
+      "probes": {},
+      "env_excluded": []
+    }
+  ]
+}

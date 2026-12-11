@@ -802,10 +802,7 @@ impl WindowsHost {
         let current = observe_identity(&entry.handle)?;
         for alias in &entry.aliases {
             let seen = match entry.kind {
-                Kind::File => Seen::File(
-                    identity::file_stat(&metadata),
-                    identity::ReadHash::NotNeeded,
-                ),
+                Kind::File => Seen::File(identity::file_stat(&metadata)),
                 Kind::Dir => Seen::Dir(identity::dir_stat(&metadata)),
                 Kind::Symlink => {
                     Seen::Symlink(identity::link_stat(&metadata, read_reparse(&entry.handle)?))
@@ -1035,9 +1032,7 @@ impl WindowsHost {
                 None => Ok(Seen::Absent),
                 Some(file) => file.metadata().and_then(|meta| {
                     Ok(match metadata_kind(&meta) {
-                        Kind::File => {
-                            Seen::File(identity::file_stat(&meta), identity::ReadHash::NotNeeded)
-                        }
+                        Kind::File => Seen::File(identity::file_stat(&meta)),
                         Kind::Dir => Seen::Dir(identity::dir_stat(&meta)),
                         Kind::Symlink => {
                             Seen::Symlink(identity::link_stat(&meta, read_reparse(file)?))

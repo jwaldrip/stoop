@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 mod support;
+#[cfg(target_os = "linux")]
+use support::ClearStoopEnv;
 
 #[allow(dead_code)]
 #[path = "../src/trace/version.rs"]
@@ -832,7 +834,7 @@ fn real_recorded_proof_can_be_size_pruned() {
     fs::write(fixture.work.join("input"), "fixture").unwrap();
     let mut command = support::stoop();
     let output = command
-        .env_clear()
+        .clear_stoop_env()
         .current_dir(&fixture.work)
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &fixture.work)

@@ -31,7 +31,7 @@ extern "system" {
     fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
-fn build_number() -> io::Result<u32> {
+pub(crate) fn build_number() -> io::Result<u32> {
     let mut version: Version = unsafe { std::mem::zeroed() };
     version.size = std::mem::size_of::<Version>() as u32;
     if unsafe { RtlGetVersion(&mut version) } < 0 {
@@ -45,7 +45,7 @@ pub(crate) fn require_supported_build() -> io::Result<()> {
     if build < 26100 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("unsupported Windows build {build}; overlay requires build 26100 or later"),
+            format!("unsupported Windows build {build}; the overlay needs build 26100 or later"),
         ));
     }
     Ok(())

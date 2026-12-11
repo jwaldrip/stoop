@@ -47,6 +47,9 @@ def workloads(case_id, profile):
     if profile == "instrumented-release":
         return ("walk", "jest")
     return ("walk", "jest", "phases")
+# The release before the Linux helper retried a busy unmount answered a runner daemon's brief hold on
+# a mounted root with this message. Such a "before-release" row is run once more from a fresh fixture.
+BASELINE_TEARDOWN_RACE = "overlay teardown or observation failed: NFS teardown failed"
 PAYLOAD = b"abcdefgh"
 
 # Outside each observed root, so the workload implementation is not one of the
@@ -266,7 +269,7 @@ def clean_environment(scratch):
     config.mkdir()
     env.update({
         "HOME": str(home), "XDG_CONFIG_HOME": str(config), "CI": "true",
-        "STOOP_DEBUG": "1", "STOOP_REPORT": "off", "STOOP_SHIMS": "off",
+        "STOOP_DEBUG": "1", "STOOP_REPORT": "off",
         "DO_NOT_TRACK": "1", "PYTHONDONTWRITEBYTECODE": "1",
     })
     return env
@@ -608,46 +611,69 @@ def main():
                 fixture = scratch / case_id / workload
                 store = scratch / "stores" / case_id / workload
                 cache = scratch / "tier-caches" / case_id
-                error = jest_error if workload == "jest" else None
-                if binary_error:
-                    error = binary_error
-                if tier != "native" and sys.platform != "linux":
-                    error = "overlay tiers require Linux"
-                if not error:
-                    try:
-                        if workload in ("walk", "phases"):
-                            make_walk(fixture)
-                        elif workload == "make":
-                            make_c_build(fixture)
+                attempts = 2 if tier != "native" and profile == "before-release" else 1
+                initial = [dict(row) for row in pair]
+                for attempt in range(attempts):
+                    if attempt:
+                        for row, saved in zip(pair, initial):
+                            row.clear()
+                            row.update(saved)
+                        for stale in (fixture, store, cache):
+                            shutil.rmtree(stale, ignore_errors=True)
+                    error = jest_error if workload == "jest" else None
+                    if binary_error:
+                        error = binary_error
+                    if tier != "native" and sys.platform != "linux":
+                        error = "overlay tiers require Linux"
+                    if not error:
+                        try:
+                            if workload in ("walk", "phases"):
+                                make_walk(fixture)
+                            elif workload == "make":
+                                make_c_build(fixture)
+                            else:
+                                make_jest(fixture, seed, cache, warmed_cache)
+                        except OSError as exception:
+                            error = f"{workload} fixture setup failed: {exception}"
+                    run_env = dict(env)
+                    if workload == "jest":
+                        run_env["npm_config_cache"] = str(cache)
+                    if tier != "native":
+                        run_env["STOOP_OVERLAY_TIERS"] = tier
+                    if mode == "zero":
+                        run_env["STOOP_FUSE_ZERO_CACHE"] = "1"
+                    workload_command = [sys.executable, "-u", str(worker), workload]
+                    if workload == "jest":
+                        workload_command.append(npm or "npm")
+                    command = workload_command if tier == "native" else [
+                        str(binary), "run", "--root", str(fixture), "--store", str(store),
+                        "--observer", "overlay", "--key", workload, "--", *workload_command,
+                    ]
+                    for row in pair:
+                        log = output / row["log"]
+                        if error:
+                            note_unavailable(row, error, log)
                         else:
-                            make_jest(fixture, seed, cache, warmed_cache)
-                    except OSError as exception:
-                        error = f"{workload} fixture setup failed: {exception}"
-                run_env = dict(env)
-                if workload == "jest":
-                    run_env["npm_config_cache"] = str(cache)
-                if tier != "native":
-                    run_env["STOOP_OVERLAY_TIERS"] = tier
-                if mode == "zero":
-                    run_env["STOOP_FUSE_ZERO_CACHE"] = "1"
-                workload_command = [sys.executable, "-u", str(worker), workload]
-                if workload == "jest":
-                    workload_command.append(npm or "npm")
-                command = workload_command if tier == "native" else [
-                    str(binary), "run", "--root", str(fixture), "--store", str(store),
-                    "--observer", "overlay", "--key", workload, "--", *workload_command,
-                ]
-                for row in pair:
-                    log = output / row["log"]
-                    if error:
-                        note_unavailable(row, error, log)
-                    else:
-                        process = run_to_log(command, cwd=fixture, env=run_env, log=log, timeout=args.timeout)
-                        show_log(f"{case_id}/{workload}/{row['invocation']}", log, process)
-                        classify(row, log.read_text(encoding="utf-8", errors="replace"), process,
-                                 pair[0] if row["invocation"] == 2 else None)
-                    print("RESULT " + json.dumps(row, sort_keys=True), flush=True)
-                    save()
+                            process = run_to_log(command, cwd=fixture, env=run_env, log=log, timeout=args.timeout)
+                            show_log(f"{case_id}/{workload}/{row['invocation']}", log, process)
+                            classify(row, log.read_text(encoding="utf-8", errors="replace"), process,
+                                     pair[0] if row["invocation"] == 2 else None)
+                        print("RESULT " + json.dumps(row, sort_keys=True), flush=True)
+                        save()
+                    if attempt + 1 < attempts and any(
+                            row.get("status") == "failed"
+                            and BASELINE_TEARDOWN_RACE in (output / row["log"]).read_text(
+                                encoding="utf-8", errors="replace")
+                            for row in pair):
+                        results.setdefault("retries", []).append(
+                            {"case_id": case_id, "workload": workload, "reason": BASELINE_TEARDOWN_RACE})
+                        print(f"RETRY {case_id}/{workload}: {BASELINE_TEARDOWN_RACE}", flush=True)
+                        for row in pair:
+                            log = output / row["log"]
+                            if log.exists():
+                                log.rename(log.with_name(f"{log.name}.attempt{attempt + 1}"))
+                        continue
+                    break
     finally:
         try:
             results["cleanup_error"] = cleanup(scratch, os.environ.copy(), logs / "cleanup.log")

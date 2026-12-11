@@ -7,10 +7,10 @@ mod support;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use support::ClearStoopEnv;
 
 struct Ws {
     root: PathBuf,
-    tracer: bool,
 }
 
 impl Ws {
@@ -19,10 +19,7 @@ impl Ws {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("in.txt"), "one").unwrap();
-        Ws {
-            root,
-            tracer: support::tracer_pinned(),
-        }
+        Ws { root }
     }
 
     fn write(&self, rel: &str, body: &str) {
@@ -36,7 +33,6 @@ impl Ws {
         let mut command = support::stoop();
         let (subcommand, args) = args.split_first().expect("stoop needs a subcommand");
         command.arg(subcommand);
-        support::add_tracer(&mut command, self.tracer);
         let out = command
             .args(args)
             .current_dir(&self.root)
@@ -88,7 +84,11 @@ fn option_miss_also_reports_all_changed_files() {
         "explain",
         script,
     );
-    assert!(output.contains("options changed"), "{output}");
+    assert_eq!(
+        output.contains("options changed"),
+        support::observer() != support::Observer::Overlay,
+        "{output}"
+    );
     assert!(
         output.contains("input in.txt") && output.contains("output out.txt"),
         "{output}"
@@ -109,7 +109,7 @@ fn a_missing_command_still_exits_127_with_the_same_output() {
             "/nonexistent/stoop-exec-probe",
         ])
         .current_dir(&w.root)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.join("store"))
@@ -118,7 +118,20 @@ fn a_missing_command_still_exits_127_with_the_same_output() {
         .unwrap();
     assert_eq!(out.status.code(), Some(127));
     assert!(out.stdout.is_empty());
-    assert_eq!(out.stderr, b"stoop: run legacy-missing: no proof yet\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("stoop: run legacy-missing: no proof yet\n"),
+        "{stderr}"
+    );
+    if support::observer() == support::Observer::Overlay {
+        assert!(stderr.contains("running without a proof"), "{stderr}");
+        assert!(
+            stderr.contains("cannot run /nonexistent/stoop-exec-probe"),
+            "{stderr}"
+        );
+    } else {
+        assert_eq!(stderr, "stoop: run legacy-missing: no proof yet\n");
+    }
 }
 
 #[test]
@@ -171,7 +184,7 @@ fn shell_startup_options_invalidate_an_unmentioned_environment_change() {
         command
             .args(["sh", script.to_str().unwrap()])
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("shell-store"))
@@ -206,107 +219,6 @@ fn unchanged_inputs_skip_and_a_changed_input_runs() {
     w.write("in.txt", "two");
     let (_, e) = w.sh("cat in.txt > /dev/null");
     assert!(!skipped(&e) && e.contains("in.txt changed"), "{e}");
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn compat_openat2_syscall_is_not_recorded_as_native() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("openat2-compat");
-    let script = "python3 -c 'import ctypes,mmap; m=mmap.mmap(-1,4096,prot=7); m.write(bytes.fromhex(\"53b8b501000031db31c931d231f6cd805bc3\")); p=ctypes.addressof(ctypes.c_char.from_buffer(m)); ctypes.CFUNCTYPE(ctypes.c_long)(p)()'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("foreign syscall ABI"),
-        "{output}"
-    );
-}
-
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn x32_syscalls_are_denied_without_hiding_file_access() {
-    let w = Ws::new("x32-denied");
-    let script = "python3 -c 'import ctypes; c=ctypes.CDLL(None,use_errno=True); r=c.syscall(0x40000000|39); assert r == -1 and ctypes.get_errno() == 38, (r,ctypes.get_errno())'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
-    assert!(output.contains("stoop: recorded"), "{output}");
-}
-
-#[test]
-fn userfaultfd_syscall_is_denied() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("userfaultfd-denied");
-    let script = "python3 -c 'import ctypes,platform; c=ctypes.CDLL(None,use_errno=True); n=282 if platform.machine()==\"aarch64\" else 323; r=c.syscall(n,0); assert r == -1 and ctypes.get_errno() == 38, (r,ctypes.get_errno())'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
-    assert!(output.contains("stoop: recorded"), "{output}");
-}
-
-#[test]
-fn userfaultfd_device_open_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("userfaultfd-device");
-    let script = "python3 -c 'import os\ntry: fd=os.open(\"/dev/userfaultfd\",os.O_RDWR)\nexcept OSError: pass\nelse: os.close(fd)'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("/dev/userfaultfd"),
-        "{output}"
-    );
-}
-
-#[test]
-fn userfaultfd_ioctls_are_not_recorded_even_on_an_unknown_descriptor() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("userfaultfd-ioctl");
-    let (code, output) = w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).ioctl(-1,0xaa00,0)'");
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("userfaultfd ioctl"),
-        "{output}"
-    );
-    let (code, output) = w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).ioctl(-1,0x1234,0)'");
-    assert_eq!(code, 0, "{output}");
-    assert!(output.contains("stoop: recorded"), "{output}");
-}
-
-#[test]
-fn clone_untraced_is_never_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("clone-untraced");
-    let script = "python3 -c 'import ctypes,os,platform; n=220 if platform.machine()==\"aarch64\" else 56; p=ctypes.CDLL(None,use_errno=True).syscall(n,0x800000|17,0,0,0,0); assert p>=0,ctypes.get_errno(); os._exit(0) if p==0 else os.waitpid(p,0)'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("untraced child"),
-        "{output}"
-    );
-}
-
-#[test]
-fn attempts_to_write_process_memory_are_not_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("process-memory-write");
-    let (code, output) =
-        w.sh("python3 -c 'import ctypes; ctypes.CDLL(None).process_vm_writev(-1,None,0,None,0,0)'");
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("another process's memory"),
-        "{output}"
-    );
-}
-
-#[test]
-fn opening_a_proc_memory_file_for_writing_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("proc-memory-write");
-    let (code, output) =
-        w.sh("python3 -c 'import os; fd=os.open(\"/proc/self/mem\",os.O_WRONLY); os.close(fd)'");
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("process memory file"),
-        "{output}"
-    );
 }
 
 #[test]
@@ -390,104 +302,6 @@ fn openat2_can_create_a_missing_final_component() {
 }
 
 #[test]
-fn openat2_nonexclusive_creation_is_refused() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("openat2-nonexclusive-create");
-    let script = "python3 -c 'import ctypes,os; h=(ctypes.c_ulonglong*3)(os.O_WRONLY|os.O_CREAT,0o644,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"new.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("without O_EXCL"),
-        "{output}"
-    );
-}
-
-#[test]
-fn openat2_refuses_a_shared_path_mapping() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("openat2-shared-path");
-    let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); m[:7]=b\"in.txt\\0\"; p=(ctypes.c_char*7).from_buffer(m); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,ctypes.c_void_p(ctypes.addressof(p)),ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("shared path memory"),
-        "{output}"
-    );
-}
-
-#[test]
-fn openat2_refuses_shared_filesystem_or_descriptor_tables() {
-    let _tracer = support::pin_tracer();
-    for (name, flags) in [("fs", 0x200), ("files", 0x400)] {
-        let w = Ws::new(&format!("openat2-shared-{name}"));
-        w.write(
-            "share.py",
-            &format!(
-                r#"import ctypes, os, platform, signal
-c = ctypes.CDLL(None, use_errno=True)
-read, write = os.pipe()
-nr = 220 if platform.machine() == "aarch64" else 56
-child = c.syscall(nr, {flags} | signal.SIGCHLD, 0, 0, 0, 0)
-assert child >= 0, ctypes.get_errno()
-if child == 0:
-    os.read(read, 1)
-    os._exit(0)
-h = (ctypes.c_ulonglong * 3)(0, 0, 8)
-fd = c.syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
-assert fd >= 0, ctypes.get_errno()
-os.close(fd)
-os.write(write, b"x")
-os.waitpid(child, 0)
-"#
-            ),
-        );
-        let (code, output) = w.sh("python3 share.py");
-        assert_eq!(code, 0, "{output}");
-        assert!(
-            output.contains("not recorded")
-                && output.contains("shared file descriptor table or filesystem context"),
-            "{output}"
-        );
-    }
-}
-
-#[test]
-fn openat2_refuses_shared_filesystem_after_child_exec() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("openat2-shared-fs-exec");
-    w.write(
-        "probe.py",
-        r#"import ctypes, os
-h = (ctypes.c_ulonglong * 3)(0, 0, 8)
-fd = ctypes.CDLL(None, use_errno=True).syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
-assert fd >= 0, ctypes.get_errno()
-os.read(fd, 100)
-os.close(fd)
-"#,
-    );
-    w.write(
-        "parent.py",
-        r#"import ctypes, os, platform, signal
-c = ctypes.CDLL(None, use_errno=True)
-nr = 220 if platform.machine() == "aarch64" else 56
-child = c.syscall(nr, 0x200 | signal.SIGCHLD, 0, 0, 0, 0)
-assert child >= 0, ctypes.get_errno()
-if child == 0:
-    os.execvp("python3", ["python3", "probe.py"])
-_, status = os.waitpid(child, 0)
-assert os.waitstatus_to_exitcode(status) == 0
-"#,
-    );
-    let (code, output) = w.sh("python3 parent.py");
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded")
-            && output.contains("shared file descriptor table or filesystem context"),
-        "{output}"
-    );
-}
-
-#[test]
 fn openat2_after_vfork_child_exec_can_record() {
     let w = Ws::new("openat2-vfork");
     let script = "python3 -c 'import ctypes,os,subprocess; subprocess.run([\"true\"],check=True); h=(ctypes.c_ulonglong*3)(0,0,8); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
@@ -513,73 +327,6 @@ fn openat2_tar_flags_and_supported_resolution_flags_record() {
     let (code, output) = w.sh(nofollow);
     assert_eq!(code, 0, "{output}");
     assert!(output.contains("stoop: recorded"), "{output}");
-}
-
-#[test]
-fn openat2_unsupported_resolution_and_unsafe_routes_are_refused() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("openat2-refused-routes");
-    w.write("sub/in.txt", "one");
-    std::os::unix::fs::symlink("sub", w.root.join("alias")).unwrap();
-    std::os::unix::fs::symlink("sub/in.txt", w.root.join("link")).unwrap();
-    for (path, resolve, base, cause) in [
-        ("in.txt", 1, ".", "RESOLVE_NO_XDEV"),
-        ("in.txt", 16, ".", "RESOLVE_IN_ROOT"),
-        ("in.txt", 32, ".", "RESOLVE_CACHED"),
-        ("in.txt", 64, ".", "0x40"),
-        ("/etc/passwd", 8, ".", "absolute path"),
-        ("sub/../in.txt", 8, ".", ".. component"),
-        ("alias/in.txt", 8, ".", "symbolic link"),
-        ("link", 8, ".", "symbolic link"),
-        ("status", 8, "/proc/self", "beneath /proc"),
-    ] {
-        let script = format!("python3 -c 'import ctypes,os; d=os.open({base:?},os.O_PATH|os.O_DIRECTORY); h=(ctypes.c_ulonglong*3)(0,0,{resolve}); f=ctypes.CDLL(None,use_errno=True).syscall(437,d,{path:?}.encode(),ctypes.byref(h),24); os.close(f) if f>=0 else None; os.close(d)'");
-        let (code, output) = w.sh(&script);
-        assert_eq!(code, 0, "{output}");
-        assert!(
-            output.contains("not recorded") && output.contains(cause),
-            "{cause}: {output}"
-        );
-    }
-}
-
-#[test]
-fn openat2_concurrent_link_swaps_never_record_an_exdev() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("openat2-race");
-    w.write("sub/in.txt", "one");
-    w.write("other/in.txt", "one");
-    w.write(
-        "race.py",
-        r#"import ctypes, errno, os
-libc = ctypes.CDLL(None, use_errno=True)
-how = (ctypes.c_ulonglong * 3)(0, 0, 8)
-child = os.fork()
-if child == 0:
-    for _ in range(200):
-        os.rename("sub", "saved")
-        os.symlink(os.path.abspath("other"), "sub")
-        os.unlink("sub")
-        os.rename("saved", "sub")
-    os._exit(0)
-exdev = False
-for _ in range(500):
-    fd = libc.syscall(437, -100, b"sub/in.txt", ctypes.byref(how), 24)
-    if fd >= 0:
-        os.close(fd)
-    elif ctypes.get_errno() == errno.EXDEV:
-        exdev = True
-os.waitpid(child, 0)
-if exdev:
-    os.write(2, b"saw-exdev\n")
-"#,
-    );
-    let (code, output) = w.sh("python3 race.py");
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        !output.contains("saw-exdev") || output.contains("not recorded"),
-        "{output}"
-    );
 }
 
 #[test]
@@ -611,102 +358,6 @@ fn tar_extract_records_and_invalidates_an_archive_change() {
         !skipped(&changed) && changed.contains("a.tar changed"),
         "{changed}"
     );
-}
-
-#[test]
-fn openat2_with_shared_argument_mapping_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("openat2-shared-mapping");
-    let script = "python3 -c 'import ctypes,mmap,os; m=mmap.mmap(-1,4096,flags=mmap.MAP_SHARED,prot=mmap.PROT_READ|mmap.PROT_WRITE); h=(ctypes.c_ulonglong*3).from_buffer(m); f=ctypes.CDLL(None,use_errno=True).syscall(437,-100,b\"in.txt\",ctypes.byref(h),24); assert f>=0,ctypes.get_errno(); os.close(f)'";
-    let (code, output) = w.sh(script);
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("shared argument memory"),
-        "{output}"
-    );
-}
-
-#[test]
-fn openat2_with_a_live_shared_address_space_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("openat2-shared");
-    w.write(
-        "shared.py",
-        r#"import ctypes, os, threading
-ready, done = threading.Event(), threading.Event()
-def worker():
-    ready.set()
-    done.wait(4)
-t = threading.Thread(target=worker)
-t.start()
-assert ready.wait(4)
-h = (ctypes.c_ulonglong * 3)(0, 0, 0)
-fd = ctypes.CDLL(None, use_errno=True).syscall(437, -100, b"in.txt", ctypes.byref(h), 24)
-assert fd >= 0, ctypes.get_errno()
-os.close(fd)
-done.set()
-t.join()
-"#,
-    );
-    let (code, output) = w.sh("python3 shared.py");
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("shared process memory"),
-        "{output}"
-    );
-}
-
-#[test]
-fn traced_unix_listener_and_client_are_not_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("owned-unix-socket");
-    w.write(
-        "owned.py",
-        r#"import os, socket
-server = socket.socket(socket.AF_UNIX)
-server.settimeout(4)
-server.bind("owned.sock")
-server.listen()
-child = os.fork()
-if child == 0:
-    client = socket.socket(socket.AF_UNIX)
-    client.settimeout(4)
-    client.connect("owned.sock")
-    client.sendall(b"x")
-    assert client.recv(1) == b"y"
-    client.close()
-    os._exit(0)
-peer, _ = server.accept()
-peer.settimeout(4)
-assert peer.recv(1) == b"x"
-assert open("in.txt", "rb").read()
-peer.sendall(b"y")
-peer.close()
-server.close()
-assert os.waitpid(child, 0)[1] == 0
-os.unlink("owned.sock")
-"#,
-    );
-    let (code, output) = w.sh("python3 owned.py");
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("local service"),
-        "{output}"
-    );
-
-    let (code, allowed) = w.stoop(&[
-        "run",
-        "--root",
-        ".",
-        "--key",
-        "allowed-unix",
-        "--allow-network",
-        "--",
-        "python3",
-        "owned.py",
-    ]);
-    assert_eq!(code, 0, "{allowed}");
-    assert!(allowed.contains("stoop: recorded"), "{allowed}");
 }
 
 #[test]
@@ -773,145 +424,6 @@ os.unlink("empty.sock")
     let (code, second) = w.sh("python3 accept.py");
     assert_eq!(code, 0, "{second}");
     assert!(skipped(&second), "{second}");
-}
-
-#[test]
-fn a_shared_descriptor_table_cannot_authorize_a_unix_peer() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("shared-unix-fds");
-    w.write(
-        "shared-socket.py",
-        r#"import os, socket, threading
-server = socket.socket(socket.AF_UNIX)
-server.settimeout(4)
-server.bind("owned.sock")
-server.listen()
-def client():
-    conn = socket.socket(socket.AF_UNIX)
-    conn.settimeout(4)
-    conn.connect("owned.sock")
-    conn.sendall(b"x")
-    conn.close()
-t = threading.Thread(target=client)
-t.start()
-peer, _ = server.accept()
-assert peer.recv(1) == b"x"
-peer.close()
-server.close()
-t.join()
-os.unlink("owned.sock")
-"#,
-    );
-    let (code, output) = w.sh("python3 shared-socket.py");
-    assert_eq!(code, 0, "{output}");
-    assert!(output.contains("not recorded"), "{output}");
-}
-
-#[test]
-fn a_unix_socket_owned_outside_the_trace_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    use std::os::unix::net::UnixListener;
-
-    let w = Ws::new("foreign-unix-socket");
-    let listener = UnixListener::bind(w.root.join("foreign.sock")).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let server = std::thread::spawn(move || {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
-        while std::time::Instant::now() < until {
-            match listener.accept() {
-                Ok(_) => return true,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(error) => panic!("accept: {error}"),
-            }
-        }
-        false
-    });
-    let (code, output) = w.sh(
-        "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"foreign.sock\"); s.close()'",
-    );
-    assert!(
-        server.join().unwrap(),
-        "outside listener received no connection"
-    );
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("local service"),
-        "{output}"
-    );
-}
-
-#[test]
-fn a_datagram_socketpair_reconnected_to_an_outside_peer_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    use std::os::unix::net::UnixDatagram;
-
-    let w = Ws::new("foreign-unix-datagram");
-    let server = UnixDatagram::bind(w.root.join("foreign.sock")).unwrap();
-    server
-        .set_read_timeout(Some(std::time::Duration::from_secs(4)))
-        .unwrap();
-    let receiver = std::thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        server
-            .recv(&mut byte)
-            .map(|n| n == 1 && byte == *b"x")
-            .unwrap_or(false)
-    });
-    let script = "python3 -c 'import socket; a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM); a.connect(\"foreign.sock\"); a.send(b\"x\"); a.close(); b.close()'";
-    let (code, output) = w.sh(script);
-    assert!(
-        receiver.join().unwrap(),
-        "outside datagram listener received nothing"
-    );
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("local service"),
-        "{output}"
-    );
-}
-
-#[test]
-fn an_outside_client_accepted_by_the_trace_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-
-    let w = Ws::new("foreign-unix-client");
-    w.write(
-        "server.py",
-        r#"import os, socket
-server = socket.socket(socket.AF_UNIX)
-server.settimeout(4)
-server.bind("owned.sock")
-server.listen()
-peer, _ = server.accept()
-assert peer.recv(1) == b"x"
-peer.close()
-server.close()
-os.unlink("owned.sock")
-"#,
-    );
-    let path = w.root.join("owned.sock");
-    let client = std::thread::spawn(move || {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
-        while std::time::Instant::now() < until {
-            if let Ok(mut stream) = UnixStream::connect(&path) {
-                stream.write_all(b"x").unwrap();
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        false
-    });
-    let (code, output) = w.sh("python3 server.py");
-    assert!(client.join().unwrap(), "outside client could not connect");
-    assert_eq!(code, 0, "{output}");
-    assert!(
-        output.contains("not recorded") && output.contains("accepted a connection"),
-        "{output}"
-    );
 }
 
 #[test]
@@ -1153,7 +665,7 @@ fn env_direct(
     let mut command = support::stoop();
     command
         .current_dir(&w.root)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.with_extension("direct-store"))
@@ -1255,13 +767,15 @@ fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do()
             .unwrap(),
         )
         .unwrap();
-        assert!(
-            proof["proofs"][0]["inputs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|input| input["path"] == path),
-            "external file was not traced: {path}"
+        let includes_external = proof["proofs"][0]["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|input| input["path"] == path);
+        assert_eq!(
+            includes_external,
+            support::observer() != support::Observer::Overlay,
+            "unexpected external input state: {path}"
         );
         let next = env_direct(&outside, "run", &[(name, "new")], &[], &command);
         assert!(skipped(&next), "{name}: {next}");
@@ -1405,7 +919,7 @@ fn env_case_script(
     let out = support::stoop()
         .args(args)
         .current_dir(&w.root)
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.with_extension("case-store"))
@@ -1431,7 +945,7 @@ fn scan_all_legacy_switch_does_not_change_relevance() {
     let invoke = |mode: &str, value: &str| {
         let output = support::stoop()
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("opt-in-store"))
@@ -1499,7 +1013,7 @@ fn github_file_command_writes_refuse_recording() {
         let script = format!("printf 'x=y\\n' >> \"${name}\"");
         let output = support::stoop()
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("file-command-store"))
@@ -1534,7 +1048,7 @@ fn newly_assigned_file_command_destination_blocks_an_old_proof() {
         let mut command = support::stoop();
         command
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("fixed-store"))
@@ -1558,10 +1072,13 @@ fn newly_assigned_file_command_destination_blocks_an_old_proof() {
     assert!(String::from_utf8_lossy(&first.stderr).contains("stoop: recorded "));
     let second = invoke(Some(&path));
     let stderr = String::from_utf8_lossy(&second.stderr);
-    assert!(
-        !skipped(&stderr) && stderr.contains("GitHub Actions file command"),
-        "{stderr}"
-    );
+    assert!(!skipped(&stderr), "{stderr}");
+    assert_eq!(fs::read(&path).unwrap(), b"x");
+    if support::observer() == support::Observer::Overlay {
+        assert!(stderr.contains("stoop: recorded "), "{stderr}");
+    } else {
+        assert!(stderr.contains("GitHub Actions file command"), "{stderr}");
+    }
 }
 
 #[test]
@@ -1599,7 +1116,7 @@ fn absent_sandbox_file_commands_do_not_block_unrelated_writes() {
         let mut command = support::stoop();
         command
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("sandbox-store"))
@@ -1642,7 +1159,7 @@ fn unmentioned_github_execution_context_changes_skip() {
     let invoke = |event: &str, sha: &str, git_ref: &str, actor: &str| {
         let out = support::stoop()
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("cross-event-store"))
@@ -1874,7 +1391,7 @@ fn hook_proofs_count_inherited_runner_and_stoop_names() {
         let invoke = |value: &str| {
             let out = support::stoop()
                 .current_dir(&w.root)
-                .env_clear()
+                .clear_stoop_env()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &w.root)
                 .env("STOOP_STORE", w.root.with_extension("hook-store"))
@@ -1912,7 +1429,7 @@ fn redacted_diagnostics_hide_environment_derived_paths() {
     let invoke = |subcommand: &str, value: &str| {
         support::stoop()
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("redacted-store"))
@@ -2103,7 +1620,7 @@ fn ignored_value_cannot_match_a_newly_forced_unset_name() {
             ])
             .args(["sh", "-c", "test \"${CI_VARIANT-}\" = pass"])
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", w.root.with_extension("case-store"))
@@ -2144,7 +1661,7 @@ fn a_forced_absent_name_tracks_empty_and_nonempty_values() {
                 "true",
             ])
             .current_dir(&w.root)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &w.root)
             .env("STOOP_STORE", &store)
@@ -2204,8 +1721,7 @@ fn a_new_format_proof_without_relevance_evidence_is_not_trusted() {
     fs::write(&path, serde_json::to_vec(&proof).unwrap()).unwrap();
     let output = env_case(&w, "UNUSED_ENV", "one", &[], "explain");
     assert!(
-        !skipped(&output)
-            && output.contains("proof environment relevance runtime hook dependency missing"),
+        !skipped(&output) && output.contains("proof environment relevance missing or changed"),
         "{output}"
     );
 }
@@ -2213,7 +1729,7 @@ fn a_new_format_proof_without_relevance_evidence_is_not_trusted() {
 fn environment_diagnostic(w: &Ws, subcommand: &str, vars: &[(&str, &str)]) -> (i32, String) {
     let mut command = support::stoop();
     command
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &w.root)
         .env("STOOP_STORE", w.root.join(".stoop"))
@@ -2449,16 +1965,6 @@ fn a_probe_that_changes_during_the_run_blocks_recording() {
         e.contains("not recorded") && e.contains("changed while the command ran"),
         "{e}"
     );
-}
-
-#[test]
-fn using_the_network_is_never_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("net");
-    let script = "cat in.txt > /dev/null; bash -c 'exec 3<>/dev/tcp/127.0.0.1/9' 2>/dev/null; true";
-    let (_, e) = w.sh(script);
-    assert!(e.contains("not recorded") && e.contains("network"), "{e}");
-    assert!(!skipped(&w.sh(script).1));
 }
 
 #[test]

@@ -17,7 +17,6 @@ foreach ($arg in @('run', '--observer', 'overlay', '--root', $checkout, '--store
         '--key', 'cargo-fixture', '--allow-network', '--', $cargo, 'build', '--offline')) {
     $start.ArgumentList.Add($arg)
 }
-$start.Environment['STOOP_SHIMS'] = 'off'
 $start.Environment['STOOP_DEBUG'] = '1'
 $start.Environment['STOOP_SMB_TRACE'] = '1'
 $start.Environment['STOOP_REPORT'] = 'off'

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 mod support;
+use support::ClearStoopEnv;
 
 use serde_json::{json, Value};
 use std::fs;
@@ -52,7 +53,7 @@ done
     fn command(&self, url: &str) -> Command {
         let mut command = support::stoop();
         command
-            .env_clear()
+            .clear_stoop_env()
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.root.join("fixture-curl").display()),

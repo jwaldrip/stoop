@@ -1,4 +1,6 @@
 mod support;
+#[cfg(target_os = "linux")]
+use support::ClearStoopEnv;
 
 #[cfg(unix)]
 use serde_json::{json, Value};
@@ -258,7 +260,7 @@ fn ledger_records_real_record_skip_shadow_and_shadow_failure() {
     fs::write(root.join("input"), "first").unwrap();
     let command = |shadow: bool, check: bool, control: &str| {
         let mut cmd = support::stoop();
-        cmd.env_clear()
+        cmd.clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
             .env("GITHUB_ACTIONS", "true")
@@ -322,7 +324,7 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
     fs::write(root.join(".stoopignore"), ".git\n").unwrap();
     let command = |stale: &str, caller_value: &str, check: bool| {
         let mut cmd = support::stoop();
-        cmd.env_clear()
+        cmd.clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
             .env("GITHUB_ACTIONS", "true")
@@ -494,7 +496,7 @@ fn appended_git_slot_tracks_supplied_value(case: SlotCase) {
     };
     let command = |with_count: bool, check: bool| {
         let mut cmd = support::stoop();
-        cmd.env_clear()
+        cmd.clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
             .env("GITHUB_ACTIONS", "true")
@@ -647,7 +649,7 @@ fn a_changed_package_filename_produces_input_reason_code() {
     fs::write(root.join("package.json"), "first").unwrap();
     let command = |check: bool| {
         let mut cmd = support::stoop();
-        cmd.env_clear()
+        cmd.clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &root)
             .env("GITHUB_ACTIONS", "true")
@@ -1521,44 +1523,31 @@ fn panic_after_keeps_both_command_statuses_without_relaunch() {
 
 #[cfg(all(feature = "fault-injection", unix))]
 #[test]
-fn panic_during_untraced_fails_closed_and_names_the_surviving_command() {
+fn panic_during_command_fails_closed_without_claiming_process_state() {
     let fixture = Fixture::new();
     let out = run(fixture
         .cmd()
         .args(["run", "--", shell(), "-c", "sleep 1"])
         .env("STOOP_NO_RECORD", "1")
-        .env("STOOP_TEST_PANIC", "during-untraced"));
+        .env("STOOP_TEST_PANIC", "during-command"));
     assert_eq!(out.status.code(), Some(125), "{}", text(&out));
-    assert!(text(&out).contains("was running untraced: injected during panic; the command was not stopped and may still be running"));
-    assert!(text(&out).contains("::error title=stoop::"));
-}
-
-#[cfg(all(feature = "fault-injection", target_os = "linux"))]
-#[test]
-fn panic_during_attached_trace_reports_stopped_and_fails_closed() {
-    let fixture = Fixture::new();
-    let out = run(fixture
-        .cmd()
-        .args(["run", "--", shell(), "-c", "sleep 1"])
-        .env("STOOP_TEST_PANIC", "during-traced"));
-    assert_eq!(out.status.code(), Some(125), "{}", text(&out));
-    assert!(text(&out).contains("internal error while tracing"));
-    assert!(text(&out).contains("injected during panic; the command was stopped"));
+    assert!(text(&out).contains("was running: injected during panic; command state is unknown"));
     assert!(text(&out).contains("::error title=stoop::"));
 }
 
 #[cfg(all(feature = "fault-injection", unix))]
 #[test]
-fn panic_before_trace_promotion_never_claims_a_child_was_stopped() {
+fn panic_after_launch_announcement_fails_before_command_starts() {
     let fixture = Fixture::new();
     let marker = fixture.0.join("marker");
     let out = run(fixture
         .cmd()
         .args(["run", "--", shell(), "-c"])
         .arg(format!("touch {}", marker.display()))
-        .env("STOOP_TEST_PANIC", "before-tracer-promotion"));
+        .env("STOOP_TEST_PANIC", "after-launch-announcement"));
     assert_eq!(out.status.code(), Some(125), "{}", text(&out));
-    assert!(text(&out).contains("was running untraced: injected before tracer promotion; the command was not stopped and may still be running"));
+    assert!(text(&out)
+        .contains("was running: injected after launch announcement; command state is unknown"));
     assert!(!marker.exists());
 }
 

@@ -1,5 +1,6 @@
 #![cfg(unix)]
 mod support;
+use support::ClearStoopEnv;
 
 use std::ffi::OsString;
 use std::fs;
@@ -30,7 +31,7 @@ impl Fixture {
         let mut cmd = support::stoop();
         cmd.args(args)
             .current_dir(&self.0)
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .env("HOME", &self.0)
             .env("TMPDIR", &self.0)
@@ -244,25 +245,19 @@ fn allowed_shell_blocks_journal_before_launch_and_fails_closed_if_it_cannot() {
     let mut baseline = f.command(&["sh", script.to_str().unwrap()]);
     context(&mut baseline, &baseline_temp);
     let baseline = baseline.output().unwrap();
-    if cfg!(target_os = "linux") {
-        assert_eq!(
-            baseline.status.code(),
-            Some(1),
-            "{}",
-            String::from_utf8_lossy(&baseline.stderr)
-        );
-        assert!(
-            baseline_temp.join("stoop/journal.json").is_file(),
-            "the normal journal did not open: {}",
-            String::from_utf8_lossy(&baseline.stderr)
-        );
-        // No fixture remote exists, so publishing the failed step blocks the journal afterwards.
-        assert!(baseline_temp.join("stoop/journal.blocked").is_file());
-    } else {
-        success(&baseline);
-        assert!(baseline_temp.join("stoop/journal.blocked").is_file());
-        assert!(!baseline_temp.join("stoop/journal.json").exists());
-    }
+    assert_eq!(
+        baseline.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    assert!(
+        baseline_temp.join("stoop/journal.json").is_file(),
+        "the normal journal did not open: {}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    // No fixture remote exists, so publishing the failed step blocks the journal afterwards.
+    assert!(baseline_temp.join("stoop/journal.blocked").is_file());
     let mut allowed = f.command(&["sh", "--allow-id-token", script.to_str().unwrap()]);
     context(&mut allowed, &f.0);
     allowed.env("STOOP_PASS_ENV", TOKEN);
@@ -327,11 +322,8 @@ fn blocked_journal_initialization_warns_once() {
         success(&out);
         errors.push_str(&String::from_utf8_lossy(&out.stderr));
     }
-    let message = if cfg!(target_os = "linux") {
-        "stoop: job record not written: job workflow ref differs from caller workflow ref"
-    } else {
-        "stoop: job record not written: tracing is unavailable"
-    };
+    let message =
+        "stoop: job record not written: job workflow ref differs from caller workflow ref";
     assert_eq!(
         errors.lines().filter(|line| *line == message).count(),
         1,
@@ -446,11 +438,7 @@ fn blocked_job_spec_warns_once_with_an_annotation() {
         success(&output);
         errors.push_str(&String::from_utf8_lossy(&output.stderr));
     }
-    let message = if cfg!(target_os = "linux") {
-        "stoop: job record not written: job outputs are not supported"
-    } else {
-        "stoop: job record not written: tracing is unavailable"
-    };
+    let message = "stoop: job record not written: job outputs are not supported";
     assert_eq!(
         errors.lines().filter(|line| *line == message).count(),
         1,
@@ -536,11 +524,7 @@ fn invalid_allow_uses_warning_redacts_secret_and_names_position() {
         annotations.iter().all(|line| !line.contains(SECRET)),
         "secret leaked in Actions annotations: {annotations:?}"
     );
-    let message = if cfg!(target_os = "linux") {
-        "stoop: job record not written: invalid STOOP_ALLOW_USES entry 2"
-    } else {
-        "stoop: job record not written: tracing is unavailable"
-    };
+    let message = "stoop: job record not written: invalid STOOP_ALLOW_USES entry 2";
     assert!(stderr.lines().any(|line| line == message), "{stderr}");
     assert_eq!(annotations, vec![format!("::warning::{message}")]);
 }

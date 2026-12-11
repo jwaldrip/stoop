@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+mod support;
+use support::ClearStoopEnv;
+
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
@@ -385,7 +388,7 @@ impl Fixture {
     fn cli(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
         command
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", "/tmp")
             .env("STOOP_REPORT", "off")
@@ -621,7 +624,6 @@ fn flush_prints_service_cap_reason_without_losing_the_pass_count() {
 }
 
 #[test]
-#[cfg_attr(not(target_os = "linux"), ignore = "requires Linux tracing")]
 fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
     let service = FakeService::start();
     let fixture = Fixture::start(&service.origin);
@@ -638,7 +640,7 @@ fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
         String::from_utf8_lossy(&first.stderr)
     );
     assert_eq!(first.stdout, b"ran");
-    assert!(String::from_utf8_lossy(&first.stderr).contains("recorded"));
+    assert!(String::from_utf8_lossy(&first.stderr).contains("stoop: recorded "));
     let flushed = fixture
         .cli()
         .args(["relay", "flush", "--deadline-ms", "10000"])

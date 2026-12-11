@@ -8,48 +8,46 @@
 <pre><code><span class="p">$</span> git clone https://github.com/jwaldrip/stoop &amp;&amp; cd stoop
 <span class="p">$</span> cargo build --release      <span class="c"># binary at target/release/stoop</span></code></pre>
 <div class="note">
-  <p><strong>Tracing needs Linux on x86-64 or arm64, or macOS with DTrace turned on.</strong> Since 0.6.1, macOS records only when <code>STOOP_MACOS_TRACE=dtrace</code> is set and <code>stoop doctor</code> says DTrace works there. Otherwise, and on Windows, stoop runs the wrapped command untraced, so it never skips and never records. Windows has no installer yet, so build it with <code>cargo build --release</code>.</p>
+  <p><strong>stoop uses a filesystem overlay.</strong> Linux uses FUSE or NFS, and macOS uses NFS. A process working in the macOS repository root can prevent recording; see the <a href="blind-spots.html#macos-busy">macOS limits</a>. Windows source builds use SMB on build 26100 or later; there is no Windows release binary yet, and <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks paths that can bypass the mapped drive. When a mount refuses cleanly before the command starts, the command runs once without a proof; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</p>
 </div>
 
 <h2 id="first-run">Wrap a command</h2>
-<p>Put <code>stoop run --</code> in front of anything you'd run in CI. The first time, there is no proof, so it runs and records:</p>
-<pre><code><span class="p">$</span> stoop run -- cargo build
-stoop: run cargo-46fcb2881638d3cc: no proof yet
-stoop: recorded 668 inputs for cargo-46fcb2881638d3cc</code></pre>
+<p>Put <code>stoop run --</code> in front of a command. This example reads a tracked <code>sample.txt</code> in a Git checkout. The first time, there is no proof, so it runs and records:</p>
+<pre><code><span class="p">$</span> stoop run --key demo -- cat sample.txt
+stoop: run demo: no proof yet
+hello overlay
+stoop: recorded 1 inputs for demo</code></pre>
 <p>Run it again with nothing changed and it skips:</p>
-<pre><code><span class="p">$</span> stoop run -- cargo build
-stoop: skip cargo-46fcb2881638d3cc: 668 inputs unchanged since 1s ago (289ms)</code></pre>
-<p><code>run</code> is the default, so <code>stoop -- cargo build</code> does the same. The exit code is the command's own, and 0 on a skip.</p>
+<pre><code><span class="p">$</span> stoop run --key demo -- cat sample.txt
+stoop: skip demo: 1 inputs unchanged since 0s ago (6ms); the recorded run took 123ms</code></pre>
+<p><code>run</code> is the default, so <code>stoop --key demo -- cat sample.txt</code> does the same. The exit code is the command's own, and 0 on a skip.</p>
 <p>Proofs live in <code>.stoop/</code> at the repository root. Add it to <code>.gitignore</code>; it is a cache, not source.</p>
 
 <h2 id="explain">Ask before it runs</h2>
 <p><code>stoop explain</code> says what would happen without running anything. It exits 0 when the command would be skipped and 1 when it would run, so scripts can branch on it.</p>
-<pre><code><span class="p">$</span> echo '// tweak' &gt;&gt; src/ignore.rs
-<span class="p">$</span> stoop explain -- cargo build
-proof 1 (1s ago):
-  changed: src/ignore.rs
-stoop: would run cargo-46fcb2881638d3cc: src/ignore.rs changed</code></pre>
-<p>Every line above is real output, captured from a fresh clone of stoop building itself on Linux.</p>
+<pre><code><span class="p">$</span> printf "changed\n" &gt; sample.txt
+<span class="p">$</span> stoop explain --key demo -- cat sample.txt
+stoop: dir "."
+proof 1 (0s ago):
+  changed: sample.txt
+stoop: would run demo: input sample.txt changed</code></pre>
+<p>The run, skip and explanation are excerpts captured from the overlay on Linux x86-64. The explanation omits environment diagnostics.</p>
 
 <h2 id="manage">Look at what it kept</h2>
 <pre><code><span class="p">$</span> stoop ls
-cargo-46fcb2881638d3cc	3 proofs	560 inputs	created 1794951294
-<span class="p">$</span> stoop forget cargo-46fcb2881638d3cc</code></pre>
+demo	1 proofs	1 inputs	created 1796927697	dir "."	platform "linux/x86_64 overlay-fuse/v2"	took 123ms</code></pre>
+<p>The captured listing omits the outputs-store location. To remove the key:</p>
+<pre><code><span class="p">$</span> stoop forget demo</code></pre>
 <p>Each key keeps up to 8 proofs. <code>forget</code> drops all of them for that key.</p>
 
 <h2 id="restore">Restore selected outputs</h2>
-<p>Since 0.4.0, <code>--restore</code> can capture an output created by a successful traced run. The path must be inside the repository and absent before the run. On a matching skip, stoop restores it only when all declared roots are absent; an existing or partly present root makes the command run.</p>
+<p>Since 0.4.0, <code>--restore</code> can capture an output created by a successful observed run. The path must be inside the repository and absent before the run. On a matching skip, stoop restores it only when all declared roots are absent; an existing or partly present root makes the command run.</p>
 <pre><code><span class="p">$</span> stoop run --restore dist -- npm run build
 <span class="p">$</span> stoop prune --outputs</code></pre>
 <p>Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext, so anyone who can restore a shared cache can read them. See the <a href="cli.html#opt-restore">restore options and limits</a>.</p>
 
 <h2 id="not-recorded">When it refuses to record</h2>
-<p>stoop would rather run a command again than skip one it can't vouch for. When a run can't be trusted it says so, runs normally, and writes nothing:</p>
-<pre><code><span class="p">$</span> stoop run -- sh -c "curl -sI https://example.com | head -1"
-stoop: run sh-5347c74b88ffd993: no proof yet
-HTTP/2 200
-stoop: not recorded: it used the network (connect to 192.168.64.1:53), whose results a file trace cannot see; cover it with --probe, or pass --allow-network to record it anyway</code></pre>
-<p>That address is the container's DNS resolver: the first thing curl talked to. <a href="blind-spots.html">Blind spots</a> covers what to do about it.</p>
+<p>When a mount refuses cleanly before the command starts, stoop runs the command once without a proof and returns its exit status; if a launch or teardown failure leaves command start or cleanup uncertain, it does not retry and can exit 1 without a proof. It also declines to record an unsafe observation, such as a changed probe or a file that differs from an earlier recorded read while keeping its size and whole-second modification time. <a href="blind-spots.html">Blind spots</a> covers the limits and refusals.</p>
 
 <h2 id="ci">Then put it in CI</h2>
 <p>In GitHub Actions, add the action after checkout and use <code>stoop sh</code> as the job's shell. The <code>run:</code> lines stay plain:</p>
@@ -70,3 +68,4 @@ stoop: not recorded: it used the network (connect to 192.168.64.1:53), whose res
       - <span class="k">run</span>: cargo test</code></pre>
 <p>The action hashes and attests the recording job's scoped store, then verifies it before check jobs use it. Without a trusted attestation, check jobs run cold. The recipe covers the trust limits and other providers.</p>
 <p><a href="ci.html">CI recipes</a> has the full workflow, plus GitLab CI, CircleCI and Buildkite.</p>
+<p>Runner and platform limits are in <a href="ci.html#runner-mounts">the runner notes</a>.</p>

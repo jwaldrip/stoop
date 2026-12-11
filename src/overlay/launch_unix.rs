@@ -845,6 +845,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     if debug {
         eprintln!("stoop: overlay unmounting");
     }
+    let unmount_started = debug.then(Instant::now);
     let mut teardown_failed = false;
     for (root, reported_mounted) in mounted.iter().rev() {
         if command_status.is_some() && *reported_mounted {
@@ -903,6 +904,12 @@ fn guard(args: &[OsString]) -> io::Result<()> {
             teardown_failed = true;
             let _ = writeln!(control, "teardown {e}");
         }
+    }
+    if let Some(started) = unmount_started {
+        eprintln!(
+            "stoop: overlay unmounted in {} ms",
+            started.elapsed().as_millis()
+        );
     }
     // While a mount remains, its socket directory is kept as the record of who made it.
     if !teardown_failed && !owner_alive(&control).unwrap_or(false) {

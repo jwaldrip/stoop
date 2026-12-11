@@ -11,7 +11,6 @@ T=$(mktemp -d /tmp/stoop-macos-proof.XXXXXXXX)
 T=$(cd "$T" && pwd -P)
 export HOME="$T/home" TMPDIR="$T/tmp"
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.cargo/bin"
-export STOOP_SHIMS=off
 mkdir -p "$HOME/.cargo/bin" "$TMPDIR" "$T/one" "$T/two"
 W1="$T/one"
 W2="$T/two"

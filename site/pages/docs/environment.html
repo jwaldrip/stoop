@@ -3,14 +3,15 @@
 <p>A command can use a variable to select a configuration, find an executable, or change a test. A proof made with one value should not skip the command after a relevant value changes.</p>
 
 <h2 id="counted">How a name counts</h2>
-<p>After a passing command, stoop checks its command line. It also scans the bytes of each file the command read or executed. The scan uses the traced file list, not the whole repository or only changed files. On lookup, stoop checks those recorded files for changes. A byte match is a mention; it does not prove the variable was read.</p>
-<p>A name counts when the command or a qualifying file names it. It also counts when a runtime hook observes a read, <code>--env NAME</code> forces it, or it is on the always-count list.</p>
-<p>Runner names include <code>CI_*</code>, <code>GITHUB_*</code>, <code>ACTIONS_*</code>, <code>RUNNER_*</code>, <code>NSC_*</code>, <code>NAMESPACE_*</code> and <code>HOSTNAME</code>. In an ordinary run, only a repository file can name one. The command line can name one too. Environment dumps and changed-unit hooks keep their earlier full-environment handling, including outside file mentions.</p>
+<p>After a passing command, stoop checks its command line and scans the bytes of qualifying tracked inputs. On lookup, stoop checks recorded inputs for changes. A byte match is a mention; it does not prove the variable was read.</p>
+<p>A name counts when the command or a qualifying file names it, <code>--env NAME</code> forces it, or it is on the always-count list.</p>
+<p>Runner names include <code>CI_*</code>, <code>GITHUB_*</code>, <code>ACTIONS_*</code>, <code>RUNNER_*</code>, <code>NSC_*</code>, <code>NAMESPACE_*</code> and <code>HOSTNAME</code>. In an ordinary run, only a tracked file or the command line can name one. Environment dumps and changed-unit hooks retain full-environment handling.</p>
+<p>When <code>GITHUB_EVENT_PATH</code> is relevant, the GitHub Actions event payload counts as an input too.</p>
 <p>Always-count names include executable and home paths, locale, shell startup settings, compiler flags, package-manager configuration, runtime settings, proxies and certificate paths. Examples include <code>PATH</code>, <code>HOME</code>, <code>LANG</code>, <code>NODE_OPTIONS</code>, <code>PYTHONPATH</code>, <code>PIP_*</code> and <code>CARGO_*</code>. They also include <code>npm_config_*</code> in any letter case and <code>HTTP_PROXY</code>. The <a href="how-it-works.html#env">full list</a> names every family.</p>
 <p>If an applicable scan cannot finish, stoop counts the affected name conservatively. An outside file cannot make an ordinary runner-name scan incomplete.</p>
 
 <h2 id="ignored">How a name is left out</h2>
-<p>A name with no qualifying mention, hook observation or always-count rule is left out when its scan completes. With a proof to compare, <code>stoop explain</code> lists it as:</p>
+<p>A name with no qualifying mention or always-count rule is left out when its scan completes. With a proof to compare, <code>stoop explain</code> lists it as:</p>
 <pre><code>  ignored env `APP_MODE`: not named by the command or its qualifying files</code></pre>
 <p>The line identifies a name outside the comparison. It does not say whether its value changed. <code>--ignore-env APP_MODE</code> explicitly leaves it out instead, even if a file names it. The explanation is:</p>
 <pre><code>  ignored env `APP_MODE`: explicitly ignored by --ignore-env</code></pre>
@@ -25,7 +26,7 @@
 
 <h2 id="example">Example</h2>
 <p>This command names <code>APP_MODE</code>, so changing its value prevents a skip:</p>
-<pre><code>APP_MODE=pass stoop run --key demo -- sh -c 'test "$APP_MODE" = pass'
-APP_MODE=fail stoop explain --key demo -- sh -c 'test "$APP_MODE" = pass'</code></pre>
-<p>The second command reports:</p>
-<pre><code>stoop: would run demo: env `APP_MODE` changed</code></pre>
+<pre><code>APP_MODE=pass stoop run --key env-demo --env APP_MODE -- sh -c 'test "$APP_MODE" = pass'
+APP_MODE=fail stoop explain --key env-demo --env APP_MODE -- sh -c 'test "$APP_MODE" = pass'</code></pre>
+<p>The second command reports this line, captured from the overlay on Linux:</p>
+<pre><code>stoop: would run env-demo: env `APP_MODE` changed</code></pre>

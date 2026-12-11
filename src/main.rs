@@ -20,6 +20,7 @@ mod ledger;
 #[cfg(unix)]
 mod mcp;
 mod metrics;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod oid_attrs;
 mod outputs;
 mod overlay;
@@ -32,8 +33,6 @@ mod proof;
 #[cfg(unix)]
 mod relay;
 mod run;
-#[allow(dead_code)]
-mod shim;
 mod stepkey;
 mod summary;
 mod sync;
@@ -44,6 +43,8 @@ mod volatile;
 use run::Opts;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+
+pub(crate) const RETIRED_RUNTIME_ENV: &str = "STOOP_SHIMS";
 
 #[cfg(unix)]
 type PanicGate = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
@@ -100,7 +101,6 @@ USAGE
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
   stoop relay start|flush|stop                  share passes within this job
   stoop prune --outputs [--grace DUR]            remove unused local outputs
-  stoop prune --shims                           remove installs unused by live runs
   stoop prune --local [--max-age DUR] [--max-size SIZE]  prune the local store
                           keeps unrecognized files and locked keys if still over size
                           uses pinned no-follow directories. A same-user rename of a
@@ -123,8 +123,8 @@ OPTIONS
   --env NAME        count this variable, even if it is not mentioned
   --ignore-env NAME exempt a variable (unless also named by --env)
   --no-learn-volatile  do not update the local volatility history
-  --allow-network   record runs that used the network (see BLIND SPOTS)
-  --observer KIND   select auto, overlay, ptrace, or dtrace
+  --allow-network   accepted for compatibility; the overlay does not track network access
+  --observer KIND   select auto or overlay (both use overlay)
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
   --probe CMD       external state to verify: CMD's output must match for a skip
@@ -159,12 +159,7 @@ ENVIRONMENT
                     drop their prior proofs; other failed runs retain them
   STOOP_OFF=1       do not trace or skip anything
                     (switches: empty, 0, false, no and off mean off; anything else is on)
-  STOOP_SHIMS       default, off, or a comma-separated list of opt-in runtime hooks
-  STOOP_SHIM_HOME   per-user runtime hook installation and event directory
-  STOOP_SHIM_DIAGNOSTIC=1  report hook evidence without recording on untraced hosts
-  STOOP_DTRACE_DIAGNOSTIC=1  macOS with passwordless sudo: run the command under DTrace and print
-                    what it saw. Records nothing (see BLIND SPOTS). `list` adds the paths and
-                    the process tree, `raw` also prints every tracer line
+  STOOP_SHIMS       removed; setting it prints a notice and has no effect
   STOOP_PASS_ENV    comma- or space-separated OIDC request variable names to pass;
                     requires --allow-id-token and disables proof use for the run
   STOOP_RESTORE     output paths to capture and restore, one per line
@@ -198,10 +193,10 @@ SHARING PROOFS
   Without push access, cache the `.stoop/` directory with the CI's own cache.
 
 BLIND SPOTS
-  stoop sees files, not behavior. It cannot see the network, the clock, or
-  randomness. Runs that use the network are not recorded (--allow-network
-  overrides). Proofs expire (--max-age) and STOOP_FULL=1 re-proves everything,
-  which bounds what the clock can hide. Output the command writes inside the
+  The overlay observes the repository, not network traffic, the clock, or
+  randomness. A networked step can be skipped unless a --probe names the
+  external state it depends on. Proofs expire (--max-age) and STOOP_FULL=1
+  re-proves everything, which bounds what the clock can hide. Output the command writes inside the
   repository must still be in place for a skip, unless named with --restore
   and absent. List throwaway output in .stoopignore.
   Environment names count when the command or its inputs name them, a runtime
@@ -213,63 +208,179 @@ BLIND SPOTS
   STOOP_ENV_SCAN_ALL is accepted but no longer changes the policy.
 ";
 
-/// `stoop doctor`: whether this host can trace, and what to change when it cannot. It changes
-/// nothing, and on macOS it runs one trivial command under DTrace to prove the tracer answers.
+const DOCTOR_PROBE: &[u8] = b"stoop doctor probe\n";
+
+fn doctor_recorded_probe(proofs: &[proof::Proof]) -> bool {
+    let expected = format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex());
+    proofs.iter().any(|proof| {
+        proof.view.is_some()
+            && proof
+                .provenance
+                .as_ref()
+                .is_some_and(trace::Provenance::is_overlay_match)
+            && proof
+                .inputs
+                .iter()
+                .any(|input| input.path == "probe" && input.id == expected)
+    })
+}
+
+fn doctor_failure(stderr: &str) -> String {
+    for line in stderr.lines() {
+        if let Some(reason) = line
+            .strip_prefix("stoop: not traced (")
+            .and_then(|text| text.strip_suffix("); running without a proof"))
+            .or_else(|| line.strip_prefix("stoop: not recorded: "))
+        {
+            return reason.to_owned();
+        }
+    }
+    "the probe did not produce an overlay proof with its content".to_owned()
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn doctor_needs_privacy_hint(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("mount exited")
+        || reason.contains("mount_nfs")
+        || reason.contains("overlay mount at")
+        || reason.contains("network volumes")
+        || reason.contains("operation not permitted")
+        || reason.contains("permission denied")
+}
+
+struct DoctorScratch {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl Drop for DoctorScratch {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn doctor_self_test(tier: Option<&str>) -> Result<(), String> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| error.to_string())?
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("stoop-doctor-{}-{nonce}", std::process::id()));
+    std::fs::create_dir(&path).map_err(|error| error.to_string())?;
+    let mut scratch = DoctorScratch {
+        path,
+        cleanup: true,
+    };
+    let root = scratch.path.join("checkout");
+    let store = scratch.path.join("store");
+    std::fs::create_dir(&root).map_err(|error| error.to_string())?;
+    std::fs::write(root.join("probe"), DOCTOR_PROBE).map_err(|error| error.to_string())?;
+    let mut command =
+        std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
+        .args(["run", "--observer", "overlay", "--root"])
+        .arg(&root)
+        .arg("--store")
+        .arg(&store)
+        .args(["--key", "doctor", "--"]);
+    #[cfg(windows)]
+    command.args(["cmd.exe", "/d", "/c", "type", "probe"]);
+    #[cfg(not(windows))]
+    command.args(["/bin/cat", "probe"]);
+    for (name, _) in std::env::vars_os() {
+        let text = name.to_string_lossy();
+        if text.starts_with("STOOP_") || text.starts_with("GITHUB_") || text.starts_with("ACTIONS_")
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("STOOP_REPORT", "off")
+        .env("STOOP_LOOKUP_TIMEOUT", "30s")
+        .stdin(std::process::Stdio::null())
+        .current_dir(&root);
+    if let Some(tier) = tier {
+        command.env("STOOP_OVERLAY_TIERS", tier);
+    }
+    let output = command.output().map_err(|error| error.to_string())?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("teardown") || stderr.contains("unmount") {
+        scratch.cleanup = false;
+    }
+    if !output.status.success() {
+        return Err(format!(
+            "{} (exit {})",
+            doctor_failure(&stderr),
+            output.status
+        ));
+    }
+    let proofs = proof::Store::new(store)
+        .load_checked("doctor")
+        .map_err(|error| error.to_string())?;
+    if !doctor_recorded_probe(&proofs) {
+        return Err(doctor_failure(&stderr));
+    }
+    Ok(())
+}
+
+/// Test the overlay on a temporary checkout without using existing proofs.
 fn doctor_command(args: &[OsString]) -> i32 {
     if !args.is_empty() {
         eprintln!("stoop: doctor takes no arguments");
         return 2;
     }
-    for line in shim::diagnostic::doctor() {
-        println!("stoop: {line}");
+    #[cfg(windows)]
+    match overlay::launch_windows::build_number() {
+        Ok(build) => println!("stoop: Windows build {build}"),
+        Err(error) => {
+            println!(
+                "stoop: Windows build unavailable: {}",
+                run::safe(&error.to_string())
+            );
+            return 1;
+        }
     }
-    #[cfg(target_os = "macos")]
+    if let Some(reason) = overlay::unavailable_reason() {
+        println!("stoop: overlay unavailable: {}", run::safe(&reason));
+        return 1;
+    }
+    #[cfg(target_os = "linux")]
     {
-        for line in trace::macos::doctor() {
-            println!("stoop: {line}");
-        }
-        if !trace::macos::requested() {
-            println!("stoop: macOS tracing is off: commands run untraced and are never skipped");
-            return 1;
-        }
-        if let Err(reason) = trace::macos::capability() {
-            println!("stoop: macOS tracing is unavailable: {reason}");
-            return 1;
-        }
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-        match trace::macos::diagnose(&[OsString::from("/usr/bin/true")], &cwd, false) {
-            Ok(diagnostic) => {
-                let reasons: Vec<&String> = diagnostic
-                    .trace
-                    .unsound
-                    .iter()
-                    .filter(|reason| reason.as_str() != trace::macos::DIAGNOSTIC_ONLY)
-                    .collect();
-                if reasons.is_empty() {
-                    println!("stoop: macOS tracing works: /usr/bin/true ran under DTrace and nothing was lost");
-                    0
-                } else {
-                    for reason in reasons {
-                        println!("stoop: macOS tracing self-test: {}", run::safe(reason));
-                    }
-                    println!("stoop: macOS tracing answered but the self-test was not clean; runs here will not be recorded");
-                    1
+        let tiers = std::env::var("STOOP_OVERLAY_TIERS")
+            .unwrap_or_else(|_| "fuse-userns,fuse-sudo,nfs-sudo,fuse-host".to_owned());
+        let mut passed = false;
+        for tier in tiers.split(',').map(str::trim) {
+            match doctor_self_test(Some(tier)) {
+                Ok(()) => {
+                    println!("stoop: overlay {tier}: available (probe content recorded)");
+                    passed = true;
                 }
+                Err(reason) => println!(
+                    "stoop: overlay {}: unavailable ({})",
+                    run::safe(tier),
+                    run::safe(&reason)
+                ),
             }
-            Err(error) => {
-                println!("stoop: macOS tracing self-test did not run: {error}");
+        }
+        i32::from(!passed)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match doctor_self_test(None) {
+            Ok(()) => {
+                println!("stoop: overlay: available (probe content recorded)");
+                0
+            }
+            Err(reason) => {
+                println!("stoop: overlay: unavailable ({})", run::safe(&reason));
+                #[cfg(target_os = "macos")]
+                if doctor_needs_privacy_hint(&reason) {
+                    println!("stoop: if macOS refused the mount, allow this app Network Volumes access in Privacy & Security > Files and Folders");
+                }
                 1
             }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if trace::supported() {
-            println!("stoop: tracing works here: ptrace with seccomp (Linux)");
-            0
-        } else {
-            println!("stoop: tracing is unavailable here: {}", trace::UNAVAILABLE);
-            1
         }
     }
 }
@@ -315,6 +426,11 @@ fn main() {
 }
 
 fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
+    if args.first().map(OsString::as_os_str) != Some(OsStr::new("__sandbox"))
+        && std::env::var_os(RETIRED_RUNTIME_ENV).is_some()
+    {
+        eprintln!("stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used");
+    }
     metrics::observe_opt_out(&args);
     let Some(first) = args.first() else {
         print!("{HELP}");
@@ -385,7 +501,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         return gha::lint::command(&args);
     }
     if cmd == "prune" && prune_flag_requested(&args, "--shims") {
-        return shim_prune(&args);
+        eprintln!("stoop: prune --shims has been removed");
+        return 2;
     }
     if cmd == "prune" && local_prune_requested(&args) {
         return local_prune(&args);
@@ -737,18 +854,14 @@ fn install_panic_hook() {
                 eprintln!("stoop: internal error before a command was resolved: {message}; refusing to guess");
                 std::process::exit(125);
             }
-            run::LaunchState::Running { key, traced } => {
+            run::LaunchState::Running { key } => {
                 let key = safe_workflow(&key);
-                let detail = if traced {
-                    format!(
-                        "internal error while tracing {key}: {message}; the command was stopped"
-                    )
-                } else {
-                    format!("internal error while {key} was running untraced: {message}; the command was not stopped and may still be running")
-                };
+                let detail = format!(
+                    "internal error while {key} was running: {message}; command state is unknown"
+                );
                 eprintln!("stoop: {detail}");
                 if run::env_switch("GITHUB_ACTIONS", true) {
-                    eprintln!("::error title=stoop::{detail}; re-run the failed job; a re-run attempt runs it without the tracer");
+                    eprintln!("::error title=stoop::{detail}; re-run the failed job; when using the stoop action, a re-run uses check mode");
                 }
                 std::process::exit(125);
             }
@@ -771,12 +884,12 @@ fn block_job_locked(state: &journal::JobState, reason: &str) -> Result<(), Strin
     state.block_locked(reason.as_bytes())
 }
 
-fn run_and_record(o: Opts, observe_runners: bool, started: std::time::Instant) -> i32 {
+fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i32 {
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = run::root_for(&o, &cwd);
     let store = run::store_for(&o, &cwd, &root);
     let argv = o.argv.clone();
-    let outcome = if observe_runners {
+    let outcome = if enable_hooks {
         run::run_observed(o)
     } else {
         run::run_outcome(o, false)
@@ -792,11 +905,9 @@ fn run_and_record(o: Opts, observe_runners: bool, started: std::time::Instant) -
 fn inject_before() {
     match std::env::var("STOOP_TEST_PANIC").as_deref() {
         Ok("idle") => panic!("injected idle panic"),
-        Ok("during-untraced") | Ok("during-traced") => {
-            let traced = std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("during-traced");
+        Ok("during-command") => {
             std::thread::spawn(move || loop {
-                if matches!(run::launch_state(), run::LaunchState::Running { traced: current, .. } if current == traced)
-                {
+                if matches!(run::launch_state(), run::LaunchState::Running { .. }) {
                     panic!("injected during panic");
                 }
                 std::thread::yield_now();
@@ -1032,33 +1143,6 @@ fn prune_flag_requested(args: &[OsString], requested: &str) -> bool {
     false
 }
 
-fn shim_prune(args: &[OsString]) -> i32 {
-    let mut seen = false;
-    let mut quiet = false;
-    for arg in args {
-        if arg == "--shims" && !seen {
-            seen = true;
-        } else if arg == "--quiet" && !quiet {
-            quiet = true;
-        } else {
-            eprintln!("stoop: prune --shims accepts only --quiet");
-            return 2;
-        }
-    }
-    match shim::session::prune() {
-        Ok(removed) => {
-            if !quiet {
-                println!("stoop: pruned {removed} runtime hook installs");
-            }
-            0
-        }
-        Err(reason) => {
-            eprintln!("stoop: cannot prune runtime hooks: {}", run::safe(&reason));
-            1
-        }
-    }
-}
-
 #[cfg(windows)]
 fn local_prune(_args: &[OsString]) -> i32 {
     eprintln!("stoop: prune --local is not available on Windows");
@@ -1222,11 +1306,8 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
                 o.observer = match val("--observer")?.as_str() {
                     "auto" => run::Observer::Auto,
                     "overlay" => run::Observer::Overlay,
-                    "ptrace" => run::Observer::Ptrace,
-                    "dtrace" => run::Observer::Dtrace,
-                    _ => return Err("--observer must be auto, overlay, ptrace, or dtrace".into()),
+                    _ => return Err("--observer must be auto or overlay".into()),
                 };
-                o.observer_explicit = true;
             }
             "--allow-network" => o.allow_network = true,
             "--ignore-env" => o.ignore_env.push(val("--ignore-env")?),
@@ -1420,7 +1501,7 @@ fn shell_publishing(
         }
         let reason = if !o.pass_env.is_empty() {
             Some("OIDC request credentials passed")
-        } else if !trace::supported() {
+        } else if !crate::overlay::available() {
             Some("tracing is unavailable")
         } else {
             None
@@ -1769,6 +1850,61 @@ mod forget_name_tests {
 }
 
 #[cfg(test)]
+mod doctor_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_requires_an_overlay_proof_with_probe_content() {
+        let mut proof: proof::Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": ["cat", "probe"], "env": {}, "view": "view",
+            "provenance": trace::Provenance::overlay(),
+            "inputs": [{"path": "probe", "id": format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex())}]
+        })).unwrap();
+        assert!(doctor_recorded_probe(&[proof.clone()]));
+        proof.inputs[0].id = "d".into();
+        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        proof.inputs[0].id = format!("f:{}", blake3::hash(b"wrong").to_hex());
+        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        proof.inputs[0].id = format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex());
+        proof.view = None;
+        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        proof.view = Some("view".into());
+        proof.provenance.as_mut().unwrap().version = 1;
+        assert!(!doctor_recorded_probe(&[proof]));
+        assert!(!doctor_recorded_probe(&[]));
+    }
+
+    #[test]
+    fn doctor_reports_startup_and_recording_failures() {
+        assert_eq!(
+            doctor_failure("stoop: run doctor: no proof yet\nstoop: not traced (overlay could not start: fuse-userns: denied); running without a proof\n"),
+            "overlay could not start: fuse-userns: denied"
+        );
+        assert_eq!(
+            doctor_failure("stoop: not recorded: mount teardown failed\n"),
+            "mount teardown failed"
+        );
+        assert_eq!(
+            doctor_failure("stoop: recorded 0 inputs\n"),
+            "the probe did not produce an overlay proof with its content"
+        );
+        assert_eq!(doctor_command(&[OsString::from("extra")]), 2);
+    }
+
+    #[test]
+    fn doctor_points_to_privacy_settings_when_mounts_are_refused() {
+        assert!(doctor_needs_privacy_hint("mount exited with status 1"));
+        assert!(doctor_needs_privacy_hint(
+            "Operation not permitted (os error 1)"
+        ));
+        assert!(doctor_needs_privacy_hint("macOS denied Network Volumes"));
+        assert!(!doctor_needs_privacy_hint(
+            "another process is working in the checkout, and a mount over that folder would hide it"
+        ));
+    }
+}
+
+#[cfg(test)]
 mod help_tests {
     use super::HELP;
 
@@ -1792,11 +1928,96 @@ mod workflow_reason_tests {
         assert!(!line.contains("##[error]x"), "{line:?}");
         assert!(!line.contains('\u{1b}'), "{line:?}");
     }
+
+    #[test]
+    fn removed_runtime_hooks_emit_one_notice_without_changing_version() {
+        const CHILD: &str = "STOOP_TEST_REMOVED_RUNTIME_HOOKS";
+        const NOTICE: &str =
+            "stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                super::real_main(vec!["--version".into()], std::time::Instant::now()),
+                0
+            );
+            return;
+        }
+
+        let run = |value: Option<&str>| {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "workflow_reason_tests::removed_runtime_hooks_emit_one_notice_without_changing_version",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("STOOP_SHIM_HOME", "relative")
+                .env("STOOP_SHIM_DIAGNOSTIC", "1")
+                .env_remove("STOOP_SHIMS");
+            if let Some(value) = value {
+                command.env("STOOP_SHIMS", value);
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            output
+        };
+        let baseline = run(None);
+        let version = format!("stoop {}", env!("CARGO_PKG_VERSION"));
+        assert!(String::from_utf8_lossy(&baseline.stdout).contains(&version));
+        assert!(!String::from_utf8_lossy(&baseline.stderr).contains(NOTICE));
+        for value in ["", "off", "node"] {
+            let output = run(Some(value));
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(stderr.matches(NOTICE).count(), 1, "{value:?}: {stderr}");
+            assert_eq!(
+                stderr.replace(&format!("{NOTICE}\n"), ""),
+                String::from_utf8_lossy(&baseline.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(&version));
+        }
+    }
 }
 
 #[cfg(test)]
 mod prune_option_tests {
     use super::*;
+
+    #[test]
+    fn removed_shim_prune_exits_two_with_a_notice() {
+        const CHILD: &str = "STOOP_TEST_REMOVED_SHIM_PRUNE";
+        const NOTICE: &str = "stoop: prune --shims has been removed";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let mut args = vec!["prune".into(), "--shims".into()];
+            if mode == "quiet" {
+                args.push("--quiet".into());
+            }
+            assert_eq!(real_main(args, std::time::Instant::now()), 2);
+            return;
+        }
+        let home =
+            std::env::temp_dir().join(format!("stoop-removed-shim-prune-{}", std::process::id()));
+        for mode in ["normal", "quiet"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "prune_option_tests::removed_shim_prune_exits_two_with_a_notice",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("STOOP_SHIM_HOME", &home)
+                .env_remove("STOOP_SHIMS")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{mode}: {stderr}");
+            assert_eq!(stderr.matches(NOTICE).count(), 1, "{mode}: {stderr}");
+        }
+        assert!(!home.exists());
+    }
 
     #[test]
     fn local_is_a_flag_not_an_option_operand() {

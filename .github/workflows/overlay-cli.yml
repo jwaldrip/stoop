@@ -6,7 +6,6 @@ on:
       - 'src/overlay/**'
       - 'src/run.rs'
       - 'src/main.rs'
-      - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
       - 'scripts/overlay-semantics.sh'
@@ -21,7 +20,6 @@ on:
       - 'src/overlay/**'
       - 'src/run.rs'
       - 'src/main.rs'
-      - 'src/shim/**'
       - 'scripts/overlay-cli-proof.sh'
       - 'scripts/overlay-parity-proof.sh'
       - 'scripts/overlay-semantics.sh'
@@ -58,6 +56,32 @@ jobs:
       - name: Build stoop
         id: build
         run: cargo build --locked --bin stoop
+      - name: Check overlay doctor
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$PWD/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor.log"
+          grep -Fx "stoop: overlay $STOOP_OVERLAY_TIERS: available (probe content recorded)" "$RUNNER_TEMP/doctor.log"
+      - name: Check doctor across tiers and a blocked user namespace
+        if: matrix.runner == 'ubuntu-24.04' && matrix.tier == 'fuse-sudo'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STOOP_OVERLAY_TIERS=fuse-userns,fuse-sudo,nfs-sudo,fuse-host "$PWD/target/debug/stoop" doctor | tee "$RUNNER_TEMP/doctor-all.log"
+          for tier in fuse-userns fuse-sudo nfs-sudo fuse-host; do
+            grep -F "stoop: overlay $tier:" "$RUNNER_TEMP/doctor-all.log"
+          done
+          if unshare -Ur true >/dev/null 2>&1; then
+            echo 'User namespaces are available; no blocked-tier control on this runner.'
+          else
+            set +e
+            STOOP_OVERLAY_TIERS=fuse-userns "$PWD/target/debug/stoop" doctor >"$RUNNER_TEMP/doctor-blocked.log" 2>&1
+            rc=$?
+            set -e
+            cat "$RUNNER_TEMP/doctor-blocked.log"
+            test "$rc" -eq 1
+            grep -F 'stoop: overlay fuse-userns: unavailable (' "$RUNNER_TEMP/doctor-blocked.log"
+          fi
       - name: Prove an unavailable tier fails
         if: matrix.runner == 'ubuntu-24.04' && matrix.tier == 'fuse-sudo'
         run: |
@@ -98,7 +122,7 @@ jobs:
             target="${entry%% *}"
             test_name="${entry#* }"
             log="$RUNNER_TEMP/overlay-regression-$test_name.log"
-            if STOOP_OBSERVER=overlay cargo test --locked --test "$target" "$test_name" -- --exact --nocapture >"$log" 2>&1 &&
+            if cargo test --locked --test "$target" "$test_name" -- --exact --nocapture >"$log" 2>&1 &&
               grep -qE '^test result: ok\. 1 passed; 0 failed;' "$log"; then
               echo "PASS $target::$test_name"
             else
@@ -125,12 +149,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: stoop sh {0}
         env:
-          STOOP_OBSERVER: overlay
           STOOP_STORE: ${{ runner.temp }}/s3m2-shell-store
           STOOP_NO_RECORD: '0'
           STOOP_OFF: '0'
           STOOP_FULL: '0'
-          STOOP_SHIMS: 'off'
           STOOP_REPORT: 'off'
         run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
       - name: Write second Actions output
@@ -138,12 +160,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: stoop sh {0}
         env:
-          STOOP_OBSERVER: overlay
           STOOP_STORE: ${{ runner.temp }}/s3m2-shell-store
           STOOP_NO_RECORD: '0'
           STOOP_OFF: '0'
           STOOP_FULL: '0'
-          STOOP_SHIMS: 'off'
           STOOP_REPORT: 'off'
         run: printf 'v=seen\n' >> "$GITHUB_OUTPUT"
       - name: Verify Actions outputs

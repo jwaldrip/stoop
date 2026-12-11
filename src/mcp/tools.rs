@@ -93,7 +93,7 @@ fn explain_def() -> Value {
                 "exit_code": {"type": "integer"},
                 "key": {"type": ["string", "null"]},
                 "reason": {"type": ["string", "null"]},
-                "traced": {"type": "boolean", "description": "False where tracing is unavailable (macOS), so no proof can be used."},
+                "traced": {"type": "boolean", "description": "False when the overlay is unavailable on this platform, so no proof can be used."},
                 "changed": {"type": "array", "items": {"type": "object", "properties": {"proof": {"type": "integer"}, "why": {"type": "string"}, "path": {"type": "string"}}}},
                 "lines": {"type": "array", "items": {"type": "string"}},
                 "lines_truncated": {"type": "boolean"}
@@ -519,7 +519,7 @@ fn explain(root: &Path, args: &Args, cancelled: &mut dyn FnMut() -> bool) -> Ste
             "exit_code": finished.code,
             "key": key,
             "reason": reason,
-            "traced": crate::trace::supported(),
+            "traced": crate::overlay::available(),
             "changed": changed,
             "lines": lines,
             "lines_truncated": truncated

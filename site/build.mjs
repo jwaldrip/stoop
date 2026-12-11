@@ -86,15 +86,15 @@ const DOCS = [
 // One line per page for the discovery files and the WebMCP index. These sentences are
 // metadata: they do not appear on the pages, whose own descriptions stay in <meta> tags.
 const SUMMARY = {
-  home: "Trace a command's inputs and skip it when they match.",
+  home: "Observe a command's tracked inputs and skip it when its proof matches.",
   "getting-started": "Install stoop and wrap a first command.",
-  "how-it-works": "Traces, proofs, comparisons and recording refusals.",
+  "how-it-works": "Overlay observations, proofs, comparisons and recording refusals.",
   environment: "How environment names count and how to declare them.",
   ci: "CI recipes and proof sharing.",
   cli: "Every command, option, environment variable and exit code.",
   mcp: "Connect stoop to Claude Code, Cursor or VS Code over MCP, and why running commands is opt-in.",
   stoopignore: "Paths whose reads do not count, and outputs that need not stay in place.",
-  "blind-spots": "What a file trace cannot see, and the settings that cover each gap.",
+  "blind-spots": "What the overlay cannot see, and ways to cover each gap.",
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
   privacy: "What optional CI metrics contain, how the collector authenticates them, and what remains disabled.",
   roadmap: "Where stoop is going and what has shipped.",

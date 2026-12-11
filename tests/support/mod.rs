@@ -67,75 +67,74 @@ pub fn stoop() -> Command {
     result
 }
 
+/// Preserve the selected overlay tier when a fixture clears unrelated environment.
+pub fn preserve_observer(command: &mut Command) {
+    if let Some(value) = std::env::var_os("STOOP_OVERLAY_TIERS") {
+        command.env("STOOP_OVERLAY_TIERS", value);
+    }
+}
+
+/// Force Unix overlay startup to fail before the command is launched.
+#[cfg(unix)]
+pub fn fail_overlay_start(command: &mut Command, root: &std::path::Path) {
+    command.env("TMPDIR", root.join("missing-overlay-temp"));
+}
+
+pub trait ClearStoopEnv {
+    fn clear_stoop_env(&mut self) -> &mut Self;
+}
+
+impl ClearStoopEnv for Command {
+    fn clear_stoop_env(&mut self) -> &mut Self {
+        self.env_clear();
+        preserve_observer(self);
+        self
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Observer {
     Overlay,
-    Ptrace,
-    Dtrace,
     Unavailable,
 }
 
-pub fn observer() -> Observer {
-    match std::env::var("STOOP_OBSERVER").as_deref() {
-        Ok("overlay") => Observer::Overlay,
-        Ok("ptrace") => Observer::Ptrace,
-        Ok("dtrace") => Observer::Dtrace,
-        _ if cfg!(target_os = "linux") => Observer::Ptrace,
-        _ if cfg!(target_os = "macos")
-            && std::env::var("STOOP_MACOS_TRACE").as_deref() == Ok("dtrace") =>
-        {
-            Observer::Dtrace
-        }
-        _ => Observer::Unavailable,
-    }
-}
-
-thread_local! {
-    static TRACER_PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-pub struct TracerPin(bool);
-
-pub fn pin_tracer() -> TracerPin {
-    TracerPin(TRACER_PINNED.with(|pinned| pinned.replace(true)))
-}
-
-impl Drop for TracerPin {
-    fn drop(&mut self) {
-        TRACER_PINNED.with(|pinned| pinned.set(self.0));
-    }
-}
-
-pub fn tracer_pinned() -> bool {
-    TRACER_PINNED.with(std::cell::Cell::get)
-}
-
-/// The observer a pinned test asks for on macOS.
-///
-/// DTrace is opt-in there. A job that did not select it expects the run to
-/// stay untraced, so the pin passes an explicit `auto`: that keeps the default
-/// selection and still overrides an observer exported by the job.
-pub fn macos_pinned_observer(macos_trace: Option<&str>, observer: Option<&str>) -> &'static str {
-    if macos_trace == Some("dtrace") || observer == Some("dtrace") {
-        "dtrace"
+pub fn observer_for(os: &str, windows_supported: bool) -> Observer {
+    if os == "linux" || os == "macos" || (os == "windows" && windows_supported) {
+        Observer::Overlay
     } else {
-        "auto"
+        Observer::Unavailable
     }
 }
 
-pub fn add_tracer(command: &mut Command, pinned: bool) {
-    if pinned {
-        #[cfg(target_os = "linux")]
-        command.args(["--observer", "ptrace"]);
-        #[cfg(target_os = "macos")]
-        command.args([
-            "--observer",
-            macos_pinned_observer(
-                std::env::var("STOOP_MACOS_TRACE").ok().as_deref(),
-                std::env::var("STOOP_OBSERVER").ok().as_deref(),
-            ),
-        ]);
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = command;
+#[cfg(windows)]
+pub fn windows_overlay_supported() -> bool {
+    #[repr(C)]
+    struct Version {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service_pack: [u16; 128],
     }
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(version: *mut Version) -> i32;
+    }
+    let mut version: Version = unsafe { std::mem::zeroed() };
+    version.size = std::mem::size_of::<Version>() as u32;
+    unsafe { RtlGetVersion(&mut version) >= 0 && version.build >= 26100 }
+}
+
+pub fn observer() -> Observer {
+    #[cfg(windows)]
+    let windows_supported = windows_overlay_supported();
+    #[cfg(not(windows))]
+    let windows_supported = false;
+    observer_for(std::env::consts::OS, windows_supported)
+}
+
+pub fn forced_nfs_tier() -> bool {
+    // Only a forced tier is known here; hosted runners choose FUSE when it is unset.
+    std::env::var("STOOP_OVERLAY_TIERS").as_deref() == Ok("nfs-sudo")
 }

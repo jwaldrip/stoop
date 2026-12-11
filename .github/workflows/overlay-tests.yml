@@ -1,20 +1,20 @@
-name: S3-T overlay test probe
+name: Overlay test suite
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: s3t-overlay-${{ github.head_ref }}
+  group: overlay-tests-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   overlay-tests:
-    # Runs the whole test suite under the overlay until the flip makes that the default.
-    if: github.head_ref == 'feat/s3t-tests-under-overlay' || github.head_ref == 'integrate/s3-wave3'
     name: overlay tests ${{ matrix.tier }} shard ${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -37,7 +37,6 @@ jobs:
           jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | "\(.target.name)\t\(.executable)"' "$RUNNER_TEMP/build.json" | sort > "$RUNNER_TEMP/targets.tsv"
       - name: Run test targets under overlay
         env:
-          STOOP_OBSERVER: overlay
           STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
           SHARD: ${{ matrix.shard }}
         run: |
@@ -60,6 +59,24 @@ jobs:
             if [ "$rc" -ne 0 ]; then failed=1; fi
           done < "$RUNNER_TEMP/targets.tsv"
           exit "$failed"
+      - name: Run bind-mount alias tests
+        if: matrix.shard == 0
+        env:
+          STOOP_OVERLAY_TIERS: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          sudo -n true
+          executable="$(awk -F '\t' '$1 == "read_identity" { print $2; exit }' "$RUNNER_TEMP/targets.tsv")"
+          test -n "$executable"
+          for name in bind_alias_write_to_a_listed_directory_is_not_recorded bind_alias_chmod_after_descendant_read_is_not_recorded; do
+            log="$RUNNER_TEMP/logs/bind-$name.log"
+            if ! "$executable" --exact "$name" --ignored --nocapture > "$log" 2>&1; then
+              cat "$log"
+              exit 1
+            fi
+            cat "$log"
+            grep -Eq '^test result: ok\. 1 passed;' "$log"
+          done
       - name: Upload per-target logs
         if: always()
         uses: actions/upload-artifact@v4

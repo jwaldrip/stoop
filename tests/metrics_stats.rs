@@ -2,6 +2,11 @@
 #![cfg(unix)]
 
 mod support;
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+use support::ClearStoopEnv;
 
 use serde_json::{json, Value};
 use std::fs;
@@ -29,6 +34,7 @@ impl Workspace {
             .current_dir(&self.0)
             .env_clear()
             .env("PATH", "/usr/bin:/bin");
+        support::preserve_observer(&mut command);
         command
     }
     fn cli(&self, args: &[&str]) -> Output {
@@ -161,20 +167,6 @@ fn stoop_off_does_not_create_metrics() {
     assert_eq!(window(&w.stats())["checks"], 0);
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn untraced_macos_run_does_not_create_metrics() {
-    let w = Workspace::new();
-    success(&w.cli(&["run", "--", "sh", "-c", "exit 0"]));
-    assert!(!w.file().exists());
-    fs::create_dir_all(w.file().parent().unwrap()).unwrap();
-    let before = br#"{"v":1,"days":{}}"#;
-    fs::write(w.file(), before).unwrap();
-    success(&w.cli(&["run", "--", "sh", "-c", "exit 0"]));
-    assert_eq!(fs::read(w.file()).unwrap(), before);
-    assert_eq!(window(&w.stats())["checks"], 0);
-}
-
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -189,12 +181,22 @@ mod traced {
         assert!(text(output).contains("stoop: skip"), "{}", text(output));
     }
     fn run_args() -> &'static [&'static str] {
-        &["run", "--key", "slow", "--", "sh", "-c", "sleep 1"]
+        &[
+            "run",
+            "--key",
+            "slow",
+            "--",
+            "sh",
+            "-c",
+            "cat input >/dev/null; sleep 1",
+        ]
     }
 
     #[test]
     fn recording_skip_and_caller_skips_update_local_totals() {
         let w = Workspace::new();
+        fs::write(w.0.join("input"), b"tracked input").unwrap();
+        support::git(&w.0, &["add", "input"]);
         let first = w.cli(run_args());
         success(&first);
         assert!(
@@ -216,7 +218,7 @@ mod traced {
             "--",
             "sh",
             "-c",
-            "sleep 1",
+            "cat input >/dev/null; sleep 1",
         ]);
         assert_eq!(explain.status.code(), Some(1), "{}", text(&explain));
         let after_explain = w.stats();
@@ -233,7 +235,7 @@ mod traced {
             "--",
             "sh",
             "-c",
-            "sleep 1",
+            "cat input >/dev/null; sleep 1",
         ]);
         assert_skip(&caller);
         let after_caller = w.stats();
@@ -310,7 +312,7 @@ mod traced {
                 let mut command = support::stoop();
                 command
                     .current_dir(root)
-                    .env_clear()
+                    .clear_stoop_env()
                     .env("PATH", "/usr/bin:/bin")
                     .env("STOOP_DEBUG", "1")
                     .args(args);

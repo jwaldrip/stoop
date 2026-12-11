@@ -88,10 +88,13 @@ impl Drop for Case {
     }
 }
 
-/// Leave the environment the tests control: no inherited stoop or git settings.
+/// Select the default observer while retaining the requested overlay tier.
 fn clean(command: &mut Command) {
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().into_owned();
+        if name == "STOOP_OVERLAY_TIERS" {
+            continue;
+        }
         if name.starts_with("STOOP_") || name.starts_with("GIT_") || name == "GITHUB_ACTIONS" {
             command.env_remove(&key);
         }
@@ -101,8 +104,9 @@ fn clean(command: &mut Command) {
 fn spawn(case: &Case, key: &str, script: &str, env: &[(&str, &Path)]) -> Child {
     let mut command = support::stoop();
     clean(&mut command);
+    command.arg("run");
     command
-        .args(["run", "--root"])
+        .arg("--root")
         .arg(case.root())
         .args(["--key", key, "--", "sh", "-c", script])
         .current_dir(case.root())
@@ -179,6 +183,21 @@ fn assert_not_recorded(out: &Output, case: &Case, key: &str, message: &str) {
     );
 }
 
+fn assert_untraced_descriptor(out: &Output, case: &Case, key: &str, fd: u32) {
+    let err = stderr(out);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!(
+            "stoop: not traced (descriptor {fd} is a file inside the checkout that was opened before the run: "
+        )) && err.contains("); running without a proof"),
+        "{err}"
+    );
+    assert!(
+        !case.proof(key).exists(),
+        "a refused run wrote a proof:\n{err}"
+    );
+}
+
 fn assert_recorded(out: &Output, case: &Case, key: &str) {
     let err = stderr(out);
     assert!(out.status.success(), "{err}");
@@ -212,6 +231,39 @@ fn touch_ahead(path: &Path) {
         .status()
         .unwrap();
     assert!(status.success());
+}
+
+#[test]
+fn inherited_stdout_in_checkout_runs_twice_without_a_proof() {
+    let case = Case::new("inherited-stdout");
+    let contents = b"the output must survive both runs\n";
+    case.file("in.txt", contents);
+    let destination = case.root().join("out.txt");
+    let mut logs = Vec::new();
+    for _ in 0..2 {
+        let mut command = support::stoop();
+        clean(&mut command);
+        let out = command
+            .args(["run", "--root"])
+            .arg(case.root())
+            .args(["--key", "inherited-stdout", "--", "cat", "in.txt"])
+            .current_dir(case.root())
+            .stdout(Stdio::from(File::create(&destination).unwrap()))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        logs.push(stderr(&out));
+    }
+    assert_eq!(fs::read(&destination).unwrap(), contents, "{logs:?}");
+    for log in &logs {
+        assert!(
+            log.contains("stoop: not traced (descriptor 1 is a file inside the checkout that was opened before the run: ")
+                && log.contains("); running without a proof"),
+            "{log}"
+        );
+    }
+    assert!(!case.proof("inherited-stdout").exists(), "{logs:?}");
 }
 
 // Inputs the command must not be able to change under it.
@@ -270,18 +322,14 @@ fn a_listed_directory_that_gains_an_entry_mid_run_is_not_recorded() {
 }
 
 #[test]
-fn a_file_modified_just_before_the_read_is_hashed_at_the_read_and_recorded() {
+fn a_file_read_is_recorded_and_reused_when_unchanged() {
     let case = Case::new("t4");
     let a = case.file("src/a", b"alpha\n");
     touch_ahead(&a);
     let debug: &[(&str, &Path)] = &[("STOOP_DEBUG", Path::new("1"))];
     let out = run(&case, "t4", "cat src/a >/dev/null", debug);
     assert_recorded(&out, &case, "t4");
-    assert!(
-        stderr(&out).contains("stoop: debug: hashed src/a at the read"),
-        "{}",
-        stderr(&out)
-    );
+    assert_file_entry(&proof(&case, "t4"), "inputs", "src/a", b"alpha\n");
     let again = run(&case, "t4", "cat src/a >/dev/null", debug);
     assert!(
         stderr(&again).contains("stoop: skip t4"),
@@ -390,48 +438,6 @@ fn a_write_through_a_hard_link_after_the_read_is_not_recorded() {
 }
 
 #[test]
-fn an_outside_root_input_rewritten_mid_run_is_not_recorded() {
-    let case = Case::new("t13");
-    let outside = case.outside("data.txt", b"alpha-one\n");
-    age();
-    let fifo = case.fifo("t13.fifo");
-    let script = "cat \"$OUTSIDE\" >/dev/null; cat \"$FIFO\" >/dev/null";
-    let child = spawn(
-        &case,
-        "t13",
-        script,
-        &[("FIFO", &fifo), ("OUTSIDE", &outside)],
-    );
-    let release = meet(&fifo);
-    fs::write(&outside, b"bravo-two\n").unwrap();
-    drop(release);
-    let out = child.wait_with_output().unwrap();
-    let message = format!("{} changed while the command ran", outside.display());
-    assert_not_recorded(&out, &case, "t13", &message);
-}
-
-#[test]
-fn an_outside_root_input_deleted_mid_run_is_not_recorded() {
-    let case = Case::new("t14");
-    let outside = case.outside("data.txt", b"alpha-one\n");
-    age();
-    let fifo = case.fifo("t14.fifo");
-    let script = "cat \"$OUTSIDE\" >/dev/null; cat \"$FIFO\" >/dev/null";
-    let child = spawn(
-        &case,
-        "t14",
-        script,
-        &[("FIFO", &fifo), ("OUTSIDE", &outside)],
-    );
-    let release = meet(&fifo);
-    fs::remove_file(&outside).unwrap();
-    drop(release);
-    let out = child.wait_with_output().unwrap();
-    let message = format!("{} changed while the command ran", outside.display());
-    assert_not_recorded(&out, &case, "t14", &message);
-}
-
-#[test]
 fn a_symlink_retargeted_mid_run_is_not_recorded() {
     let case = Case::new("t15");
     case.file("src/a", b"alpha\n");
@@ -448,29 +454,6 @@ fn a_symlink_retargeted_mid_run_is_not_recorded() {
     drop(release);
     let out = child.wait_with_output().unwrap();
     assert_not_recorded(&out, &case, "t15", "src/link changed while the command ran");
-}
-
-#[test]
-fn a_path_that_appears_is_read_and_disappears_is_not_recorded() {
-    let case = Case::new("t16");
-    fs::create_dir_all(case.root().join("gen")).unwrap();
-    let first = case.fifo("t16-one.fifo");
-    let second = case.fifo("t16-two.fifo");
-    let script = "test -e gen/x; cat \"$FIRST\" >/dev/null; cat gen/x >/dev/null; cat \"$SECOND\" >/dev/null";
-    let child = spawn(
-        &case,
-        "t16",
-        script,
-        &[("FIRST", &first), ("SECOND", &second)],
-    );
-    let release = meet(&first);
-    fs::write(case.root().join("gen/x"), b"appeared\n").unwrap();
-    drop(release);
-    let release = meet(&second);
-    fs::remove_file(case.root().join("gen/x")).unwrap();
-    drop(release);
-    let out = child.wait_with_output().unwrap();
-    assert_not_recorded(&out, &case, "t16", "gen/x changed while the command ran");
 }
 
 #[test]
@@ -598,7 +581,7 @@ fn a_read_beneath_a_renamed_directory_is_skipped_as_own_path() {
 }
 
 #[test]
-fn a_hard_link_write_skips_the_read_twin_by_inode() {
+fn hard_link_write_records_original_and_output_contents() {
     let case = Case::new("x2");
     let a = case.file("src/a", b"before\n");
     fs::hard_link(&a, case.root().join("src/b")).unwrap();
@@ -609,40 +592,14 @@ fn a_hard_link_write_skips_the_read_twin_by_inode() {
         &[("STOOP_DEBUG", Path::new("1"))],
     );
     assert_recorded(&out, &case, "x2");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared src/a: OwnInode"),
-        "{}",
-        stderr(&out)
-    );
+    let stored = proof(&case, "x2");
+    for name in ["src/a", "src/b"] {
+        assert_atomic_recording(&stored, name, b"before\n", b"before\nx");
+    }
 }
 
 #[test]
-fn outside_link_route_is_skipped() {
-    let case = Case::new("x4");
-    let file = case.outside("real/f", b"before\n");
-    let real = file.parent().unwrap();
-    let alias = case.dir.join("alias");
-    symlink(real, &alias).unwrap();
-    let out = run(
-        &case,
-        "x4",
-        "cat \"$ALIAS/f\" >/dev/null; mv \"$REAL/f\" \"$REAL/g\"",
-        &[
-            ("STOOP_DEBUG", Path::new("1")),
-            ("ALIAS", &alias),
-            ("REAL", real),
-        ],
-    );
-    assert_recorded(&out, &case, "x4");
-    let expected = format!(
-        "stoop: debug: not compared {}: Route",
-        alias.join("f").display()
-    );
-    assert!(stderr(&out).contains(&expected), "{}", stderr(&out));
-}
-
-#[test]
-fn inherited_writable_descriptor_skips_its_inode() {
+fn inherited_writable_descriptor_prevents_observation() {
     let case = Case::new("x5");
     let path = case.file("in.txt", b"before\n");
     let fd = OpenOptions::new()
@@ -677,56 +634,11 @@ fn inherited_writable_descriptor_skips_its_inode() {
         });
     }
     let out = command.output().unwrap();
-    assert_recorded(&out, &case, "x5");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared in.txt: OwnInode"),
-        "{}",
-        stderr(&out)
-    );
+    assert_untraced_descriptor(&out, &case, "x5", 3);
 }
 
 #[test]
-fn a_read_beneath_an_outside_renamed_directory_is_skipped_as_own_path() {
-    let case = Case::new("x6");
-    let file = case.outside("d/f", b"before\n");
-    let dir = file.parent().unwrap();
-    let dest = case.dir.join("outside/e");
-    let out = run(
-        &case,
-        "x6",
-        "cat \"$DIR/f\" >/dev/null; mv \"$DIR\" \"$DEST\"",
-        &[
-            ("STOOP_DEBUG", Path::new("1")),
-            ("DIR", dir),
-            ("DEST", &dest),
-        ],
-    );
-    assert_recorded(&out, &case, "x6");
-    let expected = format!("stoop: debug: not compared {}: OwnPath", file.display());
-    assert!(stderr(&out).contains(&expected), "{}", stderr(&out));
-}
-
-#[test]
-fn an_unobserved_outside_link_target_keeps_v9_behavior() {
-    let case = Case::new("x7");
-    let outside = case.outside("f", b"before\n");
-    symlink(&outside, case.root().join("link")).unwrap();
-    let out = run(
-        &case,
-        "x7",
-        "cat link >/dev/null",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "x7");
-    let expected = format!(
-        "stoop: debug: not compared {}: NotObserved",
-        outside.display()
-    );
-    assert!(stderr(&out).contains(&expected), "{}", stderr(&out));
-}
-
-#[test]
-fn a_racy_target_reached_through_a_link_is_hashed_at_the_read() {
+fn symlink_and_target_contents_are_recorded() {
     let case = Case::new("x9");
     let a = case.file("src/a", b"before\n");
     symlink("src/a", case.root().join("l")).unwrap();
@@ -738,29 +650,9 @@ fn a_racy_target_reached_through_a_link_is_hashed_at_the_read() {
         &[("STOOP_DEBUG", Path::new("1"))],
     );
     assert_recorded(&out, &case, "x9");
-    assert!(
-        stderr(&out).contains("stoop: debug: hashed src/a at the read"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
-fn received_descriptor_uncertainty_skips_comparison() {
-    let case = Case::new("x8");
-    case.file("src/a", b"before\n");
-    let out = run(
-        &case,
-        "x8",
-        "cat src/a >/dev/null; python3 -c 'import socket; a,b=socket.socketpair(); a.send(b\"x\"); b.recvmsg(1)'",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "x8");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared src/a: Unknown"),
-        "{}",
-        stderr(&out)
-    );
+    let stored = proof(&case, "x9");
+    assert_entry_id(&stored, "inputs", "l", "l:src/a");
+    assert_file_entry(&stored, "inputs", "src/a", b"before\n");
 }
 
 #[test]
@@ -843,22 +735,6 @@ fn read_probe_does_not_change_the_atime_seen_by_the_tracee() {
 }
 
 #[test]
-fn listing_probe_does_not_change_directory_atime_seen_by_the_tracee() {
-    let case = Case::new("review-directory-atime");
-    case.file("d/x", b"x\n");
-    let before = set_old_atime(&case.root().join("d"));
-    let out = run(
-        &case,
-        "review-directory-atime",
-        "python3 -c 'import os; fd=os.open(\"d\",os.O_RDONLY|os.O_DIRECTORY|os.O_NOATIME); os.listdir(fd); print(os.fstat(fd).st_atime_ns)' > seen",
-        &[],
-    );
-    assert_recorded(&out, &case, "review-directory-atime");
-    let observed = fs::read_to_string(case.root().join("seen")).unwrap();
-    assert_eq!(observed.trim(), before.to_string());
-}
-
-#[test]
 fn read_only_proc_descriptor_reopen_does_not_hide_an_external_edit() {
     let case = Case::new("review-proc-readonly");
     let file = case.file("src/a", b"old\n");
@@ -883,7 +759,7 @@ fn read_only_proc_descriptor_reopen_does_not_hide_an_external_edit() {
 }
 
 #[test]
-fn writable_reopen_of_an_inherited_unlinked_descriptor_keeps_v9_recording() {
+fn reopening_inherited_unlinked_descriptor_prevents_observation() {
     let case = Case::new("review-unlinked-fd");
     let a = case.file("a", b"before\n");
     fs::hard_link(&a, case.root().join("b")).unwrap();
@@ -915,12 +791,12 @@ fn writable_reopen_of_an_inherited_unlinked_descriptor_keeps_v9_recording() {
         });
     }
     let out = command.output().unwrap();
-    assert_recorded(&out, &case, "review-unlinked-fd");
+    assert_untraced_descriptor(&out, &case, "review-unlinked-fd", 3);
 }
 
 #[test]
 #[ignore = "requires sudo mount --bind on an isolated Linux CI runner"]
-fn bind_mount_entry_change_does_not_refuse_the_original_listing() {
+fn bind_alias_write_to_a_listed_directory_is_not_recorded() {
     struct Mount(PathBuf);
     impl Drop for Mount {
         fn drop(&mut self) {
@@ -946,37 +822,23 @@ fn bind_mount_entry_change_does_not_refuse_the_original_listing() {
         &[("ALIAS", &alias)],
     );
     drop(mount);
-    assert_recorded(&out, &case, "review-bind-mount");
-}
-
-#[test]
-fn overlapping_symlink_retarget_and_blocked_write_skip_comparison() {
-    let case = Case::new("review-overlap");
-    case.file("src/b", b"before\n");
-    let blocked = case.fifo("review-blocked.fifo");
-    let sync = case.fifo("review-sync.fifo");
-    symlink(&blocked, case.root().join("src/link")).unwrap();
-    let child = spawn(
+    assert_not_recorded(
+        &out,
         &case,
-        "review-overlap",
-        "cat src/b >/dev/null; (exec 4>src/link) & sleep 1; ln -sfn b src/link; cat \"$SYNC\" >/dev/null; wait",
-        &[("SYNC", &sync), ("STOOP_DEBUG", Path::new("1"))],
+        "review-bind-mount",
+        "d changed while the command ran",
     );
-    let release = meet(&sync);
-    let reader = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&blocked)
-        .unwrap();
-    drop(release);
-    let out = child.wait_with_output().unwrap();
-    drop(reader);
-    assert_recorded(&out, &case, "review-overlap");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared src/b: Unknown"),
-        "{}",
-        stderr(&out)
+    assert_eq!(fs::read(case.root().join("d/new")).unwrap(), b"x\n");
+
+    fs::remove_file(case.root().join("d/new")).unwrap();
+    let control = run(
+        &case,
+        "review-bind-overlay",
+        "ls d >/dev/null; echo x > d/new",
+        &[],
     );
+    assert_recorded(&control, &case, "review-bind-overlay");
+    assert_eq!(fs::read(case.root().join("d/new")).unwrap(), b"x\n");
 }
 
 #[test]
@@ -1071,16 +933,11 @@ fn inherited_readonly_unlinked_descriptor_does_not_hide_external_edit() {
     fs::write(b, b"changed externally\n").unwrap();
     drop(release);
     let out = child.wait_with_output().unwrap();
-    assert_not_recorded(
-        &out,
-        &case,
-        "review-inherited-readonly",
-        "b changed while the command ran",
-    );
+    assert_untraced_descriptor(&out, &case, "review-inherited-readonly", 3);
 }
 
 #[test]
-fn writable_proc_reopen_of_descriptor_unlinked_after_start_excludes_inode() {
+fn foreign_unlink_before_proc_descriptor_write_is_not_recorded() {
     let case = Case::new("review-late-unlinked-fd");
     let a = case.file("a", b"before\n");
     fs::hard_link(&a, case.root().join("b")).unwrap();
@@ -1095,12 +952,16 @@ fn writable_proc_reopen_of_descriptor_unlinked_after_start_excludes_inode() {
     fs::remove_file(a).unwrap();
     drop(release);
     let out = child.wait_with_output().unwrap();
-    assert_recorded(&out, &case, "review-late-unlinked-fd");
-    assert!(stderr(&out).contains("stoop: debug: not compared b: OwnInode"));
+    assert_not_recorded(
+        &out,
+        &case,
+        "review-late-unlinked-fd",
+        &changed_before_write(&case, "a"),
+    );
 }
 
 #[test]
-fn listed_directory_alias_candidates_both_exclude_own_entries() {
+fn listed_directory_alias_excludes_own_entries_and_records_link() {
     let case = Case::new("review-listing-alias-debug");
     case.file("d/old", b"old\n");
     symlink("d", case.root().join("l")).unwrap();
@@ -1112,11 +973,17 @@ fn listed_directory_alias_candidates_both_exclude_own_entries() {
     );
     assert_recorded(&out, &case, "review-listing-alias-debug");
     let log = stderr(&out);
-    assert!(
+    assert_eq!(
         log.matches("stoop: debug: not compared d: OwnEntries")
-            .count()
-            >= 2,
+            .count(),
+        1,
         "{log}"
+    );
+    assert_entry_id(
+        &proof(&case, "review-listing-alias-debug"),
+        "inputs",
+        "l",
+        "l:d",
     );
 }
 
@@ -1144,26 +1011,8 @@ fn missing_parent_write_does_not_hide_external_edit() {
 }
 
 #[test]
-fn concurrent_symlink_creation_skips_comparison() {
-    let case = Case::new("review-symlink-create");
-    case.file("input", b"before\n");
-    let out = run(
-        &case,
-        "review-symlink-create",
-        "cat input >/dev/null; sleep 1 & ln -s input link; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-symlink-create");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
 #[ignore = "requires sudo mount --bind on an isolated Linux CI runner"]
-fn chmod_directory_through_bind_alias_keeps_v9_recording() {
+fn bind_alias_chmod_after_descendant_read_is_not_recorded() {
     use std::os::unix::fs::PermissionsExt;
     struct Mount(PathBuf);
     impl Drop for Mount {
@@ -1189,47 +1038,39 @@ fn chmod_directory_through_bind_alias_keeps_v9_recording() {
         "cat d/f >/dev/null; chmod 000 \"$ALIAS\"",
         &[("ALIAS", &alias)],
     );
+    assert_eq!(
+        fs::metadata(case.root().join("d"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0
+    );
     fs::set_permissions(case.root().join("d"), fs::Permissions::from_mode(0o700)).unwrap();
     drop(mount);
-    assert_recorded(&out, &case, "review-bind-chmod");
-}
-
-#[test]
-fn concurrent_symlink_rename_skips_comparison() {
-    let case = Case::new("review-symlink-rename");
-    case.file("input", b"before\n");
-    symlink("input", case.root().join("link")).unwrap();
-    let out = run(
+    assert_not_recorded(
+        &out,
         &case,
-        "review-symlink-rename",
-        "cat input >/dev/null; sleep 1 & mv -T link other; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
+        "review-bind-chmod",
+        "d/f changed while the command ran",
     );
-    assert_recorded(&out, &case, "review-symlink-rename");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
 
-#[test]
-fn concurrent_symlink_source_hard_link_skips_comparison() {
-    let case = Case::new("review-symlink-source-link");
-    case.file("input", b"before\n");
-    symlink("input", case.root().join("source")).unwrap();
-    let out = run(
+    let control = run(
         &case,
-        "review-symlink-source-link",
-        "cat input >/dev/null; sleep 1 & python3 -c 'import os; os.link(\"source\", \"other\", follow_symlinks=False)'; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
+        "review-chmod-overlay",
+        "cat d/f >/dev/null; chmod 000 d",
+        &[],
     );
-    assert_recorded(&out, &case, "review-symlink-source-link");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
+    assert_eq!(
+        fs::metadata(case.root().join("d"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0
     );
+    fs::set_permissions(case.root().join("d"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_recorded(&control, &case, "review-chmod-overlay");
 }
 
 #[test]
@@ -1280,67 +1121,6 @@ fn a_directory_rename_without_a_hard_link_keeps_comparison() {
     );
 }
 
-#[test]
-fn a_directory_rename_and_a_hard_link_in_one_run_skip_comparison() {
-    let case = Case::new("review-rename-link");
-    case.file("input", b"before\n");
-    case.file("d/x", b"x\n");
-    case.file("source", b"source\n");
-    let out = run(
-        &case,
-        "review-rename-link",
-        "cat input >/dev/null; sleep 1 & ln source other; mv d e; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-rename-link");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
-fn a_directory_exchange_and_a_hard_link_in_one_run_skip_comparison() {
-    let case = Case::new("review-exchange-link");
-    case.file("input", b"before\n");
-    case.file("left/x", b"x\n");
-    case.file("right/y", b"y\n");
-    case.file("source", b"source\n");
-    let exchange = "python3 -c 'import ctypes; libc = ctypes.CDLL(None, use_errno=True); raise SystemExit(libc.renameat2(-100, b\"left\", -100, b\"right\", 2))'";
-    let out = run(
-        &case,
-        "review-exchange-link",
-        &format!("cat input >/dev/null; sleep 1 & ln source other; {exchange}; wait"),
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-exchange-link");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
-
-#[test]
-fn a_hard_link_from_an_explicit_directory_descriptor_with_a_live_task_skips_comparison() {
-    let case = Case::new("review-dirfd-link");
-    case.file("input", b"before\n");
-    case.file("d/source", b"source\n");
-    let out = run(
-        &case,
-        "review-dirfd-link",
-        "cat input >/dev/null; sleep 1 & python3 -c 'import os; fd = os.open(\"d\", os.O_RDONLY | os.O_DIRECTORY); os.link(\"source\", \"other\", src_dir_fd=fd)'; wait",
-        &[("STOOP_DEBUG", Path::new("1"))],
-    );
-    assert_recorded(&out, &case, "review-dirfd-link");
-    assert!(
-        stderr(&out).contains("stoop: debug: not compared input: Unknown"),
-        "{}",
-        stderr(&out)
-    );
-}
-
 fn assert_no_input(stored: &Value, path: &str) {
     assert!(
         stored["inputs"]
@@ -1351,6 +1131,22 @@ fn assert_no_input(stored: &Value, path: &str) {
         "unexpected input for {path}: {}",
         stored["inputs"]
     );
+}
+
+fn assert_no_entry(stored: &Value, field: &str, path: &str) {
+    let entries = stored[field].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    assert!(
+        entries.iter().all(|entry| entry["path"] != path),
+        "unexpected {path} in {field}: {entries:?}"
+    );
+}
+
+fn changed_before_write(case: &Case, rel: &str) -> String {
+    let root = fs::canonicalize(case.root()).unwrap();
+    format!(
+        "overlay input changed before write: {}",
+        root.join(rel).display()
+    )
 }
 
 fn assert_atomic_recording(stored: &Value, path: &str, before: &[u8], after: &[u8]) {
@@ -1398,9 +1194,9 @@ fn atomic_sed_records_the_preimage_then_runs_to_a_fixed_point() {
         stderr(&second)
     );
     let stored = proof(&case, "atomic-sed");
-    for field in ["inputs", "priors", "outputs"] {
-        assert_file_entry(&stored, field, "f", b"done\n");
-    }
+    assert_no_input(&stored, "f");
+    assert_file_entry(&stored, "priors", "f", b"done\n");
+    assert_file_entry(&stored, "outputs", "f", b"done\n");
     let third = run(&case, "atomic-sed", script, &[]);
     assert!(third.status.success(), "{}", stderr(&third));
     assert!(
@@ -1434,7 +1230,7 @@ fn atomic_sed_that_always_changes_its_input_never_skips() {
 }
 
 #[test]
-fn atomic_replace_after_a_foreign_preimage_change_keeps_legacy_prior() {
+fn atomic_replace_after_foreign_preimage_change_is_not_recorded() {
     let case = Case::new("atomic-before-foreign-edit");
     let file = case.file("f", b"original\n");
     age();
@@ -1445,15 +1241,16 @@ fn atomic_replace_after_a_foreign_preimage_change_keeps_legacy_prior() {
     fs::write(file, b"foreign\n").unwrap();
     drop(release);
     let out = child.wait_with_output().unwrap();
-    assert_recorded(&out, &case, "atomic-before");
-    let stored = proof(&case, "atomic-before");
-    assert_no_input(&stored, "f");
-    assert_file_entry(&stored, "priors", "f", b"foreign\n");
-    assert_file_entry(&stored, "outputs", "f", b"done\n");
+    assert_not_recorded(
+        &out,
+        &case,
+        "atomic-before",
+        &changed_before_write(&case, "f"),
+    );
 }
 
 #[test]
-fn foreign_changes_after_atomic_landing_do_not_gain_an_input() {
+fn foreign_changes_after_atomic_landing_keep_original_input() {
     for (key, replace_inode, bytes) in [
         ("atomic-after-bytes", false, b"foreign\n".as_slice()),
         ("atomic-after-inode", true, b"foreign\n".as_slice()),
@@ -1476,14 +1273,14 @@ fn foreign_changes_after_atomic_landing_do_not_gain_an_input() {
         let out = child.wait_with_output().unwrap();
         assert_recorded(&out, &case, key);
         let stored = proof(&case, key);
-        assert_no_input(&stored, "f");
+        assert_file_entry(&stored, "inputs", "f", b"original\n");
         assert_file_entry(&stored, "priors", "f", b"original\n");
         assert_file_entry(&stored, "outputs", "f", bytes);
     }
 }
 
 #[test]
-fn failed_rename_keeps_legacy_recording_without_an_input() {
+fn failed_rename_records_original_input_and_no_output() {
     let case = Case::new("atomic-failed-rename");
     case.file("f", b"original\n");
     age();
@@ -1491,9 +1288,10 @@ fn failed_rename_keeps_legacy_recording_without_an_input() {
     let out = run(&case, "atomic-failed", script, &[]);
     assert_recorded(&out, &case, "atomic-failed");
     let stored = proof(&case, "atomic-failed");
-    assert_no_input(&stored, "f");
-    assert_file_entry(&stored, "priors", "f", b"original\n");
-    assert_file_entry(&stored, "outputs", "f", b"original\n");
+    assert_file_entry(&stored, "inputs", "f", b"original\n");
+    assert_entry_id(&stored, "inputs", "missing", "a");
+    assert_no_entry(&stored, "priors", "f");
+    assert_no_entry(&stored, "outputs", "f");
 }
 
 #[test]
@@ -1511,7 +1309,7 @@ fn same_inode_rename_keeps_legacy_recording_without_an_input() {
 }
 
 #[test]
-fn an_attempted_write_before_the_read_keeps_legacy_atomic_recording() {
+fn attempted_write_before_read_keeps_original_and_output() {
     let case = Case::new("atomic-write-before-read");
     case.file("f", b"original\n");
     age();
@@ -1519,13 +1317,12 @@ fn an_attempted_write_before_the_read_keeps_legacy_atomic_recording() {
     let out = run(&case, "atomic-write-before-read", script, &[]);
     assert_recorded(&out, &case, "atomic-write-before-read");
     let stored = proof(&case, "atomic-write-before-read");
-    assert_no_input(&stored, "f");
-    assert_file_entry(&stored, "priors", "f", b"original\n");
-    assert_file_entry(&stored, "outputs", "f", b"done\n");
+    assert_atomic_recording(&stored, "f", b"original\n", b"done\n");
+    assert_entry_id(&stored, "inputs", "missing", "a");
 }
 
 #[test]
-fn an_attempted_write_after_atomic_landing_withdraws_the_witness() {
+fn attempted_write_after_landing_keeps_original_and_output() {
     let case = Case::new("atomic-write-after-landing");
     case.file("f", b"original\n");
     age();
@@ -1533,50 +1330,64 @@ fn an_attempted_write_after_atomic_landing_withdraws_the_witness() {
     let out = run(&case, "atomic-write-after-landing", script, &[]);
     assert_recorded(&out, &case, "atomic-write-after-landing");
     let stored = proof(&case, "atomic-write-after-landing");
-    assert_no_input(&stored, "f");
-    assert_file_entry(&stored, "priors", "f", b"original\n");
-    assert_file_entry(&stored, "outputs", "f", b"done\n");
+    assert_atomic_recording(&stored, "f", b"original\n", b"done\n");
+    assert_entry_id(&stored, "inputs", "missing", "a");
 }
 
 #[test]
-fn an_inode_metadata_attempt_before_rename_keeps_legacy_recording() {
+fn metadata_attempt_before_rename_records_original_and_output() {
     let case = Case::new("atomic-inode-footprint");
     case.file("f", b"original\n");
     age();
     let script = "exec python3 -c 'import os; fd = os.open(\"f\", os.O_PATH); exec(\"try:\\n os.fchown(fd, -1, -1)\\nexcept OSError:\\n pass\"); os.close(fd); open(\"f\").read(); open(\"tmp\", \"w\").write(\"done\\n\"); os.replace(\"tmp\", \"f\")'";
     let out = run(&case, "atomic-inode-footprint", script, &[]);
     assert_recorded(&out, &case, "atomic-inode-footprint");
-    let stored = proof(&case, "atomic-inode-footprint");
-    assert_no_input(&stored, "f");
-    assert_file_entry(&stored, "priors", "f", b"original\n");
-    assert_file_entry(&stored, "outputs", "f", b"done\n");
+    assert_atomic_recording(
+        &proof(&case, "atomic-inode-footprint"),
+        "f",
+        b"original\n",
+        b"done\n",
+    );
 }
 
-/// The recorder must not open an editor's write-leased temporary file. The lease stays intact,
-/// no SIGIO arrives, and the successful stat-only replacement still promotes the old input.
+/// FUSE preserves an editor's write lease; the forced NFS tier rejects it with EINVAL.
+/// Both must complete the replacement and record the original input.
 #[test]
-fn a_write_lease_on_the_rename_source_is_not_broken_by_the_recorder() {
+fn rename_source_write_lease_behaves_by_overlay_tier() {
     let case = Case::new("lease");
     let target = case.file("f", b"old contents\n");
     age();
     // `exec` makes the editor the only traced task, which permits the rename witness.
     let script = r#"exec python3 -c '
-import fcntl, os, signal
+import errno, fcntl, os, signal
+expect_nfs = os.environ["EXPECT_NFS_LEASE"] == "1"
 signals = []
 signal.signal(signal.SIGIO, lambda *_: signals.append("SIGIO"))
 with open("f", "rb") as read:
     read.read()
 fd = os.open("t", os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o644)
-fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-fcntl.fcntl(fd, fcntl.F_SETOWN, os.getpid())
-fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_ASYNC)
+try:
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+except OSError as error:
+    assert expect_nfs and error.errno == errno.EINVAL, f"unexpected lease error: {error!r}"
+else:
+    assert not expect_nfs, "forced NFS tier unexpectedly supports write leases"
+    fcntl.fcntl(fd, fcntl.F_SETOWN, os.getpid())
+    fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_ASYNC)
 os.write(fd, b"new contents\n")
 os.rename("t", "f")
-assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK, "write lease was broken"
+if not expect_nfs:
+    assert fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK, "write lease was broken"
 assert not signals, f"lease signal received: {signals}"
 os.close(fd)
 ' "#;
-    let out = run(&case, "lease", script, &[]);
+    let expected_nfs = if support::forced_nfs_tier() { "1" } else { "0" };
+    let out = run(
+        &case,
+        "lease",
+        script,
+        &[("EXPECT_NFS_LEASE", Path::new(expected_nfs))],
+    );
     assert!(
         out.status.success(),
         "the recorder broke the editor's write lease:\n{}",
@@ -1591,31 +1402,6 @@ os.close(fd)
     assert_recorded(&out, &case, "lease");
     let stored = proof(&case, "lease");
     assert_atomic_recording(&stored, "f", b"old contents\n", b"new contents\n");
-}
-
-/// Regenerate the single-tracee `exec sed -i` recording through the real recorder on Linux. The raw
-/// proof goes to tests/fixtures/recorder/sed-exec/proof.json. The committed fixture is that proof
-/// after `python3 tests/normalize_recorder_fixtures.py <old> <raw-dir> tests/fixtures/recorder`,
-/// where <raw-dir> holds only the sed-exec directory.
-#[test]
-#[ignore = "regenerates tests/fixtures/recorder/sed-exec on Linux with STOOP_REGENERATE_RECORDER_FIXTURES=1"]
-fn regenerate_single_tracee_sed_fixture() {
-    assert_eq!(
-        std::env::var("STOOP_REGENERATE_RECORDER_FIXTURES").as_deref(),
-        Ok("1")
-    );
-    let case = Case::new("regenerate-sed-exec");
-    case.file("config.txt", SED_FIXTURE_BEFORE);
-    age();
-    let out = run(&case, "sed-exec", "exec sed -i s/foo/bar/ config.txt", &[]);
-    assert_recorded(&out, &case, "sed-exec");
-    assert_eq!(
-        fs::read(case.root().join("config.txt")).unwrap(),
-        SED_FIXTURE_AFTER
-    );
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorder/sed-exec");
-    fs::create_dir_all(&dir).unwrap();
-    fs::copy(case.proof("sed-exec"), dir.join("proof.json")).unwrap();
 }
 
 #[test]
@@ -1633,18 +1419,6 @@ fn sed_fixture_ids_match_the_generator_bytes() {
             assert_file_entry(proof, "inputs", "config.txt", SED_FIXTURE_BEFORE);
         }
     }
-}
-
-#[test]
-fn sed_exec_normalizer_rejects_corrupted_recordings() {
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/normalize_recorder_fixtures_test.py");
-    let output = Command::new("python3").arg(script).output().unwrap();
-    assert!(
-        output.status.success(),
-        "fixture normalizer controls failed:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 fn direct_promotion_case(name: &str, script: &str, after: &[u8]) {
@@ -1731,7 +1505,7 @@ fn direct_second_rdwr_open_promotes_the_prior() {
 }
 
 #[test]
-fn direct_foreign_append_after_open_keeps_the_read_preimage() {
+fn foreign_append_after_open_is_not_recorded() {
     for (key, aged) in [("direct-after-aged", true), ("direct-after-racy", false)] {
         let case = Case::new(key);
         let path = case.file("f", b"start\n");
@@ -1750,13 +1524,7 @@ fn direct_foreign_append_after_open_keeps_the_read_preimage() {
             .unwrap();
         drop(release);
         let out = child.wait_with_output().unwrap();
-        assert_recorded(&out, &case, key);
-        assert_atomic_recording(
-            &proof(&case, key),
-            "f",
-            b"start\n",
-            b"start\nforeign\ncommand\n",
-        );
+        assert_not_recorded(&out, &case, key, &changed_before_write(&case, "f"));
     }
 }
 
@@ -1777,15 +1545,16 @@ fn direct_stat_only_then_write_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_proc_route_write_keeps_legacy_recording() {
-    direct_legacy_case(
+fn direct_proc_route_write_records_original_and_output() {
+    direct_promotion_case(
         "direct-proc-write",
         r#"exec python3 -c 'open("f").read(); open("/proc/self/cwd/f", "w").write("new\n")'"#,
+        b"new\n",
     );
 }
 
 #[test]
-fn direct_alias_read_keeps_legacy_recording() {
+fn direct_alias_read_records_link_original_and_output() {
     let case = Case::new("direct-alias-read");
     case.file("f", b"start\n");
     symlink("f", case.root().join("alias")).unwrap();
@@ -1796,11 +1565,13 @@ fn direct_alias_read_keeps_legacy_recording() {
         &[],
     );
     assert_recorded(&out, &case, "direct-alias-read");
-    assert_no_input(&proof(&case, "direct-alias-read"), "f");
+    let stored = proof(&case, "direct-alias-read");
+    assert_atomic_recording(&stored, "f", b"start\n", b"new\n");
+    assert_entry_id(&stored, "inputs", "alias", "l:f");
 }
 
 #[test]
-fn direct_hard_link_keeps_legacy_recording() {
+fn direct_hard_link_records_original_and_output() {
     let case = Case::new("direct-hard-link");
     let path = case.file("f", b"start\n");
     fs::hard_link(path, case.root().join("other")).unwrap();
@@ -1811,7 +1582,7 @@ fn direct_hard_link_keeps_legacy_recording() {
         &[],
     );
     assert_recorded(&out, &case, "direct-hard-link");
-    assert_no_input(&proof(&case, "direct-hard-link"), "f");
+    assert_atomic_recording(&proof(&case, "direct-hard-link"), "f", b"start\n", b"new\n");
 }
 
 #[test]
@@ -1823,23 +1594,25 @@ fn direct_write_before_read_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_rdwr_only_keeps_legacy_recording() {
-    direct_legacy_case(
+fn direct_rdwr_records_original_and_output() {
+    direct_promotion_case(
         "direct-rdwr-only",
         r#"exec python3 -c 'import os; fd = os.open("f", os.O_RDWR); os.read(fd, 100); os.write(fd, b"x"); os.close(fd)'"#,
+        b"start\nx",
     );
 }
 
 #[test]
-fn direct_thread_before_read_keeps_legacy_recording() {
-    direct_legacy_case(
+fn direct_thread_before_read_records_original_and_output() {
+    direct_promotion_case(
         "direct-thread-first",
         r#"exec python3 -c 'import threading; t = threading.Thread(target=lambda: None); t.start(); t.join(); open("f").read(); open("f", "w").write("new\n")'"#,
+        b"new\n",
     );
 }
 
 #[test]
-fn direct_oversized_prior_keeps_legacy_recording() {
+fn direct_oversized_prior_is_recorded() {
     let case = Case::new("direct-oversized");
     case.file("f", &vec![b'x'; 9 * 1024 * 1024]);
     let out = run(
@@ -1849,7 +1622,12 @@ fn direct_oversized_prior_keeps_legacy_recording() {
         &[],
     );
     assert_recorded(&out, &case, "direct-oversized");
-    assert_no_input(&proof(&case, "direct-oversized"), "f");
+    assert_atomic_recording(
+        &proof(&case, "direct-oversized"),
+        "f",
+        &vec![b'x'; 9 * 1024 * 1024],
+        b"new\n",
+    );
     assert!(
         stderr(&out).contains("stoop: recorded "),
         "{}",
@@ -1878,7 +1656,7 @@ fn direct_append_then_unlink_keeps_legacy_recording() {
 }
 
 #[test]
-fn direct_empty_append_keeps_legacy_recording() {
+fn empty_append_records_input_without_output() {
     let case = Case::new("direct-empty-append");
     case.file("f", b"start\n");
     let out = run(
@@ -1889,13 +1667,13 @@ fn direct_empty_append_keeps_legacy_recording() {
     );
     assert_recorded(&out, &case, "direct-empty-append");
     let stored = proof(&case, "direct-empty-append");
-    assert_no_input(&stored, "f");
-    assert_file_entry(&stored, "priors", "f", b"start\n");
-    assert_file_entry(&stored, "outputs", "f", b"start\n");
+    assert_file_entry(&stored, "inputs", "f", b"start\n");
+    assert_no_entry(&stored, "priors", "f");
+    assert_no_entry(&stored, "outputs", "f");
 }
 
 #[test]
-fn direct_foreign_edit_before_write_keeps_foreign_prior() {
+fn foreign_edit_before_write_is_not_recorded() {
     let case = Case::new("direct-before-foreign");
     let path = case.file("f", b"start\n");
     age();
@@ -1906,73 +1684,10 @@ fn direct_foreign_edit_before_write_keeps_foreign_prior() {
     fs::write(path, b"foreign\n").unwrap();
     drop(release);
     let out = child.wait_with_output().unwrap();
-    assert_recorded(&out, &case, "direct-before-foreign");
-    let stored = proof(&case, "direct-before-foreign");
-    assert_no_input(&stored, "f");
-    assert_file_entry(&stored, "priors", "f", b"foreign\n");
-    assert_file_entry(&stored, "outputs", "f", b"new\n");
-}
-
-#[test]
-fn direct_promotion_copies_the_git_oid_and_its_basis() {
-    for (key, aged) in [("direct-oid-aged", true), ("direct-oid-racy", false)] {
-        let case = Case::new(key);
-        case.file("f", b"start\n");
-        let home = case.dir.join("home");
-        let xdg = case.dir.join("xdg");
-        fs::create_dir_all(&home).unwrap();
-        fs::create_dir_all(&xdg).unwrap();
-        let git = |args: &[&str]| {
-            let mut command = Command::new("git");
-            clean(&mut command);
-            let output = command
-                .current_dir(case.root())
-                .env("HOME", &home)
-                .env("XDG_CONFIG_HOME", &xdg)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{}", stderr(&output));
-            String::from_utf8(output.stdout).unwrap().trim().to_owned()
-        };
-        git(&["init", "-q", "--object-format=sha1"]);
-        git(&["config", "core.autocrlf", "false"]);
-        git(&["add", "--", "f"]);
-        git(&[
-            "-c",
-            "user.name=Stoop Test",
-            "-c",
-            "user.email=stoop@example.org",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "fixture",
-        ]);
-        let oid = format!("sha1:{}", git(&["hash-object", "--no-filters", "f"]));
-        if aged {
-            age();
-        }
-        let out = run(
-            &case,
-            key,
-            r#"exec python3 -c 'open("f").read(); open("f", "a").write("x\n")'"#,
-            &[("HOME", &home), ("XDG_CONFIG_HOME", &xdg)],
-        );
-        assert_recorded(&out, &case, key);
-        let stored = proof(&case, key);
-        assert_atomic_recording(&stored, "f", b"start\n", b"start\nx\n");
-        let entry = |field: &str| {
-            stored[field]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|entry| entry["path"] == "f")
-                .unwrap()
-        };
-        assert_eq!(entry("inputs"), entry("priors"));
-        assert_eq!(entry("inputs")["oid"].as_str(), Some(oid.as_str()));
-        assert!(entry("inputs")["oid_basis"].is_object());
-    }
+    assert_not_recorded(
+        &out,
+        &case,
+        "direct-before-foreign",
+        &changed_before_write(&case, "f"),
+    );
 }

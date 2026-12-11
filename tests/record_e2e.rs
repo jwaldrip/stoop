@@ -1,8 +1,9 @@
 //! What the recorder writes down: priors, removals and reasons, read from the stored
-//! proof JSON of a real run. Linux only, because tracing is.
+//! proof JSON of a real Linux run.
 #![cfg(target_os = "linux")]
 
 mod support;
+use support::ClearStoopEnv;
 
 use serde_json::Value;
 use std::fs;
@@ -19,7 +20,6 @@ fn clear_git_env(command: &mut Command) {
 
 struct Ws {
     root: PathBuf,
-    tracer: bool,
 }
 
 impl Ws {
@@ -32,10 +32,7 @@ impl Ws {
         )));
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("in.txt"), "one").unwrap();
-        Ws {
-            root,
-            tracer: support::tracer_pinned(),
-        }
+        Ws { root }
     }
 
     fn write(&self, rel: &str, body: &str) {
@@ -159,7 +156,6 @@ impl Ws {
             cmd.env("STOOP_DEBUG", "1");
         }
         cmd.arg("run");
-        support::add_tracer(&mut cmd, self.tracer);
         let out = cmd
             .args([
                 "--root",
@@ -201,34 +197,6 @@ impl Ws {
         (
             out.status.code().unwrap_or(-1),
             String::from_utf8_lossy(&out.stderr).into_owned(),
-        )
-    }
-
-    fn explain(&self, script: &str) -> (i32, String) {
-        let mut command = support::stoop();
-        clear_git_env(&mut command);
-        command.arg("explain");
-        support::add_tracer(&mut command, self.tracer);
-        let output = command
-            .arg("--root")
-            .arg(&self.root)
-            .args(["--key", "t", "--", "sh", "-c", script])
-            .current_dir(&self.root)
-            .env("STOOP_STORE", self.store())
-            .env("HOME", self.store().join("home"))
-            .env("XDG_CONFIG_HOME", self.store().join("xdg"))
-            .env_remove("STOOP_FULL")
-            .env_remove("STOOP_OFF")
-            .env_remove("GITHUB_ACTIONS")
-            .env_remove("RUNNER_TEMP")
-            .env_remove("STOOP_SYNC")
-            .env_remove("STOOP_SYNC_WRITE")
-            .env_remove("STOOP_ENV_SALT")
-            .output()
-            .unwrap();
-        (
-            output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
         )
     }
 
@@ -432,12 +400,7 @@ fn git_root_records_blob_ids_for_file_inputs_and_symlink_targets() {
         }
         let prior = entry(&p, "priors", "prior.txt");
         assert_eq!(prior["id"], format!("f:{}", hash(b"before\n")));
-        if gitdir_file {
-            assert_unknown_oid_basis(prior);
-        } else {
-            let oid = w.git(&["rev-parse", "HEAD:prior.txt"]);
-            assert_blob_oid(&p, "priors", "prior.txt", &oid);
-        }
+        assert_unknown_oid_basis(prior);
 
         for (path, target) in [
             ("alias.txt", "l:target.txt"),
@@ -476,7 +439,7 @@ fn git_root_records_blob_ids_for_file_inputs_and_symlink_targets() {
 }
 
 #[test]
-fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
+fn bulk_overwrites_keep_prior_hashes_without_blob_ids() {
     use std::os::unix::fs::PermissionsExt;
 
     let w = Ws::new("oid-prior-batch");
@@ -485,7 +448,6 @@ fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
         w.write(&format!("prior/{i:03}.txt"), "before\n");
     }
     w.commit_all();
-    let oid = w.git(&["hash-object", "--no-filters", "prior/000.txt"]);
 
     let path = std::env::var_os("PATH").expect("PATH for Git");
     let real_git = std::env::split_paths(&path)
@@ -517,7 +479,7 @@ fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
     let out = support::stoop()
-        .env_clear()
+        .clear_stoop_env()
         .env("PATH", path)
         .env("HOME", store.join("home"))
         .env("XDG_CONFIG_HOME", store.join("xdg"))
@@ -546,7 +508,7 @@ fn prior_blob_attributes_are_queried_once_for_128_overwrites() {
         let path = format!("prior/{i:03}.txt");
         let item = entry(&p, "priors", &path);
         assert_eq!(item["id"], format!("f:{}", hash(b"before\n")));
-        assert_blob_oid(&p, "priors", &path, &oid);
+        assert_unknown_oid_basis(item);
     }
     let invocations = fs::read_to_string(log).unwrap();
     let total = invocations
@@ -601,11 +563,10 @@ fn inherited_git_environment_declines_unless_it_is_harmless() {
         w.write("prior.txt", "before\n");
         w.commit_all();
         let input_oid = w.git(&["hash-object", "--no-filters", "in.txt"]);
-        let prior_oid = w.git(&["hash-object", "--no-filters", "prior.txt"]);
         let store = w.store();
         let mut command = support::stoop();
         command
-            .env_clear()
+            .clear_stoop_env()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", store.join("home"))
             .env("XDG_CONFIG_HOME", store.join("xdg"))
@@ -632,7 +593,7 @@ fn inherited_git_environment_declines_unless_it_is_harmless() {
         let p = w.proof();
         if expect_oid {
             assert_blob_oid(&p, "inputs", "in.txt", &input_oid);
-            assert_blob_oid(&p, "priors", "prior.txt", &prior_oid);
+            assert_unknown_oid_basis(entry(&p, "priors", "prior.txt"));
         } else {
             assert_unknown_oid_basis(entry(&p, "inputs", "in.txt"));
             assert_unknown_oid_basis(entry(&p, "priors", "prior.txt"));
@@ -707,9 +668,7 @@ fn git_root_records_original_content_prior_but_never_output_blob_ids() {
         let item = entry(&p, "priors", path);
         let id = format!("{kind}:{}", hash(old.as_bytes()));
         assert_eq!(item["id"].as_str(), Some(id.as_str()), "{item}");
-        let tree_path = format!("HEAD:{path}");
-        let old_oid = w.git(&["rev-parse", &tree_path]);
-        assert_blob_oid(&p, "priors", path, &old_oid);
+        assert_unknown_oid_basis(item);
     }
     assert_ne!(
         w.git(&["hash-object", "--no-filters", "config.txt"]),
@@ -965,7 +924,7 @@ fn git_conversion_attributes_omit_input_and_prior_oids_without_running_filters()
     }
     let plain_oid = w.git(&["hash-object", "--no-filters", "input-plain"]);
     assert_blob_oid(&p, "inputs", "input-plain", &plain_oid);
-    assert_blob_oid(&p, "priors", "prior-plain", &plain_oid);
+    assert_unknown_oid_basis(entry(&p, "priors", "prior-plain"));
     assert_eq!(
         entry(&p, "inputs", "input-plain")["oid_basis"]["text"],
         "unspecified"
@@ -1141,29 +1100,6 @@ fn changing_attribute_sources_drops_previously_captured_oids() {
         w.clean();
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[test]
-fn tracer_conservatively_invalidates_oid_for_directory_and_link_attempts() {
-    let _tracer = support::pin_tracer();
-    for (name, mutation) in [
-        (
-            "remove-nonempty-directory",
-            "rmdir nested 2>/dev/null || true",
-        ),
-        ("create-symlink", "ln -s nested new-alias"),
-        ("remove-symlink", "rm alias"),
-    ] {
-        let w = Ws::new(&format!("oid-tracer-attributes-{name}"));
-        w.init_git();
-        w.write("nested/.gitattributes", "# initial\n");
-        w.write("nested/tracked.txt", "tracked\n");
-        std::os::unix::fs::symlink("nested", w.root.join("alias")).unwrap();
-        w.track(&["in.txt", "nested/tracked.txt"]);
-        let p = recorded(&w, &format!("cat in.txt >/dev/null; {mutation}"));
-        assert_unknown_oid_basis(entry(&p, "inputs", "in.txt"));
-        w.clean();
-    }
 }
 
 #[test]
@@ -1579,21 +1515,22 @@ fn writes_through_links_made_before_the_run_follow_the_target() {
     }
 }
 
-/// A recorded prior keeps its blob id when the same run also writes outside the repository.
+/// A prior keeps its content hash without a blob id beside outside writes.
 #[test]
-fn priors_keep_their_blob_ids_beside_outside_writes() {
+fn priors_keep_content_hashes_beside_outside_writes() {
     let w = Ws::new("oid-prior-outside");
     w.write("config.txt", "old\n");
     w.init_git();
     w.commit_all();
-    let oid = w.git(&["rev-parse", "HEAD:config.txt"]);
     let outside = std::env::temp_dir().join(format!("stoop-oid-prior-{}", std::process::id()));
     let script = format!(
         "printf 'new\\n' > config.txt && printf x > '{}'",
         outside.display()
     );
     let p = recorded(&w, &script);
-    assert_blob_oid(&p, "priors", "config.txt", &oid);
+    let prior = entry(&p, "priors", "config.txt");
+    assert_eq!(prior["id"], format!("f:{}", hash(b"old\n")));
+    assert_unknown_oid_basis(prior);
     let _ = fs::remove_file(&outside);
     w.clean();
 }
@@ -2406,7 +2343,7 @@ fn proof_stores_effective_ignore_patterns() {
 }
 
 #[test]
-fn anonymous_tmpfile_without_link_records_without_writing_directory() {
+fn anonymous_tmpfile_is_refused_without_writes() {
     let w = Ws::new("tmpfile-unlinked");
     w.syscall_probe();
     fs::create_dir(w.root.join("tmpdir")).unwrap();
@@ -2426,7 +2363,7 @@ fn anonymous_tmpfile_without_link_records_without_writing_directory() {
 }
 
 #[test]
-fn anonymous_tmpfile_linked_by_descriptor_records_the_new_name() {
+fn anonymous_tmpfile_link_target_is_not_created_when_unsupported() {
     let w = Ws::new("tmpfile-empty-linked");
     w.syscall_probe();
     fs::create_dir(w.root.join("tmpdir")).unwrap();
@@ -2453,21 +2390,7 @@ fn anonymous_tmpfile_linked_by_descriptor_records_the_new_name() {
 }
 
 #[test]
-fn anonymous_tmpfile_linked_through_proc_fd_refuses_recording() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("tmpfile-linked");
-    w.syscall_probe();
-    let (code, err) = w.sh("./syscall-probe tmp . output");
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        err.contains("not recorded") && err.contains("descriptor alias"),
-        "{err}"
-    );
-    assert!(!w.store().join("proofs/t.json").exists());
-}
-
-#[test]
-fn rename_exchange_captures_both_original_files() {
+fn rename_exchange_records_or_refuses_by_overlay_tier() {
     let w = Ws::new("rename-exchange");
     w.syscall_probe();
     w.write("a", "aaa");
@@ -2529,22 +2452,7 @@ fn fchmodat2_and_fchmod_record_mode_changes_and_original_bytes() {
 }
 
 #[test]
-fn accesses_through_deleted_directory_fd_refuse_recording() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("deleted-fd");
-    w.syscall_probe();
-    fs::create_dir(w.root.join("d")).unwrap();
-    let (code, err) = w.sh("./syscall-probe deleted-dirfd d");
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        err.contains("not recorded") && err.contains("deleted directory"),
-        "{err}"
-    );
-    assert!(!w.store().join("proofs/t.json").exists());
-}
-
-#[test]
-fn exchanging_a_file_with_a_directory_is_unplannable() {
+fn exchange_file_directory_is_recorded_or_refused_by_overlay_tier() {
     let w = Ws::new("exchange-directory");
     w.syscall_probe();
     w.write("a", "file");
@@ -2567,80 +2475,6 @@ fn exchanging_a_file_with_a_directory_is_unplannable() {
     assert!(stderr.contains("stoop: recorded"), "{stderr}");
     let p = w.proof();
     assert!(has_reason(&p, "renamed the directory"), "{:?}", reasons(&p));
-}
-
-/// Explicitly regenerate the committed real-recorder planner fixtures on Linux.
-#[test]
-#[ignore]
-fn regenerate_planner_recorder_fixtures() {
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::env::var("STOOP_REGENERATE_RECORDER_FIXTURES").as_deref(),
-        Ok("1")
-    );
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorder");
-    fs::create_dir_all(&out).unwrap();
-    for case in [
-        "sed", "mkdir", "rename", "eol", "chmod", "parent", "failed", "symlink", "proc", "app",
-    ] {
-        let w = Ws::new(&format!("fixture-{case}"));
-        let script = match case {
-            "sed" => {
-                w.write("config.txt", "foo\n");
-                "sed -i s/foo/bar/ config.txt"
-            }
-            "mkdir" => {
-                w.write("src/keep", "keep");
-                "mkdir -p src"
-            }
-            "rename" => {
-                w.write("d/file", "keep");
-                "mv d moved"
-            }
-            "eol" => "cat in.txt >/dev/null",
-            "chmod" => {
-                w.write("s.sh", "echo hi\n");
-                fs::set_permissions(w.root.join("s.sh"), fs::Permissions::from_mode(0o755))
-                    .unwrap();
-                "chmod -x s.sh"
-            }
-            "parent" => {
-                w.write("build/.keep", "keep");
-                "echo data > build/out"
-            }
-            "failed" => "echo x > missing/file || true",
-            "symlink" => {
-                w.write("sub/inner/keep", "keep");
-                std::os::unix::fs::symlink("sub/inner", w.root.join("link")).unwrap();
-                "echo x > link/../out"
-            }
-            "proc" => {
-                w.write("config.txt", "old content");
-                "cat /proc/self/cwd/config.txt >/dev/null; echo new > config.txt"
-            }
-            "app" => {
-                w.write("app/build.sh", "#!/bin/sh\ncat input.txt >/dev/null\n");
-                w.write("app/input.txt", "app input");
-                fs::set_permissions(
-                    w.root.join("app/build.sh"),
-                    fs::Permissions::from_mode(0o755),
-                )
-                .unwrap();
-                "./build.sh"
-            }
-            _ => unreachable!(),
-        };
-        if case == "app" {
-            let (status, err) = w.sh_in(script, &w.root.join("app"));
-            assert_eq!(status, 0, "{err}");
-            assert!(err.contains("stoop: recorded"), "{err}");
-        } else {
-            let _ = recorded(&w, script);
-        }
-        let fixture = out.join(case);
-        fs::create_dir_all(&fixture).unwrap();
-        fs::copy(w.store().join("proofs/t.json"), fixture.join("proof.json")).unwrap();
-    }
 }
 
 #[test]
@@ -2787,18 +2621,6 @@ fn read_only_proc_self_cwd_is_an_input() {
         pairs(&p, "inputs").contains(&("in.txt".into(), format!("f:{}", hash(b"one")))),
         "{:?}",
         pairs(&p, "inputs")
-    );
-}
-
-#[test]
-fn unresolved_numeric_process_alias_refuses_recording() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("missing-proc-alias");
-    let (status, err) = w.sh("cat /proc/99999999/cwd/in.txt >/dev/null 2>&1 || true");
-    assert_eq!(status, 0, "{err}");
-    assert!(
-        err.contains("not recorded") && err.contains("process path alias"),
-        "{err}"
     );
 }
 
@@ -3009,41 +2831,6 @@ fn every_read_through_a_retargeted_directory_keeps_its_call_time_target() {
     assert!(missing.is_empty(), "{}", missing.join("\n"));
 }
 
-fn assert_unkeyable_proc_fd_is_not_recorded(method: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let w = Ws::new(&format!("procfd-{method}"));
-    w.write("interp", "#!/bin/sh\nexit 0\n");
-    w.write("prog.sh", "#!./interp\n");
-    for f in ["interp", "prog.sh"] {
-        fs::set_permissions(w.root.join(f), fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let setup = if method == "memfd" {
-        "f=os.memfd_create(\"x\", 0); os.write(f, open(\"prog.sh\", \"rb\").read())"
-    } else {
-        "f=os.open(\"prog.sh\", os.O_RDONLY); os.unlink(\"prog.sh\")"
-    };
-    let (status, err) = w.sh(&format!(
-        "python3 -c 'import os; {setup}; os.execv(\"/proc/self/fd/%d\" % f, [\"x\"])'"
-    ));
-    assert_eq!(status, 0, "{method}: {err}");
-    assert!(
-        err.contains("not recorded") && err.contains("unkeyable file descriptor"),
-        "{method}: {err}"
-    );
-}
-
-#[test]
-fn execve_memfd_script_through_proc_fd_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    assert_unkeyable_proc_fd_is_not_recorded("memfd");
-}
-
-#[test]
-fn execve_deleted_script_through_proc_fd_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    assert_unkeyable_proc_fd_is_not_recorded("deleted");
-}
-
 #[test]
 fn removing_alias_target_invalidates_other_spelling() {
     let w = Ws::new("topology-remove");
@@ -3078,7 +2865,7 @@ fn replacing_alias_by_rename_invalidates_other_spelling() {
 }
 
 #[test]
-fn exchanging_aliases_by_rename_invalidates_other_spelling() {
+fn exchange_aliases_is_recorded_or_refused_by_overlay_tier() {
     let w = Ws::new("topology-exchange");
     w.syscall_probe();
     w.write("s1/keep", "one");
@@ -3169,48 +2956,6 @@ fn app_working_directory_records_script_key_without_dot_components() {
 }
 
 #[test]
-fn namespace_change_attempt_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("namespace-attempt");
-    w.syscall_probe();
-    let (status, err) = w.sh("./syscall-probe unshare ignored");
-    assert_eq!(status, 0, "{err}");
-    assert!(
-        err.contains("not recorded") && err.contains("namespaces"),
-        "{err}"
-    );
-    assert!(!w.store().join("proofs/t.json").exists());
-}
-
-#[test]
-fn mount_api_and_namespace_clone_attempts_are_not_recorded() {
-    let _tracer = support::pin_tracer();
-    for op in [
-        "mount",
-        "umount2",
-        "chroot",
-        "pivot_root",
-        "setns",
-        "open_tree",
-        "move_mount",
-        "fsopen",
-        "fsconfig",
-        "fsmount",
-        "fspick",
-        "mount_setattr",
-        "clone",
-        "clone3",
-    ] {
-        let w = Ws::new(&format!("namespace-{op}"));
-        w.syscall_probe();
-        let (status, err) = w.sh(&format!("./syscall-probe namespace-call {op}"));
-        assert_eq!(status, 0, "{op}: {err}");
-        assert!(err.contains("not recorded"), "{op}: {err}");
-        assert!(!w.store().join("proofs/t.json").exists(), "{op}: {err}");
-    }
-}
-
-#[test]
 fn pinned_concurrent_retarget_has_no_stale_output_after_changer_sleeps_or_exits() {
     use std::os::unix::fs::symlink;
     for variant in ["sleep", "exit"] {
@@ -3287,19 +3032,6 @@ fn concurrent_alias_retargets_do_not_leave_stale_cached_parents() {
             pairs(&p, "outputs")
         );
     }
-}
-
-#[test]
-fn executing_an_unkeyable_memfd_refuses_recording() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("fexecve-memfd");
-    let script = "python3 -c 'import os; f=os.memfd_create(\"stoop\", 0); os.write(f, open(\"/bin/sh\", \"rb\").read()); os.execve(f, [\"sh\", \"-c\", \"exit 0\"], os.environ)'";
-    let (status, err) = w.sh(script);
-    assert_eq!(status, 0, "{err}");
-    assert!(
-        err.contains("not recorded") && err.contains("unkeyable file descriptor"),
-        "{err}"
-    );
 }
 
 #[test]
@@ -3435,19 +3167,6 @@ fn second_absence_probe_keeps_the_physical_missing_path() {
     }
 }
 
-#[test]
-fn open_by_handle_attempt_is_not_recorded() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("open-by-handle");
-    w.syscall_probe();
-    let (status, err) = w.sh("./syscall-probe open-by-handle ignored");
-    assert_eq!(status, 0, "{err}");
-    assert!(
-        err.contains("not recorded") && err.contains("file by handle"),
-        "{err}"
-    );
-}
-
 /// Compares the capture workloads on the same runner with fresh proof stores.
 #[test]
 fn read_identity_timing_fixture() {
@@ -3555,393 +3274,4 @@ fn read_identity_timing_fixture() {
         }
     }
     fs::remove_dir_all(&w.root).unwrap();
-}
-
-const MISSING_SOCKET_CONNECT: &str = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") in (0, errno.ENOENT, errno.ECONNREFUSED); s.close()'"#;
-const LOCAL_CONNECT_REFUSAL: &str = "it connected to a local service (service.sock), whose behavior a file trace cannot see; pass --allow-network to record it anyway";
-
-#[test]
-fn connect_missing_path_is_recorded_and_misses_when_it_appears() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-missing");
-    let proof = recorded(&w, MISSING_SOCKET_CONNECT);
-    assert!(
-        pairs(&proof, "inputs").contains(&("service.sock".to_owned(), "a".to_owned())),
-        "missing socket path must be recorded as absent"
-    );
-    assert!(pairs(&proof, "inputs").contains(&(
-        w.root.join("service.sock").to_str().unwrap().to_owned(),
-        "socket:absent".to_owned()
-    )));
-    assert!(pairs(&proof, "inputs").contains(&(
-        fs::canonicalize(&w.root)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned(),
-        "socket:root".to_owned()
-    )));
-    let (_, skipped) = w.sh(MISSING_SOCKET_CONNECT);
-    assert!(skipped.contains("stoop: skip"), "{skipped}");
-    let listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
-    let (_, missed) = w.sh(MISSING_SOCKET_CONNECT);
-    assert!(
-        !missed.contains("stoop: skip") && missed.contains("service.sock"),
-        "appearing socket path must name the miss: {missed}"
-    );
-    drop(listener);
-    w.clean();
-}
-
-#[test]
-fn socket_proof_carries_option_identity_and_a_pre_option_copy_is_cold() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("socket-options");
-    let proof = recorded(&w, MISSING_SOCKET_CONNECT);
-    assert_eq!(proof["allow_network"], false);
-    let inputs = pairs(&proof, "inputs");
-    assert!(
-        inputs.iter().any(|(_, id)| id == "socket:absent"),
-        "socket proof omitted the absence fact"
-    );
-    assert!(
-        inputs.iter().any(|(_, id)| id == "socket:root"),
-        "socket proof omitted the checkout root"
-    );
-
-    let path = w.store().join("proofs/t.json");
-    let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    file["proofs"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("allow_network");
-    fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
-    let (status, missed) = w.sh(MISSING_SOCKET_CONNECT);
-    assert_eq!(status, 0, "{missed}");
-    assert!(
-        !missed.contains("stoop: skip") && missed.contains("options changed"),
-        "pre-option socket proof was not cold: {missed}"
-    );
-    let (status, skipped) = w.sh(MISSING_SOCKET_CONNECT);
-    assert_eq!(status, 0, "{skipped}");
-    assert!(
-        skipped.contains("stoop: skip"),
-        "current socket proof did not skip: {skipped}"
-    );
-    w.clean();
-}
-
-#[test]
-fn socket_proof_from_another_checkout_cannot_skip() {
-    let _tracer = support::pin_tracer();
-    let producer = Ws::new("socket-producer");
-    let consumer = Ws::new("socket-consumer");
-    for ws in [&producer, &consumer] {
-        ws.init_git();
-        ws.git(&[
-            "remote",
-            "add",
-            "origin",
-            "https://example.invalid/stoop/test.git",
-        ]);
-        fs::create_dir(ws.root.join(".stoop")).unwrap();
-    }
-    let script = r#"python3 -c 'import errno,socket; s=socket.socket(socket.AF_UNIX); assert s.connect_ex(".stoop/s") == errno.ENOENT'"#;
-    let proof = recorded(&producer, script);
-    assert!(pairs(&proof, "inputs").contains(&(
-        fs::canonicalize(&producer.root)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_owned(),
-        "socket:root".to_owned()
-    )));
-    let listener = std::os::unix::net::UnixListener::bind(consumer.root.join(".stoop/s")).unwrap();
-    let mut command = support::stoop();
-    clear_git_env(&mut command);
-    let output = command
-        .args(["run", "--observer", "ptrace", "--root"])
-        .arg(&consumer.root)
-        .args(["--key", "t", "--", "sh", "-c", script])
-        .current_dir(&consumer.root)
-        .env("STOOP_STORE", producer.store())
-        .env("HOME", producer.store().join("home"))
-        .env("XDG_CONFIG_HOME", producer.store().join("xdg"))
-        .env_remove("STOOP_FULL")
-        .env_remove("STOOP_OFF")
-        .env_remove("GITHUB_ACTIONS")
-        .env_remove("RUNNER_TEMP")
-        .env_remove("STOOP_MATRIX")
-        .env_remove("STOOP_SYNC")
-        .env_remove("STOOP_SYNC_WRITE")
-        .env_remove("STOOP_ENV_SALT")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(!stderr.contains("stoop: skip"), "{stderr}");
-    assert!(
-        stderr.contains("socket proof belongs to another checkout"),
-        "{stderr}"
-    );
-    assert!(stderr.contains(".stoop/s"), "{stderr}");
-    drop(listener);
-    producer.clean();
-    fs::remove_dir_all(&consumer.root).unwrap();
-}
-
-fn socket_script(path: &std::path::Path) -> String {
-    let name = path.to_str().unwrap();
-    format!(
-        r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex({name:?}) in (0, errno.ENOENT); s.close()'"#
-    )
-}
-
-fn assert_socket_absence_is_checked(w: &Ws, path: &std::path::Path) {
-    let script = socket_script(path);
-    let proof = recorded(w, &script);
-    assert!(
-        pairs(&proof, "inputs").contains(&(
-            path.to_str().unwrap().to_owned(),
-            "socket:absent".to_owned()
-        )),
-        "the socket absence must be bound to the proof: {proof}"
-    );
-    let (_, skipped) = w.sh(&script);
-    assert!(skipped.contains("stoop: skip"), "{skipped}");
-    let (code, explanation) = w.explain(&script);
-    assert_eq!(code, 0, "{explanation}");
-    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
-    let (code, explanation) = w.explain(&script);
-    assert_eq!(code, 1, "{explanation}");
-    assert!(
-        explanation.contains(path.to_str().unwrap()),
-        "{explanation}"
-    );
-    let (_, missed) = w.sh(&script);
-    assert!(
-        !missed.contains("stoop: skip") && missed.contains(path.to_str().unwrap()),
-        "the listener must invalidate the proof and name its path: {missed}"
-    );
-    drop(listener);
-}
-
-#[test]
-fn connect_missing_default_ignored_path_is_checked() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-ignored");
-    fs::create_dir(w.root.join(".stoop")).unwrap();
-    assert_socket_absence_is_checked(&w, &w.root.join(".stoop/service.sock"));
-    w.clean();
-}
-
-#[test]
-fn connect_missing_user_ignored_path_is_checked() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-user-ignored");
-    w.write(".stoopignore", "ignored\n");
-    fs::create_dir(w.root.join("ignored")).unwrap();
-    assert_socket_absence_is_checked(&w, &w.root.join("ignored/service.sock"));
-    w.clean();
-}
-
-#[test]
-fn connect_missing_outside_path_is_checked() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-outside");
-    let outside = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!("socket-{}-outside", std::process::id()));
-    fs::create_dir_all(&outside).unwrap();
-    assert_socket_absence_is_checked(&w, &outside.join("s"));
-    fs::remove_dir_all(outside).unwrap();
-    w.clean();
-}
-
-#[test]
-fn connect_dangling_link_to_outside_socket_is_refused() {
-    let _tracer = support::pin_tracer();
-    use std::os::unix::fs::symlink;
-    let w = Ws::new("connect-link");
-    let outside = w.root.with_extension("socket-target");
-    fs::create_dir_all(&outside).unwrap();
-    let target = outside.join("service.sock");
-    let link = w.root.join("service.sock");
-    symlink(&target, &link).unwrap();
-    let script = socket_script(&link);
-    let (code, stderr) = w.sh(&script);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("not recorded") && stderr.contains("local service"),
-        "{stderr}"
-    );
-    fs::remove_dir_all(outside).unwrap();
-    fs::remove_dir_all(&w.root).unwrap();
-    let _ = fs::remove_dir_all(w.store());
-}
-
-#[test]
-fn socket_absence_refuses_a_rebound_checkout_root() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-root-rebound");
-    let moved = w.root.with_extension("moved");
-    let replacement = w.root.with_extension("replacement");
-    fs::create_dir_all(&replacement).unwrap();
-    let script = format!(
-        "python3 -c 'import errno,os,socket,sys; os.rename(sys.argv[1],sys.argv[2]); os.symlink(sys.argv[3],sys.argv[1]); s=socket.socket(socket.AF_UNIX); assert s.connect_ex(\"service.sock\") == errno.ENOENT' '{}' '{}' '{}'",
-        w.root.display(), moved.display(), replacement.display()
-    );
-    let (code, stderr) = w.sh(&script);
-    assert_eq!(code, 0, "{stderr}");
-    assert!(
-        stderr.contains("not recorded") && stderr.contains("local service"),
-        "{stderr}"
-    );
-    fs::remove_file(&w.root).unwrap();
-    fs::rename(&moved, &w.root).unwrap();
-    fs::remove_dir_all(replacement).unwrap();
-    fs::remove_dir_all(&w.root).unwrap();
-    let _ = fs::remove_dir_all(w.store());
-}
-
-#[test]
-fn connect_live_listener_is_refused() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-live");
-    let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
-    let script = r#"python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") == 0; s.close()'"#;
-    let (code, err) = w.sh(script);
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        err.contains(LOCAL_CONNECT_REFUSAL),
-        "live listener must be refused: {err}"
-    );
-    let _ = fs::remove_dir_all(&w.root);
-    let _ = fs::remove_dir_all(w.store());
-}
-
-#[test]
-fn connect_refused_socket_without_listener_is_refused() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-refused");
-    drop(std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap());
-    let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") == errno.ECONNREFUSED; s.close()'"#;
-    let (code, err) = w.sh(script);
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        err.contains(LOCAL_CONNECT_REFUSAL),
-        "refused socket must be refused: {err}"
-    );
-    let _ = fs::remove_dir_all(&w.root);
-    let _ = fs::remove_dir_all(w.store());
-}
-
-#[test]
-fn connect_nonblocking_live_listener_is_refused() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-nonblocking");
-    let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
-    let script = r#"python3 -c 'import errno, socket; s = socket.socket(socket.AF_UNIX); s.setblocking(False); assert s.connect_ex("service.sock") in (0, errno.EINPROGRESS); s.close()'"#;
-    let (code, err) = w.sh(script);
-    assert_eq!(code, 0, "{err}");
-    assert!(err.contains(LOCAL_CONNECT_REFUSAL), "{err}");
-    let _ = fs::remove_dir_all(&w.root);
-    let _ = fs::remove_dir_all(w.store());
-}
-
-#[test]
-fn connect_allow_network_still_records_a_live_connection() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-allow-network");
-    let _listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
-    let output = support::stoop()
-        .args([
-            "run",
-            "--observer",
-            "ptrace",
-            "--allow-network",
-            "--root",
-            ".",
-            "--key",
-            "t",
-            "--",
-            "python3",
-            "-c",
-            r#"import socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("service.sock") == 0; s.close()"#,
-        ])
-        .current_dir(&w.root)
-        .env("STOOP_STORE", w.store())
-        .env("HOME", w.store().join("home"))
-        .env("XDG_CONFIG_HOME", w.store().join("xdg"))
-        .env_remove("STOOP_FULL")
-        .env_remove("STOOP_OFF")
-        .env_remove("GITHUB_ACTIONS")
-        .env_remove("RUNNER_TEMP")
-        .env_remove("STOOP_SYNC")
-        .env_remove("STOOP_SYNC_WRITE")
-        .output()
-        .unwrap();
-    let err = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{err}");
-    assert!(err.contains("stoop: recorded"), "{err}");
-    w.clean();
-}
-
-#[test]
-fn connect_threads_missing_and_live_are_refused() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-threads");
-    let listener = std::os::unix::net::UnixListener::bind(w.root.join("service.sock")).unwrap();
-    let root = w.root.clone();
-    let server = std::thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        for _ in 0..1000 {
-            if root.join("missing-done").exists() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("missing connection did not finish");
-    });
-    let script = r#"python3 -c '
-import errno, socket, threading
-barrier = threading.Barrier(3)
-results = {}
-def connect(name, path):
-    s = socket.socket(socket.AF_UNIX)
-    barrier.wait()
-    results[name] = s.connect_ex(path)
-    s.close()
-threads = [threading.Thread(target=connect, args=("missing", "missing.sock")),
-           threading.Thread(target=connect, args=("live", "service.sock"))]
-for thread in threads: thread.start()
-barrier.wait()
-for thread in threads: thread.join()
-assert results == {"missing": errno.ENOENT, "live": 0}, results
-open("missing-done", "w").close()
-'"#;
-    let (code, err) = w.sh(script);
-    server.join().unwrap();
-    assert_eq!(code, 0, "{err}");
-    assert!(err.contains(LOCAL_CONNECT_REFUSAL), "{err}");
-    let _ = fs::remove_dir_all(&w.root);
-    let _ = fs::remove_dir_all(w.store());
-}
-
-#[test]
-fn connect_missing_abstract_socket_is_still_refused() {
-    let _tracer = support::pin_tracer();
-    let w = Ws::new("connect-abstract");
-    let script = format!(
-        r#"python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); assert s.connect_ex("\x00stoop-no-listener-{}") != 0; s.close()'"#,
-        std::process::id()
-    );
-    let (code, err) = w.sh(&script);
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        err.contains("it connected to a local service (an abstract socket), whose behavior a file trace cannot see; pass --allow-network to record it anyway"),
-        "{err}"
-    );
-    let _ = fs::remove_dir_all(&w.root);
-    let _ = fs::remove_dir_all(w.store());
 }

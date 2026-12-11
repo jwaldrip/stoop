@@ -231,7 +231,7 @@ fn scannable(name: &str) -> bool {
     // in input bytes without treating all other non-UTF-8 names as text.
     #[cfg(unix)]
     if let Some(hex) = name.strip_prefix('\0') {
-        return reserved_shim_name(name)
+        return reserved_retired_runtime_control(name)
             && hex.len() % 2 == 0
             && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
     }
@@ -458,9 +458,10 @@ pub(crate) fn runner_volatile(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// A runtime-control key, including raw Unix names encoded by `env_key`.
-pub(crate) fn reserved_shim_name(name: &str) -> bool {
-    name.starts_with("STOOP_SHIM")
+/// Preserve the retired control prefix's environment classification for existing proofs.
+fn reserved_retired_runtime_control(name: &str) -> bool {
+    const PREFIX: &str = "STOOP_SHIM";
+    name.starts_with(PREFIX)
         || name.strip_prefix('\0').is_some_and(|hex| {
             hex.get(..20)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("53544f4f505f5348494d"))
@@ -470,7 +471,7 @@ pub(crate) fn reserved_shim_name(name: &str) -> bool {
 /// Stoop's own mode selectors are not command inputs unless the command names them.
 pub(crate) fn requires_mention(name: &str) -> bool {
     runner_volatile(name)
-        || reserved_shim_name(name)
+        || reserved_retired_runtime_control(name)
         || name == "STOOP_TEST_TRACE_DROP"
         || matches!(
             name,
@@ -495,7 +496,6 @@ pub(crate) fn requires_mention(name: &str) -> bool {
                 | "STOOP_PASS"
                 | "STOOP_PASS_MODE"
                 | "STOOP_REPORT"
-                | "STOOP_DTRACE_DIAGNOSTIC"
                 | "STOOP_LEARN_VOLATILE"
                 | "STOOP_ENV_SALT"
                 | "STOOP_REDACT_PATHS"
@@ -513,13 +513,10 @@ fn direct_reason(
     name: &str,
     mention: &str,
     forced: &[String],
-    observed: Option<&BTreeMap<String, &'static str>>,
     maintenance: Option<u32>,
 ) -> Option<&'static str> {
     if forced.iter().any(|item| item == name) {
         Some("forced by --env")
-    } else if let Some(reason) = observed.and_then(|names| names.get(name)) {
-        Some(*reason)
     } else if crate::volatile::mentioned(name, mention) {
         Some("named in command")
     } else if maintenance.is_some_and(|count| crate::run::maintenance_override(name, count)) {
@@ -539,7 +536,6 @@ pub(crate) fn record(
     candidates: &[String],
     mention: &str,
     forced: &[String],
-    observed: &BTreeMap<String, &'static str>,
 ) -> EnvRelevance {
     // Environment dumps expose every name, including names absent from input files.
     let words: Vec<_> = mention
@@ -582,16 +578,16 @@ pub(crate) fn record(
         .iter()
         .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
     if dumps_environment {
-        return record_full(root, inputs, candidates, mention, forced, observed);
+        return record_full(root, inputs, candidates, mention, forced);
     }
     let mut scanned = scan(root, inputs, candidates, true, true);
     if scanned.shell_dump {
-        return record_full(root, inputs, candidates, mention, forced, observed);
+        return record_full(root, inputs, candidates, mention, forced);
     }
     let maintenance = crate::run::maintenance_count();
     for name in candidates {
-        if let Some(reason) = direct_reason(name, mention, forced, Some(observed), maintenance) {
-            if forced.contains(name) || observed.contains_key(name) {
+        if let Some(reason) = direct_reason(name, mention, forced, maintenance) {
+            if forced.contains(name) {
                 scanned.reasons.insert(name.clone(), reason.into());
             } else {
                 scanned
@@ -619,7 +615,7 @@ pub(crate) fn record(
         full_environment: false,
         write_targets: Some(Vec::new()),
         runtime_hooks: None,
-        hook_floor: Some(observed.keys().cloned().collect()),
+        hook_floor: Some(BTreeSet::new()),
         hook_enumeration_floor: Some(false),
         hook_floor_legacy: false,
         active_runtime_hooks: None,
@@ -660,29 +656,12 @@ pub(crate) fn record_full(
     candidates: &[String],
     mention: &str,
     forced: &[String],
-    observed: &BTreeMap<String, &'static str>,
-) -> EnvRelevance {
-    record_full_inner(root, inputs, candidates, mention, forced, observed, true)
-}
-
-fn record_full_inner(
-    root: &Path,
-    inputs: &[Input],
-    candidates: &[String],
-    mention: &str,
-    forced: &[String],
-    observed: &BTreeMap<String, &'static str>,
-    conservative: bool,
 ) -> EnvRelevance {
     let scanned = scan(root, inputs, candidates, false, true);
     let mut result = record_all(candidates, mention);
     result.reasons.retain(|name, reason| {
         if forced.contains(name) {
             *reason = "forced by --env".into();
-            return true;
-        }
-        if let Some(found) = observed.get(name) {
-            *reason = (*found).into();
             return true;
         }
         if !requires_mention(name) {
@@ -692,7 +671,7 @@ fn record_full_inner(
             *reason = found.clone();
             return true;
         }
-        crate::volatile::mentioned(name, mention) || (conservative && !scanned.complete_for(name))
+        crate::volatile::mentioned(name, mention) || !scanned.complete_for(name)
     });
     result.ignored = candidates
         .iter()
@@ -700,7 +679,6 @@ fn record_full_inner(
         .cloned()
         .collect();
     result.complete = scanned.complete;
-    result.hook_floor = Some(observed.keys().cloned().collect());
     result
 }
 
@@ -717,26 +695,7 @@ pub(crate) fn current(
     if saved.mention_hash != mention_hash(mention) {
         return None;
     }
-    if saved.hook_enumeration_floor == Some(true) {
-        return Some(
-            candidates
-                .iter()
-                .map(|name| {
-                    let reason = saved
-                        .reasons
-                        .get(name)
-                        .cloned()
-                        .unwrap_or_else(|| "enumerated through a runtime hook".into());
-                    (name.clone(), reason)
-                })
-                .collect(),
-        );
-    }
     if saved.full_environment {
-        let hook_evidence = saved
-            .hook_floor
-            .as_ref()
-            .is_some_and(|names| !names.is_empty());
         let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
         let mut reasons = BTreeMap::new();
         let mut new_names = Vec::new();
@@ -751,16 +710,7 @@ pub(crate) fn current(
             } else if forced.contains(name) || crate::volatile::mentioned(name, mention) {
                 reasons.insert(name.clone(), "named in command or forced by --env".into());
             } else if !ignored.contains(name.as_str()) {
-                if hook_evidence
-                    && ((!saved.complete && !runner_volatile(name)) || !scannable(name))
-                {
-                    reasons.insert(
-                        name.clone(),
-                        "input scan incomplete; counted conservatively".into(),
-                    );
-                } else {
-                    new_names.push(name.clone());
-                }
+                new_names.push(name.clone());
             }
         }
         if !new_names.is_empty() {
@@ -768,8 +718,6 @@ pub(crate) fn current(
             for name in new_names {
                 if let Some(reason) = scanned.reasons.get(&name) {
                     reasons.insert(name, reason.clone());
-                } else if hook_evidence && !scanned.complete_for(&name) {
-                    reasons.insert(name, "input scan incomplete; counted conservatively".into());
                 }
             }
         }
@@ -780,7 +728,7 @@ pub(crate) fn current(
     let mut maybe_new = Vec::new();
     let maintenance = crate::run::maintenance_count();
     for name in candidates {
-        if let Some(reason) = direct_reason(name, mention, forced, None, maintenance) {
+        if let Some(reason) = direct_reason(name, mention, forced, maintenance) {
             let reason = if reason == "counted by default" {
                 saved
                     .reasons
@@ -831,7 +779,7 @@ mod tests {
         mention: &str,
         forced: &[String],
     ) -> EnvRelevance {
-        super::record(root, inputs, candidates, mention, forced, &BTreeMap::new())
+        super::record(root, inputs, candidates, mention, forced)
     }
 
     fn record_full(
@@ -841,46 +789,11 @@ mod tests {
         mention: &str,
         forced: &[String],
     ) -> EnvRelevance {
-        super::record_full(root, inputs, candidates, mention, forced, &BTreeMap::new())
-    }
-    #[test]
-    fn observed_unset_names_are_preserved_in_both_recording_modes() {
-        let observed =
-            BTreeMap::from([("GITHUB_DYNAMIC".to_string(), "read through the fake hook")]);
-        let candidates = names(&["GITHUB_DYNAMIC", "GITHUB_UNUSED"]);
-        for proof in [
-            super::record(Path::new("."), &[], &candidates, "run", &[], &observed),
-            super::record_full(Path::new("."), &[], &candidates, "run", &[], &observed),
-        ] {
-            assert_eq!(
-                proof.reasons["GITHUB_DYNAMIC"],
-                "read through the fake hook"
-            );
-            assert!(!proof.reasons.contains_key("GITHUB_UNUSED"));
-            let now = current(Path::new("."), &[], &proof, &candidates, "run", &[]).unwrap();
-            assert_eq!(now["GITHUB_DYNAMIC"], "read through the fake hook");
-            assert!(!now.contains_key("GITHUB_UNUSED"));
-        }
+        super::record_full(root, inputs, candidates, mention, forced)
     }
 
     #[test]
-    fn forced_names_take_precedence_over_observed_names() {
-        let observed =
-            BTreeMap::from([("GITHUB_DYNAMIC".to_string(), "read through the fake hook")]);
-        let candidates = names(&["GITHUB_DYNAMIC"]);
-        let proof = super::record(
-            Path::new("."),
-            &[],
-            &candidates,
-            "run",
-            &candidates,
-            &observed,
-        );
-        assert_eq!(proof.reasons["GITHUB_DYNAMIC"], "forced by --env");
-    }
-
-    #[test]
-    fn shim_controls_require_an_explicit_mention() {
+    fn retired_runtime_controls_require_an_explicit_mention() {
         for name in [
             "STOOP_SHIMS",
             "STOOP_SHIM_DIAGNOSTIC",
@@ -895,12 +808,12 @@ mod tests {
     }
 
     #[test]
-    fn pass_controls_count_only_when_named_forced_or_observed() {
+    fn pass_controls_count_only_when_named_or_forced() {
         if std::env::var_os("STOOP_PASS_CONTROL_TEST_CHILD").is_none() {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "env_relevance::tests::pass_controls_count_only_when_named_forced_or_observed",
+                    "env_relevance::tests::pass_controls_count_only_when_named_or_forced",
                     "--nocapture",
                 ])
                 .env("STOOP_PASS_CONTROL_TEST_CHILD", "1")
@@ -927,24 +840,19 @@ mod tests {
                 .reasons
                 .contains_key(name));
             assert_eq!(
-                direct_reason(name, name, &[], None, None),
+                direct_reason(name, name, &[], None),
                 Some("named in command")
             );
             assert_eq!(
-                direct_reason(name, "run", &candidates, None, None),
+                direct_reason(name, "run", &candidates, None),
                 Some("forced by --env")
-            );
-            let observed = BTreeMap::from([(name.to_owned(), "read through a hook")]);
-            assert_eq!(
-                direct_reason(name, "run", &[], Some(&observed), None),
-                Some("read through a hook")
             );
         }
     }
 
     #[test]
     #[cfg(unix)]
-    fn encoded_shim_controls_share_the_reserved_prefix_policy() {
+    fn encoded_retired_controls_share_the_reserved_prefix_policy() {
         use std::os::unix::ffi::OsStringExt;
 
         let mut bytes = b"STOOP_SHIM_PRIVATE_".to_vec();
@@ -1031,7 +939,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_scans_count_new_runner_names_in_both_modes() {
+    fn incomplete_scans_count_new_runner_names() {
         let fixture = Fixture::new();
         let unreadable = Input {
             path: "unreadable".into(),
@@ -1040,60 +948,29 @@ mod tests {
             oid_basis: None,
         };
         let candidates = names(&["GITHUB_APPEARED"]);
-        for full in [false, true] {
-            let mut initial = if full {
-                record_full(
-                    &fixture.0,
-                    std::slice::from_ref(&unreadable),
-                    &[],
-                    "run",
-                    &[],
-                )
-            } else {
-                record(
-                    &fixture.0,
-                    std::slice::from_ref(&unreadable),
-                    &[],
-                    "run",
-                    &[],
-                )
-            };
-            if full {
-                initial.hook_enumeration_floor = Some(true);
-            }
-            assert!(!initial.complete);
-            assert!(
-                current(
-                    &fixture.0,
-                    std::slice::from_ref(&unreadable),
-                    &initial,
-                    &candidates,
-                    "run",
-                    &[]
-                )
+        let initial = record(
+            &fixture.0,
+            std::slice::from_ref(&unreadable),
+            &[],
+            "run",
+            &[],
+        );
+        assert!(!initial.complete);
+        assert!(
+            current(&fixture.0, &[unreadable], &initial, &candidates, "run", &[])
                 .unwrap()
-                .contains_key("GITHUB_APPEARED"),
-                "previously incomplete scan, full={full}"
-            );
+                .contains_key("GITHUB_APPEARED")
+        );
 
-            let file = fixture.file("script", b"nothing relevant");
-            let mut initial = if full {
-                record_full(&fixture.0, std::slice::from_ref(&file), &[], "run", &[])
-            } else {
-                record(&fixture.0, std::slice::from_ref(&file), &[], "run", &[])
-            };
-            if full {
-                initial.hook_enumeration_floor = Some(true);
-            }
-            assert!(initial.complete);
-            fs::remove_file(fixture.0.join("script")).unwrap();
-            assert!(
-                current(&fixture.0, &[file], &initial, &candidates, "run", &[])
-                    .unwrap()
-                    .contains_key("GITHUB_APPEARED"),
-                "newly incomplete scan, full={full}"
-            );
-        }
+        let file = fixture.file("script", b"nothing relevant");
+        let initial = record(&fixture.0, std::slice::from_ref(&file), &[], "run", &[]);
+        assert!(initial.complete);
+        fs::remove_file(fixture.0.join("script")).unwrap();
+        assert!(
+            current(&fixture.0, &[file], &initial, &candidates, "run", &[])
+                .unwrap()
+                .contains_key("GITHUB_APPEARED")
+        );
     }
 
     #[test]

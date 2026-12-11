@@ -1,7 +1,7 @@
 use super::Recorder;
 use crate::ignore::Ignore;
 use crate::overlay::{Host, Node};
-use crate::trace::identity::{self, ReadHash, Seen};
+use crate::trace::identity::{self, Seen};
 use crate::trace::Trace;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -244,7 +244,7 @@ fn injected_path_directories_match_canonical_program_parents() {
         let seen = if metadata.is_dir() {
             Seen::Dir(identity::dir_stat(&metadata))
         } else {
-            Seen::File(identity::file_stat(&metadata), ReadHash::NotNeeded)
+            Seen::File(identity::file_stat(&metadata))
         };
         recorder.touch(&path, seen, false);
         assert_eq!(recorder.finish().reads_full_environment, expected, "{name}");
@@ -387,8 +387,7 @@ fn ignored_writes_and_removals_do_not_capture_priors_or_outputs() {
         std::fs::create_dir(fixture.0.join(dir)).unwrap();
         std::fs::write(fixture.0.join(dir).join("report"), b"previous").unwrap();
     }
-    let mut ignore = Ignore::from_text(Some("ignored"), &[], &[]);
-    ignore.exclude_folder("launch-only");
+    let ignore = Ignore::from_text(Some("ignored"), &[], &["launch-only".into()]);
     let host = fixture.host().with_ignore(&ignore);
     for dir in ["ignored", "launch-only"] {
         let file = lookup_path(&host, &format!("{dir}/report"));
@@ -749,7 +748,7 @@ fn review_e5_env_named_program_read_outside_path_counts_as_a_dump() {
     std::fs::write(&program, b"program").unwrap();
     let recorder = Recorder::with_path_dirs(fixture.0.clone(), [fixture.0.join("bin")]);
     let metadata = std::fs::metadata(&program).unwrap();
-    let seen = Seen::File(identity::file_stat(&metadata), ReadHash::NotNeeded);
+    let seen = Seen::File(identity::file_stat(&metadata));
     recorder.touch(&program, seen, true);
     assert!(recorder.finish().reads_full_environment);
 }
@@ -762,7 +761,7 @@ fn control_e5_stat_of_env_named_program_outside_path_is_not_a_dump() {
     std::fs::write(&program, b"program").unwrap();
     let recorder = Recorder::with_path_dirs(fixture.0.clone(), [fixture.0.join("bin")]);
     let metadata = std::fs::metadata(&program).unwrap();
-    let seen = Seen::File(identity::file_stat(&metadata), ReadHash::NotNeeded);
+    let seen = Seen::File(identity::file_stat(&metadata));
     recorder.touch(&program, seen, false);
     assert!(!recorder.finish().reads_full_environment);
 }

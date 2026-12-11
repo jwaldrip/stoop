@@ -563,6 +563,7 @@ html:has(body.home) { scroll-padding-top: calc(60px + 1rem); }
   .home .sight table, .home .sight tbody, .home .sight tr, .home .sight th, .home .sight td { display: block; width: auto; padding-right: 0; }
   .home .sight tbody th { border-bottom: 0; padding-bottom: 0.2rem; width: auto; }
   .home .against table, .home .against thead, .home .against tbody, .home .against tr, .home .against th, .home .against td { display: block; width: auto; }
+  .home .against tbody th { width: auto; }
   .home .against thead { display: none; }
   .home .against tr { padding: 0.4rem 1rem 0.9rem; border-bottom: 1px solid var(--line); }
   .home .against th, .home .against td, .home .against th:first-child, .home .against td:last-child, .home .against th:last-child { border: 0; padding: 0.25rem 0; }

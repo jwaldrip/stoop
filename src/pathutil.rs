@@ -27,12 +27,6 @@ pub fn absolutize(base: &Path, p: &Path) -> PathBuf {
     out
 }
 
-/// Remove `.` components without collapsing `..` across symlinks.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn without_dots(path: &Path) -> PathBuf {
-    path.components().collect()
-}
-
 /// Whether a path component names the Git directory. Windows ignores case and trailing dots
 /// and spaces, and `GIT~1` is the short name its file systems may give `.git`.
 pub fn is_git_name(name: &std::ffi::OsStr) -> bool {
@@ -398,13 +392,6 @@ impl Physical {
         self.locate_with(raw, true)
     }
 
-    /// `locate` without reading or writing the cache. A witness uses it, so the legacy
-    /// resolver's cache is what it was before the witness looked.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn locate_uncached(&mut self, raw: &Path) -> Option<Location> {
-        self.locate_with(raw, false)
-    }
-
     fn locate_with(&mut self, raw: &Path, cache: bool) -> Option<Location> {
         // Pseudo filesystems describe the process that reads them. Resolved here they would
         // describe stoop rather than the traced command, so they have no physical location.
@@ -476,26 +463,6 @@ impl Physical {
             Err(_) => lexical.to_path_buf(),
         }
     }
-
-    /// Drop cached parents at or below `p`: a write to `p` may change what they resolve to.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn forget(&mut self, p: &Path) {
-        let descendants: Vec<PathBuf> = self
-            .parents
-            .range(p.to_path_buf()..)
-            .take_while(|(key, _)| key.starts_with(p))
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in descendants {
-            self.parents.remove(&key);
-        }
-    }
-
-    /// A topology change can invalidate aliases under unrelated spellings.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn clear(&mut self) {
-        self.parents.clear();
-    }
 }
 
 #[cfg(test)]
@@ -512,14 +479,6 @@ mod tests {
         assert_eq!(
             absolutize(b, Path::new("/etc/../usr")),
             PathBuf::from("/usr")
-        );
-    }
-
-    #[test]
-    fn removes_dot_components_without_collapsing_parent_components() {
-        assert_eq!(
-            without_dots(Path::new("/repo/./link/../file")),
-            PathBuf::from("/repo/link/../file")
         );
     }
 
@@ -610,44 +569,12 @@ mod tests {
     }
 
     #[test]
-    fn forget_drops_entries_at_and_below_the_path_only() {
-        let root = scratch("forget");
-        fs::create_dir_all(root.join("a/b")).unwrap();
-        fs::create_dir_all(root.join("c")).unwrap();
-        let mut p = Physical::new(&root, &root);
-        p.prefetch([root.join("a/b"), root.join("c")]);
-        assert_eq!(p.parents.len(), 2);
-        p.forget(&root.join("a"));
-        assert!(p.parents.contains_key(&root.join("c")));
-        assert!(!p.parents.contains_key(&root.join("a/b")));
-    }
-
-    #[test]
     fn pseudo_filesystems_have_no_physical_location() {
         let root = scratch("pseudo");
         let mut p = Physical::new(&root, &root);
         assert!(p.locate(Path::new("/proc/self/cwd/x")).is_none());
         assert!(p.locate(Path::new("/dev/stdout")).is_none());
         assert!(p.locate(&root.join("x")).is_some());
-    }
-
-    #[test]
-    fn forgetting_a_prefix_visits_only_its_cached_descendants() {
-        let root = scratch("range-count");
-        let mut p = Physical::new(&root, &root);
-        for i in 0..10_000 {
-            let key = root.join(format!("entry-{i:05}"));
-            p.parents.insert(key.clone(), key);
-        }
-        let prefix = root.join("entry-05000");
-        let visited = p
-            .parents
-            .range(prefix.clone()..)
-            .take_while(|(key, _)| key.starts_with(&prefix))
-            .count();
-        assert_eq!(visited, 1);
-        p.forget(&prefix);
-        assert_eq!(p.parents.len(), 9_999);
     }
 
     #[cfg(unix)]

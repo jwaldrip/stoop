@@ -229,7 +229,7 @@ mod tests {
 
 use super::recorder::Recorder;
 use super::{Attr, DirEntry, Host, Kind, Listing, NewKind, Node, SetAttr, Statfs};
-use crate::trace::identity::{self, DirSeen, FileStat, LinkSeen, ReadHash, Seen};
+use crate::trace::identity::{self, DirSeen, FileStat, LinkSeen, Seen};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -362,17 +362,14 @@ fn observed(stat: &libc::stat, alias: &Alias) -> io::Result<Seen> {
     let mtime_ns = i128::from(stat.st_mtime) * 1_000_000_000 + i128::from(stat.st_mtime_nsec);
     let ctime_ns = i128::from(stat.st_ctime) * 1_000_000_000 + i128::from(stat.st_ctime_nsec);
     Ok(match kind(stat)? {
-        Kind::File => Seen::File(
-            FileStat {
-                dev,
-                ino,
-                size: stat.st_size.max(0) as u64,
-                mtime_ns,
-                ctime_ns,
-                mode: stat.st_mode as u32,
-            },
-            ReadHash::NotNeeded,
-        ),
+        Kind::File => Seen::File(FileStat {
+            dev,
+            ino,
+            size: stat.st_size.max(0) as u64,
+            mtime_ns,
+            ctime_ns,
+            mode: stat.st_mode as u32,
+        }),
         Kind::Dir => Seen::Dir(DirSeen {
             dev,
             ino,
