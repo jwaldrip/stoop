@@ -153,13 +153,15 @@ if [ "$(cat "$T/exchange-directories/work/left/child" 2>/dev/null)" != 'right ch
 fi
 end_case 'exchange two directories'
 
+# A step that printed keeps a log, which makes it unplannable for a reason that is not the one
+# these cases are about, so that reason is left out of the count.
 run_exchange exchange-files
 proof="$T/exchange-files/store/proofs/parity.json"
 if ! jq -e '
   .proofs[0] as $p |
   ([$p.priors[] | select(.path == "left") | .id][0]) as $left |
   ([$p.priors[] | select(.path == "right") | .id][0]) as $right |
-  ($p.unplannable | length) == 0 and
+  ($p.unplannable | map(select(contains("its log is replayed") | not)) | length) == 0 and
   ($left | startswith("f:")) and ($right | startswith("f:")) and $left != $right and
   any($p.outputs[]; .path == "left" and .id == $right) and
   any($p.outputs[]; .path == "right" and .id == $left)
@@ -176,7 +178,7 @@ run_exchange exchange-symlinks
 proof="$T/exchange-symlinks/store/proofs/parity.json"
 if ! jq -e '
   .proofs[0] as $p |
-  ($p.unplannable | length) == 0 and
+  ($p.unplannable | map(select(contains("its log is replayed") | not)) | length) == 0 and
   any($p.priors[]; .path == "left" and .id == "l:target-dir") and
   any($p.priors[]; .path == "right" and .id == "l:target-file")
 ' "$proof" >/dev/null; then
