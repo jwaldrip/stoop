@@ -2409,6 +2409,8 @@ pub(crate) struct Lookup {
     ignore_error: Option<String>,
     store_error: Option<String>,
     restore: Option<crate::outputs::RestorePlan>,
+    /// The log of the proof that was hit, read and checked, ready to replay on a skip.
+    log: Option<crate::log::Body>,
     t0: Instant,
 }
 
@@ -4107,6 +4109,7 @@ struct SharedSource {
 struct LookupResult {
     lookup: Lookup,
     pending_restore: Option<Proof>,
+    pending_log: Option<Proof>,
     remote_import: Option<Vec<u8>>,
     shared_origins: HashMap<String, SharedSource>,
     contested_signatures: HashMap<String, crate::pass::Origin>,
@@ -4121,6 +4124,56 @@ fn restore_matches(o: &Opts, restore: &crate::outputs::Restore) -> bool {
     } else {
         restore.roots == o.restore
     }
+}
+
+/// Reads the log a hit proof requires, asking the outputs relay for it when the local store does
+/// not hold it. Every way this fails rejects the proof, so the command runs; none fails the job.
+#[cfg(unix)]
+fn log_candidate(
+    cx: &RunCx<'_>,
+    proof: &Proof,
+    deadline: Option<Instant>,
+) -> Result<crate::log::Body, crate::outputs::LogError> {
+    let Some(output_store) = cx.o.resolved_outputs.as_ref() else {
+        return Err(crate::outputs::LogError::Unavailable(
+            "the outputs store is unavailable".into(),
+        ));
+    };
+    let Some(log) = proof.log.as_ref() else {
+        return Err(crate::outputs::LogError::Missing(
+            "the proof records no log".into(),
+        ));
+    };
+    let spec = crate::outputs::LogStore {
+        root: cx.root,
+        proof_store: cx.store.path(),
+        outputs: &output_store.read_path,
+        explicit: output_store.explicit,
+        implicit_proof: false,
+    };
+    match crate::outputs::read_log(&spec, log) {
+        Err(error) if error.is_missing() && !cx.explain => {
+            match crate::outputs_relay::Client::configured() {
+                Some(relay) => {
+                    crate::outputs::fetch_log(&spec, log, &relay, deadline)?;
+                    crate::outputs::read_log(&spec, log)
+                }
+                None => Err(error),
+            }
+        }
+        other => other,
+    }
+}
+
+#[cfg(not(unix))]
+fn log_candidate(
+    _: &RunCx<'_>,
+    _: &Proof,
+    _: Option<Instant>,
+) -> Result<crate::log::Body, crate::outputs::LogError> {
+    Err(crate::outputs::LogError::Unavailable(
+        "a log cannot be read on this platform".into(),
+    ))
 }
 
 fn restore_candidate(
@@ -4366,6 +4419,27 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
             return None;
         };
         vetoed.extend(result.contested_signatures.clone());
+        // The log is read before any restore plan is built, so no plan, and none of its locks, is
+        // held while the relay is asked for it. A proof whose log cannot be read is not a hit.
+        if let Some(proof) = result.pending_log.take() {
+            match log_candidate(cx, &proof, deadline) {
+                Ok(body) => {
+                    if cx.explain && !cx.o.quiet {
+                        eprintln!(
+                            "  log: {} bytes recorded {}",
+                            body.bytes(),
+                            ago(proof.log.as_ref().map_or(proof.created, |log| log.created))
+                        );
+                    }
+                    result.lookup.log = Some(body);
+                }
+                Err(crate::outputs::LogError::Expired) => return None,
+                Err(reason) => {
+                    rejected.insert(proof.digest(), reason.to_string());
+                    continue;
+                }
+            }
+        }
         if let Some(proof) = result.pending_restore.take() {
             let plan = restore_candidate(cx, key, &proof, deadline);
             #[cfg(unix)]
@@ -4896,9 +4970,11 @@ fn lookup_worker(
                     ignore_patterns: None,
                     ignore_error: Some(error),
                     store_error: None,
+                    log: None,
                     t0,
                 },
                 pending_restore: None,
+                pending_log: None,
                 remote_import: None,
                 shared_origins: HashMap::new(),
                 contested_signatures: prior_vetoes.clone(),
@@ -4923,9 +4999,11 @@ fn lookup_worker(
                         ignore_patterns: None,
                         ignore_error: None,
                         store_error: Some(error.to_string()),
+                        log: None,
                         t0,
                     },
                     pending_restore: None,
+                    pending_log: None,
                     remote_import: None,
                     shared_origins: HashMap::new(),
                     contested_signatures: prior_vetoes.clone(),
@@ -4940,6 +5018,7 @@ fn lookup_worker(
     let mut reason_code;
     let mut hit_idx: Option<usize>;
     let mut pending_restore;
+    let mut pending_log;
     let mut remote_import = None;
     #[cfg(unix)]
     let mut shared_origins: HashMap<String, SharedSource> = HashMap::new();
@@ -4957,12 +5036,14 @@ fn lookup_worker(
         reason_code = if refused { "other" } else { "no-proof" };
         hit_idx = None;
         pending_restore = None;
+        pending_log = None;
         for (i, p) in proofs.iter().enumerate() {
             if !vetoes.is_empty() && vetoes.contains_key(&p.signature(key)) {
                 continue;
             }
             let mut candidate_reason = "other";
             let mut candidate = None;
+            let mut needs_log = false;
             let expired = max_age > 0 && now().saturating_sub(p.created) > max_age;
             let environment = relevant_environment(cx, p);
             let observer_match = p
@@ -5203,6 +5284,26 @@ fn lookup_worker(
                     Ok(_) => {}
                 }
             }
+            // The log is a required output: a proof that has none is not a hit, and one whose log
+            // the main thread could not read has been rejected with its reason. A command that
+            // printed nothing has no log object and needs nothing.
+            if diffs.is_empty() && o.capture_log && cx.hook.is_none() {
+                match &p.log {
+                    None => {
+                        candidate_reason = "output";
+                        diffs.push(("log".to_string(), "not recorded"));
+                    }
+                    Some(log) if log.object.is_some() => {
+                        if let Some(reason) = rejected.get(&p.digest()) {
+                            candidate_reason = "output";
+                            diffs.push((reason.clone(), ""));
+                        } else {
+                            needs_log = true;
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
             if explain && !o.quiet {
                 let different = p.restore.as_ref().filter(|r| !restore_matches(o, r));
                 if !diffs.is_empty() || different.is_some() {
@@ -5346,6 +5447,7 @@ fn lookup_worker(
                 }
                 hit_idx = Some(i);
                 pending_restore = candidate;
+                pending_log = needs_log.then(|| p.clone());
                 break;
             }
             if i == 0 {
@@ -5386,6 +5488,7 @@ fn lookup_worker(
         if unavailable || unauthenticated {
             hit_idx = None;
             pending_restore = None;
+            pending_log = None;
             why = "pass store unavailable".into();
             reason_code = "pass-store-unavailable";
             break;
@@ -5459,9 +5562,11 @@ fn lookup_worker(
             ignore_patterns: Some(patterns),
             ignore_error: None,
             store_error: None,
+            log: None,
             t0,
         },
         pending_restore,
+        pending_log,
         remote_import,
         shared_origins,
         contested_signatures: vetoes,
@@ -5495,6 +5600,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         ignore_patterns,
         ignore_error: _,
         store_error: _,
+        log,
         t0,
     } = lookup;
     let o = cx.o;
@@ -5639,6 +5745,14 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     } else {
                         String::new()
                     };
+                    if explain {
+                        if let Some(body) = log.as_ref().filter(|body| !body.is_empty()) {
+                            suffix.push_str(&format!(
+                                "; would replay a log of {} bytes",
+                                body.bytes()
+                            ));
+                        }
+                    }
                     if let Some(duration_ms) = p.duration_ms {
                         suffix.push_str("; the recorded run took ");
                         suffix.push_str(&crate::metrics::format::fmt_duration(duration_ms));
@@ -5658,6 +5772,22 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                         ago(p.created),
                         t0.elapsed().as_millis()
                     );
+                }
+                if !explain {
+                    if let Some(body) = log.take().filter(|body| !body.is_empty()) {
+                        if !o.quiet {
+                            eprintln!(
+                                "stoop: replaying the log recorded {}",
+                                ago(p.log.as_ref().map_or(p.created, |log| log.created))
+                            );
+                        }
+                        // A closed pipe or a full disk must not fail a skip that already succeeded.
+                        let _ = crate::log::replay::replay(
+                            &body,
+                            &mut std::io::stdout().lock(),
+                            &mut std::io::stderr().lock(),
+                        );
+                    }
                 }
                 return Outcome {
                     status: 0,
@@ -5681,6 +5811,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     }
     // Release the outputs-store lock before the command starts, so no plan outlives the lookup.
     *restore = None;
+    *log = None;
     if hook.is_some() {
         if let Some(reason) = full_reason {
             why.clone_from(reason);
@@ -5810,7 +5941,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
     };
     let command_started = Instant::now();
-    let trace = match launch_traced(cx, &o.argv, &ignore, &real_root) {
+    let (launched, log) = launch_traced(cx, &o.argv, &ignore, &real_root);
+    let trace = match launched {
         Ok(t) => t,
         Err(e) => {
             if !o.quiet {
@@ -6032,6 +6164,31 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 restore: None,
                 log: None,
             };
+            // The log joins the proof before the outputs are captured: a captured set's manifest
+            // binds the proof's identity, and the log's reason to be unplanned is part of it.
+            let mut stored_log: Option<crate::outputs::StoredLog> = None;
+            let unkept = match log {
+                Some(Ok(body)) if body.is_empty() => {
+                    proof.log = Some(crate::log::LogRef::empty(now()));
+                    None
+                }
+                Some(Ok(body)) => match keep_log(o, &real_root, store.path(), &body) {
+                    Ok(stored) => {
+                        proof
+                            .unplannable
+                            .push(crate::log::LOG_UNPLANNABLE.to_owned());
+                        proof.log = Some(stored.reference.clone());
+                        stored_log = Some(stored);
+                        None
+                    }
+                    Err(reason) => Some(reason),
+                },
+                Some(Err(reason)) => Some(reason),
+                None => None,
+            };
+            if let Some(reason) = unkept.filter(|_| !o.quiet) {
+                eprintln!("stoop: log not stored: {}", safe(&reason));
+            }
             let mut captured = None;
             // Nothing was declared: stoop chooses what to capture from what the run created.
             let mut chosen = false;
@@ -6252,6 +6409,12 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                             eprintln!(
                                 "stoop: stored {} outputs ({} bytes) for {key}",
                                 captured.restore.entries, captured.restore.bytes
+                            );
+                        }
+                        if let Some(stored) = &stored_log {
+                            eprintln!(
+                                "stoop: stored the log ({} bytes) for {key}",
+                                stored.reference.bytes
                             );
                         }
                     }
@@ -7419,15 +7582,25 @@ fn launch_overlay(
     Ok(trace)
 }
 
-/// One traced launch of the full command.
+/// One traced launch of the full command. When the run keeps a log, the command's stdout and
+/// stderr are recorded as they go to their destinations; the second value is that log, or why
+/// none is kept.
+#[allow(clippy::type_complexity)]
 fn launch_traced(
     cx: &RunCx<'_>,
     argv: &[OsString],
     ignore: &Ignore,
     real_root: &Path,
-) -> std::io::Result<Trace> {
+) -> (
+    std::io::Result<Trace>,
+    Option<Result<crate::log::Body, String>>,
+) {
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
+    // The helpers that start the command take stoop's descriptors 1 and 2 when they are spawned,
+    // inside the launch, so the pipes are in place before it and out again right after it.
+    #[cfg(unix)]
+    let tee = (cx.o.capture_log && cx.hook.is_none()).then(crate::log::tee::Tee::start);
     let mut result = {
         let _environment = LaunchEnvGuard::apply();
         #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -7443,6 +7616,10 @@ fn launch_traced(
             ))
         }
     };
+    #[cfg(unix)]
+    let log = tee.map(|tee| tee.and_then(crate::log::tee::Tee::finish));
+    #[cfg(not(unix))]
+    let log: Option<Result<crate::log::Body, String>> = None;
     match &mut result {
         Ok(trace) => {
             #[cfg(feature = "fault-injection")]
@@ -7452,7 +7629,48 @@ fn launch_traced(
         }
         Err(_) => command_not_started(started, previously_started),
     }
-    result
+    (result, log)
+}
+
+/// Keeps the log of a run for the proof about to be saved: the secret guard first, then the
+/// outputs store. Either one refusing leaves the proof without a log, which a run that requires
+/// one will not skip on.
+#[cfg(unix)]
+fn keep_log(
+    o: &Opts,
+    root: &Path,
+    proof_store: &Path,
+    body: &crate::log::Body,
+) -> Result<crate::outputs::StoredLog, String> {
+    let guard = std::sync::Arc::new(crate::capture_guard::Guard::from_process_env()?);
+    if let Some(reason) = body.secret_reason(&guard) {
+        return Err(reason);
+    }
+    let outputs = o
+        .resolved_outputs
+        .as_ref()
+        .ok_or("the outputs store is unavailable")?;
+    crate::outputs::store_log(
+        &crate::outputs::LogStore {
+            root,
+            proof_store,
+            outputs: &outputs.path,
+            explicit: outputs.explicit,
+            implicit_proof: outputs.implicit_proof,
+        },
+        now(),
+        body,
+    )
+}
+
+#[cfg(not(unix))]
+fn keep_log(
+    _: &Opts,
+    _: &Path,
+    _: &Path,
+    _: &crate::log::Body,
+) -> Result<crate::outputs::StoredLog, String> {
+    Err("storing a log is unavailable on this platform".into())
 }
 
 struct RecordedStat {
@@ -9782,6 +10000,7 @@ mod restored_lookup_tests {
             ignore_patterns: None,
             ignore_error: None,
             store_error: None,
+            log: None,
             t0: Instant::now(),
         };
         cx.explain = true;
@@ -9986,6 +10205,7 @@ mod reason_override_tests {
                 ignore_patterns: None,
                 ignore_error: None,
                 store_error: None,
+                log: None,
                 t0: Instant::now(),
             }
         } else {
@@ -10755,6 +10975,7 @@ mod lookup_deadline_tests {
             ignore_patterns: Some(expected),
             ignore_error: None,
             store_error: None,
+            log: None,
             t0: Instant::now(),
         };
         let outcome = legacy_finish(&cx, "k".into(), &mut lookup);
@@ -10915,6 +11136,199 @@ mod plain_guard_tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(!ran, "plain command ran despite a failed guard");
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod log_lookup_tests {
+    use super::*;
+    use std::fs;
+
+    struct Fixture {
+        root: PathBuf,
+        store: Store,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("stoop-log-lookup-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let root = fs::canonicalize(root).unwrap();
+            let store = Store::new(root.join(".stoop"));
+            Self { root, store }
+        }
+
+        fn proof(&self, log: Option<crate::log::LogRef>) -> Proof {
+            let mut proof: Proof = serde_json::from_value(serde_json::json!({
+                "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": []
+            }))
+            .unwrap();
+            proof.provenance = Some(trace::Provenance::overlay());
+            proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
+                mention_hash: crate::env_relevance::mention_hash(&command_mentions(
+                    &Opts::default(),
+                )),
+                complete: true,
+                write_targets: Some(Vec::new()),
+                hook_floor: Some(Default::default()),
+                hook_enumeration_floor: Some(false),
+                ..Default::default()
+            });
+            proof.view = overlay_view(&self.root, self.store.path())
+                .ok()
+                .map(|view| view.hash);
+            proof.ignore = Some(
+                crate::ignore::catalog_ignore(&self.root, &[], &[])
+                    .unwrap()
+                    .patterns(),
+            );
+            proof.log = log;
+            proof
+        }
+
+        fn opts(&self, capture_log: bool) -> Opts {
+            let outputs = self.root.join(".stoop/outputs");
+            Opts {
+                capture_log,
+                no_record: true,
+                quiet: true,
+                resolved_outputs: Some(ResolvedOutputs {
+                    path: outputs.clone(),
+                    read_path: outputs,
+                    explicit: false,
+                    implicit_proof: true,
+                }),
+                ..Opts::default()
+            }
+        }
+
+        fn lookup(&self, o: &Opts, proof: Proof) -> Lookup {
+            self.store.save("k", proof).unwrap();
+            let (rel_cwd, scope, hook, full_reason, salt) = (String::new(), None, None, None, None);
+            let cx = RunCx {
+                o,
+                cwd: &self.root,
+                root: &self.root,
+                rel_cwd: &rel_cwd,
+                scope: &scope,
+                store: &self.store,
+                hook: &hook,
+                full_reason: &full_reason,
+                max_age: 0,
+                bypass: false,
+                explain: false,
+                env_now: BTreeMap::new(),
+                env_excluded: vec![],
+                env_learned: vec![],
+                salt: &salt,
+                remote: None,
+            };
+            lookup_until(&cx, "k", 5).expect("the lookup finished")
+        }
+
+        fn store_log(&self, text: &[u8]) -> (crate::outputs::StoredLog, crate::log::Body) {
+            let mut recorder = crate::log::Recorder::new(crate::log::HEAD, crate::log::TAIL);
+            recorder.push(crate::log::Stream::Out, text);
+            let body = recorder.finish().body;
+            let outputs = self.root.join(".stoop/outputs");
+            let stored = crate::outputs::store_log(
+                &crate::outputs::LogStore {
+                    root: &self.root,
+                    proof_store: self.store.path(),
+                    outputs: &outputs,
+                    explicit: false,
+                    implicit_proof: true,
+                },
+                now(),
+                &body,
+            )
+            .unwrap();
+            (stored, body)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn a_run_that_keeps_logs_does_not_skip_on_a_proof_that_has_none() {
+        let work = Fixture::new("none");
+        let kept = work.lookup(&work.opts(true), work.proof(None));
+        assert_eq!(kept.hit_idx, None, "{}", kept.why);
+        assert_eq!(kept.reason_code, "output");
+        assert!(kept.why.contains("log"), "{}", kept.why);
+
+        // The same proof is a hit for a run that does not capture logs.
+        let off = work.lookup(&work.opts(false), work.proof(None));
+        assert_eq!(off.hit_idx, Some(0), "{}", off.why);
+        assert!(off.log.is_none());
+    }
+
+    #[test]
+    fn a_command_that_printed_nothing_needs_no_log_object() {
+        let work = Fixture::new("empty");
+        let hit = work.lookup(
+            &work.opts(true),
+            work.proof(Some(crate::log::LogRef::empty(now()))),
+        );
+        assert_eq!(hit.hit_idx, Some(0), "{}", hit.why);
+        assert!(hit.log.is_none());
+    }
+
+    #[test]
+    fn a_stored_log_is_read_and_kept_for_the_replay() {
+        let work = Fixture::new("stored");
+        let (stored, body) = work.store_log(b"tests passed\n");
+        let hit = work.lookup(&work.opts(true), work.proof(Some(stored.reference.clone())));
+        assert_eq!(hit.hit_idx, Some(0), "{}", hit.why);
+        assert_eq!(
+            hit.log.as_ref().map(crate::log::Body::bytes),
+            Some(body.bytes())
+        );
+    }
+
+    #[test]
+    fn a_log_that_is_gone_from_the_store_is_not_a_hit() {
+        let work = Fixture::new("gone");
+        let (stored, _) = work.store_log(b"tests passed\n");
+        let object = stored.reference.object.clone().unwrap();
+        drop(stored);
+        let path = work
+            .root
+            .join(".stoop/outputs/v1/objects")
+            .join(&object[..2])
+            .join(&object[2..]);
+        fs::remove_file(&path).unwrap();
+        let proof = work.proof(Some(crate::log::LogRef {
+            object: Some(object),
+            ..crate::log::LogRef::empty(now())
+        }));
+        let miss = work.lookup(&work.opts(true), proof);
+        assert_eq!(miss.hit_idx, None, "{}", miss.why);
+        assert!(miss.why.contains("log"), "{}", miss.why);
+        assert!(miss.log.is_none());
+    }
+
+    #[test]
+    fn a_log_that_was_altered_is_refused_and_the_command_runs() {
+        let work = Fixture::new("altered");
+        let (stored, _) = work.store_log(b"tests passed\n");
+        let reference = stored.reference.clone();
+        let object = reference.object.clone().unwrap();
+        drop(stored);
+        let path = work
+            .root
+            .join(".stoop/outputs/v1/objects")
+            .join(&object[..2])
+            .join(&object[2..]);
+        fs::write(&path, b"not what was stored").unwrap();
+        let miss = work.lookup(&work.opts(true), work.proof(Some(reference)));
+        assert_eq!(miss.hit_idx, None, "{}", miss.why);
     }
 }
 

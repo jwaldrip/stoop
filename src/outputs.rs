@@ -727,6 +727,14 @@ pub enum LogError {
     Expired,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+impl LogError {
+    /// Whether the log was simply not there, so asking the relay for it is worth a try.
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Missing(_))
+    }
+}
+
 impl std::fmt::Display for LogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

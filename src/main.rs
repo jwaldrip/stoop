@@ -20,7 +20,6 @@ mod input;
 mod job;
 mod journal;
 mod ledger;
-#[allow(dead_code)]
 mod log;
 #[cfg(unix)]
 mod mcp;
@@ -837,6 +836,9 @@ fn safe_workflow(value: &str) -> String {
 
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
+        // A panic with the log pipes still in place would write its message into them.
+        #[cfg(unix)]
+        log::tee::release_streams();
         let message = info
             .payload()
             .downcast_ref::<&str>()
