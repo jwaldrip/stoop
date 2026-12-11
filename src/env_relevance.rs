@@ -473,6 +473,7 @@ pub(crate) fn requires_mention(name: &str) -> bool {
     runner_volatile(name)
         || reserved_retired_runtime_control(name)
         || name == "STOOP_TEST_TRACE_DROP"
+        || crate::envopts::option_variable(name)
         || matches!(
             name,
             "STOOP_FULL"
@@ -805,6 +806,16 @@ mod tests {
             assert!(requires_mention(name), "{name}");
             assert_unmentioned_variable_is_irrelevant(name);
         }
+    }
+
+    #[test]
+    fn option_variables_require_an_explicit_mention() {
+        for (name, _) in crate::envopts::VARIABLES {
+            assert!(requires_mention(name), "{name}");
+            assert_unmentioned_variable_is_irrelevant(name);
+        }
+        // Control: an ordinary variable is not exempt, so the check above can fail.
+        assert!(!requires_mention("ORDINARY_VARIABLE"));
     }
 
     #[test]
