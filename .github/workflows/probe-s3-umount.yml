@@ -11,16 +11,16 @@ permissions:
 
 jobs:
   loop:
-    name: Forensic loop (${{ matrix.runner }}, ${{ matrix.mode }} ${{ matrix.part }})
+    name: Forensic loop (${{ matrix.runner }}, ${{ matrix.mode }} ${{ matrix.part }}, ${{ matrix.first }} first)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 1}
-          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 2}
-          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 3}
-          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: walk, part: 1}
-          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, mode: jest, part: 1}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 1, first: candidate}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 2, first: candidate}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 3, first: candidate}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 4, first: baseline}
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, mode: jest, part: 1, first: candidate}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     steps:
@@ -48,10 +48,16 @@ jobs:
           python3 scripts/probe-s3-umount.py patch "$RUNNER_TEMP/stoop-before-src/src/overlay/launch_linux.rs"
           cargo build --locked --release --manifest-path "$RUNNER_TEMP/stoop-before-src/Cargo.toml" \
             --target '${{ matrix.target }}' --bin stoop
-      - name: Build the candidate release
+      - name: Build the candidate with the same forensic patch
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-release
-        run: cargo build --locked --release --target '${{ matrix.target }}' --bin stoop
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/stoop-candidate-src"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/stoop-candidate-src"
+          python3 scripts/probe-s3-umount.py patch "$RUNNER_TEMP/stoop-candidate-src/src/overlay/launch_linux.rs"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/stoop-candidate-src/Cargo.toml" \
+            --target '${{ matrix.target }}' --bin stoop
       - name: Record the runner
         run: |
           uname -a
@@ -66,11 +72,11 @@ jobs:
           python3 scripts/probe-s3-umount.py loop \
             --diag "$RUNNER_TEMP/stoop-before-target/${{ matrix.target }}/release/stoop" \
             --candidate "$RUNNER_TEMP/stoop-release/${{ matrix.target }}/release/stoop" \
-            --seconds 1500 --mode '${{ matrix.mode }}' \
+            --seconds 900 --mode '${{ matrix.mode }}' --first '${{ matrix.first }}' \
             --out "$RUNNER_TEMP/probe-out"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: probe-${{ matrix.runner }}-${{ matrix.mode }}-${{ matrix.part }}
+          name: probe2-${{ matrix.runner }}-${{ matrix.mode }}-${{ matrix.part }}-${{ matrix.first }}
           path: ${{ runner.temp }}/probe-out/
           if-no-files-found: warn

@@ -297,6 +297,8 @@ def loop(args):
     if error:
         raise SystemExit("jest fixture: " + error)
     binaries = [("baseline-diag", Path(args.diag)), ("candidate", Path(args.candidate))]
+    if args.first == "candidate":
+        binaries.reverse()
     tally = {label: {"ok": 0, "bad": 0} for label, _ in binaries}
     started = time.monotonic()
     rows = csv.writer((out / "trials.csv").open("w", newline=""))
@@ -368,6 +370,7 @@ def main():
     loop_parser.add_argument("--candidate", required=True)
     loop_parser.add_argument("--seconds", type=int, required=True)
     loop_parser.add_argument("--mode", choices=("jest", "walk"), default="jest")
+    loop_parser.add_argument("--first", choices=("baseline", "candidate"), default="baseline")
     loop_parser.add_argument("--out", required=True)
     args = parser.parse_args()
     if args.action == "patch":
