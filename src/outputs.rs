@@ -1140,27 +1140,27 @@ mod unix {
                 Ok(mut existing) => {
                     let mut hasher = blake3::Hasher::new();
                     hasher.update_reader(&mut existing).map_err(store_error)?;
-                    if hasher.finalize().to_hex().as_str() != hash {
-                        return Err(store_error("existing object does not match its hash"));
+                    if hasher.finalize().to_hex().as_str() == hash {
+                        // SAFETY: existing is the open regular file whose timestamps are updated.
+                        if unsafe { libc::futimens(existing.as_raw_fd(), std::ptr::null()) } != 0 {
+                            return Err(store_error(io::Error::last_os_error()));
+                        }
+                        return Ok(());
                     }
-                    // SAFETY: existing is the open regular file whose timestamps are updated.
-                    if unsafe { libc::futimens(existing.as_raw_fd(), std::ptr::null()) } != 0 {
-                        return Err(store_error(io::Error::last_os_error()));
-                    }
+                    // A stored object whose bytes no longer match its name is replaced below by
+                    // the temporary file, which holds bytes just hashed to `hash`. One bad object
+                    // then cannot leave every later proof recorded without outputs, and readers
+                    // still verify each object they restore.
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    rename_at(&self.tmp, &temp.name, &shard, OsStr::new(&name))
-                        .map_err(store_error)?;
-                    temp.installed = true;
-                    shard.sync_all().map_err(store_error)?;
-                    #[cfg(test)]
-                    if let Some(probe) =
-                        CAPTURE_PUBLISH_PROBE.with(|probe| probe.borrow_mut().take())
-                    {
-                        probe()?;
-                    }
-                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(store_error(error)),
+            }
+            rename_at(&self.tmp, &temp.name, &shard, OsStr::new(&name)).map_err(store_error)?;
+            temp.installed = true;
+            shard.sync_all().map_err(store_error)?;
+            #[cfg(test)]
+            if let Some(probe) = CAPTURE_PUBLISH_PROBE.with(|probe| probe.borrow_mut().take()) {
+                probe()?;
             }
             Ok(())
         }
@@ -6380,6 +6380,49 @@ mod unix {
             let error = planned.restore(None).unwrap_err();
             assert!(error.contains("writable by other users"), "{error}");
             assert!(!fixture.0.join("out").exists());
+        }
+
+        #[test]
+        fn a_corrupt_stored_object_is_replaced_by_the_next_capture_of_its_bytes() {
+            let fixture = Fixture::new();
+            let first = captured_roots(&fixture, &[("out", b"hi")]);
+            let blob = object(&fixture, b"hi");
+            fs::set_permissions(&blob, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&blob, b"ho").unwrap();
+            // Control: the corrupt object is refused on restore, so it is what the heal must fix.
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            let error = plan(&fixture, &first).unwrap().restore(None).unwrap_err();
+            assert!(error.contains("does not match its hash"), "{error}");
+            assert_eq!(
+                fs::read(&blob).unwrap(),
+                b"ho",
+                "restore never rewrites the store"
+            );
+            // A re-run captures the same bytes again.
+            fs::remove_dir_all(fixture.0.join("out")).ok();
+            let second = captured_roots(&fixture, &[("out", b"hi")]);
+            assert_eq!(
+                fs::read(&blob).unwrap(),
+                b"hi",
+                "the corrupt object was replaced"
+            );
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            plan(&fixture, &second).unwrap().restore(None).unwrap();
+            assert_eq!(fs::read(fixture.0.join("out/file")).unwrap(), b"hi");
+        }
+
+        #[test]
+        fn a_good_stored_object_is_left_alone_by_a_repeated_capture() {
+            let fixture = Fixture::new();
+            captured_roots(&fixture, &[("out", b"hi")]);
+            let blob = object(&fixture, b"hi");
+            let before = fs::metadata(&blob).unwrap();
+            fs::remove_dir_all(fixture.0.join("out")).unwrap();
+            captured_roots(&fixture, &[("out", b"hi")]);
+            let after = fs::metadata(&blob).unwrap();
+            assert_eq!(fs::read(&blob).unwrap(), b"hi");
+            assert_eq!(before.len(), after.len());
+            assert_eq!(before.permissions().mode(), after.permissions().mode());
         }
 
         #[test]

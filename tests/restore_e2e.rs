@@ -1406,32 +1406,31 @@ fn mutant_holding_the_store_lock_after_a_failed_restore_deadlocks() {
         "{}",
         stderr(&result)
     );
-    if support::observer() == support::Observer::Overlay {
-        assert!(
-            stderr(&result).contains("not restorable: could not write the outputs store"),
-            "{}",
-            stderr(&result)
-        );
-        assert_eq!(fs::read(object_path(&work, b"hi")).unwrap(), b"ho");
-        assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
-        fs::remove_file(object_path(&work, b"hi")).unwrap();
-        fs::remove_dir_all(work.0.join("out")).unwrap();
-        let repaired = bounded_run(&work, &script, &[]);
-        passed(&repaired);
-        assert!(
-            stderr(&repaired).contains("stored 2 outputs"),
-            "{}",
-            stderr(&repaired)
-        );
-        assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xxx");
-    } else {
-        assert!(
-            stderr(&result).contains("stored 2 outputs"),
-            "{}",
-            stderr(&result)
-        );
-        assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
-    }
+    // The failed restore released the store lock, so capture ran, and it replaced the corrupt
+    // object instead of refusing to write beside it.
+    assert!(
+        stderr(&result).contains("stored 2 outputs"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(
+        !stderr(&result).contains("not restorable"),
+        "{}",
+        stderr(&result)
+    );
+    assert_eq!(fs::read(object_path(&work, b"hi")).unwrap(), b"hi");
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
+    assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
+    // The next run skips from the healed store.
+    fs::remove_dir_all(work.0.join("out")).unwrap();
+    let skipped = bounded_run(&work, &script, &[]);
+    passed(&skipped);
+    assert!(
+        stderr(&skipped).contains("; restored"),
+        "{}",
+        stderr(&skipped)
+    );
+    assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
     assert_eq!(fs::read(work.0.join("out/a")).unwrap(), b"hi");
 }
 
