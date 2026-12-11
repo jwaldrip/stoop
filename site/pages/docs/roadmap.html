@@ -18,7 +18,14 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.9.0</h2>
+<h2 id="shipped">Released in 0.10.0</h2>
+<ul>
+  <li>Run options can be set from the environment: <code>STOOP_KEY</code>, <code>STOOP_ROOT</code>, <code>STOOP_MAX_AGE</code>, <code>STOOP_ENV</code>, <code>STOOP_IGNORE_ENV</code>, <code>STOOP_IGNORE</code>, <code>STOOP_PROBE</code>, <code>STOOP_ALLOW_ID_TOKEN</code>, <code>STOOP_QUIET</code> and <code>STOOP_LITERAL</code> for <code>run</code>, <code>explain</code> and <code>sh</code>. A flag wins over a scalar variable, and list variables add to the flags. A probe or ignore pattern set this way is part of the proof exactly as its flag is, and the variables themselves are not environment inputs. <code>stoop plan</code> reads them from workflow, job and step <code>env:</code>. See <a href="cli.html#option-variables">options from the environment</a>.</li>
+  <li>A <code>STOOP_MAX_AGE</code> that is not a duration now stops the command before it starts, with exit 2 and the variable's name. Before, it was ignored.</li>
+  <li>A stored output object that no longer matches its hash is replaced by the next capture, so one corrupt object no longer leaves later proofs without outputs.</li>
+</ul>
+
+<h2 id="release-0-9-0">Released in 0.9.0</h2>
 <ul>
   <li>The overlay is the only observer on Linux, macOS, and Windows. <code>--observer auto</code> and <code>--observer overlay</code> both select it; another value exits 2. The Linux ptrace and seccomp tracer, the macOS DTrace observer, and the runtime hooks are removed.</li>
   <li>A refusal before the mount runs the command once without a proof. When a launch or teardown failure leaves command start or cleanup uncertain, stoop does not run it again and can return 1 without a proof.</li>
