@@ -696,6 +696,90 @@ pub fn export_bundle(
     }
 }
 
+/// Where a log is kept and read: the stores a capture uses.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct LogStore<'a> {
+    pub root: &'a Path,
+    pub proof_store: &'a Path,
+    pub outputs: &'a Path,
+    pub explicit: bool,
+    /// Only for writing: the proof store is the repository's own `.stoop`.
+    pub implicit_proof: bool,
+}
+
+/// A log stored for a proof that is not saved yet.
+pub struct StoredLog {
+    pub reference: crate::log::LogRef,
+    // Held until the proof has been saved, so pruning cannot remove the object.
+    #[cfg(unix)]
+    _lock: Option<std::fs::File>,
+}
+
+/// Why a log could not be read or fetched. Each one means the command runs, and none fails the job.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogError {
+    /// Not there: never stored, evicted or expired.
+    Missing(String),
+    /// What came back is not the log the proof names, or is damaged.
+    Refused(String),
+    /// The store or the relay failed, so what they hold is unknown.
+    Unavailable(String),
+    Expired,
+}
+
+impl std::fmt::Display for LogError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing(message) | Self::Refused(message) | Self::Unavailable(message) => {
+                f.write_str(message)
+            }
+            Self::Expired => f.write_str("log fetch deadline expired"),
+        }
+    }
+}
+
+/// Stores the log of a run for the proof that is about to be saved.
+pub fn store_log(
+    spec: &LogStore<'_>,
+    created: u64,
+    body: &crate::log::Body,
+) -> Result<StoredLog, String> {
+    #[cfg(unix)]
+    return unix::store_log(spec, created, body);
+    #[cfg(not(unix))]
+    {
+        let _ = (spec, created, body);
+        Err("storing a log is unavailable on this platform".into())
+    }
+}
+
+/// Reads a log from the local outputs store.
+pub fn read_log(
+    spec: &LogStore<'_>,
+    reference: &crate::log::LogRef,
+) -> Result<crate::log::Body, LogError> {
+    #[cfg(unix)]
+    return unix::read_log(spec, reference);
+    #[cfg(not(unix))]
+    {
+        let _ = (spec, reference);
+        Err(LogError::Unavailable(
+            "reading a log is unavailable on this platform".into(),
+        ))
+    }
+}
+
+/// Asks the outputs relay for a log and installs it in the local store.
+#[cfg(unix)]
+pub(crate) fn fetch_log(
+    spec: &LogStore<'_>,
+    reference: &crate::log::LogRef,
+    relay: &crate::outputs_relay::Client,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), LogError> {
+    unix::fetch_log(spec, reference, relay, deadline)
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -3051,11 +3135,16 @@ mod unix {
         }
     }
 
+    /// Marks what the proofs in `proof_store` keep alive: the manifests they name (against the
+    /// manifest inventory) and the log objects they name (against the object inventory). A
+    /// reference to something the store no longer holds marks nothing.
     fn proof_marks<'a>(
         proof_store: &Path,
         proof_limit: usize,
-        inventory: &'a [Member],
+        manifests: &'a [Member],
+        objects: &'a [Member],
         marks: &mut BTreeSet<&'a str>,
+        logs: &mut BTreeSet<&'a str>,
     ) -> Result<(), String> {
         let root = OpenOptions::new()
             .read(true)
@@ -3106,8 +3195,11 @@ mod unix {
             if bytes.len() > proof_limit {
                 return Err("could not read proofs: proof file exceeds the size limit".into());
             }
-            crate::proof::Store::visit_manifest_references(&bytes, filename, |hash| {
-                mark(inventory, marks, hash);
+            crate::proof::Store::visit_output_references(&bytes, filename, |reference| {
+                match reference {
+                    crate::proof::OutputReference::Manifest(hash) => mark(manifests, marks, hash),
+                    crate::proof::OutputReference::Log(object) => mark(objects, logs, object),
+                }
                 Ok(())
             })
             .map_err(|error| format!("could not read proofs: {error}"))?;
@@ -3229,12 +3321,20 @@ mod unix {
             return Ok(Vec::new());
         };
         let manifests = members(&store.manifests, true)?;
-        if manifests.is_empty() {
+        let objects = members(&store.objects, false)?;
+        if manifests.is_empty() && objects.is_empty() {
             return Ok(Vec::new());
         }
-        let objects = members(&store.objects, false)?;
         let mut marked = BTreeSet::new();
-        proof_marks(proof_store, MAX_PROOF_FILE, &manifests, &mut marked)?;
+        let mut logs = BTreeSet::new();
+        proof_marks(
+            proof_store,
+            MAX_PROOF_FILE,
+            &manifests,
+            &objects,
+            &mut marked,
+            &mut logs,
+        )?;
         let mut bundles: BTreeMap<String, Bundle> = BTreeMap::new();
         for manifest in &manifests {
             if !marked.contains(manifest.hash.as_str()) {
@@ -3268,6 +3368,22 @@ mod unix {
                     },
                 );
             }
+        }
+        // A log is a bundle of one object, named apart from every set of outputs.
+        for object in logs {
+            let Ok(index) = objects.binary_search_by(|member| member.hash.as_str().cmp(object))
+            else {
+                continue;
+            };
+            let content = crate::log::object_content(object);
+            bundles.insert(
+                format!("l-{content}"),
+                Bundle {
+                    content,
+                    objects: 1,
+                    bytes: objects[index].size,
+                },
+            );
         }
         Ok(bundles.into_values().collect())
     }
@@ -3351,13 +3467,35 @@ mod unix {
             return Err("there is no outputs store".into());
         };
         let wanted = format!("o-{content}");
-        let mut found = None;
+        // A set of outputs (its manifest and objects), or else a log (one object).
+        let mut found: Option<(Option<String>, BTreeSet<String>)> = None;
         for manifest in members(&store.manifests, true)? {
             if let Ok((key, named)) = stored_content(&store, &manifest.hash) {
                 if key == wanted {
-                    found = Some((manifest.hash, named));
+                    found = Some((Some(manifest.hash), named));
                     break;
                 }
+            }
+        }
+        if found.is_none() {
+            let manifests = members(&store.manifests, true)?;
+            let objects = members(&store.objects, false)?;
+            let mut marked = BTreeSet::new();
+            let mut logs = BTreeSet::new();
+            proof_marks(
+                proof_store,
+                MAX_PROOF_FILE,
+                &manifests,
+                &objects,
+                &mut marked,
+                &mut logs,
+            )?;
+            let log = logs
+                .into_iter()
+                .find(|object| crate::log::object_content(object) == content)
+                .map(str::to_owned);
+            if let Some(object) = log {
+                found = Some((None, BTreeSet::from([object])));
             }
         }
         let Some((manifest, named)) = found else {
@@ -3384,18 +3522,199 @@ mod unix {
             return Err(format!("{} is not empty", into.display()));
         }
         let mut bytes = 0u64;
+        let limit = if manifest.is_some() {
+            MAX_PROOF_FILE as u64
+        } else {
+            crate::log::MAX_STORED as u64
+        };
         for object in &named {
-            let size = copy_out(&store, into, object, false, MAX_PROOF_FILE as u64)?;
+            let size = copy_out(&store, into, object, false, limit)?;
             bytes = bytes
                 .checked_add(size)
                 .filter(|total| *total <= MAX_BYTES)
                 .ok_or("the bundle exceeds the 4 GiB limit")?;
         }
-        copy_out(&store, into, &manifest, true, MAX_MANIFEST as u64)?;
+        if let Some(manifest) = &manifest {
+            copy_out(&store, into, manifest, true, MAX_MANIFEST as u64)?;
+        }
         Ok(Bundle {
             content: content.to_owned(),
             objects: named.len() as u64,
             bytes,
+        })
+    }
+
+    /// Stores a log as one object, named by the digest of its stored bytes, and returns what the
+    /// proof records. The store's lock stays held, as a capture's does, until the proof is saved.
+    pub(super) fn store_log(
+        spec: &LogStore<'_>,
+        created: u64,
+        body: &crate::log::Body,
+    ) -> Result<StoredLog, String> {
+        let stored = body.encode();
+        if stored.len() > crate::log::MAX_STORED {
+            return Err("the log is larger than a log can be".into());
+        }
+        let reference = body.reference(created, &stored);
+        let Some(object) = reference.object.clone() else {
+            return Ok(StoredLog {
+                reference,
+                _lock: None,
+            });
+        };
+        let (outputs, proof_root) = capture_routes(
+            spec.root,
+            spec.proof_store,
+            spec.outputs,
+            spec.explicit,
+            spec.implicit_proof,
+            &[],
+        )?;
+        // A store that exists is opened shared. The capture that came first in this run still
+        // holds its shared lock until the proof is saved, and creating the store needs the
+        // exclusive lock, which that lock would block for ever.
+        let store = match Store::open_existing(spec.root, spec.proof_store, &outputs, spec.explicit)
+        {
+            Ok(store) => store,
+            Err(error) if error == MISSING_STORE => Store::open(
+                spec.root,
+                spec.proof_store,
+                &outputs,
+                spec.explicit,
+                proof_root.as_ref(),
+            )?,
+            Err(error) => return Err(error),
+        };
+        let mut file = temp(&store.tmp).map_err(store_error)?;
+        file.file.write_all(&stored).map_err(store_error)?;
+        store.install(file, &object, false)?;
+        Ok(StoredLog {
+            reference,
+            _lock: Some(store.lock),
+        })
+    }
+
+    /// Reads a log from the local outputs store, checking it against its digest and the proof.
+    pub(super) fn read_log(
+        spec: &LogStore<'_>,
+        reference: &crate::log::LogRef,
+    ) -> Result<crate::log::Body, LogError> {
+        reference.validate().map_err(LogError::Refused)?;
+        let Some(object) = reference.object.as_deref() else {
+            return Ok(crate::log::Body::default());
+        };
+        let unavailable = |error: String| {
+            LogError::Unavailable(format!("the outputs store is unavailable: {error}"))
+        };
+        let store = match existing_store(spec.root, spec.proof_store, spec.outputs, spec.explicit) {
+            Ok(Some(store)) => store,
+            Ok(None) => {
+                return Err(LogError::Missing(
+                    "the log is not in the outputs store".into(),
+                ))
+            }
+            Err(error) => return Err(unavailable(error)),
+        };
+        let file = match store_member(&store.objects, object, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LogError::Missing(
+                    "the log is not in the outputs store".into(),
+                ))
+            }
+            Err(error) => return Err(unavailable(error.to_string())),
+        };
+        let mut stored = Vec::new();
+        Read::by_ref(&mut &file)
+            .take(crate::log::MAX_STORED as u64 + 1)
+            .read_to_end(&mut stored)
+            .map_err(|error| unavailable(error.to_string()))?;
+        if stored.len() > crate::log::MAX_STORED {
+            return Err(LogError::Refused(
+                "the stored log is larger than a log can be".into(),
+            ));
+        }
+        if blake3::hash(&stored).to_hex().as_str() != object {
+            return Err(LogError::Refused(
+                "the stored log does not match its digest".into(),
+            ));
+        }
+        crate::log::Body::decode(&stored, reference).map_err(LogError::Refused)
+    }
+
+    /// Asks the outputs relay for a log and installs it in the local store, verified against its
+    /// digest. Nothing here decides a skip: `read_log` still checks the object and its contents.
+    pub(super) fn fetch_log(
+        spec: &LogStore<'_>,
+        reference: &crate::log::LogRef,
+        relay: &crate::outputs_relay::Client,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), LogError> {
+        use crate::outputs_relay::FetchError;
+        let expired = || check_deadline(deadline).is_err();
+        if expired() {
+            return Err(LogError::Expired);
+        }
+        reference.validate().map_err(LogError::Refused)?;
+        let (Some(object), Some(content)) = (reference.object.as_deref(), reference.content())
+        else {
+            return Ok(());
+        };
+        let open = || {
+            Store::open_mode(
+                spec.root,
+                spec.proof_store,
+                spec.outputs,
+                spec.explicit,
+                true,
+                None,
+                deadline,
+            )
+            .map_err(|error| {
+                if expired() {
+                    LogError::Expired
+                } else {
+                    LogError::Unavailable(format!("the outputs store is unavailable: {error}"))
+                }
+            })
+        };
+        // The store exists before anything is fetched, and stays unlocked while the log is in flight.
+        drop(open()?);
+        let staging = BundleStaging::new(&relay.incoming()).map_err(|error| {
+            LogError::Unavailable(format!(
+                "the outputs relay failed: cannot stage a log: {error}"
+            ))
+        })?;
+        relay
+            .fetch(&content, &staging.path, deadline)
+            .map_err(|error| match error {
+                FetchError::Miss => LogError::Missing("the log is not in the cache".into()),
+                FetchError::Unavailable(message) => {
+                    LogError::Unavailable(format!("the outputs relay failed: {message}"))
+                }
+                FetchError::Refused(message) => {
+                    LogError::Refused(format!("the cached log was refused: {message}"))
+                }
+                FetchError::Expired => LogError::Expired,
+            })?;
+        let store = open()?;
+        copy_member(
+            &store,
+            &staging.path,
+            object,
+            false,
+            crate::log::MAX_STORED as u64,
+            deadline,
+        )
+        .map_err(|error| match error {
+            BundleError::Expired => LogError::Expired,
+            BundleError::Miss => LogError::Missing("the log is not in the cache".into()),
+            BundleError::Refused(message) => {
+                LogError::Refused(format!("the cached log was refused: {message}"))
+            }
+            BundleError::Unavailable(message) => {
+                LogError::Unavailable(format!("the outputs relay failed: {message}"))
+            }
         })
     }
 
@@ -3457,9 +3776,17 @@ mod unix {
             return Ok(Pruned::default());
         }
         let mut marked = BTreeSet::new();
-        // A later import can name removed outputs; restore then refuses and the command runs.
-        proof_marks(proof_store, proof_limit, &manifests, &mut marked)?;
+        // The objects to keep: those a kept manifest names, and those that hold a log a proof names.
         let mut objects = BTreeSet::new();
+        // A later import can name removed outputs; restore then refuses and the command runs.
+        proof_marks(
+            proof_store,
+            proof_limit,
+            &manifests,
+            &candidates,
+            &mut marked,
+            &mut objects,
+        )?;
         let mut dead = Vec::new();
         for manifest in &manifests {
             if marked.contains(manifest.hash.as_str())
@@ -8789,5 +9116,341 @@ mod derive_tests {
             source.contains("bundleBytes: 512 * MIB"),
             "the action limit moved"
         );
+    }
+}
+/// The log as an object in the outputs store: stored, read, kept by the proofs that name it,
+/// listed and exported as a bundle of one, and fetched through a relay.
+#[cfg(all(test, unix))]
+mod log_store_tests {
+    use super::*;
+    use crate::log::{Body, LogRef, Recorder, Stream};
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Dir(PathBuf);
+    impl Dir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "stoop-log-store-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(std::fs::canonicalize(path).unwrap())
+        }
+        fn store(&self) -> (PathBuf, PathBuf) {
+            let proof_store = self.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            (proof_store, outputs)
+        }
+        fn object(&self, reference: &LogRef) -> PathBuf {
+            let object = reference.object.as_ref().unwrap();
+            self.0
+                .join(".stoop/outputs/v1/objects")
+                .join(&object[..2])
+                .join(&object[2..])
+        }
+    }
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn spec<'a>(root: &'a Path, proof_store: &'a Path, outputs: &'a Path) -> LogStore<'a> {
+        LogStore {
+            root,
+            proof_store,
+            outputs,
+            explicit: false,
+            implicit_proof: true,
+        }
+    }
+
+    fn body(text: &str) -> Body {
+        let mut recorder = Recorder::new(1 << 20, 3 << 20);
+        recorder.push(Stream::Out, text.as_bytes());
+        recorder.push(Stream::Err, b"a warning\n");
+        recorder.finish().body
+    }
+
+    fn proof_with(log: Option<LogRef>) -> Proof {
+        let mut proof: Proof =
+            serde_json::from_str(r#"{"created":1,"argv":[],"env":{},"inputs":[]}"#).unwrap();
+        proof.log = log;
+        proof
+    }
+
+    #[test]
+    fn a_log_is_stored_as_an_object_named_by_its_stored_bytes_and_read_back() {
+        let dir = Dir::new();
+        let (proof_store, outputs) = dir.store();
+        let spec = spec(&dir.0, &proof_store, &outputs);
+        let original = body("built 12 crates\n");
+        let stored = store_log(&spec, 7, &original).unwrap();
+        let reference = stored.reference.clone();
+        reference.validate().unwrap();
+        assert_eq!(reference.created, 7);
+        let file = dir.object(&reference);
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(
+            blake3::hash(&bytes).to_hex().as_str(),
+            reference.object.as_deref().unwrap()
+        );
+        assert_eq!(bytes.len() as u64, reference.size);
+        drop(stored);
+        assert_eq!(read_log(&spec, &reference).unwrap(), original);
+
+        // The control: a log that is not there is missing, not empty and not an error.
+        std::fs::remove_file(&file).unwrap();
+        let missing = read_log(&spec, &reference).unwrap_err();
+        assert_eq!(
+            missing,
+            LogError::Missing("the log is not in the outputs store".into())
+        );
+    }
+
+    #[test]
+    fn a_log_that_is_not_what_the_proof_names_is_refused_not_replayed() {
+        let dir = Dir::new();
+        let (proof_store, outputs) = dir.store();
+        let spec = spec(&dir.0, &proof_store, &outputs);
+        let stored = store_log(&spec, 7, &body("one\n")).unwrap();
+        let reference = stored.reference.clone();
+        drop(stored);
+        let file = dir.object(&reference);
+        let good = std::fs::read(&file).unwrap();
+
+        std::fs::write(&file, b"something else entirely").unwrap();
+        let error = read_log(&spec, &reference).unwrap_err();
+        assert!(
+            matches!(&error, LogError::Refused(message) if message.contains("does not match its digest")),
+            "{error}"
+        );
+        // The control: the same bytes put back are read again.
+        std::fs::write(&file, &good).unwrap();
+        assert!(read_log(&spec, &reference).is_ok());
+
+        // A proof whose totals say something else than the stored log is refused as well.
+        let mut lying = reference.clone();
+        lying.bytes += 1;
+        assert!(matches!(
+            read_log(&spec, &lying),
+            Err(LogError::Refused(message)) if message.contains("totals")
+        ));
+    }
+
+    #[test]
+    fn a_log_of_nothing_needs_no_object_and_no_store() {
+        let dir = Dir::new();
+        let (proof_store, outputs) = dir.store();
+        let spec = spec(&dir.0, &proof_store, &outputs);
+        let stored = store_log(&spec, 7, &Body::default()).unwrap();
+        assert_eq!(stored.reference, LogRef::empty(7));
+        assert!(!outputs.exists(), "nothing may be created for an empty log");
+        assert_eq!(read_log(&spec, &stored.reference).unwrap(), Body::default());
+    }
+
+    #[test]
+    fn a_log_a_proof_names_survives_pruning_is_listed_and_exported_and_an_orphan_goes() {
+        let dir = Dir::new();
+        let (proof_store, outputs) = dir.store();
+        let spec = spec(&dir.0, &proof_store, &outputs);
+        let stored = store_log(&spec, 7, &body("kept\n")).unwrap();
+        let reference = stored.reference.clone();
+        let kept = dir.object(&reference);
+        let other = store_log(&spec, 8, &body("orphaned\n")).unwrap();
+        let orphan_reference = other.reference.clone();
+        let orphan = dir.object(&orphan_reference);
+        drop((stored, other));
+        crate::proof::Store::new(proof_store.clone())
+            .save("k", proof_with(Some(reference.clone())))
+            .unwrap();
+
+        // Only the log a proof names is a bundle, and it is one object named apart from outputs.
+        let listed = list_bundles(&dir.0, &proof_store, &outputs, false).unwrap();
+        assert_eq!(
+            listed,
+            vec![Bundle {
+                content: reference.content().unwrap(),
+                objects: 1,
+                bytes: reference.size,
+            }]
+        );
+        let into = dir.0.join("export");
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&into)
+                .unwrap();
+        }
+        let exported = export_bundle(
+            &dir.0,
+            &proof_store,
+            &outputs,
+            false,
+            &reference.content().unwrap(),
+            &into,
+        )
+        .unwrap();
+        assert_eq!(exported.objects, 1);
+        let object = reference.object.as_ref().unwrap();
+        assert_eq!(
+            std::fs::read(into.join("objects").join(&object[..2]).join(&object[2..])).unwrap(),
+            std::fs::read(&kept).unwrap()
+        );
+        // The orphan is not offered.
+        let into = dir.0.join("export-orphan");
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&into)
+                .unwrap();
+        }
+        assert!(export_bundle(
+            &dir.0,
+            &proof_store,
+            &outputs,
+            false,
+            &crate::log::object_content(orphan_reference.object.as_ref().unwrap()),
+            &into
+        )
+        .is_err());
+
+        let pruned = prune(&dir.0, &proof_store, &outputs, false, 0).unwrap();
+        assert_eq!((pruned.manifests, pruned.objects), (0, 1));
+        assert!(kept.exists());
+        assert!(!orphan.exists());
+
+        // The control: once no proof names it, the same log goes.
+        crate::proof::Store::new(proof_store.clone())
+            .save("k", proof_with(None))
+            .unwrap();
+        let pruned = prune(&dir.0, &proof_store, &outputs, false, 0).unwrap();
+        assert_eq!(pruned.objects, 1);
+        assert!(!kept.exists());
+        assert!(list_bundles(&dir.0, &proof_store, &outputs, false)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_log_a_proof_file_names_wrongly_makes_the_file_invalid_before_anything_is_deleted() {
+        let dir = Dir::new();
+        let (proof_store, outputs) = dir.store();
+        let spec = spec(&dir.0, &proof_store, &outputs);
+        let stored = store_log(&spec, 7, &body("kept\n")).unwrap();
+        let reference = stored.reference.clone();
+        drop(stored);
+        let mut bad = reference.clone();
+        bad.object = Some("not a digest".into());
+        crate::proof::Store::new(proof_store.clone())
+            .save("k", proof_with(Some(bad)))
+            .unwrap();
+        assert!(prune(&dir.0, &proof_store, &outputs, false, 0).is_err());
+        assert!(dir.object(&reference).exists());
+    }
+
+    /// A relay that answers one fetch with `reply`, after `serve` has put what it likes into the
+    /// directory it was asked to fill.
+    fn relay(
+        dir: &Path,
+        serve: impl FnOnce(&Path) + Send + 'static,
+        reply: &'static str,
+    ) -> crate::outputs_relay::Client {
+        let socket = dir.join("relay.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request: serde_json::Value = crate::pass::read_frame(&mut stream).unwrap();
+            let into = PathBuf::from(request["into"].as_str().unwrap());
+            std::fs::create_dir_all(&into).unwrap();
+            serve(&into);
+            let bytes = reply.as_bytes();
+            stream
+                .write_all(&(bytes.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(bytes).unwrap();
+        });
+        crate::outputs_relay::Client::for_test(socket)
+    }
+
+    fn put_object(into: &Path, object: &str, bytes: &[u8]) {
+        let shard = into.join("objects").join(&object[..2]);
+        std::fs::create_dir_all(&shard).unwrap();
+        std::fs::write(shard.join(&object[2..]), bytes).unwrap();
+    }
+
+    #[test]
+    fn a_log_comes_through_the_relay_and_only_if_it_is_the_one_the_proof_names() {
+        // The cache side: a store that holds the log.
+        let cache = Dir::new();
+        let (cache_proof, cache_outputs) = cache.store();
+        let cache_spec = spec(&cache.0, &cache_proof, &cache_outputs);
+        let stored = store_log(&cache_spec, 7, &body("from the cache\n")).unwrap();
+        let reference = stored.reference.clone();
+        drop(stored);
+        let object = reference.object.clone().unwrap();
+        let bytes = std::fs::read(cache.object(&reference)).unwrap();
+
+        let fetch = |reply: &'static str, serve: Box<dyn FnOnce(&Path) + Send>| {
+            let job = Dir::new();
+            let (proof_store, outputs) = job.store();
+            let client = relay(&job.0, serve, reply);
+            let spec = spec(&job.0, &proof_store, &outputs);
+            let result = fetch_log(&spec, &reference, &client, None);
+            let read = result.as_ref().ok().map(|()| read_log(&spec, &reference));
+            (result, read)
+        };
+
+        let (served, read) = {
+            let object = object.clone();
+            let bytes = bytes.clone();
+            fetch(
+                r#"{"status":"hit"}"#,
+                Box::new(move |into| put_object(into, &object, &bytes)),
+            )
+        };
+        assert_eq!(served, Ok(()));
+        assert_eq!(read.unwrap().unwrap(), body("from the cache\n"));
+
+        let (missed, _) = fetch(r#"{"status":"miss"}"#, Box::new(|_| {}));
+        assert_eq!(
+            missed,
+            Err(LogError::Missing("the log is not in the cache".into()))
+        );
+
+        let (failed, _) = fetch(
+            r#"{"status":"error","kind":"unavailable","message":"cache is down"}"#,
+            Box::new(|_| {}),
+        );
+        assert!(
+            matches!(&failed, Err(LogError::Unavailable(message))
+            if message.starts_with("the outputs relay failed:") && message.contains("cache is down")),
+            "{failed:?}"
+        );
+
+        // A hit that holds other bytes than the digest names installs nothing.
+        let (forged, _) = {
+            let object = object.clone();
+            fetch(
+                r#"{"status":"hit"}"#,
+                Box::new(move |into| put_object(into, &object, b"forged")),
+            )
+        };
+        assert!(
+            matches!(&forged, Err(LogError::Refused(message))
+            if message.starts_with("the cached log was refused:")),
+            "{forged:?}"
+        );
+
+        // A hit with nothing in it is refused too.
+        let (empty, _) = fetch(r#"{"status":"hit"}"#, Box::new(|_| {}));
+        assert!(matches!(empty, Err(LogError::Refused(_))));
     }
 }

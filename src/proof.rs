@@ -443,6 +443,23 @@ pub struct ProofSummary {
     pub log: Option<u64>,
 }
 
+/// What a proof file keeps in the outputs store.
+#[cfg(unix)]
+pub(crate) enum OutputReference<'a> {
+    /// The manifest of a captured set of files.
+    Manifest(&'a str),
+    /// The object that holds a log.
+    Log(&'a str),
+}
+
+#[cfg(unix)]
+fn is_hex_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 pub struct Store {
     dir: PathBuf,
 }
@@ -890,13 +907,14 @@ impl Store {
         Ok(removed)
     }
 
-    /// Older proof formats contribute no marks, but must still have a valid envelope.
-    /// Current proofs use the same decoder as a lookup. Future versions refuse.
+    /// Reports the stored things a proof file keeps alive: each captured set's manifest and each
+    /// log's object. Older proof formats contribute no marks, but must still have a valid
+    /// envelope. Current proofs use the same decoder as a lookup. Future versions refuse.
     #[cfg(unix)]
-    pub(crate) fn visit_manifest_references(
+    pub(crate) fn visit_output_references(
         bytes: &[u8],
         filename: &str,
-        mut mark: impl FnMut(&str) -> io::Result<()>,
+        mut mark: impl FnMut(OutputReference<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         #[derive(Deserialize)]
         struct Envelope {
@@ -919,20 +937,20 @@ impl Store {
             return Err(invalid());
         }
         for proof in file.proofs {
-            let Some(restore) = proof.restore else {
-                continue;
-            };
-            let hash = restore
-                .manifest
-                .strip_prefix("m-")
-                .filter(|hash| {
-                    hash.len() == 64
-                        && hash
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-                })
-                .ok_or_else(invalid)?;
-            mark(hash)?;
+            if let Some(restore) = &proof.restore {
+                let hash = restore
+                    .manifest
+                    .strip_prefix("m-")
+                    .filter(|hash| is_hex_digest(hash))
+                    .ok_or_else(invalid)?;
+                mark(OutputReference::Manifest(hash))?;
+            }
+            if let Some(log) = &proof.log {
+                log.validate().map_err(|_| invalid())?;
+                if let Some(object) = log.object.as_deref() {
+                    mark(OutputReference::Log(object))?;
+                }
+            }
         }
         Ok(())
     }

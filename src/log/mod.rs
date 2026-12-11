@@ -118,12 +118,17 @@ impl LogRef {
     /// The digest that names the log's cache entry, kept apart from the digest of an output set.
     /// `None` for a command that printed nothing.
     pub(crate) fn content(&self) -> Option<String> {
-        let object = self.object.as_ref()?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"stoop.outputs.log/1\0");
-        hasher.update(object.as_bytes());
-        Some(hasher.finalize().to_hex().to_string())
+        self.object.as_deref().map(object_content)
     }
+}
+
+/// The digest that names the cache entry holding the log object with this digest. A different
+/// preimage from an output set's, so the two kinds of entry cannot share a name.
+pub(crate) fn object_content(object: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"stoop.outputs.log/1\0");
+    hasher.update(object.as_bytes());
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Which stream a record came from. `Both` means stdout and stderr were the same file or pipe
