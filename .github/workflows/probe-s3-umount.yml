@@ -1,0 +1,76 @@
+name: Probe S3 umount forensics
+
+# Probe only. Runs on pushes to its own branch and never on a pull request.
+on:
+  push:
+    branches:
+      - probe/s3-umount-forensics
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    name: Forensic loop (${{ matrix.runner }}, ${{ matrix.mode }} ${{ matrix.part }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 1}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 2}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: jest, part: 3}
+          - {runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, mode: walk, part: 1}
+          - {runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, mode: jest, part: 1}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install measurement prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools nfs-common
+          rustup target add '${{ matrix.target }}'
+          sudo -n sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Build the patched baseline at 45032cc8
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-before-target
+        run: |
+          set -eu
+          base=45032cc8e3df186da6885d1b30566d9c02921448
+          git fetch --no-tags --depth=1 origin "$base"
+          test "$(git rev-parse FETCH_HEAD)" = "$base"
+          mkdir "$RUNNER_TEMP/stoop-before-src"
+          git archive "$base" | tar -x -C "$RUNNER_TEMP/stoop-before-src"
+          python3 scripts/probe-s3-umount.py patch "$RUNNER_TEMP/stoop-before-src/src/overlay/launch_linux.rs"
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/stoop-before-src/Cargo.toml" \
+            --target '${{ matrix.target }}' --bin stoop
+      - name: Build the candidate release
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/stoop-release
+        run: cargo build --locked --release --target '${{ matrix.target }}' --bin stoop
+      - name: Record the runner
+        run: |
+          uname -a
+          cat /etc/os-release | head -3
+          nproc
+          free -m
+          cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || true
+          printf 'RUNNER_TOOL_CACHE=%s\n' "$RUNNER_TOOL_CACHE"
+          ulimit -n
+      - name: Loop the fuse-sudo invocation of the benchmark
+        run: |
+          python3 scripts/probe-s3-umount.py loop \
+            --diag "$RUNNER_TEMP/stoop-before-target/${{ matrix.target }}/release/stoop" \
+            --candidate "$RUNNER_TEMP/stoop-release/${{ matrix.target }}/release/stoop" \
+            --seconds 1500 --mode '${{ matrix.mode }}' \
+            --out "$RUNNER_TEMP/probe-out"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-${{ matrix.runner }}-${{ matrix.mode }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/probe-out/
+          if-no-files-found: warn
