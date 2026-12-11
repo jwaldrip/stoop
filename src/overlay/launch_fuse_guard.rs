@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{marker, read_message, write_message, Finished, Report, Request, CONTROL_TIMEOUT};
+use crate::overlay::launch::RootLock;
 
 const MOUNT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -173,7 +174,7 @@ fn lock_directory() -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn lock_at(directory: &Path, root: &Path) -> io::Result<File> {
+fn lock_at(directory: &Path, root: &Path) -> io::Result<RootLock> {
     let name = blake3::hash(root.as_os_str().as_bytes())
         .to_hex()
         .to_string();
@@ -191,13 +192,10 @@ fn lock_at(directory: &Path, root: &Path) -> io::Result<File> {
             "unsafe FUSE root lock",
         ));
     }
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(file)
+    RootLock::try_lock(file)
 }
 
-fn root_locks(roots: &[PathBuf]) -> io::Result<Vec<File>> {
+fn root_locks(roots: &[PathBuf]) -> io::Result<Vec<RootLock>> {
     let directory = lock_directory()?;
     let mut order: Vec<_> = roots.iter().collect();
     order.sort();
