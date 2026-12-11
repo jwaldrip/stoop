@@ -407,6 +407,55 @@ pub(crate) fn transfer_shared(
 ) -> Result<Vec<String>, SharedTransferError> {
     unix::transfer_shared(request, client, upload, deadline)
 }
+
+/// Why a fetch from an outputs relay did not leave a restorable bundle in the local store.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BundleError {
+    /// Nothing is stored under the manifest: never uploaded, evicted or expired.
+    Miss,
+    /// The relay or the local store failed, so what the storage holds is unknown.
+    Unavailable(String),
+    /// The relay returned something that does not match the manifest.
+    Refused(String),
+    Expired,
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for BundleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Miss => f.write_str("the outputs are not in the cache"),
+            Self::Unavailable(message) => write!(f, "the outputs relay failed: {message}"),
+            Self::Refused(message) => write!(f, "the cached outputs were refused: {message}"),
+            Self::Expired => f.write_str("outputs fetch deadline expired"),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl From<RestoreError> for BundleError {
+    fn from(error: RestoreError) -> Self {
+        match error {
+            RestoreError::Expired => Self::Expired,
+            RestoreError::MissingCas(message) | RestoreError::Invalid(message) => {
+                Self::Refused(message)
+            }
+        }
+    }
+}
+
+/// Fetch the bundle of the proof's manifest from an outputs relay into the local outputs store.
+/// Ok means the manifest and every object it names are in the store, each verified against its
+/// digest. It is not a decision to skip: a restore still compares and installs from the store.
+#[cfg(unix)]
+pub(crate) fn fetch_bundle(
+    request: RestoreRequest<'_>,
+    relay: &crate::outputs_relay::Client,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), BundleError> {
+    unix::fetch_bundle(request, relay, deadline)
+}
 /// Counts refer to regular content-addressed files, not directories or temporary files.
 #[derive(Default)]
 pub struct StoreCounts {
@@ -3281,6 +3330,189 @@ mod unix {
         result.map_err(SharedTransferError::Failed)
     }
 
+    /// A relay's bundle is untrusted input: nothing is installed unless its bytes hash to the name
+    /// the manifest gives them, and a restore then verifies every object again.
+    pub(super) fn fetch_bundle(
+        request: RestoreRequest<'_>,
+        relay: &crate::outputs_relay::Client,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), BundleError> {
+        use crate::outputs_relay::FetchError;
+        check_deadline(deadline)?;
+        let RestoreRequest {
+            root,
+            proof_store,
+            outputs,
+            explicit,
+            key,
+            proof,
+        } = request;
+        let restore = validate_restore_header(proof, deadline)?;
+        let hash = restore
+            .manifest
+            .strip_prefix("m-")
+            .expect("validated manifest");
+        let open = || {
+            Store::open_mode(root, proof_store, outputs, explicit, true, None, deadline).map_err(
+                |error| {
+                    if check_deadline(deadline).is_err() {
+                        BundleError::Expired
+                    } else {
+                        BundleError::Unavailable(error)
+                    }
+                },
+            )
+        };
+        // The store exists before anything is fetched, and stays unlocked while the bundle is in flight.
+        drop(open()?);
+        let staging = BundleStaging::new(&relay.incoming())
+            .map_err(|error| BundleError::Unavailable(format!("cannot stage a bundle: {error}")))?;
+        relay
+            .fetch(hash, &staging.path, deadline)
+            .map_err(|error| match error {
+                FetchError::Miss => BundleError::Miss,
+                FetchError::Unavailable(message) => BundleError::Unavailable(message),
+                FetchError::Refused(message) => BundleError::Refused(message),
+                FetchError::Expired => BundleError::Expired,
+            })?;
+        check_deadline(deadline)?;
+        let store = open()?;
+        copy_member(
+            &store,
+            &staging.path,
+            hash,
+            true,
+            MAX_MANIFEST as u64,
+            deadline,
+        )?;
+        let manifest = load_manifest(&store, proof, key, &ParseBudget::default(), deadline)?;
+        let mut seen = BTreeSet::new();
+        for entry in manifest.roots.iter().flat_map(|root| &root.entries) {
+            check_deadline(deadline)?;
+            let Some(object) = entry
+                .id
+                .strip_prefix("f:")
+                .or_else(|| entry.id.strip_prefix("x:"))
+            else {
+                continue;
+            };
+            if !seen.insert(object) || store_member(&store.objects, object, false).is_ok() {
+                continue;
+            }
+            copy_member(
+                &store,
+                &staging.path,
+                object,
+                false,
+                MAX_PROOF_FILE as u64,
+                deadline,
+            )?;
+        }
+        check_deadline(deadline)?;
+        Ok(())
+    }
+
+    /// A fresh path below the relay's incoming directory. The relay creates it; it is removed when
+    /// the fetch is over, whatever its outcome.
+    struct BundleStaging {
+        path: PathBuf,
+    }
+    impl BundleStaging {
+        fn new(incoming: &Path) -> io::Result<Self> {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(incoming)?;
+            let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            Ok(Self {
+                path: incoming.join(format!("fetch-{}-{n}", std::process::id())),
+            })
+        }
+    }
+    impl Drop for BundleStaging {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Copies one bundle member into the store, hashing as it goes. A member that is missing,
+    /// not a regular file, too large or whose bytes do not hash to its name installs nothing.
+    fn copy_member(
+        store: &Store,
+        dir: &Path,
+        hash: &str,
+        manifest: bool,
+        limit: u64,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), BundleError> {
+        let (kind, name) = if manifest {
+            ("manifests", format!("{}.json", &hash[2..]))
+        } else {
+            ("objects", hash[2..].to_owned())
+        };
+        let path = dir.join(kind).join(&hash[..2]).join(name);
+        let what = if manifest { "manifest" } else { "object" };
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(BundleError::Refused(format!(
+                    "the bundle has no {what} {hash}"
+                )));
+            }
+            Err(error) => {
+                return Err(BundleError::Unavailable(format!(
+                    "cannot read the bundle: {error}"
+                )))
+            }
+        };
+        if !metadata.is_file() || metadata.len() > limit {
+            return Err(BundleError::Refused(format!(
+                "the bundle's {what} {hash} is not a regular file within its size limit"
+            )));
+        }
+        let mut input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|error| {
+                BundleError::Unavailable(format!("cannot read the bundle: {error}"))
+            })?;
+        let mut staged =
+            temp(&store.tmp).map_err(|error| BundleError::Unavailable(store_error(error)))?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut total = 0u64;
+        loop {
+            check_deadline(deadline)?;
+            let count = input.read(&mut buffer).map_err(|error| {
+                BundleError::Unavailable(format!("cannot read the bundle: {error}"))
+            })?;
+            if count == 0 {
+                break;
+            }
+            total += count as u64;
+            if total > limit {
+                return Err(BundleError::Refused(format!(
+                    "the bundle's {what} {hash} exceeds its size limit"
+                )));
+            }
+            hasher.update(&buffer[..count]);
+            staged
+                .file
+                .write_all(&buffer[..count])
+                .map_err(|error| BundleError::Unavailable(store_error(error)))?;
+        }
+        if hasher.finalize().to_hex().as_str() != hash {
+            return Err(BundleError::Refused(format!(
+                "the bundle's {what} {hash} does not match its digest"
+            )));
+        }
+        store
+            .install(staged, hash, manifest)
+            .map_err(BundleError::Unavailable)
+    }
+
     pub(super) fn restore_plan(
         request: RestoreRequest<'_>,
         deadline: Option<std::time::Instant>,
@@ -4265,6 +4497,266 @@ mod unix {
                 .restore(deadline)
                 .unwrap();
             assert_eq!(fs::read(consumer.0.join("out/file")).unwrap(), b"payload");
+        }
+
+        fn copy_tree(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        /// A relay that answers one request: `handler` sees it, does what it likes in `into`, and
+        /// returns the response body, or None to hang up.
+        fn one_shot_relay(
+            fixture: &Fixture,
+            handler: impl FnOnce(&Path) -> Option<String> + Send + 'static,
+        ) -> (crate::outputs_relay::Client, std::thread::JoinHandle<()>) {
+            use std::os::unix::net::UnixListener;
+            let socket = fixture.0.join("relay.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server = std::thread::spawn(move || {
+                // A client that gives up before it connects must not leave this thread waiting.
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < until =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(_) => return,
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let request: serde_json::Value = crate::pass::read_frame(&mut stream).unwrap();
+                assert_eq!(request["op"], "fetch");
+                let into = PathBuf::from(request["into"].as_str().unwrap());
+                if let Some(body) = handler(&into) {
+                    stream
+                        .write_all(&(body.len() as u32).to_be_bytes())
+                        .unwrap();
+                    stream.write_all(body.as_bytes()).unwrap();
+                }
+            });
+            (crate::outputs_relay::Client::for_test(socket), server)
+        }
+
+        fn fetch(
+            fixture: &Fixture,
+            proof: &Proof,
+            client: &crate::outputs_relay::Client,
+            deadline: Option<std::time::Instant>,
+        ) -> Result<(), BundleError> {
+            fetch_bundle(
+                RestoreRequest {
+                    root: &fixture.0,
+                    proof_store: &fixture.0.join(".stoop"),
+                    outputs: &fixture.0.join(".stoop/outputs"),
+                    explicit: false,
+                    key: "k",
+                    proof,
+                },
+                client,
+                deadline,
+            )
+        }
+
+        /// Serves a copy of `producer`'s outputs store, damaged by `damage`, then asserts that the
+        /// consumer ends with nothing restorable installed and its tree untouched.
+        fn refused_bundle(
+            damage: impl FnOnce(&Path) + Send + 'static,
+            expected: &str,
+        ) -> (Fixture, Proof, BundleError) {
+            let producer = Fixture::new();
+            let consumer = Fixture::new();
+            let proof = captured_roots(&producer, &[("out", b"payload")]);
+            let source = producer.0.join(".stoop/outputs/v1");
+            let (client, server) = one_shot_relay(&consumer, move |into| {
+                fs::create_dir(into).unwrap();
+                copy_tree(&source.join("objects"), &into.join("objects"));
+                copy_tree(&source.join("manifests"), &into.join("manifests"));
+                damage(into);
+                Some(r#"{"status":"hit"}"#.into())
+            });
+            let error = fetch(&consumer, &proof, &client, None).unwrap_err();
+            server.join().unwrap();
+            assert!(
+                matches!(&error, BundleError::Refused(message) if message.contains(expected)),
+                "{error:?}"
+            );
+            assert!(!consumer.0.join("out").exists());
+            assert!(matches!(
+                plan_until(&consumer, &proof, None),
+                Err(RestoreError::MissingCas(_))
+            ));
+            assert_eq!(
+                fs::read_dir(consumer.0.join("incoming")).unwrap().count(),
+                0
+            );
+            drop(producer);
+            (consumer, proof, error)
+        }
+
+        #[test]
+        fn fetched_bundle_is_installed_without_touching_the_tree_until_restore() {
+            let producer = Fixture::new();
+            let consumer = Fixture::new();
+            let proof = captured_roots(&producer, &[("out", b"payload")]);
+            let source = producer.0.join(".stoop/outputs/v1");
+            let unreferenced = b"not named by the manifest";
+            let stray = {
+                let hash = blake3::hash(unreferenced).to_hex().to_string();
+                (hash[..2].to_owned(), hash[2..].to_owned())
+            };
+            let stray_name = stray.clone();
+            let (client, server) = one_shot_relay(&consumer, move |into| {
+                fs::create_dir(into).unwrap();
+                copy_tree(&source.join("objects"), &into.join("objects"));
+                copy_tree(&source.join("manifests"), &into.join("manifests"));
+                let shard = into.join("objects").join(&stray_name.0);
+                fs::create_dir_all(&shard).unwrap();
+                fs::write(shard.join(&stray_name.1), unreferenced).unwrap();
+                Some(r#"{"status":"hit"}"#.into())
+            });
+            fetch(&consumer, &proof, &client, None).unwrap();
+            server.join().unwrap();
+            // Verified bytes are in the store; nothing is in the tree; no skip was decided.
+            assert!(!consumer.0.join("out").exists());
+            assert!(object(&consumer, b"payload").is_file());
+            assert!(
+                !consumer
+                    .0
+                    .join(".stoop/outputs/v1/objects")
+                    .join(&stray.0)
+                    .join(&stray.1)
+                    .exists(),
+                "an object the manifest does not name was installed"
+            );
+            assert_eq!(
+                fs::read_dir(consumer.0.join("incoming")).unwrap().count(),
+                0
+            );
+            plan_until(&consumer, &proof, None)
+                .unwrap()
+                .restore(None)
+                .unwrap();
+            assert_eq!(fs::read(consumer.0.join("out/file")).unwrap(), b"payload");
+        }
+
+        #[test]
+        fn a_corrupt_object_is_refused_and_never_installed() {
+            let (consumer, _proof, _) = refused_bundle(
+                |into| {
+                    let hash = blake3::hash(b"payload").to_hex().to_string();
+                    fs::write(
+                        into.join("objects").join(&hash[..2]).join(&hash[2..]),
+                        b"PAYLOAD",
+                    )
+                    .unwrap();
+                },
+                "does not match its digest",
+            );
+            assert!(!object(&consumer, b"payload").exists());
+            assert!(!object(&consumer, b"PAYLOAD").exists());
+        }
+
+        #[test]
+        fn a_bundle_missing_an_object_or_the_manifest_is_refused() {
+            refused_bundle(
+                |into| {
+                    let hash = blake3::hash(b"payload").to_hex().to_string();
+                    fs::remove_file(into.join("objects").join(&hash[..2]).join(&hash[2..]))
+                        .unwrap();
+                },
+                "the bundle has no object",
+            );
+            refused_bundle(
+                |into| fs::remove_dir_all(into.join("manifests")).unwrap(),
+                "the bundle has no manifest",
+            );
+        }
+
+        #[test]
+        fn a_link_or_an_oversized_file_in_place_of_an_object_is_refused() {
+            refused_bundle(
+                |into| {
+                    let hash = blake3::hash(b"payload").to_hex().to_string();
+                    let object = into.join("objects").join(&hash[..2]).join(&hash[2..]);
+                    let real = into.join("real");
+                    fs::write(&real, b"payload").unwrap();
+                    fs::remove_file(&object).unwrap();
+                    std::os::unix::fs::symlink(real, object).unwrap();
+                },
+                "is not a regular file",
+            );
+            refused_bundle(
+                |into| {
+                    let hash = blake3::hash(b"payload").to_hex().to_string();
+                    let object = into.join("objects").join(&hash[..2]).join(&hash[2..]);
+                    fs::remove_file(&object).unwrap();
+                    let file = fs::File::create(object).unwrap();
+                    file.set_len(MAX_PROOF_FILE as u64 + 1).unwrap();
+                },
+                "not a regular file within its size limit",
+            );
+        }
+
+        #[test]
+        fn a_miss_a_failure_and_a_late_answer_are_three_different_errors() {
+            use std::time::{Duration, Instant};
+            let producer = Fixture::new();
+            let proof = captured_roots(&producer, &[("out", b"payload")]);
+            type Expect = fn(&BundleError) -> bool;
+            let cases: [(&str, Expect); 3] = [
+                (r#"{"status":"miss"}"#, |error| *error == BundleError::Miss),
+                (
+                    r#"{"status":"error","kind":"forbidden","message":"cache read denied"}"#,
+                    |error| matches!(error, BundleError::Unavailable(m) if m == "forbidden: cache read denied"),
+                ),
+                (
+                    r#"{"status":"error","kind":"refused","message":"a name is not UTF-8"}"#,
+                    |error| matches!(error, BundleError::Refused(m) if m == "a name is not UTF-8"),
+                ),
+            ];
+            for (body, expected) in cases {
+                let consumer = Fixture::new();
+                let (client, server) = one_shot_relay(&consumer, move |_| Some(body.into()));
+                let error = fetch(&consumer, &proof, &client, None).unwrap_err();
+                server.join().unwrap();
+                assert!(expected(&error), "{body}: {error:?}");
+                assert!(!consumer.0.join("out").exists());
+            }
+            let consumer = Fixture::new();
+            let (client, server) = one_shot_relay(&consumer, |_| {
+                std::thread::sleep(Duration::from_millis(500));
+                None
+            });
+            let error = fetch(
+                &consumer,
+                &proof,
+                &client,
+                Some(Instant::now() + Duration::from_millis(100)),
+            )
+            .unwrap_err();
+            assert_eq!(error, BundleError::Expired);
+            server.join().unwrap();
+            // No relay at all is a failure to reach it, never a miss and never a success.
+            let consumer = Fixture::new();
+            let client = crate::outputs_relay::Client::for_test(consumer.0.join("gone.sock"));
+            assert!(matches!(
+                fetch(&consumer, &proof, &client, None),
+                Err(BundleError::Unavailable(_))
+            ));
         }
 
         #[test]

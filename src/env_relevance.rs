@@ -491,6 +491,7 @@ pub(crate) fn requires_mention(name: &str) -> bool {
                 | "STOOP_STORE"
                 | "STOOP_STORE_STATE"
                 | "STOOP_OUTPUTS_STORE"
+                | "STOOP_OUTPUTS_RELAY"
                 | "STOOP_RESTORE"
                 | "STOOP_SYNC"
                 | "STOOP_SYNC_WRITE"
