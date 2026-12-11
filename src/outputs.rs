@@ -717,6 +717,7 @@ pub struct StoredLog {
 
 /// Why a log could not be read or fetched. Each one means the command runs, and none fails the job.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum LogError {
     /// Not there: never stored, evicted or expired.
     Missing(String),
@@ -757,6 +758,7 @@ pub struct PendingLog {
 }
 
 /// Encodes a log and names it. A log that is too large to keep is refused here.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn prepare_log(created: u64, body: &crate::log::Body) -> Result<PendingLog, String> {
     let stored = body.encode();
     if stored.len() > crate::log::MAX_STORED {
@@ -784,7 +786,7 @@ impl PendingLog {
 }
 
 /// Stores the log of a run for the proof that is about to be saved.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub fn store_log(
     spec: &LogStore<'_>,
     created: u64,
@@ -794,6 +796,7 @@ pub fn store_log(
 }
 
 /// Reads a log from the local outputs store.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn read_log(
     spec: &LogStore<'_>,
     reference: &crate::log::LogRef,

@@ -915,6 +915,8 @@ fn completed_remote_lookup_imports_and_skips() {
     let mut command = work.command();
     command
         .env("STOOP_STORE", &second_store)
+        // Git sync carries proofs, not logs, so a run that keeps logs would not take the proof.
+        .env("STOOP_NO_OUTPUTS", "1")
         .args(["run", "--root", ".", "--key", "deadline", "--sync", "git"])
         .args(CONTROL_ENV_OPTIONS)
         .args(["--", "sh", "-c", SCRIPT]);

@@ -110,9 +110,9 @@ jobs:
     env:
       RECORDED_CONTENT: ${{ needs.record.outputs.content }}
       RECORDED_MANIFEST: ${{ needs.record.outputs.manifest }}
-      RECORDED_LOG: ${{ needs.record.outputs.log }}
     outputs:
       manifest: ${{ steps.record.outputs.manifest }}
+      log: ${{ steps.record.outputs.log }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -147,9 +147,16 @@ jobs:
           # not the first one, so the cache already holds the bundle and nothing new is saved.
           test "$content" = "$RECORDED_CONTENT"
           test "$manifest" != "$RECORDED_MANIFEST"
-          # The command printed the same, so the log is the same entry too.
-          stoop outputs list --store "$STOOP_STORE" --outputs-store "$STOOP_OUTPUTS_STORE" | cut -f1 | grep -Fx "$RECORDED_LOG" > /dev/null
-          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+          # This recording kept a log of its own. The two streams reach stoop through two pipes, so
+          # the order of their lines is approximate and the log may or may not be the first one's.
+          listing="$(stoop outputs list --store "$STOOP_STORE" --outputs-store "$STOOP_OUTPUTS_STORE")"
+          test "$(printf '%s\n' "$listing" | wc -l)" = 2
+          logcontent="$(printf '%s\n' "$listing" | cut -f1 | grep -Fxv "$content")"
+          test "${#logcontent}" = 64
+          {
+            echo "manifest=$manifest"
+            echo "log=$logcontent"
+          } >> "$GITHUB_OUTPUT"
           echo 'Recorded again under another proof; the post step finds the bundle already saved'
 
   guard:
@@ -246,7 +253,7 @@ jobs:
       actions: write
     env:
       CONTENT: ${{ needs.record.outputs.content }}
-      LOG_CONTENT: ${{ needs.record.outputs.log }}
+      REPUBLISHED_LOG: ${{ needs.republish.outputs.log }}
       RECORDED_MANIFEST: ${{ needs.record.outputs.manifest }}
       REPUBLISHED_MANIFEST: ${{ needs.republish.outputs.manifest }}
       GH_TOKEN: ${{ github.token }}
@@ -276,8 +283,8 @@ jobs:
           test "$REPUBLISHED_MANIFEST" != "$RECORDED_MANIFEST"
           key="stoop-outputs-v2-$CONTENT"
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF" --jq .total_count)" = 1
-          # One entry holds the log of both recordings, which printed the same.
-          logkey="stoop-outputs-v2-$LOG_CONTENT"
+          # The second recording's log is an entry of its own, saved when that job finished.
+          logkey="stoop-outputs-v2-$REPUBLISHED_LOG"
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$logkey&ref=$GITHUB_REF" --jq .total_count)" = 1
           printf 'second recording\n' > e2e-input
           stdout="$RUNNER_TEMP/e2e.out"
@@ -356,7 +363,7 @@ jobs:
 
   cleanup:
     name: Outputs cleanup
-    needs: [record, evict]
+    needs: [record, republish, evict]
     # The evict job's post step saves the bundle again, so it is removed once that job is over.
     if: ${{ always() && needs.record.outputs.content != '' }}
     runs-on: ubuntu-latest
@@ -366,9 +373,11 @@ jobs:
     env:
       CONTENT: ${{ needs.record.outputs.content }}
       LOG_CONTENT: ${{ needs.record.outputs.log }}
+      REPUBLISHED_LOG: ${{ needs.republish.outputs.log }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Remove the bundle and the log
+      - name: Remove the bundle and the logs
         run: |
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=stoop-outputs-v2-$CONTENT&ref=$GITHUB_REF" > /dev/null || true
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=stoop-outputs-v2-$LOG_CONTENT&ref=$GITHUB_REF" > /dev/null || true
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=stoop-outputs-v2-$REPUBLISHED_LOG&ref=$GITHUB_REF" > /dev/null || true

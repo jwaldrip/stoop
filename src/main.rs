@@ -20,6 +20,8 @@ mod input;
 mod job;
 mod journal;
 mod ledger;
+// Capturing output is Unix-only; the rest is still compiled and tested everywhere.
+#[cfg_attr(not(unix), allow(dead_code))]
 mod log;
 #[cfg(unix)]
 mod mcp;

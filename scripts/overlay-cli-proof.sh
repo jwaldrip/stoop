@@ -224,7 +224,9 @@ PATH="$T/tool/bin:$PATH" run_command tool-skip "stoop: skip tool:" \
 printf '#!/bin/sh\nprintf "tool-version-two-is-longer\\n"\n' > "$T/tool/bin/stoop-proof-helper"
 PATH="$T/tool/bin:$PATH" run_command tool-replaced-in-place "stoop: skip tool:" \
   "$W" "$T/tool-store" tool /bin/sh -c "$tool"
-if grep -qF "tool-command-executed" "$T/tool-replaced-in-place.out"; then
+# A skip replays what the recorded run printed, so the old output is there. Only a run of the
+# command would print what the replaced tool says.
+if grep -qF "tool-version-two-is-longer" "$T/tool-replaced-in-place.out"; then
   echo "FAIL a tool replaced in place ran the command"
   cat "$T/tool-replaced-in-place.out"
   fail=1
