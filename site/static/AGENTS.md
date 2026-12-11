@@ -111,7 +111,7 @@ The overlay's limits include:
 - The clock and randomness. A proof expires after 7 days by default. `STOOP_FULL=1` re-runs everything without skipping.
 - Files outside the repository, including toolchains, and changes made by another process during the run.
 - The repository root's directory listing, permission bits other than the execute bit, owners, timestamps, free space, filesystem type, the checkout's absolute path and hard-link relationships.
-- Output the command writes outside the repository. Repository outputs must still be in place for a skip unless captured with `--restore`.
+- Output the command writes outside the repository. Repository outputs must still be in place for a skip unless stoop kept a copy: it keeps what the run created, or the paths named with `--restore`.
 
 Read https://stoop.build/docs/blind-spots.html before you tell someone that a skip is safe.
 
