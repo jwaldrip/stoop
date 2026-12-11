@@ -37,7 +37,7 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var require_tunnel = __commonJS({
   "node_modules/tunnel/lib/tunnel.js"(exports2) {
     "use strict";
-    var net = require("net");
+    var net2 = require("net");
     var tls = require("tls");
     var http3 = require("http");
     var https3 = require("https");
@@ -964,7 +964,7 @@ var require_util = __commonJS({
     var { kDestroyed, kBodyUsed, kListeners, kBody } = require_symbols();
     var { IncomingMessage } = require("node:http");
     var stream = require("node:stream");
-    var net = require("node:net");
+    var net2 = require("node:net");
     var { Blob: Blob2 } = require("node:buffer");
     var nodeUtil = require("node:util");
     var { stringify } = require("node:querystring");
@@ -1072,14 +1072,14 @@ var require_util = __commonJS({
         }
         const port = url2.port != null ? url2.port : url2.protocol === "https:" ? 443 : 80;
         let origin = url2.origin != null ? url2.origin : `${url2.protocol || ""}//${url2.hostname || ""}:${port}`;
-        let path18 = url2.path != null ? url2.path : `${url2.pathname || ""}${url2.search || ""}`;
+        let path19 = url2.path != null ? url2.path : `${url2.pathname || ""}${url2.search || ""}`;
         if (origin[origin.length - 1] === "/") {
           origin = origin.slice(0, origin.length - 1);
         }
-        if (path18 && path18[0] !== "/") {
-          path18 = `/${path18}`;
+        if (path19 && path19[0] !== "/") {
+          path19 = `/${path19}`;
         }
-        return new URL(`${origin}${path18}`);
+        return new URL(`${origin}${path19}`);
       }
       if (!isHttpOrHttpsPrefixed(url2.origin || url2.protocol)) {
         throw new InvalidArgumentError("Invalid URL protocol: the URL must start with `http:` or `https:`.");
@@ -1109,7 +1109,7 @@ var require_util = __commonJS({
       }
       assert4(typeof host === "string");
       const servername = getHostname(host);
-      if (net.isIP(servername)) {
+      if (net2.isIP(servername)) {
         return "";
       }
       return servername;
@@ -1530,39 +1530,39 @@ var require_diagnostics = __commonJS({
       });
       diagnosticsChannel.channel("undici:client:sendHeaders").subscribe((evt) => {
         const {
-          request: { method, path: path18, origin }
+          request: { method, path: path19, origin }
         } = evt;
-        debuglog("sending request to %s %s/%s", method, origin, path18);
+        debuglog("sending request to %s %s/%s", method, origin, path19);
       });
       diagnosticsChannel.channel("undici:request:headers").subscribe((evt) => {
         const {
-          request: { method, path: path18, origin },
+          request: { method, path: path19, origin },
           response: { statusCode }
         } = evt;
         debuglog(
           "received response to %s %s/%s - HTTP %d",
           method,
           origin,
-          path18,
+          path19,
           statusCode
         );
       });
       diagnosticsChannel.channel("undici:request:trailers").subscribe((evt) => {
         const {
-          request: { method, path: path18, origin }
+          request: { method, path: path19, origin }
         } = evt;
-        debuglog("trailers received from %s %s/%s", method, origin, path18);
+        debuglog("trailers received from %s %s/%s", method, origin, path19);
       });
       diagnosticsChannel.channel("undici:request:error").subscribe((evt) => {
         const {
-          request: { method, path: path18, origin },
+          request: { method, path: path19, origin },
           error: error2
         } = evt;
         debuglog(
           "request to %s %s/%s errored - %s",
           method,
           origin,
-          path18,
+          path19,
           error2.message
         );
       });
@@ -1611,9 +1611,9 @@ var require_diagnostics = __commonJS({
         });
         diagnosticsChannel.channel("undici:client:sendHeaders").subscribe((evt) => {
           const {
-            request: { method, path: path18, origin }
+            request: { method, path: path19, origin }
           } = evt;
-          debuglog("sending request to %s %s/%s", method, origin, path18);
+          debuglog("sending request to %s %s/%s", method, origin, path19);
         });
       }
       diagnosticsChannel.channel("undici:websocket:open").subscribe((evt) => {
@@ -1676,7 +1676,7 @@ var require_request = __commonJS({
     var kHandler = /* @__PURE__ */ Symbol("handler");
     var Request = class {
       constructor(origin, {
-        path: path18,
+        path: path19,
         method,
         body: body2,
         headers,
@@ -1691,11 +1691,11 @@ var require_request = __commonJS({
         expectContinue,
         servername
       }, handler) {
-        if (typeof path18 !== "string") {
+        if (typeof path19 !== "string") {
           throw new InvalidArgumentError("path must be a string");
-        } else if (path18[0] !== "/" && !(path18.startsWith("http://") || path18.startsWith("https://")) && method !== "CONNECT") {
+        } else if (path19[0] !== "/" && !(path19.startsWith("http://") || path19.startsWith("https://")) && method !== "CONNECT") {
           throw new InvalidArgumentError("path must be an absolute URL or start with a slash");
-        } else if (invalidPathRegex.test(path18)) {
+        } else if (invalidPathRegex.test(path19)) {
           throw new InvalidArgumentError("invalid request path");
         }
         if (typeof method !== "string") {
@@ -1761,7 +1761,7 @@ var require_request = __commonJS({
         this.completed = false;
         this.aborted = false;
         this.upgrade = upgrade || null;
-        this.path = query ? buildURL(path18, query) : path18;
+        this.path = query ? buildURL(path19, query) : path19;
         this.origin = origin;
         this.idempotent = idempotent == null ? method === "HEAD" || method === "GET" : idempotent;
         this.blocking = blocking == null ? false : blocking;
@@ -2510,7 +2510,7 @@ var require_timers = __commonJS({
 var require_connect = __commonJS({
   "node_modules/undici/lib/core/connect.js"(exports2, module2) {
     "use strict";
-    var net = require("node:net");
+    var net2 = require("node:net");
     var assert4 = require("node:assert");
     var util4 = require_util();
     var { InvalidArgumentError, ConnectTimeoutError } = require_errors();
@@ -2606,7 +2606,7 @@ var require_connect = __commonJS({
         } else {
           assert4(!httpSocket, "httpSocket can only be sent on TLS update");
           port = port || 80;
-          socket = net.connect({
+          socket = net2.connect({
             highWaterMark: 64 * 1024,
             // Same as nodejs fs streams.
             ...options,
@@ -6454,7 +6454,7 @@ var require_client_h1 = __commonJS({
       return method !== "GET" && method !== "HEAD" && method !== "OPTIONS" && method !== "TRACE" && method !== "CONNECT";
     }
     function writeH1(client, request) {
-      const { method, path: path18, host, upgrade, blocking, reset } = request;
+      const { method, path: path19, host, upgrade, blocking, reset } = request;
       let { body: body2, headers, contentLength: contentLength2 } = request;
       const expectsPayload = method === "PUT" || method === "POST" || method === "PATCH" || method === "QUERY" || method === "PROPFIND" || method === "PROPPATCH";
       if (util4.isFormDataLike(body2)) {
@@ -6535,7 +6535,7 @@ var require_client_h1 = __commonJS({
       if (blocking) {
         socket[kBlocking] = true;
       }
-      let header = `${method} ${path18} HTTP/1.1\r
+      let header = `${method} ${path19} HTTP/1.1\r
 `;
       if (typeof host === "string") {
         header += `host: ${host}\r
@@ -7064,7 +7064,7 @@ var require_client_h2 = __commonJS({
     }
     function writeH2(client, request) {
       const session = client[kHTTP2Session];
-      const { method, path: path18, host, upgrade, expectContinue, signal, headers: reqHeaders } = request;
+      const { method, path: path19, host, upgrade, expectContinue, signal, headers: reqHeaders } = request;
       let { body: body2 } = request;
       if (upgrade) {
         util4.errorRequest(client, request, new Error("Upgrade not supported for H2"));
@@ -7161,7 +7161,7 @@ var require_client_h2 = __commonJS({
         });
         return true;
       }
-      headers[HTTP2_HEADER_PATH] = path18;
+      headers[HTTP2_HEADER_PATH] = path19;
       headers[HTTP2_HEADER_SCHEME] = "https";
       const expectsPayload = method === "PUT" || method === "POST" || method === "PATCH";
       if (body2 && typeof body2.read === "function") {
@@ -7514,9 +7514,9 @@ var require_redirect_handler = __commonJS({
           return this.handler.onHeaders(statusCode, headers, resume, statusText);
         }
         const { origin, pathname, search } = util4.parseURL(new URL(this.location, this.opts.origin && new URL(this.opts.path, this.opts.origin)));
-        const path18 = search ? `${pathname}${search}` : pathname;
+        const path19 = search ? `${pathname}${search}` : pathname;
         this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
-        this.opts.path = path18;
+        this.opts.path = path19;
         this.opts.origin = origin;
         this.opts.maxRedirections = 0;
         this.opts.query = null;
@@ -7619,7 +7619,7 @@ var require_client = __commonJS({
   "node_modules/undici/lib/dispatcher/client.js"(exports2, module2) {
     "use strict";
     var assert4 = require("node:assert");
-    var net = require("node:net");
+    var net2 = require("node:net");
     var http3 = require("node:http");
     var util4 = require_util();
     var { channels } = require_diagnostics();
@@ -7769,7 +7769,7 @@ var require_client = __commonJS({
         if (maxRequestsPerClient != null && (!Number.isInteger(maxRequestsPerClient) || maxRequestsPerClient < 0)) {
           throw new InvalidArgumentError("maxRequestsPerClient must be a positive number");
         }
-        if (localAddress != null && (typeof localAddress !== "string" || net.isIP(localAddress) === 0)) {
+        if (localAddress != null && (typeof localAddress !== "string" || net2.isIP(localAddress) === 0)) {
           throw new InvalidArgumentError("localAddress must be valid string IP address");
         }
         if (maxResponseSize != null && (!Number.isInteger(maxResponseSize) || maxResponseSize < -1)) {
@@ -7933,7 +7933,7 @@ var require_client = __commonJS({
         const idx = hostname.indexOf("]");
         assert4(idx !== -1);
         const ip = hostname.substring(1, idx);
-        assert4(net.isIP(ip));
+        assert4(net2.isIP(ip));
         hostname = ip;
       }
       client[kConnecting] = true;
@@ -8755,10 +8755,10 @@ var require_proxy_agent = __commonJS({
         };
         const {
           origin,
-          path: path18 = "/",
+          path: path19 = "/",
           headers = {}
         } = opts;
-        opts.path = origin + path18;
+        opts.path = origin + path19;
         if (!("host" in headers) && !("Host" in headers)) {
           const { host } = new URL2(origin);
           headers.host = host;
@@ -10730,20 +10730,20 @@ var require_mock_utils = __commonJS({
       }
       return true;
     }
-    function safeUrl(path18) {
-      if (typeof path18 !== "string") {
-        return path18;
+    function safeUrl(path19) {
+      if (typeof path19 !== "string") {
+        return path19;
       }
-      const pathSegments = path18.split("?");
+      const pathSegments = path19.split("?");
       if (pathSegments.length !== 2) {
-        return path18;
+        return path19;
       }
       const qp = new URLSearchParams(pathSegments.pop());
       qp.sort();
       return [...pathSegments, qp.toString()].join("?");
     }
-    function matchKey(mockDispatch2, { path: path18, method, body: body2, headers }) {
-      const pathMatch = matchValue(mockDispatch2.path, path18);
+    function matchKey(mockDispatch2, { path: path19, method, body: body2, headers }) {
+      const pathMatch = matchValue(mockDispatch2.path, path19);
       const methodMatch = matchValue(mockDispatch2.method, method);
       const bodyMatch = typeof mockDispatch2.body !== "undefined" ? matchValue(mockDispatch2.body, body2) : true;
       const headersMatch = matchHeaders(mockDispatch2, headers);
@@ -10765,7 +10765,7 @@ var require_mock_utils = __commonJS({
     function getMockDispatch(mockDispatches, key) {
       const basePath = key.query ? buildURL(key.path, key.query) : key.path;
       const resolvedPath = typeof basePath === "string" ? safeUrl(basePath) : basePath;
-      let matchedMockDispatches = mockDispatches.filter(({ consumed }) => !consumed).filter(({ path: path18 }) => matchValue(safeUrl(path18), resolvedPath));
+      let matchedMockDispatches = mockDispatches.filter(({ consumed }) => !consumed).filter(({ path: path19 }) => matchValue(safeUrl(path19), resolvedPath));
       if (matchedMockDispatches.length === 0) {
         throw new MockNotMatchedError(`Mock dispatch not matched for path '${resolvedPath}'`);
       }
@@ -10803,9 +10803,9 @@ var require_mock_utils = __commonJS({
       }
     }
     function buildKey(opts) {
-      const { path: path18, method, body: body2, headers, query } = opts;
+      const { path: path19, method, body: body2, headers, query } = opts;
       return {
-        path: path18,
+        path: path19,
         method,
         body: body2,
         headers,
@@ -11268,10 +11268,10 @@ var require_pending_interceptors_formatter = __commonJS({
       }
       format(pendingInterceptors) {
         const withPrettyHeaders = pendingInterceptors.map(
-          ({ method, path: path18, data: { statusCode }, persist, times, timesInvoked, origin }) => ({
+          ({ method, path: path19, data: { statusCode }, persist, times, timesInvoked, origin }) => ({
             Method: method,
             Origin: origin,
-            Path: path18,
+            Path: path19,
             "Status code": statusCode,
             Persistent: persist ? PERSISTENT : NOT_PERSISTENT,
             Invocations: timesInvoked,
@@ -16150,9 +16150,9 @@ var require_util6 = __commonJS({
         }
       }
     }
-    function validateCookiePath(path18) {
-      for (let i = 0; i < path18.length; ++i) {
-        const code = path18.charCodeAt(i);
+    function validateCookiePath(path19) {
+      for (let i = 0; i < path19.length; ++i) {
+        const code = path19.charCodeAt(i);
         if (code < 32 || // exclude CTLs (0-31)
         code > 126 || // exclude DEL and non-ascii
         code === 59) {
@@ -19072,11 +19072,11 @@ var require_undici = __commonJS({
           if (typeof opts.path !== "string") {
             throw new InvalidArgumentError("invalid opts.path");
           }
-          let path18 = opts.path;
+          let path19 = opts.path;
           if (!opts.path.startsWith("/")) {
-            path18 = `/${path18}`;
+            path19 = `/${path19}`;
           }
-          url2 = new URL(util4.parseOrigin(url2).origin + path18);
+          url2 = new URL(util4.parseOrigin(url2).origin + path19);
         } else {
           if (!opts) {
             opts = typeof url2 === "object" ? url2 : {};
@@ -22114,7 +22114,7 @@ var require_dist = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.Agent = void 0;
-    var net = __importStar(require("net"));
+    var net2 = __importStar(require("net"));
     var http3 = __importStar(require("http"));
     var https_1 = require("https");
     __exportStar(require_helpers(), exports2);
@@ -22154,7 +22154,7 @@ var require_dist = __commonJS({
         if (!this.sockets[name]) {
           this.sockets[name] = [];
         }
-        const fakeSocket = new net.Socket({ writable: false });
+        const fakeSocket = new net2.Socket({ writable: false });
         this.sockets[name].push(fakeSocket);
         this.totalSocketCount++;
         return fakeSocket;
@@ -22366,7 +22366,7 @@ var require_dist2 = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.HttpsProxyAgent = void 0;
-    var net = __importStar(require("net"));
+    var net2 = __importStar(require("net"));
     var tls = __importStar(require("tls"));
     var assert_1 = __importDefault(require("assert"));
     var debug_1 = __importDefault(require_src());
@@ -22375,7 +22375,7 @@ var require_dist2 = __commonJS({
     var parse_proxy_response_1 = require_parse_proxy_response();
     var debug2 = (0, debug_1.default)("https-proxy-agent");
     var setServernameFromNonIpHost = (options) => {
-      if (options.servername === void 0 && options.host && !net.isIP(options.host)) {
+      if (options.servername === void 0 && options.host && !net2.isIP(options.host)) {
         return {
           ...options,
           servername: options.host
@@ -22415,10 +22415,10 @@ var require_dist2 = __commonJS({
           socket = tls.connect(setServernameFromNonIpHost(this.connectOpts));
         } else {
           debug2("Creating `net.Socket`: %o", this.connectOpts);
-          socket = net.connect(this.connectOpts);
+          socket = net2.connect(this.connectOpts);
         }
         const headers = typeof this.proxyHeaders === "function" ? this.proxyHeaders() : { ...this.proxyHeaders };
-        const host = net.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
+        const host = net2.isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
         let payload = `CONNECT ${host}:${opts.port} HTTP/1.1\r
 `;
         if (proxy.username || proxy.password) {
@@ -22451,7 +22451,7 @@ var require_dist2 = __commonJS({
           return socket;
         }
         socket.destroy();
-        const fakeSocket = new net.Socket({ writable: false });
+        const fakeSocket = new net2.Socket({ writable: false });
         fakeSocket.readable = true;
         req.once("socket", (s) => {
           debug2("Replaying proxy buffer for failed request");
@@ -22516,7 +22516,7 @@ var require_dist3 = __commonJS({
     };
     Object.defineProperty(exports2, "__esModule", { value: true });
     exports2.HttpProxyAgent = void 0;
-    var net = __importStar(require("net"));
+    var net2 = __importStar(require("net"));
     var tls = __importStar(require("tls"));
     var debug_1 = __importDefault(require_src());
     var events_1 = require("events");
@@ -22589,7 +22589,7 @@ var require_dist3 = __commonJS({
           socket = tls.connect(this.connectOpts);
         } else {
           debug2("Creating `net.Socket`: %o", this.connectOpts);
-          socket = net.connect(this.connectOpts);
+          socket = net2.connect(this.connectOpts);
         }
         await (0, events_1.once)(socket, "connect");
         return socket;
@@ -29250,9 +29250,9 @@ function getIDToken(aud) {
 
 // src/main.js
 var import_node_fs3 = require("node:fs");
-var import_promises5 = require("node:fs/promises");
+var import_promises6 = require("node:fs/promises");
 var import_node_os3 = __toESM(require("node:os"), 1);
-var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_path5 = __toESM(require("node:path"), 1);
 
 // node_modules/@actions/cache/lib/cache.js
 var path13 = __toESM(require("path"), 1);
@@ -31645,8 +31645,8 @@ var Pattern = class _Pattern {
 
 // node_modules/@actions/glob/lib/internal-search-state.js
 var SearchState = class {
-  constructor(path18, level) {
-    this.path = path18;
+  constructor(path19, level) {
+    this.path = path19;
     this.level = level;
   }
 };
@@ -36744,15 +36744,15 @@ function getRequestUrl(baseUri, operationSpec, operationArguments, fallbackObjec
   let isAbsolutePath = false;
   let requestUrl = replaceAll(baseUri, urlReplacements);
   if (operationSpec.path) {
-    let path18 = replaceAll(operationSpec.path, urlReplacements);
-    if (operationSpec.path === "/{nextLink}" && path18.startsWith("/")) {
-      path18 = path18.substring(1);
+    let path19 = replaceAll(operationSpec.path, urlReplacements);
+    if (operationSpec.path === "/{nextLink}" && path19.startsWith("/")) {
+      path19 = path19.substring(1);
     }
-    if (isAbsoluteUrl(path18)) {
-      requestUrl = path18;
+    if (isAbsoluteUrl(path19)) {
+      requestUrl = path19;
       isAbsolutePath = true;
     } else {
-      requestUrl = appendPath(requestUrl, path18);
+      requestUrl = appendPath(requestUrl, path19);
     }
   }
   const { queryParams, sequenceParams } = calculateQueryParameters(operationSpec, operationArguments, fallbackObject);
@@ -36798,9 +36798,9 @@ function appendPath(url2, pathToAppend) {
   }
   const searchStart = pathToAppend.indexOf("?");
   if (searchStart !== -1) {
-    const path18 = pathToAppend.substring(0, searchStart);
+    const path19 = pathToAppend.substring(0, searchStart);
     const search = pathToAppend.substring(searchStart + 1);
-    newPath = newPath + path18;
+    newPath = newPath + path19;
     if (search) {
       parsedUrl.search = parsedUrl.search ? `${parsedUrl.search}&${search}` : search;
     }
@@ -39680,16 +39680,16 @@ var MatcherView = class {
    * @returns {string|undefined}
    */
   getCurrentTag() {
-    const path18 = this._matcher.path;
-    return path18.length > 0 ? path18[path18.length - 1].tag : void 0;
+    const path19 = this._matcher.path;
+    return path19.length > 0 ? path19[path19.length - 1].tag : void 0;
   }
   /**
    * Get current namespace.
    * @returns {string|undefined}
    */
   getCurrentNamespace() {
-    const path18 = this._matcher.path;
-    return path18.length > 0 ? path18[path18.length - 1].namespace : void 0;
+    const path19 = this._matcher.path;
+    return path19.length > 0 ? path19[path19.length - 1].namespace : void 0;
   }
   /**
    * Get current node's attribute value.
@@ -39697,9 +39697,9 @@ var MatcherView = class {
    * @returns {*}
    */
   getAttrValue(attrName) {
-    const path18 = this._matcher.path;
-    if (path18.length === 0) return void 0;
-    return path18[path18.length - 1].values?.[attrName];
+    const path19 = this._matcher.path;
+    if (path19.length === 0) return void 0;
+    return path19[path19.length - 1].values?.[attrName];
   }
   /**
    * Check if current node has an attribute.
@@ -39707,9 +39707,9 @@ var MatcherView = class {
    * @returns {boolean}
    */
   hasAttr(attrName) {
-    const path18 = this._matcher.path;
-    if (path18.length === 0) return false;
-    const current = path18[path18.length - 1];
+    const path19 = this._matcher.path;
+    if (path19.length === 0) return false;
+    const current = path19[path19.length - 1];
     return current.values !== void 0 && attrName in current.values;
   }
   /**
@@ -39735,18 +39735,18 @@ var MatcherView = class {
    * @returns {number}
    */
   getPosition() {
-    const path18 = this._matcher.path;
-    if (path18.length === 0) return -1;
-    return path18[path18.length - 1].position ?? 0;
+    const path19 = this._matcher.path;
+    if (path19.length === 0) return -1;
+    return path19[path19.length - 1].position ?? 0;
   }
   /**
    * Get current node's repeat counter (occurrence count of this tag name).
    * @returns {number}
    */
   getCounter() {
-    const path18 = this._matcher.path;
-    if (path18.length === 0) return -1;
-    return path18[path18.length - 1].counter ?? 0;
+    const path19 = this._matcher.path;
+    if (path19.length === 0) return -1;
+    return path19[path19.length - 1].counter ?? 0;
   }
   /**
    * Get current node's sibling index (alias for getPosition).
@@ -42996,11 +42996,11 @@ var NativeCRC64 = (() => {
       throw new Error("Module.ENVIRONMENT has been deprecated. To force the environment, use the ENVIRONMENT compile-time option (for example, -sENVIRONMENT=web or -sENVIRONMENT=node)");
     }
     var scriptDirectory = "";
-    function locateFile(path18) {
+    function locateFile(path19) {
       if (Module["locateFile"]) {
-        return Module["locateFile"](path18, scriptDirectory);
+        return Module["locateFile"](path19, scriptDirectory);
       }
-      return scriptDirectory + path18;
+      return scriptDirectory + path19;
     }
     var read_, readAsync, readBinary, setWindowTitle;
     function logExceptionOnExit(e) {
@@ -46053,9 +46053,9 @@ var StorageSharedKeyCredentialPolicy = class extends CredentialPolicy {
    * @param request -
    */
   getCanonicalizedResourceString(request) {
-    const path18 = getURLPath(request.url) || "/";
+    const path19 = getURLPath(request.url) || "/";
     let canonicalizedResourceString = "";
-    canonicalizedResourceString += `/${this.factory.accountName}${path18}`;
+    canonicalizedResourceString += `/${this.factory.accountName}${path19}`;
     const queries = getURLQueries(request.url);
     const lowercaseQueries = {};
     if (queries) {
@@ -46537,9 +46537,9 @@ function storageSharedKeyCredentialPolicy(options) {
     return canonicalizedHeadersStringToSign;
   }
   function getCanonicalizedResourceString(request) {
-    const path18 = getURLPath(request.url) || "/";
+    const path19 = getURLPath(request.url) || "/";
     let canonicalizedResourceString = "";
-    canonicalizedResourceString += `/${options.accountName}${path18}`;
+    canonicalizedResourceString += `/${options.accountName}${path19}`;
     const queries = getURLQueries(request.url);
     const lowercaseQueries = {};
     if (queries) {
@@ -60483,10 +60483,10 @@ var StorageContextClient = class extends StorageClient {
 // node_modules/@azure/storage-blob/dist/esm/utils/utils.common.js
 function escapeURLPath(url2) {
   const urlParsed = new URL(url2);
-  let path18 = urlParsed.pathname;
-  path18 = path18 || "/";
-  path18 = escape2(path18);
-  urlParsed.pathname = path18;
+  let path19 = urlParsed.pathname;
+  path19 = path19 || "/";
+  path19 = escape2(path19);
+  urlParsed.pathname = path19;
   return urlParsed.toString();
 }
 function getProxyUriFromDevConnString(connectionString) {
@@ -60571,9 +60571,9 @@ function escape2(text) {
 }
 function appendToURLPath(url2, name) {
   const urlParsed = new URL(url2);
-  let path18 = urlParsed.pathname;
-  path18 = path18 ? path18.endsWith("/") ? `${path18}${name}` : `${path18}/${name}` : name;
-  urlParsed.pathname = path18;
+  let path19 = urlParsed.pathname;
+  path19 = path19 ? path19.endsWith("/") ? `${path19}${name}` : `${path19}/${name}` : name;
+  urlParsed.pathname = path19;
   return urlParsed.toString();
 }
 function setURLParameter2(url2, name, value) {
@@ -69033,6 +69033,10 @@ var CacheUnavailable = class extends Error {
 };
 function cacheBackend() {
   return {
+    /** Whether the runner offers a cache service at all. */
+    available() {
+      return isFeatureAvailable();
+    },
     /** @param {{key: string, prefix: string}} keys @param {string[]} paths */
     async resolve(keys, paths) {
       if (!isFeatureAvailable()) throw new CacheUnavailable("cache service is unavailable");
@@ -69558,10 +69562,96 @@ function saveState2(core, state3) {
   core.saveState("stoop", JSON.stringify(state3));
 }
 
+// src/lib/relay-launch.js
+var import_node_child_process2 = require("node:child_process");
+var import_promises4 = require("node:fs/promises");
+var import_node_net = __toESM(require("node:net"), 1);
+var import_node_path3 = __toESM(require("node:path"), 1);
+var MAX_SOCKET_BYTES = 100;
+var SECRET_NAMES = ["ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL"];
+function probe(socket) {
+  return new Promise((resolve3) => {
+    const connection = import_node_net.default.connect(socket);
+    connection.once("connect", () => {
+      connection.destroy();
+      resolve3(true);
+    });
+    connection.once("error", () => resolve3(false));
+  });
+}
+var sleep2 = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
+async function startRelay(options) {
+  const { env, base, script, workspace, nodePath = process.execPath, timeoutMs = 5e3, spawnProcess = import_node_child_process2.spawn } = options;
+  const dir = import_node_path3.default.join(base, "relay");
+  const socket = import_node_path3.default.join(dir, "relay.sock");
+  if (Buffer.byteLength(socket) > MAX_SOCKET_BYTES) return { reason: "the socket path is too long" };
+  let child2;
+  let reason;
+  try {
+    await (0, import_promises4.rm)(dir, { recursive: true, force: true });
+    await (0, import_promises4.mkdir)(dir, { recursive: true, mode: 448 });
+    const childEnv2 = { ...env };
+    for (const name of SECRET_NAMES) delete childEnv2[name];
+    child2 = spawnProcess(nodePath, [script, socket, base, workspace], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+      env: childEnv2,
+      windowsHide: true
+    });
+    let exited = false;
+    child2.once("exit", () => {
+      exited = true;
+    });
+    child2.once("error", () => {
+      exited = true;
+    });
+    child2.unref();
+    child2.stdin.on("error", () => {
+    });
+    child2.stdin.end(JSON.stringify({ runtimeToken: env.ACTIONS_RUNTIME_TOKEN ?? "" }));
+    const until = Date.now() + timeoutMs;
+    while (reason === void 0) {
+      if (await probe(socket)) return { pid: child2.pid, socket, dir };
+      if (exited) reason = "the relay exited at start";
+      else if (Date.now() >= until) reason = "the relay did not start listening";
+      else await sleep2(25);
+    }
+  } catch (error2) {
+    reason = error2 instanceof Error ? error2.message : String(error2);
+  }
+  try {
+    child2?.kill("SIGKILL");
+  } catch {
+  }
+  await (0, import_promises4.rm)(dir, { recursive: true, force: true });
+  return { reason };
+}
+async function stopRelay(relay) {
+  if (!relay) return;
+  try {
+    process.kill(relay.pid, "SIGTERM");
+    const until = Date.now() + 2e3;
+    for (; ; ) {
+      try {
+        process.kill(relay.pid, 0);
+      } catch {
+        break;
+      }
+      if (Date.now() >= until) {
+        process.kill(relay.pid, "SIGKILL");
+        break;
+      }
+      await sleep2(25);
+    }
+  } catch {
+  }
+  await (0, import_promises4.rm)(relay.dir, { recursive: true, force: true });
+}
+
 // src/lib/unpack.js
 var import_node_fs2 = require("node:fs");
-var import_promises4 = require("node:fs/promises");
-var import_node_path3 = __toESM(require("node:path"), 1);
+var import_promises5 = require("node:fs/promises");
+var import_node_path4 = __toESM(require("node:path"), 1);
 var import_node_zlib2 = require("node:zlib");
 var ArchiveRefusal = class extends Error {
 };
@@ -69698,18 +69788,18 @@ async function mkdirPrivate(stage, parts, signal) {
   let current = stage;
   for (const part of parts) {
     signal.throwIfAborted();
-    current = import_node_path3.default.join(current, part);
+    current = import_node_path4.default.join(current, part);
     try {
-      await (0, import_promises4.mkdir)(current, { mode: 448 });
+      await (0, import_promises5.mkdir)(current, { mode: 448 });
     } catch (error2) {
       if (error2.code !== "EEXIST") throw error2;
-      if (!(await (0, import_promises4.lstat)(current)).isDirectory()) refuse("a member conflicts with a file");
+      if (!(await (0, import_promises5.lstat)(current)).isDirectory()) refuse("a member conflicts with a file");
     }
   }
 }
 async function writeMember(reader, destination, size, mtime, signal) {
   signal.throwIfAborted();
-  const file = await (0, import_promises4.open)(destination, "wx", 384);
+  const file = await (0, import_promises5.open)(destination, "wx", 384);
   try {
     for (let remaining = size; remaining > 0; ) {
       signal.throwIfAborted();
@@ -69793,18 +69883,18 @@ async function readEntries(reader, stage, prefix2, limits, signal) {
     } else {
       if (parts.length === 0) refuse("the store itself is not a directory");
       await mkdirPrivate(stage, parts.slice(0, -1), signal);
-      await writeMember(reader, import_node_path3.default.join(stage, ...parts), size, mtime, signal);
+      await writeMember(reader, import_node_path4.default.join(stage, ...parts), size, mtime, signal);
     }
     await reader.take(padding(size));
   }
 }
 function memberPrefix(store, workspace) {
-  const relative3 = import_node_path3.default.relative(workspace, store);
-  if (relative3 === "" || import_node_path3.default.isAbsolute(relative3)) refuse("the store is not under the workspace");
-  return relative3.split(import_node_path3.default.sep).join("/");
+  const relative3 = import_node_path4.default.relative(workspace, store);
+  if (relative3 === "" || import_node_path4.default.isAbsolute(relative3)) refuse("the store is not under the workspace");
+  return relative3.split(import_node_path4.default.sep).join("/");
 }
 async function compressionOf(archive) {
-  const file = await (0, import_promises4.open)(archive, "r");
+  const file = await (0, import_promises5.open)(archive, "r");
   try {
     const magic = Buffer.alloc(4);
     const { bytesRead } = await file.read(magic, 0, 4, 0);
@@ -69830,7 +69920,7 @@ async function unpack(archive, stage, store, workspace, overrides = {}) {
     const prefix2 = memberPrefix(store, workspace);
     const compression = await compressionOf(archive);
     signal.throwIfAborted();
-    await (0, import_promises4.mkdir)(stage, { mode: 448 });
+    await (0, import_promises5.mkdir)(stage, { mode: 448 });
     created = true;
     signal.throwIfAborted();
     input = (0, import_node_fs2.createReadStream)(archive);
@@ -69842,7 +69932,7 @@ async function unpack(archive, stage, store, workspace, overrides = {}) {
     await reader.finish();
     signal.throwIfAborted();
   } catch (error2) {
-    if (created) await (0, import_promises4.rm)(stage, { recursive: true, force: true });
+    if (created) await (0, import_promises5.rm)(stage, { recursive: true, force: true });
     if (signal.aborted) throw new ArchiveRefusal("cache unpack was cancelled");
     if (error2 instanceof ArchiveRefusal) throw error2;
     const code = error2?.code;
@@ -69908,15 +69998,15 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
       check(signal);
       await clearStore(store);
       check(signal);
-      const created = await (0, import_promises5.mkdtemp)(import_node_path4.default.join(base, "restore-"));
+      const created = await (0, import_promises6.mkdtemp)(import_node_path5.default.join(base, "restore-"));
       if (status === "abandoned") {
-        await (0, import_promises5.rm)(created, { recursive: true, force: true });
+        await (0, import_promises6.rm)(created, { recursive: true, force: true });
         check(signal);
       }
       work = created;
       check(signal);
-      const archive = import_node_path4.default.join(work, "cache");
-      const staged = import_node_path4.default.join(work, "store");
+      const archive = import_node_path5.default.join(work, "cache");
+      const staged = import_node_path5.default.join(work, "store");
       let found = await cacheApi.resolve(keys, cachePaths(store));
       check(signal);
       if (!found) {
@@ -69933,7 +70023,7 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
       check(signal);
       await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), { ...limits, signal });
       check(signal);
-      const attested = await (0, import_promises5.access)(import_node_path4.default.join(staged, "attest-v1.json")).then(() => true, () => false);
+      const attested = await (0, import_promises6.access)(import_node_path5.default.join(staged, "attest-v1.json")).then(() => true, () => false);
       check(signal);
       if ((role !== "record" || env.ACTIONS_ID_TOKEN_REQUEST_URL !== void 0 || attested) && !await verified(file, env, staged, keys.scope, signal)) {
         check(signal);
@@ -69975,12 +70065,29 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
   } finally {
     if (work) {
       try {
-        await (0, import_promises5.rm)(work, { recursive: true, force: true });
+        await (0, import_promises6.rm)(work, { recursive: true, force: true });
       } catch (error2) {
         warn(coreApi, `cache staging cleanup failed: ${describe(error2)}`);
       }
     }
   }
+}
+async function outputsRelay({ options, env, coreApi, cacheApi, actionDir, base }) {
+  if (!options.outputsRelay || env.RUNNER_OS === "Windows" || !canReadCache(env.ACTIONS_CACHE_MODE)) return void 0;
+  if (cacheApi.available && !cacheApi.available()) return void 0;
+  const script = options.relayScript ?? import_node_path5.default.join(actionDir, "dist", "relay.cjs");
+  const started = await (options.startRelay ?? startRelay)({
+    env,
+    base,
+    script,
+    workspace: env.GITHUB_WORKSPACE ?? process.cwd()
+  });
+  if ("reason" in started) {
+    console.log(`stoop: no outputs relay (${safe(started.reason)}); outputs come only from the outputs store`);
+    return void 0;
+  }
+  console.log(`stoop: outputs relay ready (${safe(import_node_path5.default.basename(started.dir))})`);
+  return started;
 }
 function exportEnvironment(coreApi, env, state3) {
   const set = (name, value) => {
@@ -69996,13 +70103,14 @@ function exportEnvironment(coreApi, env, state3) {
   if (state3.mode === "off") set("STOOP_OFF", "1");
   if (state3.full) set("STOOP_FULL", "1");
   if (state3.role === "record" && state3.mode !== "off" && !state3.shim) set("STOOP_DROP_ON_FAILURE", "1");
+  if (state3.relay) set("STOOP_OUTPUTS_RELAY", state3.relay.socket);
   set("STOOP_STORE_STATE", state3.storeState);
 }
 async function setup(options) {
   const { env, coreApi, cacheApi, actionDir, inputMode, binary } = options;
-  const base = import_node_path4.default.join(env.RUNNER_TEMP || import_node_os3.default.tmpdir(), "stoop");
-  const binDir = import_node_path4.default.join(base, "bin");
-  const store = import_node_path4.default.join(base, "store");
+  const base = import_node_path5.default.join(env.RUNNER_TEMP || import_node_os3.default.tmpdir(), "stoop");
+  const binDir = import_node_path5.default.join(base, "bin");
+  const store = import_node_path5.default.join(base, "store");
   const scope = options.inputScope ?? "";
   const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
@@ -70062,8 +70170,12 @@ async function setup(options) {
         beforePublish: options.beforePublish
       }));
     }
+    if (!installed.shim && resolved.mode !== "off" && validScope(keys.scope)) {
+      state3.relay = await outputsRelay({ options, env, coreApi, cacheApi, actionDir, base });
+    }
     state3.fingerprint = await fingerprint(store);
   } catch (error2) {
+    await stopRelay(state3?.relay);
     await clearStore(store);
     warn(coreApi, `stoop not installed: ${describe(error2)}; commands run without stoop`);
     const version3 = state3?.version ?? null;
@@ -70093,7 +70205,8 @@ if (typeof require !== "undefined" && require.main === module) {
     env: process.env,
     coreApi: core_exports,
     cacheApi: cacheBackend(),
-    actionDir: import_node_path4.default.resolve(__dirname, ".."),
+    actionDir: import_node_path5.default.resolve(__dirname, ".."),
+    outputsRelay: true,
     inputMode: getInput("mode"),
     inputScope: getInput("scope"),
     inputLookupTimeout: getInput("lookup-timeout"),

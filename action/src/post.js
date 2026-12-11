@@ -7,6 +7,7 @@ import {validScope} from './lib/key.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {childEnv} from './lib/child-env.js';
 import {runBinary} from './lib/install.js';
+import {stopRelay} from './lib/relay-launch.js';
 import {loadState} from './lib/state.js';
 import {cachePaths, clearStore, exceedsStoreSize, fingerprint, validateCacheMetrics} from './lib/store.js';
 
@@ -133,8 +134,9 @@ async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
  */
 export async function finish(options) {
   const {env, coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS} = options;
+  let state;
   try {
-    const state = options.state ?? loadState(coreApi);
+    state = options.state ?? loadState(coreApi);
     if (!state) {
       warn(coreApi, 'setup saved no state; the post step has nothing to report');
       return;
@@ -158,6 +160,8 @@ export async function finish(options) {
     await attempt(coreApi, 'save', () => saveStore(state, env, coreApi, cacheApi, saveTimeoutMs));
   } catch (error) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);
+  } finally {
+    await stopRelay(state?.relay);
   }
 }
 

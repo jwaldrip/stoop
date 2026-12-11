@@ -1,0 +1,16 @@
+{
+  "request": {
+    "op": "fetch",
+    "manifest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "into": "/tmp/stoop/relay/incoming/fetch-1-0"
+  },
+  "responses": [
+    {"frame": {"status": "hit"}, "result": "hit"},
+    {"frame": {"status": "miss"}, "result": "miss"},
+    {"frame": {"status": "error", "kind": "forbidden", "message": "cache read denied"}, "result": "unavailable"},
+    {"frame": {"status": "error", "kind": "unavailable", "message": "HTTP 503"}, "result": "unavailable"},
+    {"frame": {"status": "error", "kind": "timeout", "message": "download timed out"}, "result": "unavailable"},
+    {"frame": {"status": "error", "kind": "refused", "message": "a member is outside the store"}, "result": "refused"}
+  ],
+  "kinds": ["forbidden", "unavailable", "timeout", "refused"]
+}

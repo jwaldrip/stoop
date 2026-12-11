@@ -10,6 +10,11 @@ export class CacheUnavailable extends Error {}
 
 export function cacheBackend() {
   return {
+    /** Whether the runner offers a cache service at all. */
+    available() {
+      return cache.isFeatureAvailable();
+    },
+
     /** @param {{key: string, prefix: string}} keys @param {string[]} paths */
     async resolve(keys, paths) {
       if (!cache.isFeatureAvailable()) throw new CacheUnavailable('cache service is unavailable');

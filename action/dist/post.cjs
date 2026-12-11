@@ -29248,7 +29248,7 @@ function getIDToken(aud) {
 }
 
 // src/post.js
-var import_promises3 = require("node:fs/promises");
+var import_promises4 = require("node:fs/promises");
 var import_node_path2 = __toESM(require("node:path"), 1);
 
 // node_modules/@actions/cache/lib/cache.js
@@ -69030,6 +69030,10 @@ var CacheUnavailable = class extends Error {
 };
 function cacheBackend() {
   return {
+    /** Whether the runner offers a cache service at all. */
+    available() {
+      return isFeatureAvailable();
+    },
     /** @param {{key: string, prefix: string}} keys @param {string[]} paths */
     async resolve(keys, paths) {
       if (!isFeatureAvailable()) throw new CacheUnavailable("cache service is unavailable");
@@ -69169,6 +69173,31 @@ function runBinary(file, args, options) {
   return execFile(file, args, options);
 }
 
+// src/lib/relay-launch.js
+var import_promises2 = require("node:fs/promises");
+var sleep2 = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
+async function stopRelay(relay) {
+  if (!relay) return;
+  try {
+    process.kill(relay.pid, "SIGTERM");
+    const until = Date.now() + 2e3;
+    for (; ; ) {
+      try {
+        process.kill(relay.pid, 0);
+      } catch {
+        break;
+      }
+      if (Date.now() >= until) {
+        process.kill(relay.pid, "SIGKILL");
+        break;
+      }
+      await sleep2(25);
+    }
+  } catch {
+  }
+  await (0, import_promises2.rm)(relay.dir, { recursive: true, force: true });
+}
+
 // src/lib/state.js
 function loadState(core) {
   const value = core.getState("stoop");
@@ -69177,7 +69206,7 @@ function loadState(core) {
 
 // src/lib/store.js
 var import_node_crypto4 = require("node:crypto");
-var import_promises2 = require("node:fs/promises");
+var import_promises3 = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
 
 // shared/metrics-exclusion.json
@@ -69206,7 +69235,7 @@ function cachePaths(store) {
 }
 async function validateCacheMetrics(store) {
   try {
-    const entry = await (0, import_promises2.lstat)(import_node_path.default.join(store, metrics_exclusion_default.directory));
+    const entry = await (0, import_promises3.lstat)(import_node_path.default.join(store, metrics_exclusion_default.directory));
     if (entry.isSymbolicLink()) throw new Error("metrics entry is a symlink");
   } catch (error2) {
     if (error2.code !== "ENOENT") throw error2;
@@ -69214,7 +69243,7 @@ async function validateCacheMetrics(store) {
 }
 async function exceedsStoreSize(store, limit) {
   try {
-    if (!(await (0, import_promises2.lstat)(store)).isDirectory()) throw new Error("store is not a directory");
+    if (!(await (0, import_promises3.lstat)(store)).isDirectory()) throw new Error("store is not a directory");
   } catch (error2) {
     if (error2.code === "ENOENT") return false;
     throw error2;
@@ -69223,9 +69252,9 @@ async function exceedsStoreSize(store, limit) {
   const directories = [store];
   while (directories.length) {
     const directory = directories.pop();
-    for (const entry of await (0, import_promises2.readdir)(directory)) {
+    for (const entry of await (0, import_promises3.readdir)(directory)) {
       const name = import_node_path.default.join(directory, entry);
-      const info2 = await (0, import_promises2.lstat)(name);
+      const info2 = await (0, import_promises3.lstat)(name);
       if (info2.isDirectory()) {
         directories.push(name);
       } else {
@@ -69242,7 +69271,7 @@ async function fingerprint(store) {
   async function visit(dir, relative3) {
     let entries;
     try {
-      entries = await (0, import_promises2.readdir)(dir, { withFileTypes: true });
+      entries = await (0, import_promises3.readdir)(dir, { withFileTypes: true });
     } catch (error2) {
       if (error2.code === "ENOENT") return;
       throw error2;
@@ -69255,7 +69284,7 @@ async function fingerprint(store) {
       if (entry.isDirectory()) {
         await visit(name, rel);
       } else {
-        const info2 = await (0, import_promises2.lstat)(name);
+        const info2 = await (0, import_promises3.lstat)(name);
         files.push([rel, info2.size, info2.mtimeMs]);
       }
     }
@@ -69265,7 +69294,7 @@ async function fingerprint(store) {
   return (0, import_node_crypto4.createHash)("sha256").update(JSON.stringify(files)).digest("hex");
 }
 async function clearStore(store) {
-  await (0, import_promises2.rm)(store, { recursive: true, force: true });
+  await (0, import_promises3.rm)(store, { recursive: true, force: true });
 }
 
 // src/post.js
@@ -69316,7 +69345,7 @@ async function attempt(coreApi, label, action5) {
 }
 async function exists2(file) {
   try {
-    await (0, import_promises3.access)(file);
+    await (0, import_promises4.access)(file);
     return true;
   } catch {
     return false;
@@ -69333,8 +69362,8 @@ async function summarize(state3, env, coreApi) {
 }
 async function resetStore(store) {
   await clearStore(store);
-  await (0, import_promises3.mkdir)(store, { recursive: true });
-  await (0, import_promises3.writeFile)(import_node_path2.default.join(store, ".gitignore"), "*\n", { flag: "wx" });
+  await (0, import_promises4.mkdir)(store, { recursive: true });
+  await (0, import_promises4.writeFile)(import_node_path2.default.join(store, ".gitignore"), "*\n", { flag: "wx" });
 }
 async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
   await validateCacheMetrics(state3.store);
@@ -69350,13 +69379,13 @@ async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
     return;
   }
   if (!oversized) {
-    await (0, import_promises3.rm)(import_node_path2.default.join(state3.store, "attest-v1.json"), { force: true });
+    await (0, import_promises4.rm)(import_node_path2.default.join(state3.store, "attest-v1.json"), { force: true });
     if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
       await attempt(coreApi, "attest", () => run(state3.file, ["store", "attest", "--scope", state3.scope], env, { oidc: true }));
     }
     await resetIfOversized();
   }
-  await (0, import_promises3.mkdir)(state3.store, { recursive: true });
+  await (0, import_promises4.mkdir)(state3.store, { recursive: true });
   if (await saveBounded(cacheApi, cachePaths(state3.store), state3.key, coreApi, timeoutMs)) {
     console.log(`stoop: saved ${safe(state3.store)} as ${safe(state3.key)}`);
   }
@@ -69374,8 +69403,9 @@ async function finishShim(state3, env, coreApi, cacheApi, timeoutMs) {
 }
 async function finish(options) {
   const { env, coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS } = options;
+  let state3;
   try {
-    const state3 = options.state ?? loadState(coreApi);
+    state3 = options.state ?? loadState(coreApi);
     if (!state3) {
       warn(coreApi, "setup saved no state; the post step has nothing to report");
       return;
@@ -69399,6 +69429,8 @@ async function finish(options) {
     await attempt(coreApi, "save", () => saveStore(state3, env, coreApi, cacheApi, saveTimeoutMs));
   } catch (error2) {
     warn(coreApi, `stoop post failed: ${describe(error2)}`);
+  } finally {
+    await stopRelay(state3?.relay);
   }
 }
 function runPost(options) {
