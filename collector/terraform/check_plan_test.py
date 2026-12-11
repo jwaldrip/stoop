@@ -94,7 +94,7 @@ def fixtures():
         change("google_cloud_scheduler_job", {
             "project": PROJECT, "name": "stoop-metrics-totals-refresh", "region": "us-central1",
             "schedule": "*/15 * * * *", "time_zone": "Etc/UTC", "attempt_deadline": "30s",
-            "retry_config": [{"retry_count": 0}],
+            "retry_config": [],
             "http_target": [{"http_method": "GET", "uri": "https://stoop-metrics-test.run.app/v1/totals", "oidc_token": [], "oauth_token": []}],
         }),
         change("google_firestore_index", {"project": PROJECT, "database": "(default)", "query_scope": "COLLECTION"}),
@@ -149,6 +149,26 @@ class PlanGuardTest(unittest.TestCase):
             for existing in (False, True):
                 with self.subTest(root=root, existing=existing):
                     self.assert_accepts(root, plan(root, existing=existing))
+
+    def test_steady_state_plans_after_the_first_deploy(self):
+        # The next run starts from existing state: the service changes (commit label, image), the rest is unchanged.
+        candidate = plan("runtime", existing=True)
+        resource(candidate, "google_cloud_run_v2_service")["change"]["actions"] = ["update"]
+        result = check("runtime", candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("existing state", result.stdout)
+        self.assertIn("actions: create=0, update=1, replace=0, delete=0, no-op=4", result.stdout)
+        result = check("runtime", plan("runtime", existing=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("actions: create=0, update=0, replace=0, delete=0, no-op=5", result.stdout)
+        # The drift that failed the post-apply clean-plan gate: a scheduler update that declares retry_config.
+        candidate = plan("runtime", existing=True)
+        scheduler = resource(candidate, "google_cloud_scheduler_job")
+        scheduler["change"]["actions"] = ["update"]
+        scheduler["change"]["after"]["retry_config"] = [{"retry_count": 0}]
+        result = check("runtime", candidate)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("scheduler must not declare retry_config", result.stderr)
 
     def test_report_contract_and_badge_switch_are_locked(self):
         candidate = plan("runtime")
@@ -238,7 +258,8 @@ class PlanGuardTest(unittest.TestCase):
             (sched, ["http_target", 0, "oidc_token"], [{"service_account_email": "other"}]),
             (sched, ["http_target", 0, "oauth_token"], [{"service_account_email": "other"}]),
             (sched, ["http_target", 0, "uri"], "https://example.com/not-totals"),
-            (sched, ["retry_config", 0, "retry_count"], 3), (sched, ["schedule"], "* * * * *"),
+            (sched, ["retry_config"], [{"retry_count": 0}]), (sched, ["retry_config"], [{"retry_count": 3}]),
+            (sched, ["schedule"], "* * * * *"),
             (hosting, ["config", 0, "rewrites", 0, "glob"], "/api/**"),
             (hosting, ["config", 0, "rewrites", 0, "run", 0, "service_id"], "other"),
             (hosting, ["config", 0, "rewrites", 0, "run", 0, "region"], "us-east1"),
