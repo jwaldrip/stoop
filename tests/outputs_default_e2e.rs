@@ -329,6 +329,42 @@ fn more_separate_outputs_than_the_limit_capture_nothing() {
 }
 
 #[test]
+fn outputs_over_the_size_limit_are_not_captured_and_the_step_still_records_and_skips() {
+    // A sparse file costs no disk, and it is one byte over the 512 MiB stoop captures on its own.
+    let over = "mkdir out; dd if=/dev/null of=out/big bs=1 count=0 seek=536870913 2>/dev/null";
+    let work = Workspace::new();
+    let first = work.run(&[], over);
+    passed(&first);
+    let text = stderr(&first);
+    assert!(
+        text.contains("not restorable: the run created more than 512 MiB of outputs"),
+        "{text}"
+    );
+    assert!(text.contains("stoop: recorded "), "{text}");
+    assert!(work.proof().get("restore").is_none());
+    assert_eq!(
+        work.stored_objects(),
+        0,
+        "no byte may be read into the store"
+    );
+
+    // The step is recorded as it was before capture was the default: with its output in place, the
+    // next run skips.
+    let second = work.run(&[], over);
+    passed(&second);
+    assert_eq!(work.runs(), 1, "{}", stderr(&second));
+
+    // The control: a file well inside the limit is captured (the exact boundary is a unit test).
+    let work = Workspace::new();
+    let output = work.run(
+        &[],
+        "mkdir out; dd if=/dev/null of=out/big bs=1 count=0 seek=1048576 2>/dev/null",
+    );
+    passed(&output);
+    assert!(work.proof().get("restore").is_some(), "{}", stderr(&output));
+}
+
+#[test]
 fn a_failed_run_captures_nothing() {
     let work = Workspace::new();
     let output = work.run(&[], "mkdir out; printf a > out/a; exit 3");

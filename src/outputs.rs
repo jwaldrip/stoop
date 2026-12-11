@@ -188,6 +188,13 @@ pub fn declarations(
 /// directories is better served by naming what to keep with `--restore`.
 pub const MAX_DERIVED_ROOTS: usize = 256;
 
+/// The most bytes in the outputs stoop picks on its own. The GitHub Action saves one bundle of at
+/// most 512 MiB to the Actions cache and never saves a larger one, so capturing more costs hashing
+/// and copying that nothing can use later: measured, a 974 MiB `target` added 9 s (19%) to a 47 s
+/// step. A run that created more is recorded without outputs. Naming roots with `--restore` is
+/// not limited here.
+pub const MAX_DERIVED_BYTES: u64 = 512 * 1024 * 1024;
+
 /// The roots stoop captures when the command names none: what the run created.
 ///
 /// A directory the run created is one root, however much is under it. A file the run created in
@@ -204,6 +211,40 @@ pub fn derive(
     trace: &Trace,
     stores: &[&Path],
     ignore: &crate::ignore::Ignore,
+) -> Result<Vec<Prepared>, String> {
+    derive_within(root, trace, stores, ignore, MAX_DERIVED_BYTES)
+}
+
+/// Whether the roots hold more than `limit` bytes. It reads sizes only, never content, and stops
+/// as soon as the total is past the limit, so a huge tree costs the part of it that was walked.
+/// Links are not followed. What it cannot read is not counted: capture will refuse it itself.
+fn over_budget(root: &Path, names: &[String], limit: u64) -> bool {
+    let mut total: u64 = 0;
+    let mut pending: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+    while let Some(path) = pending.pop() {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+            if total > limit {
+                return true;
+            }
+        } else if metadata.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        }
+    }
+    false
+}
+
+fn derive_within(
+    root: &Path,
+    trace: &Trace,
+    stores: &[&Path],
+    ignore: &crate::ignore::Ignore,
+    limit: u64,
 ) -> Result<Vec<Prepared>, String> {
     let name_of = |path: &Path| -> Option<String> {
         let text = path.strip_prefix(root).ok()?.to_str()?;
@@ -261,6 +302,12 @@ pub fn derive(
         return Err(format!(
             "the run created {} separate outputs and stoop picks at most {MAX_DERIVED_ROOTS}; name what to keep with --restore",
             roots.len()
+        ));
+    }
+    if over_budget(root, &roots, limit) {
+        return Err(format!(
+            "the run created more than {} MiB of outputs, the most stoop captures on its own; name what to keep with --restore",
+            limit / (1024 * 1024)
         ));
     }
     Ok(roots
@@ -8703,5 +8750,44 @@ mod derive_tests {
             tree.wrote(&mut fewer, &format!("f{index:03}"), true);
         }
         assert_eq!(tree.roots(&fewer, &[]).unwrap().len(), MAX_DERIVED_ROOTS);
+    }
+
+    #[test]
+    fn outputs_over_the_byte_limit_choose_nothing_and_cost_no_reading() {
+        let tree = Tree::new();
+        // Ten bytes in two files, one of them in a directory the run made.
+        tree.make("out/a", Some("aaaaa"));
+        tree.make("loose", Some("bbbbb"));
+        let mut trace = Trace::default();
+        tree.made_dir(&mut trace, "out");
+        tree.wrote(&mut trace, "out/a", true);
+        tree.wrote(&mut trace, "loose", true);
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let within = |limit| derive_within(&tree.0, &trace, &[], &ignore, limit);
+        let error = within(9).unwrap_err();
+        assert!(
+            error.contains("outputs, the most stoop captures on its own"),
+            "{error}"
+        );
+        // Control: exactly at the limit is kept, so the limit is a count of bytes, not a hunch.
+        assert_eq!(within(10).unwrap().len(), 2);
+        // The walk reads sizes: a file the process could not open still counts.
+        use std::os::unix::fs::PermissionsExt;
+        let secret = tree.0.join("out/a");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(within(9).is_err());
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn the_default_limit_matches_the_action_bundle_limit() {
+        // The Action refuses to save a bundle over this many bytes (`bundleBytes` in
+        // action/src/lib/outputs-publish.js), so default capture stops where saving stops.
+        assert_eq!(MAX_DERIVED_BYTES, 512 * 1024 * 1024);
+        let source = include_str!("../action/src/lib/outputs-publish.js");
+        assert!(
+            source.contains("bundleBytes: 512 * MIB"),
+            "the action limit moved"
+        );
     }
 }
