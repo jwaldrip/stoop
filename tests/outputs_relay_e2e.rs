@@ -283,6 +283,19 @@ fn passed(output: &Output) {
     assert!(output.status.success(), "{}", stderr(output));
 }
 
+/// A stoop command other than `run`, in the recorded work directory.
+fn cli(work: &Path, args: &[&str]) -> Output {
+    let mut command = support::stoop();
+    command
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("STOOP_STORE")
+        .env_remove("STOOP_OUTPUTS_STORE")
+        .env_remove("STOOP_OUTPUTS_RELAY")
+        .current_dir(work)
+        .args(args);
+    command.output().unwrap()
+}
+
 #[test]
 fn a_bundle_is_verified_installed_and_then_the_run_is_skipped() {
     let fixture = Fixture::fresh();
@@ -517,4 +530,84 @@ fn an_oversized_object_is_refused_before_it_is_read_to_the_end() {
     let output = fixture.run(&relay, &[]);
     passed(&output);
     fixture.assert_ran(&output, "not a regular file within its size limit");
+}
+
+#[test]
+fn a_bundle_made_by_stoop_outputs_bundle_is_what_a_fresh_runner_restores() {
+    let fixture = Fixture::new();
+    let proof: Value = serde_json::from_slice(
+        &fs::read(fixture.work.0.join(".stoop/proofs/capture.json")).unwrap(),
+    )
+    .unwrap();
+    let manifest = proof["proofs"][0]["restore"]["manifest"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("m-")
+        .unwrap()
+        .to_owned();
+
+    let listed = cli(&fixture.work.0, &["outputs", "list"]);
+    passed(&listed);
+    let stdout = String::from_utf8_lossy(&listed.stdout).into_owned();
+    let fields: Vec<&str> = stdout.trim_end().split('\t').collect();
+    assert_eq!(fields.len(), 3, "{stdout}");
+    assert_eq!((fields[0], fields[2]), (manifest.as_str(), "3"), "{stdout}");
+
+    let export = Dir::new("export");
+    let bundle = export.0.join("bundle");
+    fs::DirBuilder::new().mode(0o700).create(&bundle).unwrap();
+    let made = cli(
+        &fixture.work.0,
+        &[
+            "outputs",
+            "bundle",
+            &manifest,
+            "--into",
+            bundle.to_str().unwrap(),
+        ],
+    );
+    passed(&made);
+
+    // A fresh runner has no outputs store: the bundle just made is everything the relay holds.
+    fs::remove_dir_all(fixture.work.0.join(".stoop/outputs")).unwrap();
+    let relay = fixture.relay(Reply::Bundle {
+        source: bundle,
+        delay: Duration::ZERO,
+        damage: None,
+    });
+    let output = fixture.run(&relay, &[]);
+    passed(&output);
+    let text = stderr(&output);
+    assert!(text.contains("stoop: skip capture:"), "{text}");
+    assert!(text.contains("restored 5 outputs (3 bytes)"), "{text}");
+    assert_eq!(fixture.counter(), b"x", "the command must not run: {text}");
+    assert_eq!(fs::read(fixture.work.0.join("out/a")).unwrap(), b"hi");
+
+    // The same call refuses a manifest the store does not hold, and leaves no success behind.
+    let other = export.0.join("other");
+    fs::DirBuilder::new().mode(0o700).create(&other).unwrap();
+    let refused = cli(
+        &fixture.work.0,
+        &[
+            "outputs",
+            "bundle",
+            &"0".repeat(64),
+            "--into",
+            other.to_str().unwrap(),
+        ],
+    );
+    assert!(!refused.status.success(), "{}", stderr(&refused));
+}
+
+#[test]
+fn outputs_list_offers_only_what_a_stored_proof_names() {
+    let fixture = Fixture::new();
+    let listed = cli(&fixture.work.0, &["outputs", "list"]);
+    passed(&listed);
+    assert_eq!(String::from_utf8_lossy(&listed.stdout).lines().count(), 1);
+    // The outputs are still in the store, but nothing points at them any more.
+    passed(&cli(&fixture.work.0, &["forget", "capture"]));
+    let listed = cli(&fixture.work.0, &["outputs", "list"]);
+    passed(&listed);
+    assert_eq!(String::from_utf8_lossy(&listed.stdout), "");
 }

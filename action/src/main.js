@@ -13,7 +13,7 @@ import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
 import {saveState} from './lib/state.js';
 import {startRelay, stopRelay} from './lib/relay-launch.js';
-import {cachePaths, canReadCache, clearStore, fingerprint} from './lib/store.js';
+import {cachePaths, canReadCache, canWriteCache, clearStore, fingerprint} from './lib/store.js';
 import {ArchiveRefusal, unpack} from './lib/unpack.js';
 
 const COMMAND_TIMEOUT_MS = 30000;
@@ -180,6 +180,22 @@ async function outputsRelay({options, env, coreApi, cacheApi, actionDir, base}) 
   return started;
 }
 
+/**
+ * Output bundles travel as their own cache entries, so the outputs store lives beside the proof
+ * store and not inside it: otherwise every bundle would also ride in the 256 MiB proof entry. A job
+ * that names its own outputs store keeps it and publishes nothing, and so does a job that can
+ * neither read nor write the cache.
+ * @returns {Promise<{store: string} | undefined>}
+ */
+async function outputsStore({options, env, cacheApi, base}) {
+  if (!options.outputsPublish || env.RUNNER_OS === 'Windows' || env.STOOP_OUTPUTS_STORE) return undefined;
+  if (!canReadCache(env.ACTIONS_CACHE_MODE) && !canWriteCache(env.ACTIONS_CACHE_MODE)) return undefined;
+  if (cacheApi.available && !cacheApi.available()) return undefined;
+  const store = path.join(base, 'outputs');
+  await rm(store, {recursive: true, force: true});
+  return {store};
+}
+
 /** Exports the store, the switches, and the store state for the later steps of this job. */
 function exportEnvironment(coreApi, env, state) {
   const set = (name, value) => {
@@ -195,6 +211,7 @@ function exportEnvironment(coreApi, env, state) {
   if (state.mode === 'off') set('STOOP_OFF', '1');
   if (state.full) set('STOOP_FULL', '1');
   if (state.role === 'record' && state.mode !== 'off' && !state.shim) set('STOOP_DROP_ON_FAILURE', '1');
+  if (state.outputs) set('STOOP_OUTPUTS_STORE', state.outputs.store);
   if (state.relay) set('STOOP_OUTPUTS_RELAY', state.relay.socket);
   set('STOOP_STORE_STATE', state.storeState);
 }
@@ -204,7 +221,7 @@ function exportEnvironment(coreApi, env, state) {
  * fingerprint failure falls back to the shim, preserving the installed version's cache scope.
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, actionDir: string, inputMode: string,
  *          inputScope: string, inputLookupTimeout?: string, inputDtrace?: string, binary: string,
- *          manifest?: object, testBaseUrl?: string, limits?: object, outputsRelay?: boolean,
+ *          manifest?: object, testBaseUrl?: string, limits?: object, outputsRelay?: boolean, outputsPublish?: boolean,
  *          startRelay?: Function, relayScript?: string, unpackArchive?: Function}} options
  */
 export async function setup(options) {
@@ -249,6 +266,7 @@ export async function setup(options) {
     }
     if (!installed.shim && resolved.mode !== 'off' && validScope(keys.scope)) {
       state.relay = await outputsRelay({options, env, coreApi, cacheApi, actionDir, base});
+      state.outputs = await outputsStore({options, env, cacheApi, base});
     }
     state.fingerprint = await fingerprint(store);
   } catch (error) {
@@ -275,7 +293,7 @@ export function runMain(options) {
 }
 
 if (typeof require !== 'undefined' && require.main === module) {
-  runMain({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'), outputsRelay: true,
+  runMain({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'), outputsRelay: true, outputsPublish: true,
     inputMode: core.getInput('mode'), inputScope: core.getInput('scope'),
     inputLookupTimeout: core.getInput('lookup-timeout'), inputDtrace: core.getInput('dtrace'),
     binary: core.getInput('binary')});

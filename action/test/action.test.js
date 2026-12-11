@@ -15,6 +15,7 @@ import {unpack} from '../src/lib/unpack.js';
 import {resolveRole} from '../src/lib/role.js';
 import {fingerprint} from '../src/lib/store.js';
 import {runBinary} from '../src/lib/install.js';
+import {bundleDirectory, bundleKey} from '../src/lib/outputs-relay.js';
 
 const execFile = promisify(execFileCallback);
 const actionDir = fileURLToPath(new URL('..', import.meta.url));
@@ -1313,4 +1314,111 @@ test('stoop children see runner credentials only where they need them', async ()
   for (const [command, names] of checkSeen) {
     assert.deepEqual(names, [], `${command} on a check run must not see runner credentials`);
   }
+});
+
+const OUTPUT_A = 'a'.repeat(64);
+const OUTPUT_B = 'b'.repeat(64);
+const LISTING = `${OUTPUT_A}\t1\t10\n${OUTPUT_B}\t2\t20`;
+
+test('outputs live beside the proof store, not inside it, for a job that can use the cache', {skip: process.platform === 'win32' && 'outputs are not captured on Windows'}, async () => {
+  for (const [overrides, mode, relocated] of [[{}, 'on', true], [{}, 'shadow', true], [{ACTIONS_CACHE_MODE: 'read'}, 'on', true],
+    [{ACTIONS_CACHE_MODE: 'write-only'}, 'on', true], [{ACTIONS_CACHE_MODE: 'none'}, 'on', false], [{}, 'off', false],
+    [{RUNNER_OS: 'Windows'}, 'on', false], [{STOOP_OUTPUTS_STORE: '/chosen/by/the/job'}, 'on', false]]) {
+    const ctx = await context(overrides);
+    Object.assign(ctx, {inputMode: mode, outputsPublish: true});
+    const outputs = path.join(ctx.env.RUNNER_TEMP, 'stoop', 'outputs');
+    await mkdir(outputs, {recursive: true});
+    await writeFile(path.join(outputs, 'stale'), 'left by an earlier job');
+    const state = await setup(ctx);
+    const label = `${JSON.stringify(overrides)} ${mode}`;
+    assert.deepEqual(state.outputs, relocated ? {store: outputs} : undefined, label);
+    assert.equal(ctx.coreApi.vars.STOOP_OUTPUTS_STORE, relocated ? outputs : undefined, label);
+    if (relocated) {
+      await assert.rejects(access(path.join(outputs, 'stale')), label);
+      assert.ok(!outputs.startsWith(`${state.store}${path.sep}`), 'the proof store, which is what the cache saves, does not hold the outputs');
+      assert.deepEqual(JSON.parse(ctx.coreApi.state.stoop).outputs, {store: outputs}, 'the post step is told');
+    }
+  }
+  // Without the opt-in nothing moves, so every caller that does not ask is unchanged.
+  const quiet = await context();
+  const state = await setup(quiet);
+  assert.equal(state.outputs, undefined);
+  assert.equal(quiet.coreApi.vars.STOOP_OUTPUTS_STORE, undefined);
+});
+
+async function publishingJob(overrides = {}, extraEnv = {}) {
+  const ctx = await context(overrides);
+  Object.assign(ctx.env, {STUB_LOG: path.join(ctx.env.RUNNER_TEMP, 'stub.log'), STUB_OUTPUTS_LIST: LISTING, ...extraEnv});
+  Object.assign(ctx, {outputsPublish: true});
+  const state = await setup(ctx);
+  await mkdir(state.store, {recursive: true});
+  await writeFile(path.join(state.store, 'proof'), 'changed');
+  return {ctx, state};
+}
+const stubCommands = async (ctx) => (await readFile(ctx.env.STUB_LOG, 'utf8').catch(() => '')).trim().split('\n').filter(Boolean)
+  .map(JSON.parse).filter((args) => args[0] === 'outputs');
+
+test('post saves the proof store first and then one cache entry per bundle, naming the stores itself', {skip: process.platform === 'win32' && 'outputs are not captured on Windows'}, async () => {
+  const {ctx, state} = await publishingJob();
+  // A later step may rewrite the environment; the commands must still read this job's stores.
+  ctx.env.STOOP_OUTPUTS_STORE = '/elsewhere';
+  ctx.env.STOOP_STORE = '/elsewhere/proofs';
+  const lines = await capture(() => finish({...ctx, state}));
+  assert.deepEqual(ctx.cacheApi.saves.map((save) => save.key), [state.key, bundleKey(OUTPUT_A), bundleKey(OUTPUT_B)]);
+  const stores = ['--store', state.store, '--outputs-store', state.outputs.store];
+  const directory = bundleDirectory(state.base);
+  assert.deepEqual(await stubCommands(ctx), [
+    ['outputs', 'list', ...stores],
+    ['outputs', 'bundle', OUTPUT_A, '--into', directory, ...stores],
+    ['outputs', 'bundle', OUTPUT_B, '--into', directory, ...stores],
+  ]);
+  await assert.rejects(access(directory));
+  assert.ok(lines.some((line) => line.includes('stoop: outputs: 2 saved')), lines.join('\n'));
+  assert.deepEqual(ctx.coreApi.warnings, []);
+});
+
+test('post saves no bundle unless the cache holds the proofs that name it', {skip: process.platform === 'win32' && 'outputs are not captured on Windows'}, async () => {
+  for (const id of [-1, 0, undefined]) {
+    const {ctx, state} = await publishingJob();
+    ctx.cacheApi.save = async (paths, key) => { ctx.cacheApi.saves.push({paths, key}); return key === state.key ? id : 1; };
+    await capture(() => finish({...ctx, state}));
+    assert.deepEqual(ctx.cacheApi.saves.map((save) => save.key), [state.key], `proof save returned ${id}`);
+    assert.deepEqual(await stubCommands(ctx), [], `proof save returned ${id}`);
+  }
+  // Control: an identical store is already in the cache, so the bundles go ahead.
+  const same = await publishingJob();
+  await rm(path.join(same.state.store, 'proof'));
+  await capture(() => finish({...same.ctx, state: same.state}));
+  assert.deepEqual(same.ctx.cacheApi.saves.map((save) => save.key), [bundleKey(OUTPUT_A), bundleKey(OUTPUT_B)]);
+});
+
+test('a job that cannot write the cache saves nothing, and a write-only job saves bundles although every lookup is refused', {skip: process.platform === 'win32' && 'outputs are not captured on Windows'}, async () => {
+  for (const mode of ['read', 'none']) {
+    const {ctx, state} = await publishingJob({ACTIONS_CACHE_MODE: mode});
+    await capture(() => finish({...ctx, state}));
+    assert.deepEqual(ctx.cacheApi.saves, [], mode);
+    assert.deepEqual(await stubCommands(ctx), [], mode);
+  }
+  const {ctx, state} = await publishingJob({ACTIONS_CACHE_MODE: 'write-only'});
+  ctx.cacheApi.resolve = async () => { throw new Error('HTTP 403: cache read denied'); };
+  await capture(() => finish({...ctx, state}));
+  assert.deepEqual(ctx.cacheApi.saves.map((save) => save.key), [state.key, bundleKey(OUTPUT_A), bundleKey(OUTPUT_B)]);
+});
+
+test('a bundle that cannot be made or saved costs a note, never the job', {skip: process.platform === 'win32' && 'outputs are not captured on Windows'}, async () => {
+  const failing = await publishingJob({}, {STUB_BUNDLE_FAIL: '1'});
+  const lines = await capture(() => finish({...failing.ctx, state: failing.state}));
+  assert.deepEqual(failing.ctx.cacheApi.saves.map((save) => save.key), [failing.state.key]);
+  assert.deepEqual(failing.ctx.coreApi.warnings, []);
+  assert.ok(lines.some((line) => line.includes('could not be made')), lines.join('\n'));
+  const refused = await publishingJob();
+  const original = refused.ctx.cacheApi.save;
+  refused.ctx.cacheApi.save = async (paths, key) => {
+    if (key.startsWith('stoop-outputs-v1-')) throw new Error('Unable to reserve cache: quota');
+    return original.call(refused.ctx.cacheApi, paths, key);
+  };
+  const quota = await capture(() => finish({...refused.ctx, state: refused.state}));
+  assert.deepEqual(refused.ctx.coreApi.warnings, []);
+  assert.ok(quota.some((line) => line.includes('was not saved: Unable to reserve cache: quota')), quota.join('\n'));
+  assert.deepEqual(refused.ctx.cacheApi.saves.map((save) => save.key), [refused.state.key]);
 });

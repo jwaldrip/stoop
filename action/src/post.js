@@ -7,6 +7,7 @@ import {validScope} from './lib/key.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {childEnv} from './lib/child-env.js';
 import {runBinary} from './lib/install.js';
+import {publishBundles} from './lib/outputs-publish.js';
 import {stopRelay} from './lib/relay-launch.js';
 import {loadState} from './lib/state.js';
 import {cachePaths, clearStore, exceedsStoreSize, fingerprint, validateCacheMetrics} from './lib/store.js';
@@ -41,12 +42,13 @@ async function saveBounded(cacheApi, paths, key, coreApi, timeoutMs) {
 
 /**
  * Runs a stoop command and echoes its output. The child gets no runner credentials unless the
- * caller passes `oidc: true` for the one command that mints a token.
+ * caller passes `oidc: true` for the one command that mints a token. `quiet` keeps a command whose
+ * output is data, not news, out of the log.
  */
-async function run(file, args, env, {oidc = false} = {}) {
+async function run(file, args, env, {oidc = false, timeout = COMMAND_TIMEOUT_MS, quiet = false} = {}) {
   try {
-    const result = await runBinary(file, args, {env: childEnv(env, {oidc}), timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024});
-    echo(result);
+    const result = await runBinary(file, args, {env: childEnv(env, {oidc}), timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024});
+    if (!quiet) echo(result);
     return result.stdout;
   } catch (error) {
     echo(error);
@@ -88,6 +90,7 @@ async function resetStore(store) {
   await writeFile(path.join(store, '.gitignore'), '*\n', {flag: 'wx'});
 }
 
+/** @returns {Promise<boolean>} whether the cache now holds this job's proofs: saved, or already identical */
 async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
   await validateCacheMetrics(state.store);
   const resetIfOversized = async () => {
@@ -99,7 +102,7 @@ async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
   const oversized = await resetIfOversized();
   if (!oversized && (await fingerprint(state.store)) === state.fingerprint) {
     console.log('stoop: store unchanged; not saved');
-    return;
+    return true;
   }
   if (!oversized) {
     await rm(path.join(state.store, 'attest-v1.json'), {force: true});
@@ -111,7 +114,23 @@ async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
   await mkdir(state.store, {recursive: true});
   if (await saveBounded(cacheApi, cachePaths(state.store), state.key, coreApi, timeoutMs)) {
     console.log(`stoop: saved ${safe(state.store)} as ${safe(state.key)}`);
+    return true;
   }
+  return false;
+}
+
+/**
+ * Saves the output bundles of this job's proofs, each as its own cache entry. The stores are named
+ * explicitly, so a later step that changes the environment cannot point these commands elsewhere.
+ */
+async function publishOutputs(state, env, cacheApi) {
+  const stores = ['--store', state.store, '--outputs-store', state.outputs.store];
+  await publishBundles({
+    cacheApi, base: state.base,
+    list: () => run(state.file, ['outputs', 'list', ...stores], env, {quiet: true}),
+    bundleArgs: (manifest, directory) => ['outputs', 'bundle', manifest, '--into', directory, ...stores],
+    run: (args, timeout) => run(state.file, args, env, {timeout}),
+  });
 }
 
 /** A failed record-role shim run replaces this job's cached store with an empty one. */
@@ -133,7 +152,8 @@ async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, state?: object}} options
  */
 export async function finish(options) {
-  const {env, coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS} = options;
+  const {coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS} = options;
+  let {env} = options;
   let state;
   try {
     state = options.state ?? loadState(coreApi);
@@ -153,11 +173,16 @@ export async function finish(options) {
       await finishShim(state, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
+    // The outputs store this job chose is not the one an environment file may have named since.
+    if (state.outputs) env = {...env, STOOP_OUTPUTS_STORE: state.outputs.store};
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
     if (state.role !== 'record') return;
     await attempt(coreApi, 'prune', () => run(state.file, ['prune', '--local', '--max-age', '7d', '--max-size', `${MAX_STORE_MIB}M`], env));
     await attempt(coreApi, 'prune outputs', () => run(state.file, ['prune', '--outputs'], env));
-    await attempt(coreApi, 'save', () => saveStore(state, env, coreApi, cacheApi, saveTimeoutMs));
+    let stored = false;
+    await attempt(coreApi, 'save', async () => { stored = await saveStore(state, env, coreApi, cacheApi, saveTimeoutMs); });
+    // The proofs come first: a bundle no saved proof names would only take room in the cache.
+    if (stored && state.outputs) await attempt(coreApi, 'publish outputs', () => publishOutputs(state, env, cacheApi));
   } catch (error) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);
   } finally {

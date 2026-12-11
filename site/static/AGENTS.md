@@ -29,6 +29,8 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 | `stoop summary` | Print CI ledger totals and append a GitHub job summary when available. |
 | `stoop store attest --scope SCOPE` | Request a GitHub OIDC attestation for the selected store and scope. Check the printed result. |
 | `stoop store verify --scope SCOPE` | Verify a store's attestation; exits 1 on refusal. |
+| `stoop outputs list [--store DIR] [--outputs-store DIR]` | Print one tab-separated line per output manifest a stored proof names and the outputs store holds in full: digest, object count, bytes. Used by CI integrations that publish bundles. |
+| `stoop outputs bundle HASH --into DIR [--store DIR] [--outputs-store DIR]` | Copy one manifest and its objects, each verified against its digest, into an empty private directory. Exits 1 on a missing or damaged member. |
 | `stoop mcp` | Serve stoop to an MCP client. See the MCP section. |
 
 Options go before `--`. Everything after `--` is the command. Useful options:
@@ -57,6 +59,7 @@ For store commands, `--scope` is required, 1 to 128 ASCII letters, digits, under
 | `summary` | 0 on supported platforms. 2 on Windows or for an argument. |
 | `store attest` | 0 even if attestation failed; read the printed result. |
 | `store verify` | 0 for a verified store, 1 on refusal. |
+| `outputs list`, `outputs bundle` | 0 on success. 1 when the store cannot be read or a member is missing or damaged. 2 for a usage error. |
 | any | 2 for a usage error, such as an unknown option. |
 
 `pull` never fails a job. If the remote is unavailable it prints a warning and exits 0.
