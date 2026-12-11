@@ -930,18 +930,59 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
             return Err(io::Error::other("FUSE observer did not stop"));
         }
     }
-    let mut failed = false;
+    let mut paths = Vec::with_capacity(req.roots.len());
     for (root, _) in req.roots.iter().rev() {
-        let path = cstring(root)?;
-        if unsafe { libc::umount2(path.as_ptr(), libc::MNT_FORCE) } != 0 {
-            failed = true;
+        paths.push(cstring(root)?);
+    }
+    unmount_all(&paths, UNMOUNT_BUSY_BUDGET, UNMOUNT_BUSY_STEP, |path| {
+        if unsafe { libc::umount2(path.as_ptr(), libc::MNT_FORCE) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
-    }
-    if failed {
-        return Err(io::Error::other("NFS teardown failed"));
-    }
+    })?;
     writeln!(control, "clean")?;
     Ok(())
+}
+
+/// How long a root that answers EBUSY is retried. A hosted runner's provisioning daemon was
+/// measured holding a file it opened through a root for 0.7 to 1.3 s after the command exited.
+const UNMOUNT_BUSY_BUDGET: Duration = Duration::from_secs(5);
+const UNMOUNT_BUSY_STEP: Duration = Duration::from_millis(50);
+
+/// Unmounts every path, trying each one even after another failed. A root that answers EBUSY is
+/// retried until `budget` has passed. Any other error, or a root still busy at the end, fails
+/// the teardown and names the path and the error.
+fn unmount_all(
+    paths: &[CString],
+    budget: Duration,
+    step: Duration,
+    mut unmount: impl FnMut(&std::ffi::CStr) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut failure = None;
+    for path in paths {
+        let started = std::time::Instant::now();
+        loop {
+            match unmount(path) {
+                Ok(()) => break,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::EBUSY) && started.elapsed() < budget =>
+                {
+                    std::thread::sleep(step);
+                }
+                Err(error) => {
+                    failure.get_or_insert_with(|| {
+                        io::Error::other(format!(
+                            "teardown failed: umount2 {}: {error}",
+                            path.to_string_lossy()
+                        ))
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    failure.map_or(Ok(()), Err)
 }
 
 pub(crate) fn helper_main() -> i32 {
@@ -972,6 +1013,73 @@ mod tests {
     use crate::overlay::nfs::NfsServer;
     use crate::overlay::{Bind, Server};
     use std::sync::Arc;
+
+    fn busy() -> io::Error {
+        io::Error::from_raw_os_error(libc::EBUSY)
+    }
+
+    #[test]
+    fn unmount_retries_a_busy_root_until_it_is_released() {
+        let paths = [CString::new("/a").unwrap()];
+        let mut calls = 0;
+        unmount_all(
+            &paths,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            |_| {
+                calls += 1;
+                if calls < 4 {
+                    Err(busy())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn unmount_gives_up_on_a_root_that_stays_busy_and_names_it() {
+        let paths = [CString::new("/a").unwrap()];
+        let started = std::time::Instant::now();
+        let error = unmount_all(
+            &paths,
+            Duration::from_millis(40),
+            Duration::from_millis(5),
+            |_| Err(busy()),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        let message = error.to_string();
+        assert!(
+            message.starts_with("teardown failed: umount2 /a: "),
+            "{message}"
+        );
+        assert!(message.contains("busy"), "{message}");
+    }
+
+    #[test]
+    fn unmount_does_not_retry_other_errors_and_still_tries_every_root() {
+        let paths = [CString::new("/a").unwrap(), CString::new("/b").unwrap()];
+        let mut seen = Vec::new();
+        let error = unmount_all(
+            &paths,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            |path| {
+                seen.push(path.to_string_lossy().into_owned());
+                if path.to_bytes() == b"/a" {
+                    Err(io::Error::from_raw_os_error(libc::EINVAL))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(seen, ["/a", "/b"]);
+        assert!(error.to_string().contains("umount2 /a"), "{error}");
+    }
 
     #[test]
     fn userns_identity_maps_preserve_caller_ids() {
