@@ -235,6 +235,46 @@ mod tests {
     }
 
     #[test]
+    fn frames_match_the_contract_the_action_relay_is_tested_against() {
+        let contract: serde_json::Value =
+            serde_json::from_str(include_str!("../action/shared/outputs-relay-frames.json"))
+                .unwrap();
+        let manifest = contract["request"]["manifest"].as_str().unwrap().to_owned();
+        let into = contract["request"]["into"].as_str().unwrap().to_owned();
+        let request = serde_json::to_value(FetchRequest {
+            op: "fetch",
+            manifest: &manifest,
+            into: &into,
+        })
+        .unwrap();
+        assert_eq!(request, contract["request"]);
+        let dir = scratch("contract");
+        for entry in contract["responses"].as_array().unwrap() {
+            let frame = entry["frame"].to_string();
+            let client = serve(&dir, move |stream| reply(stream, &frame));
+            let result = client.fetch(&manifest, Path::new(&into), None);
+            let expected = entry["result"].as_str().unwrap();
+            let matched = matches!(
+                (expected, &result),
+                ("hit", Ok(()))
+                    | ("miss", Err(FetchError::Miss))
+                    | ("unavailable", Err(FetchError::Unavailable(_)))
+                    | ("refused", Err(FetchError::Refused(_)))
+            );
+            assert!(matched, "{entry}: {result:?}");
+            std::fs::remove_file(dir.join("relay.sock")).unwrap();
+        }
+        let kinds: Vec<&str> = contract["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|kind| kind.as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["forbidden", "unavailable", "timeout", "refused"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn incoming_sits_beside_the_socket() {
         let client = Client::for_test(PathBuf::from("/run/stoop/relay.sock"));
         assert_eq!(client.incoming(), PathBuf::from("/run/stoop/incoming"));

@@ -180,6 +180,70 @@ test('exports the required environment for each mode and role', async () => {
   }
 });
 
+test('the outputs relay is started and exported only for a job that can read the cache', {skip: process.platform === 'win32' && 'the relay is not started on Windows'}, async () => {
+  const started = [];
+  const start = async (options) => {
+    started.push(options);
+    const dir = path.join(options.base, 'relay');
+    return {pid: 2 ** 22 + started.length, socket: path.join(dir, 'relay.sock'), dir};
+  };
+  for (const [overrides, mode, served] of [[{}, 'on', true], [{}, 'shadow', true], [{ACTIONS_CACHE_MODE: 'read'}, 'on', true],
+    [{ACTIONS_CACHE_MODE: 'write-only'}, 'on', false], [{ACTIONS_CACHE_MODE: 'none'}, 'on', false],
+    [{}, 'off', false], [{RUNNER_OS: 'Windows'}, 'on', false]]) {
+    started.length = 0;
+    const ctx = await context(overrides);
+    Object.assign(ctx, {inputMode: mode, outputsRelay: true, startRelay: start});
+    const state = await setup(ctx);
+    const label = `${JSON.stringify(overrides)} ${mode}`;
+    assert.equal(started.length, served ? 1 : 0, label);
+    assert.equal(state.relay?.socket, served ? path.join(ctx.env.RUNNER_TEMP, 'stoop', 'relay', 'relay.sock') : undefined, label);
+    assert.equal(ctx.coreApi.vars.STOOP_OUTPUTS_RELAY, state.relay?.socket, label);
+    if (served) {
+      assert.equal(started[0].workspace, ctx.env.GITHUB_WORKSPACE);
+      assert.equal(started[0].script, path.join(actionDir, 'dist', 'relay.cjs'));
+      assert.equal(JSON.parse(ctx.coreApi.state.stoop).relay.socket, state.relay.socket, 'the post step is told where it is');
+    }
+  }
+  // Without the opt-in, nothing starts: the unit tests above and every caller that does not ask are unchanged.
+  started.length = 0;
+  const quiet = await context();
+  quiet.startRelay = start;
+  await setup(quiet);
+  assert.equal(started.length, 0);
+  assert.equal(quiet.coreApi.vars.STOOP_OUTPUTS_RELAY, undefined);
+});
+
+test('a relay that cannot start, or a runner without a cache service, leaves the job running without one', {skip: process.platform === 'win32' && 'the relay is not started on Windows'}, async () => {
+  const ctx = await context();
+  Object.assign(ctx, {outputsRelay: true, startRelay: async () => ({reason: 'the socket path is too long'})});
+  let state;
+  const lines = await capture(async () => { state = await setup(ctx); });
+  assert.equal(state.relay, undefined);
+  assert.equal(ctx.coreApi.vars.STOOP_OUTPUTS_RELAY, undefined);
+  assert.ok(lines.some((line) => line.includes('no outputs relay (the socket path is too long)')), lines.join('\n'));
+  assert.deepEqual(ctx.coreApi.warnings, []);
+  const none = await context();
+  let called = false;
+  none.cacheApi.available = () => false;
+  Object.assign(none, {outputsRelay: true, startRelay: async () => { called = true; return {reason: 'x'}; }});
+  await setup(none);
+  assert.equal(called, false);
+});
+
+test('the post step stops the relay it was told about and removes its directory, whatever else it does', async () => {
+  const {spawn} = await import('node:child_process');
+  const ctx = await context();
+  const dir = await mkdtemp(path.join(ctx.env.RUNNER_TEMP, 'relay-'));
+  const sleeper = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {detached: true, stdio: 'ignore'});
+  sleeper.unref();
+  const gone = new Promise((resolve) => sleeper.once('exit', resolve));
+  await finish({env: ctx.env, coreApi: ctx.coreApi, cacheApi: ctx.cacheApi,
+    state: {mode: 'off', relay: {pid: sleeper.pid, socket: path.join(dir, 'relay.sock'), dir}}});
+  await gone;
+  await assert.rejects(access(dir));
+  assert.throws(() => process.kill(sleeper.pid, 0));
+});
+
 test('scope overrides and lookup timeout are applied; dtrace is ignored', async () => {
   for (const [scope, mode] of [['e1-a', 'off'], ['e1-b', 'on']]) {
     const ctx = await context({GITHUB_JOB: 'same-job'});

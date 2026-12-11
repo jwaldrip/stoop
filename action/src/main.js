@@ -12,6 +12,7 @@ import {install, installShim, runBinary} from './lib/install.js';
 import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
 import {saveState} from './lib/state.js';
+import {startRelay, stopRelay} from './lib/relay-launch.js';
 import {cachePaths, canReadCache, clearStore, fingerprint} from './lib/store.js';
 import {ArchiveRefusal, unpack} from './lib/unpack.js';
 
@@ -158,6 +159,27 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
   }
 }
 
+/**
+ * Starts the outputs relay: the process that holds the cache credentials and serves output bundles
+ * to the stoop CLI. A job that cannot read the cache, or whose runner has no cache service, or any
+ * failure to start, gets no relay and runs as before; the CLI treats a missing relay as a miss.
+ * @returns {Promise<{pid: number, socket: string, dir: string} | undefined>}
+ */
+async function outputsRelay({options, env, coreApi, cacheApi, actionDir, base}) {
+  if (!options.outputsRelay || env.RUNNER_OS === 'Windows' || !canReadCache(env.ACTIONS_CACHE_MODE)) return undefined;
+  if (cacheApi.available && !cacheApi.available()) return undefined;
+  const script = options.relayScript ?? path.join(actionDir, 'dist', 'relay.cjs');
+  const started = await (options.startRelay ?? startRelay)({
+    env, base, script, workspace: env.GITHUB_WORKSPACE ?? process.cwd(),
+  });
+  if ('reason' in started) {
+    console.log(`stoop: no outputs relay (${safe(started.reason)}); outputs come only from the outputs store`);
+    return undefined;
+  }
+  console.log(`stoop: outputs relay ready (${safe(path.basename(started.dir))})`);
+  return started;
+}
+
 /** Exports the store, the switches, and the store state for the later steps of this job. */
 function exportEnvironment(coreApi, env, state) {
   const set = (name, value) => {
@@ -173,6 +195,7 @@ function exportEnvironment(coreApi, env, state) {
   if (state.mode === 'off') set('STOOP_OFF', '1');
   if (state.full) set('STOOP_FULL', '1');
   if (state.role === 'record' && state.mode !== 'off' && !state.shim) set('STOOP_DROP_ON_FAILURE', '1');
+  if (state.relay) set('STOOP_OUTPUTS_RELAY', state.relay.socket);
   set('STOOP_STORE_STATE', state.storeState);
 }
 
@@ -181,8 +204,8 @@ function exportEnvironment(coreApi, env, state) {
  * fingerprint failure falls back to the shim, preserving the installed version's cache scope.
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, actionDir: string, inputMode: string,
  *          inputScope: string, inputLookupTimeout?: string, inputDtrace?: string, binary: string,
- *          manifest?: object, testBaseUrl?: string, limits?: object,
- *          unpackArchive?: Function}} options
+ *          manifest?: object, testBaseUrl?: string, limits?: object, outputsRelay?: boolean,
+ *          startRelay?: Function, relayScript?: string, unpackArchive?: Function}} options
  */
 export async function setup(options) {
   const {env, coreApi, cacheApi, actionDir, inputMode, binary} = options;
@@ -224,8 +247,12 @@ export async function setup(options) {
         file: installed.file, limits: {...RESTORE_LIMITS, ...options.limits}, unpackArchive: options.unpackArchive,
         beforePublish: options.beforePublish}));
     }
+    if (!installed.shim && resolved.mode !== 'off' && validScope(keys.scope)) {
+      state.relay = await outputsRelay({options, env, coreApi, cacheApi, actionDir, base});
+    }
     state.fingerprint = await fingerprint(store);
   } catch (error) {
+    await stopRelay(state?.relay);
     await clearStore(store);
     warn(coreApi, `stoop not installed: ${describe(error)}; commands run without stoop`);
     const version = state?.version ?? null;
@@ -248,7 +275,7 @@ export function runMain(options) {
 }
 
 if (typeof require !== 'undefined' && require.main === module) {
-  runMain({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'),
+  runMain({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'), outputsRelay: true,
     inputMode: core.getInput('mode'), inputScope: core.getInput('scope'),
     inputLookupTimeout: core.getInput('lookup-timeout'), inputDtrace: core.getInput('dtrace'),
     binary: core.getInput('binary')});
