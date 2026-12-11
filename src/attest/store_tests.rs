@@ -45,7 +45,7 @@ impl Store {
 
     fn verify(&self) -> Result<VerifiedStore, String> {
         let verifier = Verifier::new(
-            Policy::default_branch(REPO, REPO_ID, OWNER_ID, "main"),
+            Policy::repository(REPO, REPO_ID, OWNER_ID),
             Fixed(published()),
             NOW,
             STORE_MAX_AGE,
@@ -100,20 +100,97 @@ fn added_file_is_refused() {
 }
 
 #[test]
-fn pull_request_ref_is_refused() {
-    let store = Store::new();
-    store.attest(|_| {}, |claims| claims["ref"] = json!("refs/pull/1/merge"));
-    store.refuses("refs/pull/1/merge is not a trusted branch");
+fn every_ref_and_event_of_the_repository_is_accepted_and_recorded() {
+    // A run is accepted for the store it made, not for the ref or event that ran it.
+    for (git_ref, event) in [
+        ("refs/pull/1/merge", "pull_request"),
+        ("refs/pull/1/merge", "pull_request_target"),
+        ("refs/heads/gh-readonly-queue/main/pr-1-abc", "merge_group"),
+        ("refs/heads/feature", "push"),
+        ("refs/tags/v1", "workflow_dispatch"),
+        ("refs/heads/main", "issue_comment"),
+    ] {
+        let store = Store::new();
+        store.attest(
+            |_| {},
+            |claims| {
+                claims["ref"] = json!(git_ref);
+                claims["event_name"] = json!(event);
+            },
+        );
+        let verified = store
+            .verify()
+            .unwrap_or_else(|reason| panic!("{event} on {git_ref}: {reason}"));
+        assert_eq!(verified.event, event);
+        assert_eq!(verified.git_ref, git_ref);
+    }
 }
 
 #[test]
-fn pull_request_target_event_is_refused() {
+fn provenance_records_the_run_and_commit_when_the_token_names_them() {
     let store = Store::new();
     store.attest(
         |_| {},
-        |claims| claims["event_name"] = json!("pull_request_target"),
+        |claims| {
+            claims["run_id"] = json!("9001");
+            claims["run_attempt"] = json!("2");
+            claims["sha"] = json!("0123456789abcdef0123456789abcdef01234567");
+        },
     );
-    store.refuses("event pull_request_target may not publish job records");
+    let verified = store.verify().unwrap();
+    assert_eq!(verified.run_id.as_deref(), Some("9001"));
+    assert_eq!(verified.run_attempt.as_deref(), Some("2"));
+    assert_eq!(
+        verified.sha.as_deref(),
+        Some("0123456789abcdef0123456789abcdef01234567")
+    );
+    let plain = Store::new();
+    plain.attest(|_| {}, |_| {});
+    let verified = plain.verify().unwrap();
+    assert_eq!(verified.run_id, None);
+    assert_eq!(verified.sha, None);
+}
+
+#[test]
+fn a_token_that_cannot_say_where_the_store_came_from_is_refused() {
+    let store = Store::new();
+    store.attest(
+        |_| {},
+        |claims| {
+            claims.as_object_mut().unwrap().remove("ref");
+        },
+    );
+    store.refuses("token has no ref");
+    let store = Store::new();
+    store.attest(
+        |_| {},
+        |claims| {
+            claims.as_object_mut().unwrap().remove("event_name");
+        },
+    );
+    store.refuses("token has no event name");
+}
+
+#[test]
+fn another_repository_is_refused_on_every_ref_and_event() {
+    // The one boundary left: a token for any other repository, owner or repository id fails
+    // wherever it was minted, including on the default branch.
+    for (field, event, git_ref) in [
+        ("repository", "push", "refs/heads/main"),
+        ("repository_id", "pull_request", "refs/pull/1/merge"),
+        ("repository_owner_id", "merge_group", "refs/heads/queue"),
+    ] {
+        let store = Store::new();
+        store.attest(
+            |_| {},
+            |claims| {
+                claims[field] = json!("different");
+                claims["event_name"] = json!(event);
+                claims["ref"] = json!(git_ref);
+            },
+        );
+        store.refuses(&format!("{field} does not match the trusted repository"));
+    }
 }
 
 #[test]
@@ -305,28 +382,27 @@ fn iso_time_formats_epoch_and_leap_day() {
 }
 
 #[test]
-fn github_environment_and_event_select_the_default_branch() {
+fn the_store_policy_is_the_repository_identity_and_nothing_about_refs_or_events() {
     if std::env::var_os("STOOP_TEST_STORE_POLICY").is_some() {
         let policy = store_policy().unwrap();
         assert_eq!(policy.repository, "example/project");
         assert_eq!(policy.repository_id, "11");
         assert_eq!(policy.repository_owner_id, "22");
-        assert_eq!(policy.refs, ["refs/heads/trunk"]);
+        assert!(policy.refs.is_empty());
+        assert!(policy.events.is_empty());
         return;
     }
-    let store = Store::new();
-    let event = store.0.join("event.json");
-    fs::write(&event, br#"{"repository":{"default_branch":"trunk"}}"#).unwrap();
+    // No event file: the old policy read the default branch from it.
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "attest::store_tests::github_environment_and_event_select_the_default_branch",
+            "attest::store_tests::the_store_policy_is_the_repository_identity_and_nothing_about_refs_or_events",
         ])
         .env("STOOP_TEST_STORE_POLICY", "1")
         .env("GITHUB_REPOSITORY", "example/project")
         .env("GITHUB_REPOSITORY_ID", "11")
         .env("GITHUB_REPOSITORY_OWNER_ID", "22")
-        .env("GITHUB_EVENT_PATH", event)
+        .env_remove("GITHUB_EVENT_PATH")
         .output()
         .unwrap();
     assert!(
@@ -346,7 +422,7 @@ fn repository_name_and_owner_id_are_both_required() {
 }
 
 #[test]
-fn other_trusted_events_and_unprotected_runners_are_accepted() {
+fn unprotected_runners_and_other_workflows_are_accepted() {
     for event in ["schedule", "workflow_dispatch"] {
         let store = Store::new();
         store.attest(
@@ -414,8 +490,6 @@ fn public_store_entry_points_mint_and_verify_without_network() {
     .unwrap();
     let keys = locks.join("jwks.json");
     fs::write(&keys, super::tests::JWKS).unwrap();
-    let event = locks.join("event.json");
-    fs::write(&event, br#"{"repository":{"default_branch":"main"}}"#).unwrap();
     let capture = locks.join("request.txt");
     let curl = bin.join("curl");
     fs::write(
@@ -439,7 +513,7 @@ fn public_store_entry_points_mint_and_verify_without_network() {
         .env("GITHUB_REPOSITORY", REPO)
         .env("GITHUB_REPOSITORY_ID", REPO_ID)
         .env("GITHUB_REPOSITORY_OWNER_ID", OWNER_ID)
-        .env("GITHUB_EVENT_PATH", event)
+        .env_remove("GITHUB_EVENT_PATH")
         .env("STOOP_TEST_CAPTURE", &capture)
         .env("STOOP_TEST_TOKEN_RESPONSE", response)
         .env("STOOP_TEST_JWKS_RESPONSE", keys)
@@ -469,7 +543,7 @@ fn store_attested_for_another_scope_is_refused() {
     let store = Store::new();
     store.attest(|_| {}, |_| {});
     let verifier = Verifier::new(
-        Policy::default_branch(REPO, REPO_ID, OWNER_ID, "main"),
+        Policy::repository(REPO, REPO_ID, OWNER_ID),
         Fixed(published()),
         NOW,
         STORE_MAX_AGE,
@@ -535,7 +609,7 @@ fn public_verify_rejects_invalid_scope_before_policy() {
 fn injected_verify_rejects_invalid_scope_before_store() {
     let store = Store::new();
     let verifier = Verifier::new(
-        Policy::default_branch(REPO, REPO_ID, OWNER_ID, "main"),
+        Policy::repository(REPO, REPO_ID, OWNER_ID),
         Fixed(published()),
         NOW,
         STORE_MAX_AGE,
@@ -570,7 +644,7 @@ fn unsafe_key_ids_are_refused_before_fetch_without_echoing_them() {
         let store = Store::new();
         store.attest(|header| header["kid"] = json!(kid), |_| {});
         let verifier = Verifier::new(
-            Policy::default_branch(REPO, REPO_ID, OWNER_ID, "main"),
+            Policy::repository(REPO, REPO_ID, OWNER_ID),
             NoFetch,
             NOW,
             STORE_MAX_AGE,
@@ -722,7 +796,7 @@ fn empty_expected_repository_is_refused_even_if_claim_is_empty() {
     let store = Store::new();
     store.attest(|_| {}, |claims| claims["repository"] = json!(""));
     let verifier = Verifier::new(
-        Policy::default_branch("", REPO_ID, OWNER_ID, "main"),
+        Policy::repository("", REPO_ID, OWNER_ID),
         Fixed(published()),
         NOW,
         STORE_MAX_AGE,
@@ -744,7 +818,6 @@ fn non_integer_store_iat_is_refused() {
 fn public_verify_refusal(
     test_name: &str,
     expected: &str,
-    event_bytes: &[u8],
     missing_env: Option<&str>,
     expect_curl: bool,
 ) {
@@ -765,8 +838,6 @@ fn public_verify_refusal(
     let locks = store.0.join("locks");
     let bin = locks.join("bin");
     fs::create_dir_all(&bin).unwrap();
-    let event = locks.join("event.json");
-    fs::write(&event, event_bytes).unwrap();
     let capture = locks.join("curl-called");
     let curl = bin.join("curl");
     fs::write(
@@ -783,7 +854,7 @@ fn public_verify_refusal(
         .env("GITHUB_REPOSITORY", REPO)
         .env("GITHUB_REPOSITORY_ID", REPO_ID)
         .env("GITHUB_REPOSITORY_OWNER_ID", OWNER_ID)
-        .env("GITHUB_EVENT_PATH", event)
+        .env_remove("GITHUB_EVENT_PATH")
         .env("STOOP_TEST_CURL_CALLED", &capture);
     if let Some(name) = missing_env {
         child.env_remove(name);
@@ -804,21 +875,8 @@ fn public_verify_refuses_curl_exit_22() {
     public_verify_refusal(
         "attest::store_tests::public_verify_refuses_curl_exit_22",
         "cannot read GitHub's signing keys: curl failed: curl: (22) HTTP error",
-        br#"{"repository":{"default_branch":"main"}}"#,
         None,
         true,
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn public_verify_refuses_event_without_default_branch() {
-    public_verify_refusal(
-        "attest::store_tests::public_verify_refuses_event_without_default_branch",
-        "event has no repository default branch",
-        br#"{"repository":{}}"#,
-        None,
-        false,
     );
 }
 
@@ -828,7 +886,6 @@ fn public_verify_refuses_missing_required_environment() {
     public_verify_refusal(
         "attest::store_tests::public_verify_refuses_missing_required_environment",
         "GITHUB_REPOSITORY_ID is not set",
-        br#"{"repository":{"default_branch":"main"}}"#,
         Some("GITHUB_REPOSITORY_ID"),
         false,
     );

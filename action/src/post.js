@@ -8,7 +8,7 @@ import {describe, echo, safe, warn} from './lib/log.js';
 import {childEnv} from './lib/child-env.js';
 import {runBinary} from './lib/install.js';
 import {loadState} from './lib/state.js';
-import {cachePaths, canWriteCache, clearStore, exceedsStoreSize, fingerprint, validateCacheMetrics} from './lib/store.js';
+import {cachePaths, clearStore, exceedsStoreSize, fingerprint, validateCacheMetrics} from './lib/store.js';
 
 const COMMAND_TIMEOUT_MS = 30000;
 const SAVE_TIMEOUT_MS = 300000;
@@ -77,7 +77,7 @@ async function summarize(state, env, coreApi) {
   if (!line) throw new Error('summary printed no totals');
   const totals = JSON.parse(line.slice('stoop: totals '.length));
   if (state.role === 'record' && Number.isSafeInteger(totals.failed) && totals.failed > 0) {
-    coreApi.notice(`${totals.failed} commands failed on this record run. Re-running the failed jobs runs them without the tracer and records nothing.`, {title: 'stoop'});
+    coreApi.notice(`${totals.failed} commands failed on this recording run. Their earlier proofs were dropped, so re-running the failed jobs runs them again.`, {title: 'stoop'});
   }
 }
 
@@ -100,10 +100,6 @@ async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
     console.log('stoop: store unchanged; not saved');
     return;
   }
-  if (!canWriteCache(env.ACTIONS_CACHE_MODE)) {
-    console.log('stoop: cache is read-only for this job; not saved');
-    return;
-  }
   if (!oversized) {
     await rm(path.join(state.store, 'attest-v1.json'), {force: true});
     if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
@@ -120,7 +116,7 @@ async function saveStore(state, env, coreApi, cacheApi, timeoutMs) {
 /** A failed record-role shim run replaces this job's cached store with an empty one. */
 async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
   console.log(`stoop: not installed (${safe(state.reason)})`);
-  if (state.role !== 'record' || !canWriteCache(env.ACTIONS_CACHE_MODE)) return;
+  if (state.role !== 'record') return;
   if (!(await exists(path.join(state.base, 'shim-failed')))) return;
   await attempt(coreApi, 'save', async () => {
     await resetStore(state.store);

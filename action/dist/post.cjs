@@ -69267,10 +69267,6 @@ async function fingerprint(store) {
 async function clearStore(store) {
   await (0, import_promises2.rm)(store, { recursive: true, force: true });
 }
-function canWriteCache(mode) {
-  const normalized = (mode ?? "").trim().toLowerCase();
-  return normalized !== "read" && normalized !== "none";
-}
 
 // src/post.js
 var COMMAND_TIMEOUT_MS = 3e4;
@@ -69332,7 +69328,7 @@ async function summarize(state3, env, coreApi) {
   if (!line) throw new Error("summary printed no totals");
   const totals = JSON.parse(line.slice("stoop: totals ".length));
   if (state3.role === "record" && Number.isSafeInteger(totals.failed) && totals.failed > 0) {
-    coreApi.notice(`${totals.failed} commands failed on this record run. Re-running the failed jobs runs them without the tracer and records nothing.`, { title: "stoop" });
+    coreApi.notice(`${totals.failed} commands failed on this recording run. Their earlier proofs were dropped, so re-running the failed jobs runs them again.`, { title: "stoop" });
   }
 }
 async function resetStore(store) {
@@ -69353,10 +69349,6 @@ async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
     console.log("stoop: store unchanged; not saved");
     return;
   }
-  if (!canWriteCache(env.ACTIONS_CACHE_MODE)) {
-    console.log("stoop: cache is read-only for this job; not saved");
-    return;
-  }
   if (!oversized) {
     await (0, import_promises3.rm)(import_node_path2.default.join(state3.store, "attest-v1.json"), { force: true });
     if (env.ACTIONS_ID_TOKEN_REQUEST_URL) {
@@ -69371,7 +69363,7 @@ async function saveStore(state3, env, coreApi, cacheApi, timeoutMs) {
 }
 async function finishShim(state3, env, coreApi, cacheApi, timeoutMs) {
   console.log(`stoop: not installed (${safe(state3.reason)})`);
-  if (state3.role !== "record" || !canWriteCache(env.ACTIONS_CACHE_MODE)) return;
+  if (state3.role !== "record") return;
   if (!await exists2(import_node_path2.default.join(state3.base, "shim-failed"))) return;
   await attempt(coreApi, "save", async () => {
     await resetStore(state3.store);

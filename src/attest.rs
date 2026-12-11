@@ -369,6 +369,18 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// Any run of the repository counts: only its identity is checked, not the ref or the event.
+    /// A store's provenance is recorded from the claims instead (see [`VerifiedStore`]).
+    pub fn repository(repository: &str, repository_id: &str, repository_owner_id: &str) -> Self {
+        Self {
+            repository: repository.into(),
+            repository_id: repository_id.into(),
+            repository_owner_id: repository_owner_id.into(),
+            refs: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
     /// Only runs on the default branch, from the events in [`TRUSTED_EVENTS`], may publish.
     pub fn default_branch(
         repository: &str,
@@ -640,12 +652,17 @@ struct StoreAttestation {
     token: String,
 }
 
-/// The information needed to report the verified token's provenance.
+/// Where a verified store came from, read from the attested token's claims. A run is
+/// accepted for what it observed, not for the job or event that ran it, so none of these
+/// fields decides acceptance: they record who made the store, for blame and revocation.
 #[allow(dead_code)]
 pub(crate) struct VerifiedStore {
     pub(crate) event: String,
     pub(crate) git_ref: String,
     pub(crate) issued_at: String,
+    pub(crate) run_id: Option<String>,
+    pub(crate) run_attempt: Option<String>,
+    pub(crate) sha: Option<String>,
 }
 
 /// Open only regular files, without following a symlink on Unix.
@@ -815,30 +832,17 @@ fn store_policy() -> Result<Policy, String> {
     let repository = required("GITHUB_REPOSITORY")?;
     let repository_id = required("GITHUB_REPOSITORY_ID")?;
     let owner_id = required("GITHUB_REPOSITORY_OWNER_ID")?;
-    let event_path = required("GITHUB_EVENT_PATH")?;
-    let event_file =
-        File::open(event_path).map_err(|error| format!("cannot read event: {error}"))?;
-    let event: Value = serde_json::from_reader(event_file)
-        .map_err(|error| format!("cannot parse event: {error}"))?;
-    let branch = event
-        .pointer("/repository/default_branch")
-        .and_then(Value::as_str)
-        .filter(|branch| !branch.is_empty())
-        .ok_or("event has no repository default branch")?;
-    Ok(Policy::default_branch(
-        &repository,
-        &repository_id,
-        &owner_id,
-        branch,
-    ))
+    Ok(Policy::repository(&repository, &repository_id, &owner_id))
 }
 
 /// Verify a store against GitHub's keys, this run's repository identity and the
 /// scope. The digest hashes `scope\0<scope>\n` first, followed by sorted
 /// `<relative UTF-8 path>\0<decimal size>\0<file BLAKE3 hex>\n` lines.
 /// Scope must contain 1 to 128 ASCII letters, digits, underscores or hyphens.
-/// Any default-branch job with `id-token: write` on a trusted event can attest
-/// a store; this verifier does not restrict the workflow or job.
+/// Any run of this repository with `id-token: write` can attest a store. The verifier checks
+/// that the token is GitHub's, names this repository and owner, and covers this exact store
+/// and scope. It does not restrict the ref, the event, the workflow or the job: a store is
+/// accepted for what it holds, and its provenance is recorded in [`VerifiedStore`].
 #[allow(dead_code)]
 pub(crate) fn verify_store(store: &Path, scope: &str) -> Result<VerifiedStore, String> {
     validate_store_scope(scope)?;
@@ -888,10 +892,9 @@ fn verify_store_with<S: KeySource>(
             return Err(format!("{name} does not match the trusted repository"));
         }
     }
-    let git_ref = check_ref(claims, |value| {
-        verifier.policy.refs.iter().any(|allowed| allowed == value)
-    })?;
-    check_event(claims, |event| TRUSTED_EVENTS.contains(&event))?;
+    // Provenance only: a token without a ref or an event cannot say where the store came from.
+    let git_ref = check_ref(claims, |_| true)?;
+    check_event(claims, |_| true)?;
     let event = text("event_name").ok_or(MISSING_EVENT_REASON)?;
     let iat = claims
         .get("iat")
@@ -904,6 +907,9 @@ fn verify_store_with<S: KeySource>(
         event: event.to_owned(),
         git_ref: git_ref.to_owned(),
         issued_at: iso_time(iat)?,
+        run_id: text("run_id").map(str::to_owned),
+        run_attempt: text("run_attempt").map(str::to_owned),
+        sha: text("sha").map(str::to_owned),
     })
 }
 

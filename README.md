@@ -115,7 +115,7 @@ jobs:
 
 For supply-chain hardening, you may pin the commit SHA behind the release tag instead.
 
-The action installs stoop and manages the job's cache. The first default-branch push, schedule, or workflow-dispatch attempt uses the record role; pull requests and re-runs check existing proofs and run misses without recording. Grant the recording job `id-token: write` to attest a store that pull requests can verify. Without an attestation, check jobs run cold. The action hashes the scoped store before attesting it and verifies restored stores before check jobs use them.
+The action installs stoop and manages the job's cache. A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips a command whose proof still matches, records what it runs, and saves the store. A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording. Grant the job `id-token: write` so the action can attest the store it saves. The action hashes the scoped store before attesting it, verifies any attestation it finds before using a restored store, and never lets a check job use a store without one. GitHub scopes each cache to the ref that saved it, so a pull request reads the default branch's cache and its own, not another pull request's. Proofs are not shared between pull requests or into the merge queue: that needs a store shared across refs, which the Actions cache does not offer.
 
 See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
 

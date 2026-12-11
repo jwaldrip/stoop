@@ -69475,25 +69475,6 @@ function resolveMode(input, scope) {
   return { mode: overrides.get(scope) ?? defaultMode ?? "on" };
 }
 
-// src/lib/role.js
-function resolveRole(env, payload) {
-  const event = env.GITHUB_EVENT_NAME;
-  const ref = env.GITHUB_REF ?? "";
-  const repository = payload && typeof payload === "object" ? payload.repository : void 0;
-  let branch = repository && typeof repository.default_branch === "string" ? repository.default_branch : "";
-  if (!branch && event === "schedule" && ref.startsWith("refs/heads/")) {
-    branch = ref.slice("refs/heads/".length);
-  }
-  const trusted = event === "push" || event === "schedule" || event === "workflow_dispatch";
-  const record = env.GITHUB_RUN_ATTEMPT === "1" && trusted && branch !== "" && ref === `refs/heads/${branch}`;
-  return { role: record ? "record" : "check", full: record && event === "schedule" };
-}
-
-// src/lib/state.js
-function saveState2(core, state3) {
-  core.saveState("stoop", JSON.stringify(state3));
-}
-
 // src/lib/store.js
 var import_node_crypto5 = require("node:crypto");
 var import_promises3 = require("node:fs/promises");
@@ -69560,6 +69541,21 @@ async function clearStore(store) {
 function canReadCache(mode) {
   const normalized = (mode ?? "").trim().toLowerCase();
   return normalized !== "write-only" && normalized !== "none";
+}
+function canWriteCache(mode) {
+  const normalized = (mode ?? "").trim().toLowerCase();
+  return normalized !== "read" && normalized !== "none";
+}
+
+// src/lib/role.js
+function resolveRole(env) {
+  const record = canWriteCache(env.ACTIONS_CACHE_MODE);
+  return { role: record ? "record" : "check", full: record && env.GITHUB_EVENT_NAME === "schedule" };
+}
+
+// src/lib/state.js
+function saveState2(core, state3) {
+  core.saveState("stoop", JSON.stringify(state3));
 }
 
 // src/lib/unpack.js
@@ -69862,14 +69858,6 @@ async function unpack(archive, stage, store, workspace, overrides = {}) {
 // src/main.js
 var COMMAND_TIMEOUT_MS2 = 3e4;
 var RESTORE_LIMITS = { timeoutMs: 12e4, maxCompressedBytes: 300 * 1024 * 1024 };
-async function eventPayload(env) {
-  if (!env.GITHUB_EVENT_PATH) return {};
-  try {
-    return JSON.parse(await (0, import_promises5.readFile)(env.GITHUB_EVENT_PATH, "utf8"));
-  } catch {
-    return {};
-  }
-}
 async function bounded(operation, timeoutMs, onTimeout = () => true) {
   const controller = new AbortController();
   let timer;
@@ -69945,7 +69933,9 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
       check(signal);
       await unpackArchive(archive, staged, store, env.GITHUB_WORKSPACE ?? process.cwd(), { ...limits, signal });
       check(signal);
-      if ((role !== "record" || env.ACTIONS_ID_TOKEN_REQUEST_URL !== void 0) && !await verified(file, env, staged, keys.scope, signal)) {
+      const attested = await (0, import_promises5.access)(import_node_path4.default.join(staged, "attest-v1.json")).then(() => true, () => false);
+      check(signal);
+      if ((role !== "record" || env.ACTIONS_ID_TOKEN_REQUEST_URL !== void 0 || attested) && !await verified(file, env, staged, keys.scope, signal)) {
         check(signal);
         return { storeState: role === "record" ? "cold" : "untrusted", restoredKey };
       }
@@ -70024,7 +70014,7 @@ async function setup(options) {
     warn(coreApi, "invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job");
     resolved.mode = "off";
   }
-  const role = resolveRole(env, options.payload ?? await eventPayload(env));
+  const role = resolveRole(env);
   const common = {
     mode: resolved.mode,
     ...role,
