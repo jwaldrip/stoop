@@ -1593,6 +1593,28 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn the_decision_line_names_a_dozen_outputs_and_counts_the_rest() {
+        let mut diffs: Vec<(String, &'static str)> = vec![("env `A`".into(), "changed (added)")];
+        diffs.extend((0..1296).map(|n| (format!("output target/f{n}"), "missing")));
+        diffs.push(("input src/main.rs".into(), "changed"));
+        let line = describe_differences(&diffs);
+        assert!(line.starts_with("env `A` changed (added); output target/f0 missing;"));
+        assert!(line.contains("output target/f11 missing; "));
+        assert!(!line.contains("output target/f12 missing"));
+        // Differences that are not outputs are never cut, and the rest are counted.
+        assert!(
+            line.ends_with("; input src/main.rs changed; 1284 more outputs differ"),
+            "{line}"
+        );
+        // The control: a few outputs are all named and nothing is counted.
+        let few = describe_differences(&[
+            ("output a".into(), "missing"),
+            ("output b".into(), "changed"),
+        ]);
+        assert_eq!(few, "output a missing; output b changed");
+    }
+
+    #[test]
     fn every_reason_matches_ci_environment_classifier() {
         let pattern = regex::Regex::new("env.*changed").unwrap();
         for (saved, current, expected) in [
@@ -3989,6 +4011,35 @@ fn same_ignore_patterns(expected: &Option<Vec<String>>, actual: &Ignore) -> bool
     })
 }
 
+/// How many output differences the decision line names. A run that kept a large directory has one
+/// recorded output per file, and a line of thousands of paths helps nobody.
+const MAX_OUTPUT_DIFFERENCES_SHOWN: usize = 12;
+
+/// The decision line's account of what differs, outputs capped at `MAX_OUTPUT_DIFFERENCES_SHOWN`.
+fn describe_differences(diffs: &[(String, &'static str)]) -> String {
+    let mut outputs = 0usize;
+    let mut hidden = 0usize;
+    let mut parts = Vec::new();
+    for (path, reason) in diffs {
+        if path.starts_with("output ") {
+            outputs += 1;
+            if outputs > MAX_OUTPUT_DIFFERENCES_SHOWN {
+                hidden += 1;
+                continue;
+            }
+        }
+        parts.push(if reason.is_empty() {
+            diagnostic_path(path, false)
+        } else {
+            format!("{} {}", diagnostic_path(path, false), reason)
+        });
+    }
+    if hidden > 0 {
+        parts.push(format!("{hidden} more outputs differ"));
+    }
+    parts.join("; ")
+}
+
 fn verify_outside_restore(
     root: &Path,
     outputs: &[Input],
@@ -5295,17 +5346,7 @@ fn lookup_worker(
             }
             if i == 0 {
                 reason_code = candidate_reason;
-                why = diffs
-                    .iter()
-                    .map(|(path, reason)| {
-                        if reason.is_empty() {
-                            diagnostic_path(path, false)
-                        } else {
-                            format!("{} {}", diagnostic_path(path, false), reason)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                why = describe_differences(&diffs);
             }
         }
         #[cfg(unix)]
