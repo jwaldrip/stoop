@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use super::launch::RootLock;
+
 static COMMAND_GROUP: AtomicI32 = AtomicI32::new(0);
 static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -123,7 +125,7 @@ impl MacLauncher {
 
 // Lock files must remain in place: unlinking a locked inode lets another process
 // create and lock a different inode for the same root.
-fn lock_roots(roots: &[PathBuf]) -> io::Result<Vec<std::fs::File>> {
+fn lock_roots(roots: &[PathBuf]) -> io::Result<Vec<RootLock>> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
@@ -158,20 +160,12 @@ fn lock_roots(roots: &[PathBuf]) -> io::Result<Vec<std::fs::File>> {
         if !metadata.is_file() || metadata.uid() != uid || metadata.nlink() != 1 {
             return Err(io::Error::other("invalid overlay root lock"));
         }
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                break;
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(io::Error::new(
+        locks.push(RootLock::try_lock(file).map_err(|error| {
+            io::Error::new(
                 error.kind(),
                 format!("cannot lock overlay root {}: {error}", root.display()),
-            ));
-        }
-        locks.push(file);
+            )
+        })?);
     }
     Ok(locks)
 }
