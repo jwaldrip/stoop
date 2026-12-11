@@ -227,8 +227,14 @@ fn zero_deadline_allows_a_delayed_lookup_to_skip() {
     assert!(limited.status.success(), "{}", err(&limited));
     let out = work.invoke(&options, SCRIPT, Some("0"));
     assert!(
-        err(&out).contains("stoop: skip") && out.stdout.is_empty(),
+        err(&out).contains("stoop: skip") && out.stdout == b"ran",
         "zero deadline did not wait for the lookup: {}",
+        err(&out)
+    );
+    // The skip replays what the recorded run printed.
+    assert!(
+        err(&out).contains("stoop: replaying the log recorded"),
+        "{}",
         err(&out)
     );
 }

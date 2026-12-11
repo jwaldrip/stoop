@@ -1112,7 +1112,12 @@ fn legacy_job_step_without_network_option_follows_observer_contract() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if overlay {
         assert!(stderr.contains("stoop: skip"), "{stderr}");
-        assert!(out.stdout.is_empty(), "overlay proof unexpectedly reran");
+        // A skip replays what the first run printed, so the output does not tell a rerun apart.
+        assert!(
+            !stderr.contains("stoop: run "),
+            "overlay proof reran: {stderr}"
+        );
+        assert_eq!(out.stdout, b"job-ran\n");
     } else {
         assert!(stderr.contains("options changed"), "{stderr}");
         assert!(

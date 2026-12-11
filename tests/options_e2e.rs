@@ -37,6 +37,9 @@ impl Work {
             .env("HOME", &self.root)
             .env("STOOP_STORE", &self.store)
             .env("STOOP_LEARN_VOLATILE", "0")
+            // About option identity, not about what a skip prints: the command's output is not
+            // kept, so a skip prints none.
+            .env("STOOP_NO_OUTPUTS", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null");
         support::preserve_observer(&mut command);

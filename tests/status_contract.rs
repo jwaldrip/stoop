@@ -176,11 +176,30 @@ fn expanded_and_ambiguous_hook_shapes_report_launch() {
 
 #[test]
 fn stopped_after_launch_keeps_launch_record() {
-    let dir = temp_dir("status-killed");
+    stopped_after_launch(false);
+}
+
+/// The same kill while the run's output is captured: the guard's pipe then ends in a stoop that is
+/// gone, so what it says is lost, but it must still unmount and the launch record must stay.
+#[test]
+fn stopped_after_launch_while_capturing_still_unmounts() {
+    stopped_after_launch(true);
+}
+
+fn stopped_after_launch(capture: bool) {
+    let name = if capture {
+        "status-killed-capturing"
+    } else {
+        "status-killed"
+    };
+    let dir = temp_dir(name);
     let mut command = with_status(&dir, &[], "touch ran; exec sleep 30");
     command.process_group(0).stdout(Stdio::null());
+    if !capture {
+        command.env("STOOP_NO_OUTPUTS", "1");
+    }
     #[cfg(target_os = "macos")]
-    let guard_log = temp_dir("status-killed-guard").join("stderr");
+    let guard_log = temp_dir(&format!("{name}-guard")).join("stderr");
     #[cfg(target_os = "macos")]
     if support::observer() == support::Observer::Overlay {
         command
@@ -241,8 +260,9 @@ fn stopped_after_launch_keeps_launch_record() {
             elapsed.as_millis()
         );
         let _ = writeln!(std::io::stderr(), "guard stderr:\n{guard}");
+        // With the output captured the guard's pipe is gone with stoop, so its report is lost.
         assert!(
-            guard.contains("stoop: overlay unmounted in "),
+            capture || guard.contains("stoop: overlay unmounted in "),
             "guard did not report unmount timing"
         );
         assert_eq!(
