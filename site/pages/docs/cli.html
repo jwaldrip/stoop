@@ -130,6 +130,28 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dt id="opt-quiet">--quiet</dt>
   <dd>Print nothing about the decision. The command's own output is untouched.</dd>
 </dl>
+<h2 id="option-variables">Options from the environment</h2>
+<p>Ten options also come from a variable, for <code>stoop run</code>, <code>stoop explain</code> and <code>stoop sh</code>. A job or workflow <code>env:</code> reaches every step, which a flag cannot do, so a job can state a probe or an ignore rule once.</p>
+<table>
+  <thead><tr><th>Variable</th><th>Option</th><th>Value</th></tr></thead>
+  <tbody>
+    <tr><td><code>STOOP_KEY</code></td><td><code>--key</code></td><td>A proof name. <code>stoop sh</code> ignores it, as it ignores <code>--key</code>: the key comes from the script.</td></tr>
+    <tr><td><code>STOOP_ROOT</code></td><td><code>--root</code></td><td>A directory.</td></tr>
+    <tr><td><code>STOOP_MAX_AGE</code></td><td><code>--max-age</code></td><td>A duration such as <code>90s</code>, <code>12h</code>, <code>7d</code>; <code>0</code> never expires.</td></tr>
+    <tr><td><code>STOOP_ENV</code></td><td><code>--env</code></td><td>Variable names, one per line.</td></tr>
+    <tr><td><code>STOOP_IGNORE_ENV</code></td><td><code>--ignore-env</code></td><td>Variable names, one per line.</td></tr>
+    <tr><td><code>STOOP_IGNORE</code></td><td><code>--ignore</code></td><td>Path patterns, one per line.</td></tr>
+    <tr><td><code>STOOP_PROBE</code></td><td><code>--probe</code></td><td>Commands, one per line.</td></tr>
+    <tr><td><code>STOOP_ALLOW_ID_TOKEN</code></td><td><code>--allow-id-token</code></td><td>A switch.</td></tr>
+    <tr><td><code>STOOP_QUIET</code></td><td><code>--quiet</code></td><td>A switch.</td></tr>
+    <tr><td><code>STOOP_LITERAL</code></td><td><code>--literal</code></td><td>A switch.</td></tr>
+  </tbody>
+</table>
+<p>A flag overrides the variable for <code>--key</code>, <code>--root</code> and <code>--max-age</code>. For the four list options the variable adds to the flags, flags first, as <code>STOOP_RESTORE</code> does for <code>--restore</code>. A list takes one value per line; empty lines are skipped and a trailing carriage return is dropped. A switch is off when empty or <code>0</code>, <code>false</code>, <code>no</code> or <code>off</code>, and a flag turns it on regardless. An empty or blank value is unset.</p>
+<p>A variable does exactly what its flag does. A probe or ignore rule given by variable is part of the proof, so a proof recorded with the flag matches a run that sets the variable, and the reverse. The variables are not inputs of the wrapped command: like the other <code>STOOP_</code> controls, one counts only if the command names it or <code>--env</code> forces it, and <code>STOOP_ENV_COUNT_ALL=1</code> does not count them.</p>
+<p>A value stoop cannot use stops the command before it starts, with exit 2 and the variable's name: a <code>STOOP_MAX_AGE</code> that is not a duration, or a value that is not UTF-8. A switch that is not UTF-8 is off. Other commands, such as <code>stoop ls</code>, do not read these variables.</p>
+<p><code>stoop plan</code> reads them from workflow, job and step <code>env:</code>, a later layer replacing an earlier one. <code>STOOP_IGNORE</code> adds ignore patterns as <code>--ignore</code> does. <code>STOOP_PROBE</code>, <code>STOOP_ROOT</code> and an enabled <code>STOOP_ALLOW_ID_TOKEN</code> make the job unplannable, as their flags do, and so does any of these variables set from an expression.</p>
+<p>These options have no variable: <code>--store</code>, <code>--restore</code>, <code>--outputs-store</code>, <code>--sync</code>, <code>--sync-write</code>, <code>--no-record</code> and <code>--no-learn-volatile</code> already have one under another name; <code>--caller-skips</code>, <code>--no-metrics</code> and <code>--status-fd</code> belong to a wrapper's protocol and take a flag; <code>--outputs</code>, <code>--grace</code> and <code>--max-size</code> are for <code>stoop prune</code>; <code>--observer</code> selects between values that mean the same, and <code>--allow-network</code> does nothing.</p>
 <h2 id="wrapper-status">Wrapper status protocol</h2>
 <p>Pass <code>--status-fd N</code> before <code>--</code>, with an open writable descriptor numbered 3 or higher. Use a private pipe inaccessible to the command, drain it concurrently, preserve the complete stream through EOF, and close child-visible aliases. Close-on-exec prevents direct inheritance but does not protect a reachable file or another process's descriptor. Windows does not support this option.</p>
 <p><code>{"event":"launched"}</code> precedes an attempt to start the command and may precede a failed spawn. A final <code>event: "result"</code> has <code>decision</code> (ran, skipped, refused, or error), <code>how</code>, <code>key</code>, <code>traced</code>, <code>exit</code>, and <code>started</code>. A restore can add <code>restored</code> with <code>entries</code> and <code>bytes</code>. <code>started</code> means the launch event was written. A command exiting 2 reports <code>exit: 2</code> and <code>started: true</code>.</p>
@@ -173,6 +195,7 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
     <tr><td><code>STOOP_PASS_ENV</code></td><td>Comma- or whitespace-separated names selected from <code>ACTIONS_ID_TOKEN_REQUEST_URL</code> and <code>ACTIONS_ID_TOKEN_REQUEST_TOKEN</code>. Each listed name requires <code>--allow-id-token</code>. See <a href="ci.html#github-actions">CI recipes</a>.</td></tr>
     <tr><td><code>STOOP_ENV_SALT</code></td><td>A secret that keys the environment hashes stored in proofs. Set it from a repository secret wherever proofs are published. See <a href="ci.html#sync">How git sync works</a>.</td></tr>
     <tr><td><code>STOOP_LEARN_VOLATILE=0</code></td><td>Same as <code>--no-learn-volatile</code>. Empty, <code>0</code>, <code>false</code>, <code>no</code> and <code>off</code> turn learning off.</td></tr>
+    <tr><td><code>STOOP_KEY</code>, <code>STOOP_ROOT</code>, <code>STOOP_MAX_AGE</code>, <code>STOOP_ENV</code>, <code>STOOP_IGNORE_ENV</code>, <code>STOOP_IGNORE</code>, <code>STOOP_PROBE</code>, <code>STOOP_ALLOW_ID_TOKEN</code>, <code>STOOP_QUIET</code>, <code>STOOP_LITERAL</code></td><td>The environment form of the option with the same name. See <a href="#option-variables">options from the environment</a>.</td></tr>
   </tbody>
 </table>
 <p>Concurrent runs of one key against one store are not ordered, so a lookup already in progress can skip on a proof it loaded before another run refuted or replaced that proof.</p>

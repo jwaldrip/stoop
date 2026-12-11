@@ -291,6 +291,58 @@ fn stoop_settings(
     }
 }
 
+/// The option variables a step inherits, merged as the runner merges `env:` layers: a later layer
+/// replaces an earlier one. They steer the same runs as the flags `shell` reads, so the planner
+/// refuses what it cannot model, as it does for the flag, and returns the ignore patterns.
+/// `STOOP_MAX_AGE` is read by `stoop_settings`.
+fn option_env(layers: &[Option<&Value>]) -> Result<Vec<String>, String> {
+    let mut effective = Map::new();
+    for layer in layers {
+        for (k, v) in object(*layer, "env")? {
+            if k != "STOOP_MAX_AGE" && crate::envopts::option_variable(k) {
+                effective.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let mut ignore = Vec::new();
+    for (name, value) in &effective {
+        let text = match value {
+            Value::String(s) => s.clone(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::Null => String::new(),
+            _ => return Err(format!("{name} is not a scalar")),
+        };
+        if text.contains("${{") {
+            return Err(format!("{name} is an expression"));
+        }
+        match name.as_str() {
+            "STOOP_PROBE" | "STOOP_ROOT" if !text.trim().is_empty() => {
+                return Err(format!("{name} is not plannable"));
+            }
+            "STOOP_ALLOW_ID_TOKEN" if crate::run::switch_text(&text) => {
+                return Err(format!("{name} is not plannable"));
+            }
+            "STOOP_IGNORE" => {
+                for line in text
+                    .split('\n')
+                    .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if line.contains(['\'', '"', '$', '`', '\\']) {
+                        return Err("invalid STOOP_IGNORE value".into());
+                    }
+                    ignore.push(line.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(ignore)
+}
+
 /// Validate context references without evaluating workflow expressions.
 /// A workflow-level STOOP setting must evaluate alike in each job.
 fn validate_stoop_expression(text: &str, reject_environment_context: bool) -> Result<(), String> {
@@ -1189,7 +1241,8 @@ fn step_key(
     if let Some(run) = run {
         static_value(&json!(run))?;
         if shell_text.split_whitespace().take(2).eq(["stoop", "sh"]) {
-            let (age, ignore) = shell(shell_text)?;
+            let (age, mut ignore) = shell(shell_text)?;
+            ignore.extend(option_env(&layers)?);
             let age = age.or(env_age);
             let key = crate::stepkey::sh_key(
                 run.as_bytes(),
@@ -1690,6 +1743,92 @@ mod tests {
                 blocked.detail
             );
         }
+    }
+
+    fn traced_ignore(text: &str) -> Vec<String> {
+        let planned = spec(text);
+        assert!(planned.blocked.is_none(), "{:?}", planned.blocked);
+        match planned.steps.into_iter().last().unwrap() {
+            StepSpec::Traced { ignore, .. } => ignore,
+            _ => panic!("expected traced step"),
+        }
+    }
+
+    fn blocked_detail(text: &str) -> String {
+        spec(text).blocked.expect("must not be plannable").detail
+    }
+
+    #[test]
+    fn an_ignore_variable_reaches_the_planner_like_the_flag() {
+        let job = "    env:\n      STOOP_IGNORE: |\n        fixtures\n        target\n";
+        let text = fixture(
+            job,
+            "      - shell: stoop sh --ignore extra {0}\n        run: test\n",
+        );
+        assert_eq!(traced_ignore(&text), ["extra", "fixtures", "target"]);
+        // Control: no variable, no extra rules.
+        let text = fixture(
+            "",
+            "      - shell: stoop sh --ignore extra {0}\n        run: test\n",
+        );
+        assert_eq!(traced_ignore(&text), ["extra"]);
+    }
+
+    #[test]
+    fn a_later_env_layer_replaces_an_option_variable() {
+        let job = "    env:\n      STOOP_IGNORE: job-rule\n";
+        let step = "      - run: test\n        env:\n          STOOP_IGNORE: step-rule\n";
+        assert_eq!(traced_ignore(&fixture(job, step)), ["step-rule"]);
+    }
+
+    #[test]
+    fn option_variables_the_planner_cannot_model_are_refused_like_their_flags() {
+        let step = "      - run: test\n";
+        for (name, value) in [
+            ("STOOP_PROBE", "git rev-parse HEAD"),
+            ("STOOP_ROOT", "sub"),
+            ("STOOP_ALLOW_ID_TOKEN", "1"),
+        ] {
+            let job = format!("    env:\n      {name}: {value}\n");
+            let detail = blocked_detail(&fixture(&job, step));
+            assert!(
+                detail.contains(&format!("{name} is not plannable")),
+                "{name}: {detail}"
+            );
+        }
+        // Control: the same variables set off or empty plan normally.
+        for (name, value) in [
+            ("STOOP_PROBE", "''"),
+            ("STOOP_ROOT", "''"),
+            ("STOOP_ALLOW_ID_TOKEN", "'0'"),
+        ] {
+            let job = format!("    env:\n      {name}: {value}\n");
+            assert!(traced_ignore(&fixture(&job, step)).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_option_variable_must_be_static_and_a_safe_ignore_value() {
+        let step = "      - run: test\n";
+        let job = "    env:\n      STOOP_IGNORE: ${{ github.ref }}\n";
+        assert!(blocked_detail(&fixture(job, step)).contains("STOOP_IGNORE is an expression"));
+        for value in ["$HOME", "a`pwd`", "has\\\\backslash", "'quoted'"] {
+            let job = format!(
+                "    env:\n      STOOP_IGNORE: \"{}\"\n",
+                value.replace('"', "\\\"")
+            );
+            let detail = blocked_detail(&fixture(&job, step));
+            assert!(
+                detail.contains("invalid STOOP_IGNORE value"),
+                "{value}: {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn variables_with_no_planning_effect_are_accepted() {
+        let job = "    env:\n      STOOP_KEY: named\n      STOOP_ENV: FOO\n      STOOP_IGNORE_ENV: BAR\n      STOOP_QUIET: '1'\n      STOOP_LITERAL: '1'\n";
+        assert!(traced_ignore(&fixture(job, "      - run: test\n")).is_empty());
     }
 
     #[test]

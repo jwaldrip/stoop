@@ -1617,13 +1617,13 @@ pub const DEFAULT_MAX_AGE: u64 = 7 * 86_400;
 /// variable to an empty string when the condition is false: merely being set must
 /// not turn on something that publishes proofs.
 pub fn env_flag(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim().to_ascii_lowercase();
-            !(v.is_empty() || matches!(v.as_str(), "0" | "false" | "no" | "off"))
-        }
-        Err(_) => false,
-    }
+    std::env::var(name).is_ok_and(|v| switch_text(&v))
+}
+
+/// The truthiness of one switch value: anything but empty, `0`, `false`, `no` or `off`.
+pub fn switch_text(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    !(v.is_empty() || matches!(v.as_str(), "0" | "false" | "no" | "off"))
 }
 
 /// An on/off switch stoop must not misread. A value that is not UTF-8 is not a switch it

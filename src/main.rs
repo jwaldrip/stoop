@@ -3,6 +3,7 @@ compile_error!("fault-injection is not available in release builds");
 
 mod attest;
 mod env_relevance;
+mod envopts;
 mod gc;
 #[allow(dead_code)]
 mod gha;
@@ -165,6 +166,11 @@ ENVIRONMENT
   STOOP_RESTORE     output paths to capture and restore, one per line
   STOOP_OUTPUTS_STORE  default for --outputs-store
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
+  STOOP_KEY, STOOP_ROOT, STOOP_MAX_AGE  defaults for --key, --root, --max-age (a flag wins)
+  STOOP_ENV, STOOP_IGNORE_ENV, STOOP_IGNORE, STOOP_PROBE  add to --env, --ignore-env, --ignore,
+                    --probe; one value per line, flags first
+  STOOP_ALLOW_ID_TOKEN, STOOP_QUIET, STOOP_LITERAL  switches for --allow-id-token, --quiet, --literal
+                    (these ten take effect for run, explain and sh only; sh ignores STOOP_KEY)
   STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
                     reporting is off by default; off disables it for the job
   STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
@@ -552,7 +558,13 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         eprintln!("stoop: --grace requires stoop prune --outputs");
         return 2;
     }
-    if matches!(cmd.as_str(), "run" | "explain" | "sh") {
+    if envopts::applies_to(&cmd) {
+        // The variables fold in before anything reads `o`, so a probe or ignore rule set by
+        // variable is part of the proof exactly as the flag would be.
+        if let Err(error) = envopts::apply(&mut o) {
+            eprintln!("stoop: {error}");
+            return 2;
+        }
         match run::parse_pass_env(
             std::env::var_os("STOOP_PASS_ENV").as_deref(),
             o.allow_id_token,
