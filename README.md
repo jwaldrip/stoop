@@ -107,7 +107,7 @@ jobs:
         shell: stoop sh {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: jwaldrip/stoop@v0.6.1
+      - uses: jwaldrip/stoop@v0.9.0
         with:
           scope: test
       - run: cargo test
