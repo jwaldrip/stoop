@@ -274,9 +274,9 @@ def check_scheduler(after, change, project):
             and after.get("region") == "us-central1", "unexpected scheduler job")
     require(after.get("schedule") == "*/15 * * * *" and after.get("time_zone") == "Etc/UTC"
             and after.get("attempt_deadline") == "30s", "incorrect scheduler cadence")
-    retry = one(after.get("retry_config"), "scheduler retry config")
-    known(change, "retry_config", 0, "retry_count")
-    require(retry.get("retry_count") == 0, "scheduler must not retry")
+    # Retries stay off through the API default. The provider cannot read back a declared
+    # retry_count of 0, so any retry_config block is either a perpetual diff or a retry.
+    require(empty(after.get("retry_config")), "scheduler must not declare retry_config; the API default is no retries")
     target = one(after.get("http_target"), "scheduler target")
     for key in ("http_method", "oidc_token", "oauth_token"):
         known(change, "http_target", 0, key)
