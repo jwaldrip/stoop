@@ -331,3 +331,86 @@ func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
 		}
 	}
 }
+
+// The values below are the production contract pinned by collector/terraform/check-plan.py: one
+// repository, one owner, main-branch pushes, and three exact workflow references.
+func productionReportHandler() (*Handler, *countingAuthStore) {
+	h := fixture()
+	db := &countingAuthStore{Store: memory.New()}
+	h.Ingest = ingest.New(db, make([]byte, 32), nil)
+	h.ReportRepositories = map[string]struct{}{"1461965814": {}}
+	h.ReportPolicy = &ReportPolicy{
+		OwnerID:           "43164",
+		CIWorkflow:        "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main",
+		CollectorWorkflow: "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main",
+		ProofWorkflow:     "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main",
+	}
+	return h, db
+}
+
+func TestProductionReportPolicyAcceptsOnlyStoopsOwnApprovedWorkflows(t *testing.T) {
+	ci := "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main"
+	collector := "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main"
+	proof := "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main"
+	approved := oidc.Identity{Repository: "Example/Repo", RepositoryID: "1461965814", OwnerID: "43164", CheckRunID: "123", Ref: "refs/heads/main", EventName: "push"}
+	for name, edit := range map[string]func(*oidc.Identity){
+		"ci job without job_workflow_ref":     func(s *oidc.Identity) { s.WorkflowRef = ci },
+		"ci job whose job_workflow_ref is ci": func(s *oidc.Identity) { s.WorkflowRef = ci; s.JobWorkflowRef = ci },
+		"collector proof job":                 func(s *oidc.Identity) { s.WorkflowRef = collector; s.JobWorkflowRef = proof },
+	} {
+		t.Run("accepts "+name, func(t *testing.T) {
+			h, db := productionReportHandler()
+			subject := approved
+			edit(&subject)
+			h.ReportVerifier = reportVerifier{subject: subject}
+			if got := request(h, sample(schema.GitHubActions), "application/json").Code; got != 204 {
+				t.Fatalf("approved identity status=%d", got)
+			}
+			if db.calls == 0 {
+				t.Fatal("approved report did not reach storage")
+			}
+		})
+	}
+	foreign := map[string]func(*oidc.Identity){
+		"another repository":          func(s *oidc.Identity) { s.RepositoryID = "1278135054"; s.Repository = "phoneware/monorepo" },
+		"same name, other repository": func(s *oidc.Identity) { s.RepositoryID = "1461965815" },
+		"other owner":                 func(s *oidc.Identity) { s.OwnerID = "1" },
+		"pull request":                func(s *oidc.Identity) { s.EventName = "pull_request"; s.Ref = "refs/pull/1/merge" },
+		"pull_request_target":         func(s *oidc.Identity) { s.EventName = "pull_request_target" },
+		"workflow_run event":          func(s *oidc.Identity) { s.EventName = "workflow_run" },
+		"schedule event":              func(s *oidc.Identity) { s.EventName = "schedule" },
+		"feature branch":              func(s *oidc.Identity) { s.Ref = "refs/heads/feature" },
+		"tag":                         func(s *oidc.Identity) { s.Ref = "refs/tags/v1" },
+		"main in another namespace":   func(s *oidc.Identity) { s.Ref = "refs/heads/main/x" },
+		"other workflow file": func(s *oidc.Identity) {
+			s.WorkflowRef = "jwaldrip/stoop/.github/workflows/pytest-trial.yml@refs/heads/main"
+		},
+		"ci workflow on a branch": func(s *oidc.Identity) { s.WorkflowRef = "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/feature" },
+		"ci workflow in a fork":   func(s *oidc.Identity) { s.WorkflowRef = "someone/stoop/.github/workflows/ci.yml@refs/heads/main" },
+		"ci calling a reusable job": func(s *oidc.Identity) {
+			s.WorkflowRef = ci
+			s.JobWorkflowRef = "other/repo/.github/workflows/x.yml@refs/heads/main"
+		},
+		"collector without proof":      func(s *oidc.Identity) { s.WorkflowRef = collector },
+		"collector with other job ref": func(s *oidc.Identity) { s.WorkflowRef = collector; s.JobWorkflowRef = ci },
+		"proof workflow alone":         func(s *oidc.Identity) { s.WorkflowRef = proof; s.JobWorkflowRef = proof },
+		"no workflow":                  func(s *oidc.Identity) { s.WorkflowRef = "" },
+	}
+	for name, edit := range foreign {
+		t.Run("refuses "+name, func(t *testing.T) {
+			h, db := productionReportHandler()
+			subject := approved
+			subject.WorkflowRef = ci
+			edit(&subject)
+			h.ReportVerifier = reportVerifier{subject: subject}
+			for range 100 {
+				if got := request(h, sample(schema.GitHubActions), "application/json").Code; got != 410 {
+					t.Fatalf("foreign identity status=%d", got)
+				}
+			}
+			if len(h.repoLimits) != 0 || db.calls != 0 {
+				t.Fatal("refused identity spent quota or reached storage")
+			}
+		})
+	}
+}
