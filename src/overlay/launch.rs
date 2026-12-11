@@ -157,6 +157,48 @@ pub(crate) fn mount_check_result(check: MountCheck) -> io::Result<Duration> {
 pub(crate) const NOT_RECORDED: &str = "not recorded: ";
 pub(crate) const CHECKOUT_BUSY: &str = "the checkout is still in use after the command ended";
 
+/// An exclusive claim on one overlay root, held for as long as this value lives.
+///
+/// A flock belongs to the open file description, not to the descriptor, so every process that
+/// holds a copy of the descriptor holds the lock. `O_CLOEXEC` closes the copy when a child
+/// execs, but a child that another thread of this process has forked and not yet exec'd holds a
+/// copy for that span. Closing the owner's descriptor alone would leave the root locked until
+/// that child execs, and a descriptor that did reach a long-lived child would keep it locked for
+/// the child's life. An explicit `LOCK_UN` releases the lock on the description whoever holds a
+/// copy of it, so the owner's drop is what ends the claim.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+pub(crate) struct RootLock(std::fs::File);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl RootLock {
+    /// Takes the lock on `file` without waiting. A lock someone else holds is `WouldBlock`, and
+    /// `file` is closed again.
+    pub(crate) fn try_lock(file: std::fs::File) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        loop {
+            // SAFETY: the descriptor is open for as long as `file` is.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                return Ok(Self(file));
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return Err(error);
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open for as long as `self` is. Unlocking a lock this value
+        // holds cannot fail in a way that matters: the descriptor closes right after either way.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// File descriptors the command would inherit from this process.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn inherited_descriptors() -> io::Result<Vec<i32>> {
@@ -279,9 +321,16 @@ pub(crate) fn startup_descriptors() -> io::Result<&'static StartupDescriptors> {
 mod tests {
     use super::inherited_descriptors;
     use super::socket_directory;
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use super::RootLock;
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
+    use std::process::{Child, Command};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread::JoinHandle;
 
     const SOCKETS: [(&str, &str); 2] = [
         ("stoop-linux-0123456789abcdef0123456789abcdef", "control"),
@@ -377,6 +426,223 @@ mod tests {
         assert!(
             !fds.contains(&closed),
             "a close-on-exec descriptor was included"
+        );
+    }
+
+    static NEXT_LOCK_FILE: AtomicU64 = AtomicU64::new(0);
+
+    /// A lock file in a directory of its own.
+    struct LockFile(PathBuf);
+
+    impl LockFile {
+        fn new() -> Self {
+            let directory = std::env::temp_dir().join(format!(
+                "stoop-root-lock-{}-{}",
+                std::process::id(),
+                NEXT_LOCK_FILE.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&directory).unwrap();
+            Self(directory.join("lock"))
+        }
+
+        /// Every call is a new open file description, as another process would have.
+        fn open(&self) -> File {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&self.0)
+                .unwrap()
+        }
+
+        fn lock(&self) -> io::Result<RootLock> {
+            RootLock::try_lock(self.open())
+        }
+
+        /// The same claim as a bare flock: only closing every copy of the descriptor releases it.
+        fn bare(&self) -> io::Result<File> {
+            let file = self.open();
+            // SAFETY: the descriptor is open for as long as `file` is.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(file)
+        }
+    }
+
+    impl Drop for LockFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
+        }
+    }
+
+    fn close_on_exec_pipe() -> (RawFd, RawFd) {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        for fd in fds {
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
+                0
+            );
+        }
+        (fds[0], fds[1])
+    }
+
+    /// A child process held between `fork` and `exec`, where it has a copy of every descriptor
+    /// this process had open when it forked. A process another thread forks looks like this for a
+    /// moment; the hold makes that moment last until `release`.
+    struct ForkedChild {
+        go: RawFd,
+        thread: Option<JoinHandle<io::Result<std::process::ExitStatus>>>,
+    }
+
+    impl ForkedChild {
+        fn hold() -> Self {
+            let (ready_read, ready_write) = close_on_exec_pipe();
+            let (go_read, go_write) = close_on_exec_pipe();
+            let mut command = Command::new("/usr/bin/true");
+            // SAFETY: the closure calls only close, write and read, which are safe between fork
+            // and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    libc::close(ready_read);
+                    libc::close(go_write);
+                    let byte = 1u8;
+                    libc::write(ready_write, (&byte as *const u8).cast(), 1);
+                    let mut wait = 0u8;
+                    libc::read(go_read, (&mut wait as *mut u8).cast(), 1);
+                    Ok(())
+                });
+            }
+            let thread = std::thread::spawn(move || command.status());
+            let mut poll = libc::pollfd {
+                fd: ready_read,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut poll, 1, 10_000) };
+            unsafe {
+                libc::close(ready_read);
+                libc::close(ready_write);
+                libc::close(go_read);
+            }
+            assert_eq!(
+                ready, 1,
+                "the child never reached the point between fork and exec"
+            );
+            Self {
+                go: go_write,
+                thread: Some(thread),
+            }
+        }
+
+        /// Lets the child exec, which closes its copies, and waits for it to finish.
+        fn release(mut self) {
+            self.finish();
+        }
+
+        fn finish(&mut self) {
+            if let Some(thread) = self.thread.take() {
+                let byte = 1u8;
+                unsafe {
+                    libc::write(self.go, (&byte as *const u8).cast(), 1);
+                    libc::close(self.go);
+                }
+                assert!(thread.join().unwrap().unwrap().success());
+            }
+        }
+    }
+
+    impl Drop for ForkedChild {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                self.finish();
+            }
+        }
+    }
+
+    /// A long-lived child that was handed `fd` across exec, as a descriptor that lost its
+    /// close-on-exec flag would be.
+    struct Inheritor(Child);
+
+    impl Inheritor {
+        fn spawn(fd: RawFd) -> Self {
+            let mut command = Command::new("/bin/sleep");
+            command.arg("60");
+            // SAFETY: the closure calls only fcntl, which is safe between fork and exec.
+            unsafe {
+                command.pre_exec(move || {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags < 0 || libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            Self(command.spawn().unwrap())
+        }
+    }
+
+    impl Drop for Inheritor {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_lock_is_exclusive_until_its_owner_drops() {
+        let file = LockFile::new();
+        let lock = file.lock().unwrap();
+        assert_eq!(file.lock().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        drop(lock);
+        file.lock().unwrap();
+    }
+
+    #[test]
+    fn a_process_forked_while_the_lock_is_held_does_not_keep_it_past_the_owners_drop() {
+        // Control: a bare flock outlives the owner's close for as long as a forked process holds
+        // its copy of the descriptor, so the hold below does stand in for the real race.
+        let bare = LockFile::new();
+        let held = bare.bare().unwrap();
+        let child = ForkedChild::hold();
+        drop(held);
+        assert_eq!(
+            bare.bare().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "the forked process was meant to hold the bare lock"
+        );
+        child.release();
+
+        let file = LockFile::new();
+        let lock = file.lock().unwrap();
+        let child = ForkedChild::hold();
+        drop(lock);
+        let again = file.lock();
+        child.release();
+        again.expect("a process forked while the lock was held kept it after its owner dropped it");
+    }
+
+    #[test]
+    fn a_child_that_inherited_the_descriptor_does_not_keep_the_lock_past_the_owners_drop() {
+        // Control: the same inheritance keeps a bare flock for as long as the child lives.
+        let bare = LockFile::new();
+        let held = bare.bare().unwrap();
+        let _bare_child = Inheritor::spawn(held.as_raw_fd());
+        drop(held);
+        assert_eq!(
+            bare.bare().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "the child was meant to hold the bare lock"
+        );
+
+        let file = LockFile::new();
+        let lock = file.lock().unwrap();
+        let _child = Inheritor::spawn(lock.0.as_raw_fd());
+        drop(lock);
+        file.lock().expect(
+            "a child that inherited the descriptor kept the lock after its owner dropped it",
         );
     }
 }
