@@ -1,0 +1,162 @@
+name: spike cache
+
+# Spike, not shipped: measures the GitHub cache service through stoop's own cache backend, and whether a
+# detached process survives between steps. Runs only on the spike branch.
+on:
+  push:
+    branches: [spike/gh-cache]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    name: lifecycle ${{ matrix.size_mib }} MiB
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        size_mib: [1, 64, 256, 1024]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - run: npm ci --prefix action
+      - uses: ./.github/actions/spike
+        with:
+          phase: lifecycle
+          size_mib: ${{ matrix.size_mib }}
+          token: ${{ github.token }}
+
+  probes:
+    name: probes
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - run: npm ci --prefix action
+      - uses: ./.github/actions/spike
+        with:
+          phase: probes
+          token: ${{ github.token }}
+
+  usage:
+    name: usage endpoints
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/spike
+        with:
+          phase: usage
+          token: ${{ github.token }}
+
+  mode-write:
+    name: cache-mode write
+    runs-on: ubuntu-latest
+    cache-mode: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - run: npm ci --prefix action
+      - uses: ./.github/actions/spike
+        with:
+          phase: mode
+
+  mode-default:
+    name: cache-mode omitted
+    needs: mode-write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - run: npm ci --prefix action
+      - uses: ./.github/actions/spike
+        with:
+          phase: mode
+
+  mode-read:
+    name: cache-mode read
+    needs: mode-write
+    runs-on: ubuntu-latest
+    cache-mode: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - run: npm ci --prefix action
+      - uses: ./.github/actions/spike
+        with:
+          phase: mode
+
+  mode-write-only:
+    name: cache-mode write-only
+    needs: mode-write
+    runs-on: ubuntu-latest
+    cache-mode: write-only
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - run: npm ci --prefix action
+      - uses: ./.github/actions/spike
+        with:
+          phase: mode
+
+  mode-none:
+    name: cache-mode none
+    needs: mode-write
+    runs-on: ubuntu-latest
+    cache-mode: none
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24
+      - run: npm ci --prefix action
+      - uses: ./.github/actions/spike
+        with:
+          phase: mode
+
+  sidecar:
+    name: sidecar ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/spike
+        with:
+          phase: sidecar-start
+      - name: A later step, after 20 seconds
+        shell: bash
+        run: sleep 20
+      - uses: ./.github/actions/spike
+        with:
+          phase: sidecar-call
+      - name: A longer wait
+        shell: bash
+        run: sleep 60
+      - uses: ./.github/actions/spike
+        with:
+          phase: sidecar-call

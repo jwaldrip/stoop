@@ -1,0 +1,19 @@
+name: spike
+description: Measures the GitHub cache service from a JavaScript action (spike, not shipped)
+inputs:
+  phase:
+    required: true
+    description: lifecycle, probes, usage, mode, sidecar-start or sidecar-call
+  size_mib:
+    required: false
+    default: '1'
+    description: Size of the random blob for lifecycle
+  token:
+    required: false
+    default: ''
+    description: A GitHub token for the REST calls
+runs:
+  using: node24
+  main: index.mjs
+  post: post.mjs
+  post-if: always()
