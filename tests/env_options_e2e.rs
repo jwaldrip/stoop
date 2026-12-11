@@ -22,7 +22,8 @@ impl Ws {
             std::env::temp_dir().join(format!("stoop-envopts-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
-        support::git(&root, &["init", "-q"]);
+        // Not a Git repository: in one, only tracked files count by content, and these tests
+        // change files the command reads.
         fs::write(root.join("in.txt"), "one").unwrap();
         let store = root.with_extension("store");
         let _ = fs::remove_dir_all(&store);
@@ -31,6 +32,11 @@ impl Ws {
 
     fn write(&self, rel: &str, body: &str) {
         fs::write(self.root.join(rel), body).unwrap();
+    }
+
+    /// A path beside the workspace, outside the repository root.
+    fn outside(&self, name: &str) -> PathBuf {
+        self.root.with_extension(format!("outside-{name}"))
     }
 
     /// `stoop <verb> <flags> -- sh -c <script>` with `env` set on top of a cleared environment.
@@ -93,27 +99,34 @@ fn a_probe_variable_is_part_of_the_proof_exactly_like_the_flag() {
 #[test]
 fn a_changed_probe_given_by_variable_prevents_a_skip() {
     let w = Ws::new("probe-changed");
-    w.write("probe.txt", "a");
-    let env = [("STOOP_PROBE", "cat probe.txt")];
+    // Outside the repository, so the command's own reads cannot notice the change: only the probe can.
+    let fact = w.outside("fact.txt");
+    fs::write(&fact, "a").unwrap();
+    let probe = format!("cat {}", fact.display());
+    let env = [("STOOP_PROBE", probe.as_str())];
     w.record(&["--key", "p"], &env, COPY);
     assert!(w.would_skip(&["--key", "p"], &env, COPY));
-    // The command never reads probe.txt, so only the probe can notice this.
-    w.write("probe.txt", "b");
+    fs::write(&fact, "b").unwrap();
     assert!(!w.would_skip(&["--key", "p"], &env, COPY));
     let out = w.stoop("run", &["--key", "p"], &env, COPY);
     let stderr = text(&out);
-    assert!(stderr.contains("probe `cat probe.txt` changed"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("probe `{probe}` changed")),
+        "{stderr}"
+    );
 }
 
 #[test]
 fn every_line_of_a_probe_variable_is_a_probe() {
     let w = Ws::new("probe-lines");
-    w.write("a.txt", "a");
-    w.write("b.txt", "b");
-    let env = [("STOOP_PROBE", "cat a.txt\n\ncat b.txt\n")];
+    let (a, b) = (w.outside("a.txt"), w.outside("b.txt"));
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    let probes = format!("cat {}\n\ncat {}\n", a.display(), b.display());
+    let env = [("STOOP_PROBE", probes.as_str())];
     w.record(&["--key", "p"], &env, COPY);
     assert!(w.would_skip(&["--key", "p"], &env, COPY));
-    w.write("b.txt", "changed");
+    fs::write(&b, "changed").unwrap();
     assert!(
         !w.would_skip(&["--key", "p"], &env, COPY),
         "the second line is a probe too"
