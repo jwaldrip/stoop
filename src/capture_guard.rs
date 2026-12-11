@@ -27,7 +27,10 @@ const MAX_VARIABLES: usize = 256;
 const CONTENT_RULES: &[(&str, &str)] = &[
     (
         "PEM private key",
-        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----",
+        // The header alone is also text in anything that parses PEM, a TLS library in a compiled
+        // binary among them, so a key is the header with its body after it: base64, or the
+        // headers of an encrypted legacy key. The line break may be written out, as in JSON.
+        r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----[ \t]{0,8}(?:\r?\n|\\r\\n|\\n)(?:Proc-Type:|[A-Za-z0-9+/]{16})",
     ),
     (
         "AWS access key id",
@@ -328,7 +331,35 @@ mod tests {
         vec![
             (
                 "PEM private key",
-                format!("-----BEGIN {} KEY-----\nMIIE\n", "RSA PRIVATE").into_bytes(),
+                format!(
+                    "-----BEGIN {} KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n",
+                    "RSA PRIVATE"
+                )
+                .into_bytes(),
+            ),
+            (
+                "PEM private key",
+                format!(
+                    "-----BEGIN {} KEY-----\r\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU\r\n",
+                    "OPENSSH PRIVATE"
+                )
+                .into_bytes(),
+            ),
+            (
+                "PEM private key",
+                format!(
+                    "-----BEGIN {} KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123\n",
+                    "RSA PRIVATE"
+                )
+                .into_bytes(),
+            ),
+            (
+                "PEM private key",
+                format!(
+                    "{{\"key\": \"-----BEGIN {} KEY-----\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\\n\"}}",
+                    "PRIVATE"
+                )
+                .into_bytes(),
             ),
             (
                 "AWS access key id",
@@ -390,6 +421,12 @@ mod tests {
             "Authorization: Bearer <token>\n",
             "-----BEGIN CERTIFICATE-----\nMIIE\n",
             "-----BEGIN PUBLIC KEY-----\nMIIB\n",
+            // The marker as text in a program or a document: no key body follows it.
+            "const HEADER: &str = \"-----BEGIN PRIVATE KEY-----\";\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n-----END RSA PRIVATE KEY-----\n",
+            "-----BEGIN PRIVATE KEY-----\0-----END PRIVATE KEY-----\0",
+            "-----BEGIN PRIVATE KEY----- is where a key starts\n",
+            "-----BEGIN PRIVATE KEY-----\nMIIE\n",
             "{\"private_key\": \"\"}",
             "xoxb-short\n",
             "AKIAshort\n",
