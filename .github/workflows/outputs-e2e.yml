@@ -1,0 +1,231 @@
+name: Outputs
+# Output bundles through the real Actions cache: a record job saves a bundle, a fresh job restores
+# from it without running the command, and after the entry is deleted through the cache API the
+# proof no longer skips and the command runs again. A later recording saves the bundle again and a
+# fresh job restores from that. Everything runs inside one workflow run, in the cache scope of its
+# own ref, which is the scope a pull request can use.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'src/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'action.yml'
+      - 'action/**'
+      - '.github/workflows/outputs-e2e.yml'
+  push:
+    branches: [main]
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('outputs-pr-{0}', github.ref) || format('outputs-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+env:
+  # Every job's bytes carry this, so only a bundle saved by this run can satisfy a later job.
+  E2E_TOKEN: ${{ github.run_id }}-${{ github.run_attempt }}
+jobs:
+  build:
+    name: Outputs build
+    # A pull request from a fork or from Dependabot has a read-only cache and token, so it cannot save a bundle to find again.
+    if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Build stoop
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: stoop-outputs-${{ github.run_attempt }}
+          path: target/release/stoop
+          if-no-files-found: error
+          retention-days: 1
+
+  record:
+    name: Outputs record
+    needs: build
+    runs-on: ubuntu-latest
+    outputs:
+      manifest: ${{ steps.record.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-outputs-${{ github.run_attempt }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - name: Set up stoop
+        uses: ./
+        with:
+          binary: target/release/stoop
+          scope: outputs-e2e-record
+      - name: Record the command and its outputs
+        id: record
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/e2e.log"
+          trap 'cat "$log" >&2 || true' ERR
+          # The outputs live beside the proof store, so they never ride in the proof store's cache entry.
+          test "$STOOP_OUTPUTS_STORE" = "$RUNNER_TEMP/stoop/outputs"
+          test -n "$STOOP_OUTPUTS_RELAY"
+          ./action/fixtures/outputs-e2e-run.sh 2> "$log"
+          cat "$log"
+          grep -Fq 'stoop: run outputs-e2e' "$log"
+          grep -Fq 'stored 5 outputs' "$log"
+          test -f .e2e-marker
+          test -f out/a
+          test ! -e "$STOOP_STORE/outputs"
+          test -d "$STOOP_OUTPUTS_STORE/v1/manifests"
+          # The outputs store holds only what this job captured, so the listing is this job's one bundle.
+          manifest="$(stoop outputs list --store "$STOOP_STORE" --outputs-store "$STOOP_OUTPUTS_STORE" | cut -f1)"
+          test "${#manifest}" = 64
+          case "$manifest" in *[!0-9a-f]*) exit 1 ;; esac
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+          echo 'Recorded; the post step saves the proof store and then the bundle'
+
+  restore_evict:
+    name: Outputs restore and evict
+    needs: record
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    env:
+      MANIFEST: ${{ needs.record.outputs.manifest }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-outputs-${{ github.run_attempt }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - name: Set up stoop
+        uses: ./
+        with:
+          binary: target/release/stoop
+          scope: outputs-e2e-record
+      - name: Skip from the cached bundle
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/e2e.log"
+          trap 'cat "$log" >&2 || true' ERR
+          test "$STOOP_STORE_STATE" = restored
+          # Nothing is local: the bytes can only have come through the cache.
+          test ! -e "$STOOP_OUTPUTS_STORE"
+          test ! -e out
+          ./action/fixtures/outputs-e2e-run.sh 2> "$log"
+          cat "$log"
+          grep -Fq 'stoop: skip outputs-e2e' "$log"
+          grep -Fq 'restored 5 outputs' "$log"
+          test ! -e .e2e-marker
+          test "$(cat out/a)" = "run $E2E_TOKEN"
+          test "$(cat out/sub/b)" = 'second file'
+          test -x out/sub/b
+          test "$(readlink out/link)" = a
+          echo 'The command was skipped and its outputs restored from the cache'
+      - name: Evict the bundle through the cache API, then run again
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/e2e.log"
+          trap 'cat "$log" >&2 || true' ERR
+          key="stoop-outputs-v1-$MANIFEST"
+          count() { gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF" --jq .total_count; }
+          test "$(count)" = 1
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF" > /dev/null
+          test "$(count)" = 0
+          # A fresh runner has neither the outputs nor a local copy of the bundle.
+          rm -rf out "$STOOP_OUTPUTS_STORE"
+          ./action/fixtures/outputs-e2e-run.sh 2> "$log"
+          cat "$log"
+          grep -Fq 'stoop: run outputs-e2e' "$log"
+          grep -Fq 'the outputs are not in the cache' "$log"
+          if grep -Fq 'stoop: skip outputs-e2e' "$log"; then exit 1; fi
+          test -f .e2e-marker
+          test "$(cat out/a)" = "run $E2E_TOKEN"
+          echo 'With the bundle evicted the proof did not skip: the command ran'
+
+  republish:
+    name: Outputs record again
+    needs: [record, restore_evict]
+    runs-on: ubuntu-latest
+    env:
+      RECORDED: ${{ needs.record.outputs.manifest }}
+    outputs:
+      manifest: ${{ steps.record.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-outputs-${{ github.run_attempt }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - name: Set up stoop
+        uses: ./
+        with:
+          binary: target/release/stoop
+          scope: outputs-e2e-republish
+      - name: Record again, in a scope of its own
+        id: record
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/e2e.log"
+          trap 'cat "$log" >&2 || true' ERR
+          ./action/fixtures/outputs-e2e-run.sh 2> "$log"
+          cat "$log"
+          grep -Fq 'stoop: run outputs-e2e' "$log"
+          test -f .e2e-marker
+          # The same command under the same proof makes the same manifest, so the bundle saved again is the evicted one.
+          manifest="$(stoop outputs list --store "$STOOP_STORE" --outputs-store "$STOOP_OUTPUTS_STORE" | cut -f1)"
+          test "${#manifest}" = 64
+          case "$manifest" in *[!0-9a-f]*) exit 1 ;; esac
+          test "$manifest" = "$RECORDED"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+          echo 'Recorded again; the post step saves the bundle again'
+
+  verify:
+    name: Outputs verify
+    needs: [record, republish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    env:
+      MANIFEST: ${{ needs.republish.outputs.manifest }}
+      RECORDED: ${{ needs.record.outputs.manifest }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-outputs-${{ github.run_attempt }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - name: Set up stoop
+        uses: ./
+        with:
+          binary: target/release/stoop
+          scope: outputs-e2e-republish
+      - name: Skip from the saved-again bundle
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/e2e.log"
+          trap 'cat "$log" >&2 || true' ERR
+          test "$STOOP_STORE_STATE" = restored
+          test ! -e "$STOOP_OUTPUTS_STORE"
+          test ! -e out
+          ./action/fixtures/outputs-e2e-run.sh 2> "$log"
+          cat "$log"
+          grep -Fq 'stoop: skip outputs-e2e' "$log"
+          grep -Fq 'restored 5 outputs' "$log"
+          test ! -e .e2e-marker
+          test "$(cat out/a)" = "run $E2E_TOKEN"
+          key="stoop-outputs-v1-$MANIFEST"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF" --jq .total_count)" = 1
+          echo 'A fresh job restored from the bundle the second recording saved'
+      - name: Remove the bundles
+        if: always()
+        run: |
+          for manifest in "$RECORDED" "$MANIFEST"; do
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=stoop-outputs-v1-$manifest&ref=$GITHUB_REF" > /dev/null || true
+          done
