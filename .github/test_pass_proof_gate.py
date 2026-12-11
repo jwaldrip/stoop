@@ -148,6 +148,8 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn("- *checkout", sections["reuse"])
         self.assertIn("- *checkout", sections["sharing_off"])
         self.assertNotIn("ref: main", text)
+        # Google Frontend reserves /healthz on run.app: it never reaches the container, so it cannot gate the proof.
+        self.assertNotIn('/healthz"', text)
         permissions = sections["build"].split("    permissions:\n", 1)[1].split("    outputs:\n", 1)[0]
         self.assertEqual(permissions, "      contents: read\n")
 

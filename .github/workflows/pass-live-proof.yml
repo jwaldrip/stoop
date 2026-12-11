@@ -115,10 +115,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          health="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$PROOF_ORIGIN/healthz")"
+          # /healthz is reserved by Google Frontend on run.app and never reaches the container.
           route="$(curl -sS --max-time 20 -X POST -o /dev/null -w '%{http_code}' "$PROOF_ORIGIN/v1/pathsets")"
-          printf 'Health: HTTP %s; unauthenticated route: HTTP %s\n' "$health" "$route"
-          [[ "$health" == 200 && "$route" == 401 ]]
+          printf 'Unauthenticated route: HTTP %s\n' "$route"
+          [[ "$route" == 401 ]]
       - &start
         name: Start the relay
         id: start
@@ -304,10 +304,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          health="$(curl -sS --max-time 20 -o /dev/null -w '%{http_code}' "$PROOF_ORIGIN/healthz")"
+          # /healthz is reserved by Google Frontend on run.app and never reaches the container.
           route="$(curl -sS --max-time 20 -X POST -o /dev/null -w '%{http_code}' "$PROOF_ORIGIN/v1/pathsets")"
-          printf 'Health: HTTP %s; unauthenticated route: HTTP %s\n' "$health" "$route"
-          [[ "$health" == 200 && "$route" == 410 ]]
+          printf 'Unauthenticated route: HTTP %s\n' "$route"
+          [[ "$route" == 410 ]]
           python3 - <<'PY'
           import json
           import os

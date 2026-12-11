@@ -1054,6 +1054,91 @@ printf '%s\n' "$MOCK_DOMAIN"
                                 capture_output=True, text=True, timeout=5, check=False)
         self.assertEqual(result.returncode, 2)
 
+    def test_passes_verification_proves_disabled_without_healthz(self):
+        name = "Verify passes service stays disabled"
+        revision = "stoop-passes-00001-abc"
+        digest = "sha256:" + "c" * 64
+        image = f"us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics@{digest}"
+        service = {"metadata": {"labels": {"stoop-commit": NEW}},
+                   "status": {"latestReadyRevisionName": revision, "latestCreatedRevisionName": revision,
+                              "conditions": [{"type": "Ready", "status": "True"}],
+                              "traffic": [{"latestRevision": True, "percent": 100, "revisionName": revision}]}}
+        described = {"metadata": {"name": revision}, "spec": {"containers": [{"image": image}]}}
+        self._fake("terraform", r'''#!/usr/bin/env bash
+set -eu
+[[ "$*" == "-chdir=collector/terraform/runtime output -raw passes_enabled" ]] || exit 9
+printf '%s' "$MOCK_ENABLED"
+''')
+        # Google Frontend reserves /healthz on run.app and answers with its own 404 page; the container answers
+        # every other route, 410 with Cache-Control no-store while disabled.
+        self._fake("curl", r'''#!/usr/bin/env bash
+set -eu
+url="" headers=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in -D) headers=$2; shift ;; http*) url=$1 ;; esac
+  shift
+done
+printf '%s\n' "$url" >> "$CURL_URLS"
+if [[ "$url" == */healthz ]]; then
+  [[ -z "$headers" ]] || printf 'HTTP/2 404\r\ncontent-type: text/html; charset=UTF-8\r\n\r\n' > "$headers"
+  printf '404'
+else
+  [[ -z "$headers" ]] || printf 'HTTP/2 %s\r\n%b\r\n' "$MOCK_STATUS" "$MOCK_HEADERS" > "$headers"
+  printf '%s' "$MOCK_STATUS"
+fi
+''')
+        urls = self.directory / "curl-urls"
+        summary = self.directory / "step-summary"
+
+        def run(script=None, enabled="false", status="410", headers="cache-control: no-store\\r\\n"):
+            urls.unlink(missing_ok=True)
+            env = self.env | {
+                "MOCK_SERVICE": json.dumps(service), "MOCK_REVISION": json.dumps(described),
+                "MOCK_ENABLED": enabled, "MOCK_STATUS": status, "MOCK_HEADERS": headers,
+                "CURL_URLS": str(urls), "IMAGE_DIGEST": digest, "RUNNER_TEMP": str(self.directory),
+                "GITHUB_STEP_SUMMARY": str(summary),
+            }
+            return subprocess.run(["bash", "-c", script or step_script(name)], cwd=ROOT, env=env,
+                                  capture_output=True, text=True, timeout=20, check=False)
+
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requested = urls.read_text().split()
+        self.assertEqual(requested, ["https://stoop-passes-123456.us-central1.run.app/v1/pathsets"])
+        self.assertIn("enabled=false", summary.read_text())
+        # The hosted deployment never accepts passes.
+        result = run(enabled="true", status="401")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must not enable shared passes", result.stderr)
+        self.assertFalse(urls.exists())
+        for label, kwargs in {
+            "route not gone": {"status": "401"},
+            "route missing": {"status": "404", "headers": ""},
+            "gone from the frontend, not the container": {"headers": ""},
+        }.items():
+            with self.subTest(label=label):
+                self.assertNotEqual(run(**kwargs).returncode, 0)
+        original = json.dumps(service)
+        for label, mutate in {
+            "stale commit label": lambda: service["metadata"]["labels"].update({"stoop-commit": OLD}),
+            "older created revision": lambda: service["status"].update({"latestCreatedRevisionName": "other"}),
+            "split traffic": lambda: service["status"]["traffic"][0].update({"percent": 50}),
+            "not ready": lambda: service["status"].update({"conditions": [{"type": "Ready", "status": "False"}]}),
+            "other image": lambda: described["spec"]["containers"][0].update({"image": image.replace("c" * 64, "d" * 64)}),
+        }.items():
+            with self.subTest(label=label):
+                mutate()
+                self.assertNotEqual(run().returncode, 0)
+                service.clear()
+                service.update(json.loads(original))
+                described["spec"]["containers"][0]["image"] = image
+        # Negative control: reinstating the /healthz probe fails against the real run.app behavior.
+        script = step_script(name)
+        marker = '          headers="$(mktemp'.lstrip()
+        self.assertIn(marker, script)
+        old = script.replace(marker, '[[ "$(curl --silent --show-error --max-time 20 -o /dev/null -w \'%{http_code}\' "$origin/healthz")" == 200 ]]\n' + marker, 1)
+        self.assertNotEqual(run(script=old).returncode, 0)
+
     def test_domain_readiness_tests_detect_a_weakened_gate(self):
         source = (ROOT / "collector/scripts/check-domain-ready.sh").read_text()
         cases = {

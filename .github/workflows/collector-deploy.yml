@@ -527,14 +527,17 @@ jobs:
           live="$(collector/scripts/serving-image.sh "$METRICS_GCP_PROJECT")"
           [[ "$live" == "$IMAGE_DIGEST" ]]
           collector/scripts/protect-image.sh "$repo" "$live" serving
-      - name: Verify passes serving revision and health
+      - name: Verify passes service stays disabled
         if: steps.freshness.outputs.deploy == 'true' && env.STOOP_PASSES_PROVISIONED == 'true'
         shell: bash
         env:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-        # stoop: unwrapped -- reads the deployed revision and its health endpoint
+        # stoop: unwrapped -- reads the deployed revision and its disabled route
         run: |
           set -euo pipefail
+          # The hosted deployment serves metrics only: the passes service may exist, but only disabled.
+          enabled="$(terraform -chdir=collector/terraform/runtime output -raw passes_enabled)"
+          [[ "$enabled" == false ]] || { echo 'The hosted deployment must not enable shared passes.' >&2; exit 1; }
           service="$(gcloud run services describe stoop-passes --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
           revision="$(jq -er '.status.latestReadyRevisionName | select(type == "string" and length > 0)' <<< "$service")"
           [[ "$revision" =~ ^[a-z][a-z0-9-]*$ && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -549,12 +552,16 @@ jobs:
           expected="us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@$IMAGE_DIGEST"
           jq -e --arg revision "$revision" --arg image "$expected" '.metadata.name == $revision and (.spec.containers | length == 1 and .[0].image == $image)' <<< "$details" >/dev/null
           origin="https://stoop-passes-${METRICS_GCP_PROJECT_NUMBER}.us-central1.run.app"
-          [[ "$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' "$origin/healthz")" == 200 ]]
-          enabled="$(terraform -chdir=collector/terraform/runtime output -raw passes_enabled)"
-          status="$(curl --silent --show-error --max-time 20 -X POST -o /dev/null -w '%{http_code}' "$origin/v1/pathsets")"
-          if [[ "$enabled" == false ]]; then [[ "$status" == 410 ]]; elif [[ "$enabled" == true ]]; then [[ "$status" == 401 ]]; else exit 1; fi
+          # /healthz is reserved by Google Frontend on run.app: it answers with Google's own 404 page and never
+          # reaches the container, so it cannot prove health. A disabled service answers 410 with Cache-Control
+          # no-store from the container itself.
+          headers="$(mktemp "$RUNNER_TEMP/passes-headers.XXXXXXXX")"
+          trap 'rm -f "$headers"' EXIT
+          status="$(curl --silent --show-error --max-time 20 -X POST -D "$headers" -o /dev/null -w '%{http_code}' "$origin/v1/pathsets")"
+          [[ "$status" == 410 ]]
+          grep -qi '^cache-control: no-store' "$headers"
           printf 'Passes unauthenticated route: HTTP %s (enabled=%s)\n' "$status" "$enabled" | tee -a "$GITHUB_STEP_SUMMARY"
-          printf 'Passes serving revision: %s\nPasses origin: %s\nHealth: HTTP 200\n' "$revision" "$origin" | tee -a "$GITHUB_STEP_SUMMARY"
+          printf 'Passes serving revision: %s\nPasses origin: %s\n' "$revision" "$origin" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Publish deployment outputs
         id: publish
         shell: bash

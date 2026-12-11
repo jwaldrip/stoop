@@ -207,6 +207,10 @@ def check_pass_run(after, change, project, plan):
             "passes project number must be known")
     require(type(enabled) is bool and variable(plan, "passes_provisioned") is True,
             "passes service requires provisioned owner resources")
+    # The hosted deployment serves metrics only. Shared passes are a customer-deployable component:
+    # the service may exist here, but never accept requests, and no bucket is managed here (no storage
+    # resource type is allowed in either root).
+    require(enabled is False, "the hosted deployment never enables shared passes")
     repositories = variable(plan, "passes_repositories")
     require(isinstance(repositories, dict) and repositories, "passes repositories must be a nonempty map")
     quotas = {}
