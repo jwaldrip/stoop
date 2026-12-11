@@ -73,7 +73,10 @@ run_step() {
       return 1
     fi
   else
-    if ! grep -qF 'stoop: skip semantics:' "$err" || grep -qxF COMMAND_EXECUTED "$out"; then
+    # A skip replays the recorded log, which carries the marker, so the marker only proves the
+    # command ran when the replay notice is missing.
+    if ! grep -qF 'stoop: skip semantics:' "$err" ||
+       { grep -qxF COMMAND_EXECUTED "$out" && ! grep -qF 'stoop: replaying the log' "$err"; }; then
       echo "$label did not skip"
       cat "$out" "$err"
       return 1
