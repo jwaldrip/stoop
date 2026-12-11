@@ -162,6 +162,33 @@ fn a_run_that_names_nothing_keeps_what_it_created_and_restores_it() {
 }
 
 #[test]
+fn a_directory_built_aside_and_renamed_into_place_is_kept_and_restored() {
+    // Cargo builds its target directory beside its name and renames it in, so the directory is
+    // never made at the name it ends up with.
+    let work = Workspace::new();
+    let script = "mkdir build-tmp; printf one > build-tmp/a; mv build-tmp build";
+    let first = work.run(&[], script);
+    passed(&first);
+    assert!(
+        stderr(&first).contains("stoop: stored "),
+        "{}",
+        stderr(&first)
+    );
+    assert_eq!(work.proof()["restore"]["roots"], json!(["build"]));
+
+    fs::remove_dir_all(work.root.join("build")).unwrap();
+    let restored = work.run(&[], script);
+    passed(&restored);
+    assert!(
+        stderr(&restored).contains("; restored "),
+        "{}",
+        stderr(&restored)
+    );
+    assert_eq!(work.runs(), 1, "{}", stderr(&restored));
+    assert_eq!(fs::read(work.root.join("build/a")).unwrap(), b"one");
+}
+
+#[test]
 fn a_file_the_run_only_changed_is_not_a_root() {
     let work = Workspace::new();
     fs::write(work.root.join("config.json"), "before").unwrap();

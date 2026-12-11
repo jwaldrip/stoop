@@ -1865,12 +1865,19 @@ mod unix {
                     }
                 }
             }
+            let written = trace.keys.values().any(|key| key == &item.root)
+                || trace.written.contains(&physical);
+            // A directory the run built beside its name and renamed into place, as cargo does for
+            // target, was never made at that name. Its name was found absent and is written now.
             let made_dir = trace
                 .created_dirs
                 .iter()
-                .any(|dir| physical.starts_with(dir));
-            let written = trace.keys.values().any(|key| key == &item.root)
-                || trace.written.contains(&physical);
+                .any(|dir| physical.starts_with(dir))
+                || (written
+                    && trace
+                        .priors
+                        .get(&item.root)
+                        .is_some_and(|prior| prior == "a"));
             if !made_dir && !written {
                 return Err(format!("the run did not create {}", item.root));
             }
@@ -4638,6 +4645,43 @@ mod unix {
                 .join(".stoop/outputs/v1/objects")
                 .join(&hash[..2])
                 .join(&hash[2..])
+        }
+
+        #[test]
+        fn a_directory_renamed_into_an_absent_name_is_captured_as_made() {
+            let fixture = Fixture::new();
+            let prepared = prepare(&fixture.0, &["out".into()]).unwrap();
+            // The run built the directory beside its name and renamed it into place, as cargo does
+            // for target: no directory was made at out, but its name was found absent and written.
+            fs::create_dir_all(fixture.0.join("outTMP")).unwrap();
+            fs::rename(fixture.0.join("outTMP"), fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"data").unwrap();
+            let mut trace = Trace::default();
+            trace.created_dirs.push(fixture.0.join("outTMP"));
+            trace.written.insert(fixture.0.join("out"));
+            trace.keys.insert(fixture.0.join("out"), "out".into());
+            trace.priors.insert("out".into(), "a".into());
+            let store = fixture.0.join(".stoop");
+            let outputs = store.join("outputs");
+            let capture = |trace: &Trace| {
+                capture_impl(Capture {
+                    root: &fixture.0,
+                    proof_store: &store,
+                    outputs: &outputs,
+                    explicit: false,
+                    implicit_proof: true,
+                    key: "k",
+                    proof: &Fixture::proof(),
+                    prepared: &prepared,
+                    trace,
+                })
+            };
+            assert!(capture(&trace).is_ok());
+
+            // The control: when the name held something before the run, nothing says the run made it.
+            trace.priors.insert("out".into(), "d".into());
+            let refused = capture(&trace).err();
+            assert_eq!(refused.as_deref(), Some("the run did not create out"));
         }
 
         #[test]
