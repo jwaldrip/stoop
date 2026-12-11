@@ -31,6 +31,7 @@ pub(crate) const VARIABLES: &[(&str, &str)] = &[
     ("STOOP_ALLOW_ID_TOKEN", "--allow-id-token"),
     ("STOOP_QUIET", "--quiet"),
     ("STOOP_LITERAL", "--literal"),
+    ("STOOP_NO_OUTPUTS", "--no-outputs"),
 ];
 
 /// Whether `name` is one of these option variables.
@@ -68,6 +69,7 @@ fn apply_from(o: &mut Opts, get: &dyn Fn(&str) -> Option<OsString>) -> Result<()
     o.allow_id_token |= switch(get, "STOOP_ALLOW_ID_TOKEN");
     o.quiet |= switch(get, "STOOP_QUIET");
     o.literal |= switch(get, "STOOP_LITERAL");
+    o.no_outputs |= switch(get, "STOOP_NO_OUTPUTS");
     Ok(())
 }
 
@@ -274,10 +276,18 @@ mod tests {
                 apply_from(&mut o, &|asked| (asked == name).then(|| bad.clone())).unwrap_err();
             assert_eq!(error, format!("{name} is not valid UTF-8"));
         }
-        for name in ["STOOP_ALLOW_ID_TOKEN", "STOOP_QUIET", "STOOP_LITERAL"] {
+        for name in [
+            "STOOP_ALLOW_ID_TOKEN",
+            "STOOP_QUIET",
+            "STOOP_LITERAL",
+            "STOOP_NO_OUTPUTS",
+        ] {
             let mut o = Opts::default();
             apply_from(&mut o, &|asked| (asked == name).then(|| bad.clone())).unwrap();
-            assert!(!o.allow_id_token && !o.quiet && !o.literal, "{name}");
+            assert!(
+                !o.allow_id_token && !o.quiet && !o.literal && !o.no_outputs,
+                "{name}"
+            );
         }
     }
 

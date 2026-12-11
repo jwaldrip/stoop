@@ -21,6 +21,10 @@ pub struct Restore {
     /// digest above still decides whether they are this proof's outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// The roots were chosen by stoop from what the run created, not named by `--restore`. Only
+    /// a run that names no roots restores from such a proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
 }
 
 #[cfg(unix)]
@@ -178,6 +182,94 @@ pub fn declarations(
         }
     }
     Ok(roots)
+}
+
+/// The most separate outputs stoop picks on its own. A command that scatters files over existing
+/// directories is better served by naming what to keep with `--restore`.
+pub const MAX_DERIVED_ROOTS: usize = 256;
+
+/// The roots stoop captures when the command names none: what the run created.
+///
+/// A directory the run created is one root, however much is under it. A file the run created in
+/// a directory that was already there is a root of its own. A path the run only changed is not a
+/// root: a fresh checkout holds the old version there, and a restore never replaces what is in
+/// place, so such a path stays a proof output that must already match.
+///
+/// What cannot be a root is left out and the rest are kept: a link, anything that is gone by now,
+/// anything in `.git` or `.stoop`, `.stoopignore`, `.stoop.toml`, a path the ignore set names (it
+/// lists throwaway output), a path that holds a store or is in one, and a name stoop would spell
+/// differently. The roots come back sorted, none inside another.
+pub fn derive(
+    root: &Path,
+    trace: &Trace,
+    stores: &[&Path],
+    ignore: &crate::ignore::Ignore,
+) -> Result<Vec<Prepared>, String> {
+    let name_of = |path: &Path| -> Option<String> {
+        let text = path.strip_prefix(root).ok()?.to_str()?;
+        (!text.is_empty()).then(|| text.replace(std::path::MAIN_SEPARATOR, "/"))
+    };
+    let mut created = std::collections::BTreeSet::new();
+    for key in trace.keys.values() {
+        if trace.priors.get(key).is_some_and(|prior| prior == "a") {
+            created.insert(key.clone());
+        }
+    }
+    for dir in &trace.created_dirs {
+        created.extend(name_of(dir));
+    }
+    let mut roots = Vec::new();
+    'names: for name in &created {
+        // Something the run created above it already holds it.
+        let mut ancestor = Path::new(name).parent();
+        while let Some(parent) = ancestor.filter(|path| !path.as_os_str().is_empty()) {
+            if parent
+                .to_str()
+                .is_some_and(|parent| created.contains(parent))
+            {
+                continue 'names;
+            }
+            ancestor = parent.parent();
+        }
+        let path = Path::new(name);
+        let left_out = name.len() > 4_096
+            || path.components().count() > 255
+            || path.components().any(|part| {
+                matches!(part, Component::Normal(part)
+                    if part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(".stoop"))
+            })
+            || name == ".stoopignore"
+            || name == ".stoop.toml"
+            || ignore.is_ignored(name);
+        if left_out {
+            continue;
+        }
+        let absolute = root.join(name);
+        if stores
+            .iter()
+            .any(|store| absolute.starts_with(store) || store.starts_with(&absolute))
+            || to_key(root, &absolute) != *name
+        {
+            continue;
+        }
+        match std::fs::symlink_metadata(&absolute) {
+            Ok(metadata) if metadata.is_dir() || metadata.is_file() => roots.push(name.clone()),
+            _ => {}
+        }
+    }
+    if roots.len() > MAX_DERIVED_ROOTS {
+        return Err(format!(
+            "the run created {} separate outputs and stoop picks at most {MAX_DERIVED_ROOTS}; name what to keep with --restore",
+            roots.len()
+        ));
+    }
+    Ok(roots
+        .into_iter()
+        .map(|root| Prepared {
+            root,
+            first_missing_ancestor: None,
+        })
+        .collect())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2046,6 +2138,7 @@ mod unix {
                 bytes,
                 mac: None,
                 content: Some(content),
+                derived: false,
             },
             _lock: store.lock,
         })
@@ -6950,6 +7043,7 @@ mod unix {
                     bytes: 0,
                     mac: None,
                     content: None,
+                    derived: false,
                 };
                 let manifest = LoadedManifest {
                     format: "stoop.outputs/1".into(),
@@ -7426,6 +7520,7 @@ mod unix {
                 bytes: 0,
                 mac: None,
                 content: None,
+                derived: false,
             };
             (manifest, restore, proof)
         }
@@ -8373,4 +8468,169 @@ mod unix {
 #[cfg(unix)]
 pub fn capture(spec: Capture<'_>) -> Result<Captured, String> {
     unix::capture_impl(spec)
+}
+
+#[cfg(all(test, unix))]
+mod derive_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Tree(PathBuf);
+    impl Tree {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "stoop-derive-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(fs::canonicalize(path).unwrap())
+        }
+        fn make(&self, name: &str, body: Option<&str>) {
+            let path = self.0.join(name);
+            match body {
+                Some(body) => {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, body).unwrap();
+                }
+                None => fs::create_dir_all(path).unwrap(),
+            }
+        }
+        /// What the run did to `name`: it made it (`created`) or changed what was there.
+        fn wrote(&self, trace: &mut Trace, name: &str, created: bool) {
+            let path = self.0.join(name);
+            trace.written.insert(path.clone());
+            trace.keys.insert(path, name.to_owned());
+            trace.priors.insert(
+                name.to_owned(),
+                if created { "a" } else { "f:before" }.to_owned(),
+            );
+        }
+        fn made_dir(&self, trace: &mut Trace, name: &str) {
+            self.wrote(trace, name, true);
+            trace.created_dirs.push(self.0.join(name));
+        }
+        fn roots(&self, trace: &Trace, stores: &[&Path]) -> Result<Vec<String>, String> {
+            let ignore = crate::ignore::Ignore::new(&["skipped".to_owned()], None, &[]);
+            derive(&self.0, trace, stores, &ignore)
+                .map(|prepared| prepared.into_iter().map(|item| item.root).collect())
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_made_directory_is_one_root_and_a_made_file_in_an_old_directory_is_its_own() {
+        let tree = Tree::new();
+        tree.make("old", None);
+        tree.make("old/changed.txt", Some("after"));
+        tree.make("old/new.txt", Some("new"));
+        tree.make("out/sub/a", Some("a"));
+        tree.make("out/b", Some("b"));
+        let mut trace = Trace::default();
+        tree.made_dir(&mut trace, "out");
+        tree.made_dir(&mut trace, "out/sub");
+        tree.wrote(&mut trace, "out/sub/a", true);
+        tree.wrote(&mut trace, "out/b", true);
+        tree.wrote(&mut trace, "old/new.txt", true);
+        tree.wrote(&mut trace, "old/changed.txt", false);
+        // Made, then removed again before the run ended.
+        tree.wrote(&mut trace, "gone", true);
+        assert_eq!(tree.roots(&trace, &[]).unwrap(), ["old/new.txt", "out"]);
+    }
+
+    #[test]
+    fn only_changing_what_was_there_chooses_nothing() {
+        let tree = Tree::new();
+        tree.make("config.json", Some("after"));
+        let mut trace = Trace::default();
+        tree.wrote(&mut trace, "config.json", false);
+        assert_eq!(tree.roots(&trace, &[]).unwrap(), Vec::<String>::new());
+        // Control: made rather than changed, the same file is the root.
+        tree.wrote(&mut trace, "config.json", true);
+        assert_eq!(tree.roots(&trace, &[]).unwrap(), ["config.json"]);
+    }
+
+    #[test]
+    fn what_cannot_be_a_root_is_left_out_and_the_rest_is_kept() {
+        let tree = Tree::new();
+        tree.make("kept/a", Some("a"));
+        tree.make(".git/objects/x", Some("x"));
+        tree.make(".stoop/proofs/p", Some("p"));
+        tree.make(".stoopignore", Some("x"));
+        tree.make(".stoop.toml", Some("x"));
+        tree.make("skipped/a", Some("a"));
+        tree.make("store/outputs/o", Some("o"));
+        tree.make("target", Some("real"));
+        std::os::unix::fs::symlink("target", tree.0.join("link")).unwrap();
+        let mut trace = Trace::default();
+        tree.made_dir(&mut trace, "kept");
+        tree.made_dir(&mut trace, ".git");
+        tree.made_dir(&mut trace, ".stoop");
+        tree.made_dir(&mut trace, "skipped");
+        tree.made_dir(&mut trace, "store");
+        for name in [".stoopignore", ".stoop.toml", "link", "target"] {
+            tree.wrote(&mut trace, name, true);
+        }
+        let store = tree.0.join("store/outputs");
+        assert_eq!(
+            tree.roots(&trace, &[store.as_path()]).unwrap(),
+            ["kept", "target"]
+        );
+        // Control: without the exclusions each one is a root, so each was left out for its reason.
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let all: Vec<String> = derive(&tree.0, &trace, &[], &ignore)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.root)
+            .collect();
+        assert_eq!(all, ["kept", "skipped", "store", "target"]);
+    }
+
+    #[test]
+    fn roots_are_sorted_and_none_is_inside_another() {
+        let tree = Tree::new();
+        tree.make("b/x", Some("x"));
+        tree.make("a/deep/er/x", Some("x"));
+        tree.make("a-b", Some("x"));
+        let mut trace = Trace::default();
+        for dir in ["b", "a", "a/deep", "a/deep/er"] {
+            tree.made_dir(&mut trace, dir);
+        }
+        tree.wrote(&mut trace, "a/deep/er/x", true);
+        tree.wrote(&mut trace, "a-b", true);
+        let roots = tree.roots(&trace, &[]).unwrap();
+        assert_eq!(roots, ["a", "a-b", "b"]);
+        // Whatever it chooses is a valid declaration, so capture takes it as it takes a flag.
+        let stores: [&Path; 0] = [];
+        assert_eq!(
+            declarations(&roots, None, &tree.0, &tree.0, &stores).unwrap(),
+            roots
+        );
+    }
+
+    #[test]
+    fn more_separate_outputs_than_the_limit_choose_nothing() {
+        let tree = Tree::new();
+        let mut trace = Trace::default();
+        for index in 0..=MAX_DERIVED_ROOTS {
+            let name = format!("f{index:03}");
+            tree.make(&name, Some("x"));
+            tree.wrote(&mut trace, &name, true);
+        }
+        let error = tree.roots(&trace, &[]).unwrap_err();
+        assert!(error.contains("257 separate outputs"), "{error}");
+        // Control: one fewer is within the limit.
+        let mut fewer = Trace::default();
+        for index in 0..MAX_DERIVED_ROOTS {
+            tree.wrote(&mut fewer, &format!("f{index:03}"), true);
+        }
+        assert_eq!(tree.roots(&fewer, &[]).unwrap().len(), MAX_DERIVED_ROOTS);
+    }
 }

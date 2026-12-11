@@ -122,6 +122,8 @@ OPTIONS
   --root DIR        repository root (default: nearest directory with .git)
   --store DIR       where proofs live (default: <root>/.stoop, or $STOOP_STORE)
   --restore PATH    capture and restore a declared output on a skip (repeatable)
+  --no-outputs      capture and restore only what --restore names; stoop otherwise captures what a
+                    traced run creates (STOOP_NO_OUTPUTS=1)
   --outputs-store DIR  where captured outputs live (default: <store>/outputs)
   --outputs        prune the local outputs store instead of remote proofs
   --grace DUR      spare recently modified outputs (default 1h; 0 = no grace)
@@ -168,6 +170,7 @@ ENVIRONMENT
   STOOP_PASS_ENV    comma- or space-separated OIDC request variable names to pass;
                     requires --allow-id-token and disables proof use for the run
   STOOP_RESTORE     output paths to capture and restore, one per line
+  STOOP_NO_OUTPUTS=1  the same as --no-outputs
   STOOP_OUTPUTS_STORE  default for --outputs-store
   STOOP_OUTPUTS_RELAY  socket of an outputs relay that supplies output bundles missing from the
                     outputs store; a missing or failing relay runs the command
@@ -175,8 +178,9 @@ ENVIRONMENT
   STOOP_KEY, STOOP_ROOT, STOOP_MAX_AGE  defaults for --key, --root, --max-age (a flag wins)
   STOOP_ENV, STOOP_IGNORE_ENV, STOOP_IGNORE, STOOP_PROBE  add to --env, --ignore-env, --ignore,
                     --probe; one value per line, flags first
-  STOOP_ALLOW_ID_TOKEN, STOOP_QUIET, STOOP_LITERAL  switches for --allow-id-token, --quiet, --literal
-                    (these ten take effect for run, explain and sh only; sh ignores STOOP_KEY)
+  STOOP_ALLOW_ID_TOKEN, STOOP_QUIET, STOOP_LITERAL, STOOP_NO_OUTPUTS  switches for --allow-id-token,
+                    --quiet, --literal, --no-outputs
+                    (these eleven take effect for run, explain and sh only; sh ignores STOOP_KEY)
   STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
                     reporting is off by default; off disables it for the job
   STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
@@ -1422,6 +1426,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             }
             "--outputs-store" => o.outputs_store = Some(PathBuf::from(val("--outputs-store")?)),
             "--outputs" => o.prune_outputs = true,
+            "--no-outputs" => o.no_outputs = true,
             "--grace" => o.grace = Some(run::parse_age(&val("--grace")?)?),
             "--env" => o.env.push(val("--env")?),
             "--ignore" => o.ignore.push(val("--ignore")?),
