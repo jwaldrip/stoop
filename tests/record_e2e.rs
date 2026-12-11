@@ -239,12 +239,15 @@ fn prior(p: &Value, path: &str) -> Option<String> {
         .map(|(_, id)| id)
 }
 
+/// Why the planner cannot skip the proof, apart from the outputs stoop keeps for a restore. That
+/// reason is on every proof whose run created something, and these tests are about what the run did.
 fn reasons(p: &Value) -> Vec<String> {
     p["unplannable"]
         .as_array()
         .unwrap()
         .iter()
         .map(|r| r.as_str().unwrap().to_string())
+        .filter(|r| !r.contains("its outputs are restored on a skip"))
         .collect()
 }
 

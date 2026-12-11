@@ -62,6 +62,14 @@ impl Ws {
     fn sh(&self, script: &str) -> (i32, String) {
         self.stoop(&["run", "--root", ".", "--key", "t", "--", "sh", "-c", script])
     }
+
+    /// As `sh`, with options before the command.
+    fn sh_with(&self, opts: &[&str], script: &str) -> (i32, String) {
+        let mut args = vec!["run", "--root", ".", "--key", "t"];
+        args.extend_from_slice(opts);
+        args.extend(["--", "sh", "-c", script]);
+        self.stoop(&args)
+    }
 }
 
 fn skipped(s: &str) -> bool {
@@ -500,11 +508,12 @@ fn a_file_the_run_wrote_is_not_an_input() {
 
 #[test]
 fn a_skip_needs_the_outputs_still_in_place() {
+    // Keeping nothing, the file the run made has to be there for a skip.
     let w = Ws::new("outputs-missing");
     let script = "cat in.txt > built.bin";
-    w.sh(script);
+    w.sh_with(&["--no-outputs"], script);
     fs::remove_file(w.root.join("built.bin")).unwrap();
-    let (_, e) = w.sh(script);
+    let (_, e) = w.sh_with(&["--no-outputs"], script);
     assert!(
         !skipped(&e) && e.contains("output built.bin missing"),
         "{e}"
@@ -516,16 +525,31 @@ fn a_skip_needs_the_outputs_still_in_place() {
 }
 
 #[test]
-fn a_changed_output_runs_the_command_again() {
-    let w = Ws::new("outputs-changed");
+fn a_skip_puts_back_an_output_the_run_created() {
+    // By default the file the run made is kept, so its absence is not a reason to run.
+    let w = Ws::new("outputs-restored");
     let script = "cat in.txt > built.bin";
     w.sh(script);
-    w.write("built.bin", "tampered");
+    fs::remove_file(w.root.join("built.bin")).unwrap();
     let (_, e) = w.sh(script);
-    assert!(
-        !skipped(&e) && e.contains("output built.bin changed"),
-        "{e}"
-    );
+    assert!(skipped(&e) && e.contains("restored 1 outputs"), "{e}");
+    assert_eq!(fs::read(w.root.join("built.bin")).unwrap(), b"one");
+}
+
+#[test]
+fn a_changed_output_runs_the_command_again() {
+    // With and without a kept copy, a file that no longer matches makes the command run.
+    for (opts, reason) in [
+        (&["--no-outputs"][..], "output built.bin changed"),
+        (&[][..], "output built.bin differs: built.bin changed"),
+    ] {
+        let w = Ws::new(&format!("outputs-changed{}", opts.len()));
+        let script = "cat in.txt > built.bin";
+        w.sh_with(opts, script);
+        w.write("built.bin", "tampered");
+        let (_, e) = w.sh_with(opts, script);
+        assert!(!skipped(&e) && e.contains(reason), "{opts:?}: {e}");
+    }
 }
 
 #[test]
@@ -2711,12 +2735,19 @@ fn proc_cwd_alias_reads_recheck_the_actual_file() {
 
 #[test]
 fn proc_thread_cwd_write_is_recorded_as_output() {
-    let w = Ws::new("proc-thread-write");
     let script = "cat in.txt > /proc/thread-self/cwd/out.txt";
+    // Keeping nothing, a recorded output has to be in place, so removing it runs the command again.
+    let w = Ws::new("proc-thread-write");
+    assert_eq!(w.sh_with(&["--no-outputs"], script).0, 0);
+    fs::remove_file(w.root.join("out.txt")).unwrap();
+    let (_, err) = w.sh_with(&["--no-outputs"], script);
+    assert!(!skipped(&err), "{err}");
+    // By default the write was seen as a creation, so it is kept and the skip puts it back.
+    let w = Ws::new("proc-thread-write-kept");
     assert_eq!(w.sh(script).0, 0);
     fs::remove_file(w.root.join("out.txt")).unwrap();
     let (_, err) = w.sh(script);
-    assert!(!skipped(&err), "{err}");
+    assert!(skipped(&err) && err.contains("restored 1 outputs"), "{err}");
 }
 
 #[test]
