@@ -4057,6 +4057,38 @@ fn restore_candidate(
     Ok(plan)
 }
 
+/// Asks the job's outputs relay for the bundle of this proof's manifest. Every way this can fail
+/// is a rejected candidate, so the command runs; none of them is a skip and none fails the job.
+#[cfg(unix)]
+fn fetch_outputs_bundle(
+    cx: &RunCx<'_>,
+    key: &str,
+    proof: &Proof,
+    relay: &crate::outputs_relay::Client,
+    deadline: Option<Instant>,
+) -> Result<(), crate::outputs::RestoreError> {
+    let output_store =
+        cx.o.resolved_outputs
+            .as_ref()
+            .expect("restore paths selected before lookup");
+    crate::outputs::fetch_bundle(
+        crate::outputs::RestoreRequest {
+            root: cx.root,
+            proof_store: cx.store.path(),
+            outputs: &output_store.read_path,
+            explicit: output_store.explicit,
+            key,
+            proof,
+        },
+        relay,
+        deadline,
+    )
+    .map_err(|error| match error {
+        crate::outputs::BundleError::Expired => crate::outputs::RestoreError::Expired,
+        other => crate::outputs::RestoreError::Invalid(other.to_string()),
+    })
+}
+
 #[cfg(unix)]
 fn revalidate_after_wait(
     cx: &RunCx<'_>,
@@ -4311,6 +4343,13 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
                             .map_err(crate::outputs::RestoreError::Invalid)?;
                         restore_candidate(cx, key, &proof, deadline)
                     })()
+                }
+                Err(crate::outputs::RestoreError::MissingCas(message)) if !cx.explain => {
+                    match crate::outputs_relay::Client::configured() {
+                        Some(relay) => fetch_outputs_bundle(cx, key, &proof, &relay, deadline)
+                            .and_then(|()| restore_candidate(cx, key, &proof, deadline)),
+                        None => Err(crate::outputs::RestoreError::MissingCas(message)),
+                    }
                 }
                 other => other,
             };

@@ -26,6 +26,8 @@ mod metrics;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod oid_attrs;
 mod outputs;
+#[cfg(unix)]
+mod outputs_relay;
 mod overlay;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod pass;
@@ -169,6 +171,8 @@ ENVIRONMENT
   STOOP_CAPTURE_ALLOW  paths whose outputs the secret guard does not check, one pattern per line
   STOOP_SECRET_ENV  extra variable names whose values must not be captured (comma- or space-separated)
   STOOP_OUTPUTS_STORE  default for --outputs-store
+  STOOP_OUTPUTS_RELAY  socket of an outputs relay that supplies output bundles missing from the
+                    outputs store; a missing or failing relay runs the command
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
   STOOP_KEY, STOOP_ROOT, STOOP_MAX_AGE  defaults for --key, --root, --max-age (a flag wins)
   STOOP_ENV, STOOP_IGNORE_ENV, STOOP_IGNORE, STOOP_PROBE  add to --env, --ignore-env, --ignore,

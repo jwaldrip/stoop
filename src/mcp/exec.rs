@@ -255,6 +255,7 @@ pub fn run(
         .process_group(0);
     command.env_remove("STOOP_RESTORE");
     command.env_remove("STOOP_OUTPUTS_STORE");
+    command.env_remove("STOOP_OUTPUTS_RELAY");
     for name in limits.drop_env {
         command.env_remove(name);
     }
