@@ -437,7 +437,10 @@ def run_case(label, store, expect_record):
             if not re.search(r'^stoop: recorded [0-9]+ inputs for ci$', text, re.MULTILINE):
                 fail(label, 'missing recorded proof')
             require_workload(label, text, {'repeat': 1, 'worker': 3})
-        elif 'stoop: skip ci:' not in text or 'WORKLOAD_FD_OK' in text:
+        # A skip replays the recorded log, which holds the workload's markers; they prove a start
+        # only when the replay notice is missing.
+        elif 'stoop: skip ci:' not in text or (
+                'WORKLOAD_FD_OK' in text and 'stoop: replaying the log' not in text):
             fail(label, 'expected a skip without starting the workload')
         assert_manifest(label, before)
     finally:

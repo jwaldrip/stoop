@@ -279,7 +279,10 @@ def run_case(label, store, expect_record, zero=False):
                 or text.count('WORKLOAD_USERNS_OK role=worker ') != 3):
             fail(label, 'user namespace checks did not run in every workload process')
     else:
-        if 'stoop: skip ci:' not in text or 'WORKLOAD_FD_OK' in text:
+        # A skip replays the recorded log, which holds the workload's markers; they prove a start
+        # only when the replay notice is missing.
+        if 'stoop: skip ci:' not in text or (
+                'WORKLOAD_FD_OK' in text and 'stoop: replaying the log' not in text):
             fail(label, 'expected a skip without starting the workload')
     print(f'PASS {label}: {"recorded" if expect_record else "skipped"}', flush=True)
 
