@@ -1112,7 +1112,15 @@ fn legacy_job_step_without_network_option_follows_observer_contract() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if overlay {
         assert!(stderr.contains("stoop: skip"), "{stderr}");
-        assert!(out.stdout.is_empty(), "overlay proof unexpectedly reran");
+        // A skip replays what the first run printed, so the output does not tell a rerun apart.
+        assert!(
+            !stderr.contains("stoop: run "),
+            "overlay proof reran: {stderr}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("job-ran"),
+            "{stderr}"
+        );
     } else {
         assert!(stderr.contains("options changed"), "{stderr}");
         assert!(
@@ -1914,6 +1922,26 @@ fn plan_recorded_step_with_runner(
     runner_environment: &'static str,
     ref_protected: &'static str,
 ) -> Value {
+    plan_recorded_step_full(
+        name,
+        script,
+        files,
+        runner_environment,
+        ref_protected,
+        false,
+    )
+}
+
+/// `capture_log` records the step with the log a default run keeps, which the planner cannot
+/// replay; without it the step records as an opted-out run does.
+fn plan_recorded_step_full(
+    name: &str,
+    script: &str,
+    files: &[(&str, &str)],
+    runner_environment: &'static str,
+    ref_protected: &'static str,
+    capture_log: bool,
+) -> Value {
     use std::os::unix::fs::PermissionsExt;
     let mut w = Ws::new(name, &[script]);
     for (path, contents) in files {
@@ -1983,6 +2011,12 @@ fn plan_recorded_step_with_runner(
     };
     let mut command = w.command(script, "1");
     configure(&mut command);
+    // A step that prints is recorded with a log, and a planned job skip cannot replay one, so the
+    // planner runs the job. Most of these tests are about proving a recorded step, so it records
+    // without.
+    if !capture_log {
+        command.env("STOOP_NO_OUTPUTS", "1");
+    }
     let output = command.output().unwrap();
     assert!(
         output.status.success(),
@@ -2217,6 +2251,31 @@ fn learned_runner_marker_transition_keeps_the_proof_reusable() {
             .contains("NSC_VM_ID was learned"),
         "{plan}"
     );
+}
+
+/// A default run keeps the step's output as a log, and a skip replays it. A planned job skip runs
+/// no step, so it cannot, and the planner runs the job instead of dropping the output.
+#[test]
+fn a_step_that_keeps_a_log_is_not_skipped_by_the_planner() {
+    let result = plan_recorded_step_full(
+        "logged-step",
+        "cat a.txt\n",
+        &[("a.txt", "a\n")],
+        "github-hosted",
+        "true",
+        true,
+    );
+    let job = &result["jobs"][0];
+    assert_eq!(job["code"], "unplannable", "{result}");
+    assert_eq!(job["decision"], "run", "{result}");
+    assert!(
+        job["detail"]
+            .as_str()
+            .unwrap()
+            .contains("its log is replayed on a skip"),
+        "{result}"
+    );
+    assert_eq!(result["skip"], serde_json::json!([]), "{result}");
 }
 
 /// The clean step of the attested planner test. Its one input is `a.txt`, recorded by the real

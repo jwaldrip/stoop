@@ -1052,6 +1052,14 @@ fn evaluate(
                 format!("step {index}: its outputs are restored on a skip, which a planned job skip cannot do")
             ));
         }
+        // A skipped step replays its log; a planned job skip starts no step, so it cannot. A command
+        // that printed nothing has no log object and replays nothing.
+        if proof.log.as_ref().is_some_and(|log| log.object.is_some()) {
+            stop!(decision(
+                Code::Unplannable,
+                format!("step {index}: {}", crate::log::LOG_UNPLANNABLE)
+            ));
+        }
         if let Some(reason) = proof.unplannable.first() {
             stop!(decision(
                 Code::Unplannable,
@@ -1522,6 +1530,7 @@ mod tests {
             probes: BTreeMap::new(),
             env_excluded: vec![],
             restore: None,
+            log: None,
             env_learned: Some(vec![]),
             env_relevance: Some(crate::env_relevance::EnvRelevance {
                 hook_floor: Some(BTreeSet::new()),
@@ -3109,6 +3118,32 @@ mod tests {
         assert!(decision
             .detail
             .contains("its outputs are restored on a skip, which a planned job skip cannot do"));
+    }
+    #[test]
+    fn mutant_planner_ignores_the_log_field_without_reason() {
+        let log = |object: Option<String>| crate::log::LogRef {
+            v: 1,
+            created: 1,
+            size: u64::from(object.is_some()) * 9,
+            bytes: u64::from(object.is_some()) * 20,
+            elided: 0,
+            object,
+        };
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.log = Some(log(Some("a".repeat(64))));
+        assert!(p.unplannable.is_empty());
+        f.install(vec![p]);
+        let decision = f.decide(BTreeMap::new());
+        assert_eq!(decision.code, Code::Unplannable);
+        assert!(decision.detail.contains(crate::log::LOG_UNPLANNABLE));
+
+        // The control: a command that printed nothing has no log object and is still planned.
+        let mut f = Fixture::new();
+        let mut p = proof(vec![]);
+        p.log = Some(log(None));
+        f.install(vec![p]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
     }
     #[test]
     fn record_status_orders_and_retires() {

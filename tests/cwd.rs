@@ -47,6 +47,9 @@ fn stoop(cwd: &Path, args: &[&str], store: Option<&Path>) -> Output {
     cmd.current_dir(cwd)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
+        // About command identity and where a repository is, not about what a skip prints. A log
+        // would also tie a proof to the path of its outputs store, which a moved repository leaves.
+        .env("STOOP_NO_OUTPUTS", "1")
         .args(args);
     support::preserve_observer(&mut cmd);
     if let Some(store) = store {

@@ -468,6 +468,9 @@ fn command(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
         .env("STOOP_LEARN_VOLATILE", "0")
         .env("STOOP_PASS", relay)
         .env("STOOP_PASS_MODE", "on")
+        // These are about how passes move, not about the log a run keeps: a pass carries none yet,
+        // so a run that kept logs would never take one.
+        .env("STOOP_NO_OUTPUTS", "1")
         .env("FAIL", "0")
         .current_dir(root)
         .args([
@@ -495,6 +498,7 @@ fn shell_command(root: &Path, relay: &Path, script: &Path, job: &str, matrix: &s
         .env("STOOP_LEARN_VOLATILE", "0")
         .env("STOOP_PASS", relay)
         .env("STOOP_PASS_MODE", "on")
+        .env("STOOP_NO_OUTPUTS", "1")
         .env("GITHUB_WORKFLOW", "workflow")
         .env("GITHUB_JOB", job)
         .env("STOOP_MATRIX", matrix)
@@ -545,6 +549,39 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
     }
     fs::write(b.join("input"), b"same byteS").unwrap();
     recorded(&output(&b, &relay.path, SCRIPT, &[]));
+}
+
+#[test]
+fn a_run_that_keeps_logs_does_not_skip_on_a_pass_that_carries_no_log() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "a");
+    let b = workspace(&temp.0, "b");
+    // `a` keeps no log, so the pass it publishes names none.
+    recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    // `b` keeps logs. The pass says the command is unchanged, but there is no log to replay, and a
+    // skip that printed nothing would hide what the command says.
+    let mut keeping = command(&b, &relay.path, SCRIPT, &[]);
+    keeping.env_remove("STOOP_NO_OUTPUTS");
+    let ran = keeping.output().unwrap();
+    recorded(&ran);
+    assert!(
+        stderr(&ran).contains("log not recorded"),
+        "{}",
+        stderr(&ran)
+    );
+    assert!(!stderr(&ran).contains("stoop: skip"), "{}", stderr(&ran));
+    // What `b` recorded has its log, so it skips and replays.
+    let mut again = command(&b, &relay.path, SCRIPT, &[]);
+    again.env_remove("STOOP_NO_OUTPUTS");
+    let replayed = again.output().unwrap();
+    assert!(replayed.status.success(), "{}", stderr(&replayed));
+    assert!(
+        stderr(&replayed).contains("stoop: skip"),
+        "{}",
+        stderr(&replayed)
+    );
+    assert_eq!(replayed.stdout, b"ran");
 }
 
 #[test]

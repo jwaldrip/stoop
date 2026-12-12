@@ -395,7 +395,9 @@ def classify(row, text, process, first):
         if len(selected) > 1:
             reasons.append("multiple overlay tiers reported")
         if row["state"] == "skip":
-            if marker_ok:
+            # A skip replays the recorded log, which holds the workload's result; the result
+            # shows a run only when the replay notice is missing.
+            if marker_ok and "stoop: replaying the log" not in text:
                 reasons.append("a skipped command unexpectedly emitted a workload result")
             if (not first or first["status"] != "ok" or first["state"] != "record"
                     or first["actual_tier"] != tier):

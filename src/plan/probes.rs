@@ -212,6 +212,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 probes: BTreeMap::new(),
                 env_excluded: vec![],
                 restore: None,
+                log: None,
                 env_learned: Some(vec![]),
                 env_relevance: Some(crate::env_relevance::EnvRelevance {
                     hook_floor: Some(Default::default()),
@@ -1771,6 +1772,7 @@ fn control_break_it_fixtures_all_run() {
         probes: BTreeMap::new(),
         env_excluded: vec![],
         restore: None,
+        log: None,
         env_learned: None,
         env_relevance: Some(crate::env_relevance::EnvRelevance {
             hook_floor: Some(Default::default()),

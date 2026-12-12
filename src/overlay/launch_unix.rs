@@ -18,6 +18,15 @@ use std::time::{Duration, Instant};
 
 use super::launch::RootLock;
 
+/// A diagnostic from the guard or the owner's supervision. When the owner dies, the descriptor the
+/// guard writes to can be a pipe with no reader left (a captured log), and `eprintln!` panics on
+/// that, which would end the guard before it removed the mount.
+macro_rules! note {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(io::stderr(), $($arg)*);
+    }};
+}
+
 static COMMAND_GROUP: AtomicI32 = AtomicI32::new(0);
 static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
@@ -88,7 +97,7 @@ impl MacLauncher {
         let retried = self.retried.load(Ordering::SeqCst);
         if std::env::var_os("STOOP_DEBUG").is_some() {
             let (total, failed) = late.counts_after(ended);
-            eprintln!(
+            note!(
                 "stoop: overlay modifying requests after command exit: {total} failed={failed} retried={retried}"
             );
         }
@@ -337,7 +346,7 @@ impl Launcher for MacLauncher {
             if line.starts_with("retried ") {
                 self.retried.store(true, Ordering::SeqCst);
                 if std::env::var_os("STOOP_DEBUG").is_some() {
-                    eprintln!("stoop: overlay {}", line.trim_end());
+                    note!("stoop: overlay {}", line.trim_end());
                 }
                 continue;
             }
@@ -527,12 +536,12 @@ fn scan_holders(
     };
     if debug {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
-            eprintln!("stoop: busy holder: {line}");
+            note!("stoop: busy holder: {line}");
         }
         for line in String::from_utf8_lossy(&output.stderr).lines() {
-            eprintln!("stoop: busy holder: {line}");
+            note!("stoop: busy holder: {line}");
         }
-        eprintln!("stoop: busy holder: lsof exit {}", output.status);
+        note!("stoop: busy holder: lsof exit {}", output.status);
     }
     if !output.status.success()
         && !(output.status.code() == Some(1)
@@ -678,7 +687,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
     let debug = std::env::var_os("STOOP_DEBUG").is_some();
     for (export, root) in &roots {
         if debug {
-            eprintln!("stoop: overlay mounting {}", root.display());
+            note!("stoop: overlay mounting {}", root.display());
         }
         let source = format!("<{}>:{}{}{}", socket.display(), secret, "/", export);
         let options = format!("vers=3,port={},mountport={},locallocks,nobrowse,nordirplus,intr,rwsize=1048576,noatime", socket.display(), socket.display());
@@ -697,7 +706,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         };
         let result = wait_child(&mut child, &control, Duration::from_secs(15), false);
         if debug {
-            eprintln!("stoop: overlay mount helper returned");
+            note!("stoop: overlay mount helper returned");
         }
         // A mount may have succeeded even when the helper died before reporting it.
         let reported_mounted = matches!(&result, Ok(Some(status)) if status.success());
@@ -726,7 +735,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         match run_watched(&control, Some(MOUNT_CHECK_LIMIT), move |_| probe(&roots)) {
             Ok(Watched::Done(Ok(()))) => {
                 if debug {
-                    eprintln!(
+                    note!(
                         "stoop: mount check answered in {:.2} ms",
                         checked.elapsed().as_secs_f64() * 1000.0
                     );
@@ -776,7 +785,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
                 command.spawn()
             };
             if debug {
-                eprintln!("stoop: overlay starting command");
+                note!("stoop: overlay starting command");
             }
             match run_watched(&control, None, start) {
                 Ok(Watched::Done(Ok(mut child))) => {
@@ -837,7 +846,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         }
     }
     if debug {
-        eprintln!("stoop: overlay unmounting");
+        note!("stoop: overlay unmounting");
     }
     let unmount_started = debug.then(Instant::now);
     let mut teardown_failed = false;
@@ -900,7 +909,7 @@ fn guard(args: &[OsString]) -> io::Result<()> {
         }
     }
     if let Some(started) = unmount_started {
-        eprintln!(
+        note!(
             "stoop: overlay unmounted in {} ms",
             started.elapsed().as_millis()
         );

@@ -128,14 +128,20 @@ When every kept path is absent, the skip restores them. When they are all in pla
 Two switches change the choice:
 
 ```sh
-stoop run --restore dist -- npm run build   # keep exactly dist, nothing else
-stoop run --no-outputs -- npm run build     # keep nothing (or set STOOP_NO_OUTPUTS=1)
+stoop run --restore dist -- npm run build   # keep dist as the file output
+stoop run --no-outputs -- npm run build     # disable automatic outputs and logs (or set STOOP_NO_OUTPUTS=1)
 stoop prune --outputs
 ```
 
 `--restore PATH` names the outputs instead, and since 0.4.0 the path must be inside the repository and absent before the run. A run that names paths accepts only a proof that named the same paths, and a run that names none accepts only a proof stoop chose itself. A command that scatters more than 256 separate files over existing directories keeps nothing and says so; name what to keep with `--restore`. So does a run that created more than 512 MiB, the most one Actions cache bundle holds: stoop adds up file sizes before it reads anything, so such a step costs nothing extra and records as it did before capture was the default. A `target` that large never restores from outputs; the supported case for the Actions cache is lint-sized. Windows keeps nothing.
 
 Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext in the output store and any shared cache. A secret guard refuses to capture a proof's outputs when a file appears to hold a secret (the value of a secret-named environment variable, the shape of a common credential, or a name like `.env`), and records the proof without outputs instead. See the [restore limits](https://stoop.build/docs/cli.html#opt-restore) and the [secret guard](https://stoop.build/docs/cli.html#opt-secret-guard).
+
+On Unix, when neither stdout nor stderr is a terminal, a successful observed run also records its log. A matching skip replays it; if the required log is missing, refused or unreachable, the command runs again. Proofs recorded before log capture, in a terminal, or with `--no-outputs` have no log, so the first capturing CI run after upgrading reruns each step. `--no-outputs` and `STOOP_NO_OUTPUTS=1` disable log capture. Windows neither captures nor requires logs.
+
+The log is compressed but stored as plaintext in a separate object from captured files. stoop keeps the first 1 MiB and last 3 MiB, reporting omitted bytes during replay. The secret guard checks kept log bytes; `STOOP_CAPTURE_ALLOW` can exempt the path `stoop:log`. Logs containing NUL or a workflow add-mask command are refused, as are logs with detected secrets, a stream held open by a child for more than two seconds, or a reader that closes early. stoop reports `stoop: log not stored: REASON`; a later run requiring that log runs again.
+
+Replay preserves recorded chunk order across stdout and stderr, though separate pipes make their interleaving approximate. It neutralizes GitHub workflow commands, strips control characters and escape sequences other than color, and does not recreate annotations or groups. Captured commands see pipes even when their original destination was a file or `/dev/null`; both streams were already non-terminals. `STOOP_DEBUG` messages emitted during the capture are included.
 
 ## Experimental job planning
 

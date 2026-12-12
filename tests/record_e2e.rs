@@ -248,6 +248,7 @@ fn reasons(p: &Value) -> Vec<String> {
         .iter()
         .map(|r| r.as_str().unwrap().to_string())
         .filter(|r| !r.contains("its outputs are restored on a skip"))
+        .filter(|r| !r.contains("its log is replayed on a skip"))
         .collect()
 }
 

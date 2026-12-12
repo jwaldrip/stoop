@@ -251,6 +251,16 @@ fn invoke(work: &Path, opts: &[&str], env: &[(&str, &str)]) -> Output {
 }
 
 fn invoke_keyed(work: &Path, key: &str, opts: &[&str], env: &[(&str, &str)]) -> Output {
+    invoke_script(work, key, SCRIPT, opts, env)
+}
+
+fn invoke_script(
+    work: &Path,
+    key: &str,
+    script: &str,
+    opts: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
     let mut command = support::stoop();
     command.env_remove("GITHUB_ACTIONS");
     command
@@ -266,7 +276,7 @@ fn invoke_keyed(work: &Path, key: &str, opts: &[&str], env: &[(&str, &str)]) -> 
         ])
         .args(["--restore", "out"])
         .args(opts)
-        .args(["--", "sh", "-c", SCRIPT])
+        .args(["--", "sh", "-c", script])
         .env_remove("STOOP_RESTORE")
         .env_remove("STOOP_OUTPUTS_STORE")
         .env_remove("STOOP_OUTPUTS_RELAY")
@@ -654,4 +664,147 @@ fn outputs_list_offers_only_what_a_stored_proof_names() {
     let listed = cli(&fixture.work.0, &["outputs", "list"]);
     passed(&listed);
     assert_eq!(String::from_utf8_lossy(&listed.stdout), "");
+}
+
+/// A command that prints on both streams, so the run keeps a log as well as outputs.
+const PRINTING: &str = "mkdir -p counter out; printf x >> counter/runs; printf hi > out/a; echo 'tests passed: 3'; echo 'warning: slow test' >&2";
+
+/// A run that kept outputs and a log, then a fresh runner: nothing local, so only the relay can
+/// supply either.
+struct LoggedFixture {
+    work: Dir,
+    bucket: Dir,
+    relay_dir: Dir,
+}
+
+impl LoggedFixture {
+    fn fresh() -> Self {
+        let work = Dir::new("logged-work");
+        let bucket = Dir::new("logged-bucket");
+        let relay_dir = Dir::new("logged-relay");
+        fs::write(work.0.join(".stoopignore"), "counter\n").unwrap();
+        let first = invoke_script(&work.0, "capture", PRINTING, &[], &[]);
+        passed(&first);
+        let text = stderr(&first);
+        assert!(text.contains("stoop: stored the log ("), "{text}");
+        copy_tree(&work.0.join(".stoop/outputs/v1"), &bucket.0);
+        fs::remove_dir_all(work.0.join("out")).unwrap();
+        fs::remove_dir_all(work.0.join(".stoop/outputs")).unwrap();
+        Self {
+            work,
+            bucket,
+            relay_dir,
+        }
+    }
+
+    fn proof(&self) -> Value {
+        let file: Value = serde_json::from_slice(
+            &fs::read(self.work.0.join(".stoop/proofs/capture.json")).unwrap(),
+        )
+        .unwrap();
+        file["proofs"][0].clone()
+    }
+
+    /// The name of the log's cache entry, which is not the name of the outputs' entry.
+    fn log_content(&self) -> String {
+        let proof = self.proof();
+        let object = proof["log"]["object"]
+            .as_str()
+            .expect("the proof has a log");
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"stoop.outputs.log/1\0");
+        hasher.update(object.as_bytes());
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn run(&self, relay: &Relay) -> Output {
+        invoke_script(
+            &self.work.0,
+            "capture",
+            PRINTING,
+            &[],
+            &[("STOOP_OUTPUTS_RELAY", relay.socket.to_str().unwrap())],
+        )
+    }
+
+    fn counter(&self) -> Vec<u8> {
+        fs::read(self.work.0.join("counter/runs")).unwrap()
+    }
+}
+
+#[test]
+fn the_relay_supplies_the_log_and_the_skip_replays_it() {
+    let fixture = LoggedFixture::fresh();
+    let relay = Relay::start(
+        &fixture.relay_dir.0,
+        Reply::Bundle {
+            source: fixture.bucket.0.clone(),
+            delay: Duration::ZERO,
+            damage: None,
+        },
+    );
+    let output = fixture.run(&relay);
+    passed(&output);
+    let text = stderr(&output);
+    assert!(text.contains("stoop: skip capture:"), "{text}");
+    assert_eq!(fixture.counter(), b"x", "the command must not run: {text}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "tests passed: 3\n",
+        "{text}"
+    );
+    let skip = text.find("stoop: skip capture:").unwrap();
+    let notice = text.find("stoop: replaying the log recorded").expect(&text);
+    let replayed = text.find("warning: slow test").expect(&text);
+    assert!(skip < notice && notice < replayed, "{text}");
+    // The log is asked for first, under its own name, and the outputs after it.
+    let requests = relay.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests[0]["content"], fixture.log_content());
+    let outputs = fixture.proof()["restore"]["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(requests[1]["content"], outputs.strip_prefix("o-").unwrap());
+    assert_ne!(requests[0]["content"], requests[1]["content"]);
+}
+
+#[test]
+fn a_cache_without_the_log_runs_the_command_and_says_so() {
+    let fixture = LoggedFixture::fresh();
+    let relay = Relay::start(&fixture.relay_dir.0, Reply::Miss);
+    let output = fixture.run(&relay);
+    passed(&output);
+    let text = stderr(&output);
+    assert!(text.contains("stoop: run capture"), "{text}");
+    assert!(text.contains("the log is not in the cache"), "{text}");
+    assert!(!text.contains("stoop: skip capture"), "{text}");
+    assert!(!text.contains("stoop: replaying"), "{text}");
+    assert_eq!(fixture.counter(), b"xx", "{text}");
+    // The command ran for real, so its output is on stdout once and recorded again.
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "tests passed: 3\n",
+        "{text}"
+    );
+    assert!(text.contains("stoop: stored the log ("), "{text}");
+    assert_eq!(relay.requests().len(), 1, "{:?}", relay.requests());
+}
+
+#[test]
+fn a_relay_that_fails_for_the_log_runs_the_command() {
+    let fixture = LoggedFixture::fresh();
+    let relay = Relay::start(
+        &fixture.relay_dir.0,
+        Reply::Error("unavailable", "HTTP 503"),
+    );
+    let output = fixture.run(&relay);
+    passed(&output);
+    let text = stderr(&output);
+    assert!(
+        text.contains("the outputs relay failed: unavailable: HTTP 503"),
+        "{text}"
+    );
+    assert!(!text.contains("stoop: skip capture"), "{text}");
+    assert_eq!(fixture.counter(), b"xx", "{text}");
 }

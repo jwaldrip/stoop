@@ -447,6 +447,8 @@ impl Fixture {
     fn run(&self, root: &Path) -> Output {
         self.cli()
             .current_dir(root)
+            // About the pass crossing the relay, not about a log: a pass carries none yet.
+            .env("STOOP_NO_OUTPUTS", "1")
             .args([
                 "run",
                 "--root",

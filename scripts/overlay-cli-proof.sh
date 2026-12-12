@@ -81,7 +81,9 @@ run unread-change-still-skips "skip ci"
 # reasons, while tool directories stay outside the observed view.
 if cp -a "$W" "$T/moved"; then
   W="$T/moved"
-  run copied-checkout "skip ci"
+  # The outputs store, which holds a proof's log, is bound to the proof store it was made for, so a
+  # copy cannot replay it. This case is about the proof moving, so it runs without a log.
+  STOOP_NO_OUTPUTS=1 run copied-checkout "skip ci"
   if grep -qF "cat in > out" "$T/copied-checkout.out"; then
     echo "FAIL copied checkout ran the command"
     cat "$T/copied-checkout.out"
@@ -101,7 +103,7 @@ if cp -a "$W" "$T/moved"; then
   else
     echo "PASS a tool directory did not change the view"
   fi
-  run restored-path "skip ci"
+  STOOP_NO_OUTPUTS=1 run restored-path "skip ci"
 else
   echo "FAIL could not copy checkout"
   fail=1
@@ -224,7 +226,9 @@ PATH="$T/tool/bin:$PATH" run_command tool-skip "stoop: skip tool:" \
 printf '#!/bin/sh\nprintf "tool-version-two-is-longer\\n"\n' > "$T/tool/bin/stoop-proof-helper"
 PATH="$T/tool/bin:$PATH" run_command tool-replaced-in-place "stoop: skip tool:" \
   "$W" "$T/tool-store" tool /bin/sh -c "$tool"
-if grep -qF "tool-command-executed" "$T/tool-replaced-in-place.out"; then
+# A skip replays what the recorded run printed, so the old output is there. Only a run of the
+# command would print what the replaced tool says.
+if grep -qF "tool-version-two-is-longer" "$T/tool-replaced-in-place.out"; then
   echo "FAIL a tool replaced in place ran the command"
   cat "$T/tool-replaced-in-place.out"
   fail=1

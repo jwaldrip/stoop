@@ -332,6 +332,8 @@ fn git_overrides_are_not_inputs_and_skips_report_saved_time() {
             .env("STOOP_STORE", &store)
             .env("STOOP_LEARN_VOLATILE", "0")
             .env("STOOP_REPORT", "off")
+            // About how Git's environment counts, not about what a skip prints.
+            .env("STOOP_NO_OUTPUTS", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_COUNT", "1")
@@ -504,6 +506,7 @@ fn appended_git_slot_tracks_supplied_value(case: SlotCase) {
             .env("STOOP_STORE", &store)
             .env("STOOP_LEARN_VOLATILE", "0")
             .env("STOOP_REPORT", "off")
+            .env("STOOP_NO_OUTPUTS", "1")
             .current_dir(&root)
             .args([
                 "run",
