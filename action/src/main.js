@@ -1,6 +1,6 @@
 import * as core from '@actions/core';
 import {renameSync} from 'node:fs';
-import {access, mkdtemp, rm} from 'node:fs/promises';
+import {access, mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {cacheBackend, CacheUnavailable} from './lib/cache-backend.js';
@@ -11,6 +11,8 @@ import {cacheKeys, matchesCacheKey, validScope} from './lib/key.js';
 import {install, installShim, runBinary} from './lib/install.js';
 import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
+import {fetchShared, mayPublish, minSeconds, proofsDigest, relayName, resolveShare} from './lib/relay-artifacts.js';
+import {shareBackend} from './lib/relay-client.js';
 import {saveState} from './lib/state.js';
 import {startRelay, stopRelay} from './lib/relay-launch.js';
 import {cachePaths, canReadCache, canWriteCache, clearStore, fingerprint} from './lib/store.js';
@@ -196,6 +198,55 @@ async function outputsStore({options, env, cacheApi, base}) {
   return {store};
 }
 
+/** The event payload GitHub wrote for this run, or nothing when it cannot be read. */
+async function eventPayload(env) {
+  try {
+    return JSON.parse(await readFile(env.GITHUB_EVENT_PATH, 'utf8'));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Takes the proofs other refs shared into the store, and records what the post step needs to share
+ * this job's. Every failure is a line in the log and nothing more: the job runs as it would without.
+ * @returns {Promise<{on: boolean, merged?: number, name?: string, baseline?: string, publish?: boolean}>}
+ */
+async function shareProofs({options, env, installed, keys, store, base, role}) {
+  const payload = options.payload ?? await eventPayload(env);
+  const share = resolveShare({input: options.inputRelay, env, payload});
+  // Logs and output bundles, which a proof needs to skip, are Unix-only.
+  if (!share.on || env.RUNNER_OS === 'Windows') return {on: false};
+  const name = relayName(installed.version ?? 'unreleased', env, keys.scope);
+  const api = options.shareApi ?? shareBackend();
+  const stoop = async (args) => (await runBinary(installed.file, args, {env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true})).stdout;
+  const verify = async (directory) => {
+    const attested = await access(path.join(directory, 'attest-v1.json')).then(() => true, () => false);
+    if (role === 'record' && env.ACTIONS_ID_TOKEN_REQUEST_URL === undefined && !attested) return true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), COMMAND_TIMEOUT_MS);
+    try {
+      return await verified(installed.file, env, directory, keys.scope, controller.signal);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const fetched = await fetchShared({api, env, token: options.inputToken || env.GITHUB_TOKEN, name, store, base,
+    scope: keys.scope, file: installed.file, restoredKey: options.restoredKey, prefix: keys.prefix,
+    run: stoop, verify, limits: options.relayLimits});
+  let baseline;
+  try {
+    const into = path.join(base, 'relay-baseline');
+    await rm(into, {recursive: true, force: true});
+    await stoop(['store', 'pack', '--store', store, '--into', into, '--min-seconds', String(minSeconds(env))]);
+    baseline = await proofsDigest(into);
+    await rm(into, {recursive: true, force: true});
+  } catch {
+    baseline = undefined;
+  }
+  return {on: true, merged: fetched.merged, name, baseline, publish: mayPublish(env, payload)};
+}
+
 /** Exports the store, the switches, and the store state for the later steps of this job. */
 function exportEnvironment(coreApi, env, state) {
   const set = (name, value) => {
@@ -264,11 +315,19 @@ export async function setup(options) {
         file: installed.file, limits: {...RESTORE_LIMITS, ...options.limits}, unpackArchive: options.unpackArchive,
         beforePublish: options.beforePublish}));
     }
+    let cacheFingerprint;
     if (!installed.shim && resolved.mode !== 'off' && validScope(keys.scope)) {
+      cacheFingerprint = await fingerprint(store);
+      // A cache entry the job refused gave it nothing, so it does not make the artifacts older news.
+      const used = state.storeState === 'restored' || state.storeState === 'verified';
+      const shared = await shareProofs({options: {...options, restoredKey: used ? state.restoredKey : undefined}, env, installed, keys, store, base, role: role.role});
+      state.share = shared;
+      // Proofs merged from other refs are news to this ref's cache: they are saved with the rest.
+      if (!shared.merged) cacheFingerprint = undefined;
       state.relay = await outputsRelay({options, env, coreApi, cacheApi, actionDir, base});
       state.outputs = await outputsStore({options, env, cacheApi, base});
     }
-    state.fingerprint = await fingerprint(store);
+    state.fingerprint = cacheFingerprint ?? await fingerprint(store);
   } catch (error) {
     await stopRelay(state?.relay);
     await clearStore(store);
@@ -296,5 +355,6 @@ if (typeof require !== 'undefined' && require.main === module) {
   runMain({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'), outputsRelay: true, outputsPublish: true,
     inputMode: core.getInput('mode'), inputScope: core.getInput('scope'),
     inputLookupTimeout: core.getInput('lookup-timeout'), inputDtrace: core.getInput('dtrace'),
-    binary: core.getInput('binary')});
+    binary: core.getInput('binary'),
+    inputRelay: core.getInput('relay'), inputToken: core.getInput('github-token')});
 }

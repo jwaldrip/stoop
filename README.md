@@ -117,9 +117,15 @@ jobs:
 
 For supply-chain hardening, you may pin the commit SHA behind the release tag instead.
 
-The action installs stoop and manages the job's cache. A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips a command whose proof still matches, records what it runs, and saves the store. A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording. Grant the job `id-token: write` so the action can attest the store it saves. The action hashes the scoped store before attesting it, verifies any attestation it finds before using a restored store, and never lets a check job use a store without one. GitHub scopes each cache to the ref that saved it, so a pull request reads the default branch's cache and its own, not another pull request's. Proofs are not shared between pull requests or into the merge queue: that needs a store shared across refs, which the Actions cache does not offer.
+The action installs stoop and manages the job's cache. A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips a command whose proof still matches, records what it runs, and saves the store. A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording. Grant the job `id-token: write` so the action can attest the store it saves. The action hashes the scoped store before attesting it, verifies any attestation it finds before using a restored store, and never lets a check job use a store without one. GitHub scopes each cache to the ref that saved it, so a pull request reads the default branch's cache and its own, not another pull request's. The cache alone does not carry proofs between pull requests or into the merge queue; [Proofs across refs](#proofs-across-refs) covers how the long-running ones cross.
 
 See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
+
+### Proofs across refs
+
+GitHub scopes a cache to the ref that saved it, so a merge queue run cannot read the pull request run that just did the same work. In a private repository the action also shares each job's long-running proofs through a workflow artifact of the same repository, and the next job on any ref takes them before its first command. A job needs `permissions: actions: read` to list those artifacts; without it the lookup says so in one line and the job runs as before. Only artifacts of this repository count, never a fork's.
+
+An artifact holds the proofs of commands that ran at least 60 seconds, plus the logs and output bundles those proofs name, up to 8 MiB, and is kept for one day. Proofs are command lines, repository paths and logs, readable by everyone who can read the repository's artifacts, so a public repository shares nothing unless the action is given `relay: on`. `relay: off` turns it off everywhere. Pushes to the default branch and scheduled runs do not upload, because the default branch's cache already serves every ref.
 
 ## Restore what a run created
 

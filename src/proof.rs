@@ -464,6 +464,51 @@ pub struct Store {
     dir: PathBuf,
 }
 
+/// What a relay payload kept of a store and what it left out.
+#[cfg(unix)]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelaySelection {
+    pub keys: usize,
+    pub proofs: usize,
+    /// Proofs that ran for less than the minimum.
+    pub short: usize,
+    /// Proofs the capture guard refused.
+    pub secret: usize,
+    /// The cache entries the kept proofs name: the digest of each set of outputs and of each log.
+    /// A job that restores one of these proofs needs the entry, so they travel with the proofs.
+    pub contents: std::collections::BTreeSet<String>,
+}
+
+/// What merging a relay payload added to a store.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RelayMerge {
+    pub keys: usize,
+    /// Proofs the store did not have.
+    pub proofs: usize,
+    /// Files and keys refused or past a bound.
+    pub refused: usize,
+}
+
+/// Whether the guard refuses anything a proof says: its text, or a path it read or wrote.
+#[cfg(unix)]
+fn relay_secret(
+    guard: &std::sync::Arc<crate::capture_guard::Guard>,
+    proof: &Proof,
+) -> io::Result<bool> {
+    let text = serde_json::to_vec(proof).map_err(io::Error::other)?;
+    if guard
+        .scanner("proof")
+        .is_some_and(|mut scanner| scanner.feed(&text).is_some())
+    {
+        return Ok(true);
+    }
+    Ok(proof
+        .inputs
+        .iter()
+        .chain(&proof.outputs)
+        .any(|item| guard.path_refusal(&item.path, false).is_some()))
+}
+
 pub fn sanitize(key: &str) -> String {
     key.chars()
         .map(|c| {
@@ -846,6 +891,100 @@ impl Store {
         Ok(added)
     }
 
+    /// Copies into `into` the proofs a job on another ref could use to skip: each ran for at least
+    /// `min_ms`, and nothing in it is a value or a path the capture guard refuses. A relay payload
+    /// is readable by everyone who can read the repository's artifacts, so a proof that carries a
+    /// credential-shaped argument or names a secret file stays behind.
+    #[cfg(unix)]
+    pub(crate) fn select_for_relay(
+        &self,
+        into: &Store,
+        min_ms: u64,
+        guard: &std::sync::Arc<crate::capture_guard::Guard>,
+    ) -> io::Result<RelaySelection> {
+        let mut selection = RelaySelection::default();
+        for summary in self.list() {
+            let mut kept = Vec::new();
+            for proof in self.load(&summary.key) {
+                if !proof.duration_ms.is_some_and(|ms| ms >= min_ms) {
+                    selection.short += 1;
+                    continue;
+                }
+                if relay_secret(guard, &proof)? {
+                    selection.secret += 1;
+                    continue;
+                }
+                if let Some(content) = proof.restore.as_ref().and_then(|r| r.content.as_deref()) {
+                    selection
+                        .contents
+                        .insert(content.strip_prefix("o-").unwrap_or(content).to_owned());
+                }
+                if let Some(content) = proof.log.as_ref().and_then(|log| log.content()) {
+                    selection.contents.insert(content);
+                }
+                kept.push(proof);
+            }
+            if kept.is_empty() {
+                continue;
+            }
+            selection.keys += 1;
+            selection.proofs += kept.len();
+            into.write_proofs(&summary.key, kept)?;
+        }
+        Ok(selection)
+    }
+
+    /// Merges the proofs of a relay payload (`from/proofs/*.json`) into this store, newest first
+    /// per key. Anything that is not a regular proof file for its own name is refused, and the
+    /// payload is bounded, so a hostile artifact can add proofs but nothing else.
+    pub(crate) fn merge_relay(&self, from: &Path) -> io::Result<RelayMerge> {
+        const MAX_FILES: usize = 4096;
+        const MAX_BYTES: u64 = 64 * 1024 * 1024;
+        let mut merge = RelayMerge::default();
+        let mut total = 0u64;
+        let entries = match fs::read_dir(from.join("proofs")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(merge),
+            Err(error) => return Err(error),
+        };
+        for (index, entry) in entries.enumerate() {
+            let entry = entry?;
+            if index >= MAX_FILES {
+                merge.refused += 1;
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str().filter(|name| name.ends_with(".json")) else {
+                continue;
+            };
+            let bytes = match read_checked(&entry.path()) {
+                Ok(Some(bytes)) => bytes,
+                _ => {
+                    merge.refused += 1;
+                    continue;
+                }
+            };
+            total += bytes.len() as u64;
+            let key = Self::key_of(&bytes);
+            let Some(key) = key.filter(|key| format!("{}.json", sanitize(key)) == name) else {
+                merge.refused += 1;
+                continue;
+            };
+            if total > MAX_BYTES {
+                merge.refused += 1;
+                continue;
+            }
+            match self.import(&key, &bytes) {
+                Ok(added) => {
+                    merge.keys += 1;
+                    merge.proofs += added;
+                }
+                Err(_) => merge.refused += 1,
+            }
+        }
+        Ok(merge)
+    }
+
     pub fn key_of(bytes: &[u8]) -> Option<String> {
         serde_json::from_slice::<ProofFile>(bytes)
             .ok()
@@ -1053,6 +1192,151 @@ mod tests {
             restore: None,
             log: None,
         }
+    }
+
+    /// A proof is named by when it was made and what its first input held.
+    fn identities(proofs: &[Proof]) -> Vec<(u64, String)> {
+        proofs
+            .iter()
+            .map(|proof| (proof.created, proof.inputs[0].id.clone()))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn relay_guard() -> std::sync::Arc<crate::capture_guard::Guard> {
+        std::sync::Arc::new(crate::capture_guard::Guard::new(Vec::new(), None, None).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relay_payload_keeps_only_long_proofs_without_secrets() {
+        let local = store("relay-select-from");
+        let payload = store("relay-select-into");
+        let named = |digit: &str| crate::log::LogRef {
+            v: 1,
+            created: 1,
+            object: Some(digit.repeat(64)),
+            size: 10,
+            bytes: 10,
+            elided: 0,
+        };
+        let mut long = proof("long");
+        long.duration_ms = Some(90_000);
+        long.log = Some(named("a"));
+        long.restore = Some(crate::outputs::Restore {
+            v: 1,
+            roots: vec!["out".into()],
+            manifest: format!("m-{}", "b".repeat(64)),
+            entries: 1,
+            bytes: 1,
+            mac: None,
+            content: Some(format!("o-{}", "c".repeat(64))),
+            derived: false,
+        });
+        let mut short = proof("short");
+        short.duration_ms = Some(2_000);
+        short.log = Some(named("d"));
+        let mut unknown = proof("unknown");
+        unknown.duration_ms = None;
+        let mut leaking = proof("leaking");
+        leaking.duration_ms = Some(90_000);
+        leaking.argv = vec![
+            "deploy".into(),
+            "--token".into(),
+            format!("ghp_{}", "A".repeat(40)),
+        ];
+        let mut secret_path = proof("path");
+        secret_path.duration_ms = Some(90_000);
+        secret_path.inputs[0].path = ".env".into();
+        local.save("keeps", long.clone()).unwrap();
+        local.save("mixed", short).unwrap();
+        local.save("mixed", unknown).unwrap();
+        local.save("leaks", leaking).unwrap();
+        local.save("secret-path", secret_path).unwrap();
+
+        let selection = local
+            .select_for_relay(&payload, 60_000, &relay_guard())
+            .unwrap();
+        assert_eq!(
+            selection,
+            RelaySelection {
+                keys: 1,
+                proofs: 1,
+                short: 2,
+                secret: 2,
+                // The set of outputs and the log the kept proof names, and nothing a left-out
+                // proof names.
+                contents: ["c".repeat(64), crate::log::object_content(&"a".repeat(64))]
+                    .into_iter()
+                    .collect(),
+            }
+        );
+        assert_eq!(identities(&payload.load("keeps")), identities(&[long]));
+        for key in ["mixed", "leaks", "secret-path"] {
+            assert!(payload.load(key).is_empty(), "{key} must not be relayed");
+        }
+        // Only proofs are packed: nothing else of the stock store comes along.
+        let packed: Vec<_> = fs::read_dir(payload.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            packed
+                .iter()
+                .all(|name| name == "proofs" || name == ".gitignore"),
+            "{packed:?}"
+        );
+        let _ = fs::remove_dir_all(local.path());
+        let _ = fs::remove_dir_all(payload.path());
+    }
+
+    #[test]
+    fn merging_a_relay_payload_adds_proofs_per_key_and_refuses_misnamed_files() {
+        let sender = store("relay-merge-from");
+        let receiver = store("relay-merge-into");
+        let mut theirs = proof("theirs");
+        theirs.created = 50;
+        let mut ours = proof("ours");
+        ours.created = 10;
+        sender.save("same", theirs.clone()).unwrap();
+        sender.save("only-theirs", proof("other")).unwrap();
+        receiver.save("same", ours.clone()).unwrap();
+        // A file whose key does not match its name is a way to plant a proof under another key.
+        fs::copy(
+            sender.path().join("proofs/only-theirs.json"),
+            sender.path().join("proofs/another-name.json"),
+        )
+        .unwrap();
+        fs::write(sender.path().join("proofs/not-json.json"), b"{").unwrap();
+
+        let merged = receiver.merge_relay(sender.path()).unwrap();
+        assert_eq!(
+            merged,
+            RelayMerge {
+                keys: 2,
+                proofs: 2,
+                refused: 2
+            }
+        );
+        assert_eq!(
+            identities(&receiver.load("same")),
+            identities(&[theirs.clone(), ours.clone()])
+        );
+        assert_eq!(receiver.load("only-theirs").len(), 1);
+        assert!(receiver.load("another-name").is_empty());
+
+        // The same payload again adds nothing.
+        let again = receiver.merge_relay(sender.path()).unwrap();
+        assert_eq!(again.proofs, 0);
+        // A payload with no proofs directory is an empty merge, not an error.
+        assert_eq!(
+            receiver
+                .merge_relay(&sender.path().join("missing"))
+                .unwrap(),
+            RelayMerge::default()
+        );
+        let _ = fs::remove_dir_all(sender.path());
+        let _ = fs::remove_dir_all(receiver.path());
     }
 
     #[test]

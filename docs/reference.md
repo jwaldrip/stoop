@@ -62,6 +62,15 @@ stoop records through the overlay and, on Linux x86-64 and arm64, falls back to 
 
 A proof names the observer that made it, and is read only by that observer: a tracer proof is `provenance changed` to the overlay and the reverse. `--observer overlay` turns the fallback off, `--observer ptrace` forces it, and `stoop doctor` reports whether each is available. The tracer observes system calls, not the overlay's view of the checkout, so it follows the same input rules but has its own blind spots, including network connections, which stop it recording unless `--allow-network` is set.
 
+## Sharing proofs across refs
+
+The GitHub Action shares proofs between refs through workflow artifacts (see the [CI recipes](https://stoop.build/docs/ci.html#relay)). Two commands do the work and can be used by other integrations:
+
+- `stoop store pack --store DIR --into NEW_DIR [--min-seconds N] [--outputs-store DIR] [--max-bytes N]` copies into a new directory the proofs that ran at least N seconds (default 60), leaving out any proof whose text or paths the capture guard refuses. It also copies, from the outputs store the proofs were recorded with, the log and output bundles those proofs name, smallest first, while proofs and bundles together stay within N bytes. `proofs/` and `bundles/` are all it writes; it prints how many proofs and bundles it kept and how many it left out. A bundle that is missing or does not fit is left out and the proofs are still packed. Unix only.
+- `stoop store merge --store DIR --from PACKED_DIR` merges the proofs under `PACKED_DIR/proofs` into the store, newest first per key. It refuses a file that is not a proof for its own name and bounds the payload, so a hostile directory can add proofs and nothing else.
+
+Bundles are read through the proof store they were recorded with: the outputs store belongs to one proof store, and a packed copy is another. Every digest is verified when a bundle is written and again when the Action's outputs relay hands it to the CLI.
+
 ## Building and running on Windows
 
 Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when a mount refuses cleanly before the command starts, the command runs once without a proof and returns its own exit status. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof. Run `stoop doctor` to check the host.

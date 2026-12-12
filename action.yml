@@ -20,6 +20,18 @@ inputs:
     description: Path to a locally built stoop binary
     required: false
     default: ''
+  relay:
+    description: Share proofs between refs through workflow artifacts. on, off, or empty for on in private repositories and off in public ones
+    required: false
+    default: ''
+  github-token:
+    description: Token that lists other refs' artifacts. Needs actions read on private repositories
+    required: false
+    default: ${{ github.token }}
+  relay-retention-days:
+    description: Days a shared proof set is kept, from 1 to 90
+    required: false
+    default: '1'
 runs:
   using: node24
   main: action/dist/main.cjs

@@ -1,5 +1,7 @@
 const OIDC_REQUEST = ['ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN'];
 const RUNTIME = ['ACTIONS_RUNTIME_TOKEN'];
+/** The token the action lists other refs' artifacts with: the action process holds it, no child does. */
+const LISTING = ['INPUT_GITHUB-TOKEN'];
 
 /**
  * The environment for a process the action starts.
@@ -15,7 +17,7 @@ const RUNTIME = ['ACTIONS_RUNTIME_TOKEN'];
  * @returns {NodeJS.ProcessEnv}
  */
 export function childEnv(env, {oidc = false, platform = process.platform} = {}) {
-  const withheld = new Set(oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]);
+  const withheld = new Set([...LISTING, ...(oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME])]);
   const name = platform === 'win32' ? (key) => key.toUpperCase() : (key) => key;
   return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
 }

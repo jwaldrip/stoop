@@ -2,6 +2,7 @@ import {mkdir, rm} from 'node:fs/promises';
 import path from 'node:path';
 import {cacheBackend} from './lib/cache-backend.js';
 import {fetchBundle, serveRelay} from './lib/outputs-relay.js';
+import {seedDirectory} from './lib/relay-artifacts.js';
 
 /**
  * The outputs relay process. It holds the job's cache credentials and answers `fetch` requests from
@@ -34,7 +35,7 @@ async function main() {
   const cacheApi = cacheBackend();
   const server = await serveRelay({
     socket,
-    handle: (request, signal) => fetchBundle({request, cacheApi, base, work, incoming, workspace, signal}),
+    handle: (request, signal) => fetchBundle({request, cacheApi, base, work, incoming, workspace, seed: seedDirectory(base), signal}),
   });
   const stop = async () => {
     server.close();

@@ -8,6 +8,8 @@ import {describe, echo, safe, warn} from './lib/log.js';
 import {childEnv} from './lib/child-env.js';
 import {runBinary} from './lib/install.js';
 import {publishBundles} from './lib/outputs-publish.js';
+import {buildPayload, minSeconds, retentionDays} from './lib/relay-artifacts.js';
+import {shareBackend} from './lib/relay-client.js';
 import {stopRelay} from './lib/relay-launch.js';
 import {loadState} from './lib/state.js';
 import {cachePaths, clearStore, exceedsStoreSize, fingerprint, validateCacheMetrics} from './lib/store.js';
@@ -133,6 +135,49 @@ async function publishOutputs(state, env, cacheApi) {
   });
 }
 
+/**
+ * Hands the proofs of this job that ran long enough, and the logs and bundles they name, to jobs on
+ * other refs as one workflow artifact. Nothing is uploaded when the proofs are the ones the job
+ * started with, when nothing ran long enough, or when the payload is over its size.
+ */
+async function shareStore(state, env, options) {
+  const share = state.share;
+  if (!share?.on || !share.name) return;
+  if (!share.publish) {
+    console.log('stoop: relay: not sharing proofs from a run of this kind');
+    return;
+  }
+  const api = options.shareApi ?? shareBackend();
+  const into = path.join(state.base, 'relay-out');
+  try {
+    const payload = await buildPayload({
+      run: (args, {oidc = false, quiet = false} = {}) => run(state.file, args, env, {oidc, quiet}),
+      store: state.store, outputsStore: state.outputs?.store, into, scope: state.scope,
+      minSeconds: minSeconds(env), canAttest: Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL),
+      baseline: share.baseline, limits: options.relayLimits,
+    });
+    if (!payload) {
+      console.log(`stoop: relay: no proof ran for ${minSeconds(env)} s; nothing to share`);
+    } else if (payload.unchanged) {
+      console.log('stoop: relay: nothing new to share');
+    } else if (payload.over) {
+      console.log('stoop: relay: the proofs are over the size limit; not shared');
+    } else {
+      const uploaded = await api.upload({name: share.name, files: payload.files, root: into,
+        retentionDays: retentionDays(options.inputRetention, env.STOOP_RELAY_RETENTION_DAYS)});
+      const bundled = payload.bundles ? ` and ${payload.bundles} bundles` : '';
+      console.log(`stoop: relay: shared ${payload.proofs} proofs${bundled} (${Math.max(1, Math.ceil(payload.bytes / 1024))} KiB) as ${safe(share.name)}${uploaded?.id ? ` (artifact ${uploaded.id})` : ''}`);
+    }
+  } catch (error) {
+    const text = describe(error);
+    console.log(/already exists|conflict/i.test(text)
+      ? 'stoop: relay: another job of this run already shared this scope'
+      : `stoop: relay: not shared: ${safe(text)}`);
+  } finally {
+    await rm(into, {recursive: true, force: true}).catch(() => {});
+  }
+}
+
 /** A failed record-role shim run replaces this job's cached store with an empty one. */
 async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
   console.log(`stoop: not installed (${safe(state.reason)})`);
@@ -183,6 +228,7 @@ export async function finish(options) {
     await attempt(coreApi, 'save', async () => { stored = await saveStore(state, env, coreApi, cacheApi, saveTimeoutMs); });
     // The proofs come first: a bundle no saved proof names would only take room in the cache.
     if (stored && state.outputs) await attempt(coreApi, 'publish outputs', () => publishOutputs(state, env, cacheApi));
+    await attempt(coreApi, 'relay', () => shareStore(state, env, options));
   } catch (error) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);
   } finally {
@@ -197,5 +243,5 @@ export function runPost(options) {
 }
 
 if (typeof require !== 'undefined' && require.main === module) {
-  runPost({env: process.env, coreApi: core, cacheApi: cacheBackend()});
+  runPost({env: process.env, coreApi: core, cacheApi: cacheBackend(), inputRetention: core.getInput('relay-retention-days')});
 }
