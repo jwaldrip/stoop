@@ -3100,6 +3100,7 @@ mod tests {
             bytes: 0,
             mac: None,
             content: None,
+            derived: false,
         });
         assert!(p.unplannable.is_empty());
         f.install(vec![p]);

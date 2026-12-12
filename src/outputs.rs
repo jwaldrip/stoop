@@ -21,6 +21,10 @@ pub struct Restore {
     /// digest above still decides whether they are this proof's outputs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// The roots were chosen by stoop from what the run created, not named by `--restore`. Only
+    /// a run that names no roots restores from such a proof.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
 }
 
 #[cfg(unix)]
@@ -178,6 +182,141 @@ pub fn declarations(
         }
     }
     Ok(roots)
+}
+
+/// The most separate outputs stoop picks on its own. A command that scatters files over existing
+/// directories is better served by naming what to keep with `--restore`.
+pub const MAX_DERIVED_ROOTS: usize = 256;
+
+/// The most bytes in the outputs stoop picks on its own. The GitHub Action saves one bundle of at
+/// most 512 MiB to the Actions cache and never saves a larger one, so capturing more costs hashing
+/// and copying that nothing can use later: measured, a 974 MiB `target` added 9 s (19%) to a 47 s
+/// step. A run that created more is recorded without outputs. Naming roots with `--restore` is
+/// not limited here.
+pub const MAX_DERIVED_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The roots stoop captures when the command names none: what the run created.
+///
+/// A directory the run created is one root, however much is under it. A file the run created in
+/// a directory that was already there is a root of its own. A path the run only changed is not a
+/// root: a fresh checkout holds the old version there, and a restore never replaces what is in
+/// place, so such a path stays a proof output that must already match.
+///
+/// What cannot be a root is left out and the rest are kept: a link, anything that is gone by now,
+/// anything in `.git` or `.stoop`, `.stoopignore`, `.stoop.toml`, a path the ignore set names (it
+/// lists throwaway output), a path that holds a store or is in one, and a name stoop would spell
+/// differently. The roots come back sorted, none inside another.
+pub fn derive(
+    root: &Path,
+    trace: &Trace,
+    stores: &[&Path],
+    ignore: &crate::ignore::Ignore,
+) -> Result<Vec<Prepared>, String> {
+    derive_within(root, trace, stores, ignore, MAX_DERIVED_BYTES)
+}
+
+/// Whether the roots hold more than `limit` bytes. It reads sizes only, never content, and stops
+/// as soon as the total is past the limit, so a huge tree costs the part of it that was walked.
+/// Links are not followed. What it cannot read is not counted: capture will refuse it itself.
+fn over_budget(root: &Path, names: &[String], limit: u64) -> bool {
+    let mut total: u64 = 0;
+    let mut pending: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+    while let Some(path) = pending.pop() {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+            if total > limit {
+                return true;
+            }
+        } else if metadata.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                pending.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        }
+    }
+    false
+}
+
+fn derive_within(
+    root: &Path,
+    trace: &Trace,
+    stores: &[&Path],
+    ignore: &crate::ignore::Ignore,
+    limit: u64,
+) -> Result<Vec<Prepared>, String> {
+    let name_of = |path: &Path| -> Option<String> {
+        let text = path.strip_prefix(root).ok()?.to_str()?;
+        (!text.is_empty()).then(|| text.replace(std::path::MAIN_SEPARATOR, "/"))
+    };
+    let mut created = std::collections::BTreeSet::new();
+    for key in trace.keys.values() {
+        if trace.priors.get(key).is_some_and(|prior| prior == "a") {
+            created.insert(key.clone());
+        }
+    }
+    for dir in &trace.created_dirs {
+        created.extend(name_of(dir));
+    }
+    let mut roots = Vec::new();
+    'names: for name in &created {
+        // Something the run created above it already holds it.
+        let mut ancestor = Path::new(name).parent();
+        while let Some(parent) = ancestor.filter(|path| !path.as_os_str().is_empty()) {
+            if parent
+                .to_str()
+                .is_some_and(|parent| created.contains(parent))
+            {
+                continue 'names;
+            }
+            ancestor = parent.parent();
+        }
+        let path = Path::new(name);
+        let left_out = name.len() > 4_096
+            || path.components().count() > 255
+            || path.components().any(|part| {
+                matches!(part, Component::Normal(part)
+                    if part.eq_ignore_ascii_case(".git") || part.eq_ignore_ascii_case(".stoop"))
+            })
+            || name == ".stoopignore"
+            || name == ".stoop.toml"
+            || ignore.is_ignored(name);
+        if left_out {
+            continue;
+        }
+        let absolute = root.join(name);
+        if stores
+            .iter()
+            .any(|store| absolute.starts_with(store) || store.starts_with(&absolute))
+            || to_key(root, &absolute) != *name
+        {
+            continue;
+        }
+        match std::fs::symlink_metadata(&absolute) {
+            Ok(metadata) if metadata.is_dir() || metadata.is_file() => roots.push(name.clone()),
+            _ => {}
+        }
+    }
+    if roots.len() > MAX_DERIVED_ROOTS {
+        return Err(format!(
+            "the run created {} separate outputs and stoop picks at most {MAX_DERIVED_ROOTS}; name what to keep with --restore",
+            roots.len()
+        ));
+    }
+    if over_budget(root, &roots, limit) {
+        return Err(format!(
+            "the run created more than {} MiB of outputs, the most stoop captures on its own; name what to keep with --restore",
+            limit / (1024 * 1024)
+        ));
+    }
+    Ok(roots
+        .into_iter()
+        .map(|root| Prepared {
+            root,
+            first_missing_ancestor: None,
+        })
+        .collect())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1773,12 +1912,19 @@ mod unix {
                     }
                 }
             }
+            let written = trace.keys.values().any(|key| key == &item.root)
+                || trace.written.contains(&physical);
+            // A directory the run built beside its name and renamed into place, as cargo does for
+            // target, was never made at that name. Its name was found absent and is written now.
             let made_dir = trace
                 .created_dirs
                 .iter()
-                .any(|dir| physical.starts_with(dir));
-            let written = trace.keys.values().any(|key| key == &item.root)
-                || trace.written.contains(&physical);
+                .any(|dir| physical.starts_with(dir))
+                || (written
+                    && trace
+                        .priors
+                        .get(&item.root)
+                        .is_some_and(|prior| prior == "a"));
             if !made_dir && !written {
                 return Err(format!("the run did not create {}", item.root));
             }
@@ -2073,6 +2219,7 @@ mod unix {
                 bytes,
                 mac: None,
                 content: Some(content),
+                derived: false,
             },
             _lock: store.lock,
         })
@@ -4548,6 +4695,43 @@ mod unix {
         }
 
         #[test]
+        fn a_directory_renamed_into_an_absent_name_is_captured_as_made() {
+            let fixture = Fixture::new();
+            let prepared = prepare(&fixture.0, &["out".into()]).unwrap();
+            // The run built the directory beside its name and renamed it into place, as cargo does
+            // for target: no directory was made at out, but its name was found absent and written.
+            fs::create_dir_all(fixture.0.join("outTMP")).unwrap();
+            fs::rename(fixture.0.join("outTMP"), fixture.0.join("out")).unwrap();
+            fs::write(fixture.0.join("out/file"), b"data").unwrap();
+            let mut trace = Trace::default();
+            trace.created_dirs.push(fixture.0.join("outTMP"));
+            trace.written.insert(fixture.0.join("out"));
+            trace.keys.insert(fixture.0.join("out"), "out".into());
+            trace.priors.insert("out".into(), "a".into());
+            let store = fixture.0.join(".stoop");
+            let outputs = store.join("outputs");
+            let capture = |trace: &Trace| {
+                capture_impl(Capture {
+                    root: &fixture.0,
+                    proof_store: &store,
+                    outputs: &outputs,
+                    explicit: false,
+                    implicit_proof: true,
+                    key: "k",
+                    proof: &Fixture::proof(),
+                    prepared: &prepared,
+                    trace,
+                })
+            };
+            assert!(capture(&trace).is_ok());
+
+            // The control: when the name held something before the run, nothing says the run made it.
+            trace.priors.insert("out".into(), "d".into());
+            let refused = capture(&trace).err();
+            assert_eq!(refused.as_deref(), Some("the run did not create out"));
+        }
+
+        #[test]
         fn restore_deadline_bounds_a_held_store_lock() {
             use std::time::{Duration, Instant};
 
@@ -6977,6 +7161,7 @@ mod unix {
                     bytes: 0,
                     mac: None,
                     content: None,
+                    derived: false,
                 };
                 let manifest = LoadedManifest {
                     format: "stoop.outputs/1".into(),
@@ -7453,6 +7638,7 @@ mod unix {
                 bytes: 0,
                 mac: None,
                 content: None,
+                derived: false,
             };
             (manifest, restore, proof)
         }
@@ -8400,4 +8586,208 @@ mod unix {
 #[cfg(unix)]
 pub fn capture(spec: Capture<'_>) -> Result<Captured, String> {
     unix::capture_impl(spec)
+}
+
+#[cfg(all(test, unix))]
+mod derive_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    struct Tree(PathBuf);
+    impl Tree {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "stoop-derive-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(fs::canonicalize(path).unwrap())
+        }
+        fn make(&self, name: &str, body: Option<&str>) {
+            let path = self.0.join(name);
+            match body {
+                Some(body) => {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, body).unwrap();
+                }
+                None => fs::create_dir_all(path).unwrap(),
+            }
+        }
+        /// What the run did to `name`: it made it (`created`) or changed what was there.
+        fn wrote(&self, trace: &mut Trace, name: &str, created: bool) {
+            let path = self.0.join(name);
+            trace.written.insert(path.clone());
+            trace.keys.insert(path, name.to_owned());
+            trace.priors.insert(
+                name.to_owned(),
+                if created { "a" } else { "f:before" }.to_owned(),
+            );
+        }
+        fn made_dir(&self, trace: &mut Trace, name: &str) {
+            self.wrote(trace, name, true);
+            trace.created_dirs.push(self.0.join(name));
+        }
+        fn roots(&self, trace: &Trace, stores: &[&Path]) -> Result<Vec<String>, String> {
+            let ignore = crate::ignore::Ignore::new(&["skipped".to_owned()], None, &[]);
+            derive(&self.0, trace, stores, &ignore)
+                .map(|prepared| prepared.into_iter().map(|item| item.root).collect())
+        }
+    }
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_made_directory_is_one_root_and_a_made_file_in_an_old_directory_is_its_own() {
+        let tree = Tree::new();
+        tree.make("old", None);
+        tree.make("old/changed.txt", Some("after"));
+        tree.make("old/new.txt", Some("new"));
+        tree.make("out/sub/a", Some("a"));
+        tree.make("out/b", Some("b"));
+        let mut trace = Trace::default();
+        tree.made_dir(&mut trace, "out");
+        tree.made_dir(&mut trace, "out/sub");
+        tree.wrote(&mut trace, "out/sub/a", true);
+        tree.wrote(&mut trace, "out/b", true);
+        tree.wrote(&mut trace, "old/new.txt", true);
+        tree.wrote(&mut trace, "old/changed.txt", false);
+        // Made, then removed again before the run ended.
+        tree.wrote(&mut trace, "gone", true);
+        assert_eq!(tree.roots(&trace, &[]).unwrap(), ["old/new.txt", "out"]);
+    }
+
+    #[test]
+    fn only_changing_what_was_there_chooses_nothing() {
+        let tree = Tree::new();
+        tree.make("config.json", Some("after"));
+        let mut trace = Trace::default();
+        tree.wrote(&mut trace, "config.json", false);
+        assert_eq!(tree.roots(&trace, &[]).unwrap(), Vec::<String>::new());
+        // Control: made rather than changed, the same file is the root.
+        tree.wrote(&mut trace, "config.json", true);
+        assert_eq!(tree.roots(&trace, &[]).unwrap(), ["config.json"]);
+    }
+
+    #[test]
+    fn what_cannot_be_a_root_is_left_out_and_the_rest_is_kept() {
+        let tree = Tree::new();
+        tree.make("kept/a", Some("a"));
+        tree.make(".git/objects/x", Some("x"));
+        tree.make(".stoop/proofs/p", Some("p"));
+        tree.make(".stoopignore", Some("x"));
+        tree.make(".stoop.toml", Some("x"));
+        tree.make("skipped/a", Some("a"));
+        tree.make("store/outputs/o", Some("o"));
+        tree.make("target", Some("real"));
+        std::os::unix::fs::symlink("target", tree.0.join("link")).unwrap();
+        let mut trace = Trace::default();
+        tree.made_dir(&mut trace, "kept");
+        tree.made_dir(&mut trace, ".git");
+        tree.made_dir(&mut trace, ".stoop");
+        tree.made_dir(&mut trace, "skipped");
+        tree.made_dir(&mut trace, "store");
+        for name in [".stoopignore", ".stoop.toml", "link", "target"] {
+            tree.wrote(&mut trace, name, true);
+        }
+        let store = tree.0.join("store/outputs");
+        assert_eq!(
+            tree.roots(&trace, &[store.as_path()]).unwrap(),
+            ["kept", "target"]
+        );
+        // Control: without the exclusions each one is a root, so each was left out for its reason.
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let all: Vec<String> = derive(&tree.0, &trace, &[], &ignore)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.root)
+            .collect();
+        assert_eq!(all, ["kept", "skipped", "store", "target"]);
+    }
+
+    #[test]
+    fn roots_are_sorted_and_none_is_inside_another() {
+        let tree = Tree::new();
+        tree.make("b/x", Some("x"));
+        tree.make("a/deep/er/x", Some("x"));
+        tree.make("a-b", Some("x"));
+        let mut trace = Trace::default();
+        for dir in ["b", "a", "a/deep", "a/deep/er"] {
+            tree.made_dir(&mut trace, dir);
+        }
+        tree.wrote(&mut trace, "a/deep/er/x", true);
+        tree.wrote(&mut trace, "a-b", true);
+        let roots = tree.roots(&trace, &[]).unwrap();
+        assert_eq!(roots, ["a", "a-b", "b"]);
+        // Whatever it chooses is a valid declaration, so capture takes it as it takes a flag.
+        let stores: [&Path; 0] = [];
+        assert_eq!(
+            declarations(&roots, None, &tree.0, &tree.0, &stores).unwrap(),
+            roots
+        );
+    }
+
+    #[test]
+    fn more_separate_outputs_than_the_limit_choose_nothing() {
+        let tree = Tree::new();
+        let mut trace = Trace::default();
+        for index in 0..=MAX_DERIVED_ROOTS {
+            let name = format!("f{index:03}");
+            tree.make(&name, Some("x"));
+            tree.wrote(&mut trace, &name, true);
+        }
+        let error = tree.roots(&trace, &[]).unwrap_err();
+        assert!(error.contains("257 separate outputs"), "{error}");
+        // Control: one fewer is within the limit.
+        let mut fewer = Trace::default();
+        for index in 0..MAX_DERIVED_ROOTS {
+            tree.wrote(&mut fewer, &format!("f{index:03}"), true);
+        }
+        assert_eq!(tree.roots(&fewer, &[]).unwrap().len(), MAX_DERIVED_ROOTS);
+    }
+
+    #[test]
+    fn outputs_over_the_byte_limit_choose_nothing_and_cost_no_reading() {
+        let tree = Tree::new();
+        // Ten bytes in two files, one of them in a directory the run made.
+        tree.make("out/a", Some("aaaaa"));
+        tree.make("loose", Some("bbbbb"));
+        let mut trace = Trace::default();
+        tree.made_dir(&mut trace, "out");
+        tree.wrote(&mut trace, "out/a", true);
+        tree.wrote(&mut trace, "loose", true);
+        let ignore = crate::ignore::Ignore::new(&[], None, &[]);
+        let within = |limit| derive_within(&tree.0, &trace, &[], &ignore, limit);
+        let error = within(9).unwrap_err();
+        assert!(
+            error.contains("outputs, the most stoop captures on its own"),
+            "{error}"
+        );
+        // Control: exactly at the limit is kept, so the limit is a count of bytes, not a hunch.
+        assert_eq!(within(10).unwrap().len(), 2);
+        // The walk reads sizes: a file the process could not open still counts.
+        use std::os::unix::fs::PermissionsExt;
+        let secret = tree.0.join("out/a");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(within(9).is_err());
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn the_default_limit_matches_the_action_bundle_limit() {
+        // The Action refuses to save a bundle over this many bytes (`bundleBytes` in
+        // action/src/lib/outputs-publish.js), so default capture stops where saving stops.
+        assert_eq!(MAX_DERIVED_BYTES, 512 * 1024 * 1024);
+        let source = include_str!("../action/src/lib/outputs-publish.js");
+        assert!(
+            source.contains("bundleBytes: 512 * MIB"),
+            "the action limit moved"
+        );
+    }
 }

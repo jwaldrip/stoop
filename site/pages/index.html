@@ -312,7 +312,7 @@ proof 1 (0s ago):
         <tr><th scope="row">Tracked files</th><td>Count by content when opened, and by attributes when a stat or an attribute-bearing listing returns them. Untracked content never counts. Names-only listings count tracked names, except at the root.</td></tr>
         <tr><th scope="row">A name absent from Git</th><td>An eligible missing or untracked name is held absent from Git. Adding it to Git triggers a run.</td></tr>
         <tr><th scope="row">The environment</th><td>Names count when the command or a qualifying input names them, an implicit rule applies, or <code>--env NAME</code> forces them. <code>--ignore-env NAME</code> exempts a name unless forced.</td></tr>
-        <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there unchanged, unless named with <code>--restore</code> and absent. Throwaway output goes in <code>.stoopignore</code>.</td></tr>
+        <tr><th scope="row">What the run wrote in the repository</th><td>Must still be there unchanged, unless stoop kept a copy (what the run created, or paths named with <code>--restore</code>) and it is absent. Throwaway output goes in <code>.stoopignore</code>.</td></tr>
         <tr><th scope="row">External state you can check</th><td><code>--probe CMD</code>: the command's output is hashed into the proof and must match again before a skip.</td></tr>
       </tbody>
     </table>
@@ -336,7 +336,7 @@ proof 1 (0s ago):
 <section class="against" id="compared">
   <div class="intro">
     <h2>Declared inputs, observed inputs.</h2>
-    <p>Build caches have to know what a task depends on. Most are told. stoop finds out. Other tools offer task graphs and, in Bazel's case, remote execution. stoop restores only outputs a command names with <code>--restore</code>. It is one binary around one command, and it sits happily inside any of them.</p>
+    <p>Build caches have to know what a task depends on. Most are told. stoop finds out. Other tools offer task graphs and, in Bazel's case, remote execution. stoop restores the outputs a command creates. It is one binary around one command, and it sits happily inside any of them.</p>
   </div>
   <table>
     <thead><tr><th scope="col">Tool</th><th scope="col">How it learns what a task depends on</th><th scope="col">What you keep current</th></tr></thead>

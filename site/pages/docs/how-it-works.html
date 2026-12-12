@@ -15,7 +15,7 @@
   <tbody>
     <tr><td>Inputs</td><td>Content hashes of tracked files, executable state, absent names, symlink targets and eligible directory listings. Names-only listings count tracked names, except at the repository root.</td></tr>
     <tr><td>Environment</td><td>A hash of each variable's value. See <a href="#env">the environment</a> below.</td></tr>
-    <tr><td>Outputs</td><td>What the run left inside the repository, with hashes. A skip needs them in place unless they were captured with <code>--restore</code>. Paths the run created and then removed again are listed as removed.</td></tr>
+    <tr><td>Outputs</td><td>What the run left inside the repository, with hashes. A skip needs them in place unless stoop kept a copy: what the run created, or paths named with <code>--restore</code>. Paths the run created and then removed again are listed as removed.</td></tr>
     <tr><td>Probes</td><td>For each <code>--probe</code> command, a hash of what it printed.</td></tr>
     <tr><td>Directory and repository</td><td>The working directory relative to the root and, for an external store, a repository identity.</td></tr>
     <tr><td>Platform</td><td>The operating system, architecture, overlay version and observed view.</td></tr>
@@ -41,7 +41,7 @@
 
 <h2 id="history">Branches, reverts and history</h2>
 <p>Proofs are content-addressed. They don't know which branch or commit made them, only what the command read. Each key keeps its 8 most recent proofs, so a branch that matches what main already proved can skip, and so can a revert, as long as the earlier proof's conditions still hold.</p>
-<p>A proof requires the outputs its run left in the repository to still be there and unchanged, unless the command named them with <code>--restore</code>. A named file or directory must have been absent when the proof was recorded. If it is absent on a later checkout, a skip puts back the captured bytes and executable bits. If it holds anything else, the command runs. If a later build rewrote <code>target/</code> and you did not name it, an earlier build proof no longer matches after you revert the source, so the build runs again.</p>
+<p>A proof requires the outputs its run left in the repository to still be there and unchanged, unless stoop kept a copy. It keeps what the run created, a directory it made or a file it made in a directory that was already there, and <code>--restore</code> names the paths instead. A kept path was absent when the proof was recorded. If it is absent on a later checkout, a skip puts back the captured bytes and executable bits. If it holds anything else, the command runs. A file the run only changed is not kept. If a later build rewrote <code>target/</code>, an earlier build proof no longer matches after you revert the source, so the build runs again.</p>
 
 <h2 id="env">The environment</h2>
 <p>A variable counts when the command or a qualifying input names it, an implicit rule applies, or <code>--env NAME</code> forces it. In ordinary runs, only tracked input files can name runner variables such as <code>GITHUB_*</code> and <code>RUNNER_*</code>. When <code>GITHUB_EVENT_PATH</code> is relevant, the event payload counts too.</p>

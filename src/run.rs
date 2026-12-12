@@ -88,6 +88,11 @@ pub struct Opts {
     /// Seconds to protect newly written outputs from pruning.
     pub grace: Option<u64>,
     pub(crate) resolved_outputs: Option<ResolvedOutputs>,
+    /// Capture nothing unless `--restore` names it (`--no-outputs`).
+    pub no_outputs: bool,
+    /// Stoop chooses what to capture from what the run creates: no output is declared and
+    /// `no_outputs` is off.
+    pub(crate) derive_outputs: bool,
     pub env: Vec<String>,
     pub ignore: Vec<String>,
     /// Patterns for paths that exist for one run only, such as a CI step's script file. They
@@ -1588,6 +1593,28 @@ mod env_diagnostics_tests {
     }
 
     #[test]
+    fn the_decision_line_names_a_dozen_outputs_and_counts_the_rest() {
+        let mut diffs: Vec<(String, &'static str)> = vec![("env `A`".into(), "changed (added)")];
+        diffs.extend((0..1296).map(|n| (format!("output target/f{n}"), "missing")));
+        diffs.push(("input src/main.rs".into(), "changed"));
+        let line = describe_differences(&diffs);
+        assert!(line.starts_with("env `A` changed (added); output target/f0 missing;"));
+        assert!(line.contains("output target/f11 missing; "));
+        assert!(!line.contains("output target/f12 missing"));
+        // Differences that are not outputs are never cut, and the rest are counted.
+        assert!(
+            line.ends_with("; input src/main.rs changed; 1284 more outputs differ"),
+            "{line}"
+        );
+        // The control: a few outputs are all named and nothing is counted.
+        let few = describe_differences(&[
+            ("output a".into(), "missing"),
+            ("output b".into(), "changed"),
+        ]);
+        assert_eq!(few, "output a missing; output b changed");
+    }
+
+    #[test]
     fn every_reason_matches_ci_environment_classifier() {
         let pattern = regex::Regex::new("env.*changed").unwrap();
         for (saved, current, expected) in [
@@ -2744,12 +2771,16 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         }
     }
     let env_restore = std::env::var_os("STOOP_RESTORE");
-    if !o.restore.is_empty() || env_restore.is_some() {
+    let declared = !o.restore.is_empty() || env_restore.is_some();
+    // Nothing declared: stoop picks the outputs from what the run creates, unless told not to. That
+    // is a default, so a store it cannot resolve costs the outputs, never the run.
+    o.derive_outputs = cfg!(unix) && !declared && !o.no_outputs;
+    if declared || o.derive_outputs {
         let lexical_store = lexical_store_for(&o, &cwd, &root);
         let explicit_proof = o.store.is_some() || env_str("STOOP_STORE").is_some();
         match crate::outputs::resolve_route(&lexical_store) {
             Ok(path) => store_path = path,
-            Err(error) if explicit_proof => {
+            Err(error) if explicit_proof && declared => {
                 eprintln!(
                     "stoop: {}",
                     safe(&format!(
@@ -2765,6 +2796,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                     how: How::Untraced,
                 };
             }
+            Err(_) if o.derive_outputs => o.derive_outputs = false,
             Err(_) => {}
         }
         let selected = o
@@ -2778,7 +2810,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         } else {
             Some(match crate::outputs::resolve_route(&outputs_store) {
                 Ok(path) => path,
-                Err(error) if explicit_outputs => {
+                Err(error) if explicit_outputs && declared => {
                     eprintln!(
                         "stoop: {}",
                         safe(&format!(
@@ -2794,7 +2826,12 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                         how: How::Untraced,
                     };
                 }
-                Err(_) => canonical_path(&outputs_store),
+                Err(_) => {
+                    if explicit_outputs {
+                        o.derive_outputs = false;
+                    }
+                    canonical_path(&outputs_store)
+                }
             })
         };
         let stores = [
@@ -2803,26 +2840,35 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             outputs_store.as_path(),
             physical_outputs_store.as_deref().unwrap_or(&outputs_store),
         ];
-        match crate::outputs::declarations(&o.restore, env_restore.as_deref(), &cwd, &root, &stores)
-        {
-            Ok(roots) => o.restore = roots,
-            Err(error) => {
-                eprintln!("stoop: {}", safe(&error));
-                return Outcome {
-                    status: 2,
-                    key: initial_key,
-                    measure: Default::default(),
-                    report: Report::default(),
-                    how: How::Untraced,
-                };
+        if declared {
+            match crate::outputs::declarations(
+                &o.restore,
+                env_restore.as_deref(),
+                &cwd,
+                &root,
+                &stores,
+            ) {
+                Ok(roots) => o.restore = roots,
+                Err(error) => {
+                    eprintln!("stoop: {}", safe(&error));
+                    return Outcome {
+                        status: 2,
+                        key: initial_key,
+                        measure: Default::default(),
+                        report: Report::default(),
+                        how: How::Untraced,
+                    };
+                }
             }
         }
-        o.resolved_outputs = Some(ResolvedOutputs {
-            read_path: physical_outputs_store.unwrap_or_else(|| outputs_store.clone()),
-            path: outputs_store,
-            explicit: explicit_outputs,
-            implicit_proof: !explicit_proof,
-        });
+        if declared || o.derive_outputs {
+            o.resolved_outputs = Some(ResolvedOutputs {
+                read_path: physical_outputs_store.unwrap_or_else(|| outputs_store.clone()),
+                path: outputs_store,
+                explicit: explicit_outputs,
+                implicit_proof: !explicit_proof,
+            });
+        }
     }
     let restore_usage_error = o.restore.iter().find_map(|output| {
         match crate::outputs::prepare(&root, std::slice::from_ref(output)) {
@@ -3965,6 +4011,35 @@ fn same_ignore_patterns(expected: &Option<Vec<String>>, actual: &Ignore) -> bool
     })
 }
 
+/// How many output differences the decision line names. A run that kept a large directory has one
+/// recorded output per file, and a line of thousands of paths helps nobody.
+const MAX_OUTPUT_DIFFERENCES_SHOWN: usize = 12;
+
+/// The decision line's account of what differs, outputs capped at `MAX_OUTPUT_DIFFERENCES_SHOWN`.
+fn describe_differences(diffs: &[(String, &'static str)]) -> String {
+    let mut outputs = 0usize;
+    let mut hidden = 0usize;
+    let mut parts = Vec::new();
+    for (path, reason) in diffs {
+        if path.starts_with("output ") {
+            outputs += 1;
+            if outputs > MAX_OUTPUT_DIFFERENCES_SHOWN {
+                hidden += 1;
+                continue;
+            }
+        }
+        parts.push(if reason.is_empty() {
+            diagnostic_path(path, false)
+        } else {
+            format!("{} {}", diagnostic_path(path, false), reason)
+        });
+    }
+    if hidden > 0 {
+        parts.push(format!("{hidden} more outputs differ"));
+    }
+    parts.join("; ")
+}
+
 fn verify_outside_restore(
     root: &Path,
     outputs: &[Input],
@@ -4032,6 +4107,16 @@ struct LookupResult {
     shared_origins: HashMap<String, SharedSource>,
     contested_signatures: HashMap<String, crate::pass::Origin>,
     unauthenticated: bool,
+}
+
+/// Whether the outputs a proof recorded are the ones this run restores: exactly the roots it
+/// declares, or, when it declares none and stoop chooses them, the roots stoop chose for that proof.
+fn restore_matches(o: &Opts, restore: &crate::outputs::Restore) -> bool {
+    if o.restore.is_empty() {
+        o.derive_outputs && restore.derived
+    } else {
+        restore.roots == o.restore
+    }
 }
 
 fn restore_candidate(
@@ -4981,7 +5066,7 @@ fn lookup_worker(
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
-                        .is_some_and(|restore| !o.restore.is_empty() && restore.roots == o.restore)
+                        .is_some_and(|restore| restore_matches(o, restore))
                     && (!p.probes.is_empty() || !o.probes.is_empty())
                 {
                     let fresh = probe_now.get_or_insert_with(|| {
@@ -5009,7 +5094,7 @@ fn lookup_worker(
                     && cx.hook.is_none()
                     && p.restore
                         .as_ref()
-                        .is_some_and(|restore| !o.restore.is_empty() && restore.roots == o.restore)
+                        .is_some_and(|restore| restore_matches(o, restore))
                 {
                     if let Some(reason) = rejected.get(&p.digest()) {
                         candidate_reason = "output";
@@ -5115,7 +5200,7 @@ fn lookup_worker(
                 }
             }
             if explain && !o.quiet {
-                let different = p.restore.as_ref().filter(|r| r.roots != o.restore);
+                let different = p.restore.as_ref().filter(|r| !restore_matches(o, r));
                 if !diffs.is_empty() || different.is_some() {
                     eprintln!("proof {} ({}):", i + 1, ago(p.created));
                     if let Some(r) = different {
@@ -5261,17 +5346,7 @@ fn lookup_worker(
             }
             if i == 0 {
                 reason_code = candidate_reason;
-                why = diffs
-                    .iter()
-                    .map(|(path, reason)| {
-                        if reason.is_empty() {
-                            diagnostic_path(path, false)
-                        } else {
-                            format!("{} {}", diagnostic_path(path, false), reason)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; ");
+                why = describe_differences(&diffs);
             }
         }
         #[cfg(unix)]
@@ -5953,6 +6028,35 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 restore: None,
             };
             let mut captured = None;
+            // Nothing was declared: stoop chooses what to capture from what the run created.
+            let mut chosen = false;
+            let prepared = match prepared {
+                None if o.derive_outputs && hook.is_none() => {
+                    let outputs_store = o
+                        .resolved_outputs
+                        .as_ref()
+                        .expect("outputs paths selected before launch");
+                    let stores = [
+                        store.path(),
+                        outputs_store.path.as_path(),
+                        outputs_store.read_path.as_path(),
+                    ];
+                    match crate::outputs::derive(&real_root, &trace, &stores, &ignore) {
+                        Ok(roots) if roots.is_empty() => None,
+                        Ok(roots) => {
+                            chosen = true;
+                            Some(Ok(roots))
+                        }
+                        Err(reason) => {
+                            if !o.quiet {
+                                eprintln!("stoop: not restorable: {}", safe(&reason));
+                            }
+                            None
+                        }
+                    }
+                }
+                other => other,
+            };
             if let Some(prepared) = prepared {
                 let reason =
                     "its outputs are restored on a skip, which a planned job skip cannot do";
@@ -5976,7 +6080,9 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 });
                 match result {
                     Ok(value) => {
-                        proof.restore = Some(value.restore.clone());
+                        let mut restore = value.restore.clone();
+                        restore.derived = chosen;
+                        proof.restore = Some(restore);
                         captured = Some(value);
                     }
                     Err(reason) => {

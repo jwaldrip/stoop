@@ -58,7 +58,7 @@ stoop ls                       # list proofs
 ## How it works
 
 1. Watch: stoop serves the repository through a filesystem overlay and observes the command's requests through that mount.
-2. Record: A passing run can record the contents of tracked files, absent names, directory listings, relevant environment, and outputs inside the repository.
+2. Record: A passing run can record the contents of tracked files, absent names, directory listings, relevant environment, and outputs inside the repository. It also keeps a copy of the files the run created, so a later skip can put them back.
 3. Compare: Next time stoop checks those inputs, the effective ignore rules, outputs, and any probe results. If they match, the command is skipped.
 4. When unsure, run: A missing proof or clean pre-mount refusal runs the command once without a proof. Unsafe observations prevent recording, and if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.
 
@@ -72,7 +72,7 @@ The full rules for what counts as an input, how proofs are keyed and stored, and
 | Absent names and directory listings | Eligible missing or untracked names are held absent from Git; a names-only listing counts tracked names, except at the repository root |
 | The environment | Names count when named by the command or a qualifying input, or on the implicit runtime list. Runner names count from tracked input files in ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
 | External state you can check | `--probe CMD`: its output must match for a skip |
-| What the run wrote in the repository | Must still be in place for a skip, unless named with `--restore` and absent; throwaway output goes in `.stoopignore` |
+| What the run wrote in the repository | Must still be in place for a skip, unless stoop kept a copy (the files the run created, or paths named with `--restore`) and it is absent; throwaway output goes in `.stoopignore` |
 
 [Blind spots and how to cover them](https://stoop.build/docs/blind-spots.html)
 
@@ -119,14 +119,21 @@ The action installs stoop and manages the job's cache. A job that can write the 
 
 See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
 
-## Restore selected outputs
+## Restore what a run created
 
-Since 0.4.0, `--restore PATH` captures a declared output created by a successful observed run. The path must be inside the repository and absent before the run. A matching skip restores it when all declared roots are absent; a partly present or different root makes the command run.
+A run that succeeds keeps what it created: a directory it made, and each file it made in a directory that was already there. On a later skip stoop puts back whatever is absent, so a fresh checkout that skips a build also gets its `dist/` back. A file the run only changed is not kept: a fresh checkout holds the old version, and a restore never replaces what is in place.
+
+When every kept path is absent, the skip restores them. When they are all in place and identical, the command is skipped as before. When some are present or any differs, the command runs.
+
+Two switches change the choice:
 
 ```sh
-stoop run --restore dist -- npm run build
+stoop run --restore dist -- npm run build   # keep exactly dist, nothing else
+stoop run --no-outputs -- npm run build     # keep nothing (or set STOOP_NO_OUTPUTS=1)
 stoop prune --outputs
 ```
+
+`--restore PATH` names the outputs instead, and since 0.4.0 the path must be inside the repository and absent before the run. A run that names paths accepts only a proof that named the same paths, and a run that names none accepts only a proof stoop chose itself. A command that scatters more than 256 separate files over existing directories keeps nothing and says so; name what to keep with `--restore`. So does a run that created more than 512 MiB, the most one Actions cache bundle holds: stoop adds up file sizes before it reads anything, so such a step costs nothing extra and records as it did before capture was the default. A `target` that large never restores from outputs; the supported case for the Actions cache is lint-sized. Windows keeps nothing.
 
 Output pruning removes unreferenced manifests and objects after a one-hour grace period by default. Captured bytes are plaintext in the output store and any shared cache. A secret guard refuses to capture a proof's outputs when a file appears to hold a secret (the value of a secret-named environment variable, the shape of a common credential, or a name like `.env`), and records the proof without outputs instead. See the [restore limits](https://stoop.build/docs/cli.html#opt-restore) and the [secret guard](https://stoop.build/docs/cli.html#opt-secret-guard).
 
@@ -146,7 +153,7 @@ Build caches have to know what a task depends on. Most are told; stoop finds out
 | `actions/cache` | You compose the key, usually from `hashFiles()` over globs you choose ([docs](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching)) |
 | **stoop** | Observes tracked files and names the command accesses through its overlay |
 
-Those tools also offer task graphs and, in Bazel's case, remote execution. stoop restores outputs a command names with `--restore`; it is one binary around one command and works inside any of them.
+Those tools also offer task graphs and, in Bazel's case, remote execution. stoop restores the outputs a command creates; it is one binary around one command and works inside any of them.
 
 ## Let an agent use it
 
