@@ -70,6 +70,8 @@ pub struct State {
     next_handle: Mutex<u64>,
     flags: AtomicU32,
     cache_valid_seconds: u64,
+    /// See `Bind::Fuse`: the one group id the mount maps, when it is a user namespace's.
+    pub(super) mapped_gid: Option<u32>,
 }
 
 impl State {
@@ -90,6 +92,7 @@ impl State {
             next_handle: Mutex::new(0),
             flags: AtomicU32::new(0),
             cache_valid_seconds: if zero_cache { 0 } else { 86_400 },
+            mapped_gid: None,
         }
     }
 

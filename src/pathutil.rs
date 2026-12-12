@@ -27,6 +27,12 @@ pub fn absolutize(base: &Path, p: &Path) -> PathBuf {
     out
 }
 
+/// Remove `.` components without collapsing `..` across symlinks.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn without_dots(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
 /// Whether a path component names the Git directory. Windows ignores case and trailing dots
 /// and spaces, and `GIT~1` is the short name its file systems may give `.git`.
 pub fn is_git_name(name: &std::ffi::OsStr) -> bool {
@@ -390,6 +396,33 @@ impl Physical {
     /// names its entry. None when it has no name, such as `/` or a path ending in `..`.
     pub fn locate(&mut self, raw: &Path) -> Option<Location> {
         self.locate_with(raw, true)
+    }
+
+    /// Drop cached parents at or below `p`: a write to `p` may change what they resolve to.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn forget(&mut self, p: &Path) {
+        let descendants: Vec<PathBuf> = self
+            .parents
+            .range(p.to_path_buf()..)
+            .take_while(|(key, _)| key.starts_with(p))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in descendants {
+            self.parents.remove(&key);
+        }
+    }
+
+    /// A topology change can invalidate aliases under unrelated spellings.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn clear(&mut self) {
+        self.parents.clear();
+    }
+
+    /// `locate` without reading or writing the cache. A witness uses it, so the legacy
+    /// resolver's cache is what it was before the witness looked.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn locate_uncached(&mut self, raw: &Path) -> Option<Location> {
+        self.locate_with(raw, false)
     }
 
     fn locate_with(&mut self, raw: &Path, cache: bool) -> Option<Location> {

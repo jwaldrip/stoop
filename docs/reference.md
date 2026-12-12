@@ -56,6 +56,12 @@ Without a pinned version, the installer finds the latest GitHub release. It plac
 
 The SHA-256 check detects corruption and a tampered mirror, but a compromised release could replace both the archive and its checksum. When `gh` is installed, the installer verifies GitHub build provenance; otherwise it reports that the check was skipped. Provenance identifies the build, not whether its source is safe. `curl | sh` trusts the domain and TLS to deliver the installer.
 
+## Observers
+
+stoop records through the overlay and, on Linux x86-64 and arm64, falls back to the ptrace tracer when the overlay cannot start: no user namespaces, no `/dev/fuse`, a masked `/proc`, or a mount that still refuses writes for the command's user. The tracer needs no mount and no privilege. stoop says on stderr when it used the tracer. It does not try the tracer for a command that does not exist, and a command that is already running is never restarted under it.
+
+A proof names the observer that made it, and is read only by that observer: a tracer proof is `provenance changed` to the overlay and the reverse. `--observer overlay` turns the fallback off, `--observer ptrace` forces it, and `stoop doctor` reports whether each is available. The tracer observes system calls, not the overlay's view of the checkout, so it follows the same input rules but has its own blind spots, including network connections, which stop it recording unless `--allow-network` is set.
+
 ## Building and running on Windows
 
 Windows source builds use a built-in SMB server and need build 26100 or later. There is no Windows release binary yet; [issue #320](https://github.com/jwaldrip/stoop/issues/320) tracks native paths that can bypass the mapped drive. On an older build, or when a mount refuses cleanly before the command starts, the command runs once without a proof and returns its own exit status. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof. Run `stoop doctor` to check the host.

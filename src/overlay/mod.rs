@@ -240,7 +240,14 @@ pub enum Bind {
     /// Open FUSE device descriptors in export order. The server duplicates them; the caller
     /// retains ownership of the originals for mounting.
     #[cfg(unix)]
-    Fuse { devices: Vec<std::os::fd::RawFd> },
+    Fuse {
+        devices: Vec<std::os::fd::RawFd>,
+        /// The only group id the mount's user namespace maps, for a mount made in one. Linux
+        /// refuses write access to an inode whose group has no mapping there, however the mode
+        /// reads, so the server reports this id for every other group. It still acts with the
+        /// real identity, and the host enforces the real permissions.
+        mapped_gid: Option<u32>,
+    },
 }
 
 /// What a client needs to mount a started server.

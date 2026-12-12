@@ -66,9 +66,13 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Observer {
+    /// The overlay, and the ptrace tracer where the overlay cannot start.
     #[default]
     Auto,
+    /// The overlay only.
     Overlay,
+    /// The ptrace tracer only (Linux x86_64 and aarch64).
+    Ptrace,
 }
 
 #[derive(Clone, Default)]
@@ -6543,19 +6547,32 @@ fn recorded_allow_network(options: &Opts, trace: &Trace) -> bool {
     options.allow_network || trace.overlay_view.is_some()
 }
 
-fn observer_launch_error(_options: &Opts, reason: &str) -> String {
-    format!("overlay could not start: {reason}")
+fn observer_launch_error(options: &Opts, reason: &str) -> String {
+    if options.observer == Observer::Ptrace {
+        reason.to_owned()
+    } else {
+        format!("overlay could not start: {reason}")
+    }
 }
 
+/// Proofs name the observer that made them. A tracer proof is never an overlay proof.
 fn recorded_provenance(_options: &Opts, trace: &Trace) -> trace::Provenance {
+    if trace.overlay_view.is_none() {
+        return trace::Provenance::current();
+    }
     let mut provenance = trace::Provenance::overlay();
     if let Some(frontend) = trace.overlay_frontend {
         provenance.tracer = frontend.into();
     }
     provenance
 }
-fn observer_available(_options: &Opts) -> bool {
-    crate::overlay::available()
+
+fn observer_available(options: &Opts) -> bool {
+    match options.observer {
+        Observer::Overlay => crate::overlay::available(),
+        Observer::Ptrace => trace::supported(),
+        Observer::Auto => crate::overlay::available() || trace::supported(),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6570,11 +6587,19 @@ fn observer_matches(
     proof: &Proof,
     current_view: &std::cell::OnceCell<Option<String>>,
 ) -> ObserverMatch {
-    if !proof
-        .provenance
-        .as_ref()
-        .is_some_and(trace::Provenance::is_overlay_match)
-    {
+    let Some(provenance) = proof.provenance.as_ref() else {
+        return ObserverMatch::ProvenanceChanged;
+    };
+    // A tracer proof binds no overlay view. It is read only where the same tracer could have
+    // recorded it, and never when the overlay alone was asked for.
+    if provenance.is_current() {
+        return if cx.o.observer == Observer::Overlay {
+            ObserverMatch::ProvenanceChanged
+        } else {
+            ObserverMatch::Match
+        };
+    }
+    if cx.o.observer == Observer::Ptrace || !provenance.is_overlay_match() {
         return ObserverMatch::ProvenanceChanged;
     }
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
@@ -6829,6 +6854,7 @@ mod overlay_view_tests {
                     root: Some(root),
                     store: Some(store),
                     key: Some("fallback".into()),
+                    observer: Observer::Overlay,
                     argv: vec![
                         "/bin/sh".into(),
                         "-c".into(),
@@ -6998,7 +7024,12 @@ mod overlay_view_tests {
             std::env::temp_dir().join(format!("stoop-flip-provenance-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(root.join("store"));
-        let options = Opts::default();
+        // A tracer proof is read only where the tracer could have recorded it, never when the
+        // overlay alone was asked for.
+        let options = Opts {
+            observer: Observer::Overlay,
+            ..Opts::default()
+        };
         let rel_cwd = String::new();
         let scope = None;
         let hook = None;
@@ -7082,11 +7113,13 @@ mod overlay_view_tests {
             let args = [OsString::from("--observer"), OsString::from(text)];
             assert_eq!(crate::parse(&args).unwrap().0.observer, observer);
         }
-        for text in ["ptrace", "dtrace", "invalid"] {
+        let args = [OsString::from("--observer"), OsString::from("ptrace")];
+        assert_eq!(crate::parse(&args).unwrap().0.observer, Observer::Ptrace);
+        for text in ["dtrace", "invalid"] {
             let args = [OsString::from("--observer"), OsString::from(text)];
             assert!(matches!(
                 crate::parse(&args),
-                Err(error) if error == "--observer must be auto or overlay"
+                Err(error) if error == "--observer must be auto, overlay or ptrace"
             ));
         }
     }
@@ -7441,6 +7474,11 @@ fn launch_overlay(
     let socket = directory.join("nfs");
     let mut hidden = view.hidden.clone();
     hidden.push(directory);
+    // The write probe the Linux launcher runs in the checkout is not the command's.
+    #[cfg(target_os = "linux")]
+    let probe_ignore = ignore.with_transient(crate::overlay::launch_linux::WRITE_PROBE_PATTERN);
+    #[cfg(target_os = "linux")]
+    let ignore = &probe_ignore;
     let host = Arc::new(
         crate::overlay::host_unix::UnixHost::new(&view.roots, hidden)?.with_ignore(ignore),
     );
@@ -7600,6 +7638,120 @@ fn launch_overlay(
     Ok(trace)
 }
 
+/// Records through the overlay, and through the ptrace tracer where the overlay cannot start.
+/// The tracer needs no mount and no privilege, so it still answers where the overlay is refused:
+/// no user namespaces, no `/dev/fuse`, a masked `/proc`. `fallback` receives the overlay's reason
+/// when the tracer ran in its place. A tracer proof names the tracer and is never read as an
+/// overlay proof.
+fn launch_observed(
+    cx: &RunCx<'_>,
+    argv: &[OsString],
+    real_root: &Path,
+    ignore: &Ignore,
+    fallback: &mut Option<String>,
+) -> std::io::Result<Trace> {
+    if cx.o.observer == Observer::Ptrace {
+        return launch_ptrace(cx, argv, real_root, ignore);
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    let overlay = launch_overlay(cx, argv, real_root, ignore);
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    let overlay: std::io::Result<Trace> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        trace::UNAVAILABLE,
+    ));
+    match overlay {
+        // Only a launch that never started the command reaches here (`overlay_result`), and a
+        // command that cannot start fails the same way under either observer.
+        Err(error)
+            if cx.o.observer == Observer::Auto
+                && trace::supported()
+                && !command_failed_to_start(&error) =>
+        {
+            match launch_ptrace(cx, argv, real_root, ignore) {
+                Ok(trace) => {
+                    *fallback = Some(error.to_string());
+                    Ok(trace)
+                }
+                Err(second) => Err(std::io::Error::new(
+                    error.kind(),
+                    format!("{error}; the ptrace tracer could not start either: {second}"),
+                )),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Whether the overlay refused because the command itself could not start. The tracer would
+/// fail the same way, so the overlay's reason stands.
+fn command_failed_to_start(error: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
+    {
+        error
+            .to_string()
+            .starts_with(crate::overlay::launch::COMMAND_START_FAILED)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn launch_ptrace(
+    cx: &RunCx<'_>,
+    argv: &[OsString],
+    real_root: &Path,
+    ignore: &Ignore,
+) -> std::io::Result<Trace> {
+    let scope = (!cx.o.no_record).then(|| trace_scope(cx.root, real_root, ignore));
+    trace::run(
+        argv,
+        cx.cwd,
+        cx.o.allow_network || !cx.o.probes.is_empty(),
+        scope.as_ref(),
+        false,
+    )
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn launch_ptrace(
+    _cx: &RunCx<'_>,
+    _argv: &[OsString],
+    _real_root: &Path,
+    _ignore: &Ignore,
+) -> std::io::Result<Trace> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the ptrace tracer needs Linux on x86_64 or aarch64",
+    ))
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn trace_scope<'a>(root: &'a Path, real_root: &Path, ignore: &'a Ignore) -> trace::Scope<'a> {
+    trace::Scope {
+        root,
+        real_root: real_root.to_path_buf(),
+        ignore,
+        observe_reads: false,
+        consumption_candidates: None,
+        unit_floor: false,
+        oid_epoch: crate::oid_attrs::capture(real_root).map(Arc::new),
+    }
+}
+
+/// One traced launch of the full command. When the run keeps a log, the command's stdout and
 /// One traced launch of the full command. When the run keeps a log, the command's stdout and
 /// stderr are recorded as they go to their destinations; the second value is that log, or why
 /// none is kept.
@@ -7619,25 +7771,22 @@ fn launch_traced(
     // inside the launch, so the pipes are in place before it and out again right after it.
     #[cfg(unix)]
     let tee = (cx.o.capture_log && cx.hook.is_none()).then(crate::log::tee::Tee::start);
+    let mut fallback = None;
     let mut result = {
         let _environment = LaunchEnvGuard::apply();
-        #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-        {
-            launch_overlay(cx, argv, real_root, ignore)
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-        {
-            let _ = (cx, argv, real_root, ignore);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                trace::UNAVAILABLE,
-            ))
-        }
+        launch_observed(cx, argv, real_root, ignore, &mut fallback)
     };
     #[cfg(unix)]
     let log = tee.map(|tee| tee.and_then(crate::log::tee::Tee::finish));
     #[cfg(not(unix))]
     let log: Option<Result<crate::log::Body, String>> = None;
+    // Said after the capture ends, so a replayed log never carries it.
+    if let (Some(reason), false) = (&fallback, cx.o.quiet) {
+        eprintln!(
+            "stoop: overlay could not start ({}); recording with the ptrace tracer instead",
+            safe(reason)
+        );
+    }
     match &mut result {
         Ok(trace) => {
             #[cfg(feature = "fault-injection")]
@@ -7984,11 +8133,18 @@ fn build_priors_with(trace: &Trace, held_absent: &BTreeSet<String>) -> Vec<Input
                     oid_basis: None,
                 };
             }
+            let basis = (!trace.oid_attrs_changed)
+                .then(|| trace.prior_oid_bases.get(path))
+                .flatten();
+            let oid = basis
+                .filter(|basis| basis.allows_oid())
+                .and_then(|_| trace.prior_oids.get(path).cloned());
+            let oid_basis = basis.cloned();
             Input {
                 path: path.clone(),
                 id: id.clone(),
-                oid: None,
-                oid_basis: None,
+                oid,
+                oid_basis,
             }
         })
         .collect()

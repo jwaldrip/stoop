@@ -49,6 +49,7 @@ impl Kernel {
             host,
             Bind::Fuse {
                 devices: vec![device.as_raw_fd()],
+                mapped_gid: None,
             },
         )
         .unwrap();
@@ -365,6 +366,7 @@ fn separate_devices_serve_their_own_exports() {
         host.clone(),
         Bind::Fuse {
             devices: vec![device_one.as_raw_fd()],
+            mapped_gid: None,
         },
     ) {
         Ok(_) => panic!("one device must not serve two exports"),
@@ -375,6 +377,7 @@ fn separate_devices_serve_their_own_exports() {
         host,
         Bind::Fuse {
             devices: vec![device_one.as_raw_fd(), device_two.as_raw_fd()],
+            mapped_gid: None,
         },
     )
     .unwrap();
@@ -678,6 +681,7 @@ fn a_blocked_export_does_not_stop_another_export() {
         host,
         Bind::Fuse {
             devices: vec![device_one.as_raw_fd(), device_two.as_raw_fd()],
+            mapped_gid: None,
         },
     )
     .unwrap();
@@ -730,6 +734,7 @@ fn failed_reply_is_reported_by_shutdown_after_later_requests() {
         fixture.host(),
         Bind::Fuse {
             devices: vec![device.as_raw_fd()],
+            mapped_gid: None,
         },
     )
     .unwrap();

@@ -280,6 +280,7 @@ mod tests {
             host,
             Bind::Fuse {
                 devices: vec![received.as_raw_fd()],
+                mapped_gid: None,
             },
         )
         .unwrap();

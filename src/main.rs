@@ -135,8 +135,8 @@ OPTIONS
   --env NAME        count this variable, even if it is not mentioned
   --ignore-env NAME exempt a variable (unless also named by --env)
   --no-learn-volatile  do not update the local volatility history
-  --allow-network   accepted for compatibility; the overlay does not track network access
-  --observer KIND   select auto or overlay (both use overlay)
+  --allow-network   the overlay does not track network access; the ptrace tracer refuses to record a command that uses it unless this is given
+  --observer KIND   auto (the overlay, or the ptrace tracer where the overlay cannot start), overlay, or ptrace
   --max-size SIZE   local store size limit (default 256MiB)
   --max-age DUR     a proof stops counting after DUR (default 7d; 0 = never)
   --probe CMD       external state to verify: CMD's output must match for a skip
@@ -233,14 +233,19 @@ BLIND SPOTS
 
 const DOCTOR_PROBE: &[u8] = b"stoop doctor probe\n";
 
-fn doctor_recorded_probe(proofs: &[proof::Proof]) -> bool {
+/// Whether the probe left a proof made by the observer under test: the overlay binds a view,
+/// and the ptrace tracer binds none and names itself.
+fn doctor_recorded_probe(proofs: &[proof::Proof], observer: &str) -> bool {
     let expected = format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex());
     proofs.iter().any(|proof| {
-        proof.view.is_some()
-            && proof
-                .provenance
-                .as_ref()
-                .is_some_and(trace::Provenance::is_overlay_match)
+        let observed = proof.provenance.as_ref().is_some_and(|provenance| {
+            if observer == "ptrace" {
+                proof.view.is_none() && provenance.is_current()
+            } else {
+                proof.view.is_some() && provenance.is_overlay_match()
+            }
+        });
+        observed
             && proof
                 .inputs
                 .iter()
@@ -286,6 +291,10 @@ impl Drop for DoctorScratch {
 }
 
 fn doctor_self_test(tier: Option<&str>) -> Result<(), String> {
+    doctor_probe(tier, "overlay")
+}
+
+fn doctor_probe(tier: Option<&str>, observer: &str) -> Result<(), String> {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?
@@ -303,7 +312,7 @@ fn doctor_self_test(tier: Option<&str>) -> Result<(), String> {
     let mut command =
         std::process::Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
     command
-        .args(["run", "--observer", "overlay", "--root"])
+        .args(["run", "--observer", observer, "--root"])
         .arg(&root)
         .arg("--store")
         .arg(&store)
@@ -342,7 +351,7 @@ fn doctor_self_test(tier: Option<&str>) -> Result<(), String> {
     let proofs = proof::Store::new(store)
         .load_checked("doctor")
         .map_err(|error| error.to_string())?;
-    if !doctor_recorded_probe(&proofs) {
+    if !doctor_recorded_probe(&proofs, observer) {
         return Err(doctor_failure(&stderr));
     }
     Ok(())
@@ -385,6 +394,19 @@ fn doctor_command(args: &[OsString]) -> i32 {
                     run::safe(tier),
                     run::safe(&reason)
                 ),
+            }
+        }
+        // The tracer answers where no overlay tier can start. It does not change the exit status,
+        // which says whether the overlay works.
+        if trace::supported() {
+            match doctor_probe(None, "ptrace") {
+                Ok(()) => println!("stoop: ptrace fallback: available (probe content recorded)"),
+                Err(reason) => {
+                    println!(
+                        "stoop: ptrace fallback: unavailable ({})",
+                        run::safe(&reason)
+                    )
+                }
             }
         }
         i32::from(!passed)
@@ -1450,7 +1472,8 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
                 o.observer = match val("--observer")?.as_str() {
                     "auto" => run::Observer::Auto,
                     "overlay" => run::Observer::Overlay,
-                    _ => return Err("--observer must be auto or overlay".into()),
+                    "ptrace" => run::Observer::Ptrace,
+                    _ => return Err("--observer must be auto, overlay or ptrace".into()),
                 };
             }
             "--allow-network" => o.allow_network = true,
@@ -2004,18 +2027,34 @@ mod doctor_tests {
             "provenance": trace::Provenance::overlay(),
             "inputs": [{"path": "probe", "id": format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex())}]
         })).unwrap();
-        assert!(doctor_recorded_probe(&[proof.clone()]));
+        assert!(doctor_recorded_probe(&[proof.clone()], "overlay"));
+        assert!(!doctor_recorded_probe(&[proof.clone()], "ptrace"));
         proof.inputs[0].id = "d".into();
-        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        assert!(!doctor_recorded_probe(&[proof.clone()], "overlay"));
         proof.inputs[0].id = format!("f:{}", blake3::hash(b"wrong").to_hex());
-        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        assert!(!doctor_recorded_probe(&[proof.clone()], "overlay"));
         proof.inputs[0].id = format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex());
         proof.view = None;
-        assert!(!doctor_recorded_probe(&[proof.clone()]));
+        assert!(!doctor_recorded_probe(&[proof.clone()], "overlay"));
         proof.view = Some("view".into());
         proof.provenance.as_mut().unwrap().version = 1;
-        assert!(!doctor_recorded_probe(&[proof]));
-        assert!(!doctor_recorded_probe(&[]));
+        assert!(!doctor_recorded_probe(&[proof], "overlay"));
+        assert!(!doctor_recorded_probe(&[], "overlay"));
+    }
+
+    #[test]
+    fn doctor_requires_a_tracer_proof_for_the_fallback_probe() {
+        let proof: proof::Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": ["cat", "probe"], "env": {},
+            "provenance": trace::Provenance::current(),
+            "inputs": [{"path": "probe", "id": format!("f:{}", blake3::hash(DOCTOR_PROBE).to_hex())}]
+        })).unwrap();
+        // The tracer only exists on Linux x86_64 and aarch64; elsewhere no proof is current.
+        assert_eq!(
+            doctor_recorded_probe(std::slice::from_ref(&proof), "ptrace"),
+            trace::supported()
+        );
+        assert!(!doctor_recorded_probe(&[proof], "overlay"));
     }
 
     #[test]

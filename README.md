@@ -62,6 +62,8 @@ stoop ls                       # list proofs
 3. Compare: Next time stoop checks those inputs, the effective ignore rules, outputs, and any probe results. If they match, the command is skipped.
 4. When unsure, run: A missing proof or clean pre-mount refusal runs the command once without a proof. Unsafe observations prevent recording, and if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.
 
+Where the overlay cannot start on Linux (x86-64 and arm64) because a sandbox or container has no user namespaces, no `/dev/fuse`, or a masked `/proc`, stoop records with the older ptrace tracer instead, says so on stderr, and names the tracer in the proof. The tracer needs no mount and no privilege. A proof from one observer is never read as a proof from the other. `--observer overlay` turns the fallback off and `--observer ptrace` forces it.
+
 The full rules for what counts as an input, how proofs are keyed and stored, and what happens on failure are in the [reference](docs/reference.md).
 
 ## What stoop watches

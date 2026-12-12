@@ -31,6 +31,8 @@ struct Request {
     secret: String,
     fuse: bool,
     userns: bool,
+    /// The checkout is writable without the overlay, so the overlay must let a command write it.
+    probe_writes: bool,
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
@@ -130,6 +132,20 @@ fn request(spec: &LaunchSpec, server: Option<&dyn Running>) -> io::Result<Reques
         secret,
         fuse: server.is_none(),
         userns: false,
+        probe_writes: spec.roots.first().is_some_and(|root| {
+            let Ok(path) = std::ffi::CString::new(root.path.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // SAFETY: `path` is a valid NUL-terminated string.
+            unsafe {
+                libc::faccessat(
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    libc::W_OK | libc::X_OK,
+                    libc::AT_EACCESS,
+                ) == 0
+            }
+        }),
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         groups,
@@ -361,6 +377,8 @@ fn launch_request(
                 .collect::<io::Result<Vec<_>>>()?;
             let bind = Bind::Fuse {
                 devices: devices.iter().map(AsRawFd::as_raw_fd).collect(),
+                // A user namespace maps only the mounter's own group.
+                mapped_gid: req.userns.then_some(req.gid),
             };
             let server = super::fuse::FuseServer::start(host, bind)?;
             drop(devices);
@@ -534,6 +552,72 @@ fn setup_userns(req: &Request) -> io::Result<()> {
     Ok(())
 }
 
+/// Matches the names the write probe creates. The recorder ignores them.
+pub(crate) const WRITE_PROBE_PATTERN: &str = ".stoop-write-probe-*";
+
+/// Creates, writes, renames and removes a file under `root`, as a command would.
+fn write_probe(root: &std::path::Path) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let first = root.join(format!(".stoop-write-probe-{nonce:x}"));
+    let second = root.join(format!(".stoop-write-probe-{nonce:x}-r"));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&first)?;
+        file.write_all(b"x")?;
+        drop(file);
+        std::fs::rename(&first, &second)?;
+        std::fs::remove_file(&second)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+    }
+    result
+}
+
+#[cfg(test)]
+mod write_probe_tests {
+    use super::write_probe;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("stoop-write-probe-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn the_probe_leaves_nothing_behind_in_a_writable_directory() {
+        let root = scratch("writable");
+        write_probe(&root).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_probe_fails_where_the_directory_refuses_writes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("readonly");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // The superuser writes anywhere, so a refusal cannot be shown to it.
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(write_probe(&root).is_err());
+        }
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 fn fuse_mount_options(device: i32, uid: u32, gid: u32, userns: bool) -> String {
     let allow_other = if userns { "" } else { ",allow_other" };
     format!(
@@ -653,7 +737,16 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         .iter()
         .map(|(root, _)| PathBuf::from(OsString::from_vec(root.clone())))
         .collect();
-    let elapsed = mount_check_result(check_mounts(roots, MOUNT_CHECK_LIMIT))?;
+    let elapsed = mount_check_result(check_mounts(roots.clone(), MOUNT_CHECK_LIMIT))?;
+    // A user namespace mount can serve every read and still refuse every write, so a command
+    // that works without the overlay fails inside it. Find out before it starts, and let the
+    // next tier or the tracer take the run. Where the checkout is not writable without the
+    // overlay, a refused write is the right answer and nothing is probed.
+    if req.userns && req.probe_writes {
+        if let Some(root) = roots.first() {
+            write_probe(root).map_err(|error| stage_error("write probe", error))?;
+        }
+    }
     if req.env.iter().any(|(key, _)| key == b"STOOP_DEBUG") {
         eprintln!(
             "stoop: mount check answered in {:.2} ms",
