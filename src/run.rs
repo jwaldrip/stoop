@@ -7661,12 +7661,12 @@ fn launch_observed(
         trace::UNAVAILABLE,
     ));
     match overlay {
-        // A command that does not exist fails the same way under either observer, so the
-        // tracer is not tried for it and the overlay's reason stands.
+        // Only a launch that never started the command reaches here (`overlay_result`), and a
+        // command that cannot start fails the same way under either observer.
         Err(error)
             if cx.o.observer == Observer::Auto
                 && trace::supported()
-                && command_resolves(&argv[0], cx.cwd) =>
+                && !command_failed_to_start(&error) =>
         {
             match launch_ptrace(cx, argv, real_root, ignore) {
                 Ok(trace) => {
@@ -7683,27 +7683,19 @@ fn launch_observed(
     }
 }
 
-/// Whether the command names a file that can be executed, looked up the way `exec` would.
-fn command_resolves(command: &OsString, cwd: &Path) -> bool {
-    #[cfg(unix)]
+/// Whether the overlay refused because the command itself could not start. The tracer would
+/// fail the same way, so the overlay's reason stands.
+fn command_failed_to_start(error: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::PermissionsExt;
-        let runnable = |path: &Path| {
-            std::fs::metadata(path)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        };
-        if command.as_bytes().contains(&b'/') {
-            return runnable(&cwd.join(command));
-        }
-        std::env::var_os("PATH").is_some_and(|path| {
-            std::env::split_paths(&path).any(|dir| runnable(&cwd.join(dir).join(command)))
-        })
+        error
+            .to_string()
+            .starts_with(crate::overlay::launch::COMMAND_START_FAILED)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
-        let _ = (command, cwd);
-        true
+        let _ = error;
+        false
     }
 }
 

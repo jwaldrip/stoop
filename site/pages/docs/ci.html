@@ -14,7 +14,7 @@
 <p>In the default observer, only Git-tracked files count by content in a Git checkout. A step that reads only installed dependencies or untracked build output can skip after those files change. For a step that depends on installed packages, add <code>--probe 'git hash-object package-lock.json'</code> so a lockfile change makes it run.</p>
 <p>Existing proofs go cold. The next eligible passing run records a new proof.</p>
 <p>Steps that read <code>.git</code> or use the network can now record and skip. History and network responses do not count as inputs. Leave history-dependent steps unwrapped or add <code>--probe 'git rev-parse HEAD'</code>; use a probe for network state that affects the result.</p>
-<p>The mount has <a href="blind-spots.html#platform">filesystem limits</a>. On <code>ubuntu-slim</code> it cannot start, so commands run without proofs even where the previous release's default observer could skip them.</p>
+<p>The mount has <a href="blind-spots.html#platform">filesystem limits</a>. Where it cannot start, as in an unprivileged sandbox with no user namespaces, on Linux stoop records with the ptrace tracer instead and says so on stderr.</p>
 <p>A file that differs from an earlier recorded content witness, but keeps its size and whole-second modification time, prevents a new proof. See the <a href="blind-spots.html#metadata">stale-stat guard</a>.</p>
 <p><a href="blind-spots.html#mid-run-edits">Changes made outside the run</a> are not tracked, including writes through a bind mount of the same checkout.</p>
 <p>Names-only listings count tracked names below the root; the <a href="blind-spots.html#root-listing">root listing</a> is never an input.</p>
