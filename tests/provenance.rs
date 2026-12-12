@@ -103,13 +103,13 @@ fn stderr(out: &Output) -> String {
 }
 
 #[test]
-fn overlay_rejects_a_tracer_proof_as_changed_provenance() {
+fn overlay_only_rejects_a_tracer_proof_as_changed_provenance() {
     let w = Workspace::new();
     w.proof("spike", Some(current()));
     let result = w.stoop(&[
         "explain",
         "--observer",
-        "auto",
+        "overlay",
         "--key",
         "spike",
         "--",
@@ -131,7 +131,17 @@ fn old_tracer_proof_is_replaced_by_reusable_overlay_proof() {
     let w = Workspace::new();
     let proof_path = w.proof("spike", Some(current()));
     let old_proof = fs::read(&proof_path).unwrap();
-    let args = ["run", "--key", "spike", "--", "sh", "-c", SCRIPT];
+    let args = [
+        "run",
+        "--observer",
+        "overlay",
+        "--key",
+        "spike",
+        "--",
+        "sh",
+        "-c",
+        SCRIPT,
+    ];
 
     let first = w.stoop(&args);
     let first_error = stderr(&first);

@@ -83,6 +83,25 @@ jobs:
         env:
           STOOP_PROOF_TIER: fuse-userns
         run: bash scripts/overlay-fuse-proof.sh "$PWD/target/debug/stoop"
+      - name: Write through the mount as a user whose group owns nothing in the checkout
+        # stoop: unwrapped -- the proof exercises the observer under a different group
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/debug/stoop"
+          work="$(mktemp -d)"
+          git -C "$work" init -q
+          printf 'one\n' > "$work/existing.txt"
+          cd "$work"
+          # The command's group is the sandbox's, not the checkout's: the mount must still be writable.
+          sudo -n setpriv --reuid="$(id -u)" --regid=65534 --clear-groups \
+            env HOME="$work" PATH="$PATH" STOOP_OVERLAY_TIERS=fuse-userns STOOP_STORE="$work/.stoop-store" \
+            "$bin" run --root . --key group-write --observer overlay -- \
+            sh -c 'printf more >> existing.txt && printf new > created.txt && mkdir sub && mv created.txt sub/'
+          test "$(cat existing.txt)" = "$(printf 'one\nmore')"
+          test "$(cat sub/created.txt)" = new
+          # The group the command saw is a view of the mount; the files keep their own.
+          test "$(stat -c %g sub/created.txt)" = "$(id -g)"
+          test ! -e "$(find . -name '.stoop-write-probe-*' -print -quit)"
 
   fuse-userns-fallback:
     name: FUSE user namespace fallback (${{ matrix.runner }})

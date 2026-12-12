@@ -432,6 +432,7 @@ fn launch_with_signals(
     }
     let bind = Bind::Fuse {
         devices: devices.iter().map(AsRawFd::as_raw_fd).collect(),
+        mapped_gid: None,
     };
     let mut server = match super::fuse::FuseServer::start(host, bind) {
         Ok(server) => server,

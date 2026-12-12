@@ -64,7 +64,14 @@ fn decode_time(seconds: u64, nanos: u32) -> io::Result<SystemTime> {
     .ok_or_else(|| errno(libc::EOVERFLOW))
 }
 
-fn attr(out: &mut Vec<u8>, id: u64, a: &Attr) {
+/// The group id a mount reports for an inode. In a user namespace that maps one group, any
+/// other group is unmapped and Linux refuses every write to the inode, so the mapped group
+/// stands in for it.
+fn reported_gid(mapped_gid: Option<u32>, real: u32) -> u32 {
+    mapped_gid.unwrap_or(real)
+}
+
+fn attr(out: &mut Vec<u8>, id: u64, a: &Attr, mapped_gid: Option<u32>) {
     put_u64(out, id);
     put_u64(out, a.size);
     put_u64(out, a.used.saturating_add(511) / 512);
@@ -80,7 +87,7 @@ fn attr(out: &mut Vec<u8>, id: u64, a: &Attr) {
     put_u32(out, kind_mode(a.kind) | (a.mode & 0o7777));
     put_u32(out, a.nlink);
     put_u32(out, a.uid);
-    put_u32(out, a.gid);
+    put_u32(out, reported_gid(mapped_gid, a.gid));
     let (major, minor) = a.rdev;
     let device = ((major & 0xfff) << 8) | (minor & 0xff) | ((minor & !0xff) << 12);
     put_u32(out, device);
@@ -96,7 +103,7 @@ fn entry(state: &State, id: u64, a: &Attr) -> Vec<u8> {
     put_u64(&mut out, state.cache_validity());
     put_u32(&mut out, 0);
     put_u32(&mut out, 0);
-    attr(&mut out, id, a);
+    attr(&mut out, id, a, state.mapped_gid);
     out
 }
 
@@ -111,7 +118,7 @@ fn attributes(state: &State, id: u64, a: &Attr) -> Vec<u8> {
     put_u64(&mut out, state.cache_validity());
     put_u32(&mut out, 0);
     put_u32(&mut out, 0);
-    attr(&mut out, id, a);
+    attr(&mut out, id, a, state.mapped_gid);
     out
 }
 
@@ -1043,5 +1050,39 @@ mod review_tests {
             0,
             "every create_open must be released"
         );
+    }
+
+    #[test]
+    fn a_user_namespace_mount_reports_its_one_mapped_group() {
+        // Linux refuses every write to an inode whose group the mount's user namespace does not
+        // map, so the group the server reports must be the mapped one.
+        let a = Attr {
+            kind: Kind::File,
+            mode: 0o644,
+            nlink: 1,
+            uid: 1001,
+            gid: 1001,
+            size: 3,
+            used: 512,
+            rdev: (0, 0),
+            atime: UNIX_EPOCH,
+            mtime: UNIX_EPOCH,
+            ctime: UNIX_EPOCH,
+            birthtime: None,
+            fileid: 7,
+        };
+        let reported = |mapped| {
+            let mut out = Vec::new();
+            attr(&mut out, 7, &a, mapped);
+            (
+                get_u32(&out, 68).unwrap(),
+                get_u32(&out, 72).unwrap(),
+                get_u32(&out, 60).unwrap() & 0o7777,
+            )
+        };
+        assert_eq!(reported(None), (1001, 1001, 0o644));
+        // The owner and the mode are the real ones; only the group is the mapped one.
+        assert_eq!(reported(Some(65534)), (1001, 65534, 0o644));
+        assert_eq!(reported(Some(1001)), (1001, 1001, 0o644));
     }
 }

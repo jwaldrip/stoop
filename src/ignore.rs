@@ -245,6 +245,17 @@ impl Ignore {
         Ignore { rules, patterns }
     }
 
+    /// A copy that also ignores `pattern`. No proof stores it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_transient(&self, pattern: &str) -> Ignore {
+        let mut next = self.clone();
+        next.rules.push(Rule {
+            pat: pattern.as_bytes().to_vec(),
+            anchored: pattern.contains('/'),
+        });
+        next
+    }
+
     /// `key` is the root-relative or absolute text from `pathutil::to_key`.
     pub fn is_ignored(&self, key: &str) -> bool {
         self.is_ignored_bytes(key.as_bytes())

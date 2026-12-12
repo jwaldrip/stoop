@@ -112,7 +112,11 @@ fn duplicate(fd: RawFd) -> io::Result<OwnedFd> {
 
 impl Server for FuseServer {
     fn start(host: Arc<dyn Host>, bind: Bind) -> io::Result<Box<dyn Running>> {
-        let Bind::Fuse { devices } = &bind else {
+        let Bind::Fuse {
+            devices,
+            mapped_gid,
+        } = &bind
+        else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "FUSE requires device descriptors",
@@ -124,6 +128,7 @@ impl Server for FuseServer {
                 "FUSE requires one descriptor per export",
             ));
         }
+        let mapped_gid = *mapped_gid;
         let fds = devices
             .iter()
             .copied()
@@ -142,7 +147,9 @@ impl Server for FuseServer {
         };
         for (export, fd) in fds.into_iter().enumerate() {
             let requests = Arc::clone(&active.requests);
-            let state = Arc::new(State::new(Arc::clone(&host), export as u32));
+            let mut state = State::new(Arc::clone(&host), export as u32);
+            state.mapped_gid = mapped_gid;
+            let state = Arc::new(state);
             let stopped = Arc::clone(&stop);
             let thread = thread::Builder::new()
                 .name(format!("stoop-fuse-{export}"))

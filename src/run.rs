@@ -6854,6 +6854,7 @@ mod overlay_view_tests {
                     root: Some(root),
                     store: Some(store),
                     key: Some("fallback".into()),
+                    observer: Observer::Overlay,
                     argv: vec![
                         "/bin/sh".into(),
                         "-c".into(),
@@ -7023,7 +7024,12 @@ mod overlay_view_tests {
             std::env::temp_dir().join(format!("stoop-flip-provenance-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let store = Store::new(root.join("store"));
-        let options = Opts::default();
+        // A tracer proof is read only where the tracer could have recorded it, never when the
+        // overlay alone was asked for.
+        let options = Opts {
+            observer: Observer::Overlay,
+            ..Opts::default()
+        };
         let rel_cwd = String::new();
         let scope = None;
         let hook = None;
@@ -7107,11 +7113,13 @@ mod overlay_view_tests {
             let args = [OsString::from("--observer"), OsString::from(text)];
             assert_eq!(crate::parse(&args).unwrap().0.observer, observer);
         }
-        for text in ["ptrace", "dtrace", "invalid"] {
+        let args = [OsString::from("--observer"), OsString::from("ptrace")];
+        assert_eq!(crate::parse(&args).unwrap().0.observer, Observer::Ptrace);
+        for text in ["dtrace", "invalid"] {
             let args = [OsString::from("--observer"), OsString::from(text)];
             assert!(matches!(
                 crate::parse(&args),
-                Err(error) if error == "--observer must be auto or overlay"
+                Err(error) if error == "--observer must be auto, overlay or ptrace"
             ));
         }
     }
@@ -7466,6 +7474,11 @@ fn launch_overlay(
     let socket = directory.join("nfs");
     let mut hidden = view.hidden.clone();
     hidden.push(directory);
+    // The write probe the Linux launcher runs in the checkout is not the command's.
+    #[cfg(target_os = "linux")]
+    let probe_ignore = ignore.with_transient(crate::overlay::launch_linux::WRITE_PROBE_PATTERN);
+    #[cfg(target_os = "linux")]
+    let ignore = &probe_ignore;
     let host = Arc::new(
         crate::overlay::host_unix::UnixHost::new(&view.roots, hidden)?.with_ignore(ignore),
     );
@@ -7648,7 +7661,13 @@ fn launch_observed(
         trace::UNAVAILABLE,
     ));
     match overlay {
-        Err(error) if cx.o.observer == Observer::Auto && trace::supported() => {
+        // A command that does not exist fails the same way under either observer, so the
+        // tracer is not tried for it and the overlay's reason stands.
+        Err(error)
+            if cx.o.observer == Observer::Auto
+                && trace::supported()
+                && command_resolves(&argv[0], cx.cwd) =>
+        {
             match launch_ptrace(cx, argv, real_root, ignore) {
                 Ok(trace) => {
                     *fallback = Some(error.to_string());
@@ -7661,6 +7680,30 @@ fn launch_observed(
             }
         }
         other => other,
+    }
+}
+
+/// Whether the command names a file that can be executed, looked up the way `exec` would.
+fn command_resolves(command: &OsString, cwd: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        let runnable = |path: &Path| {
+            std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        };
+        if command.as_bytes().contains(&b'/') {
+            return runnable(&cwd.join(command));
+        }
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|dir| runnable(&cwd.join(dir).join(command)))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (command, cwd);
+        true
     }
 }
 

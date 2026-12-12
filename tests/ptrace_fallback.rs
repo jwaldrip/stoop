@@ -177,9 +177,9 @@ fn a_command_that_uses_the_network_is_not_recorded_by_the_tracer_unless_allowed(
         ])
         .args([
             "--",
-            "/bin/sh",
+            "/bin/bash",
             "-c",
-            "exec 3<>/dev/tcp/127.0.0.1/1 2>/dev/null; cat in.txt",
+            "exec 3<>/dev/tcp/127.0.0.1/1 2>/dev/null || true; cat in.txt",
         ])
         .current_dir(&w.0)
         .env("STOOP_STORE", w.0.join("store"))
