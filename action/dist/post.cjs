@@ -106296,7 +106296,6 @@ var RELAY_LIMITS = {
   retentionDays: 1,
   minSeconds: 60
 };
-var BUNDLE_CONTENT = /^[0-9a-f]{64}$/;
 function retentionDays(...values) {
   for (const value of values) {
     const text = String(value ?? "").trim();
@@ -106327,29 +106326,16 @@ async function buildPayload(options) {
   const { run: run2, store, outputsStore, into, scope, canAttest } = options;
   const limits = { ...RELAY_LIMITS, ...options.limits };
   await (0, import_promises4.rm)(into, { recursive: true, force: true });
-  const packed = await run2(["store", "pack", "--store", store, "--into", into, "--min-seconds", String(options.minSeconds)]);
+  const pack = ["store", "pack", "--store", store, "--into", into, "--min-seconds", String(options.minSeconds)];
+  if (outputsStore) pack.push("--outputs-store", outputsStore, "--max-bytes", String(limits.payloadBytes));
+  const packed = await run2(pack);
   const count = /packed (\d+) proofs/.exec(packed);
   if (!count || Number(count[1]) === 0) return void 0;
+  const bundles = Number(/packed (\d+) bundles/.exec(packed)?.[1] ?? 0);
   const digest = await proofsDigest(into);
   if (options.baseline && options.baseline === digest) return { unchanged: true, files: [], bytes: 0, proofs: Number(count[1]), digest };
-  let bytes = await directoryBytes(import_node_path3.default.join(into, "proofs"));
+  const bytes = await directoryBytes(into);
   if (bytes > limits.payloadBytes) return { files: [], bytes, proofs: Number(count[1]), digest, over: true };
-  if (outputsStore) {
-    const stores = ["--store", into, "--outputs-store", outputsStore];
-    const listing = await run2(["outputs", "list", ...stores], { quiet: true });
-    const wanted = listing.split(/\r?\n/).map((line) => line.split("	")).filter((fields) => fields.length === 3 && BUNDLE_CONTENT.test(fields[0]) && /^\d{1,15}$/.test(fields[1]) && /^\d{1,15}$/.test(fields[2])).map(([content, , size]) => ({ content, size: Number(size) })).sort((a, b) => a.size - b.size || (a.content < b.content ? -1 : 1));
-    for (const bundle of wanted) {
-      if (bytes + bundle.size > limits.payloadBytes) continue;
-      const directory = import_node_path3.default.join(into, "bundles", bundle.content);
-      await (0, import_promises4.mkdir)(directory, { recursive: true, mode: 448 });
-      try {
-        await run2(["outputs", "bundle", bundle.content, "--into", directory, ...stores]);
-        bytes += await directoryBytes(directory);
-      } catch {
-        await (0, import_promises4.rm)(directory, { recursive: true, force: true });
-      }
-    }
-  }
   if (canAttest) {
     try {
       await run2(["store", "attest", "--store", into, "--scope", scope], { oidc: true });
@@ -106357,7 +106343,7 @@ async function buildPayload(options) {
     }
   }
   const files = await listFiles(into);
-  return { files, bytes: bytes + await directoryBytes(import_node_path3.default.join(into, "attest-v1.json")).catch(() => 0), proofs: Number(count[1]), digest };
+  return { files, bytes: bytes + await directoryBytes(import_node_path3.default.join(into, "attest-v1.json")).catch(() => 0), proofs: Number(count[1]), bundles, digest };
 }
 async function directoryBytes(target) {
   let stat2;
@@ -114185,7 +114171,8 @@ async function shareStore(state3, env, options) {
         root: into,
         retentionDays: retentionDays(options.inputRetention, env.STOOP_RELAY_RETENTION_DAYS)
       });
-      console.log(`stoop: relay: shared ${payload.proofs} proofs (${Math.max(1, Math.ceil(payload.bytes / 1024))} KiB) as ${safe(share.name)}${uploaded?.id ? ` (artifact ${uploaded.id})` : ""}`);
+      const bundled = payload.bundles ? ` and ${payload.bundles} bundles` : "";
+      console.log(`stoop: relay: shared ${payload.proofs} proofs${bundled} (${Math.max(1, Math.ceil(payload.bytes / 1024))} KiB) as ${safe(share.name)}${uploaded?.id ? ` (artifact ${uploaded.id})` : ""}`);
     }
   } catch (error2) {
     const text = describe(error2);

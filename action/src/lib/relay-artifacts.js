@@ -277,41 +277,28 @@ async function seedBundles(root, bundles, base) {
  * Builds this job's payload under `into`: the proofs that ran long enough, the bundles they name
  * while the payload stays under its size, and an attestation when the job can mint one. Resolves
  * to nothing when there is nothing to share.
+ * `store pack` does the choosing: it knows which proofs it kept, and it reads the bundles through
+ * the proof store they were recorded with. A packed copy is another store, and the outputs store
+ * refuses to be read through it.
  * A payload whose proofs equal `baseline` is not built further: the job has nothing the others lack.
  * @param {{run: (args: string[], options?: object) => Promise<string>, store: string, outputsStore?: string,
  *          into: string, minSeconds: number, canAttest: boolean, scope: string, baseline?: string, limits?: object}} options
- * @returns {Promise<{files: string[], bytes: number, proofs: number, digest: string, unchanged?: boolean, over?: boolean} | undefined>}
+ * @returns {Promise<{files: string[], bytes: number, proofs: number, bundles?: number, digest: string, unchanged?: boolean, over?: boolean} | undefined>}
  */
 export async function buildPayload(options) {
   const {run, store, outputsStore, into, scope, canAttest} = options;
   const limits = {...RELAY_LIMITS, ...options.limits};
   await rm(into, {recursive: true, force: true});
-  const packed = await run(['store', 'pack', '--store', store, '--into', into, '--min-seconds', String(options.minSeconds)]);
+  const pack = ['store', 'pack', '--store', store, '--into', into, '--min-seconds', String(options.minSeconds)];
+  if (outputsStore) pack.push('--outputs-store', outputsStore, '--max-bytes', String(limits.payloadBytes));
+  const packed = await run(pack);
   const count = /packed (\d+) proofs/.exec(packed);
   if (!count || Number(count[1]) === 0) return undefined;
+  const bundles = Number(/packed (\d+) bundles/.exec(packed)?.[1] ?? 0);
   const digest = await proofsDigest(into);
   if (options.baseline && options.baseline === digest) return {unchanged: true, files: [], bytes: 0, proofs: Number(count[1]), digest};
-  let bytes = await directoryBytes(path.join(into, 'proofs'));
+  const bytes = await directoryBytes(into);
   if (bytes > limits.payloadBytes) return {files: [], bytes, proofs: Number(count[1]), digest, over: true};
-  if (outputsStore) {
-    const stores = ['--store', into, '--outputs-store', outputsStore];
-    const listing = await run(['outputs', 'list', ...stores], {quiet: true});
-    const wanted = listing.split(/\r?\n/).map((line) => line.split('\t'))
-      .filter((fields) => fields.length === 3 && BUNDLE_CONTENT.test(fields[0]) && /^\d{1,15}$/.test(fields[1]) && /^\d{1,15}$/.test(fields[2]))
-      .map(([content, , size]) => ({content, size: Number(size)}))
-      .sort((a, b) => a.size - b.size || (a.content < b.content ? -1 : 1));
-    for (const bundle of wanted) {
-      if (bytes + bundle.size > limits.payloadBytes) continue;
-      const directory = path.join(into, 'bundles', bundle.content);
-      await mkdir(directory, {recursive: true, mode: 0o700});
-      try {
-        await run(['outputs', 'bundle', bundle.content, '--into', directory, ...stores]);
-        bytes += await directoryBytes(directory);
-      } catch {
-        await rm(directory, {recursive: true, force: true});
-      }
-    }
-  }
   if (canAttest) {
     try {
       await run(['store', 'attest', '--store', into, '--scope', scope], {oidc: true});
@@ -320,7 +307,7 @@ export async function buildPayload(options) {
     }
   }
   const files = await listFiles(into);
-  return {files, bytes: bytes + (await directoryBytes(path.join(into, 'attest-v1.json')).catch(() => 0)), proofs: Number(count[1]), digest};
+  return {files, bytes: bytes + (await directoryBytes(path.join(into, 'attest-v1.json')).catch(() => 0)), proofs: Number(count[1]), bundles, digest};
 }
 
 async function directoryBytes(target) {

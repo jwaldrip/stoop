@@ -148,6 +148,22 @@ test('the post step shares the long proofs of a changed store as one artifact an
   await assert.rejects(readFile(path.join(upload.root, 'proofs', 'key0.json')), /ENOENT/);
 });
 
+test('the bundles the pack wrote travel in the same artifact and are reported', async () => {
+  const api = shareApi({listed: []});
+  const ctx = await context({STUB_PACK_PROOFS: '2', STUB_PACK_BUNDLES: '2', STUB_LOG: path.join(root, 'bundles.log')}, {shareApi: api, outputsPublish: true});
+  const state = await setup(ctx);
+  ctx.env.STUB_PACK_SALT = 'recorded-here';
+  const lines = await capture(async () => { await finish({...ctx, state}); });
+  const [upload] = api.calls.upload;
+  assert.equal(upload.files.filter((file) => file.includes(`${path.sep}bundles${path.sep}`)).length, 2);
+  assert.match(lines.join('\n'), /relay: shared 2 proofs and 2 bundles \(\d+ KiB\)/);
+  // The pack reads the bundles through the job's own outputs store and the real proof store.
+  const pack = (await readFile(path.join(root, 'bundles.log'), 'utf8')).trim().split('\n').map(JSON.parse)
+    .filter((args) => args[0] === 'store' && args[1] === 'pack').pop();
+  assert.equal(pack[pack.indexOf('--store') + 1], state.store);
+  assert.equal(pack[pack.indexOf('--outputs-store') + 1], state.outputs.store);
+});
+
 test('the post step uploads nothing when the eligible proofs are the ones the job started with', async () => {
   const api = shareApi({listed: []});
   const ctx = await context({STUB_PACK_PROOFS: '2'}, {shareApi: api});

@@ -165,7 +165,8 @@ async function shareStore(state, env, options) {
     } else {
       const uploaded = await api.upload({name: share.name, files: payload.files, root: into,
         retentionDays: retentionDays(options.inputRetention, env.STOOP_RELAY_RETENTION_DAYS)});
-      console.log(`stoop: relay: shared ${payload.proofs} proofs (${Math.max(1, Math.ceil(payload.bytes / 1024))} KiB) as ${safe(share.name)}${uploaded?.id ? ` (artifact ${uploaded.id})` : ''}`);
+      const bundled = payload.bundles ? ` and ${payload.bundles} bundles` : '';
+      console.log(`stoop: relay: shared ${payload.proofs} proofs${bundled} (${Math.max(1, Math.ceil(payload.bytes / 1024))} KiB) as ${safe(share.name)}${uploaded?.id ? ` (artifact ${uploaded.id})` : ''}`);
     }
   } catch (error) {
     const text = describe(error);

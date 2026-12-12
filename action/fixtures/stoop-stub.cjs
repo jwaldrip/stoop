@@ -42,7 +42,15 @@ if (args[0] === '--version') {
   } else {
     fs.mkdirSync(into, {recursive: true});
   }
+  // `store pack` also writes the bundles the packed proofs name when it is given an outputs store.
+  const bundles = count > 0 && args.includes('--outputs-store') ? Number(process.env.STUB_PACK_BUNDLES || 0) : 0;
+  for (let index = 0; index < bundles; index += 1) {
+    const directory = path.join(into, 'bundles', String(index + 1).repeat(64), 'objects');
+    fs.mkdirSync(directory, {recursive: true});
+    fs.writeFileSync(path.join(directory, 'member'), `bundle ${index}`);
+  }
   console.log(`stoop: packed ${count} proofs under ${count} commands; left out 0 shorter than ${args[args.indexOf('--min-seconds') + 1]} s and 0 the secret guard refused`);
+  if (bundles > 0) console.log(`stoop: packed ${bundles} bundles (${bundles * 8} bytes); left out 0`);
 } else if (args[0] === 'store' && args[1] === 'merge') {
   const from = args[args.indexOf('--from') + 1];
   fs.appendFileSync(process.env.STUB_MERGE_LOG || path.join(require('node:os').tmpdir(), 'stub-merge.log'), `${from}\n`);

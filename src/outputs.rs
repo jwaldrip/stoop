@@ -696,6 +696,102 @@ pub fn export_bundle(
     }
 }
 
+/// What `pack_bundles` wrote and what it left out.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PackedBundles {
+    pub bundles: usize,
+    /// Bytes on disk under the bundle directories, manifests included.
+    pub bytes: u64,
+    /// Named but not packed: not in the outputs store, damaged, or past the budget.
+    pub left_out: usize,
+}
+
+/// Writes into `into/bundles/<content>` the bundles `contents` names, smallest first, while the
+/// bytes on disk stay within `budget`. The proof store and the outputs store are the ones the
+/// proofs were recorded with, so a store that belongs to another proof store is still refused. A
+/// bundle that is missing, damaged or over the budget is left out and the rest are still packed.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn pack_bundles(
+    root: &Path,
+    proof_store: &Path,
+    outputs: &Path,
+    explicit: bool,
+    contents: &std::collections::BTreeSet<String>,
+    into: &Path,
+    budget: u64,
+) -> Result<PackedBundles, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut available = list_bundles(root, proof_store, outputs, explicit)?;
+        available.retain(|bundle| contents.contains(&bundle.content));
+        available.sort_by(|a, b| {
+            a.bytes
+                .cmp(&b.bytes)
+                .then_with(|| a.content.cmp(&b.content))
+        });
+        let mut packed = PackedBundles {
+            left_out: contents.len().saturating_sub(available.len()),
+            ..PackedBundles::default()
+        };
+        for bundle in available {
+            // The listing counts objects only; the manifest comes on top, so the real size is
+            // measured once the bundle is written.
+            if packed.bytes.saturating_add(bundle.bytes) > budget {
+                packed.left_out += 1;
+                continue;
+            }
+            let directory = into.join("bundles").join(&bundle.content);
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&directory)
+                .map_err(|error| format!("cannot write {}: {error}", directory.display()))?;
+            let size = export_bundle(
+                root,
+                proof_store,
+                outputs,
+                explicit,
+                &bundle.content,
+                &directory,
+            )
+            .ok()
+            .and_then(|_| tree_bytes(&directory));
+            match size {
+                Some(size) if packed.bytes.saturating_add(size) <= budget => {
+                    packed.bundles += 1;
+                    packed.bytes += size;
+                }
+                _ => {
+                    let _ = std::fs::remove_dir_all(&directory);
+                    packed.left_out += 1;
+                }
+            }
+        }
+        Ok(packed)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, proof_store, outputs, explicit, contents, into, budget);
+        Err("outputs bundles are unavailable on this platform".into())
+    }
+}
+
+/// The bytes of every file under `path`; links are not followed.
+#[cfg(unix)]
+fn tree_bytes(path: &Path) -> Option<u64> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_dir() {
+        return Some(metadata.len());
+    }
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path).ok()? {
+        total = total.saturating_add(tree_bytes(&entry.ok()?.path())?);
+    }
+    Some(total)
+}
+
 /// Where a log is kept and read: the stores a capture uses.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct LogStore<'a> {
@@ -9220,6 +9316,115 @@ mod log_store_tests {
             serde_json::from_str(r#"{"created":1,"argv":[],"env":{},"inputs":[]}"#).unwrap();
         proof.log = log;
         proof
+    }
+
+    #[test]
+    fn packing_writes_only_the_named_bundles_smallest_first_within_the_budget() {
+        use std::collections::BTreeSet;
+        let dir = Dir::new();
+        let (proof_store, outputs) = dir.store();
+        let spec = spec(&dir.0, &proof_store, &outputs);
+        let long: String = (0..3000)
+            .map(|n| format!("line {n} {}\n", n * 7919 % 10007))
+            .collect();
+        let small = store_log(&spec, 7, &body("small\n")).unwrap();
+        let large = store_log(&spec, 8, &body(&long)).unwrap();
+        let unnamed = store_log(&spec, 9, &body("not named\n")).unwrap();
+        let (small, large, unnamed) = (
+            small.reference.clone(),
+            large.reference.clone(),
+            unnamed.reference.clone(),
+        );
+        assert!(large.size > small.size);
+        let store = crate::proof::Store::new(proof_store.clone());
+        for (key, log) in [("a", &small), ("b", &large), ("c", &unnamed)] {
+            store.save(key, proof_with(Some(log.clone()))).unwrap();
+        }
+        // The proofs of the unnamed log are not part of the payload, and one name is not in the
+        // store at all.
+        let missing = "f".repeat(64);
+        let names: BTreeSet<String> = [
+            small.content().unwrap(),
+            large.content().unwrap(),
+            missing.clone(),
+        ]
+        .into_iter()
+        .collect();
+
+        let all = dir.0.join("all");
+        let packed = pack_bundles(
+            &dir.0,
+            &proof_store,
+            &outputs,
+            false,
+            &names,
+            &all,
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!((packed.bundles, packed.left_out), (2, 1));
+        let listed: Vec<String> = std::fs::read_dir(all.join("bundles"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(listed.contains(&small.content().unwrap()));
+        assert!(listed.contains(&large.content().unwrap()));
+        assert!(
+            !listed.contains(&unnamed.content().unwrap()),
+            "an unnamed bundle travelled"
+        );
+        assert_eq!(packed.bytes, tree_bytes(&all.join("bundles")).unwrap());
+        let object = small.object.as_ref().unwrap();
+        assert_eq!(
+            std::fs::read(
+                all.join("bundles")
+                    .join(small.content().unwrap())
+                    .join("objects")
+                    .join(&object[..2])
+                    .join(&object[2..])
+            )
+            .unwrap(),
+            std::fs::read(dir.object(&small)).unwrap()
+        );
+
+        // A budget that holds the small bundle and not the large one keeps the small one.
+        let small_bytes = tree_bytes(&all.join("bundles").join(small.content().unwrap())).unwrap();
+        let tight = dir.0.join("tight");
+        let packed = pack_bundles(
+            &dir.0,
+            &proof_store,
+            &outputs,
+            false,
+            &names,
+            &tight,
+            small_bytes,
+        )
+        .unwrap();
+        assert_eq!((packed.bundles, packed.left_out), (1, 2));
+        assert!(tight
+            .join("bundles")
+            .join(small.content().unwrap())
+            .is_dir());
+        assert!(!tight
+            .join("bundles")
+            .join(large.content().unwrap())
+            .exists());
+
+        // The outputs belong to the proof store they were recorded with. A packed copy of it is
+        // another store, and nothing is read through it.
+        let copy = dir.0.join("copy");
+        std::fs::create_dir_all(copy.join("proofs")).unwrap();
+        let refused = pack_bundles(
+            &dir.0,
+            &copy,
+            &outputs,
+            false,
+            &names,
+            &dir.0.join("none"),
+            u64::MAX,
+        )
+        .unwrap_err();
+        assert!(refused.contains("another proof store"), "{refused}");
     }
 
     #[test]

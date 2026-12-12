@@ -474,6 +474,9 @@ pub(crate) struct RelaySelection {
     pub short: usize,
     /// Proofs the capture guard refused.
     pub secret: usize,
+    /// The cache entries the kept proofs name: the digest of each set of outputs and of each log.
+    /// A job that restores one of these proofs needs the entry, so they travel with the proofs.
+    pub contents: std::collections::BTreeSet<String>,
 }
 
 /// What merging a relay payload added to a store.
@@ -911,6 +914,14 @@ impl Store {
                     selection.secret += 1;
                     continue;
                 }
+                if let Some(content) = proof.restore.as_ref().and_then(|r| r.content.as_deref()) {
+                    selection
+                        .contents
+                        .insert(content.strip_prefix("o-").unwrap_or(content).to_owned());
+                }
+                if let Some(content) = proof.log.as_ref().and_then(|log| log.content()) {
+                    selection.contents.insert(content);
+                }
                 kept.push(proof);
             }
             if kept.is_empty() {
@@ -1201,10 +1212,30 @@ mod tests {
     fn a_relay_payload_keeps_only_long_proofs_without_secrets() {
         let local = store("relay-select-from");
         let payload = store("relay-select-into");
+        let named = |digit: &str| crate::log::LogRef {
+            v: 1,
+            created: 1,
+            object: Some(digit.repeat(64)),
+            size: 10,
+            bytes: 10,
+            elided: 0,
+        };
         let mut long = proof("long");
         long.duration_ms = Some(90_000);
+        long.log = Some(named("a"));
+        long.restore = Some(crate::outputs::Restore {
+            v: 1,
+            roots: vec!["out".into()],
+            manifest: format!("m-{}", "b".repeat(64)),
+            entries: 1,
+            bytes: 1,
+            mac: None,
+            content: Some(format!("o-{}", "c".repeat(64))),
+            derived: false,
+        });
         let mut short = proof("short");
         short.duration_ms = Some(2_000);
+        short.log = Some(named("d"));
         let mut unknown = proof("unknown");
         unknown.duration_ms = None;
         let mut leaking = proof("leaking");
@@ -1232,7 +1263,12 @@ mod tests {
                 keys: 1,
                 proofs: 1,
                 short: 2,
-                secret: 2
+                secret: 2,
+                // The set of outputs and the log the kept proof names, and nothing a left-out
+                // proof names.
+                contents: ["c".repeat(64), crate::log::object_content(&"a".repeat(64))]
+                    .into_iter()
+                    .collect(),
             }
         );
         assert_eq!(identities(&payload.load("keeps")), identities(&[long]));

@@ -287,14 +287,14 @@ function fakeRun(over = {}) {
       const into = args[args.indexOf('--into') + 1];
       await mkdir(path.join(into, 'proofs'), {recursive: true});
       await writeFile(path.join(into, 'proofs', 'a.json'), over.proof ?? 'proof');
-      return `stoop: packed ${over.packed ?? 1} proofs under 1 commands; left out 0 shorter than 60 s and 0 the secret guard refused`;
-    }
-    if (args[0] === 'outputs' && args[1] === 'list') return over.listing ?? '';
-    if (args[0] === 'outputs' && args[1] === 'bundle') {
-      const into = args[args.indexOf('--into') + 1];
-      await mkdir(path.join(into, 'objects'), {recursive: true});
-      await writeFile(path.join(into, 'objects', 'm'), 'x'.repeat(over.bundleBytes ?? 10));
-      return '';
+      const bundles = over.bundles ?? [];
+      for (const {content, bytes} of bundles) {
+        await mkdir(path.join(into, 'bundles', content, 'objects'), {recursive: true});
+        await writeFile(path.join(into, 'bundles', content, 'objects', 'm'), 'x'.repeat(bytes));
+      }
+      const total = bundles.reduce((sum, bundle) => sum + bundle.bytes, 0);
+      return `stoop: packed ${over.packed ?? 1} proofs under 1 commands; left out 0 shorter than 60 s and 0 the secret guard refused`
+        + (bundles.length ? `\nstoop: packed ${bundles.length} bundles (${total} bytes); left out 0` : '');
     }
     if (args[1] === 'attest') {
       await writeFile(path.join(args[args.indexOf('--store') + 1], 'attest-v1.json'), 'token');
@@ -308,26 +308,43 @@ function fakeRun(over = {}) {
 const build = (run, over = {}) => buildPayload({run, store: 's', outputsStore: 'o', into: path.join(root, `out-${Math.random()}`),
   minSeconds: 60, canAttest: false, scope: 's', ...over});
 
-test('a payload is the proofs, the smallest bundles that fit, and an attestation when the job can mint one', async () => {
-  const listing = [`${digest('1')}\t1\t10`, `${digest('2')}\t1\t4000`, `${digest('3')}\t1\t900`, 'garbage', `${digest('4')}\t1\tx`].join('\n');
-  const {run, calls} = fakeRun({listing, bundleBytes: 7});
+test('a payload is the proofs, the bundles store pack wrote, and an attestation when the job can mint one', async () => {
+  const bundles = [{content: digest('1'), bytes: 10}, {content: digest('3'), bytes: 900}];
+  const {run, calls} = fakeRun({bundles});
   const payload = await build(run, {limits: {payloadBytes: 1100}, canAttest: true});
   assert.equal(payload.proofs, 1);
-  const names = payload.files.map((file) => path.relative(path.dirname(path.dirname(payload.files[0])), file));
-  void names;
-  const bundled = calls.filter((call) => call.args[1] === 'bundle').map((call) => call.args[2]);
-  // The 4000 byte bundle does not fit under 1100 bytes; the others do, smallest first.
-  assert.deepEqual(bundled, [digest('1'), digest('3')]);
+  assert.equal(payload.bundles, 2);
+  // The pack reads the bundles through the store the proofs were recorded with, never through the
+  // packed copy, and within the budget the payload leaves it.
+  const pack = calls[0].args;
+  assert.deepEqual(pack.slice(0, 4), ['store', 'pack', '--store', 's']);
+  assert.equal(pack[pack.indexOf('--outputs-store') + 1], 'o');
+  assert.equal(pack[pack.indexOf('--max-bytes') + 1], '1100');
+  assert.equal(calls.some((call) => call.args[0] === 'outputs'), false);
+  assert.ok(payload.files.some((file) => file.includes(digest('3'))));
   assert.ok(calls.some((call) => call.args[1] === 'attest' && call.options.oidc === true));
   assert.ok(payload.files.some((file) => file.endsWith('attest-v1.json')));
   assert.ok(payload.files.some((file) => file.endsWith(path.join('proofs', 'a.json'))));
-  const listed = calls.find((call) => call.args[0] === 'outputs' && call.args[1] === 'list');
-  assert.deepEqual(listed.args.slice(2), ['--store', calls[0].args[calls[0].args.indexOf('--into') + 1], '--outputs-store', 'o']);
 
   const quiet = fakeRun();
   const without = await build(quiet.run);
+  assert.equal(without.bundles, 0);
   assert.equal(without.files.some((file) => file.endsWith('attest-v1.json')), false);
   assert.equal(quiet.calls.some((call) => call.args[1] === 'attest'), false);
+});
+
+test('no bundles are asked for when the job has no outputs store', async () => {
+  const {run, calls} = fakeRun();
+  await build(run, {outputsStore: undefined});
+  assert.equal(calls[0].args.includes('--outputs-store'), false);
+  assert.equal(calls[0].args.includes('--max-bytes'), false);
+});
+
+test('a payload that is over the size limit once its bundles are in is not shared', async () => {
+  const {run} = fakeRun({bundles: [{content: digest('2'), bytes: 4000}]});
+  const payload = await build(run, {limits: {payloadBytes: 1100}});
+  assert.equal(payload.over, true);
+  assert.deepEqual(payload.files, []);
 });
 
 test('nothing is built when no proof ran long enough or the proofs are the ones the job started with', async () => {
@@ -348,12 +365,3 @@ test('proofs over the size limit are not shared', async () => {
   assert.deepEqual(payload.files, []);
 });
 
-test('a failing bundle is left out, not fatal', async () => {
-  const {run} = fakeRun({listing: `${digest('5')}\t1\t10`});
-  const failing = async (args, options) => {
-    if (args[1] === 'bundle') throw new Error('bundle failed');
-    return run(args, options);
-  };
-  const payload = await build(failing);
-  assert.equal(payload.files.some((file) => file.includes(digest('5'))), false);
-});
