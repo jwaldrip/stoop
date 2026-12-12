@@ -114943,7 +114943,8 @@ async function setup(options) {
     let cacheFingerprint;
     if (!installed.shim && resolved.mode !== "off" && validScope(keys.scope)) {
       cacheFingerprint = await fingerprint(store);
-      const shared = await shareProofs({ options: { ...options, restoredKey: state3.restoredKey }, env, installed, keys, store, base, role: role.role });
+      const used = state3.storeState === "restored" || state3.storeState === "verified";
+      const shared = await shareProofs({ options: { ...options, restoredKey: used ? state3.restoredKey : void 0 }, env, installed, keys, store, base, role: role.role });
       state3.share = shared;
       if (!shared.merged) cacheFingerprint = void 0;
       state3.relay = await outputsRelay({ options, env, coreApi, cacheApi, actionDir, base });

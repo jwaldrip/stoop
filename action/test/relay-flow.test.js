@@ -130,6 +130,27 @@ test('without a token or with a refused listing the job runs as it would without
   assert.match(bareLines.join('\n'), /no token to list artifacts with/);
 });
 
+test('a cache entry the job refused does not stop the relay, and one it used still does', async () => {
+  const restoring = {...cacheApi, async resolve() { return {key: 'stoop-0.4.0-test-Linux-X64-test.600-1', location: 'https://example.invalid/cache'}; }};
+  const unpackArchive = async (_archive, stage) => {
+    await mkdir(stage, {recursive: true});
+    await writeFile(path.join(stage, 'proof'), 'cached');
+  };
+  const joined = async (verifyCode) => {
+    const api = shareApi();
+    const ctx = await context({ACTIONS_ID_TOKEN_REQUEST_URL: 'https://example.invalid/', STUB_VERIFY_CODE: verifyCode}, {shareApi: api, cacheApi: restoring, unpackArchive});
+    return {api, state: await setup(ctx)};
+  };
+  // The restored store fails verification: the cache gave nothing, so the older artifact is still asked for.
+  const refused = await joined('1');
+  assert.equal(refused.state.storeState, 'cold');
+  assert.deepEqual(refused.api.calls.download, [10]);
+  // The control: a verified store from a newer run already holds what the artifact has.
+  const used = await joined('0');
+  assert.equal(used.state.storeState, 'restored');
+  assert.deepEqual(used.api.calls.download, []);
+});
+
 test('the post step shares the long proofs of a changed store as one artifact and cleans up after itself', async () => {
   const api = shareApi({listed: []});
   const ctx = await context({STUB_PACK_PROOFS: '2'}, {shareApi: api, inputRetention: '2'});

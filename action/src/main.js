@@ -318,7 +318,9 @@ export async function setup(options) {
     let cacheFingerprint;
     if (!installed.shim && resolved.mode !== 'off' && validScope(keys.scope)) {
       cacheFingerprint = await fingerprint(store);
-      const shared = await shareProofs({options: {...options, restoredKey: state.restoredKey}, env, installed, keys, store, base, role: role.role});
+      // A cache entry the job refused gave it nothing, so it does not make the artifacts older news.
+      const used = state.storeState === 'restored' || state.storeState === 'verified';
+      const shared = await shareProofs({options: {...options, restoredKey: used ? state.restoredKey : undefined}, env, installed, keys, store, base, role: role.role});
       state.share = shared;
       // Proofs merged from other refs are news to this ref's cache: they are saved with the rest.
       if (!shared.merged) cacheFingerprint = undefined;
