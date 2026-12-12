@@ -712,6 +712,12 @@ pub fn check_many(root: &Path, paths: &[String]) -> HashMap<String, OidBasis> {
         .collect()
 }
 
+/// An unknown or nonempty directory may hide an attribute source.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub fn directory_removal_invalidates(path: &Path) -> bool {
+    !std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
 /// The configuration and attribute files Git reads from outside the repository. `git var -l` names
 /// them whether or not they exist, so a file the run creates is watched too. Git's system files are
 /// also watched by their fixed names, whatever the report says. A relative name, or a report without

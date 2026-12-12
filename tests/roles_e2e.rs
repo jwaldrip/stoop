@@ -1182,7 +1182,11 @@ fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
     let before = fs::read(work.proof_path()).unwrap();
     fs::write(work.root.join("input"), b"changed").unwrap();
     for (check, fail) in [(false, false), (false, true), (true, false), (true, true)] {
-        let options: &[&str] = if check { &["--no-record"] } else { &[] };
+        let options: &[&str] = if check {
+            &["--observer", "overlay", "--no-record"]
+        } else {
+            &["--observer", "overlay"]
+        };
         let mut command = work.command("run", options, SCRIPT);
         support::fail_overlay_start(&mut command, &work.base);
         let output = command
@@ -1207,7 +1211,7 @@ fn unavailable_overlay_keeps_prior_proof_for_record_and_check_runs() {
 #[test]
 fn unavailable_overlay_without_a_prior_proof_stores_no_proof() {
     let work = Workspace::new();
-    let mut command = work.command("run", &[], SCRIPT);
+    let mut command = work.command("run", &["--observer", "overlay"], SCRIPT);
     support::fail_overlay_start(&mut command, &work.base);
     let output = command.env("CONTROL", "fail").output().unwrap();
     let err = stderr(&output);
