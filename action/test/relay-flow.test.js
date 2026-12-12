@@ -1,4 +1,4 @@
-import test from 'node:test';
+import baseTest from 'node:test';
 import assert from 'node:assert/strict';
 import {chmod, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
 import os from 'node:os';
@@ -7,6 +7,12 @@ import {fileURLToPath} from 'node:url';
 import {setup} from '../src/main.js';
 import {finish} from '../src/post.js';
 import {fingerprint} from '../src/lib/store.js';
+
+// The relay does not run on Windows, and the stub binary these tests drive is a shell script.
+const skip = process.platform === 'win32' && 'the relay does not run on Windows';
+const test = (name, run) => baseTest(name, {skip}, run);
+test.before = baseTest.before;
+test.after = baseTest.after;
 
 const actionDir = fileURLToPath(new URL('..', import.meta.url));
 const stub = path.join(actionDir, 'fixtures', 'stoop-stub.cjs');
