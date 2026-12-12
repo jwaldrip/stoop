@@ -18,7 +18,14 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.12.0</h2>
+<h2 id="shipped">Released in 0.13.0</h2>
+<ul>
+  <li>A command under the ptrace tracer sees its signals untouched. The 0.12.0 tracer took SIGSTOP and SIGTRAP for its own, so a process that stopped itself kept running and a SIGTRAP the program raised never reached it. The tracer now seizes the command, leaves a group-stop stopped until SIGCONT, and passes every signal on. The one difference from an untraced run is that <code>ps</code> shows a stopped process as <code>t</code>, stopped by a tracer, instead of <code>T</code>.</li>
+  <li>A command under the overlay no longer leaves zombies behind. The overlay runs the command in its own PID namespace, and the process that adopts every orphan there never reaped them, so a killed orphan stayed in state <code>Z</code> and <code>kill(pid, 0)</code> kept answering for it. The namespace init and the <code>fuse-host</code> guard now reap what they adopt, in every tier.</li>
+  <li>The Action shares long-running proofs between refs through workflow artifacts. A cache is scoped to the ref that saved it, so a merge queue run never saw the proofs of the pull request that did the same work. A record job that is not on the default branch packs the proofs that ran at least 60 seconds, with the logs and output bundles they name, and a later job takes the newest ones from this repository. It is on for private repositories and off for public ones unless <code>relay: on</code>. <code>relay: off</code> or <code>STOOP_RELAY=off</code> turns it off anywhere.</li>
+</ul>
+
+<h2 id="release-0-12-0">Released in 0.12.0</h2>
 <ul>
   <li>Tracing now works where the overlay cannot start. On Linux x86-64 and arm64, <code>--observer auto</code> records with the ptrace tracer when the overlay has no mount to use: no user namespaces, no <code>/dev/fuse</code>, a masked <code>/proc</code>, or a sandbox with <code>no_new_privs</code>. The tracer needs no mount and no privilege, and the run says so on stderr. <code>--observer overlay</code> turns the fallback off and <code>--observer ptrace</code> forces it. <code>stoop doctor</code> reports whether the tracer is available.</li>
   <li>A proof names the observer that made it. A tracer proof is never read as an overlay proof, and the reverse, so a skip always rests on the observer that watched the run.</li>
