@@ -82,7 +82,7 @@ const KILL_AN_ORPHAN: &str = "sh -c 'sleep 60 & echo $! > pid'; p=$(cat pid); ki
 /// the group, because a script without a terminal has no job control.
 const KILL_A_GROUP: &str = "setsid sh -c 'sleep 60 & echo $! > a; sleep 60 & echo $! > b' & \
      g=$!; wait $g; sleep 0.3; \
-     if kill -KILL -- -$g; then echo 'group kill: ok'; else echo 'group kill: failed'; fi; \
+     echo \"group: $g\"; if /bin/kill -KILL -- -$g; then echo 'group kill: ok'; else echo 'group kill: failed'; fi; \
      n=0; for f in a b; do p=$(cat $f); i=0; \
      while kill -0 $p 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; \
      if kill -0 $p 2>/dev/null; then n=$((n+1)); fi; done; echo \"group members left: $n\"";

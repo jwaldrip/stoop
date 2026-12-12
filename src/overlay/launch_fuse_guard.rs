@@ -849,6 +849,34 @@ fn kill_descendants(
     }
 }
 
+/// Reaps every exited child of the guard except the command and the helpers it started with.
+/// The guard is a subreaper, so a process whose parent exits is adopted here, and nothing else
+/// would wait for it: a killed orphan would stay a zombie and kill(pid, 0) would keep answering
+/// for it. An exited child is looked at without being reaped, so the command's status and a
+/// helper's exit stay for the code that owns them.
+fn reap_orphans(command: i32, helpers: &HashSet<i32>) {
+    loop {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_ALL,
+                0,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            return;
+        }
+        let pid = unsafe { info.si_pid() };
+        if pid == 0 || pid == command || helpers.contains(&pid) {
+            return;
+        }
+        let mut raw = 0;
+        unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
+    }
+}
+
 fn command(req: &Request) -> io::Result<Command> {
     if req.argv.is_empty()
         || req.roots.is_empty()
@@ -926,6 +954,8 @@ fn run_command(
         .filter(|p| p.parent == guard)
         .map(|p| (p.pid, p.start))
         .collect();
+    let mut helper_pids: HashSet<i32> = helpers.iter().map(|(pid, _)| *pid).collect();
+    helper_pids.extend(mounts.iter().map(|mount| mount.helper.id() as i32));
     let mut pipe = [0; 2];
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
         return (None, Some(io::Error::last_os_error().to_string()), false);
@@ -1062,6 +1092,7 @@ fn run_command(
             error = Some(io::Error::last_os_error().to_string());
             break;
         }
+        reap_orphans(pid, &helper_pids);
         for mount in mounts.iter_mut() {
             match mount.helper.try_wait() {
                 Ok(None) => (),
