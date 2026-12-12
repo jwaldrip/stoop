@@ -66,10 +66,10 @@ A proof names the observer that made it, and is read only by that observer: a tr
 
 The GitHub Action shares proofs between refs through workflow artifacts (see the [CI recipes](https://stoop.build/docs/ci.html#relay)). Two commands do the work and can be used by other integrations:
 
-- `stoop store pack --store DIR --into NEW_DIR [--min-seconds N]` copies into a new directory the proofs that ran at least N seconds (default 60), leaving out any proof whose text or paths the capture guard refuses. Only `proofs/` is written; it prints how many proofs it kept and left out. Unix only.
+- `stoop store pack --store DIR --into NEW_DIR [--min-seconds N] [--outputs-store DIR] [--max-bytes N]` copies into a new directory the proofs that ran at least N seconds (default 60), leaving out any proof whose text or paths the capture guard refuses. It also copies, from the outputs store the proofs were recorded with, the log and output bundles those proofs name, smallest first, while proofs and bundles together stay within N bytes. `proofs/` and `bundles/` are all it writes; it prints how many proofs and bundles it kept and how many it left out. A bundle that is missing or does not fit is left out and the proofs are still packed. Unix only.
 - `stoop store merge --store DIR --from PACKED_DIR` merges the proofs under `PACKED_DIR/proofs` into the store, newest first per key. It refuses a file that is not a proof for its own name and bounds the payload, so a hostile directory can add proofs and nothing else.
 
-The log and output bundles a proof names are not in `proofs/`; the Action adds them with `stoop outputs bundle` and verifies every digest on the way back in.
+Bundles are read through the proof store they were recorded with: the outputs store belongs to one proof store, and a packed copy is another. Every digest is verified when a bundle is written and again when the Action's outputs relay hands it to the CLI.
 
 ## Building and running on Windows
 
