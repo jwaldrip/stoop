@@ -78,9 +78,11 @@ const KILL_AN_ORPHAN: &str = "sh -c 'sleep 60 & echo $! > pid'; p=$(cat pid); ki
      else echo 'orphan: gone'; fi";
 
 /// A process group whose leader has exited, killed as a group. The members are orphans, and each
-/// must stop existing: kill(pid, 0) keeps answering for a zombie that nothing reaped.
-const KILL_A_GROUP: &str = "set -m; sh -c 'sleep 60 & echo $! > a; sleep 60 & echo $! > b' & \
-     g=$!; wait $g; sleep 0.3; kill -KILL -- -$g || echo 'group kill: failed'; \
+/// must stop existing: kill(pid, 0) keeps answering for a zombie that nothing reaped. setsid makes
+/// the group, because a script without a terminal has no job control.
+const KILL_A_GROUP: &str = "setsid sh -c 'sleep 60 & echo $! > a; sleep 60 & echo $! > b' & \
+     g=$!; wait $g; sleep 0.3; \
+     if kill -KILL -- -$g; then echo 'group kill: ok'; else echo 'group kill: failed'; fi; \
      n=0; for f in a b; do p=$(cat $f); i=0; \
      while kill -0 $p 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; \
      if kill -0 $p 2>/dev/null; then n=$((n+1)); fi; done; echo \"group members left: $n\"";
@@ -106,6 +108,12 @@ fn an_orphaned_process_group_leaves_no_member_behind() {
     for overlay in [false, true] {
         let out = w.run(overlay, KILL_A_GROUP);
         assert!(out.status.success(), "overlay={overlay}\n{}", lines(&out));
+        assert_eq!(
+            answer(&out, "group kill:"),
+            "ok",
+            "overlay={overlay}\n{}",
+            lines(&out)
+        );
         assert_eq!(
             answer(&out, "group members left:"),
             "0",

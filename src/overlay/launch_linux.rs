@@ -799,7 +799,7 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         });
     }
     writeln!(control, "starting")?;
-    let child = match child.spawn() {
+    let mut child = match child.spawn() {
         Ok(child) => child,
         Err(error) => {
             writeln!(control, "not_started {error}")?;
@@ -821,26 +821,8 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         unsafe { libc::_exit(99) };
     }
     writeln!(control, "started")?;
-    // This process is pid 1 of its PID namespace, so every process whose parent exits is
-    // adopted here. Nothing else would ever wait for them: a killed orphan would stay a zombie,
-    // and kill(pid, 0) would keep answering for it. Reap whatever exits, and finish with the
-    // command, whose status is the one reported.
-    let command = child.id() as libc::pid_t;
-    let raw = loop {
-        let mut raw: libc::c_int = 0;
-        let reaped = unsafe { libc::waitpid(-1, &mut raw, 0) };
-        if reaped == command {
-            break raw;
-        }
-        if reaped < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-    };
-    writeln!(control, "status {raw}")?;
+    let status = child.wait()?;
+    writeln!(control, "status {}", status.into_raw())?;
     Ok(())
 }
 
