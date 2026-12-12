@@ -77,11 +77,10 @@ const KILL_AN_ORPHAN: &str = "sh -c 'sleep 60 & echo $! > pid'; p=$(cat pid); ki
      if kill -0 $p 2>/dev/null; then echo \"orphan: alive, state $(ps -o stat= -p $p)\"; \
      else echo 'orphan: gone'; fi";
 
-/// A process group of two members, killed as a group. Each member must stop existing: kill(pid, 0)
-/// keeps answering for a zombie that nothing reaped.
-const KILL_A_GROUP: &str =
-    "set -m; sh -c 'sleep 60 & echo $! > a; sleep 60 & echo $! > b; wait' & \
-     g=$!; sleep 0.5; kill -KILL -- -$g || echo 'group kill: failed'; wait $g 2>/dev/null; \
+/// A process group whose leader has exited, killed as a group. The members are orphans, and each
+/// must stop existing: kill(pid, 0) keeps answering for a zombie that nothing reaped.
+const KILL_A_GROUP: &str = "set -m; sh -c 'sleep 60 & echo $! > a; sleep 60 & echo $! > b' & \
+     g=$!; wait $g; sleep 0.3; kill -KILL -- -$g || echo 'group kill: failed'; \
      n=0; for f in a b; do p=$(cat $f); i=0; \
      while kill -0 $p 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; \
      if kill -0 $p 2>/dev/null; then n=$((n+1)); fi; done; echo \"group members left: $n\"";
@@ -102,7 +101,7 @@ fn an_orphan_that_is_killed_is_gone_not_a_zombie() {
 }
 
 #[test]
-fn a_killed_process_group_leaves_no_member_behind() {
+fn an_orphaned_process_group_leaves_no_member_behind() {
     let w = Workspace::new();
     for overlay in [false, true] {
         let out = w.run(overlay, KILL_A_GROUP);
