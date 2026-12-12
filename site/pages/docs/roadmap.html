@@ -18,7 +18,15 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.11.0</h2>
+<h2 id="shipped">Released in 0.12.0</h2>
+<ul>
+  <li>Tracing now works where the overlay cannot start. On Linux x86-64 and arm64, <code>--observer auto</code> records with the ptrace tracer when the overlay has no mount to use: no user namespaces, no <code>/dev/fuse</code>, a masked <code>/proc</code>, or a sandbox with <code>no_new_privs</code>. The tracer needs no mount and no privilege, and the run says so on stderr. <code>--observer overlay</code> turns the fallback off and <code>--observer ptrace</code> forces it. <code>stoop doctor</code> reports whether the tracer is available.</li>
+  <li>A proof names the observer that made it. A tracer proof is never read as an overlay proof, and the reverse, so a skip always rests on the observer that watched the run.</li>
+  <li>A command running under a different primary group than the checkout's files can write through the user namespace mount. Before, the mount refused every write, because Linux refuses writes to an inode whose group the namespace does not map. A write check in the mount helper now fails the tier when writes are still refused, so <code>auto</code> moves to the next tier or the tracer instead of running a command that cannot write.</li>
+  <li>A command that does not exist, or that was already started, is never run again under the tracer.</li>
+</ul>
+
+<h2 id="release-0-11-0">Released in 0.11.0</h2>
 <ul>
   <li>Outputs are on by default. A traced run that succeeds keeps what it created, and a later skip restores it, so a build that writes <code>dist/</code> or <code>target/</code> skips on a fresh checkout. At most 256 roots and 512 MiB are picked automatically, and the Action saves each bundle as its own Actions cache entry of at most 512 MiB. <code>STOOP_NO_OUTPUTS=1</code> or <code>--no-outputs</code> turns it off.</li>
   <li>A skip replays the log. On Unix, when neither stdout nor stderr is a terminal, stoop keeps the first 1 MiB and the last 3 MiB of what the command printed as a required output of the proof, and a skip prints it again. A missing, evicted, unreachable or refused log makes the command run again, with the reason on the decision line.</li>
