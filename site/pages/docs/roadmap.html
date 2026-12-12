@@ -18,7 +18,18 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.10.0</h2>
+<h2 id="shipped">Released in 0.11.0</h2>
+<ul>
+  <li>Outputs are on by default. A traced run that succeeds keeps what it created, and a later skip restores it, so a build that writes <code>dist/</code> or <code>target/</code> skips on a fresh checkout. At most 256 roots and 512 MiB are picked automatically, and the Action saves each bundle as its own Actions cache entry of at most 512 MiB. <code>STOOP_NO_OUTPUTS=1</code> or <code>--no-outputs</code> turns it off.</li>
+  <li>A skip replays the log. On Unix, when neither stdout nor stderr is a terminal, stoop keeps the first 1 MiB and the last 3 MiB of what the command printed as a required output of the proof, and a skip prints it again. A missing, evicted, unreachable or refused log makes the command run again, with the reason on the decision line.</li>
+  <li>A secret guard sits in front of capture. It refuses a capture that holds the value of a secret-named environment variable, a PEM private key, an AWS access key id, a GitHub token or another common credential shape, and prints the path and the rule, never the value. <code>STOOP_CAPTURE_ALLOW</code> and <code>STOOP_SECRET_ENV</code> tune it.</li>
+  <li>The Action records in every job that can write the cache, so the role follows cache write access instead of the ref, the event or the attempt.</li>
+  <li>stoop does not host shared passes. <code>stoop relay start --url</code> refuses a <code>stoop.build</code> origin.</li>
+  <li>The first run after an upgrade runs every step once, because earlier proofs have no log. Shared passes carry no log yet, and a copied or moved checkout runs again while logs are on.</li>
+  <li>The macOS guard that removes the overlay mount can no longer be stopped by a diagnostic written to a pipe nobody reads, and an overlay root lock is released when its owner drops it.</li>
+</ul>
+
+<h2 id="release-0-10-0">Released in 0.10.0</h2>
 <ul>
   <li>Run options can be set from the environment: <code>STOOP_KEY</code>, <code>STOOP_ROOT</code>, <code>STOOP_MAX_AGE</code>, <code>STOOP_ENV</code>, <code>STOOP_IGNORE_ENV</code>, <code>STOOP_IGNORE</code>, <code>STOOP_PROBE</code>, <code>STOOP_ALLOW_ID_TOKEN</code>, <code>STOOP_QUIET</code> and <code>STOOP_LITERAL</code> for <code>run</code>, <code>explain</code> and <code>sh</code>. A flag wins over a scalar variable, and list variables add to the flags. A probe or ignore pattern set this way is part of the proof exactly as its flag is, and the variables themselves are not environment inputs. <code>stoop plan</code> reads them from workflow, job and step <code>env:</code>. See <a href="cli.html#option-variables">options from the environment</a>.</li>
   <li>A <code>STOOP_MAX_AGE</code> that is not a duration now stops the command before it starts, with exit 2 and the variable's name. Before, it was ignored.</li>
