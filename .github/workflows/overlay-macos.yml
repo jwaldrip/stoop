@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: jwaldrip/stoop@283a11f4239a37a1ed1336e71d19e3a6e6c236f6 # v0.5.1
+      - uses: jwaldrip/stoop@cb24f9eb8a60803e071697902debdf7765df522d # v0.11.0
         with:
           scope: overlay-macos-${{ matrix.runner }}
       - name: Build the revision under test

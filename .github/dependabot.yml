@@ -1,0 +1,19 @@
+# Keeps stoop's own jobs on the latest published stoop release. Dependabot opens
+# one pull request that moves every workflow pin (a commit SHA with a version
+# comment) to the newest release tag, and the pull request's checks run before
+# it merges. Only the stoop action is updated here.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: daily
+    allow:
+      - dependency-name: jwaldrip/stoop
+    open-pull-requests-limit: 1
+    commit-message:
+      prefix: "ci"
+    groups:
+      stoop:
+        patterns:
+          - jwaldrip/stoop
