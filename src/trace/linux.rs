@@ -1043,9 +1043,6 @@ fn run_inner<'a>(
     }
     if pid == 0 {
         unsafe {
-            if libc::ptrace(libc::PTRACE_TRACEME as _, 0, 0, 0) < 0 {
-                libc::_exit(126);
-            }
             libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
             if libc::prctl(
                 PR_SET_SECCOMP,
@@ -1057,6 +1054,7 @@ fn run_inner<'a>(
             {
                 libc::_exit(126);
             }
+            // The tracer seizes this process while it is stopped here, then continues it.
             libc::kill(libc::getpid(), libc::SIGSTOP);
             libc::execvp(ptrs[0], ptrs.as_ptr());
             libc::_exit(127);
@@ -1122,7 +1120,7 @@ fn run_inner<'a>(
 
     let mut st: libc::c_int = 0;
     loop {
-        if unsafe { libc::waitpid(pid, &mut st, libc::__WALL) } >= 0 {
+        if unsafe { libc::waitpid(pid, &mut st, libc::__WALL | libc::WUNTRACED) } >= 0 {
             break;
         }
         let err = io::Error::last_os_error();
@@ -1132,7 +1130,7 @@ fn run_inner<'a>(
         let _ = kill_and_reap(pid);
         return Err(err);
     }
-    if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
+    if !libc::WIFSTOPPED(st) {
         // The child died before exec (seccomp refused, for instance).
         return Err(io::Error::other("could not start the traced command"));
     }
@@ -1145,12 +1143,17 @@ fn run_inner<'a>(
         | libc::PTRACE_O_TRACEEXEC
         | libc::PTRACE_O_TRACESYSGOOD
         | libc::PTRACE_O_EXITKILL;
-    if unsafe { libc::ptrace(libc::PTRACE_SETOPTIONS as _, pid, 0, opts as libc::c_long) } < 0 {
+    // SEIZE, not TRACEME: a seized tracee is not stopped by the attach, announces a new child with
+    // PTRACE_EVENT_STOP instead of a fake SIGSTOP, and reports a group-stop as an event the tracer
+    // can leave stopped (PTRACE_LISTEN). Every other stop is then a real signal and is passed on.
+    if unsafe { libc::ptrace(libc::PTRACE_SEIZE as _, pid, 0, opts as libc::c_long) } < 0 {
         let e = io::Error::last_os_error();
         let _ = kill_and_reap(pid);
         return Err(e);
     }
-    cont(pid, 0);
+    // The child is still in the group-stop it put itself in. SIGCONT ends it; the loop below sees
+    // the group-stop and the continue as ordinary events.
+    unsafe { libc::kill(pid, libc::SIGCONT) };
     let mut root_finished = false;
     let mut wait_failed = false;
     let mut root_execed = false;
@@ -1302,26 +1305,48 @@ fn run_inner<'a>(
         let sig = libc::WSTOPSIG(st);
         match (st >> 16) & 0xff {
             0 => {
-                // A child can report its initial stop before waitpid delivers its
-                // parent's fork event. Hold that already-stopped child until its
-                // inherited image is known; it has not executed user code yet.
-                if sig == libc::SIGSTOP
-                    && tr
-                        .execs
-                        .as_mut()
-                        .is_some_and(|execs| execs.defer(p, Instant::now()))
-                {
-                    continue;
-                }
-                // A fresh tracee announces itself with SIGSTOP; swallow that one.
-                let pass = if sig == libc::SIGSTOP || sig == libc::SIGTRAP || syscall_exit {
-                    0
-                } else {
-                    sig
-                };
+                // A signal-delivery-stop or a syscall stop. A seized tracee has no fake initial
+                // stop, so every real signal, SIGSTOP and SIGTRAP included, goes on to the
+                // tracee untouched; only the syscall-stop marker is the tracer's own.
+                let pass = if syscall_exit { 0 } else { sig };
                 resume(
                     p,
                     pass,
+                    tr.pending_topology.contains(&p)
+                        || tr.pending_witness.contains_key(&p)
+                        || tr.pending_consumption.contains(&p)
+                        || tr.pending_connect.contains_key(&p)
+                        || tr.pending_openat2.contains_key(&p)
+                        || tr.pending_shim_open.contains_key(&p)
+                        || tr.pending_accept.contains(&p)
+                        || tr.pending_listener.contains(&p),
+                );
+            }
+            libc::PTRACE_EVENT_STOP => {
+                if matches!(
+                    sig,
+                    libc::SIGSTOP | libc::SIGTSTP | libc::SIGTTIN | libc::SIGTTOU
+                ) {
+                    // A group-stop. The tracee stays stopped, as it would untraced, and the
+                    // kernel reports it again when SIGCONT ends the stop.
+                    if !listen(p) {
+                        cont(p, 0);
+                    }
+                    continue;
+                }
+                // The first stop of a new child, or the notice that a group-stop ended. A child
+                // can report its first stop before waitpid delivers its parent's fork event.
+                // Hold it until its inherited image is known; it has not executed user code yet.
+                if tr
+                    .execs
+                    .as_mut()
+                    .is_some_and(|execs| execs.defer(p, Instant::now()))
+                {
+                    continue;
+                }
+                resume(
+                    p,
+                    0,
                     tr.pending_topology.contains(&p)
                         || tr.pending_witness.contains_key(&p)
                         || tr.pending_consumption.contains(&p)
@@ -1418,6 +1443,11 @@ fn kill_and_reap(pid: i32) -> Option<i32> {
             cont(pid, libc::SIGKILL);
         }
     }
+}
+
+/// Leaves a seized tracee in its group-stop, so that SIGCONT, and nothing the tracer does, ends it.
+fn listen(pid: i32) -> bool {
+    unsafe { libc::ptrace(libc::PTRACE_LISTEN as _, pid, 0, 0) >= 0 }
 }
 
 fn cont(pid: i32, sig: libc::c_int) {
