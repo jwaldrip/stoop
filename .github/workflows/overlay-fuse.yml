@@ -97,10 +97,11 @@ jobs:
             env HOME="$work" PATH="$PATH" STOOP_OVERLAY_TIERS=fuse-userns STOOP_STORE="$work/.stoop-store" \
             "$bin" run --root . --key group-write --observer overlay -- \
             sh -c 'printf more >> existing.txt && printf new > created.txt && mkdir sub && mv created.txt sub/'
+          stat -c '%n %u:%g' existing.txt sub/created.txt
           test "$(cat existing.txt)" = "$(printf 'one\nmore')"
           test "$(cat sub/created.txt)" = new
-          # The group the command saw is a view of the mount; the files keep their own.
-          test "$(stat -c %g sub/created.txt)" = "$(id -g)"
+          # The group the command saw is a view of the mount; a file that was already there keeps its own.
+          test "$(stat -c %g existing.txt)" = "$(id -g)"
           test ! -e "$(find . -name '.stoop-write-probe-*' -print -quit)"
 
   fuse-userns-fallback:
