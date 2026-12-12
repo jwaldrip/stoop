@@ -1,0 +1,351 @@
+import {createHash} from 'node:crypto';
+import {cp, lstat, mkdir, mkdtemp, readdir, readFile, rm} from 'node:fs/promises';
+import path from 'node:path';
+import {describe, safe} from './log.js';
+
+/**
+ * Proofs and their outputs travel between refs as workflow artifacts. A cache entry written on one
+ * ref cannot be read from a sibling ref, an artifact of the same repository can: a job on any ref
+ * lists them by name with the job token. One artifact per scope and run holds the proofs that ran
+ * long enough to be worth sharing, and the log and output bundles those proofs name.
+ */
+export const RELAY_PREFIX = 'stoop-relay-v1-';
+/** What a payload may hold: the proofs, the bundles they name, and an attestation of the whole. */
+const PAYLOAD_ENTRIES = new Set(['proofs', 'bundles', 'attest-v1.json']);
+export const RELAY_LIMITS = {
+  /** Proofs and bundles together, before the zip. */
+  payloadBytes: 8 * 1024 * 1024,
+  /** What a listed artifact may weigh before it is downloaded: the payload and the zip around it. */
+  artifactBytes: 12 * 1024 * 1024,
+  /** Entries in one payload, directories included. */
+  entries: 5000,
+  /** Newest artifacts merged into one job's store. */
+  candidates: 3,
+  /** The whole lookup, listing and downloads together. */
+  lookupMs: 30000,
+  retentionDays: 1,
+  minSeconds: 60,
+};
+const BUNDLE_CONTENT = /^[0-9a-f]{64}$/;
+
+/** The artifact that holds one scope's shared proofs for one stoop version, system and architecture. */
+export function relayName(version, env, scope) {
+  return `${RELAY_PREFIX}${version}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}`;
+}
+
+/** Where a fetched payload's bundles wait for the outputs relay to hand them to the CLI. */
+export function seedDirectory(base) {
+  return path.join(base, 'relay-seed');
+}
+
+/**
+ * Whether this job shares proofs. `on` and `off` are the user's word; otherwise a private repository
+ * shares and a public one does not, because a payload is readable by everyone who can read the
+ * repository's artifacts and carries command lines, paths and logs. A repository that cannot be
+ * told apart is treated as public.
+ * @param {{input?: string, env: NodeJS.ProcessEnv, payload?: any}} options
+ * @returns {{on: boolean, source: 'input'|'environment'|'private'|'public'}}
+ */
+export function resolveShare({input, env, payload}) {
+  const word = String(input || env.STOOP_RELAY || '').trim().toLowerCase();
+  if (word === 'on' || word === 'off') return {on: word === 'on', source: input ? 'input' : 'environment'};
+  return payload?.repository?.private === true ? {on: true, source: 'private'} : {on: false, source: 'public'};
+}
+
+/**
+ * Whether a run may publish: runs on a pull request, in a merge queue, on a branch other than the
+ * default, or started by hand. The default branch's own cache already serves every ref, a schedule
+ * records nothing a file trace can see, and `pull_request_target` runs with the base's privileges.
+ */
+export function mayPublish(env, payload) {
+  const event = env.GITHUB_EVENT_NAME;
+  if (event === 'pull_request' || event === 'merge_group') return true;
+  if (event !== 'push' && event !== 'workflow_dispatch') return false;
+  const fallback = payload?.repository?.default_branch;
+  return !(fallback && env.GITHUB_REF === `refs/heads/${fallback}`);
+}
+
+/** The number of whole days, one to ninety, or the default. */
+export function retentionDays(...values) {
+  for (const value of values) {
+    const text = String(value ?? '').trim();
+    if (/^\d{1,2}$/.test(text) && Number(text) >= 1 && Number(text) <= 90) return Number(text);
+  }
+  return RELAY_LIMITS.retentionDays;
+}
+
+export function minSeconds(env) {
+  const text = String(env.STOOP_RELAY_MIN_SECONDS ?? '').trim();
+  return /^\d{1,6}$/.test(text) ? Number(text) : RELAY_LIMITS.minSeconds;
+}
+
+/** The run id the cache entry that was restored belongs to, if any. */
+export function restoredRun(prefix, key) {
+  if (typeof key !== 'string' || !key.startsWith(prefix)) return 0;
+  const match = /^(\d+)-\d+$/.exec(key.slice(prefix.length));
+  return match ? Number(match[1]) : 0;
+}
+
+/**
+ * The artifacts worth fetching, newest first. An artifact counts only when it is this repository's
+ * own: its run belongs to this repository and its head is in it, so a pull request from a fork
+ * never reaches a store. Each candidate is checked, not just the first.
+ * @param {any[]} listed the `artifacts` of the list response
+ * @param {{name: string, repositoryId: string, currentRun: string, newerThanRun?: number, now?: number,
+ *          limit?: number, maxBytes?: number}} options
+ */
+export function pickCandidates(listed, options) {
+  const {name, repositoryId, currentRun, newerThanRun = 0, now = Date.now(),
+    limit = RELAY_LIMITS.candidates, maxBytes = RELAY_LIMITS.artifactBytes} = options;
+  const mine = (id) => id !== undefined && id !== null && String(id) === String(repositoryId);
+  return (Array.isArray(listed) ? listed : [])
+    .filter((artifact) => artifact && artifact.name === name && artifact.expired !== true
+      && Number.isSafeInteger(artifact.id) && artifact.id > 0
+      && !(artifact.expires_at && Date.parse(artifact.expires_at) <= now)
+      && Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= maxBytes
+      && artifact.workflow_run && mine(artifact.workflow_run.repository_id) && mine(artifact.workflow_run.head_repository_id)
+      && Number.isSafeInteger(artifact.workflow_run.id) && String(artifact.workflow_run.id) !== String(currentRun)
+      && artifact.workflow_run.id > newerThanRun)
+    .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) || b.id - a.id)
+    .slice(0, limit);
+}
+
+/** A failure to reach the artifacts that is not the job's fault. The message says what to do about it. */
+export class ShareUnavailable extends Error {}
+
+/**
+ * What a payload on disk may hold. Anything that is not a plain file or directory, a name outside
+ * the three the payload has, a bundle not named by a digest, or more than the bounds allow refuses
+ * the whole payload: nothing in it reaches the store.
+ * @returns {Promise<{proofs: number, bundles: string[]}>}
+ */
+export async function checkPayload(root, limits = RELAY_LIMITS) {
+  let entries = 0;
+  let bytes = 0;
+  const walk = async (directory) => {
+    for (const name of await readdir(directory)) {
+      if (++entries > limits.entries) throw new Error('the payload has too many entries');
+      const full = path.join(directory, name);
+      const stat = await lstat(full);
+      if (stat.isDirectory()) {
+        await walk(full);
+      } else if (stat.isFile()) {
+        bytes += stat.size;
+        if (bytes > limits.payloadBytes * 2) throw new Error('the payload is larger than the limit');
+      } else {
+        throw new Error(`the payload holds something that is not a file or directory: ${safe(name)}`);
+      }
+    }
+  };
+  const top = await readdir(root);
+  for (const name of top) {
+    if (!PAYLOAD_ENTRIES.has(name)) throw new Error(`the payload holds an unexpected entry: ${safe(name)}`);
+  }
+  await walk(root);
+  const bundles = top.includes('bundles') ? await readdir(path.join(root, 'bundles')) : [];
+  for (const content of bundles) {
+    if (!BUNDLE_CONTENT.test(content)) throw new Error('a bundle is not named by a digest');
+  }
+  const proofs = top.includes('proofs') ? (await readdir(path.join(root, 'proofs'))).length : 0;
+  return {proofs, bundles};
+}
+
+/** A digest of the proofs in a payload, so a job can tell whether it has anything the others lack. */
+export async function proofsDigest(root) {
+  const hash = createHash('sha256');
+  let names = [];
+  try {
+    names = (await readdir(path.join(root, 'proofs'))).sort();
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  for (const name of names) {
+    hash.update(`${name}\0`);
+    hash.update(await readFile(path.join(root, 'proofs', name)));
+    hash.update('\0');
+  }
+  return hash.digest('hex');
+}
+
+const within = async (operation, ms, what) => {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(operation),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new ShareUnavailable(`${what} timed out`)), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** The line a refused listing explains itself with. */
+export function unavailableMessage(error) {
+  const status = Number(error?.status);
+  if (status === 401 || status === 403 || status === 404) {
+    return `relay unavailable (HTTP ${status}): give this job \`permissions: actions: read\` to read proofs from other refs`;
+  }
+  return `relay unavailable: ${describe(error)}`;
+}
+
+/**
+ * Finds the proof sets other refs shared, checks each, and merges them into the store, with the
+ * bundles they name set aside for the outputs relay. Never throws: a relay that cannot be reached
+ * costs the job nothing it did not already have.
+ * @param {{api: any, env: NodeJS.ProcessEnv, token: string, name: string, store: string, base: string,
+ *          scope: string, file: string, restoredKey?: string, prefix: string,
+ *          run: (args: string[], options?: object) => Promise<string>, limits?: object, now?: () => number,
+ *          verify: (directory: string) => Promise<boolean>}} options
+ * `verify` says whether a payload may be used: true when the job needs no proof of where it came from.
+ * @returns {Promise<{merged: number, fetched: number}>}
+ */
+export async function fetchShared(options) {
+  const {api, env, token, name, store, base, run, verify, now = Date.now} = options;
+  const limits = {...RELAY_LIMITS, ...options.limits};
+  const result = {merged: 0, fetched: 0};
+  if (!token) {
+    console.log('stoop: relay unavailable: the job has no token to list artifacts with');
+    return result;
+  }
+  const started = now();
+  const left = () => Math.max(1000, limits.lookupMs - (now() - started));
+  let work;
+  try {
+    const listed = await within(() => api.list({env, token, name, timeoutMs: limits.lookupMs}), limits.lookupMs, 'the artifact listing');
+    const found = pickCandidates(listed, {name, repositoryId: env.GITHUB_REPOSITORY_ID, currentRun: env.GITHUB_RUN_ID,
+      newerThanRun: restoredRun(options.prefix, options.restoredKey), now: now(), limit: limits.candidates,
+      maxBytes: limits.artifactBytes});
+    if (found.length === 0) {
+      console.log('stoop: relay: nothing newer from other refs');
+      return result;
+    }
+    await mkdir(base, {recursive: true});
+    work = await mkdtemp(path.join(base, 'relay-in-'));
+    const runs = [];
+    for (const artifact of found) {
+      if (now() - started >= limits.lookupMs) {
+        console.log('stoop: relay: out of time; the remaining proof sets are not fetched');
+        break;
+      }
+      const into = path.join(work, String(artifact.id));
+      try {
+        await mkdir(into, {recursive: true});
+        await within(() => api.download({env, token, artifact, into}), left(), 'the artifact download');
+        const payload = await checkPayload(into, limits);
+        if (!(await verify(into))) {
+          console.log(`stoop: relay: proof set from run ${artifact.workflow_run.id} is not trusted; not used`);
+          continue;
+        }
+        result.fetched += 1;
+        runs.push(artifact.workflow_run.id);
+        const output = await run(['store', 'merge', '--store', store, '--from', into]);
+        const added = /merged (\d+) new proofs/.exec(output);
+        result.merged += added ? Number(added[1]) : 0;
+        await seedBundles(into, payload.bundles, base);
+      } catch (error) {
+        console.log(`stoop: relay: proof set from run ${artifact.workflow_run.id} was refused: ${safe(describe(error))}`);
+      }
+    }
+    if (result.fetched > 0) {
+      console.log(`stoop: relay: used ${result.fetched} proof set${result.fetched === 1 ? '' : 's'} from other refs (runs ${runs.join(', ')}), ${result.merged} new proofs`);
+    }
+  } catch (error) {
+    console.log(`stoop: ${safe(unavailableMessage(error))}`);
+  } finally {
+    if (work) await rm(work, {recursive: true, force: true}).catch(() => {});
+  }
+  return result;
+}
+
+/** Moves each bundle of a payload under the seed directory, where the outputs relay looks first. */
+async function seedBundles(root, bundles, base) {
+  const seed = seedDirectory(base);
+  for (const content of bundles) {
+    const target = path.join(seed, content);
+    try {
+      await lstat(target);
+      continue;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    await mkdir(seed, {recursive: true, mode: 0o700});
+    await cp(path.join(root, 'bundles', content), target, {recursive: true, dereference: false, errorOnExist: true});
+  }
+}
+
+/**
+ * Builds this job's payload under `into`: the proofs that ran long enough, the bundles they name
+ * while the payload stays under its size, and an attestation when the job can mint one. Resolves
+ * to nothing when there is nothing to share.
+ * A payload whose proofs equal `baseline` is not built further: the job has nothing the others lack.
+ * @param {{run: (args: string[], options?: object) => Promise<string>, store: string, outputsStore?: string,
+ *          into: string, minSeconds: number, canAttest: boolean, scope: string, baseline?: string, limits?: object}} options
+ * @returns {Promise<{files: string[], bytes: number, proofs: number, digest: string, unchanged?: boolean, over?: boolean} | undefined>}
+ */
+export async function buildPayload(options) {
+  const {run, store, outputsStore, into, scope, canAttest} = options;
+  const limits = {...RELAY_LIMITS, ...options.limits};
+  await rm(into, {recursive: true, force: true});
+  const packed = await run(['store', 'pack', '--store', store, '--into', into, '--min-seconds', String(options.minSeconds)]);
+  const count = /packed (\d+) proofs/.exec(packed);
+  if (!count || Number(count[1]) === 0) return undefined;
+  const digest = await proofsDigest(into);
+  if (options.baseline && options.baseline === digest) return {unchanged: true, files: [], bytes: 0, proofs: Number(count[1]), digest};
+  let bytes = await directoryBytes(path.join(into, 'proofs'));
+  if (bytes > limits.payloadBytes) return {files: [], bytes, proofs: Number(count[1]), digest, over: true};
+  if (outputsStore) {
+    const stores = ['--store', into, '--outputs-store', outputsStore];
+    const listing = await run(['outputs', 'list', ...stores], {quiet: true});
+    const wanted = listing.split(/\r?\n/).map((line) => line.split('\t'))
+      .filter((fields) => fields.length === 3 && BUNDLE_CONTENT.test(fields[0]) && /^\d{1,15}$/.test(fields[1]) && /^\d{1,15}$/.test(fields[2]))
+      .map(([content, , size]) => ({content, size: Number(size)}))
+      .sort((a, b) => a.size - b.size || (a.content < b.content ? -1 : 1));
+    for (const bundle of wanted) {
+      if (bytes + bundle.size > limits.payloadBytes) continue;
+      const directory = path.join(into, 'bundles', bundle.content);
+      await mkdir(directory, {recursive: true, mode: 0o700});
+      try {
+        await run(['outputs', 'bundle', bundle.content, '--into', directory, ...stores]);
+        bytes += await directoryBytes(directory);
+      } catch {
+        await rm(directory, {recursive: true, force: true});
+      }
+    }
+  }
+  if (canAttest) {
+    try {
+      await run(['store', 'attest', '--store', into, '--scope', scope], {oidc: true});
+    } catch {
+      // An unattested payload is still used by jobs that do not need one.
+    }
+  }
+  const files = await listFiles(into);
+  return {files, bytes: bytes + (await directoryBytes(path.join(into, 'attest-v1.json')).catch(() => 0)), proofs: Number(count[1]), digest};
+}
+
+async function directoryBytes(target) {
+  let stat;
+  try {
+    stat = await lstat(target);
+  } catch (error) {
+    if (error?.code === 'ENOENT') return 0;
+    throw error;
+  }
+  if (!stat.isDirectory()) return stat.size;
+  let total = 0;
+  for (const name of await readdir(target)) total += await directoryBytes(path.join(target, name));
+  return total;
+}
+
+async function listFiles(root) {
+  const files = [];
+  const walk = async (directory) => {
+    for (const name of await readdir(directory)) {
+      const full = path.join(directory, name);
+      if ((await lstat(full)).isDirectory()) await walk(full);
+      else files.push(full);
+    }
+  };
+  await walk(root);
+  return files.sort();
+}

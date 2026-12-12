@@ -121,6 +121,12 @@ The action installs stoop and manages the job's cache. A job that can write the 
 
 See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
 
+### Proofs across refs
+
+GitHub scopes a cache to the ref that saved it, so a merge queue run cannot read the pull request run that just did the same work. In a private repository the action also shares each job's long-running proofs through a workflow artifact of the same repository, and the next job on any ref takes them before its first command. A job needs `permissions: actions: read` to list those artifacts; without it the lookup says so in one line and the job runs as before. Only artifacts of this repository count, never a fork's.
+
+An artifact holds the proofs of commands that ran at least 60 seconds, plus the logs and output bundles those proofs name, up to 8 MiB, and is kept for one day. Proofs are command lines, repository paths and logs, readable by everyone who can read the repository's artifacts, so a public repository shares nothing unless the action is given `relay: on`. `relay: off` turns it off everywhere. Pushes to the default branch and scheduled runs do not upload, because the default branch's cache already serves every ref.
+
 ## Restore what a run created
 
 A run that succeeds keeps what it created: a directory it made, and each file it made in a directory that was already there. On a later skip stoop puts back whatever is absent, so a fresh checkout that skips a build also gets its `dist/` back. A file the run only changed is not kept: a fresh checkout holds the old version, and a restore never replaces what is in place.

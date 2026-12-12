@@ -1,4 +1,4 @@
-import {lstat, mkdir, mkdtemp, rm} from 'node:fs/promises';
+import {cp, lstat, mkdir, mkdtemp, rm} from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
 import {CacheUnavailable} from './cache-backend.js';
@@ -82,14 +82,33 @@ async function refusal(request, incoming) {
 /**
  * Answers one fetch: the bundle for a set of outputs, unpacked into the directory the CLI chose. A hit
  * promises files, not trust: the CLI verifies every digest before any file enters its store.
+ * A bundle another ref shared is answered from `seed`, a directory of unpacked bundles named by
+ * digest, before the cache is asked.
  * @param {{request: any, cacheApi: any, base: string, work: string, incoming: string, workspace: string,
- *          signal?: AbortSignal, unpackArchive?: Function, limits?: object}} options
+ *          seed?: string, signal?: AbortSignal, unpackArchive?: Function, limits?: object}} options
  */
 export async function fetchBundle(options) {
-  const {request, cacheApi, base, work, incoming, workspace, signal = new AbortController().signal,
+  const {request, cacheApi, base, work, incoming, workspace, seed, signal = new AbortController().signal,
     unpackArchive = unpack, limits = {}} = options;
   const refused = await refusal(request, incoming);
   if (refused) return failure('unavailable', refused);
+  if (seed) {
+    const seeded = path.join(seed, request.content);
+    let present = false;
+    try {
+      present = (await lstat(seeded)).isDirectory();
+    } catch {
+      // Not shared: the cache is next.
+    }
+    if (present) {
+      try {
+        await cp(seeded, request.into, {recursive: true, dereference: false, errorOnExist: true});
+        return reply('hit');
+      } catch {
+        await rm(request.into, {recursive: true, force: true});
+      }
+    }
+  }
   const {maxCompressedBytes, maxUnpackedBytes, maxEntries, timeoutMs} = {...FETCH_LIMITS, ...limits};
   const key = bundleKey(request.content);
   let staging;

@@ -5,7 +5,7 @@ import path from 'node:path';
 
 /** Longest socket path that fits `sockaddr_un` on every supported runner, with room to spare. */
 const MAX_SOCKET_BYTES = 100;
-const SECRET_NAMES = ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL'];
+const SECRET_NAMES = ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL', 'INPUT_GITHUB-TOKEN'];
 
 function probe(socket) {
   return new Promise((resolve) => {

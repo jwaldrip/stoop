@@ -1081,20 +1081,31 @@ fn badge_command(args: &[OsString]) -> i32 {
 }
 
 fn store_command(args: &[OsString]) -> i32 {
+    const USAGE: &str = "stoop: store needs attest, verify, pack or merge";
     let Some(action) = args.first().and_then(|arg| arg.to_str()) else {
-        eprintln!("stoop: store needs attest or verify");
+        eprintln!("{USAGE}");
         return 2;
     };
-    if action != "attest" && action != "verify" {
-        eprintln!("stoop: store needs attest or verify");
+    if !matches!(action, "attest" | "verify" | "pack" | "merge") {
+        eprintln!("{USAGE}");
         return 2;
     }
     let mut options = Opts::default();
     let mut scope = None;
+    let mut into: Option<PathBuf> = None;
+    let mut from: Option<PathBuf> = None;
+    let mut min_seconds: Option<u64> = None;
     let mut i = 1;
     while i < args.len() {
         let flag = args[i].to_str().unwrap_or("");
-        if flag != "--store" && flag != "--scope" {
+        let allowed = match flag {
+            "--store" => true,
+            "--scope" => matches!(action, "attest" | "verify"),
+            "--into" | "--min-seconds" => action == "pack",
+            "--from" => action == "merge",
+            _ => false,
+        };
+        if !allowed {
             eprintln!("stoop: unknown store option {}", safe_workflow(flag));
             return 2;
         }
@@ -1103,23 +1114,33 @@ fn store_command(args: &[OsString]) -> i32 {
             eprintln!("stoop: {flag} needs a value");
             return 2;
         };
-        if flag == "--store" {
-            if options.store.is_some() {
-                eprintln!("stoop: --store given twice");
-                return 2;
+        let duplicate = match flag {
+            "--store" => options.store.replace(PathBuf::from(value)).is_some(),
+            "--into" => into.replace(PathBuf::from(value)).is_some(),
+            "--from" => from.replace(PathBuf::from(value)).is_some(),
+            "--min-seconds" => match value.to_str().and_then(|text| text.parse().ok()) {
+                Some(seconds) => min_seconds.replace(seconds).is_some(),
+                None => {
+                    eprintln!("stoop: --min-seconds needs a whole number");
+                    return 2;
+                }
+            },
+            _ => {
+                let Some(value) = value.to_str() else {
+                    eprintln!("stoop: --scope needs a UTF-8 value");
+                    return 2;
+                };
+                scope.replace(value).is_some()
             }
-            options.store = Some(PathBuf::from(value));
-        } else {
-            let Some(value) = value.to_str() else {
-                eprintln!("stoop: --scope needs a UTF-8 value");
-                return 2;
-            };
-            if scope.replace(value).is_some() {
-                eprintln!("stoop: --scope given twice");
-                return 2;
-            }
+        };
+        if duplicate {
+            eprintln!("stoop: {flag} given twice");
+            return 2;
         }
         i += 1;
+    }
+    if matches!(action, "pack" | "merge") {
+        return relay_store_command(action, options, into, from, min_seconds.unwrap_or(60));
     }
     let Some(scope) = scope else {
         eprintln!("stoop: --scope is required");
@@ -1179,6 +1200,94 @@ fn store_command(args: &[OsString]) -> i32 {
                 println!("stoop: store not trusted: {}", safe_workflow(&reason));
                 1
             }
+        }
+    }
+}
+
+/// `stoop store pack|merge`: the proofs a job hands to jobs on other refs, and the proofs it takes
+/// from them. `pack` writes only into a directory that does not exist yet.
+fn relay_store_command(
+    action: &str,
+    options: Opts,
+    into: Option<PathBuf>,
+    from: Option<PathBuf>,
+    min_seconds: u64,
+) -> i32 {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = run::root_for(&options, &cwd);
+    let selected = options
+        .store
+        .or_else(|| run::env_str("STOOP_STORE").map(PathBuf::from))
+        .unwrap_or_else(|| root.join(".stoop"));
+    let store = proof::Store::new(if selected.is_absolute() {
+        selected
+    } else {
+        cwd.join(selected)
+    });
+    if action == "pack" {
+        let Some(into) = into else {
+            eprintln!("stoop: store pack needs --into DIR");
+            return 2;
+        };
+        if into.exists() {
+            eprintln!(
+                "stoop: {} already exists",
+                run::safe(&into.to_string_lossy())
+            );
+            return 2;
+        }
+        #[cfg(unix)]
+        {
+            let guard = match capture_guard::Guard::from_process_env() {
+                Ok(guard) => std::sync::Arc::new(guard),
+                Err(error) => {
+                    eprintln!("stoop: cannot pack proofs: {}", run::safe(&error));
+                    return 1;
+                }
+            };
+            let target = proof::Store::new(into);
+            return match store.select_for_relay(&target, min_seconds.saturating_mul(1000), &guard) {
+                Ok(kept) => {
+                    println!(
+                        "stoop: packed {} proofs under {} commands; left out {} shorter than {min_seconds} s and {} the secret guard refused",
+                        kept.proofs, kept.keys, kept.short, kept.secret
+                    );
+                    0
+                }
+                Err(error) => {
+                    eprintln!(
+                        "stoop: cannot pack proofs: {}",
+                        run::safe(&error.to_string())
+                    );
+                    1
+                }
+            };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (into, min_seconds);
+            eprintln!("stoop: store pack needs Linux or macOS");
+            return 1;
+        }
+    }
+    let Some(from) = from else {
+        eprintln!("stoop: store merge needs --from DIR");
+        return 2;
+    };
+    match store.merge_relay(&from) {
+        Ok(merged) => {
+            println!(
+                "stoop: merged {} new proofs under {} commands; refused {}",
+                merged.proofs, merged.keys, merged.refused
+            );
+            0
+        }
+        Err(error) => {
+            eprintln!(
+                "stoop: cannot merge proofs: {}",
+                run::safe(&error.to_string())
+            );
+            1
         }
     }
 }

@@ -31,10 +31,34 @@ if (args[0] === '--version') {
   }
   console.log(process.env.STUB_VERIFY_OUTPUT || 'stoop: store verification fixture');
   process.exit(Number(process.env.STUB_VERIFY_CODE || 0));
+} else if (args[0] === 'store' && args[1] === 'pack') {
+  const into = args[args.indexOf('--into') + 1];
+  const count = Number(process.env.STUB_PACK_PROOFS || 0);
+  if (count > 0) {
+    fs.mkdirSync(path.join(into, 'proofs'), {recursive: true});
+    for (let index = 0; index < count; index += 1) {
+      fs.writeFileSync(path.join(into, 'proofs', `key${index}.json`), `proof ${index} ${process.env.STUB_PACK_SALT || ''}`);
+    }
+  } else {
+    fs.mkdirSync(into, {recursive: true});
+  }
+  console.log(`stoop: packed ${count} proofs under ${count} commands; left out 0 shorter than ${args[args.indexOf('--min-seconds') + 1]} s and 0 the secret guard refused`);
+} else if (args[0] === 'store' && args[1] === 'merge') {
+  const from = args[args.indexOf('--from') + 1];
+  fs.appendFileSync(process.env.STUB_MERGE_LOG || path.join(require('node:os').tmpdir(), 'stub-merge.log'), `${from}\n`);
+  if (process.env.STUB_MERGE_FAIL) process.exit(1);
+  const store = args[args.indexOf('--store') + 1];
+  const added = Number(process.env.STUB_MERGE_COUNT || 0);
+  if (added > 0) {
+    fs.mkdirSync(path.join(store, 'proofs'), {recursive: true});
+    fs.writeFileSync(path.join(store, 'proofs', 'merged.json'), 'merged proof');
+  }
+  console.log(`stoop: merged ${added} new proofs under ${added} commands; refused 0`);
 } else if (args[0] === 'store' && args[1] === 'attest') {
-  fs.writeFileSync(path.join(process.env.STOOP_STORE, 'attest-v1.json'), 'new attestation');
+  const target = args.includes('--store') ? args[args.indexOf('--store') + 1] : process.env.STOOP_STORE;
+  fs.writeFileSync(path.join(target, 'attest-v1.json'), 'new attestation');
   if (process.env.STUB_ATTEST_SIZE) {
-    fs.truncateSync(path.join(process.env.STOOP_STORE, 'attest-v1.json'), Number(process.env.STUB_ATTEST_SIZE));
+    fs.truncateSync(path.join(target, 'attest-v1.json'), Number(process.env.STUB_ATTEST_SIZE));
   }
   console.log('stoop: store attested');
 } else if (args[0] === 'prune') {
