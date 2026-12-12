@@ -181,6 +181,17 @@ const within = async (operation, ms, what) => {
   }
 };
 
+/** The rate limit headers a response carried as one line a log search can find, or nothing. */
+export function rateLine(rate) {
+  if (!rate) return '';
+  const reset = Number.isSafeInteger(rate.reset) ? new Date(rate.reset * 1000).toISOString() : rate.reset;
+  return [['limit', rate.limit], ['remaining', rate.remaining], ['used', rate.used], ['reset', reset],
+    ['resource', rate.resource], ['retry-after', rate.retryAfter]]
+    .filter(([, value]) => value !== undefined)
+    .map(([name, value]) => `${name}=${value}`)
+    .join(' ');
+}
+
 /** The line a refused listing explains itself with. */
 export function unavailableMessage(error) {
   if (error?.rateLimited) return 'relay unavailable: the API rate limit of this repository is used up for now';
@@ -215,9 +226,10 @@ export async function fetchShared(options) {
   let work;
   try {
     const listed = await within(() => api.list({env, token, name, timeoutMs: limits.lookupMs}), limits.lookupMs, 'the artifact listing');
-    const remaining = listed?.rateRemaining;
+    const remaining = listed?.rate?.remaining;
     if (Number.isFinite(remaining) && remaining < limits.minRateRemaining) {
       console.log(`stoop: relay: ${remaining} API requests left for this token this hour; not fetching proof sets`);
+      console.log(`stoop: relay: rate limit ${safe(rateLine(listed.rate))}`);
       return result;
     }
     const found = pickCandidates(listed, {name, repositoryId: env.GITHUB_REPOSITORY_ID, currentRun: env.GITHUB_RUN_ID,
@@ -259,6 +271,7 @@ export async function fetchShared(options) {
     }
   } catch (error) {
     console.log(`stoop: ${safe(unavailableMessage(error))}`);
+    if (error?.rateLimited && error.rate) console.log(`stoop: relay: rate limit ${safe(rateLine(error.rate))}`);
   } finally {
     if (work) await rm(work, {recursive: true, force: true}).catch(() => {});
   }

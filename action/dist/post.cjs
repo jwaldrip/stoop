@@ -113963,6 +113963,22 @@ If the error persists, please check whether Actions and API requests are operati
 var client = new DefaultArtifactClient();
 
 // src/lib/relay-client.js
+var RATE_HEADERS = {
+  limit: "x-ratelimit-limit",
+  remaining: "x-ratelimit-remaining",
+  used: "x-ratelimit-used",
+  reset: "x-ratelimit-reset",
+  resource: "x-ratelimit-resource",
+  retryAfter: "retry-after"
+};
+function rateOf(headers) {
+  const rate = {};
+  for (const [name, header] of Object.entries(RATE_HEADERS)) {
+    const value = headers.get(header);
+    if (value !== null && /^[\w.:-]{1,40}$/.test(value)) rate[name] = /^\d+$/.test(value) ? Number(value) : value;
+  }
+  return rate;
+}
 function shareBackend() {
   return {
     /** One page, up to 100, of this repository's artifacts with exactly this name. */
@@ -113977,17 +113993,18 @@ function shareBackend() {
         },
         signal: AbortSignal.timeout(timeoutMs)
       });
-      const remaining = response.headers.get("x-ratelimit-remaining");
+      const rate = rateOf(response.headers);
       if (!response.ok) {
         await response.body?.cancel();
         const error2 = new Error(`artifact listing returned HTTP ${response.status}`);
         error2.status = response.status;
-        error2.rateLimited = response.status === 429 || response.status === 403 && remaining === "0";
+        error2.rate = rate;
+        error2.rateLimited = response.status === 429 || response.status === 403 && rate.remaining === 0;
         throw error2;
       }
       const body2 = await response.json();
       const artifacts = Array.isArray(body2?.artifacts) ? body2.artifacts : [];
-      if (remaining !== null && /^\d+$/.test(remaining)) Object.defineProperty(artifacts, "rateRemaining", { value: Number(remaining) });
+      Object.defineProperty(artifacts, "rate", { value: rate });
       return artifacts;
     },
     /** Downloads one listed artifact and unpacks it into `into`. */

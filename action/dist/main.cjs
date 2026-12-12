@@ -106552,6 +106552,18 @@ var within = async (operation, ms, what) => {
     clearTimeout(timer);
   }
 };
+function rateLine(rate) {
+  if (!rate) return "";
+  const reset = Number.isSafeInteger(rate.reset) ? new Date(rate.reset * 1e3).toISOString() : rate.reset;
+  return [
+    ["limit", rate.limit],
+    ["remaining", rate.remaining],
+    ["used", rate.used],
+    ["reset", reset],
+    ["resource", rate.resource],
+    ["retry-after", rate.retryAfter]
+  ].filter(([, value]) => value !== void 0).map(([name, value]) => `${name}=${value}`).join(" ");
+}
 function unavailableMessage(error2) {
   if (error2?.rateLimited) return "relay unavailable: the API rate limit of this repository is used up for now";
   const status = Number(error2?.status);
@@ -106573,9 +106585,10 @@ async function fetchShared(options) {
   let work;
   try {
     const listed = await within(() => api.list({ env, token, name, timeoutMs: limits.lookupMs }), limits.lookupMs, "the artifact listing");
-    const remaining = listed?.rateRemaining;
+    const remaining = listed?.rate?.remaining;
     if (Number.isFinite(remaining) && remaining < limits.minRateRemaining) {
       console.log(`stoop: relay: ${remaining} API requests left for this token this hour; not fetching proof sets`);
+      console.log(`stoop: relay: rate limit ${safe(rateLine(listed.rate))}`);
       return result;
     }
     const found = pickCandidates(listed, {
@@ -106623,6 +106636,7 @@ async function fetchShared(options) {
     }
   } catch (error2) {
     console.log(`stoop: ${safe(unavailableMessage(error2))}`);
+    if (error2?.rateLimited && error2.rate) console.log(`stoop: relay: rate limit ${safe(rateLine(error2.rate))}`);
   } finally {
     if (work) await (0, import_promises4.rm)(work, { recursive: true, force: true }).catch(() => {
     });
@@ -114234,6 +114248,22 @@ If the error persists, please check whether Actions and API requests are operati
 var client = new DefaultArtifactClient();
 
 // src/lib/relay-client.js
+var RATE_HEADERS = {
+  limit: "x-ratelimit-limit",
+  remaining: "x-ratelimit-remaining",
+  used: "x-ratelimit-used",
+  reset: "x-ratelimit-reset",
+  resource: "x-ratelimit-resource",
+  retryAfter: "retry-after"
+};
+function rateOf(headers) {
+  const rate = {};
+  for (const [name, header] of Object.entries(RATE_HEADERS)) {
+    const value = headers.get(header);
+    if (value !== null && /^[\w.:-]{1,40}$/.test(value)) rate[name] = /^\d+$/.test(value) ? Number(value) : value;
+  }
+  return rate;
+}
 function shareBackend() {
   return {
     /** One page, up to 100, of this repository's artifacts with exactly this name. */
@@ -114248,17 +114278,18 @@ function shareBackend() {
         },
         signal: AbortSignal.timeout(timeoutMs)
       });
-      const remaining = response.headers.get("x-ratelimit-remaining");
+      const rate = rateOf(response.headers);
       if (!response.ok) {
         await response.body?.cancel();
         const error2 = new Error(`artifact listing returned HTTP ${response.status}`);
         error2.status = response.status;
-        error2.rateLimited = response.status === 429 || response.status === 403 && remaining === "0";
+        error2.rate = rate;
+        error2.rateLimited = response.status === 429 || response.status === 403 && rate.remaining === 0;
         throw error2;
       }
       const body2 = await response.json();
       const artifacts = Array.isArray(body2?.artifacts) ? body2.artifacts : [];
-      if (remaining !== null && /^\d+$/.test(remaining)) Object.defineProperty(artifacts, "rateRemaining", { value: Number(remaining) });
+      Object.defineProperty(artifacts, "rate", { value: rate });
       return artifacts;
     },
     /** Downloads one listed artifact and unpacks it into `into`. */
