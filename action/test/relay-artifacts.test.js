@@ -247,6 +247,30 @@ test('a listing that does not answer in time ends the lookup', async () => {
   assert.match(lines.join('\n'), /relay unavailable: the artifact listing timed out/);
 });
 
+test('a token that is nearly out of API requests lists and fetches nothing more', async () => {
+  const listed = Object.defineProperty([artifact({id: 10}, {id: 410})], 'rateRemaining', {value: 150});
+  const api = fakeApi({listed});
+  const {value, lines} = await capture(() => fetchShared(sharedOptions(api, {base: path.join(root, 'base-quota')})));
+  assert.deepEqual(value, {merged: 0, fetched: 0});
+  assert.deepEqual(api.calls.download, []);
+  assert.match(lines.join('\n'), /150 API requests left for this token this hour; not fetching proof sets/);
+
+  // The control: with room to spare the same listing is fetched.
+  const roomy = Object.defineProperty([artifact({id: 10}, {id: 410})], 'rateRemaining', {value: 4000});
+  const fetching = fakeApi({listed: roomy});
+  await capture(() => fetchShared(sharedOptions(fetching, {base: path.join(root, 'base-roomy')})));
+  assert.deepEqual(fetching.calls.download, [10]);
+});
+
+test('a rate limited listing says so and does not blame the permissions', async () => {
+  const limited = Object.assign(new Error('artifact listing returned HTTP 403'), {status: 403, rateLimited: true});
+  assert.match(unavailableMessage(limited), /rate limit of this repository is used up for now/);
+  assert.doesNotMatch(unavailableMessage(limited), /actions: read/);
+  const {value, lines} = await capture(() => fetchShared(sharedOptions(fakeApi({fail: limited}), {base: path.join(root, 'base-limited')})));
+  assert.deepEqual(value, {merged: 0, fetched: 0});
+  assert.match(lines.join('\n'), /relay unavailable: the API rate limit/);
+});
+
 test('a cache entry newer than every artifact leaves nothing to fetch', async () => {
   const api = fakeApi({listed: [artifact({id: 10}, {id: 410})]});
   const {value, lines} = await capture(() => fetchShared(sharedOptions(api, {

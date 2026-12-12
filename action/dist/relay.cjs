@@ -69242,7 +69242,9 @@ var RELAY_LIMITS = {
   /** The whole lookup, listing and downloads together. */
   lookupMs: 3e4,
   retentionDays: 1,
-  minSeconds: 60
+  minSeconds: 60,
+  /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
+  minRateRemaining: 200
 };
 function seedDirectory(base) {
   return import_node_path4.default.join(base, "relay-seed");

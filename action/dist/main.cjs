@@ -106447,7 +106447,9 @@ var RELAY_LIMITS = {
   /** The whole lookup, listing and downloads together. */
   lookupMs: 3e4,
   retentionDays: 1,
-  minSeconds: 60
+  minSeconds: 60,
+  /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
+  minRateRemaining: 200
 };
 var BUNDLE_CONTENT = /^[0-9a-f]{64}$/;
 function relayName(version4, env, scope) {
@@ -106551,6 +106553,7 @@ var within = async (operation, ms, what) => {
   }
 };
 function unavailableMessage(error2) {
+  if (error2?.rateLimited) return "relay unavailable: the API rate limit of this repository is used up for now";
   const status = Number(error2?.status);
   if (status === 401 || status === 403 || status === 404) {
     return `relay unavailable (HTTP ${status}): give this job \`permissions: actions: read\` to read proofs from other refs`;
@@ -106570,6 +106573,11 @@ async function fetchShared(options) {
   let work;
   try {
     const listed = await within(() => api.list({ env, token, name, timeoutMs: limits.lookupMs }), limits.lookupMs, "the artifact listing");
+    const remaining = listed?.rateRemaining;
+    if (Number.isFinite(remaining) && remaining < limits.minRateRemaining) {
+      console.log(`stoop: relay: ${remaining} API requests left for this token this hour; not fetching proof sets`);
+      return result;
+    }
     const found = pickCandidates(listed, {
       name,
       repositoryId: env.GITHUB_REPOSITORY_ID,
@@ -114240,14 +114248,18 @@ function shareBackend() {
         },
         signal: AbortSignal.timeout(timeoutMs)
       });
+      const remaining = response.headers.get("x-ratelimit-remaining");
       if (!response.ok) {
         await response.body?.cancel();
         const error2 = new Error(`artifact listing returned HTTP ${response.status}`);
         error2.status = response.status;
+        error2.rateLimited = response.status === 429 || response.status === 403 && remaining === "0";
         throw error2;
       }
       const body2 = await response.json();
-      return Array.isArray(body2?.artifacts) ? body2.artifacts : [];
+      const artifacts = Array.isArray(body2?.artifacts) ? body2.artifacts : [];
+      if (remaining !== null && /^\d+$/.test(remaining)) Object.defineProperty(artifacts, "rateRemaining", { value: Number(remaining) });
+      return artifacts;
     },
     /** Downloads one listed artifact and unpacks it into `into`. */
     async download({ env, token, artifact, into }) {

@@ -25,6 +25,8 @@ export const RELAY_LIMITS = {
   lookupMs: 30000,
   retentionDays: 1,
   minSeconds: 60,
+  /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
+  minRateRemaining: 200,
 };
 const BUNDLE_CONTENT = /^[0-9a-f]{64}$/;
 
@@ -181,6 +183,7 @@ const within = async (operation, ms, what) => {
 
 /** The line a refused listing explains itself with. */
 export function unavailableMessage(error) {
+  if (error?.rateLimited) return 'relay unavailable: the API rate limit of this repository is used up for now';
   const status = Number(error?.status);
   if (status === 401 || status === 403 || status === 404) {
     return `relay unavailable (HTTP ${status}): give this job \`permissions: actions: read\` to read proofs from other refs`;
@@ -212,6 +215,11 @@ export async function fetchShared(options) {
   let work;
   try {
     const listed = await within(() => api.list({env, token, name, timeoutMs: limits.lookupMs}), limits.lookupMs, 'the artifact listing');
+    const remaining = listed?.rateRemaining;
+    if (Number.isFinite(remaining) && remaining < limits.minRateRemaining) {
+      console.log(`stoop: relay: ${remaining} API requests left for this token this hour; not fetching proof sets`);
+      return result;
+    }
     const found = pickCandidates(listed, {name, repositoryId: env.GITHUB_REPOSITORY_ID, currentRun: env.GITHUB_RUN_ID,
       newerThanRun: restoredRun(options.prefix, options.restoredKey), now: now(), limit: limits.candidates,
       maxBytes: limits.artifactBytes});

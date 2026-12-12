@@ -19,14 +19,19 @@ export function shareBackend() {
         },
         signal: AbortSignal.timeout(timeoutMs),
       });
+      const remaining = response.headers.get('x-ratelimit-remaining');
       if (!response.ok) {
         await response.body?.cancel();
         const error = new Error(`artifact listing returned HTTP ${response.status}`);
         error.status = response.status;
+        error.rateLimited = response.status === 429 || (response.status === 403 && remaining === '0');
         throw error;
       }
       const body = await response.json();
-      return Array.isArray(body?.artifacts) ? body.artifacts : [];
+      const artifacts = Array.isArray(body?.artifacts) ? body.artifacts : [];
+      // How much of the job token's hourly quota is left, so the lookup can stop spending it.
+      if (remaining !== null && /^\d+$/.test(remaining)) Object.defineProperty(artifacts, 'rateRemaining', {value: Number(remaining)});
+      return artifacts;
     },
 
     /** Downloads one listed artifact and unpacks it into `into`. */
