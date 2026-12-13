@@ -798,12 +798,40 @@ mod tests {
         use std::io::Write;
         use std::os::unix::net::UnixStream;
 
+        // Other tests fork with every descriptor in this process. Such a
+        // child could keep a pipe writer alive after this test drops it.
+        const ISOLATED: &str = "STOOP_TEST_PEER_FDS";
+        if std::env::var_os(ISOLATED).is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "overlay::launch::tests::peer_stop_inputs_classifies_descriptors_and_snapshot_limits"])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+            return;
+        }
         let readlink = |fd: i32| std::fs::read_link(format!("/proc/self/fd/{fd}"));
+        // File::open sets CLOEXEC. A descriptor acting as stdin must survive
+        // exec for the classifier to inspect what the child would inherit.
+        let inherited = |file: &File| {
+            let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 3) };
+            assert!(fd >= 3);
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
 
         // Safe character devices: /dev/null and /dev/zero (including O_RDWR on stdin).
         let dev_null_ro = std::fs::File::open("/dev/null").unwrap();
         assert_eq!(
-            classify_peer_stop_fd(0, dev_null_ro.as_raw_fd(), true, false, readlink),
+            classify_peer_stop_fd(
+                0,
+                inherited(&dev_null_ro).as_raw_fd(),
+                true,
+                false,
+                readlink
+            ),
             Ok(())
         );
         assert_eq!(
@@ -816,7 +844,13 @@ mod tests {
             .open("/dev/null")
             .unwrap();
         assert_eq!(
-            classify_peer_stop_fd(0, dev_null_rw.as_raw_fd(), true, false, readlink),
+            classify_peer_stop_fd(
+                0,
+                inherited(&dev_null_rw).as_raw_fd(),
+                true,
+                false,
+                readlink
+            ),
             Ok(())
         );
         assert!(
@@ -827,7 +861,13 @@ mod tests {
 
         let dev_zero_ro = std::fs::File::open("/dev/zero").unwrap();
         assert_eq!(
-            classify_peer_stop_fd(0, dev_zero_ro.as_raw_fd(), true, false, readlink),
+            classify_peer_stop_fd(
+                0,
+                inherited(&dev_zero_ro).as_raw_fd(),
+                true,
+                false,
+                readlink
+            ),
             Ok(())
         );
         assert_eq!(
@@ -836,11 +876,15 @@ mod tests {
         );
 
         let dev_urandom = std::fs::File::open("/dev/urandom").unwrap();
-        assert!(
-            classify_peer_stop_fd(0, dev_urandom.as_raw_fd(), true, false, readlink)
-                .unwrap_err()
-                .contains("character device")
-        );
+        assert!(classify_peer_stop_fd(
+            0,
+            inherited(&dev_urandom).as_raw_fd(),
+            true,
+            false,
+            readlink
+        )
+        .unwrap_err()
+        .contains("character device"));
 
         // Closed descriptor (-1 -> EBADF).
         assert_eq!(classify_peer_stop_fd(0, -1, true, false, readlink), Ok(()));
@@ -861,9 +905,7 @@ mod tests {
                 .unwrap_err()
                 .contains("regular file")
         );
-        let non_cloexec_fd = unsafe { libc::fcntl(file_cloexec.as_raw_fd(), libc::F_DUPFD, 3) };
-        assert!(non_cloexec_fd >= 3);
-        let non_cloexec = unsafe { OwnedFd::from_raw_fd(non_cloexec_fd) };
+        let non_cloexec = inherited(&file_cloexec);
         assert!(
             classify_peer_stop_fd(0, non_cloexec.as_raw_fd(), true, false, readlink)
                 .unwrap_err()
