@@ -818,3 +818,143 @@ fn pack_refuses_untrusted_symlink_proof_file() {
     assert!(!bulk_out.status.success(), "{}", text(&bulk_out));
     assert!(!into_bulk.exists());
 }
+
+/// Names the tests plant. None of them, nor any piece of one, may come back in what pack prints.
+const PLANTED: [&str; 6] = [
+    "zzprivate",
+    "zzcreds",
+    "zzmaterial",
+    ".env",
+    ".pem",
+    "zzdir",
+];
+
+fn assert_names_absent(report: &str) {
+    for name in PLANTED {
+        assert!(!report.contains(name), "{name} leaked: {report}");
+    }
+}
+
+fn guard_line(report: &str) -> Option<&str> {
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix("stoop: guard path refusals: "))
+}
+
+#[test]
+fn guard_counts_tell_how_each_proof_held_a_protected_name_without_naming_it() {
+    let work = Workspace::new();
+    support::git(&work.root, &["init", "-q"]);
+    fs::create_dir(work.root.join("zzdir")).unwrap();
+    fs::write(work.root.join("zzdir/credentials-zzcreds.yml"), "tracked\n").unwrap();
+    support::git(&work.root, &["add", "--", "zzdir/credentials-zzcreds.yml"]);
+
+    // A lookup of a protected-looking name that does not exist.
+    work.record("absent", "cat .env.zzprivate >/dev/null 2>&1 || :");
+    // A read of a protected file Git tracks.
+    work.record("tracked", "cat zzdir/credentials-zzcreds.yml >/dev/null");
+    // A write of a protected-looking output.
+    work.record(
+        "written",
+        "mkdir -p zzdir/out; printf x > zzdir/out/zzmaterial.pem",
+    );
+
+    let digest = |key: &str| {
+        let stored = read_proof_file(&work.root.join(format!(".stoop/proofs/{key}.json")));
+        proof_digest(&stored["proofs"][0])
+    };
+    let one = |key: &str| {
+        let into = work.base.join(format!("selected-{key}"));
+        let out = work.pack(&into, &["--key", key, "--proof", &digest(key)]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(!into.exists(), "{key} was packed");
+        text(&out)
+    };
+
+    let absent = one("absent");
+    assert!(
+        absent.contains("1 the secret guard refused (1 path, 0 text)"),
+        "{absent}"
+    );
+    assert_eq!(
+        guard_line(&absent),
+        Some("untracked-marker/env-file=1"),
+        "{absent}"
+    );
+    assert_names_absent(&absent);
+
+    let tracked = one("tracked");
+    assert_eq!(
+        guard_line(&tracked),
+        Some("tracked-input/credentials-name=1"),
+        "{tracked}"
+    );
+    assert_names_absent(&tracked);
+
+    let written = one("written");
+    assert_eq!(
+        guard_line(&written),
+        Some("output/key-material=1"),
+        "{written}"
+    );
+    assert_names_absent(&written);
+
+    // The whole store adds the counts of every refused proof.
+    let into = work.base.join("bulk");
+    let bulk = work.pack(&into, &["--min-seconds", "0"]);
+    let report = text(&bulk);
+    assert!(bulk.status.success(), "{report}");
+    assert!(!into.join("proofs/absent.json").exists(), "{report}");
+    assert_eq!(
+        guard_line(&report),
+        Some(
+            "output/key-material=1, tracked-input/credentials-name=1, \
+             untracked-marker/env-file=1"
+        ),
+        "{report}"
+    );
+    assert_names_absent(&report);
+}
+
+#[test]
+fn guard_counts_are_not_printed_for_a_proof_the_guard_kept() {
+    let work = Workspace::new();
+    work.record("clean", "echo compiled");
+    let into = work.base.join("payload");
+    let out = work.pack(&into, &["--min-seconds", "0"]);
+    let report = text(&out);
+    assert!(out.status.success(), "{report}");
+    assert!(report.contains("packed 1 proofs"), "{report}");
+    assert_eq!(guard_line(&report), None, "{report}");
+}
+
+#[test]
+fn a_text_refusal_prints_no_path_counts() {
+    let work = Workspace::new();
+    let token = "verysecret_token_value_987654";
+    let out = work
+        .stoop()
+        .env("MY_TEST_SECRET_TOKEN", token)
+        .args(["run", "--key", "leak", "--", "sh", "-c", "echo hi"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let file = work.root.join(".stoop/proofs/leak.json");
+    let mut stored = read_proof_file(&file);
+    stored["proofs"][0]["argv"] = serde_json::json!(["deploy", token]);
+    write_proof_file(&file, &stored);
+    let digest = proof_digest(&stored["proofs"][0]);
+    let into = work.base.join("text");
+    let out = work
+        .stoop()
+        .env("MY_TEST_SECRET_TOKEN", token)
+        .args(["store", "pack", "--store", ".stoop", "--into"])
+        .arg(&into)
+        .args(["--key", "leak", "--proof", &digest])
+        .output()
+        .unwrap();
+    let report = text(&out);
+    assert!(out.status.success(), "{report}");
+    assert!(report.contains("(0 path, 1 text)"), "{report}");
+    assert_eq!(guard_line(&report), None, "{report}");
+}

@@ -72,6 +72,42 @@ pub(crate) fn append_relay_flush(snapshot: &crate::pass::FlushSnapshot) {
     }
 }
 
+/// One command whose pass the path guard kept out of a relay, with counts only: see `guard_diag`.
+#[cfg(unix)]
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct GuardRow {
+    pub v: u8,
+    pub kind: String,
+    pub scope: String,
+    /// `Counts::render` text. A reader takes it back with `Counts::parse`, which refuses any word
+    /// that is not on the fixed lists.
+    pub counts: String,
+}
+
+#[cfg(unix)]
+pub(crate) const GUARD_ROW_KIND: &str = "guard-refusal";
+
+/// Records that a command's pass was refused by the path guard, for the job summary.
+#[cfg(unix)]
+pub(crate) fn append_guard_refusal(counts: &crate::guard_diag::Counts) {
+    let Some(dir) = directory() else { return };
+    if counts.is_empty() {
+        return;
+    }
+    let row = GuardRow {
+        v: 1,
+        kind: GUARD_ROW_KIND.into(),
+        scope: crate::safe_workflow(&run::env_str("STOOP_SCOPE").unwrap_or_default()),
+        counts: counts.render(),
+    };
+    if let Err(error) = unix::append_row(&dir, &row) {
+        eprintln!(
+            "stoop: ledger: {}; continuing",
+            crate::safe_workflow(&error.to_string())
+        );
+    }
+}
+
 #[cfg(unix)]
 pub(crate) fn directory() -> Option<PathBuf> {
     if !run::env_switch("GITHUB_ACTIONS", true) {

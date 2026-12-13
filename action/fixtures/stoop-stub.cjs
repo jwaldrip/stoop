@@ -112,6 +112,9 @@ if (args[0] === '--version') {
     } else {
       console.log(`stoop: packed ${count} proofs under ${count > 0 ? 1 : 0} commands; left out 0 shorter than ${minSeconds} s and 0 the secret guard refused (0 path, 0 text)`);
     }
+    if (process.env.STUB_PACK_GUARD_COUNTS) {
+      console.log(`stoop: guard path refusals: ${process.env.STUB_PACK_GUARD_COUNTS}`);
+    }
     if (process.env.STUB_PACK_NO_BUNDLES) {
       console.log('stoop: no bundles packed: missing outputs store');
     } else if (bundles > 0 || leftOut > 0) {
