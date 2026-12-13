@@ -35,7 +35,7 @@ jobs:
         with:
           terraform_version: '1.15.8'
           terraform_wrapper: false
-      - uses: jwaldrip/stoop@cb24f9eb8a60803e071697902debdf7765df522d # v0.11.0
+      - uses: jwaldrip/stoop@1023c0678de0aafe365984e1af968ec89c29a128 # v0.13.0
         with:
           scope: dns-static
       - name: Initialize provider plugins
@@ -105,7 +105,7 @@ jobs:
         with:
           terraform_version: '1.15.8'
           terraform_wrapper: false
-      - uses: jwaldrip/stoop@cb24f9eb8a60803e071697902debdf7765df522d # v0.11.0
+      - uses: jwaldrip/stoop@1023c0678de0aafe365984e1af968ec89c29a128 # v0.13.0
         with:
           scope: dns-preview
       - name: Preview the plan for approval
@@ -147,7 +147,7 @@ jobs:
         with:
           terraform_version: '1.15.8'
           terraform_wrapper: false
-      - uses: jwaldrip/stoop@cb24f9eb8a60803e071697902debdf7765df522d # v0.11.0
+      - uses: jwaldrip/stoop@1023c0678de0aafe365984e1af968ec89c29a128 # v0.13.0
         with:
           scope: dns-apply
       - name: Initialize backend
