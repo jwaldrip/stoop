@@ -1303,8 +1303,12 @@ fn concurrent_recorders_publish_one_signature() {
     let relay = Relay::concurrent(temp.0.join("relay.sock"));
     let a = workspace(&temp.0, "race-a");
     let b = workspace(&temp.0, "race-b");
-    let mut left = command(&a, &relay.path, SCRIPT, &[]);
-    let mut right = command(&b, &relay.path, SCRIPT, &[]);
+    // macOS can probe .hidden and AppleDouble sidecars on either NFS
+    // mount. Keep this fixture's two read sets identical without changing
+    // which paths a real user command observes.
+    let options = ["--ignore", ".hidden", "--ignore", "._*"];
+    let mut left = command(&a, &relay.path, SCRIPT, &options);
+    let mut right = command(&b, &relay.path, SCRIPT, &options);
     left.stdout(Stdio::piped()).stderr(Stdio::piped());
     right.stdout(Stdio::piped()).stderr(Stdio::piped());
     let left = left.spawn().unwrap();
@@ -1315,7 +1319,25 @@ fn concurrent_recorders_publish_one_signature() {
     recorded(&second);
     let state = relay.state.lock().unwrap();
     assert_eq!(state.publish_calls, 2);
-    assert_eq!(state.records.len(), 1);
+    let inputs: Vec<_> = state
+        .records
+        .values()
+        .map(|record| {
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&state.blobs[&record.envelope.proof_hash]).unwrap();
+            doc["proof"]["inputs"].take()
+        })
+        .collect();
+    assert_eq!(state.records.len(), 1, "published inputs: {inputs:?}");
+    let expected = format!("f:{}", blake3::hash(b"same bytes").to_hex());
+    assert!(
+        inputs[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "input" && entry["id"] == expected),
+        "published inputs: {inputs:?}"
+    );
 }
 
 #[test]
