@@ -329,6 +329,7 @@ var values = /* @__PURE__ */ new Set([
   "--env",
   "--ignore",
   "--ignore-env",
+  "--env-mention-ignore",
   "--max-age",
   "--observer",
   "--probe",

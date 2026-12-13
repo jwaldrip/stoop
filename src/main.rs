@@ -134,6 +134,7 @@ OPTIONS
   --grace DUR      spare recently modified outputs (default 1h; 0 = no grace)
   --env NAME        count this variable, even if it is not mentioned
   --ignore-env NAME exempt a variable (unless also named by --env)
+  --env-mention-ignore PATTERN  do not scan matching input files for variable names or dumps
   --no-learn-volatile  do not update the local volatility history
   --allow-network   the overlay does not track network access; the ptrace tracer refuses to record a command that uses it unless this is given
   --observer KIND   auto (the overlay, or the ptrace tracer where the overlay cannot start), overlay, or ptrace
@@ -182,11 +183,12 @@ ENVIRONMENT
                     outputs store; a missing or failing relay runs the command
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
   STOOP_KEY, STOOP_ROOT, STOOP_MAX_AGE  defaults for --key, --root, --max-age (a flag wins)
-  STOOP_ENV, STOOP_IGNORE_ENV, STOOP_IGNORE, STOOP_PROBE  add to --env, --ignore-env, --ignore,
-                    --probe; one value per line, flags first
+  STOOP_ENV, STOOP_IGNORE_ENV, STOOP_ENV_MENTION_IGNORE, STOOP_IGNORE, STOOP_PROBE  add to --env,
+                    --ignore-env, --env-mention-ignore, --ignore, --probe; one value per line,
+                    flags first
   STOOP_ALLOW_ID_TOKEN, STOOP_QUIET, STOOP_LITERAL, STOOP_NO_OUTPUTS  switches for --allow-id-token,
                     --quiet, --literal, --no-outputs
-                    (these eleven take effect for run, explain and sh only; sh ignores STOOP_KEY)
+                     (these twelve take effect for run, explain and sh only; sh ignores STOOP_KEY)
   STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
                     reporting is off by default; off disables it for the job
   STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
@@ -227,6 +229,8 @@ BLIND SPOTS
   runner names only count as file mentions inside the repository. A tool can
   read an unnamed variable and cause a stale skip; use --env NAME for it.
   --ignore-env NAME exempts one, unless --env also names it.
+  --env-mention-ignore PATTERN skips input files that match it when scanning for names and
+  environment dumps; the file is still an input, and the pattern set is part of the proof.
   STOOP_ENV_COUNT_ALL=1 restores counting unnamed non-runner names;
   STOOP_ENV_SCAN_ALL is accepted but no longer changes the policy.
 ";
@@ -1481,6 +1485,7 @@ fn prune_flag_requested(args: &[OsString], requested: &str) -> bool {
                 | "--env"
                 | "--ignore"
                 | "--ignore-env"
+                | "--env-mention-ignore"
                 | "--max-age"
                 | "--max-size"
                 | "--probe"
@@ -1663,6 +1668,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             }
             "--allow-network" => o.allow_network = true,
             "--ignore-env" => o.ignore_env.push(val("--ignore-env")?),
+            "--env-mention-ignore" => o.env_mention_ignore.push(val("--env-mention-ignore")?),
             "--no-learn-volatile" => o.no_learn_volatile = true,
             "--volatile" => o.volatile_forget = true,
             "--units" => return Err("--units was removed with unit mode".into()),

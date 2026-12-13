@@ -114,6 +114,9 @@ pub struct Opts {
     pub literal: bool,
     /// Environment variables exempted from the whole-environment input.
     pub ignore_env: Vec<String>,
+    /// Input files matching these patterns are data: their text is not scanned for environment
+    /// names or dumps (`--env-mention-ignore`). Part of the proof's environment identity.
+    pub env_mention_ignore: Vec<String>,
     /// Do not learn variables that change on every run (`--no-learn-volatile`).
     pub no_learn_volatile: bool,
     /// `stoop forget --volatile KEY`: forget what was learned instead of a proof.
@@ -899,6 +902,7 @@ mod env_diagnostics_tests {
             &[],
             &command_mentions(&opts),
             &[],
+            &[],
         );
         assert_eq!(relevance.hook_floor, Some(BTreeSet::new()));
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
@@ -986,6 +990,7 @@ mod env_diagnostics_tests {
             std::slice::from_ref(&input),
             &["GITHUB_MODE".into()],
             &command_mentions(&opts),
+            &[],
             &[],
         );
         let proof: Proof = serde_json::from_value(serde_json::json!({
@@ -3944,6 +3949,7 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         &candidates,
         &command_mentions(o),
         &o.env,
+        &o.env_mention_ignore,
     )?;
     let policy = env_policy(cx, reasons, relevance.full_environment);
     let saved: BTreeMap<_, _> = proof
@@ -5071,10 +5077,17 @@ fn lookup_worker(
                 vec![("proof".to_string(), "expired")]
             } else if environment.is_none() {
                 candidate_reason = "environment";
-                vec![(
-                    "proof environment relevance".to_string(),
-                    "missing or changed",
-                )]
+                if p.env_relevance.as_ref().is_some_and(|saved| {
+                    saved.mention_ignore
+                        != crate::env_relevance::normalized_mention_ignore(&o.env_mention_ignore)
+                }) {
+                    vec![("env mention ignore".to_string(), "changed")]
+                } else {
+                    vec![(
+                        "proof environment relevance".to_string(),
+                        "missing or changed",
+                    )]
+                }
             } else if let Some(env) = environment.as_ref().filter(|env| env.saved != env.current) {
                 candidate_reason = "environment";
                 let input_diffs = verify_with(
@@ -5384,6 +5397,14 @@ fn lookup_worker(
                                 volatile::safe(name)
                             );
                         }
+                    }
+                    for pattern in
+                        crate::env_relevance::normalized_mention_ignore(&o.env_mention_ignore)
+                    {
+                        eprintln!(
+                            "  env mention ignore `{}`: files matching it are not scanned for environment names",
+                            shown_text(&pattern)
+                        );
                     }
                 }
             }
@@ -6084,9 +6105,23 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             env_candidates.dedup();
             let mention = command_mentions(o);
             let mut relevance = if hook.is_some() || trace.reads_full_environment {
-                crate::env_relevance::record_full(root, &inputs, &env_candidates, &mention, &o.env)
+                crate::env_relevance::record_full(
+                    root,
+                    &inputs,
+                    &env_candidates,
+                    &mention,
+                    &o.env,
+                    &o.env_mention_ignore,
+                )
             } else {
-                crate::env_relevance::record(root, &inputs, &env_candidates, &mention, &o.env)
+                crate::env_relevance::record(
+                    root,
+                    &inputs,
+                    &env_candidates,
+                    &mention,
+                    &o.env,
+                    &o.env_mention_ignore,
+                )
             };
             relevance.write_targets =
                 Some(persistent_write_targets(root, &trace.file_command_writes));
@@ -6922,7 +6957,7 @@ mod overlay_view_tests {
         let store = Store::new(root.join("store"));
         let options = Opts::default();
         let relevance =
-            crate::env_relevance::record(&root, &[], &[], &command_mentions(&options), &[]);
+            crate::env_relevance::record(&root, &[], &[], &command_mentions(&options), &[], &[]);
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": [],
             "env_relevance": relevance
@@ -9776,6 +9811,7 @@ mod lookup_seen_tests {
             &["GITHUB_NOISE".into()],
             &mention,
             &[],
+            &[],
         );
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": {}, "inputs": [input.clone()],
@@ -9853,6 +9889,7 @@ mod lookup_seen_tests {
             &["NODE_ENV".into()],
             &mention,
             &[],
+            &[],
         );
         let mut excluded_proof = proof.clone();
         excluded_proof.env = BTreeMap::from([("NODE_ENV".into(), "same".into())]);
@@ -9874,7 +9911,7 @@ mod lookup_seen_tests {
         );
 
         std::fs::write(&path, b"before").unwrap();
-        let mut relevance = crate::env_relevance::record(&dir, &[input], &[], &mention, &[]);
+        let mut relevance = crate::env_relevance::record(&dir, &[input], &[], &mention, &[], &[]);
         relevance.complete = false;
         proof.env_relevance = Some(relevance);
         store.save("incomplete", proof).unwrap();
@@ -10725,12 +10762,18 @@ mod maintenance_guard_tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut candidates = maintenance_slot_names(0).to_vec();
         candidates.push("GIT_CONFIG_GLOBAL".into());
-        let ordinary = crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[]);
+        let ordinary = crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &[]);
         assert!(!ordinary.reasons.contains_key("GIT_CONFIG_KEY_0"));
         assert!(!ordinary.reasons.contains_key("GIT_CONFIG_KEY_1"));
         assert!(ordinary.reasons.contains_key("GIT_CONFIG_GLOBAL"));
-        let command =
-            crate::env_relevance::record(&root, &[], &candidates, "echo $GIT_CONFIG_KEY_1", &[]);
+        let command = crate::env_relevance::record(
+            &root,
+            &[],
+            &candidates,
+            "echo $GIT_CONFIG_KEY_1",
+            &[],
+            &[],
+        );
         assert_eq!(command.reasons["GIT_CONFIG_KEY_1"], "named in command");
         let bytes = b"GIT_CONFIG_KEY_0";
         std::fs::write(root.join("script"), bytes).unwrap();
@@ -10740,14 +10783,15 @@ mod maintenance_guard_tests {
             oid: None,
             oid_basis: None,
         };
-        let file = crate::env_relevance::record(&root, &[input], &candidates, "sh script", &[]);
+        let file =
+            crate::env_relevance::record(&root, &[input], &candidates, "sh script", &[], &[]);
         assert_eq!(file.reasons["GIT_CONFIG_KEY_0"], "named in file script");
-        let full = crate::env_relevance::record_full(&root, &[], &candidates, "env", &[]);
+        let full = crate::env_relevance::record_full(&root, &[], &candidates, "env", &[], &[]);
         for name in maintenance_slot_names(0) {
             assert!(full.reasons.contains_key(&name), "{name}");
         }
         std::env::set_var("STOOP_ENV_COUNT_ALL", "1");
-        let count_all = crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[]);
+        let count_all = crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &[]);
         for name in maintenance_slot_names(0) {
             assert!(count_all.reasons.contains_key(&name), "{name}");
         }
@@ -10840,6 +10884,7 @@ mod maintenance_guard_tests {
             &[input],
             &old_names,
             &mention,
+            &[],
             &[],
         ));
         let included = relevant_environment(&cx, &proof).unwrap();

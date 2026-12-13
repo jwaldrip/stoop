@@ -5,7 +5,8 @@
 //!
 //! * a scalar option (`STOOP_KEY`, `STOOP_ROOT`, `STOOP_MAX_AGE`) is the default for its flag, so
 //!   the flag wins when both are given;
-//! * a repeatable option (`STOOP_ENV`, `STOOP_IGNORE_ENV`, `STOOP_IGNORE`, `STOOP_PROBE`) takes one
+//! * a repeatable option (`STOOP_ENV`, `STOOP_IGNORE_ENV`, `STOOP_ENV_MENTION_IGNORE`,
+//!   `STOOP_IGNORE`, `STOOP_PROBE`) takes one
 //!   value per line and adds to the flags, flags first, as `STOOP_RESTORE` does;
 //! * a switch (`STOOP_ALLOW_ID_TOKEN`, `STOOP_QUIET`, `STOOP_LITERAL`) is on unless empty, `0`,
 //!   `false`, `no` or `off`, and a flag turns it on regardless.
@@ -25,6 +26,7 @@ pub(crate) const VARIABLES: &[(&str, &str)] = &[
     ("STOOP_ROOT", "--root"),
     ("STOOP_ENV", "--env"),
     ("STOOP_IGNORE_ENV", "--ignore-env"),
+    ("STOOP_ENV_MENTION_IGNORE", "--env-mention-ignore"),
     ("STOOP_IGNORE", "--ignore"),
     ("STOOP_PROBE", "--probe"),
     ("STOOP_MAX_AGE", "--max-age"),
@@ -64,6 +66,8 @@ fn apply_from(o: &mut Opts, get: &dyn Fn(&str) -> Option<OsString>) -> Result<()
     }
     o.env.extend(lines(get, "STOOP_ENV")?);
     o.ignore_env.extend(lines(get, "STOOP_IGNORE_ENV")?);
+    o.env_mention_ignore
+        .extend(lines(get, "STOOP_ENV_MENTION_IGNORE")?);
     o.ignore.extend(lines(get, "STOOP_IGNORE")?);
     o.probes.extend(lines(get, "STOOP_PROBE")?);
     o.allow_id_token |= switch(get, "STOOP_ALLOW_ID_TOKEN");
@@ -193,12 +197,14 @@ mod tests {
                 ("STOOP_IGNORE", "target/\n*.log"),
                 ("STOOP_ENV", "FOO\nBAR"),
                 ("STOOP_IGNORE_ENV", "HOSTNAME"),
+                ("STOOP_ENV_MENTION_IGNORE", ".github/workflows/**\ndocs"),
             ],
             |o| {
                 o.probes.push("from-flag".into());
                 o.ignore.push("flag/".into());
                 o.env.push("BAZ".into());
                 o.ignore_env.push("SHLVL".into());
+                o.env_mention_ignore.push("fixtures/**".into());
             },
         )
         .unwrap();
@@ -206,6 +212,10 @@ mod tests {
         assert_eq!(o.ignore, ["flag/", "target/", "*.log"]);
         assert_eq!(o.env, ["BAZ", "FOO", "BAR"]);
         assert_eq!(o.ignore_env, ["SHLVL", "HOSTNAME"]);
+        assert_eq!(
+            o.env_mention_ignore,
+            ["fixtures/**", ".github/workflows/**", "docs"]
+        );
     }
 
     #[test]
@@ -270,6 +280,7 @@ mod tests {
             "STOOP_IGNORE",
             "STOOP_ENV",
             "STOOP_IGNORE_ENV",
+            "STOOP_ENV_MENTION_IGNORE",
         ] {
             let mut o = Opts::default();
             let error =

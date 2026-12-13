@@ -317,7 +317,9 @@ fn option_env(layers: &[Option<&Value>]) -> Result<Vec<String>, String> {
             return Err(format!("{name} is an expression"));
         }
         match name.as_str() {
-            "STOOP_PROBE" | "STOOP_ROOT" if !text.trim().is_empty() => {
+            "STOOP_PROBE" | "STOOP_ROOT" | "STOOP_ENV_MENTION_IGNORE"
+                if !text.trim().is_empty() =>
+            {
                 return Err(format!("{name} is not plannable"));
             }
             "STOOP_ALLOW_ID_TOKEN" if crate::run::switch_text(&text) => {
@@ -586,7 +588,7 @@ fn shell(s: &str) -> Result<(Option<u64>, Vec<String>), String> {
     while i + 1 < words.len() {
         let opt = words[i];
         match opt {
-            "--probe" | "--root" | "--allow-id-token" | "--no-record" => {
+            "--probe" | "--root" | "--allow-id-token" | "--no-record" | "--env-mention-ignore" => {
                 return Err(format!("{opt} is not plannable"))
             }
             "--sync-write" | "--quiet" | "--allow-network" => i += 1,
@@ -1788,6 +1790,7 @@ mod tests {
             ("STOOP_PROBE", "git rev-parse HEAD"),
             ("STOOP_ROOT", "sub"),
             ("STOOP_ALLOW_ID_TOKEN", "1"),
+            ("STOOP_ENV_MENTION_IGNORE", ".github/workflows/**"),
         ] {
             let job = format!("    env:\n      {name}: {value}\n");
             let detail = blocked_detail(&fixture(&job, step));
@@ -1801,6 +1804,7 @@ mod tests {
             ("STOOP_PROBE", "''"),
             ("STOOP_ROOT", "''"),
             ("STOOP_ALLOW_ID_TOKEN", "'0'"),
+            ("STOOP_ENV_MENTION_IGNORE", "''"),
         ] {
             let job = format!("    env:\n      {name}: {value}\n");
             assert!(traced_ignore(&fixture(&job, step)).is_empty(), "{name}");
@@ -2470,6 +2474,7 @@ mod tests {
             ("", "      - uses: actions/checkout@v4\n        with: {lfs: true}\n      - run: x\n", "lfs"),
             ("", "      - shell: stoop sh --root x {0}\n        run: x\n", "--root"),
             ("", "      - shell: stoop sh --allow-id-token {0}\n        run: x\n", "--allow-id-token is not plannable"),
+            ("", "      - shell: stoop sh --env-mention-ignore docs {0}\n        run: x\n", "--env-mention-ignore is not plannable"),
             ("", "      - run: x\n        timeout-minutes: 5\n", "timeout-minutes"),
             ("", "      - run: x\n        if: success()\n", "step if"),
             ("", "      - uses: docker://image\n      - run: x\n", "docker"),

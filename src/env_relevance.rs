@@ -3,6 +3,7 @@
 //! Input files are scanned once for candidate names while recording. A variable first
 //! seen later is checked against those files before it can be treated as irrelevant.
 
+use crate::ignore::Ignore;
 use crate::input::Input;
 use crate::pathutil::from_key;
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,10 @@ pub(crate) struct EnvRelevance {
     pub complete: bool,
     /// Changes to explicit command text cannot reuse the previous classification.
     pub mention_hash: String,
+    /// Inputs matching these patterns were not scanned for names or dumps. A run with another
+    /// set cannot reuse this classification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mention_ignore: Vec<String>,
     /// Unit hooks count every name until their own relevance handling is available.
     #[serde(default)]
     pub full_environment: bool,
@@ -56,6 +61,8 @@ pub(crate) struct EnvRelevanceIdentity<'a> {
     ignored: &'a [String],
     complete: bool,
     mention_hash: &'a str,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    mention_ignore: &'a [String],
     full_environment: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     write_targets: Option<&'a [String]>,
@@ -76,6 +83,7 @@ impl EnvRelevance {
             ignored: &self.ignored,
             complete: self.complete,
             mention_hash: &self.mention_hash,
+            mention_ignore: &self.mention_ignore,
             full_environment: self.full_environment,
             write_targets: self.write_targets.as_deref(),
             hook_floor: self.hook_floor.as_ref(),
@@ -310,6 +318,7 @@ fn scan(
     candidates: &[String],
     runner_repo_only: bool,
     detect_dump: bool,
+    mention_ignore: &Ignore,
 ) -> Scan {
     let mut result = Scan {
         reasons: BTreeMap::new(),
@@ -361,6 +370,10 @@ fn scan(
     let mut tail = Vec::new();
     let mut window = Vec::with_capacity(SCAN_CHUNK_BYTES.saturating_add(overlap));
     for input in inputs {
+        // The caller declared this file data: it is hashed as an input but not read for names.
+        if mention_ignore.is_ignored(&input.path) {
+            continue;
+        }
         let path = from_key(root, &input.path);
         let inside = inside_repository(physical_root.as_deref(), &path);
         if runner_repo_only && !detect_dump && only_runner_names && inside == Some(false) {
@@ -549,12 +562,21 @@ fn direct_reason(
     }
 }
 
+/// The patterns of `--env-mention-ignore` as a proof stores and compares them.
+pub(crate) fn normalized_mention_ignore(patterns: &[String]) -> Vec<String> {
+    let mut kept = Ignore::only(patterns).patterns();
+    kept.sort();
+    kept.dedup();
+    kept
+}
+
 pub(crate) fn record(
     root: &Path,
     inputs: &[Input],
     candidates: &[String],
     mention: &str,
     forced: &[String],
+    mention_ignore: &[String],
 ) -> EnvRelevance {
     // Environment dumps expose every name, including names absent from input files.
     let words: Vec<_> = mention
@@ -597,11 +619,12 @@ pub(crate) fn record(
         .iter()
         .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
     if dumps_environment {
-        return record_full(root, inputs, candidates, mention, forced);
+        return record_full(root, inputs, candidates, mention, forced, mention_ignore);
     }
-    let mut scanned = scan(root, inputs, candidates, true, true);
+    let skip = Ignore::only(mention_ignore);
+    let mut scanned = scan(root, inputs, candidates, true, true, &skip);
     if scanned.shell_dump {
-        return record_full(root, inputs, candidates, mention, forced);
+        return record_full(root, inputs, candidates, mention, forced, mention_ignore);
     }
     let maintenance = crate::run::maintenance_count();
     for name in candidates {
@@ -631,6 +654,7 @@ pub(crate) fn record(
         ignored,
         complete: scanned.complete,
         mention_hash: mention_hash(mention),
+        mention_ignore: normalized_mention_ignore(mention_ignore),
         full_environment: false,
         write_targets: Some(Vec::new()),
         runtime_hooks: None,
@@ -657,6 +681,7 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         // New names must count too, without relying on a recorded file scan.
         complete: false,
         mention_hash: mention_hash(mention),
+        mention_ignore: Vec::new(),
         full_environment: true,
         write_targets: Some(Vec::new()),
         runtime_hooks: None,
@@ -675,9 +700,12 @@ pub(crate) fn record_full(
     candidates: &[String],
     mention: &str,
     forced: &[String],
+    mention_ignore: &[String],
 ) -> EnvRelevance {
-    let scanned = scan(root, inputs, candidates, false, true);
+    let skip = Ignore::only(mention_ignore);
+    let scanned = scan(root, inputs, candidates, false, true, &skip);
     let mut result = record_all(candidates, mention);
+    result.mention_ignore = normalized_mention_ignore(mention_ignore);
     result.reasons.retain(|name, reason| {
         if forced.contains(name) {
             *reason = "forced by --env".into();
@@ -710,10 +738,13 @@ pub(crate) fn current(
     candidates: &[String],
     mention: &str,
     forced: &[String],
+    mention_ignore: &[String],
 ) -> Option<BTreeMap<String, String>> {
-    if saved.mention_hash != mention_hash(mention) {
+    let wanted = normalized_mention_ignore(mention_ignore);
+    if saved.mention_hash != mention_hash(mention) || saved.mention_ignore != wanted {
         return None;
     }
+    let skip = Ignore::only(&wanted);
     if saved.full_environment {
         let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
         let mut reasons = BTreeMap::new();
@@ -733,7 +764,7 @@ pub(crate) fn current(
             }
         }
         if !new_names.is_empty() {
-            let scanned = scan(root, inputs, &new_names, false, false);
+            let scanned = scan(root, inputs, &new_names, false, false, &skip);
             for name in new_names {
                 if let Some(reason) = scanned.reasons.get(&name) {
                     reasons.insert(name, reason.clone());
@@ -772,7 +803,7 @@ pub(crate) fn current(
         }
     }
     if !maybe_new.is_empty() {
-        let scan = scan(root, inputs, &maybe_new, true, false);
+        let scan = scan(root, inputs, &maybe_new, true, false, &skip);
         for name in maybe_new {
             if let Some(reason) = scan.reasons.get(&name) {
                 relevant.insert(name, reason.clone());
@@ -798,7 +829,7 @@ mod tests {
         mention: &str,
         forced: &[String],
     ) -> EnvRelevance {
-        super::record(root, inputs, candidates, mention, forced)
+        super::record(root, inputs, candidates, mention, forced, &[])
     }
 
     fn record_full(
@@ -808,7 +839,7 @@ mod tests {
         mention: &str,
         forced: &[String],
     ) -> EnvRelevance {
-        super::record_full(root, inputs, candidates, mention, forced)
+        super::record_full(root, inputs, candidates, mention, forced, &[])
     }
 
     #[test]
@@ -962,7 +993,7 @@ mod tests {
         let hook = record_full(Path::new("."), &[], &candidates, "run", &[]);
         assert!(!hook.reasons.contains_key("GITHUB_UNUSED"));
         let added = names(&["NEW_UNMENTIONED"]);
-        assert!(current(Path::new("."), &[], &hook, &added, "run", &[])
+        assert!(current(Path::new("."), &[], &hook, &added, "run", &[], &[])
             .unwrap()
             .contains_key("NEW_UNMENTIONED"));
     }
@@ -985,18 +1016,24 @@ mod tests {
             &[],
         );
         assert!(!initial.complete);
-        assert!(
-            current(&fixture.0, &[unreadable], &initial, &candidates, "run", &[])
-                .unwrap()
-                .contains_key("GITHUB_APPEARED")
-        );
+        assert!(current(
+            &fixture.0,
+            &[unreadable],
+            &initial,
+            &candidates,
+            "run",
+            &[],
+            &[]
+        )
+        .unwrap()
+        .contains_key("GITHUB_APPEARED"));
 
         let file = fixture.file("script", b"nothing relevant");
         let initial = record(&fixture.0, std::slice::from_ref(&file), &[], "run", &[]);
         assert!(initial.complete);
         fs::remove_file(fixture.0.join("script")).unwrap();
         assert!(
-            current(&fixture.0, &[file], &initial, &candidates, "run", &[])
+            current(&fixture.0, &[file], &initial, &candidates, "run", &[], &[])
                 .unwrap()
                 .contains_key("GITHUB_APPEARED")
         );
@@ -1027,6 +1064,7 @@ mod tests {
             &names(&["GITHUB_APPEARED"]),
             "run",
             &[],
+            &[],
         )
         .unwrap();
         assert!(!current.contains_key("GITHUB_APPEARED"));
@@ -1047,7 +1085,7 @@ mod tests {
         assert!(proof.reasons.contains_key("GITHUB_NAMED"));
         assert!(!proof.reasons.contains_key("GITHUB_UNUSED"));
         assert!(proof.reasons.contains_key("OTHER"));
-        let current = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
+        let current = current(&fixture.0, &[input], &proof, &candidates, "run", &[], &[]).unwrap();
         assert_eq!(current, proof.reasons);
     }
 
@@ -1071,12 +1109,13 @@ mod tests {
             &expanded,
             "run",
             &[],
+            &[],
         )
         .unwrap();
         assert!(classified.contains_key("GITHUB_NEW"));
         assert!(!classified.contains_key("GITHUB_UNUSED"));
         fs::write(fixture.0.join("script"), b"GITHUB_UNUSED").unwrap();
-        let known = current(&fixture.0, &[input], &proof, &initial, "run", &[]).unwrap();
+        let known = current(&fixture.0, &[input], &proof, &initial, "run", &[], &[]).unwrap();
         assert_eq!(known, proof.reasons);
     }
 
@@ -1127,7 +1166,7 @@ mod tests {
             "run",
             &[],
         );
-        let decision = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
+        let decision = current(&fixture.0, &[input], &proof, &candidates, "run", &[], &[]).unwrap();
         assert!(
             !decision.contains_key(name),
             "{name} must not invalidate a skip when its value changes"
@@ -1155,7 +1194,7 @@ mod tests {
         assert_eq!(proof.reasons["OTHER_SETTING"], "named in file script");
         assert_eq!(proof.reasons["FOO"], "named in file script");
         assert!(!proof.reasons.contains_key("UNKNOWN"));
-        let actual = current(&fixture.0, &[], &proof, &candidates, "run", &[]).unwrap();
+        let actual = current(&fixture.0, &[], &proof, &candidates, "run", &[], &[]).unwrap();
         assert!(actual.contains_key("FOO") && !actual.contains_key("UNKNOWN"));
     }
 
@@ -1165,7 +1204,7 @@ mod tests {
         let input = fixture.file("settings", b"USE_NEW_VAR");
         let proof = record(&fixture.0, std::slice::from_ref(&input), &[], "run", &[]);
         let candidates = names(&["USE_NEW_VAR", "NOT_IN_ANY_FILE"]);
-        let actual = current(&fixture.0, &[input], &proof, &candidates, "run", &[]).unwrap();
+        let actual = current(&fixture.0, &[input], &proof, &candidates, "run", &[], &[]).unwrap();
         assert!(actual.contains_key("USE_NEW_VAR"));
         assert!(!actual.contains_key("NOT_IN_ANY_FILE"));
     }
@@ -1328,7 +1367,16 @@ mod tests {
         assert!(candidates
             .iter()
             .all(|name| oversized.reasons.contains_key(name)));
-        let later = current(&fixture.0, &[], &oversized, &names(&["LATER"]), "run", &[]).unwrap();
+        let later = current(
+            &fixture.0,
+            &[],
+            &oversized,
+            &names(&["LATER"]),
+            "run",
+            &[],
+            &[],
+        )
+        .unwrap();
         assert!(later.contains_key("LATER"));
     }
 
@@ -1384,7 +1432,8 @@ mod tests {
             );
             assert!(!proof.complete, "late NUL: {late_nul}");
             assert!(proof.reasons.contains_key("NEEDED_VARIABLE"));
-            let decision = current(&fixture.0, &[input], &old, &candidates, "run", &[]).unwrap();
+            let decision =
+                current(&fixture.0, &[input], &old, &candidates, "run", &[], &[]).unwrap();
             assert!(decision.contains_key("NEEDED_VARIABLE"));
         }
     }
@@ -1499,6 +1548,124 @@ mod tests {
             &[],
         );
         assert!(!proof.full_environment);
+    }
+
+    #[test]
+    fn mention_ignored_files_are_not_scanned_for_names_or_dumps() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.0.join(".github/workflows")).unwrap();
+        let workflow = fixture.file(
+            ".github/workflows/ci.yml",
+            b"env:\n  ID: ${{ github.run_id }}\nrun: |\n  echo $GITHUB_RUN_ID $GITHUB_SHA\n  export -p\n",
+        );
+        let script = fixture.file("tool.sh", b"echo $GITHUB_SHA\n");
+        let candidates = names(&["GITHUB_RUN_ID", "GITHUB_SHA", "UNRELATED"]);
+        let inputs = [workflow, script];
+
+        // Control: with no pattern the workflow names both variables and dumps the environment.
+        let plain = record(&fixture.0, &inputs, &candidates, "node test", &[]);
+        assert!(plain.full_environment && plain.mention_ignore.is_empty());
+        assert!(plain.reasons["GITHUB_RUN_ID"].starts_with("named in file .github/workflows/"));
+
+        let skip = [".github/workflows/**".to_string()];
+        let proof = super::record(&fixture.0, &inputs, &candidates, "node test", &[], &skip);
+        assert!(
+            !proof.full_environment,
+            "the workflow is not read for dumps"
+        );
+        assert!(proof.complete);
+        assert!(!proof.reasons.contains_key("GITHUB_RUN_ID"));
+        assert!(proof.ignored.contains(&"GITHUB_RUN_ID".to_string()));
+        // Another input still counts its own mention.
+        assert_eq!(proof.reasons["GITHUB_SHA"], "named in file tool.sh");
+        assert_eq!(proof.mention_ignore, skip);
+
+        // The command text still counts a name; the pattern only covers input files.
+        let named = super::record(
+            &fixture.0,
+            &inputs,
+            &candidates,
+            "node test --run $GITHUB_RUN_ID",
+            &[],
+            &skip,
+        );
+        assert_eq!(named.reasons["GITHUB_RUN_ID"], "named in command");
+        let forced = super::record(
+            &fixture.0,
+            &inputs,
+            &candidates,
+            "node test",
+            &["GITHUB_RUN_ID".to_string()],
+            &skip,
+        );
+        assert_eq!(forced.reasons["GITHUB_RUN_ID"], "forced by --env");
+    }
+
+    #[test]
+    fn mention_ignore_patterns_match_like_ignore_rules_without_path_defaults() {
+        let fixture = Fixture::new();
+        fs::create_dir_all(fixture.0.join("docs/inner")).unwrap();
+        fs::create_dir_all(fixture.0.join("src")).unwrap();
+        let nested = fixture.file("docs/inner/page.md", b"GITHUB_RUN_ID");
+        let top = fixture.file("docs/top.md", b"GITHUB_RUN_ID");
+        let other = fixture.file("src/page.md", b"GITHUB_RUN_ID");
+        let candidates = names(&["GITHUB_RUN_ID"]);
+        let counted = |pattern: &str, input: &Input| {
+            super::record(
+                &fixture.0,
+                std::slice::from_ref(input),
+                &candidates,
+                "run",
+                &[],
+                &[pattern.to_string()],
+            )
+            .reasons
+            .contains_key("GITHUB_RUN_ID")
+        };
+        // A name without a slash matches any path component, so it covers a whole directory.
+        assert!(!counted("docs", &nested) && !counted("docs", &top));
+        assert!(!counted("docs/**", &nested) && !counted("docs/**", &top));
+        assert!(counted("docs", &other));
+        assert!(!counted("*.md", &other));
+        assert!(counted("docs/inner", &top));
+        // Blank lines and comments name nothing, and the path defaults do not apply.
+        assert!(counted("", &top) && counted("# docs", &top));
+        assert!(!Ignore::only(&[]).is_ignored("/tmp/outside.md"));
+        assert!(Ignore::new(&[], None, &[]).is_ignored("/tmp/outside.md"));
+    }
+
+    #[test]
+    fn a_proof_is_only_reused_with_the_same_mention_ignore_set() {
+        let fixture = Fixture::new();
+        let input = fixture.file("ci.yml", b"GITHUB_RUN_ID");
+        let candidates = names(&["GITHUB_RUN_ID"]);
+        let skip = ["ci.yml".to_string(), "docs".to_string()];
+        let inputs = std::slice::from_ref(&input);
+        let with = super::record(&fixture.0, inputs, &candidates, "run", &[], &skip);
+        let without = record(&fixture.0, inputs, &candidates, "run", &[]);
+        let same = |saved: &EnvRelevance, patterns: &[String]| {
+            super::current(&fixture.0, inputs, saved, &candidates, "run", &[], patterns)
+        };
+        // Order and repeats do not matter; a different set does.
+        let shuffled = ["docs".to_string(), "ci.yml".to_string(), "docs".to_string()];
+        assert_eq!(with.mention_ignore, ["ci.yml", "docs"]);
+        assert_eq!(same(&with, &shuffled), Some(BTreeMap::new()));
+        assert!(same(&with, &[]).is_none());
+        assert!(same(&with, &["ci.yml".to_string()]).is_none());
+        assert!(same(&without, &skip).is_none());
+        assert_eq!(
+            same(&without, &[]).unwrap()["GITHUB_RUN_ID"],
+            "named in file ci.yml"
+        );
+        // Part of the proof identity, but a legacy proof without patterns keeps its identity.
+        let identity =
+            |relevance: &EnvRelevance| serde_json::to_string(&relevance.identity()).unwrap();
+        assert_ne!(identity(&with), identity(&without));
+        assert!(!identity(&without).contains("mention_ignore"));
+        let legacy: EnvRelevance =
+            serde_json::from_str(&serde_json::to_string(&without).unwrap()).unwrap();
+        assert!(legacy.mention_ignore.is_empty());
+        assert_eq!(identity(&legacy), identity(&without));
     }
 
     #[test]
@@ -1672,10 +1839,11 @@ mod tests {
             &candidates,
             "run",
             &[],
+            &[],
         )
         .unwrap();
         assert!(!same.contains_key("GITHUB_MODE"));
-        let moved = current(&second.0, &[input], &proof, &candidates, "run", &[]).unwrap();
+        let moved = current(&second.0, &[input], &proof, &candidates, "run", &[], &[]).unwrap();
         assert!(moved["GITHUB_MODE"].starts_with("named in file "));
     }
 
@@ -1704,6 +1872,7 @@ mod tests {
             &names(&["GITHUB_NEW"]),
             "run",
             &[],
+            &[],
         )
         .unwrap();
         assert!(!later.contains_key("GITHUB_NEW"));
@@ -1714,6 +1883,7 @@ mod tests {
             &proof,
             &names(&["GITHUB_NEW"]),
             "run",
+            &[],
             &[],
         )
         .unwrap();
@@ -1752,13 +1922,13 @@ mod tests {
         let mut proof = record(Path::new("."), &[], &[], "run", &[]);
         for old in ["false:run", "true:run"] {
             proof.mention_hash = blake3::hash(old.as_bytes()).to_hex().to_string();
-            assert!(current(Path::new("."), &[], &proof, &[], "run", &[]).is_none());
+            assert!(current(Path::new("."), &[], &proof, &[], "run", &[], &[]).is_none());
         }
     }
 
     #[test]
     fn changed_command_text_invalidates_the_relevance_decision() {
         let proof = record(Path::new("."), &[], &[], "before", &[]);
-        assert!(current(Path::new("."), &[], &proof, &[], "after", &[]).is_none());
+        assert!(current(Path::new("."), &[], &proof, &[], "after", &[], &[]).is_none());
     }
 }

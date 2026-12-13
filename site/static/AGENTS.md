@@ -42,6 +42,7 @@ Options go before `--`. Everything after `--` is the command. Useful options:
 - `--observer auto` uses the overlay and, on Linux x86-64 and arm64, falls back to the ptrace tracer when the overlay cannot start. `--observer overlay` never falls back; `--observer ptrace` forces the tracer. A proof from one observer is never read as a proof from the other.
 - `--max-age DUR` makes a proof stop counting after DUR. The default is `7d`.
 - `--ignore PATTERN` and `.stoopignore` list paths whose reads do not count.
+- `--env-mention-ignore PATTERN` stops matching input files being read for variable names. They stay inputs.
 - `--no-record` checks and runs as usual, but never writes a proof.
 - `--caller-skips` is for `stoop explain` when the caller skips the command on exit 0. It counts that decision as a check.
 - `--quiet` prints nothing about the decision.
