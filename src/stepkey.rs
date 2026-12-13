@@ -1,11 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-/// The script path is ephemeral. Store the script hash and exact key inputs instead.
+/// The script path, workflow, and job identify the producer, not the command.
+/// If the script reads runner variables, their values count as environment inputs.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ShellIdentity {
     pub body_hash: String,
-    pub workflow: String,
-    pub job: String,
     pub cwd: String,
     /// URL-safe base64 of each argument's exact operating-system bytes.
     pub args: Vec<String>,
@@ -15,16 +14,12 @@ pub(crate) struct ShellIdentity {
 impl ShellIdentity {
     pub(crate) fn new(
         body_hash: &blake3::Hash,
-        workflow: String,
-        job: String,
         cwd: String,
         args: &[std::ffi::OsString],
         matrix: Option<String>,
     ) -> Self {
         Self {
             body_hash: body_hash.to_hex().to_string(),
-            workflow,
-            job,
             cwd,
             args: args
                 .iter()
@@ -86,8 +81,6 @@ impl ShellIdentity {
         Some(scoped(
             &key_fields(
                 &hash,
-                &self.workflow,
-                &self.job,
                 &self.cwd,
                 args.iter().map(Vec::as_slice),
                 self.matrix.as_deref(),
@@ -99,27 +92,21 @@ impl ShellIdentity {
 
 pub fn sh_key(
     body: &[u8],
-    workflow: &str,
-    job: &str,
     cwd_key: &str,
     args: &[std::ffi::OsString],
     matrix: Option<&str>,
 ) -> String {
-    sh_key_from_hash(&blake3::hash(body), workflow, job, cwd_key, args, matrix)
+    sh_key_from_hash(&blake3::hash(body), cwd_key, args, matrix)
 }
 
 pub(crate) fn sh_key_from_hash(
     body_hash: &blake3::Hash,
-    workflow: &str,
-    job: &str,
     cwd_key: &str,
     args: &[std::ffi::OsString],
     matrix: Option<&str>,
 ) -> String {
     key_fields(
         body_hash,
-        workflow,
-        job,
         cwd_key,
         args.iter().map(|arg| arg.as_encoded_bytes()),
         matrix,
@@ -128,26 +115,18 @@ pub(crate) fn sh_key_from_hash(
 
 fn key_fields<'a>(
     body_hash: &blake3::Hash,
-    workflow: &str,
-    job: &str,
     cwd_key: &str,
     args: impl Iterator<Item = &'a [u8]>,
     matrix: Option<&str>,
 ) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"stoop-sh-key-v2\0");
+    h.update(b"stoop-sh-key-v3\0");
     let mut add = |field: &[u8]| {
         h.update(&(field.len() as u64).to_le_bytes());
         h.update(field);
     };
-    for field in [
-        body_hash.as_bytes().as_slice(),
-        workflow.as_bytes(),
-        job.as_bytes(),
-        cwd_key.as_bytes(),
-    ] {
-        add(field);
-    }
+    add(body_hash.as_bytes());
+    add(cwd_key.as_bytes());
     for field in args {
         add(field);
     }
@@ -190,25 +169,19 @@ mod tests {
         let body = b"echo hello\n";
         let args = vec![std::ffi::OsString::from("argument")];
         let mut expected = blake3::Hasher::new();
-        expected.update(b"stoop-sh-key-v2\0");
+        expected.update(b"stoop-sh-key-v3\0");
         let body_hash = blake3::hash(body);
-        for field in [
-            body_hash.as_bytes().as_slice(),
-            b"workflow",
-            b"job",
-            b"src",
-            b"argument",
-        ] {
+        for field in [body_hash.as_bytes().as_slice(), b"src", b"argument"] {
             expected.update(&(field.len() as u64).to_le_bytes());
             expected.update(field);
         }
         assert_eq!(
-            sh_key(body, "workflow", "job", "src", &args, None),
+            sh_key(body, "src", &args, None),
             format!("sh-{}", &expected.finalize().to_hex()[..20])
         );
         assert_ne!(
-            sh_key(body, "workflow", "job", "src", &args, None),
-            sh_key(body, "workflow", "job", "src", &[], None)
+            sh_key(body, "src", &args, None),
+            sh_key(body, "src", &[], None)
         );
     }
 
@@ -217,16 +190,9 @@ mod tests {
         let args = vec![std::ffi::OsString::from("argument")];
         let body = b"echo hello\n";
         let matrix = Some(r#"{"os":"linux"}"#.to_string());
-        let identity = ShellIdentity::new(
-            &blake3::hash(body),
-            "workflow".into(),
-            "job".into(),
-            "src".into(),
-            &args,
-            matrix.clone(),
-        );
+        let identity = ShellIdentity::new(&blake3::hash(body), "src".into(), &args, matrix.clone());
         let expected = scoped(
-            &sh_key(body, "workflow", "job", "src", &args, matrix.as_deref()),
+            &sh_key(body, "src", &args, matrix.as_deref()),
             Some("scope"),
         );
         assert_eq!(identity.key(Some("scope")), Some(expected));
@@ -234,7 +200,7 @@ mod tests {
         changed.body_hash = blake3::hash(b"different").to_hex().to_string();
         assert_ne!(identity.key(None), changed.key(None));
         changed = identity.clone();
-        changed.job = "other".into();
+        changed.cwd = "other".into();
         assert_ne!(identity.key(None), changed.key(None));
         changed = identity.clone();
         changed.matrix = Some(r#"{"os":"macos"}"#.into());
@@ -251,10 +217,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(a, b);
-        assert_ne!(
-            sh_key(b"x", "w", "j", "", &[], Some(&a)),
-            sh_key(b"x", "w", "j", "", &[], None)
-        );
+        assert_ne!(sh_key(b"x", "", &[], Some(&a)), sh_key(b"x", "", &[], None));
         for v in ["", "null", "{}", "  { }  "] {
             assert_eq!(canonical_matrix(v).unwrap(), None);
         }
@@ -273,8 +236,8 @@ mod non_utf8_args {
         let fe = [OsString::from_vec(b"\xfe".to_vec())];
         let ff = [OsString::from_vec(b"\xff".to_vec())];
         assert_ne!(
-            sh_key(b"echo", "workflow", "job", "src", &fe, None),
-            sh_key(b"echo", "workflow", "job", "src", &ff, None)
+            sh_key(b"echo", "src", &fe, None),
+            sh_key(b"echo", "src", &ff, None)
         );
     }
 }

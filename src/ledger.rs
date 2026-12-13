@@ -95,6 +95,7 @@ pub(crate) fn reason_code(code: &str) -> &'static str {
         "forced" => "forced",
         "restore" => "restore",
         "pass-contested" => "pass-contested",
+        "peer" => "peer",
         "pass-store-unavailable" => "pass-store-unavailable",
         "other" => "other",
         _ => "unknown",

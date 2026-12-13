@@ -11,7 +11,9 @@ import {cacheKeys, matchesCacheKey, validScope} from './lib/key.js';
 import {install, installShim, runBinary} from './lib/install.js';
 import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
-import {fetchShared, mayPublish, minSeconds, proofsDigest, relayName, resolveShare} from './lib/relay-artifacts.js';
+import {
+  fetchShared, mayPublish, mayPublishPass, proofsDigest, relayName, resolveShare, retentionDays,
+} from './lib/relay-artifacts.js';
 import {shareBackend} from './lib/relay-client.js';
 import {saveState} from './lib/state.js';
 import {startRelay, stopRelay} from './lib/relay-launch.js';
@@ -162,17 +164,35 @@ async function restoreStore({cacheApi, coreApi, env, keys, store, base, role, fi
 }
 
 /**
+ * Checks whether a custom binary supports per-command peer packing via `--help`.
+ * Regular matching releases always support it.
+ */
+async function supportsPeerPack(file, env) {
+  try {
+    const {stdout} = await runBinary(file, ['--help'], {
+      env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true,
+    });
+    return typeof stdout === 'string' && stdout.includes('store pack --key KEY --proof DIGEST');
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Starts the outputs relay: the process that holds the cache credentials and serves output bundles
- * to the stoop CLI. A job that cannot read the cache, or whose runner has no cache service, or any
- * failure to start, gets no relay and runs as before; the CLI treats a missing relay as a miss.
+ * (and, when enabled and capable, peer pass requests) to the stoop CLI. A job that cannot read
+ * the cache, or whose runner has no cache service (without peer permission), or any failure to start,
+ * gets no relay and runs as before; the CLI treats a missing relay as a miss.
  * @returns {Promise<{pid: number, socket: string, dir: string} | undefined>}
  */
-async function outputsRelay({options, env, coreApi, cacheApi, actionDir, base}) {
+async function outputsRelay({options, env, cacheApi, actionDir, base, peer, token}) {
   if (!options.outputsRelay || env.RUNNER_OS === 'Windows' || !canReadCache(env.ACTIONS_CACHE_MODE)) return undefined;
-  if (cacheApi.available && !cacheApi.available()) return undefined;
+  const cacheReady = !cacheApi.available || cacheApi.available();
+  if (!cacheReady && !peer?.enabled) return undefined;
   const script = options.relayScript ?? path.join(actionDir, 'dist', 'relay.cjs');
   const started = await (options.startRelay ?? startRelay)({
     env, base, script, workspace: env.GITHUB_WORKSPACE ?? process.cwd(),
+    token, cacheEnabled: cacheReady, peer,
   });
   if ('reason' in started) {
     console.log(`stoop: no outputs relay (${safe(started.reason)}); outputs come only from the outputs store`);
@@ -212,9 +232,7 @@ async function eventPayload(env) {
  * this job's. Every failure is a line in the log and nothing more: the job runs as it would without.
  * @returns {Promise<{on: boolean, merged?: number, name?: string, baseline?: string, publish?: boolean}>}
  */
-async function shareProofs({options, env, installed, keys, store, base, role}) {
-  const payload = options.payload ?? await eventPayload(env);
-  const share = resolveShare({input: options.inputRelay, env, payload});
+async function shareProofs({options, env, installed, keys, store, base, role, payload, share, legacyMinSeconds}) {
   // Logs and output bundles, which a proof needs to skip, are Unix-only.
   if (!share.on || env.RUNNER_OS === 'Windows') return {on: false};
   const name = relayName(installed.version ?? 'unreleased', env, keys.scope);
@@ -238,13 +256,15 @@ async function shareProofs({options, env, installed, keys, store, base, role}) {
   try {
     const into = path.join(base, 'relay-baseline');
     await rm(into, {recursive: true, force: true});
-    await stoop(['store', 'pack', '--store', store, '--into', into, '--min-seconds', String(minSeconds(env))]);
+    const packArgs = ['store', 'pack', '--store', store, '--into', into];
+    if (legacyMinSeconds) packArgs.push('--min-seconds', '0');
+    await stoop(packArgs);
     baseline = await proofsDigest(into);
     await rm(into, {recursive: true, force: true});
   } catch {
     baseline = undefined;
   }
-  return {on: true, merged: fetched.merged, name, baseline, publish: mayPublish(env, payload)};
+  return {on: true, merged: fetched.merged, name, baseline, publish: mayPublish(env, payload), legacy: legacyMinSeconds};
 }
 
 /** Exports the store, the switches, and the store state for the later steps of this job. */
@@ -264,6 +284,7 @@ function exportEnvironment(coreApi, env, state) {
   if (state.role === 'record' && state.mode !== 'off' && !state.shim) set('STOOP_DROP_ON_FAILURE', '1');
   if (state.outputs) set('STOOP_OUTPUTS_STORE', state.outputs.store);
   if (state.relay) set('STOOP_OUTPUTS_RELAY', state.relay.socket);
+  if (state.peerRelay) set('STOOP_PEER_RELAY', '1');
   set('STOOP_STORE_STATE', state.storeState);
 }
 
@@ -318,14 +339,46 @@ export async function setup(options) {
     let cacheFingerprint;
     if (!installed.shim && resolved.mode !== 'off' && validScope(keys.scope)) {
       cacheFingerprint = await fingerprint(store);
-      // A cache entry the job refused gave it nothing, so it does not make the artifacts older news.
-      const used = state.storeState === 'restored' || state.storeState === 'verified';
-      const shared = await shareProofs({options: {...options, restoredKey: used ? state.restoredKey : undefined}, env, installed, keys, store, base, role: role.role});
-      state.share = shared;
-      // Proofs merged from other refs are news to this ref's cache: they are saved with the rest.
-      if (!shared.merged) cacheFingerprint = undefined;
-      state.relay = await outputsRelay({options, env, coreApi, cacheApi, actionDir, base});
+      const cacheDisabled = !canReadCache(env.ACTIONS_CACHE_MODE) && !canWriteCache(env.ACTIONS_CACHE_MODE);
+      const payload = cacheDisabled ? undefined : (options.payload ?? await eventPayload(env));
+      const share = cacheDisabled ? {on: false, source: 'none'} : resolveShare({input: options.inputRelay, env, payload});
       state.outputs = await outputsStore({options, env, cacheApi, base});
+      const token = options.inputToken || env.GITHUB_TOKEN || '';
+      const peerCapable = share.on && env.RUNNER_OS !== 'Windows' && !cacheDisabled
+        ? (installed.custom ? await supportsPeerPack(installed.file, env) : true)
+        : !installed.custom;
+      const canPublishPeer = mayPublishPass(env, payload, role.role);
+      const cacheReady = !cacheApi.available || cacheApi.available();
+      const peerEnabled = Boolean(options.outputsRelay && share.on && peerCapable && env.RUNNER_OS !== 'Windows'
+        && canReadCache(env.ACTIONS_CACHE_MODE) && (cacheReady || Boolean(token) || canPublishPeer));
+      const peer = peerEnabled ? {
+        enabled: true,
+        bin: installed.file,
+        store,
+        outputsStore: state.outputs?.store ?? (env.STOOP_OUTPUTS_STORE || ''),
+        version: installed.version ?? 'unreleased',
+        role: role.role,
+        retentionDays: retentionDays(options.inputRetention, env.STOOP_RELAY_RETENTION_DAYS),
+        canPublish: canPublishPeer,
+        canAttest: Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL),
+      } : {enabled: false};
+      state.relay = await outputsRelay({options, env, cacheApi, actionDir, base, peer, token});
+      state.peerRelay = Boolean(peerEnabled && state.relay);
+      if (state.peerRelay) {
+        state.share = {on: true, peer: true, publish: canPublishPeer};
+        cacheFingerprint = undefined;
+      } else {
+        // A cache entry the job refused gave it nothing, so it does not make the artifacts older news.
+        const used = state.storeState === 'restored' || state.storeState === 'verified';
+        const shared = await shareProofs({
+          options: {...options, restoredKey: used ? state.restoredKey : undefined},
+          env, installed, keys, store, base, role: role.role, payload, share,
+          legacyMinSeconds: Boolean(installed.custom && !peerCapable),
+        });
+        state.share = shared;
+        // Proofs merged from other refs are news to this ref's cache: they are saved with the rest.
+        if (!shared.merged) cacheFingerprint = undefined;
+      }
     }
     state.fingerprint = cacheFingerprint ?? await fingerprint(store);
   } catch (error) {
@@ -356,5 +409,6 @@ if (typeof require !== 'undefined' && require.main === module) {
     inputMode: core.getInput('mode'), inputScope: core.getInput('scope'),
     inputLookupTimeout: core.getInput('lookup-timeout'), inputDtrace: core.getInput('dtrace'),
     binary: core.getInput('binary'),
-    inputRelay: core.getInput('relay'), inputToken: core.getInput('github-token')});
+    inputRelay: core.getInput('relay'), inputToken: core.getInput('github-token'),
+    inputRetention: core.getInput('relay-retention-days')});
 }

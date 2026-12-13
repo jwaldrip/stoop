@@ -121,6 +121,11 @@ USAGE
   stoop summary                                 print job totals and summary
   stoop store attest --store DIR --scope SCOPE  attest the local store
   stoop store verify --store DIR --scope SCOPE  verify a store attestation
+  stoop store pack --store DIR --into NEW_DIR [--outputs-store DIR] [--max-bytes N] [--min-seconds N]
+                                                pack proofs and bundles for relay
+  stoop store pack --key KEY --proof DIGEST --store DIR --into NEW_DIR [--outputs-store DIR] [--max-bytes N]
+                                                pack one matching proof and its required bundles
+  stoop store merge --store DIR --from DIR      merge relay proofs into the store
 
 OPTIONS
   --key NAME        name the proof (default: derived from the command)
@@ -1084,6 +1089,14 @@ fn badge_command(args: &[OsString]) -> i32 {
     }
 }
 
+fn parse_whole_u64(value: &std::ffi::OsStr) -> Option<u64> {
+    let text = value.to_str()?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 fn store_command(args: &[OsString]) -> i32 {
     const USAGE: &str = "stoop: store needs attest, verify, pack or merge";
     let Some(action) = args.first().and_then(|arg| arg.to_str()) else {
@@ -1100,13 +1113,16 @@ fn store_command(args: &[OsString]) -> i32 {
     let mut from: Option<PathBuf> = None;
     let mut min_seconds: Option<u64> = None;
     let mut max_bytes: Option<u64> = None;
+    let mut key: Option<String> = None;
+    let mut proof: Option<String> = None;
     let mut i = 1;
     while i < args.len() {
         let flag = args[i].to_str().unwrap_or("");
         let allowed = match flag {
             "--store" => true,
             "--scope" => matches!(action, "attest" | "verify"),
-            "--into" | "--min-seconds" | "--max-bytes" | "--outputs-store" => action == "pack",
+            "--into" | "--min-seconds" | "--max-bytes" | "--outputs-store" | "--key"
+            | "--proof" => action == "pack",
             "--from" => action == "merge",
             _ => false,
         };
@@ -1127,20 +1143,48 @@ fn store_command(args: &[OsString]) -> i32 {
                 .outputs_store
                 .replace(PathBuf::from(value))
                 .is_some(),
-            "--min-seconds" => match value.to_str().and_then(|text| text.parse().ok()) {
-                Some(seconds) => min_seconds.replace(seconds).is_some(),
+            "--min-seconds" => match parse_whole_u64(value) {
+                Some(seconds) => {
+                    if seconds.checked_mul(1000).is_none() {
+                        eprintln!("stoop: --min-seconds is too large");
+                        return 2;
+                    }
+                    min_seconds.replace(seconds).is_some()
+                }
                 None => {
                     eprintln!("stoop: --min-seconds needs a whole number");
                     return 2;
                 }
             },
-            "--max-bytes" => match value.to_str().and_then(|text| text.parse().ok()) {
+            "--max-bytes" => match parse_whole_u64(value) {
                 Some(bytes) => max_bytes.replace(bytes).is_some(),
                 None => {
                     eprintln!("stoop: --max-bytes needs a whole number");
                     return 2;
                 }
             },
+            "--key" => {
+                let Some(value) = value.to_str() else {
+                    eprintln!("stoop: --key needs a UTF-8 value");
+                    return 2;
+                };
+                if value.is_empty() {
+                    eprintln!("stoop: --key must not be empty");
+                    return 2;
+                }
+                key.replace(value.to_owned()).is_some()
+            }
+            "--proof" => {
+                let Some(value) = value.to_str() else {
+                    eprintln!("stoop: --proof needs a UTF-8 value");
+                    return 2;
+                };
+                if !proof::is_proof_digest(value) {
+                    eprintln!("stoop: --proof needs a proof digest");
+                    return 2;
+                }
+                proof.replace(value.to_owned()).is_some()
+            }
             _ => {
                 let Some(value) = value.to_str() else {
                     eprintln!("stoop: --scope needs a UTF-8 value");
@@ -1155,14 +1199,20 @@ fn store_command(args: &[OsString]) -> i32 {
         }
         i += 1;
     }
+    if action == "pack" && key.is_some() != proof.is_some() {
+        eprintln!("stoop: --key and --proof must be used together");
+        return 2;
+    }
     if matches!(action, "pack" | "merge") {
         return relay_store_command(
             action,
             options,
             into,
             from,
-            min_seconds.unwrap_or(60),
+            min_seconds.unwrap_or(0),
             max_bytes,
+            key,
+            proof,
         );
     }
     let Some(scope) = scope else {
@@ -1231,6 +1281,7 @@ fn store_command(args: &[OsString]) -> i32 {
 /// from them. `pack` writes only into a directory that does not exist yet. It also copies the log
 /// and output bundles the packed proofs name, from the outputs store the proofs were recorded with,
 /// while proofs and bundles together stay within `max_bytes`.
+#[allow(clippy::too_many_arguments)]
 fn relay_store_command(
     action: &str,
     options: Opts,
@@ -1238,6 +1289,8 @@ fn relay_store_command(
     from: Option<PathBuf>,
     min_seconds: u64,
     max_bytes: Option<u64>,
+    key: Option<String>,
+    proof: Option<String>,
 ) -> i32 {
     #[cfg(unix)]
     let bundle_stores = (action == "pack").then(|| run::bundle_paths(&options));
@@ -1247,22 +1300,34 @@ fn relay_store_command(
         .store
         .or_else(|| run::env_str("STOOP_STORE").map(PathBuf::from))
         .unwrap_or_else(|| root.join(".stoop"));
-    let store = proof::Store::new(if selected.is_absolute() {
+    let store_path = if selected.is_absolute() {
         selected
     } else {
         cwd.join(selected)
-    });
+    };
+    let store_path: PathBuf = store_path.components().collect();
+    let store = proof::Store::new(store_path);
     if action == "pack" {
         let Some(into) = into else {
             eprintln!("stoop: store pack needs --into DIR");
             return 2;
         };
-        if into.exists() {
-            eprintln!(
-                "stoop: {} already exists",
-                run::safe(&into.to_string_lossy())
-            );
-            return 2;
+        match std::fs::symlink_metadata(&into) {
+            Ok(_) => {
+                eprintln!(
+                    "stoop: {} already exists",
+                    run::safe(&into.to_string_lossy())
+                );
+                return 2;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                eprintln!(
+                    "stoop: cannot pack proofs: {}",
+                    run::safe(&error.to_string())
+                );
+                return 1;
+            }
         }
         #[cfg(unix)]
         {
@@ -1274,11 +1339,104 @@ fn relay_store_command(
                 }
             };
             let target = proof::Store::new(into.clone());
-            return match store.select_for_relay(&target, min_seconds.saturating_mul(1000), &guard) {
+            let min_ms = min_seconds * 1000;
+            if let (Some(key), Some(digest)) = (key.as_deref(), proof.as_deref()) {
+                return match store.select_proof_for_relay(&target, key, digest, min_ms, &guard) {
+                    Ok((kept, None)) => {
+                        let _ = std::fs::remove_dir_all(&into);
+                        println!(
+                            "stoop: packed {} proofs under {} commands; left out {} shorter than {min_seconds} s and {} the secret guard refused ({} path, {} text)",
+                            kept.proofs,
+                            kept.keys,
+                            kept.short,
+                            kept.secret,
+                            kept.secret_path,
+                            kept.secret_text
+                        );
+                        0
+                    }
+                    Ok((kept, Some(selected_proof))) => {
+                        let _ = std::fs::remove_file(into.join(".gitignore"));
+                        let used = match proof_bytes(&into.join("proofs")) {
+                            Ok(used) => used,
+                            Err(error) => {
+                                let _ = std::fs::remove_dir_all(&into);
+                                eprintln!("stoop: cannot pack proofs: {}", run::safe(&error));
+                                return 1;
+                            }
+                        };
+                        if let Some(max) = max_bytes {
+                            if used > max {
+                                let _ = std::fs::remove_dir_all(&into);
+                                eprintln!("stoop: cannot pack proofs: payload exceeds --max-bytes");
+                                return 1;
+                            }
+                        }
+                        match pack_selected_relay_bundles(
+                            bundle_stores,
+                            key,
+                            &selected_proof,
+                            &into,
+                            max_bytes,
+                            used,
+                        ) {
+                            Ok(packed) => {
+                                if packed.left_out > 0
+                                    || max_bytes.is_some_and(|max| {
+                                        used.checked_add(packed.bytes)
+                                            .is_none_or(|total| total > max)
+                                    })
+                                {
+                                    let _ = std::fs::remove_dir_all(&into);
+                                    eprintln!(
+                                        "stoop: cannot pack proofs: named bundle did not fit"
+                                    );
+                                    return 1;
+                                }
+                                println!(
+                                    "stoop: packed {} proofs under {} commands; left out {} shorter than {min_seconds} s and {} the secret guard refused ({} path, {} text)",
+                                    kept.proofs,
+                                    kept.keys,
+                                    kept.short,
+                                    kept.secret,
+                                    kept.secret_path,
+                                    kept.secret_text
+                                );
+                                if packed.bundles > 0 {
+                                    println!(
+                                        "stoop: packed {} bundles ({} bytes); left out {}",
+                                        packed.bundles, packed.bytes, packed.left_out
+                                    );
+                                }
+                                0
+                            }
+                            Err(reason) => {
+                                let _ = std::fs::remove_dir_all(&into);
+                                eprintln!("stoop: cannot pack proofs: {}", run::safe(&reason));
+                                1
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&into);
+                        eprintln!(
+                            "stoop: cannot pack proofs: {}",
+                            run::safe(&error.to_string())
+                        );
+                        1
+                    }
+                };
+            }
+            return match store.select_for_relay(&target, min_ms, &guard) {
                 Ok(kept) => {
                     println!(
-                        "stoop: packed {} proofs under {} commands; left out {} shorter than {min_seconds} s and {} the secret guard refused",
-                        kept.proofs, kept.keys, kept.short, kept.secret
+                        "stoop: packed {} proofs under {} commands; left out {} shorter than {min_seconds} s and {} the secret guard refused ({} path, {} text)",
+                        kept.proofs,
+                        kept.keys,
+                        kept.short,
+                        kept.secret,
+                        kept.secret_path,
+                        kept.secret_text
                     );
                     // A payload is proofs and bundles. The ignore file a store keeps for itself is
                     // no part of it, and the consumer refuses an entry it does not know.
@@ -1289,6 +1447,7 @@ fn relay_store_command(
                     0
                 }
                 Err(error) => {
+                    let _ = std::fs::remove_dir_all(&into);
                     eprintln!(
                         "stoop: cannot pack proofs: {}",
                         run::safe(&error.to_string())
@@ -1299,7 +1458,7 @@ fn relay_store_command(
         }
         #[cfg(not(unix))]
         {
-            let _ = (into, min_seconds, max_bytes);
+            let _ = (into, min_seconds, max_bytes, key, proof);
             eprintln!("stoop: store pack needs Linux or macOS");
             return 1;
         }
@@ -1338,7 +1497,7 @@ fn pack_relay_bundles(
     let packed = stores
         .unwrap_or_else(|| Err("the stores were not resolved".into()))
         .and_then(|(root, proof_store, outputs, explicit)| {
-            let used = proof_bytes(&into.join("proofs"));
+            let used = proof_bytes(&into.join("proofs"))?;
             let budget = max_bytes.map_or(u64::MAX, |max| max.saturating_sub(used));
             outputs::pack_bundles(
                 &root,
@@ -1359,17 +1518,57 @@ fn pack_relay_bundles(
     }
 }
 
+/// Copies every bundle the single selected proof names, failing on any missing, invalid or
+/// over-budget dependency.
+#[cfg(unix)]
+fn pack_selected_relay_bundles(
+    stores: Option<Result<(PathBuf, PathBuf, PathBuf, bool), String>>,
+    key: &str,
+    proof: &proof::Proof,
+    into: &std::path::Path,
+    max_bytes: Option<u64>,
+    used: u64,
+) -> Result<outputs::PackedBundles, String> {
+    let (root, proof_store, outputs, explicit) =
+        stores.unwrap_or_else(|| Err("the stores were not resolved".into()))?;
+    let budget = match max_bytes {
+        Some(max) => max
+            .checked_sub(used)
+            .ok_or_else(|| "payload exceeds --max-bytes".to_owned())?,
+        None => u64::MAX,
+    };
+    outputs::pack_selected_bundles(
+        &root,
+        &proof_store,
+        &outputs,
+        explicit,
+        (key, proof),
+        into,
+        budget,
+    )
+}
+
 /// The size of the proof files in a directory.
 #[cfg(unix)]
-fn proof_bytes(directory: &std::path::Path) -> u64 {
-    std::fs::read_dir(directory)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.metadata().ok())
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| metadata.len())
-        .sum()
+fn proof_bytes(directory: &std::path::Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(format!("cannot read {}: {error}", directory.display())),
+    };
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("cannot read {}: {error}", directory.display()))?;
+        let metadata = std::fs::symlink_metadata(entry.path())
+            .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?;
+        if metadata.file_type().is_file() {
+            total = total
+                .checked_add(metadata.len())
+                .ok_or_else(|| "packed proof size overflow".to_owned())?;
+        }
+    }
+    Ok(total)
 }
 
 /// `stoop outputs list|bundle`: what a CI integration publishes to its own storage. Both read
@@ -1717,22 +1916,16 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
             None
         }
     };
-    let workflow = std::env::var("GITHUB_WORKFLOW").unwrap_or_default();
-    let job = std::env::var("GITHUB_JOB").unwrap_or_default();
     let shell_cwd = pathutil::cwd_key(&root, &cwd);
     let body_hash = blake3::hash(&body);
     o.key = Some(stepkey::sh_key_from_hash(
         &body_hash,
-        &workflow,
-        &job,
         &shell_cwd,
         rest,
         matrix.as_deref(),
     ));
     o.shell_identity = Some(stepkey::ShellIdentity::new(
         &body_hash,
-        workflow,
-        job,
         shell_cwd,
         rest,
         matrix.clone(),

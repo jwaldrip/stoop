@@ -3,6 +3,7 @@ import net from 'node:net';
 import path from 'node:path';
 import {CacheUnavailable} from './cache-backend.js';
 import {safe} from './log.js';
+import {createPeerCourier} from './peer-relay.js';
 import {cachePaths} from './store.js';
 import {ArchiveRefusal, unpack} from './unpack.js';
 
@@ -241,4 +242,52 @@ export function serveRelay({socket, handle}) {
       resolve(server);
     });
   });
+}
+
+/**
+ * Creates the relay request dispatcher shared by the detached relay daemon and its tests.
+ * Routes `fetch` to output bundle retrieval and `pass-find`/`pass-publish` to the peer courier.
+ */
+export function createRelayDispatcher(options) {
+  const {
+    cacheApi, shareApi, env = process.env, base, work, incoming, workspace, seed,
+    cacheEnabled = true, peer = {enabled: false}, tokens = {}, run, limits, now, unpackArchive,
+  } = options;
+  const handlePeer = createPeerCourier({
+    api: shareApi, env, base, work, peer, tokens, run, limits, now,
+  });
+  return async function dispatch(request, signal) {
+    if (typeof request !== 'object' || request === null || Array.isArray(request)) {
+      return failure('refused', 'invalid request');
+    }
+    if (request.op === 'fetch') {
+      if (!cacheEnabled) {
+        const refused = await refusal(request, incoming);
+        if (refused) return failure('unavailable', refused);
+        if (seed) {
+          const seeded = path.join(seed, request.content);
+          let present = false;
+          try {
+            present = (await lstat(seeded)).isDirectory();
+          } catch {
+            // Not seeded.
+          }
+          if (present) {
+            try {
+              await cp(seeded, request.into, {recursive: true, dereference: false, errorOnExist: true});
+              return reply('hit');
+            } catch {
+              await rm(request.into, {recursive: true, force: true});
+            }
+          }
+        }
+        return failure('unavailable', 'cache service is unavailable');
+      }
+      return fetchBundle({request, cacheApi, base, work, incoming, workspace, seed, signal, unpackArchive, limits});
+    }
+    if (request.op === 'pass-find' || request.op === 'pass-publish') {
+      return handlePeer(request, signal);
+    }
+    return failure('refused', 'unknown operation');
+  };
 }

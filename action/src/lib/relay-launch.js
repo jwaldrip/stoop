@@ -5,7 +5,13 @@ import path from 'node:path';
 
 /** Longest socket path that fits `sockaddr_un` on every supported runner, with room to spare. */
 const MAX_SOCKET_BYTES = 100;
-const SECRET_NAMES = ['ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL', 'INPUT_GITHUB-TOKEN'];
+const SECRET_NAMES = [
+  'ACTIONS_RUNTIME_TOKEN',
+  'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+  'ACTIONS_ID_TOKEN_REQUEST_URL',
+  'INPUT_GITHUB-TOKEN',
+  'GITHUB_TOKEN',
+];
 
 function probe(socket) {
   return new Promise((resolve) => {
@@ -26,11 +32,14 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * environment, so a later step cannot read it from the process table. Every failure returns a
  * reason instead of throwing: a job without a relay still runs, it just restores nothing from the cache.
  * @param {{env: NodeJS.ProcessEnv, base: string, script: string, workspace: string, nodePath?: string,
- *          timeoutMs?: number, spawnProcess?: typeof spawn}} options
+ *          timeoutMs?: number, spawnProcess?: typeof spawn, token?: string, cacheEnabled?: boolean, peer?: object}} options
  * @returns {Promise<{pid: number, socket: string, dir: string} | {reason: string}>}
  */
 export async function startRelay(options) {
-  const {env, base, script, workspace, nodePath = process.execPath, timeoutMs = 5000, spawnProcess = spawn} = options;
+  const {
+    env, base, script, workspace, nodePath = process.execPath, timeoutMs = 5000, spawnProcess = spawn,
+    token, cacheEnabled = true, peer,
+  } = options;
   const dir = path.join(base, 'relay');
   const socket = path.join(dir, 'relay.sock');
   if (Buffer.byteLength(socket) > MAX_SOCKET_BYTES) return {reason: 'the socket path is too long'};
@@ -49,7 +58,14 @@ export async function startRelay(options) {
     child.once('error', () => { exited = true; });
     child.unref();
     child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({runtimeToken: env.ACTIONS_RUNTIME_TOKEN ?? ''}));
+    child.stdin.end(JSON.stringify({
+      runtimeToken: env.ACTIONS_RUNTIME_TOKEN ?? '',
+      githubToken: token ?? env.GITHUB_TOKEN ?? '',
+      oidcRequestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? '',
+      oidcRequestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL ?? '',
+      cacheEnabled,
+      peer: peer ?? {enabled: false},
+    }));
     const until = Date.now() + timeoutMs;
     while (reason === undefined) {
       if (await probe(socket)) return {pid: child.pid, socket, dir};

@@ -10,6 +10,7 @@ import {describe, safe} from './log.js';
  * long enough to be worth sharing, and the log and output bundles those proofs name.
  */
 export const RELAY_PREFIX = 'stoop-relay-v1-';
+export const PASS_PREFIX = 'stoop-pass-v1-';
 /** What a payload may hold: the proofs, the bundles they name, and an attestation of the whole. */
 const PAYLOAD_ENTRIES = new Set(['proofs', 'bundles', 'attest-v1.json']);
 export const RELAY_LIMITS = {
@@ -19,20 +20,54 @@ export const RELAY_LIMITS = {
   artifactBytes: 12 * 1024 * 1024,
   /** Entries in one payload, directories included. */
   entries: 5000,
-  /** Newest artifacts merged into one job's store. */
+  /** Newest matching artifacts merged per lookup batch. */
   candidates: 3,
+  /** Maximum candidate downloads attempted in one peer lookup (allows skipping >3 recent nonmatches). */
+  maxAttempts: 16,
   /** The whole lookup, listing and downloads together. */
   lookupMs: 30000,
+  /** Maximum time for one peer pack + attest + upload. */
+  publishMs: 30000,
   retentionDays: 1,
-  minSeconds: 60,
   /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
   minRateRemaining: 200,
 };
 const BUNDLE_CONTENT = /^[0-9a-f]{64}$/;
+const PROOF_DIGEST = /^p-[0-9a-f]{32}$/;
+const AUTHORIZED_PEER_EVENTS = new Set(['push', 'pull_request', 'merge_group', 'workflow_dispatch', 'schedule']);
 
 /** The artifact that holds one scope's shared proofs for one stoop version, system and architecture. */
 export function relayName(version, env, scope) {
   return `${RELAY_PREFIX}${version}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}`;
+}
+
+/** Stable SHA-256 hex digest of a CLI proof key. */
+export function keyHash(key) {
+  return createHash('sha256').update(key, 'utf8').digest('hex');
+}
+
+/** Attestation scope bound to a single command key hash. */
+export function commandScope(key) {
+  return `pass-${keyHash(key)}`;
+}
+
+const cleanSegment = (value) => String(value ?? 'unknown').replace(/[":<>|*?\\/\r\n\s]/g, '_');
+
+/** Per-command artifact name keyed by version, runner OS, runner arch, and key hash only. */
+export function passArtifactName(version, env, key) {
+  return `${PASS_PREFIX}${cleanSegment(version)}-${cleanSegment(env.RUNNER_OS)}-${cleanSegment(env.RUNNER_ARCH)}-${keyHash(key)}`;
+}
+
+/** Accepts any non-empty common CLI key without control characters or excessive length. */
+export function validCliKey(key) {
+  if (typeof key !== 'string' || key.length === 0 || key.trim().length === 0) return false;
+  if (Buffer.byteLength(key, 'utf8') > 4096) return false;
+  return !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(key);
+}
+
+/** Accepts actual Proof::digest text (`p-` + 32 lowercase hex chars). */
+export function validProofDigest(proof) {
+  return typeof proof === 'string' && PROOF_DIGEST.test(proof);
 }
 
 /** Where a fetched payload's bundles wait for the outputs relay to hand them to the CLI. */
@@ -67,6 +102,28 @@ export function mayPublish(env, payload) {
   return !(fallback && env.GITHUB_REF === `refs/heads/${fallback}`);
 }
 
+/**
+ * Whether an authorized record run may share per-command passes live. Includes pushes to the
+ * default branch and scheduled runs; excludes read-only roles, fork PRs, `pull_request_target`,
+ * and comment triggers.
+ */
+export function mayPublishPass(env, payload, role) {
+  if (role !== 'record') return false;
+  const event = env.GITHUB_EVENT_NAME;
+  if (!AUTHORIZED_PEER_EVENTS.has(event)) return false;
+  if (event === 'pull_request') {
+    const headRepo = payload?.pull_request?.head?.repo;
+    const baseRepo = payload?.repository;
+    if (headRepo?.id != null && baseRepo?.id != null && String(headRepo.id) !== String(baseRepo.id)) {
+      return false;
+    }
+    if (headRepo?.full_name && baseRepo?.full_name && headRepo.full_name !== baseRepo.full_name) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** The number of whole days, one to ninety, or the default. */
 export function retentionDays(...values) {
   for (const value of values) {
@@ -74,11 +131,6 @@ export function retentionDays(...values) {
     if (/^\d{1,2}$/.test(text) && Number(text) >= 1 && Number(text) <= 90) return Number(text);
   }
   return RELAY_LIMITS.retentionDays;
-}
-
-export function minSeconds(env) {
-  const text = String(env.STOOP_RELAY_MIN_SECONDS ?? '').trim();
-  return /^\d{1,6}$/.test(text) ? Number(text) : RELAY_LIMITS.minSeconds;
 }
 
 /** The run id the cache entry that was restored belongs to, if any. */
@@ -110,6 +162,35 @@ export function pickCandidates(listed, options) {
       && artifact.workflow_run.id > newerThanRun)
     .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) || b.id - a.id)
     .slice(0, limit);
+}
+
+/**
+ * Eligible per-command artifacts, newest first, without suppressing candidates by branch, restored
+ * run age, or active sibling jobs in the current run. Skips only own publishes, already-inspected
+ * ids, fork PRs, and expired or oversized artifacts.
+ */
+export function pickPassCandidates(listed, options) {
+  const {name, repositoryId, currentRun, skipIds, skipNamesInCurrentRun, seenIds,
+    now = Date.now(), maxBytes = RELAY_LIMITS.artifactBytes} = options;
+  const mine = (id) => id !== undefined && id !== null && String(id) === String(repositoryId);
+  return (Array.isArray(listed) ? listed : [])
+    .filter((artifact) => {
+      if (!artifact || artifact.name !== name || artifact.expired === true) return false;
+      if (!Number.isSafeInteger(artifact.id) || artifact.id <= 0) return false;
+      if (skipIds?.has(artifact.id) || seenIds?.has(artifact.id)) return false;
+      if (artifact.expires_at && Date.parse(artifact.expires_at) <= now) return false;
+      if (!Number.isSafeInteger(artifact.size_in_bytes) || artifact.size_in_bytes <= 0 || artifact.size_in_bytes > maxBytes) {
+        return false;
+      }
+      const run = artifact.workflow_run;
+      if (!run || !mine(run.repository_id) || !mine(run.head_repository_id)) return false;
+      if (!Number.isSafeInteger(run.id) || run.id <= 0) return false;
+      if (currentRun && String(run.id) === String(currentRun) && skipNamesInCurrentRun?.has(artifact.name)) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0) || b.id - a.id);
 }
 
 /** A failure to reach the artifacts that is not the job's fault. The message says what to do about it. */
@@ -278,9 +359,13 @@ export async function fetchShared(options) {
   return result;
 }
 
-/** Moves each bundle of a payload under the seed directory, where the outputs relay looks first. */
-async function seedBundles(root, bundles, base) {
+/**
+ * Moves each bundle of a payload under the seed directory, where the outputs relay looks first.
+ * @returns {Promise<number>} number of newly seeded bundles
+ */
+export async function seedBundles(root, bundles, base) {
   const seed = seedDirectory(base);
+  let seeded = 0;
   for (const content of bundles) {
     const target = path.join(seed, content);
     try {
@@ -290,27 +375,39 @@ async function seedBundles(root, bundles, base) {
       if (error?.code !== 'ENOENT') throw error;
     }
     await mkdir(seed, {recursive: true, mode: 0o700});
-    await cp(path.join(root, 'bundles', content), target, {recursive: true, dereference: false, errorOnExist: true});
+    try {
+      await cp(path.join(root, 'bundles', content), target, {recursive: true, dereference: false, errorOnExist: true});
+      seeded += 1;
+    } catch (error) {
+      if (error?.code === 'EEXIST' || error?.code === 'ERR_FS_CP_EEXIST') {
+        await lstat(target);
+        continue;
+      }
+      throw error;
+    }
   }
+  return seeded;
 }
 
 /**
- * Builds this job's payload under `into`: the proofs that ran long enough, the bundles they name
- * while the payload stays under its size, and an attestation when the job can mint one. Resolves
- * to nothing when there is nothing to share.
+ * Builds this job's payload under `into`: the shareable proofs, the bundles they name while the
+ * payload stays under its size, and an attestation when the job can mint one. Resolves to nothing
+ * when there is nothing to share.
+ *
  * `store pack` does the choosing: it knows which proofs it kept, and it reads the bundles through
  * the proof store they were recorded with. A packed copy is another store, and the outputs store
  * refuses to be read through it.
  * A payload whose proofs equal `baseline` is not built further: the job has nothing the others lack.
  * @param {{run: (args: string[], options?: object) => Promise<string>, store: string, outputsStore?: string,
- *          into: string, minSeconds: number, canAttest: boolean, scope: string, baseline?: string, limits?: object}} options
+ *          into: string, legacyMinSeconds?: boolean, canAttest: boolean, scope: string, baseline?: string, limits?: object}} options
  * @returns {Promise<{files: string[], bytes: number, proofs: number, bundles?: number, digest: string, unchanged?: boolean, over?: boolean} | undefined>}
  */
 export async function buildPayload(options) {
   const {run, store, outputsStore, into, scope, canAttest} = options;
   const limits = {...RELAY_LIMITS, ...options.limits};
   await rm(into, {recursive: true, force: true});
-  const pack = ['store', 'pack', '--store', store, '--into', into, '--min-seconds', String(options.minSeconds)];
+  const pack = ['store', 'pack', '--store', store, '--into', into];
+  if (options.legacyMinSeconds) pack.push('--min-seconds', '0');
   if (outputsStore) pack.push('--outputs-store', outputsStore, '--max-bytes', String(limits.payloadBytes));
   const packed = await run(pack);
   const count = /packed (\d+) proofs/.exec(packed);
@@ -331,7 +428,7 @@ export async function buildPayload(options) {
   return {files, bytes: bytes + (await directoryBytes(path.join(into, 'attest-v1.json')).catch(() => 0)), proofs: Number(count[1]), bundles, digest};
 }
 
-async function directoryBytes(target) {
+export async function directoryBytes(target) {
   let stat;
   try {
     stat = await lstat(target);
@@ -345,7 +442,7 @@ async function directoryBytes(target) {
   return total;
 }
 
-async function listFiles(root) {
+export async function listFiles(root) {
   const files = [];
   const walk = async (directory) => {
     for (const name of await readdir(directory)) {

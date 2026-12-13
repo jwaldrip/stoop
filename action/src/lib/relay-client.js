@@ -23,16 +23,18 @@ function rateOf(headers) {
 export function shareBackend() {
   return {
     /** One page, up to 100, of this repository's artifacts with exactly this name. */
-    async list({env, token, name, timeoutMs}) {
+    async list({env, token, name, timeoutMs, signal}) {
       const origin = (env.GITHUB_API_URL || 'https://api.github.com').replace(/\/+$/, '');
       const url = `${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`;
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
       const response = await fetch(url, {
         headers: {
           accept: 'application/vnd.github+json',
           authorization: `Bearer ${token}`,
           'x-github-api-version': '2022-11-28',
         },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: requestSignal,
       });
       const rate = rateOf(response.headers);
       if (!response.ok) {

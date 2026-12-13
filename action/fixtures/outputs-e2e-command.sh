@@ -9,7 +9,7 @@ mkdir -p out/sub
 printf 'run %s\n' "$E2E_NONCE" > out/a
 printf 'second file\n' > out/sub/b
 chmod +x out/sub/b
-ln -s a out/link
+ln -sf a out/link
 printf 'ran\n' >> .e2e-marker
 # What the command says is kept as a log, and a skip says it again. Both lines carry the nonce, so
 # only a log saved by this run can satisfy a later job.

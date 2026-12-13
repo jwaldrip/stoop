@@ -738,7 +738,11 @@ pub fn pack_bundles(
         for bundle in available {
             // The listing counts objects only; the manifest comes on top, so the real size is
             // measured once the bundle is written.
-            if packed.bytes.saturating_add(bundle.bytes) > budget {
+            if packed
+                .bytes
+                .checked_add(bundle.bytes)
+                .is_none_or(|total| total > budget)
+            {
                 packed.left_out += 1;
                 continue;
             }
@@ -759,7 +763,12 @@ pub fn pack_bundles(
             .ok()
             .and_then(|_| tree_bytes(&directory));
             match size {
-                Some(size) if packed.bytes.saturating_add(size) <= budget => {
+                Some(size)
+                    if packed
+                        .bytes
+                        .checked_add(size)
+                        .is_some_and(|total| total <= budget) =>
+                {
                     packed.bundles += 1;
                     packed.bytes += size;
                 }
@@ -778,6 +787,12 @@ pub fn pack_bundles(
     }
 }
 
+/// Writes into `into/bundles/<content>` every bundle the selected `proof` names (outputs and log),
+/// checking that every named manifest and object exists, matches its digest and fits within
+/// `budget`. Any missing, damaged, mismatched or over-budget named bundle fails the call.
+#[cfg(unix)]
+pub(crate) use unix::pack_selected_bundles;
+
 /// The bytes of every file under `path`; links are not followed.
 #[cfg(unix)]
 fn tree_bytes(path: &Path) -> Option<u64> {
@@ -787,7 +802,7 @@ fn tree_bytes(path: &Path) -> Option<u64> {
     }
     let mut total = 0u64;
     for entry in std::fs::read_dir(path).ok()? {
-        total = total.saturating_add(tree_bytes(&entry.ok()?.path())?);
+        total = total.checked_add(tree_bytes(&entry.ok()?.path())?)?;
     }
     Some(total)
 }
@@ -3681,6 +3696,226 @@ mod unix {
             objects: named.len() as u64,
             bytes,
         })
+    }
+
+    pub(crate) fn pack_selected_bundles(
+        root: &Path,
+        proof_store: &Path,
+        outputs: &Path,
+        explicit: bool,
+        (key, proof): (&str, &Proof),
+        into: &Path,
+        budget: u64,
+    ) -> Result<PackedBundles, String> {
+        use std::os::unix::fs::DirBuilderExt;
+
+        if let Some(log) = &proof.log {
+            log.validate()?;
+        }
+        if proof.restore.is_some() {
+            validate_restore_header(proof, None).map_err(|error| error.to_string())?;
+        }
+        let restore_bundle = match &proof.restore {
+            Some(restore) => {
+                let Some(content) = restore
+                    .content
+                    .as_deref()
+                    .and_then(|value| value.strip_prefix("o-"))
+                else {
+                    return Err("the selected proof's outputs have no bundle digest".into());
+                };
+                let manifest_hash = restore
+                    .manifest
+                    .strip_prefix("m-")
+                    .expect("validated restore manifest");
+                Some((content.to_owned(), manifest_hash.to_owned(), restore))
+            }
+            None => None,
+        };
+        let log_bundle = proof.log.as_ref().and_then(|reference| {
+            reference.object.as_deref().map(|object| {
+                (
+                    crate::log::object_content(object),
+                    object.to_owned(),
+                    reference,
+                )
+            })
+        });
+        if restore_bundle.is_none() && log_bundle.is_none() {
+            return Ok(PackedBundles::default());
+        }
+        let Some(proof_root) = open_proof_root(proof_store)? else {
+            return Err("the proof store does not exist".into());
+        };
+        let proof_root_meta = proof_root.metadata().map_err(store_error)?;
+        if !store_metadata_safe(&proof_root_meta) {
+            return Err(
+                "could not read proofs: proof store is not owned by the effective user or is writable by other users"
+                    .into(),
+            );
+        }
+        let Some(store) = existing_store(root, proof_store, outputs, explicit)? else {
+            return Err("the outputs store is missing a named bundle".into());
+        };
+        let into_root = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(into)
+            .map_err(|error| format!("cannot use {}: {error}", into.display()))?;
+        if !store_metadata_safe(&into_root.metadata().map_err(store_error)?) {
+            return Err(format!("{} is unsafe", into.display()));
+        }
+        let _bundles_root = dir_at(
+            &into_root,
+            OsStr::new("bundles"),
+            true,
+            true,
+            format_args!("{}/bundles", into.display()),
+        )
+        .map_err(|error| format!("cannot write {}/bundles: {error}", into.display()))?;
+
+        let mut packed = PackedBundles::default();
+        if let Some((content, manifest_hash, restore)) = restore_bundle {
+            let file = store_member(&store.manifests, &manifest_hash, true)
+                .map_err(|error| format!("missing named outputs manifest: {error}"))?;
+            let (manifest, digest) = parse_manifest_file(file)?;
+            if digest != manifest_hash {
+                return Err("damaged named outputs manifest".into());
+            }
+            validate_manifest(&manifest, restore, proof, key, MAX_MANIFEST, None)
+                .map_err(|reason| format!("named outputs manifest {reason}"))?;
+            if content_key(&manifest.roots)? != format!("o-{content}") {
+                return Err("named outputs manifest does not match its content digest".into());
+            }
+            let named = named_objects(&manifest.roots)?;
+            let directory = into.join("bundles").join(&content);
+            if fs::symlink_metadata(&directory).is_ok() {
+                return Err(format!("{} already exists", directory.display()));
+            }
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .map_err(|error| format!("cannot write {}: {error}", directory.display()))?;
+            let result = (|| -> Result<u64, String> {
+                let mut obj_total = 0u64;
+                for object in &named {
+                    let size = copy_out(&store, &directory, object, false, MAX_PROOF_FILE as u64)?;
+                    obj_total = obj_total
+                        .checked_add(size)
+                        .filter(|total| *total <= MAX_BYTES)
+                        .ok_or_else(|| "the bundle exceeds the 4 GiB limit".to_owned())?;
+                    if packed
+                        .bytes
+                        .checked_add(obj_total)
+                        .is_none_or(|total| total > budget)
+                    {
+                        return Err("named outputs bundle exceeds --max-bytes budget".into());
+                    }
+                }
+                copy_out(
+                    &store,
+                    &directory,
+                    &manifest_hash,
+                    true,
+                    MAX_MANIFEST as u64,
+                )?;
+                let size = tree_bytes(&directory)
+                    .ok_or_else(|| "cannot measure packed bundle".to_owned())?;
+                if packed
+                    .bytes
+                    .checked_add(size)
+                    .is_none_or(|total| total > budget)
+                {
+                    return Err("named outputs bundle exceeds --max-bytes budget".into());
+                }
+                Ok(size)
+            })();
+            match result {
+                Ok(size) => {
+                    packed.bundles += 1;
+                    packed.bytes += size;
+                }
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&directory);
+                    return Err(error);
+                }
+            }
+        }
+        if let Some((log_content, object_hash, reference)) = log_bundle {
+            if packed
+                .bytes
+                .checked_add(reference.size)
+                .is_none_or(|total| total > budget)
+            {
+                return Err("named log bundle exceeds --max-bytes budget".into());
+            }
+            let directory = into.join("bundles").join(&log_content);
+            if fs::symlink_metadata(&directory).is_ok() {
+                return Err(format!("{} already exists", directory.display()));
+            }
+            let file = store_member(&store.objects, &object_hash, false)
+                .map_err(|error| format!("missing named log object: {error}"))?;
+            let meta = file.metadata().map_err(store_error)?;
+            if meta.len() > crate::log::MAX_STORED as u64 {
+                return Err("the stored log is larger than a log can be".into());
+            }
+            let mut stored = Vec::new();
+            Read::by_ref(&mut &file)
+                .take(crate::log::MAX_STORED as u64 + 1)
+                .read_to_end(&mut stored)
+                .map_err(store_error)?;
+            if stored.len() > crate::log::MAX_STORED {
+                return Err("the stored log is larger than a log can be".into());
+            }
+            if stored.len() as u64 != reference.size {
+                return Err("named log object size does not match the proof".into());
+            }
+            if blake3::hash(&stored).to_hex().as_str() != object_hash {
+                return Err("the stored log does not match its digest".into());
+            }
+            crate::log::Body::decode(&stored, reference)?;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .map_err(|error| format!("cannot write {}: {error}", directory.display()))?;
+            let result = (|| -> Result<u64, String> {
+                let shard = directory.join("objects").join(&object_hash[..2]);
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&shard)
+                    .map_err(store_error)?;
+                let mut output = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(shard.join(&object_hash[2..]))
+                    .map_err(store_error)?;
+                output.write_all(&stored).map_err(store_error)?;
+                let size = tree_bytes(&directory)
+                    .ok_or_else(|| "cannot measure packed log bundle".to_owned())?;
+                if packed
+                    .bytes
+                    .checked_add(size)
+                    .is_none_or(|total| total > budget)
+                {
+                    return Err("named log bundle exceeds --max-bytes budget".into());
+                }
+                Ok(size)
+            })();
+            match result {
+                Ok(size) => {
+                    packed.bundles += 1;
+                    packed.bytes += size;
+                }
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&directory);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(packed)
     }
 
     /// Stores a log as one object, named by the digest of its stored bytes, and returns what the
@@ -9425,6 +9660,139 @@ mod log_store_tests {
         )
         .unwrap_err();
         assert!(refused.contains("another proof store"), "{refused}");
+    }
+
+    #[test]
+    fn pack_selected_bundles_packs_log_and_outputs_and_rejects_missing_or_over_budget() {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let dir = Dir::new();
+        let (proof_store, outputs) = dir.store();
+        let spec = spec(&dir.0, &proof_store, &outputs);
+        let prepared = prepare(&dir.0, &["out.txt".to_owned()]).unwrap();
+        let file = dir.0.join("out.txt");
+        std::fs::write(&file, b"hello outputs\n").unwrap();
+        let mut trace = Trace::default();
+        trace.written.insert(file.clone());
+        trace.keys.insert(file, "out.txt".to_owned());
+        let stored_log = store_log(&spec, 7, &body("built 12 crates\n")).unwrap();
+        let mut selected = proof_with(Some(stored_log.reference.clone()));
+        drop(stored_log);
+        let captured = capture(Capture {
+            root: &dir.0,
+            proof_store: &proof_store,
+            outputs: &outputs,
+            explicit: false,
+            implicit_proof: true,
+            key: "build",
+            proof: &selected,
+            prepared: &prepared,
+            trace: &trace,
+        })
+        .unwrap();
+        selected.restore = Some(captured.restore.clone());
+        drop(captured);
+        let store = crate::proof::Store::new(proof_store.clone());
+        store.save("build", selected.clone()).unwrap();
+        // Unrelated invalid proof file must not prevent selected bundle packing.
+        std::fs::write(proof_store.join("proofs/corrupt.json"), b"{").unwrap();
+
+        let into = dir.0.join("selected-out");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&into)
+            .unwrap();
+        let packed = pack_selected_bundles(
+            &dir.0,
+            &proof_store,
+            &outputs,
+            false,
+            ("build", &selected),
+            &into,
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!((packed.bundles, packed.left_out), (2, 0));
+        let out_content = selected
+            .restore
+            .as_ref()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .strip_prefix("o-")
+            .unwrap();
+        let log_content = selected.log.as_ref().unwrap().content().unwrap();
+        assert!(into.join("bundles").join(out_content).is_dir());
+        assert!(into.join("bundles").join(log_content).is_dir());
+
+        // Over budget fails cleanly and cleans up the partial directory.
+        let tight = dir.0.join("selected-tight");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&tight)
+            .unwrap();
+        let err = pack_selected_bundles(
+            &dir.0,
+            &proof_store,
+            &outputs,
+            false,
+            ("build", &selected),
+            &tight,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.contains("budget"), "{err}");
+
+        // Missing log object fails.
+        let log_file = dir.object(selected.log.as_ref().unwrap());
+        let saved_log_bytes = std::fs::read(&log_file).unwrap();
+        std::fs::remove_file(&log_file).unwrap();
+        let missing_log = dir.0.join("selected-missing-log");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&missing_log)
+            .unwrap();
+        assert!(pack_selected_bundles(
+            &dir.0,
+            &proof_store,
+            &outputs,
+            false,
+            ("build", &selected),
+            &missing_log,
+            u64::MAX,
+        )
+        .is_err());
+        std::fs::write(&log_file, saved_log_bytes).unwrap();
+
+        // Missing manifest fails.
+        let manifest_hash = selected
+            .restore
+            .as_ref()
+            .unwrap()
+            .manifest
+            .strip_prefix("m-")
+            .unwrap();
+        let manifest_file = outputs
+            .join("v1/manifests")
+            .join(&manifest_hash[..2])
+            .join(format!("{}.json", &manifest_hash[2..]));
+        std::fs::remove_file(&manifest_file).unwrap();
+        let missing_manifest = dir.0.join("selected-missing-manifest");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&missing_manifest)
+            .unwrap();
+        assert!(pack_selected_bundles(
+            &dir.0,
+            &proof_store,
+            &outputs,
+            false,
+            ("build", &selected),
+            &missing_manifest,
+            u64::MAX,
+        )
+        .is_err());
     }
 
     #[test]

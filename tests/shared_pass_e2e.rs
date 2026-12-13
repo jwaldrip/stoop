@@ -585,7 +585,7 @@ fn a_run_that_keeps_logs_does_not_skip_on_a_pass_that_carries_no_log() {
 }
 
 #[test]
-fn shell_steps_share_only_the_same_body_job_and_matrix() {
+fn shell_steps_share_across_jobs_and_workflows_but_not_bodies_or_matrix_values() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
     let a = workspace(&temp.0, "shell-a");
@@ -613,8 +613,10 @@ fn shell_steps_share_only_the_same_body_job_and_matrix() {
             .output()
             .unwrap(),
     );
-    recorded(
+    skipped(
         &shell_command(&c, &relay.path, &first, "other", matrix)
+            .env("GITHUB_WORKFLOW", "a different workflow")
+            .env("GITHUB_REF", "refs/heads/other")
             .output()
             .unwrap(),
     );

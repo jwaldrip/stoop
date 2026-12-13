@@ -1104,7 +1104,6 @@ fn build(
                 step,
                 idx,
                 &defaults,
-                (&w.name, job),
                 leg.as_deref(),
                 (
                     &[Some(&workflow_settings), container_env, j.get("env")],
@@ -1191,7 +1190,6 @@ fn step_key(
     step: &Value,
     index: usize,
     defaults: &Map<String, Value>,
-    identity: (&str, &str),
     leg: Option<&str>,
     (env_layers, allowed): (&[Option<&Value>], &[String]),
     seen_traced: bool,
@@ -1246,14 +1244,7 @@ fn step_key(
             let (age, mut ignore) = shell(shell_text)?;
             ignore.extend(option_env(&layers)?);
             let age = age.or(env_age);
-            let key = crate::stepkey::sh_key(
-                run.as_bytes(),
-                identity.0,
-                identity.1,
-                &cwd_key(wd)?,
-                &[],
-                leg,
-            );
+            let key = crate::stepkey::sh_key(run.as_bytes(), &cwd_key(wd)?, &[], leg);
             return Ok(Some((
                 json!({"traced":{"key":key,"if":true,"env":e,"shell":shell_text,"working-directory":wd}}),
                 StepSpec::Traced {
@@ -1487,10 +1478,9 @@ mod tests {
     fn traced_key_matches_runtime_and_working_directory() {
         let s = spec(&fixture("", RUN));
         match &s.steps[1] {
-            StepSpec::Traced { key, .. } => assert_eq!(
-                *key,
-                crate::stepkey::sh_key(b"cargo test", "fixture", "test", "", &[], None)
-            ),
+            StepSpec::Traced { key, .. } => {
+                assert_eq!(*key, crate::stepkey::sh_key(b"cargo test", "", &[], None))
+            }
             _ => panic!("not traced"),
         }
         let s = spec(&fixture(
@@ -1500,7 +1490,7 @@ mod tests {
         match &s.steps[1] {
             StepSpec::Traced { key, .. } => assert_eq!(
                 *key,
-                crate::stepkey::sh_key(b"cargo test", "fixture", "test", "app", &[], None)
+                crate::stepkey::sh_key(b"cargo test", "app", &[], None)
             ),
             _ => panic!("not traced"),
         }
@@ -2705,8 +2695,8 @@ mod tests {
         assert_eq!(store.load(keys[0]).len(), 1);
         assert!(store.load(keys[1]).is_empty());
         assert_ne!(
-            crate::stepkey::sh_key(b"cd a && npm test", "fixture", "test", "", &[], None),
-            crate::stepkey::sh_key(b"cd b && npm test", "fixture", "test", "", &[], None)
+            crate::stepkey::sh_key(b"cd a && npm test", "", &[], None),
+            crate::stepkey::sh_key(b"cd b && npm test", "", &[], None)
         );
         std::fs::remove_dir_all(dir).unwrap();
         let root = Path::new("/repo");
@@ -2715,7 +2705,7 @@ mod tests {
             let recorder_cwd = crate::pathutil::to_key(root, &actual_cwd);
             assert_eq!(
                 *key,
-                crate::stepkey::sh_key(b"npm test", "fixture", "test", &recorder_cwd, &[], None)
+                crate::stepkey::sh_key(b"npm test", &recorder_cwd, &[], None)
             );
         }
         let root_default = spec(&fixture("", "      - run: 'npm test'\n"));
@@ -2727,10 +2717,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(
-            key,
-            &crate::stepkey::sh_key(b"npm test", "fixture", "test", "", &[], None)
-        );
+        assert_eq!(key, &crate::stepkey::sh_key(b"npm test", "", &[], None));
         let workflow_default = fixture("", "      - run: 'npm test'\n").replace(
             "    shell: stoop sh {0}\n",
             "    shell: stoop sh {0}\n    working-directory: a\n",
@@ -2744,10 +2731,7 @@ mod tests {
                 _ => None,
             })
             .unwrap();
-        assert_eq!(
-            wf_key,
-            &crate::stepkey::sh_key(b"npm test", "fixture", "test", "a", &[], None)
-        );
+        assert_eq!(wf_key, &crate::stepkey::sh_key(b"npm test", "a", &[], None));
     }
     #[test]
     fn stoop_workflow_expression_allows_only_run_invariant_github_properties() {

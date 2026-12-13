@@ -460,6 +460,16 @@ fn is_hex_digest(text: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn is_proof_digest(text: &str) -> bool {
+    text.strip_prefix("p-").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
 pub struct Store {
     dir: PathBuf,
 }
@@ -474,6 +484,10 @@ pub(crate) struct RelaySelection {
     pub short: usize,
     /// Proofs the capture guard refused.
     pub secret: usize,
+    /// Proofs the capture guard refused because serialized proof text matched a secret.
+    pub secret_text: usize,
+    /// Proofs the capture guard refused because a recorded input or output path matched a path rule.
+    pub secret_path: usize,
     /// The cache entries the kept proofs name: the digest of each set of outputs and of each log.
     /// A job that restores one of these proofs needs the entry, so they travel with the proofs.
     pub contents: std::collections::BTreeSet<String>,
@@ -489,24 +503,243 @@ pub(crate) struct RelayMerge {
     pub refused: usize,
 }
 
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecretRefusal {
+    None,
+    Text,
+    Path,
+}
+
 /// Whether the guard refuses anything a proof says: its text, or a path it read or wrote.
 #[cfg(unix)]
 fn relay_secret(
     guard: &std::sync::Arc<crate::capture_guard::Guard>,
     proof: &Proof,
-) -> io::Result<bool> {
+) -> io::Result<SecretRefusal> {
     let text = serde_json::to_vec(proof).map_err(io::Error::other)?;
     if guard
         .scanner("proof")
         .is_some_and(|mut scanner| scanner.feed(&text).is_some())
     {
-        return Ok(true);
+        return Ok(SecretRefusal::Text);
     }
-    Ok(proof
+    if proof
         .inputs
         .iter()
         .chain(&proof.outputs)
-        .any(|item| guard.path_refusal(&item.path, false).is_some()))
+        .any(|item| guard.path_refusal(&item.path, false).is_some())
+    {
+        return Ok(SecretRefusal::Path);
+    }
+    Ok(SecretRefusal::None)
+}
+
+#[cfg(unix)]
+const MAX_RELAY_PROOF_FILE: u64 = 1_073_741_824;
+
+#[cfg(unix)]
+fn open_at_checked(
+    parent: &File,
+    name: &std::ffi::OsStr,
+    flags: i32,
+    mode: libc::c_uint,
+) -> io::Result<File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid path component"))?;
+    // SAFETY: `parent` is a live directory descriptor and `name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened owned descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn refused_at(proofs_dir: &File, key: &str) -> io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+
+    let name = format!("{}.refused", sanitize(key));
+    let c_name = CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid refusal name"))?;
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `proofs_dir` is a live directory descriptor and `c_name` is NUL-terminated.
+    if unsafe {
+        libc::fstatat(
+            proofs_dir.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::NotFound {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(unix)]
+fn read_proof_file_at(
+    proofs_dir: &File,
+    name: &std::ffi::OsStr,
+    private_root: bool,
+) -> io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let file = match open_at_checked(
+        proofs_dir,
+        name,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        0,
+    ) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    // SAFETY: geteuid reads the effective user of this process.
+    let uid = unsafe { libc::geteuid() };
+    if meta.uid() != uid || (!private_root && meta.mode() & 0o022 != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "proof file is not owned by the effective user or is writable by other users",
+        ));
+    }
+    if meta.len() > MAX_RELAY_PROOF_FILE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proof file exceeds the size limit",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RELAY_PROOF_FILE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RELAY_PROOF_FILE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proof file exceeds the size limit",
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(unix)]
+fn proofs_dir_entries(proofs_dir: &File) -> io::Result<Vec<std::ffi::OsString>> {
+    use std::ffi::{CStr, OsString};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStringExt;
+
+    // SAFETY: dup returns an owned descriptor passed to fdopendir.
+    let duplicate = unsafe { libc::dup(proofs_dir.as_raw_fd()) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `duplicate` is a valid directory descriptor.
+    let stream = unsafe { libc::fdopendir(duplicate) };
+    if stream.is_null() {
+        // SAFETY: fdopendir failed so `duplicate` is still owned here.
+        unsafe {
+            libc::close(duplicate);
+        }
+        return Err(io::Error::last_os_error());
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from fdopendir.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let _guard = DirGuard(stream);
+    let mut entries = Vec::new();
+    loop {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let errno = unsafe { libc::__errno_location() };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let errno = unsafe { libc::__error() };
+        // SAFETY: `errno` is thread-local and `stream` is live.
+        let entry = unsafe {
+            *errno = 0;
+            libc::readdir(stream)
+        };
+        if entry.is_null() {
+            let err = unsafe { *errno };
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err));
+            }
+            break;
+        }
+        // SAFETY: `entry` is valid and `d_name` is NUL-terminated.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        entries.push(OsString::from_vec(name.to_vec()));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
+#[cfg(unix)]
+fn evaluate_relay_proof(
+    proof: &Proof,
+    min_ms: u64,
+    guard: &std::sync::Arc<crate::capture_guard::Guard>,
+    selection: &mut RelaySelection,
+) -> io::Result<bool> {
+    if min_ms > 0 && !proof.duration_ms.is_some_and(|ms| ms >= min_ms) {
+        selection.short += 1;
+        return Ok(false);
+    }
+    match relay_secret(guard, proof)? {
+        SecretRefusal::Text => {
+            selection.secret += 1;
+            selection.secret_text += 1;
+            return Ok(false);
+        }
+        SecretRefusal::Path => {
+            selection.secret += 1;
+            selection.secret_path += 1;
+            return Ok(false);
+        }
+        SecretRefusal::None => {}
+    }
+    if let Some(content) = proof.restore.as_ref().and_then(|r| r.content.as_deref()) {
+        selection
+            .contents
+            .insert(content.strip_prefix("o-").unwrap_or(content).to_owned());
+    }
+    if let Some(content) = proof.log.as_ref().and_then(|log| log.content()) {
+        selection.contents.insert(content);
+    }
+    Ok(true)
 }
 
 pub fn sanitize(key: &str) -> String {
@@ -595,7 +828,7 @@ impl Store {
         &self.dir
     }
 
-    fn file(&self, key: &str) -> PathBuf {
+    pub(crate) fn file(&self, key: &str) -> PathBuf {
         self.dir
             .join("proofs")
             .join(format!("{}.json", sanitize(key)))
@@ -891,10 +1124,186 @@ impl Store {
         Ok(added)
     }
 
+    #[cfg(unix)]
+    fn open_proofs_dir(&self) -> io::Result<Option<(File, bool)>> {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let dir: PathBuf = self.dir.components().collect();
+        let root = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&dir)
+        {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let root_meta = root.metadata()?;
+        // SAFETY: geteuid reads the effective user of this process.
+        let uid = unsafe { libc::geteuid() };
+        if !root_meta.is_dir() || root_meta.uid() != uid || root_meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "proof store is not owned by the effective user or is writable by other users",
+            ));
+        }
+        let private_root = root_meta.mode() & 0o077 == 0;
+        let proofs_dir = match open_at_checked(
+            &root,
+            OsStr::new("proofs"),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let proofs_meta = proofs_dir.metadata()?;
+        if !proofs_meta.is_dir()
+            || proofs_meta.uid() != uid
+            || (!private_root && proofs_meta.mode() & 0o022 != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "proof directory is not owned by the effective user or is writable by other users",
+            ));
+        }
+        Ok(Some((proofs_dir, private_root)))
+    }
+
+    #[cfg(unix)]
+    fn write_proofs_private(&self, key: &str, mut proofs: Vec<Proof>) -> io::Result<()> {
+        use std::ffi::{CString, OsStr};
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+
+        proofs.truncate(MAX_PROOFS);
+        let dir: PathBuf = self.dir.components().collect();
+        let root = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(&dir)
+        {
+            Ok(root) => root,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent)?;
+                }
+                match fs::DirBuilder::new().mode(0o700).create(&dir) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(error),
+                }
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(
+                        libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                    .open(&dir)?
+            }
+            Err(error) => return Err(error),
+        };
+        let root_meta = root.metadata()?;
+        // SAFETY: geteuid reads the effective user of this process.
+        let uid = unsafe { libc::geteuid() };
+        if !root_meta.is_dir() || root_meta.uid() != uid || root_meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "relay staging directory is unsafe",
+            ));
+        }
+        let proofs_dir = match open_at_checked(
+            &root,
+            OsStr::new("proofs"),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = CString::new("proofs").unwrap();
+                // SAFETY: `root` is an open directory fd and `name` is NUL-terminated.
+                if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(err);
+                    }
+                }
+                open_at_checked(
+                    &root,
+                    OsStr::new("proofs"),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                    0,
+                )?
+            }
+            Err(error) => return Err(error),
+        };
+        let proofs_meta = proofs_dir.metadata()?;
+        if !proofs_meta.is_dir() || proofs_meta.uid() != uid || proofs_meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "relay proofs staging directory is unsafe",
+            ));
+        }
+        let body = serde_json::to_vec(&ProofFile {
+            v: PROOF_VERSION,
+            key: key.to_string(),
+            proofs,
+        })
+        .map_err(io::Error::other)?;
+        let final_name = format!("{}.json", sanitize(key));
+        let tmp_name = format!(
+            "{}.tmp{}-{}",
+            sanitize(key),
+            std::process::id(),
+            REFUSAL_SERIAL.fetch_add(1, Ordering::Relaxed)
+        );
+        let mut tmp_file = open_at_checked(
+            &proofs_dir,
+            OsStr::new(&tmp_name),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW,
+            0o600,
+        )?;
+        let write_result = tmp_file.write_all(&body);
+        drop(tmp_file);
+        if let Err(error) = write_result {
+            if let Ok(c_tmp) = CString::new(tmp_name.as_bytes()) {
+                // SAFETY: `proofs_dir` is live and `c_tmp` is NUL-terminated.
+                unsafe {
+                    libc::unlinkat(proofs_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+                }
+            }
+            return Err(error);
+        }
+        let c_tmp = CString::new(tmp_name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid staging name"))?;
+        let c_final = CString::new(final_name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid proof filename"))?;
+        // SAFETY: `proofs_dir` is live and both CStrings are NUL-terminated.
+        if unsafe {
+            libc::renameat(
+                proofs_dir.as_raw_fd(),
+                c_tmp.as_ptr(),
+                proofs_dir.as_raw_fd(),
+                c_final.as_ptr(),
+            )
+        } != 0
+        {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(proofs_dir.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Copies into `into` the proofs a job on another ref could use to skip: each ran for at least
-    /// `min_ms`, and nothing in it is a value or a path the capture guard refuses. A relay payload
-    /// is readable by everyone who can read the repository's artifacts, so a proof that carries a
-    /// credential-shaped argument or names a secret file stays behind.
+    /// `min_ms` (where `0` includes instant and unmeasured proofs), and nothing in it is a value or
+    /// a path the capture guard refuses. A relay payload is readable by everyone who can read the
+    /// repository's artifacts, so a proof that carries a credential-shaped argument or names a secret
+    /// file stays behind.
     #[cfg(unix)]
     pub(crate) fn select_for_relay(
         &self,
@@ -903,35 +1312,92 @@ impl Store {
         guard: &std::sync::Arc<crate::capture_guard::Guard>,
     ) -> io::Result<RelaySelection> {
         let mut selection = RelaySelection::default();
-        for summary in self.list() {
+        let Some((proofs_dir, private_root)) = self.open_proofs_dir()? else {
+            return Ok(selection);
+        };
+        for name in proofs_dir_entries(&proofs_dir)? {
+            let Some(filename) = name.to_str().filter(|name| name.ends_with(".json")) else {
+                continue;
+            };
+            let Some(bytes) = read_proof_file_at(&proofs_dir, &name, private_root)? else {
+                continue;
+            };
+            let Some(file) = ProofFile::decode(&bytes) else {
+                continue;
+            };
+            if format!("{}.json", sanitize(&file.key)) != filename {
+                continue;
+            }
+            if refused_at(&proofs_dir, &file.key)? {
+                continue;
+            }
             let mut kept = Vec::new();
-            for proof in self.load(&summary.key) {
-                if !proof.duration_ms.is_some_and(|ms| ms >= min_ms) {
-                    selection.short += 1;
-                    continue;
+            for proof in file.proofs {
+                if evaluate_relay_proof(&proof, min_ms, guard, &mut selection)? {
+                    kept.push(proof);
                 }
-                if relay_secret(guard, &proof)? {
-                    selection.secret += 1;
-                    continue;
-                }
-                if let Some(content) = proof.restore.as_ref().and_then(|r| r.content.as_deref()) {
-                    selection
-                        .contents
-                        .insert(content.strip_prefix("o-").unwrap_or(content).to_owned());
-                }
-                if let Some(content) = proof.log.as_ref().and_then(|log| log.content()) {
-                    selection.contents.insert(content);
-                }
-                kept.push(proof);
             }
             if kept.is_empty() {
                 continue;
             }
             selection.keys += 1;
             selection.proofs += kept.len();
-            into.write_proofs(&summary.key, kept)?;
+            into.write_proofs_private(&file.key, kept)?;
         }
         Ok(selection)
+    }
+
+    /// Selects the single stored proof for exact `key` and `digest`, without packing history or
+    /// reading unrelated proof files.
+    #[cfg(unix)]
+    pub(crate) fn select_proof_for_relay(
+        &self,
+        into: &Store,
+        key: &str,
+        digest: &str,
+        min_ms: u64,
+        guard: &std::sync::Arc<crate::capture_guard::Guard>,
+    ) -> io::Result<(RelaySelection, Option<Proof>)> {
+        use std::ffi::OsStr;
+
+        if !is_proof_digest(digest) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid proof digest",
+            ));
+        }
+        let mut selection = RelaySelection::default();
+        let Some((proofs_dir, private_root)) = self.open_proofs_dir()? else {
+            return Ok((selection, None));
+        };
+        if refused_at(&proofs_dir, key)? {
+            return Ok((selection, None));
+        }
+        let filename = format!("{}.json", sanitize(key));
+        let Some(bytes) = read_proof_file_at(&proofs_dir, OsStr::new(&filename), private_root)?
+        else {
+            return Ok((selection, None));
+        };
+        let Some(file) = ProofFile::decode(&bytes) else {
+            return Ok((selection, None));
+        };
+        if file.key != key {
+            return Ok((selection, None));
+        }
+        let Some(proof) = file
+            .proofs
+            .into_iter()
+            .find(|proof| proof.digest() == digest)
+        else {
+            return Ok((selection, None));
+        };
+        if !evaluate_relay_proof(&proof, min_ms, guard, &mut selection)? {
+            return Ok((selection, None));
+        }
+        selection.keys = 1;
+        selection.proofs = 1;
+        into.write_proofs_private(key, vec![proof.clone()])?;
+        Ok((selection, Some(proof)))
     }
 
     /// Merges the proofs of a relay payload (`from/proofs/*.json`) into this store, newest first
@@ -1264,6 +1730,8 @@ mod tests {
                 proofs: 1,
                 short: 2,
                 secret: 2,
+                secret_text: 1,
+                secret_path: 1,
                 // The set of outputs and the log the kept proof names, and nothing a left-out
                 // proof names.
                 contents: ["c".repeat(64), crate::log::object_content(&"a".repeat(64))]
@@ -1288,6 +1756,157 @@ mod tests {
         );
         let _ = fs::remove_dir_all(local.path());
         let _ = fs::remove_dir_all(payload.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_zero_minimum_keeps_unmeasured_and_instant_proofs_and_separates_refusal_reasons() {
+        let local = store("relay-zero-min-from");
+        let payload = store("relay-zero-min-into");
+        let mut unmeasured = proof("f:1");
+        unmeasured.duration_ms = None;
+        let mut instant = proof("f:2");
+        instant.duration_ms = Some(0);
+        let mut text_secret = proof("f:3");
+        text_secret.duration_ms = Some(0);
+        text_secret.argv = vec![format!("ghp_{}", "A".repeat(40))];
+        let mut path_secret = proof("f:4");
+        path_secret.duration_ms = None;
+        path_secret.inputs[0].path = ".env".into();
+
+        local.save("unmeasured", unmeasured.clone()).unwrap();
+        local.save("instant", instant.clone()).unwrap();
+        local.save("text-secret", text_secret).unwrap();
+        local.save("path-secret", path_secret).unwrap();
+
+        let selection = local.select_for_relay(&payload, 0, &relay_guard()).unwrap();
+        assert_eq!(
+            selection,
+            RelaySelection {
+                keys: 2,
+                proofs: 2,
+                short: 0,
+                secret: 2,
+                secret_text: 1,
+                secret_path: 1,
+                contents: Default::default(),
+            }
+        );
+        assert_eq!(
+            identities(&payload.load("unmeasured")),
+            identities(&[unmeasured])
+        );
+        assert_eq!(identities(&payload.load("instant")), identities(&[instant]));
+        let _ = fs::remove_dir_all(local.path());
+        let _ = fs::remove_dir_all(payload.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn select_proof_for_relay_matches_exact_key_and_digest_without_history_or_substitution() {
+        let local = store("relay-selected-from");
+        let payload = store("relay-selected-into");
+        let named = |digit: &str| crate::log::LogRef {
+            v: 1,
+            created: 1,
+            object: Some(digit.repeat(64)),
+            size: 10,
+            bytes: 10,
+            elided: 0,
+        };
+        let mut old_history = proof("f:old");
+        old_history.created = 10;
+        old_history.duration_ms = Some(500);
+        let mut target = proof("f:target");
+        target.created = 20;
+        target.duration_ms = None;
+        target.log = Some(named("a"));
+        let digest = target.digest();
+
+        local.save("a/b", old_history).unwrap();
+        local.save("a/b", target.clone()).unwrap();
+
+        // Sanitized key collision (`a:b` -> `a_b.json`) must not match `a/b`.
+        let (collided, picked) = local
+            .select_proof_for_relay(&payload, "a:b", &digest, 0, &relay_guard())
+            .unwrap();
+        assert_eq!(collided, RelaySelection::default());
+        assert!(picked.is_none());
+        assert!(!payload.path().exists());
+
+        // Non-matching digest under the right key must not match.
+        let (missed, picked) = local
+            .select_proof_for_relay(
+                &payload,
+                "a/b",
+                &format!("p-{}", "0".repeat(32)),
+                0,
+                &relay_guard(),
+            )
+            .unwrap();
+        assert_eq!(missed, RelaySelection::default());
+        assert!(picked.is_none());
+
+        // Exact key and digest packs only the matching proof (not history).
+        let (matched, picked) = local
+            .select_proof_for_relay(&payload, "a/b", &digest, 0, &relay_guard())
+            .unwrap();
+        assert_eq!(matched.keys, 1);
+        assert_eq!(matched.proofs, 1);
+        assert_eq!(picked.unwrap().digest(), digest);
+        let packed = payload.load("a/b");
+        assert_eq!(packed.len(), 1);
+        assert_eq!(packed[0].digest(), digest);
+        let _ = fs::remove_dir_all(payload.path());
+
+        // Two entries with the same digest but different duration/log: newest wins and older
+        // cannot substitute when newest is filtered out.
+        let mut newest = proof("f:same");
+        newest.created = 50;
+        newest.duration_ms = Some(100);
+        newest.log = Some(named("b"));
+        let mut older = proof("f:same");
+        older.created = 40;
+        older.duration_ms = Some(90_000);
+        older.log = Some(named("c"));
+        let same_digest = newest.digest();
+        let file_bytes = serde_json::to_vec(&ProofFile {
+            v: PROOF_VERSION,
+            key: "dup".into(),
+            proofs: vec![newest, older],
+        })
+        .unwrap();
+        fs::write(local.file("dup"), file_bytes).unwrap();
+        let (sel, picked) = local
+            .select_proof_for_relay(&payload, "dup", &same_digest, 0, &relay_guard())
+            .unwrap();
+        assert_eq!(sel.proofs, 1);
+        assert_eq!(
+            picked.unwrap().log.as_ref().unwrap().object.as_deref(),
+            Some("b".repeat(64).as_str())
+        );
+        let _ = fs::remove_dir_all(payload.path());
+
+        let (filtered, picked) = local
+            .select_proof_for_relay(&payload, "dup", &same_digest, 60_000, &relay_guard())
+            .unwrap();
+        assert_eq!(filtered.proofs, 0);
+        assert_eq!(filtered.short, 1);
+        assert!(picked.is_none());
+
+        // Symlinked proof file is refused, never followed.
+        let outside = local.path().join("outside.json");
+        fs::write(&outside, fs::read(local.file("dup")).unwrap()).unwrap();
+        let linked = store("relay-selected-linked");
+        fs::create_dir_all(linked.file("dup").parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, linked.file("dup")).unwrap();
+        assert!(linked
+            .select_proof_for_relay(&payload, "dup", &same_digest, 0, &relay_guard())
+            .is_err());
+
+        let _ = fs::remove_dir_all(local.path());
+        let _ = fs::remove_dir_all(payload.path());
+        let _ = fs::remove_dir_all(linked.path());
     }
 
     #[test]

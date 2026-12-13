@@ -29,12 +29,34 @@ struct FetchRequest<'a> {
     into: &'a str,
 }
 
+/// The relay owns the store and upload destinations. A peer never supplies a
+/// path, a process ID, or a verdict to the command.
+#[derive(Serialize)]
+#[serde(tag = "op")]
+enum PeerRequest<'a> {
+    #[serde(rename = "pass-find")]
+    Find { key: &'a str },
+    #[serde(rename = "pass-publish")]
+    Publish { key: &'a str, proof: &'a str },
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "lowercase")]
 enum FetchResponse {
-    Hit,
+    Hit {
+        #[serde(default)]
+        more: bool,
+    },
     Miss,
-    Error { kind: String, message: String },
+    Error {
+        kind: String,
+        message: String,
+    },
+}
+
+pub(crate) enum Batch {
+    Imported { more: bool },
+    Miss,
 }
 
 /// Why a fetch did not produce a bundle. `Miss` is the ordinary case (nothing stored, evicted or
@@ -57,6 +79,42 @@ impl Client {
             .map(|socket| Self {
                 socket: socket.into(),
             })
+    }
+
+    /// Older output relays only understand `fetch`.
+    pub(crate) fn peer() -> Option<Self> {
+        if std::env::var_os("STOOP_PEER_RELAY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            Self::configured()
+        } else {
+            None
+        }
+    }
+
+    fn request(&self, request: &PeerRequest<'_>, end: Instant) -> Result<Batch, String> {
+        let mut socket = crate::pass::connect_until(&self.socket, end)
+            .map_err(|e| format!("cannot reach the relay: {e}"))?;
+        crate::pass::write_frame_until(&mut socket, request, end)
+            .map_err(|e| format!("cannot send to the relay: {e}"))?;
+        match crate::pass::read_frame_until(&mut socket, end)
+            .map_err(|e| format!("no answer from the relay: {e}"))?
+        {
+            FetchResponse::Hit { more } => Ok(Batch::Imported { more }),
+            FetchResponse::Miss => Ok(Batch::Miss),
+            FetchResponse::Error { kind, message } => Err(format!("{kind}: {message}")),
+        }
+    }
+
+    /// A hit means candidates arrived. Only the ordinary lookup can admit one.
+    pub(crate) fn find_pass(&self, key: &str, end: Instant) -> Result<Batch, String> {
+        self.request(&PeerRequest::Find { key }, end)
+    }
+
+    pub(crate) fn publish_pass(&self, key: &str, proof: &str) -> Result<bool, String> {
+        self.request(
+            &PeerRequest::Publish { key, proof },
+            Instant::now() + Duration::from_secs(30),
+        )
+        .map(|batch| matches!(batch, Batch::Imported { .. }))
     }
 
     #[cfg(test)]
@@ -108,7 +166,7 @@ impl Client {
         let response: FetchResponse = crate::pass::read_frame_until(&mut stream, end)
             .map_err(|error| failed(format!("the outputs relay did not answer: {error}")))?;
         match response {
-            FetchResponse::Hit => Ok(()),
+            FetchResponse::Hit { .. } => Ok(()),
             FetchResponse::Miss => Err(FetchError::Miss),
             FetchResponse::Error { kind, message } if kind == "refused" => {
                 Err(FetchError::Refused(message))

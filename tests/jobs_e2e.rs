@@ -374,9 +374,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 fn shell_key(script: &str, matrix: Option<&str>) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"stoop-sh-key-v2\0");
+    h.update(b"stoop-sh-key-v3\0");
     let body_hash = blake3::hash(script.as_bytes());
-    for field in [body_hash.as_bytes().as_slice(), b"fixture", b"test", b""] {
+    for field in [body_hash.as_bytes().as_slice(), b""] {
         h.update(&(field.len() as u64).to_le_bytes());
         h.update(field);
     }

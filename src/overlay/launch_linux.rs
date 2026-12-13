@@ -33,6 +33,7 @@ struct Request {
     userns: bool,
     /// The checkout is writable without the overlay, so the overlay must let a command write it.
     probe_writes: bool,
+    probe_nonce: Option<String>,
     uid: u32,
     gid: u32,
     groups: Vec<u32>,
@@ -146,6 +147,7 @@ fn request(spec: &LaunchSpec, server: Option<&dyn Running>) -> io::Result<Reques
                 ) == 0
             }
         }),
+        probe_nonce: None,
         uid: unsafe { libc::getuid() },
         gid: unsafe { libc::getgid() },
         groups,
@@ -163,6 +165,13 @@ impl Drop for SocketDirectory {
         let _ = std::fs::remove_dir(&self.0);
     }
 }
+fn write_control_line(control: &mut UnixStream, line: &str) -> io::Result<()> {
+    let mut bytes = Vec::with_capacity(line.len() + 1);
+    bytes.extend_from_slice(line.as_bytes());
+    bytes.push(b'\n');
+    control.write_all(&bytes)
+}
+
 fn read_control_line(stream: &mut UnixStream) -> io::Result<String> {
     let mut bytes = Vec::new();
     loop {
@@ -230,10 +239,32 @@ fn launch_request(
         }
         req.forward_fds = snapshot.entries.iter().map(|entry| entry.target).collect();
     }
+    let rng = ring::rand::SystemRandom::new();
     let mut random = [0u8; 16];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut random)
+    ring::rand::SecureRandom::fill(&rng, &mut random)
         .map_err(|_| failure(io::Error::other("random source unavailable"), false, false))?;
     let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    if req.userns && req.probe_writes && req.probe_nonce.is_none() {
+        let mut probe_random = [0u8; 16];
+        ring::rand::SecureRandom::fill(&rng, &mut probe_random)
+            .map_err(|_| failure(io::Error::other("random source unavailable"), false, false))?;
+        req.probe_nonce = Some(probe_random.iter().map(|b| format!("{b:02x}")).collect());
+    }
+    let stop_gate = super::stop::current();
+    struct AttemptGuard<'a>(&'a Option<std::sync::Arc<super::stop::StopGate>>, bool);
+    impl Drop for AttemptGuard<'_> {
+        fn drop(&mut self) {
+            if !self.1 {
+                if let Some(gate) = self.0 {
+                    gate.abort_attempt();
+                }
+            }
+        }
+    }
+    if let Some(gate) = &stop_gate {
+        gate.begin_attempt(req.probe_nonce.clone());
+    }
+    let mut attempt_guard = AttemptGuard(&stop_gate, false);
     let temporary = std::env::temp_dir();
     let dir = SocketDirectory(super::launch::socket_directory(
         Some(&temporary),
@@ -413,28 +444,55 @@ fn launch_request(
     let mut started = false;
     let mut server_error = None;
     let mut reader = BufReader::new(stream);
+    let mut saw_status_line = false;
     let mut status = None;
     let mut clean = false;
     let mut first_error: Option<String> = None;
     loop {
         let mut line = String::new();
-        let n = reader.read_line(&mut line).map_err(|e| {
-            let mut error = failure(e, started, true);
-            error.status = status.map(ExitStatus::from_raw);
-            error
-        })?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) if clean && e.kind() == io::ErrorKind::ConnectionReset => 0,
+            Err(e) => {
+                let mut error = failure(e, started, true);
+                error.status = status.map(ExitStatus::from_raw);
+                return Err(error);
+            }
+        };
         if n == 0 {
             break;
         }
         let line = line.trim_end();
         if line == "starting" || line == "started" {
-            started = true;
+            if !started {
+                started = true;
+                if let Some(gate) = &stop_gate {
+                    match reader.get_ref().try_clone() {
+                        Ok(stopper) => gate.mark_started(stopper),
+                        Err(_) => gate.mark_ineligible(),
+                    }
+                }
+            }
         } else if let Some(message) = line.strip_prefix("not_started ") {
             started = false;
+            if let Some(gate) = &stop_gate {
+                gate.mark_exited();
+            }
             first_error = Some(format!("{}{message}", super::launch::COMMAND_START_FAILED));
         } else if let Some(raw) = line.strip_prefix("status ") {
+            saw_status_line = true;
             status = raw.parse::<i32>().ok();
+            if let Some(gate) = &stop_gate {
+                gate.mark_exited();
+            }
+        } else if line == "stopped" {
+            if let Some(gate) = &stop_gate {
+                gate.mark_stopped();
+            }
         } else if line == "finished" && req.fuse {
+            if let Some(gate) = &stop_gate {
+                gate.mark_finished();
+            }
             if let Some(mut server) = fuse_server.take() {
                 server_error = server.shutdown().err();
             }
@@ -445,6 +503,9 @@ fn launch_request(
             })?;
         } else if line == "clean" {
             clean = true;
+            if let Some(gate) = &stop_gate {
+                gate.mark_finished();
+            }
         } else if let Some(message) = line.strip_prefix("no_mount ") {
             // The helper can close with unconsumed SCM messages, which resets the
             // socket after this acknowledgement. Do not read past the acknowledgement.
@@ -457,6 +518,9 @@ fn launch_request(
                 started || !helper_status.success(),
             ));
         } else if let Some(message) = line.strip_prefix("error ") {
+            if let Some(gate) = &stop_gate {
+                gate.abort_on_error(started);
+            }
             // Release an unanswered FUSE request before waiting for init to exit. Errors only
             // arrive before the command starts, so the server is always closed here.
             if let Some(mut server) = fuse_server.take() {
@@ -473,12 +537,23 @@ fn launch_request(
     })?;
     let confirmed = clean && helper_status.success();
     if let Some(message) = first_error {
+        attempt_guard.1 = true;
+        if let Some(gate) = &stop_gate {
+            if server_error.is_some() {
+                gate.mark_ineligible();
+            }
+            gate.finish_attempt(saw_status_line, true, confirmed);
+        }
         let teardown_failed = !confirmed || server_error.is_some();
         let mut error = failure(io::Error::other(message), started, teardown_failed);
         error.status = status.map(ExitStatus::from_raw);
         return Err(error);
     }
     if !confirmed {
+        attempt_guard.1 = true;
+        if let Some(gate) = &stop_gate {
+            gate.finish_attempt(saw_status_line, true, false);
+        }
         let mut error = failure(
             io::Error::other("helper did not confirm teardown"),
             started,
@@ -488,17 +563,43 @@ fn launch_request(
         return Err(error);
     }
     if let Some(error) = server_error {
+        attempt_guard.1 = true;
+        if let Some(gate) = &stop_gate {
+            gate.mark_ineligible();
+            gate.finish_attempt(saw_status_line, true, confirmed);
+        }
         let mut result = failure(error, started, true);
         result.status = status.map(ExitStatus::from_raw);
         return Err(result);
     }
-    status.map(ExitStatus::from_raw).ok_or_else(|| {
-        failure(
-            io::Error::other("helper died while starting or running the command"),
+    attempt_guard.1 = true;
+    if let Some(raw) = status {
+        if let Some(gate) = &stop_gate {
+            gate.finish_attempt(true, false, true);
+        }
+        return Ok(ExitStatus::from_raw(raw));
+    }
+    if saw_status_line {
+        if let Some(gate) = &stop_gate {
+            gate.finish_attempt(true, true, true);
+        }
+        return Err(failure(
+            io::Error::other("invalid helper exit status"),
             started,
             true,
-        )
-    })
+        ));
+    }
+    if stop_gate
+        .as_ref()
+        .is_some_and(|gate| gate.finish_attempt(false, false, true))
+    {
+        return Ok(ExitStatus::from_raw(libc::SIGKILL));
+    }
+    Err(failure(
+        io::Error::other("helper died while starting or running the command"),
+        started,
+        true,
+    ))
 }
 
 fn cstring(bytes: &[u8]) -> io::Result<CString> {
@@ -556,15 +657,20 @@ fn setup_userns(req: &Request) -> io::Result<()> {
 pub(crate) const WRITE_PROBE_PATTERN: &str = ".stoop-write-probe-*";
 
 /// Creates, writes, renames and removes a file under `root`, as a command would.
+#[cfg(test)]
 fn write_probe(root: &std::path::Path) -> io::Result<()> {
-    use std::io::Write as _;
-    use std::os::unix::fs::OpenOptionsExt;
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
-    let first = root.join(format!(".stoop-write-probe-{nonce:x}"));
-    let second = root.join(format!(".stoop-write-probe-{nonce:x}-r"));
+    write_probe_with_nonce(root, &format!("{nonce:x}"))
+}
+
+fn write_probe_with_nonce(root: &std::path::Path, nonce: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let first = root.join(format!(".stoop-write-probe-{nonce}"));
+    let second = root.join(format!(".stoop-write-probe-{nonce}-r"));
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -744,7 +850,11 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
     // overlay, a refused write is the right answer and nothing is probed.
     if req.userns && req.probe_writes {
         if let Some(root) = roots.first() {
-            write_probe(root).map_err(|error| stage_error("write probe", error))?;
+            let nonce = req.probe_nonce.as_deref().ok_or_else(|| {
+                stage_error("write probe", io::Error::other("missing probe nonce"))
+            })?;
+            write_probe_with_nonce(root, nonce)
+                .map_err(|error| stage_error("write probe", error))?;
         }
     }
     if req.env.iter().any(|(key, _)| key == b"STOOP_DEBUG") {
@@ -798,11 +908,11 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
             Ok(())
         });
     }
-    writeln!(control, "starting")?;
+    write_control_line(control, "starting")?;
     let child = match child.spawn() {
         Ok(child) => child,
         Err(error) => {
-            writeln!(control, "not_started {error}")?;
+            write_control_line(control, &format!("not_started {error}"))?;
             return Ok(());
         }
     };
@@ -820,7 +930,7 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
         eprintln!("stoop: test fault exiting namespace init after spawn");
         unsafe { libc::_exit(99) };
     }
-    writeln!(control, "started")?;
+    write_control_line(control, "started")?;
     // This process is pid 1 of its PID namespace, so every process whose parent exits is
     // adopted here. Nothing else would ever wait for them: a killed orphan would stay a zombie,
     // and kill(pid, 0) would keep answering for it. Reap whatever exits, and finish with the
@@ -840,7 +950,7 @@ fn init(req: &Request, control: &mut UnixStream, parent_life: UnixStream) -> io:
             return Err(error);
         }
     };
-    writeln!(control, "status {raw}")?;
+    write_control_line(control, &format!("status {raw}"))?;
     Ok(())
 }
 
@@ -955,7 +1065,7 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
     let req: Request = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
     if let Err(error) = receive_forwarded_descriptors(control, &req) {
         // No mounts or command have been created at this point.
-        writeln!(control, "no_mount {error}")?;
+        write_control_line(control, &format!("no_mount {error}"))?;
         return Ok(());
     }
     let devices = match setup(&req) {
@@ -963,13 +1073,13 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
         Err(error) => {
             // A failed unshare creates no mount. Any later mounts exist only in the
             // helper's private namespace and disappear when the helper exits.
-            writeln!(control, "no_mount {error}")?;
+            write_control_line(control, &format!("no_mount {error}"))?;
             return Ok(());
         }
     };
     if req.fuse {
         use std::os::fd::AsRawFd;
-        writeln!(control, "fds {}", devices.len())?;
+        write_control_line(control, &format!("fds {}", devices.len()))?;
         for device in &devices {
             super::fdpass::send_fd(control, device.as_raw_fd())?;
         }
@@ -989,57 +1099,16 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
         drop(parent_life);
         let result = init(&req, control, child_life);
         if let Err(e) = &result {
-            let _ = writeln!(control, "error {e}");
+            let _ = write_control_line(control, &format!("error {e}"));
         }
         unsafe { libc::_exit(if result.is_ok() { 0 } else { 1 }) }
     }
     drop(child_life);
     let _parent_life = parent_life;
-    let fd = std::os::fd::AsRawFd::as_raw_fd(control);
-    let mut status = 0;
-    loop {
-        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-        if rc == pid {
-            break;
-        }
-        if rc < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut poll = libc::pollfd {
-            fd,
-            events: libc::POLLIN | libc::POLLHUP,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut poll, 1, 100) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if poll.revents & (libc::POLLHUP | libc::POLLERR) != 0
-            || (poll.revents & libc::POLLIN != 0 && {
-                let mut byte = [0];
-                unsafe {
-                    libc::recv(
-                        fd,
-                        byte.as_mut_ptr().cast(),
-                        1,
-                        libc::MSG_PEEK | libc::MSG_DONTWAIT,
-                    ) == 0
-                }
-            })
-        {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, &mut status, 0);
-            }
-            break;
-        }
-    }
+    wait_child_or_stop(pid, control)?;
     if req.fuse {
-        writeln!(control, "finished")?;
-        let mut response = [0];
-        control.read_exact(&mut response)?;
-        if response != *b"S" {
-            return Err(io::Error::other("FUSE observer did not stop"));
-        }
+        write_control_line(control, "finished")?;
+        wait_fuse_stop_ack(control)?;
     }
     let mut paths = Vec::with_capacity(req.roots.len());
     for (root, _) in req.roots.iter().rev() {
@@ -1052,8 +1121,143 @@ fn helper(control: &mut UnixStream) -> io::Result<()> {
             Err(io::Error::last_os_error())
         }
     })?;
-    writeln!(control, "clean")?;
+    drain_stop_bytes(control)?;
+    write_control_line(control, "clean")?;
     Ok(())
+}
+
+fn waitpid_reap(pid: libc::pid_t, status: &mut libc::c_int) -> io::Result<()> {
+    loop {
+        let rc = unsafe { libc::waitpid(pid, status, 0) };
+        if rc == pid {
+            return Ok(());
+        }
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+    }
+}
+
+fn wait_child_or_stop(pid: libc::pid_t, control: &mut UnixStream) -> io::Result<()> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(control);
+    let mut status = 0;
+    loop {
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == pid {
+            return Ok(());
+        }
+        if rc < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        let mut poll = libc::pollfd {
+            fd,
+            events: libc::POLLIN | libc::POLLHUP,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut poll, 1, 100) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        if poll.revents & libc::POLLIN != 0 {
+            let mut byte = [0u8; 1];
+            let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT) };
+            if n == 1 {
+                if byte[0] == b'K' {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    // Announce `stopped` before blocking in `waitpid` so the parent unblocks any
+                    // FUSE request held in `StopGate` that would otherwise prevent `pid` exiting.
+                    let _ = write_control_line(control, "stopped");
+                    waitpid_reap(pid, &mut status)?;
+                    return Ok(());
+                }
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let _ = waitpid_reap(pid, &mut status);
+                return Err(io::Error::other(format!(
+                    "unexpected helper control byte 0x{:02x}",
+                    byte[0]
+                )));
+            }
+            if n == 0 {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                waitpid_reap(pid, &mut status)?;
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::WouldBlock
+                && error.kind() != io::ErrorKind::Interrupted
+            {
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                waitpid_reap(pid, &mut status)?;
+                return Ok(());
+            }
+        }
+        if poll.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+            waitpid_reap(pid, &mut status)?;
+            return Ok(());
+        }
+    }
+}
+
+fn wait_fuse_stop_ack(control: &mut UnixStream) -> io::Result<()> {
+    loop {
+        let mut response = [0u8; 1];
+        control.read_exact(&mut response)?;
+        match response[0] {
+            b'K' => continue,
+            b'S' => return Ok(()),
+            _ => return Err(io::Error::other("FUSE observer did not stop")),
+        }
+    }
+}
+
+fn drain_stop_bytes(control: &UnixStream) -> io::Result<()> {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(control);
+    loop {
+        let mut byte = [0u8; 1];
+        let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT) };
+        if n == 1 {
+            if byte[0] == b'K' {
+                continue;
+            }
+            return Err(io::Error::other(format!(
+                "unexpected helper control byte 0x{:02x}",
+                byte[0]
+            )));
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Ok(());
+        }
+        return Err(error);
+    }
 }
 
 /// How long a root that answers EBUSY is retried. A hosted runner's provisioning daemon was
@@ -1110,7 +1314,7 @@ pub(crate) fn helper_main() -> i32 {
     match helper(&mut control) {
         Ok(()) => 0,
         Err(e) => {
-            let _ = writeln!(control, "error {e}");
+            let _ = write_control_line(&mut control, &format!("error {e}"));
             1
         }
     }
@@ -1410,6 +1614,161 @@ fn main() {
             std::fs::remove_file(&ready).unwrap();
             let _ = std::fs::remove_dir_all(root.join("target"));
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn control_socket_stop_kills_child_writes_stopped_before_waitpid_and_handles_late_k() {
+        let (mut helper_end, mut parent_end) = UnixStream::pair().unwrap();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        let waiter = std::thread::spawn(move || wait_child_or_stop(pid, &mut helper_end));
+        parent_end.write_all(b"K").unwrap();
+        let line = read_control_line(&mut parent_end).unwrap();
+        assert_eq!(line, "stopped");
+        waiter.join().unwrap().unwrap();
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+
+        let (mut helper_end, mut parent_end) = UnixStream::pair().unwrap();
+        parent_end.write_all(b"KKKS").unwrap();
+        wait_fuse_stop_ack(&mut helper_end).unwrap();
+
+        parent_end.write_all(b"KK").unwrap();
+        drain_stop_bytes(&helper_end).unwrap();
+
+        let (mut helper_end, mut parent_end) = UnixStream::pair().unwrap();
+        let bad_pid = unsafe { libc::fork() };
+        assert!(bad_pid >= 0);
+        if bad_pid == 0 {
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        let waiter = std::thread::spawn(move || wait_child_or_stop(bad_pid, &mut helper_end));
+        parent_end.write_all(b"X").unwrap();
+        assert!(waiter.join().unwrap().is_err());
+        assert_eq!(unsafe { libc::kill(bad_pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+
+        let (mut helper_end, mut parent_end) = UnixStream::pair().unwrap();
+        parent_end.write_all(b"X").unwrap();
+        assert!(wait_fuse_stop_ack(&mut helper_end).is_err());
+    }
+
+    #[test]
+    fn linux_launcher_stop_kills_namespace_cleanly_and_preserves_natural_failure() {
+        use crate::overlay::stop::StopGate;
+        use std::time::Instant;
+
+        let root = std::env::temp_dir().join(format!("stoop-linux-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let ready =
+            std::env::temp_dir().join(format!("stoop-linux-stop-ready-{}", std::process::id()));
+        let _ = std::fs::remove_file(&ready);
+        let tag_bg = format!("stoop-stop-bg-{}", std::process::id());
+        let tag_fg = format!("stoop-stop-fg-{}", std::process::id());
+
+        let gate = StopGate::new();
+        let _guard = gate.install();
+        let host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
+        let mut server = NfsServer::start(host.clone(), Bind::Loopback { port: None }).unwrap();
+        let spec = LaunchSpec {
+            argv: vec![
+                "bash".into(),
+                "-c".into(),
+                "setsid bash -c 'exec -a \"$1\" sleep 600' _ \"$1\" & echo ready > \"$2\"; exec -a \"$3\" sleep 600".into(),
+                "_".into(),
+                tag_bg.clone().into(),
+                ready.as_os_str().to_os_string(),
+                tag_fg.clone().into(),
+            ],
+            env: vec![],
+            cwd: root.clone(),
+            roots: vec![ObservedRoot {
+                path: root.clone(),
+                export: 0,
+            }],
+            hidden_paths: vec![],
+            stdin: StdioMode::Null,
+            stdout: StdioMode::Inherit,
+            stderr: StdioMode::Inherit,
+        };
+
+        let watcher_gate = Arc::clone(&gate);
+        let watcher_ready = ready.clone();
+        let watcher_bg = tag_bg.clone();
+        let watcher_fg = tag_fg.clone();
+        let watcher = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !watcher_ready.exists()
+                || tagged_processes(&watcher_bg).is_empty()
+                || tagged_processes(&watcher_fg).is_empty()
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "stopped test child never started"
+                );
+                assert!(watcher_gate.can_stop());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(watcher_gate.can_stop());
+            assert!(watcher_gate.try_stop());
+        });
+
+        let status = LinuxLauncher.launch(&spec, server.as_mut()).unwrap();
+        watcher.join().unwrap();
+        assert!(gate.stopped());
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        server.shutdown().unwrap();
+        drop(server);
+        let trace = Arc::try_unwrap(host).ok().unwrap().finish();
+        assert!(trace.written.is_empty());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !tagged_processes(&tag_bg).is_empty() || !tagged_processes(&tag_fg).is_empty() {
+            assert!(Instant::now() < deadline, "detached child survived stop");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Preserve natural failing exit when the command finishes before a stop.
+        let natural_gate = StopGate::new();
+        let _natural_guard = natural_gate.install();
+        let natural_host = Arc::new(UnixHost::new(std::slice::from_ref(&root), []).unwrap());
+        let mut natural_server =
+            NfsServer::start(natural_host.clone(), Bind::Loopback { port: None }).unwrap();
+        let natural_spec = LaunchSpec {
+            argv: vec!["/bin/sh".into(), "-c".into(), "exit 7".into()],
+            env: vec![],
+            cwd: root.clone(),
+            roots: vec![ObservedRoot {
+                path: root.clone(),
+                export: 0,
+            }],
+            hidden_paths: vec![],
+            stdin: StdioMode::Null,
+            stdout: StdioMode::Inherit,
+            stderr: StdioMode::Inherit,
+        };
+        let natural_status = LinuxLauncher
+            .launch(&natural_spec, natural_server.as_mut())
+            .unwrap();
+        assert_eq!(natural_status.code(), Some(7));
+        assert!(!natural_gate.can_stop());
+        assert!(!natural_gate.try_stop());
+        assert!(!natural_gate.stopped());
+        natural_server.shutdown().unwrap();
+        drop(natural_server);
+        drop(natural_host);
+
+        let _ = std::fs::remove_file(&ready);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

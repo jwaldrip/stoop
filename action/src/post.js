@@ -8,7 +8,7 @@ import {describe, echo, safe, warn} from './lib/log.js';
 import {childEnv} from './lib/child-env.js';
 import {runBinary} from './lib/install.js';
 import {publishBundles} from './lib/outputs-publish.js';
-import {buildPayload, minSeconds, retentionDays} from './lib/relay-artifacts.js';
+import {buildPayload, retentionDays} from './lib/relay-artifacts.js';
 import {shareBackend} from './lib/relay-client.js';
 import {stopRelay} from './lib/relay-launch.js';
 import {loadState} from './lib/state.js';
@@ -142,7 +142,7 @@ async function publishOutputs(state, env, cacheApi) {
  */
 async function shareStore(state, env, options) {
   const share = state.share;
-  if (!share?.on || !share.name) return;
+  if (!share?.on || share.peer || state.peerRelay || !share.name) return;
   if (!share.publish) {
     console.log('stoop: relay: not sharing proofs from a run of this kind');
     return;
@@ -153,11 +153,11 @@ async function shareStore(state, env, options) {
     const payload = await buildPayload({
       run: (args, {oidc = false, quiet = false} = {}) => run(state.file, args, env, {oidc, quiet}),
       store: state.store, outputsStore: state.outputs?.store, into, scope: state.scope,
-      minSeconds: minSeconds(env), canAttest: Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL),
+      legacyMinSeconds: Boolean(share.legacy), canAttest: Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL),
       baseline: share.baseline, limits: options.relayLimits,
     });
     if (!payload) {
-      console.log(`stoop: relay: no proof ran for ${minSeconds(env)} s; nothing to share`);
+      console.log('stoop: relay: no proof to share; nothing to share');
     } else if (payload.unchanged) {
       console.log('stoop: relay: nothing new to share');
     } else if (payload.over) {
