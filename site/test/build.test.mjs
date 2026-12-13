@@ -123,8 +123,15 @@ test("the discovery text has no en or em dash, and the index carries the install
   assert.deepEqual(Object.keys(data.recipes).sort(), ["buildkite", "circleci", "github", "gitlab"]);
 });
 
-test("the agent guide is copied verbatim, and its twin is the guide itself", () => {
-  assert.equal(read("AGENTS.md"), readFileSync(join(SITE, "static", "AGENTS.md"), "utf8"));
+test("the verbatim agent guide recommends the same published Action as the README", () => {
+  const guide = read("AGENTS.md");
+  assert.equal(guide, readFileSync(join(SITE, "static", "AGENTS.md"), "utf8"));
+  // Both pins move after publication. The Cargo version can be ahead during a release.
+  const pin = /jwaldrip\/stoop@v\d+\.\d+\.\d+/g;
+  const readme = readFileSync(join(SITE, "..", "README.md"), "utf8");
+  const expected = readme.match(pin);
+  assert.ok(expected, "README names a published release");
+  assert.deepEqual(guide.match(pin), expected);
 });
 
 test("a token configured in the file is written into the head of every page, once", () => {
