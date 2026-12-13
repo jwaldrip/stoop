@@ -113533,7 +113533,12 @@ function shareBackend() {
   };
 }
 
+// shared/guard-vocabulary.json
+var guard_vocabulary_default = { v: 1, kinds: ["tracked-input", "external-input", "observed-absent", "untracked-marker", "output", "collapsed-parent"], categories: ["docker-config", "aws-dir", "ssh-dir", "gnupg-dir", "env-file", "credential-config", "credentials-name", "ssh-key", "key-material", "terraform-state", "hidden"] };
+
 // src/lib/peer-relay.js
+var GUARD_KINDS = new Set(guard_vocabulary_default.kinds);
+var GUARD_CATEGORIES = new Set(guard_vocabulary_default.categories);
 var COMMAND_TIMEOUT_MS = 3e4;
 var MAX_SEEN_IDS = 4096;
 var MAX_PARALLEL_TRANSFERS = 2;
@@ -113717,6 +113722,27 @@ function classifyZeroPack(stdout) {
     return "refused by secret guard";
   }
   return "proof not found or filtered";
+}
+function guardCounts(stdout) {
+  const line = /^stoop: guard path refusals: ([^\r\n]*)$/m.exec(stdout);
+  if (!line) return null;
+  const items = line[1].split(", ");
+  if (items.length > GUARD_KINDS.size * GUARD_CATEGORIES.size) return null;
+  const seen = /* @__PURE__ */ new Set();
+  for (const item of items) {
+    const parts = /^([a-z]+(?:-[a-z]+)*)\/([a-z]+(?:-[a-z]+)*)=([1-9][0-9]{0,9})$/.exec(item);
+    if (!parts || !GUARD_KINDS.has(parts[1]) || !GUARD_CATEGORIES.has(parts[2])) return null;
+    if (Number(parts[3]) > 1e9) return null;
+    const key = `${parts[1]}/${parts[2]}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+  }
+  return items.join(", ");
+}
+function withGuardCounts(reason, stdout) {
+  if (reason !== "refused by secret path guard" && reason !== "refused by secret path and text guard") return reason;
+  const counts = guardCounts(stdout);
+  return counts ? `${reason} [${counts}]` : reason;
 }
 function classifyPackFailure(text) {
   if (/path\s*(?:secret\s*)?guard|path\s+refus/i.test(text)) return "refused by secret path guard";
@@ -113939,7 +113965,7 @@ ${describe(error2)}`;
       if (!packed) return failure("refused", "pack output unrecognized");
       const proofCount = Number(packed[1]);
       const keyCount = Number(packed[2]);
-      if (proofCount === 0) return failure("refused", classifyZeroPack(packOutput));
+      if (proofCount === 0) return failure("refused", withGuardCounts(classifyZeroPack(packOutput), packOutput));
       if (proofCount !== 1 || keyCount !== 1) return failure("refused", "unexpected packed proof count");
       const problem = await verifyPackedPayload(into, request2.key, packOutput, limits);
       if (problem) return failure("refused", problem);

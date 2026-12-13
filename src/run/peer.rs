@@ -14,7 +14,26 @@ pub(super) fn publish(outcome: &Outcome, quiet: bool) {
     let Some(client) = Client::peer() else { return };
     match client.publish_pass(&outcome.key, proof) {
         Ok(true) if !quiet => eprintln!("stoop: shared a pass for {}", safe(&outcome.key)),
-        Err(reason) if !quiet => eprintln!("stoop: pass not shared: {}", safe(&reason)),
+        Err(reason) => {
+            // The relay appends counts when the path guard kept the proof out: how many names of
+            // each rule class the proof held, and how. Counts only, never a name.
+            let (head, counts) = crate::guard_diag::split_reason(&reason);
+            match counts {
+                Some(counts) => {
+                    crate::ledger::append_guard_refusal(&counts);
+                    if !quiet {
+                        eprintln!(
+                            "stoop: pass not shared for {}: {}; {}",
+                            safe(&outcome.key),
+                            safe(head),
+                            counts.render()
+                        );
+                    }
+                }
+                None if !quiet => eprintln!("stoop: pass not shared: {}", safe(head)),
+                None => {}
+            }
+        }
         _ => {}
     }
 }

@@ -114,21 +114,82 @@ pub(crate) fn standard_config_probe(path: &str) -> bool {
         && path_rule(path, true).is_none()
 }
 
-/// A path rule for a file name, or `None`. Directories only match the rules that name one.
-pub(crate) fn path_rule(path: &str, is_dir: bool) -> Option<&'static str> {
+/// The class of file name the guard refuses. Its `id` is a fixed word that names the class and
+/// never a name: it is what the diagnostics may print.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PathCategory {
+    DockerConfig,
+    AwsDir,
+    SshDir,
+    GnupgDir,
+    EnvFile,
+    CredentialConfig,
+    CredentialsName,
+    SshKey,
+    KeyMaterial,
+    TerraformState,
+}
+
+impl PathCategory {
+    pub(crate) const ALL: [PathCategory; 10] = [
+        PathCategory::DockerConfig,
+        PathCategory::AwsDir,
+        PathCategory::SshDir,
+        PathCategory::GnupgDir,
+        PathCategory::EnvFile,
+        PathCategory::CredentialConfig,
+        PathCategory::CredentialsName,
+        PathCategory::SshKey,
+        PathCategory::KeyMaterial,
+        PathCategory::TerraformState,
+    ];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::DockerConfig => "docker-config",
+            Self::AwsDir => "aws-dir",
+            Self::SshDir => "ssh-dir",
+            Self::GnupgDir => "gnupg-dir",
+            Self::EnvFile => "env-file",
+            Self::CredentialConfig => "credential-config",
+            Self::CredentialsName => "credentials-name",
+            Self::SshKey => "ssh-key",
+            Self::KeyMaterial => "key-material",
+            Self::TerraformState => "terraform-state",
+        }
+    }
+
+    fn rule(self) -> &'static str {
+        match self {
+            Self::DockerConfig => "a Docker config file",
+            Self::AwsDir => "an .aws directory",
+            Self::SshDir => "an .ssh directory",
+            Self::GnupgDir => "a .gnupg directory",
+            Self::EnvFile => "an environment file",
+            Self::CredentialConfig | Self::CredentialsName => "a credentials file",
+            Self::SshKey => "an SSH key",
+            Self::KeyMaterial => "a key or certificate file",
+            Self::TerraformState => "a Terraform state file",
+        }
+    }
+}
+
+/// The class of rule that refuses a file name, or `None`. Directories only match the rules that
+/// name one.
+pub(crate) fn path_category(path: &str, is_dir: bool) -> Option<PathCategory> {
     let mut docker = false;
     for segment in path.split('/') {
         if docker && segment.eq_ignore_ascii_case("config.json") {
-            return Some("a Docker config file");
+            return Some(PathCategory::DockerConfig);
         }
         if segment.eq_ignore_ascii_case(".aws") {
-            return Some("an .aws directory");
+            return Some(PathCategory::AwsDir);
         }
         if segment.eq_ignore_ascii_case(".ssh") {
-            return Some("an .ssh directory");
+            return Some(PathCategory::SshDir);
         }
         if segment.eq_ignore_ascii_case(".gnupg") {
-            return Some("a .gnupg directory");
+            return Some(PathCategory::GnupgDir);
         }
         docker = segment.eq_ignore_ascii_case(".docker");
     }
@@ -144,27 +205,35 @@ pub(crate) fn path_rule(path: &str, is_dir: bool) -> Option<&'static str> {
         basename
     };
     if name == ".env" || name.starts_with(".env.") {
-        return Some("an environment file");
+        return Some(PathCategory::EnvFile);
     }
-    if credential_config(name) || name.starts_with("credentials") {
-        return Some("a credentials file");
+    if credential_config(name) {
+        return Some(PathCategory::CredentialConfig);
+    }
+    if name.starts_with("credentials") {
+        return Some(PathCategory::CredentialsName);
     }
     if ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
     {
-        return Some("an SSH key");
+        return Some(PathCategory::SshKey);
     }
     if [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"]
         .iter()
         .any(|suffix| name.ends_with(suffix))
     {
-        return Some("a key or certificate file");
+        return Some(PathCategory::KeyMaterial);
     }
     if name.ends_with(".tfstate") || name.contains(".tfstate.") {
-        return Some("a Terraform state file");
+        return Some(PathCategory::TerraformState);
     }
     None
+}
+
+/// A path rule for a file name, or `None`. Directories only match the rules that name one.
+pub(crate) fn path_rule(path: &str, is_dir: bool) -> Option<&'static str> {
+    path_category(path, is_dir).map(PathCategory::rule)
 }
 
 pub(crate) struct Guard {
@@ -260,10 +329,17 @@ impl Guard {
 
     /// The reason this path must not be captured by its name, or `None`.
     pub(crate) fn path_refusal(&self, path: &str, is_dir: bool) -> Option<String> {
+        self.path_class(path, is_dir)
+            .map(|category| format!("it is {}", category.rule()))
+    }
+
+    /// The class of rule that refuses this path by its name, or `None` when none applies or the
+    /// user allowed the path.
+    pub(crate) fn path_class(&self, path: &str, is_dir: bool) -> Option<PathCategory> {
         if self.allowed(path) {
             return None;
         }
-        path_rule(path, is_dir).map(|rule| format!("it is {rule}"))
+        path_category(path, is_dir)
     }
 
     /// A scanner for one file's bytes, or `None` when the user allowed the path.
@@ -597,6 +673,62 @@ mod tests {
             None,
             "a directory named .env is a virtualenv"
         );
+    }
+
+    #[test]
+    fn every_path_rule_has_a_category_word_that_names_no_file() {
+        let g = guard(&[], None, None);
+        let cases = [
+            (
+                "dist/.docker/config.json",
+                false,
+                PathCategory::DockerConfig,
+            ),
+            ("dist/.aws/config", false, PathCategory::AwsDir),
+            ("dist/.ssh/known_hosts", false, PathCategory::SshDir),
+            ("dist/.gnupg", true, PathCategory::GnupgDir),
+            ("app/.env.production", false, PathCategory::EnvFile),
+            ("a/.netrc", false, PathCategory::CredentialConfig),
+            (
+                "dist/credentials.json",
+                false,
+                PathCategory::CredentialsName,
+            ),
+            ("home/id_ed25519.pub", false, PathCategory::SshKey),
+            ("keys/tls.KEY", false, PathCategory::KeyMaterial),
+            (
+                "infra/terraform.tfstate.backup",
+                false,
+                PathCategory::TerraformState,
+            ),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for (path, is_dir, category) in cases {
+            assert_eq!(g.path_class(path, is_dir), Some(category), "{path}");
+            assert_eq!(
+                g.path_refusal(path, is_dir),
+                path_rule(path, is_dir).map(|rule| format!("it is {rule}")),
+                "{path}"
+            );
+            seen.insert(category);
+        }
+        assert_eq!(
+            seen.len(),
+            PathCategory::ALL.len(),
+            "a category has no case"
+        );
+        for category in PathCategory::ALL {
+            let id = category.id();
+            assert!(
+                id.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{id}"
+            );
+        }
+        let ids: std::collections::BTreeSet<_> = PathCategory::ALL.iter().map(|c| c.id()).collect();
+        assert_eq!(ids.len(), PathCategory::ALL.len(), "ids are distinct");
+        // The allow list exempts a path from its category as it does from its refusal.
+        let allowing = guard(&[], Some("keys/**"), None);
+        assert_eq!(allowing.path_class("keys/tls.KEY", false), None);
     }
 
     #[test]

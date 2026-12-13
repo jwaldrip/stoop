@@ -14,6 +14,7 @@ import {createRelayDispatcher, serveRelay} from '../src/lib/outputs-relay.js';
 import {
   commandScope, keyHash, passArtifactName, seedDirectory,
 } from '../src/lib/relay-artifacts.js';
+import {guardCounts} from '../src/lib/peer-relay.js';
 import {startRelay, stopRelay} from '../src/lib/relay-launch.js';
 import {runBinary} from '../src/lib/install.js';
 import {childEnv} from '../src/lib/child-env.js';
@@ -635,6 +636,72 @@ test('enforces secret guards, completeness, size limits, read-only, rate reserve
   const {dispatch: slowDispatch} = await mkDispatch(slowMirror, {}, {}, {lookupMs: 25, publishMs: 25});
   assert.equal((await slowDispatch({op: 'pass-find', key})).kind, 'timeout');
   assert.equal((await slowDispatch({op: 'pass-publish', key, proof: DIGEST_A})).kind, 'timeout');
+});
+
+test('appends the guard counts a pack reports to a path refusal and nothing else', async () => {
+  const key = 'test/unit:fast';
+  const publish = async (envOver) => {
+    const ws = await makeWorkspace('guard-counts', {ACTIONS_RUNTIME_TOKEN: 'rt', ...envOver});
+    const mirror = fakeMirror();
+    const dispatch = createRelayDispatcher({
+      cacheApi: noopCache, shareApi: mirror, env: ws.env, base: ws.base, work: ws.work,
+      incoming: ws.incoming, workspace: ws.workspace, seed: seedDirectory(ws.base),
+      peer: {enabled: true, bin: launcher, store: ws.store, outputsStore: ws.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
+      tokens: {runtimeToken: 'rt', githubToken: 'gh'},
+      run: stubRunner(ws.env).run,
+    });
+    const res = await dispatch({op: 'pass-publish', key, proof: DIGEST_A});
+    assert.equal(mirror.calls.upload.length, 0);
+    return res;
+  };
+  const counts = 'output/key-material=1, tracked-input/credentials-name=2, untracked-marker/env-file=1';
+
+  const path = await publish({STUB_PACK_GUARD: 'path', STUB_PACK_GUARD_COUNTS: counts});
+  assert.deepEqual(path, {status: 'error', kind: 'refused', message: `refused by secret path guard [${counts}]`});
+  const both = await publish({STUB_PACK_GUARD: 'both', STUB_PACK_GUARD_COUNTS: 'collapsed-parent/hidden=1'});
+  assert.equal(both.message, 'refused by secret path and text guard [collapsed-parent/hidden=1]');
+
+  // A text refusal and a pack that reports no counts keep their reasons unchanged.
+  assert.equal((await publish({STUB_PACK_GUARD: 'text', STUB_PACK_GUARD_COUNTS: counts})).message, 'refused by secret text guard');
+  assert.equal((await publish({STUB_PACK_GUARD: 'path'})).message, 'refused by secret path guard');
+});
+
+test('drops a counts line that carries anything but the fixed words and numbers', async () => {
+  assert.equal(guardCounts('stoop: packed 0 proofs\nstoop: guard path refusals: tracked-input/env-file=3\n'), 'tracked-input/env-file=3');
+  for (const line of [
+    'tracked-input/zzleak.pem=1',
+    'zzleak.pem=1',
+    'tracked-input/env-file=1, zzleak.pem=1',
+    'tracked-input/env-file=0',
+    'tracked-input/env-file=01',
+    'tracked-input/env-file=1, tracked-input/env-file=1',
+    'tracked-input/env-file=2000000000',
+    'tracked-input/env-file=12345678901',
+    'Tracked-Input/env-file=1',
+    'tracked-input/env-file=1 ',
+    'tracked-input/env-file=1,tracked-input/ssh-key=1',
+    'tracked-input/env-file=1; rm -rf /',
+    '',
+  ]) {
+    assert.equal(guardCounts(`stoop: guard path refusals: ${line}\n`), null, line);
+  }
+  assert.equal(guardCounts('stoop: packed 0 proofs under 0 commands\n'), null);
+  assert.equal(guardCounts('x stoop: guard path refusals: tracked-input/env-file=1\n'), null);
+
+  const key = 'test/unit:fast';
+  const ws = await makeWorkspace('guard-counts-bad', {
+    ACTIONS_RUNTIME_TOKEN: 'rt', STUB_PACK_GUARD: 'path', STUB_PACK_GUARD_COUNTS: 'tracked-input/zzleak.pem=1',
+  });
+  const dispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: fakeMirror(), env: ws.env, base: ws.base, work: ws.work,
+    incoming: ws.incoming, workspace: ws.workspace, seed: seedDirectory(ws.base),
+    peer: {enabled: true, bin: launcher, store: ws.store, outputsStore: ws.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
+    tokens: {runtimeToken: 'rt', githubToken: 'gh'},
+    run: stubRunner(ws.env).run,
+  });
+  const res = await dispatch({op: 'pass-publish', key, proof: DIGEST_A});
+  assert.equal(res.message, 'refused by secret path guard');
+  assert.equal(JSON.stringify(res).includes('zzleak'), false);
 });
 
 test('setup and post: exports STOOP_PEER_RELAY=1 only when ready, skips bulk duplication, honors legacy fallback and cache-mode none', async () => {
