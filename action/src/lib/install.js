@@ -219,7 +219,7 @@ async function installSupplied(binary, env, binDir, windows, target) {
     await copyFile(binary, file);
   }
   if (!windows) await chmod(file, 0o555);
-  return {shim: false, file, version, target};
+  return {shim: false, file, version, target, custom: true};
 }
 
 /**
@@ -250,7 +250,7 @@ async function installRelease({env, binDir, release, assetTarget, target, testBa
     await rm(file, {force: true});
     await copyFile(extracted, file);
     await chmod(file, 0o555);
-    return {shim: false, file, version: release.version, target};
+    return {shim: false, file, version: release.version, target, custom: false};
   } finally {
     await rm(work, {recursive: true, force: true});
   }

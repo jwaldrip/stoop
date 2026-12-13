@@ -585,7 +585,7 @@ fn a_run_that_keeps_logs_does_not_skip_on_a_pass_that_carries_no_log() {
 }
 
 #[test]
-fn shell_steps_share_only_the_same_body_job_and_matrix() {
+fn shell_steps_share_across_jobs_and_workflows_but_not_bodies_or_matrix_values() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));
     let a = workspace(&temp.0, "shell-a");
@@ -613,8 +613,10 @@ fn shell_steps_share_only_the_same_body_job_and_matrix() {
             .output()
             .unwrap(),
     );
-    recorded(
+    skipped(
         &shell_command(&c, &relay.path, &first, "other", matrix)
+            .env("GITHUB_WORKFLOW", "a different workflow")
+            .env("GITHUB_REF", "refs/heads/other")
             .output()
             .unwrap(),
     );
@@ -1301,8 +1303,12 @@ fn concurrent_recorders_publish_one_signature() {
     let relay = Relay::concurrent(temp.0.join("relay.sock"));
     let a = workspace(&temp.0, "race-a");
     let b = workspace(&temp.0, "race-b");
-    let mut left = command(&a, &relay.path, SCRIPT, &[]);
-    let mut right = command(&b, &relay.path, SCRIPT, &[]);
+    // macOS can probe .hidden and AppleDouble sidecars on either NFS
+    // mount. Keep this fixture's two read sets identical without changing
+    // which paths a real user command observes.
+    let options = ["--ignore", ".hidden", "--ignore", "._*"];
+    let mut left = command(&a, &relay.path, SCRIPT, &options);
+    let mut right = command(&b, &relay.path, SCRIPT, &options);
     left.stdout(Stdio::piped()).stderr(Stdio::piped());
     right.stdout(Stdio::piped()).stderr(Stdio::piped());
     let left = left.spawn().unwrap();
@@ -1313,7 +1319,25 @@ fn concurrent_recorders_publish_one_signature() {
     recorded(&second);
     let state = relay.state.lock().unwrap();
     assert_eq!(state.publish_calls, 2);
-    assert_eq!(state.records.len(), 1);
+    let inputs: Vec<_> = state
+        .records
+        .values()
+        .map(|record| {
+            let mut doc: serde_json::Value =
+                serde_json::from_slice(&state.blobs[&record.envelope.proof_hash]).unwrap();
+            doc["proof"]["inputs"].take()
+        })
+        .collect();
+    assert_eq!(state.records.len(), 1, "published inputs: {inputs:?}");
+    let expected = format!("f:{}", blake3::hash(b"same bytes").to_hex());
+    assert!(
+        inputs[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["path"] == "input" && entry["id"] == expected),
+        "published inputs: {inputs:?}"
+    );
 }
 
 #[test]

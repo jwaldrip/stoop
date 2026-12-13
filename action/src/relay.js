@@ -1,8 +1,9 @@
 import {mkdir, rm} from 'node:fs/promises';
 import path from 'node:path';
 import {cacheBackend} from './lib/cache-backend.js';
-import {fetchBundle, serveRelay} from './lib/outputs-relay.js';
+import {createRelayDispatcher, serveRelay} from './lib/outputs-relay.js';
 import {seedDirectory} from './lib/relay-artifacts.js';
+import {shareBackend} from './lib/relay-client.js';
 
 /**
  * The outputs relay process. It holds the job's cache credentials and answers `fetch` requests from
@@ -25,18 +26,33 @@ async function main() {
   const [socket, base, workspace] = process.argv.slice(2);
   if (!socket || !base || !workspace) throw new Error('usage: relay SOCKET BASE WORKSPACE');
   const credentials = await readCredentials();
-  if (typeof credentials.runtimeToken === 'string' && credentials.runtimeToken) {
-    process.env.ACTIONS_RUNTIME_TOKEN = credentials.runtimeToken;
+  const runtimeToken = typeof credentials.runtimeToken === 'string' ? credentials.runtimeToken : '';
+  const githubToken = typeof credentials.githubToken === 'string' ? credentials.githubToken : '';
+  const oidcRequestToken = typeof credentials.oidcRequestToken === 'string' ? credentials.oidcRequestToken : '';
+  const oidcRequestUrl = typeof credentials.oidcRequestUrl === 'string' ? credentials.oidcRequestUrl : '';
+  if (runtimeToken) {
+    process.env.ACTIONS_RUNTIME_TOKEN = runtimeToken;
   }
   const dir = path.dirname(socket);
   const incoming = path.join(dir, 'incoming');
   const work = path.join(dir, 'work');
   await mkdir(incoming, {recursive: true, mode: 0o700});
   const cacheApi = cacheBackend();
-  const server = await serveRelay({
-    socket,
-    handle: (request, signal) => fetchBundle({request, cacheApi, base, work, incoming, workspace, seed: seedDirectory(base), signal}),
+  const shareApi = shareBackend();
+  const handle = createRelayDispatcher({
+    cacheApi,
+    shareApi,
+    env: process.env,
+    base,
+    work,
+    incoming,
+    workspace,
+    seed: seedDirectory(base),
+    cacheEnabled: credentials.cacheEnabled !== false,
+    peer: credentials.peer && typeof credentials.peer === 'object' ? credentials.peer : {enabled: false},
+    tokens: {runtimeToken, githubToken, oidcRequestToken, oidcRequestUrl},
   });
+  const server = await serveRelay({socket, handle});
   const stop = async () => {
     server.close();
     await rm(socket, {force: true});

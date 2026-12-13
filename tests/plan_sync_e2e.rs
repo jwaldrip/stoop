@@ -73,16 +73,11 @@ fn put_ref(repo: &Path, key: &str, data: &Value) {
         &["update-ref", &format!("refs/stoop/{key}"), oid.trim()],
     );
 }
-fn sh_key(script: &str, job: &str) -> String {
+fn sh_key(script: &str) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"stoop-sh-key-v2\0");
+    h.update(b"stoop-sh-key-v3\0");
     let body_hash = blake3::hash(script.as_bytes());
-    for part in [
-        body_hash.as_bytes().as_slice(),
-        b"fixture",
-        job.as_bytes(),
-        b"",
-    ] {
+    for part in [body_hash.as_bytes().as_slice(), b""] {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
@@ -208,7 +203,7 @@ impl Fixture {
             selected.push(format!("refs/stoop/{job_key}"));
             let mut steps = Vec::new();
             for n in 1..=2 {
-                let key = sh_key(&format!("echo {id}{n}"), id);
+                let key = sh_key(&format!("echo {id}{n}"));
                 let proof = json!({"created":now,"argv":[],"cwd":"","scope":null,"provenance":provenance,"env":{},"env_relevance":{"reasons":{},"ignored":[],"complete":true,"mention_hash":"","full_environment":false,"hook_floor":[],"hook_enumeration_floor":false},"inputs":[],"outputs":[],"removed":[],"ignore":ignore,"allow_network":false,"priors":[],"unplannable":[],"probes":{}});
                 put_ref(
                     &self.remote,

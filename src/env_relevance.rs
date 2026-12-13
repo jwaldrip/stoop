@@ -520,6 +520,8 @@ pub(crate) fn requires_mention(name: &str) -> bool {
                 | "STOOP_STORE_STATE"
                 | "STOOP_OUTPUTS_STORE"
                 | "STOOP_OUTPUTS_RELAY"
+                | "STOOP_PEER_RELAY"
+                | "STOOP_SCOPE"
                 | "STOOP_RESTORE"
                 | "STOOP_CAPTURE_ALLOW"
                 | "STOOP_SECRET_ENV"
@@ -729,17 +731,28 @@ pub(crate) fn record_full(
     result
 }
 
+/// The Git slots appended for the child begin at the caller's count, even
+/// when a peer lookup runs after the launch guard has installed those slots.
+pub(crate) struct CandidateNames<'a> {
+    pub names: &'a [String],
+    pub maintenance: Option<u32>,
+}
+
 /// Classify the current environment against the recorded names. Newly appearing names
 /// are checked together in one scan so that an unset variable becoming set is detected.
 pub(crate) fn current(
     root: &Path,
     inputs: &[Input],
+    source: CandidateNames<'_>,
     saved: &EnvRelevance,
-    candidates: &[String],
     mention: &str,
     forced: &[String],
     mention_ignore: &[String],
 ) -> Option<BTreeMap<String, String>> {
+    let CandidateNames {
+        names: candidates,
+        maintenance,
+    } = source;
     let wanted = normalized_mention_ignore(mention_ignore);
     if saved.mention_hash != mention_hash(mention) || saved.mention_ignore != wanted {
         return None;
@@ -776,7 +789,6 @@ pub(crate) fn current(
     let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
     let mut relevant = BTreeMap::new();
     let mut maybe_new = Vec::new();
-    let maintenance = crate::run::maintenance_count();
     for name in candidates {
         if let Some(reason) = direct_reason(name, mention, forced, maintenance) {
             let reason = if reason == "counted by default" {
@@ -840,6 +852,29 @@ mod tests {
         forced: &[String],
     ) -> EnvRelevance {
         super::record_full(root, inputs, candidates, mention, forced, &[])
+    }
+
+    fn current(
+        root: &Path,
+        inputs: &[Input],
+        saved: &EnvRelevance,
+        candidates: &[String],
+        mention: &str,
+        forced: &[String],
+        mention_ignore: &[String],
+    ) -> Option<BTreeMap<String, String>> {
+        super::current(
+            root,
+            inputs,
+            CandidateNames {
+                names: candidates,
+                maintenance: crate::run::maintenance_count(),
+            },
+            saved,
+            mention,
+            forced,
+            mention_ignore,
+        )
     }
 
     #[test]
@@ -1644,7 +1679,7 @@ mod tests {
         let with = super::record(&fixture.0, inputs, &candidates, "run", &[], &skip);
         let without = record(&fixture.0, inputs, &candidates, "run", &[]);
         let same = |saved: &EnvRelevance, patterns: &[String]| {
-            super::current(&fixture.0, inputs, saved, &candidates, "run", &[], patterns)
+            current(&fixture.0, inputs, saved, &candidates, "run", &[], patterns)
         };
         // Order and repeats do not matter; a different set does.
         let shuffled = ["docs".to_string(), "ci.yml".to_string(), "docs".to_string()];

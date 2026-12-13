@@ -30294,7 +30294,7 @@ var require_polyfills = __commonJS({
       }
       if (platform2 === "win32") {
         fs11.rename = typeof fs11.rename !== "function" ? fs11.rename : (function(fs$rename) {
-          function rename2(from, to, cb) {
+          function rename3(from, to, cb) {
             var start = Date.now();
             var backoff = 0;
             fs$rename(from, to, function CB(er) {
@@ -30314,8 +30314,8 @@ var require_polyfills = __commonJS({
               if (cb) cb(er);
             });
           }
-          if (Object.setPrototypeOf) Object.setPrototypeOf(rename2, fs$rename);
-          return rename2;
+          if (Object.setPrototypeOf) Object.setPrototypeOf(rename3, fs$rename);
+          return rename3;
         })(fs11.rename);
       }
       fs11.read = typeof fs11.read !== "function" ? fs11.read : (function(fs$read) {
@@ -106260,7 +106260,7 @@ async function installSupplied(binary, env, binDir, windows, target) {
     await (0, import_promises2.copyFile)(binary, file);
   }
   if (!windows) await (0, import_promises2.chmod)(file, 365);
-  return { shim: false, file, version: version4, target };
+  return { shim: false, file, version: version4, target, custom: true };
 }
 async function installRelease({ env, binDir, release, assetTarget, target, testBaseUrl, testDownloadOptions }) {
   const test = testBaseUrl !== void 0;
@@ -106286,7 +106286,7 @@ async function installRelease({ env, binDir, release, assetTarget, target, testB
     await (0, import_promises2.rm)(file, { force: true });
     await (0, import_promises2.copyFile)(extracted, file);
     await (0, import_promises2.chmod)(file, 365);
-    return { shim: false, file, version: release.version, target };
+    return { shim: false, file, version: release.version, target, custom: false };
   } finally {
     await (0, import_promises2.rm)(work, { recursive: true, force: true });
   }
@@ -106442,16 +106442,24 @@ var RELAY_LIMITS = {
   artifactBytes: 12 * 1024 * 1024,
   /** Entries in one payload, directories included. */
   entries: 5e3,
-  /** Newest artifacts merged into one job's store. */
+  /** Newest matching artifacts merged per lookup batch. */
   candidates: 3,
+  /** Maximum candidate downloads attempted in one peer lookup (allows skipping >3 recent nonmatches). */
+  maxAttempts: 16,
   /** The whole lookup, listing and downloads together. */
   lookupMs: 3e4,
+  /** Maximum time for one peer pack + attest + upload. */
+  publishMs: 3e4,
+  /** Bound repeated name conflicts per publication, not signatures per command. */
+  maxConflicts: 8,
+  /** Maximum listing calls spent in a single `pass-find` request. */
+  maxListCalls: 10,
   retentionDays: 1,
-  minSeconds: 60,
   /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
   minRateRemaining: 200
 };
 var BUNDLE_CONTENT = /^[0-9a-f]{64}$/;
+var AUTHORIZED_PEER_EVENTS = /* @__PURE__ */ new Set(["push", "pull_request", "merge_group", "workflow_dispatch", "schedule"]);
 function relayName(version4, env, scope) {
   return `${RELAY_PREFIX}${version4}-${env.RUNNER_OS}-${env.RUNNER_ARCH}-${scope}`;
 }
@@ -106470,9 +106478,28 @@ function mayPublish(env, payload) {
   const fallback = payload?.repository?.default_branch;
   return !(fallback && env.GITHUB_REF === `refs/heads/${fallback}`);
 }
-function minSeconds(env) {
-  const text = String(env.STOOP_RELAY_MIN_SECONDS ?? "").trim();
-  return /^\d{1,6}$/.test(text) ? Number(text) : RELAY_LIMITS.minSeconds;
+function mayPublishPass(env, payload, role) {
+  if (role !== "record") return false;
+  const event = env.GITHUB_EVENT_NAME;
+  if (!AUTHORIZED_PEER_EVENTS.has(event)) return false;
+  if (event === "pull_request") {
+    const headRepo = payload?.pull_request?.head?.repo;
+    const baseRepo = payload?.repository;
+    if (headRepo?.id != null && baseRepo?.id != null && String(headRepo.id) !== String(baseRepo.id)) {
+      return false;
+    }
+    if (headRepo?.full_name && baseRepo?.full_name && headRepo.full_name !== baseRepo.full_name) {
+      return false;
+    }
+  }
+  return true;
+}
+function retentionDays(...values) {
+  for (const value of values) {
+    const text = String(value ?? "").trim();
+    if (/^\d{1,2}$/.test(text) && Number(text) >= 1 && Number(text) <= 90) return Number(text);
+  }
+  return RELAY_LIMITS.retentionDays;
 }
 function restoredRun(prefix2, key) {
   if (typeof key !== "string" || !key.startsWith(prefix2)) return 0;
@@ -106621,12 +106648,12 @@ async function fetchShared(options) {
           console.log(`stoop: relay: proof set from run ${artifact.workflow_run.id} is not trusted; not used`);
           continue;
         }
-        result.fetched += 1;
-        runs.push(artifact.workflow_run.id);
+        await seedBundles(into, payload.bundles, base);
         const output = await run(["store", "merge", "--store", store, "--from", into]);
         const added = /merged (\d+) new proofs/.exec(output);
+        result.fetched += 1;
+        runs.push(artifact.workflow_run.id);
         result.merged += added ? Number(added[1]) : 0;
-        await seedBundles(into, payload.bundles, base);
       } catch (error2) {
         console.log(`stoop: relay: proof set from run ${artifact.workflow_run.id} was refused: ${safe(describe(error2))}`);
       }
@@ -106644,18 +106671,73 @@ async function fetchShared(options) {
   return result;
 }
 async function seedBundles(root, bundles, base) {
+  if (!Array.isArray(bundles) || bundles.length === 0) return 0;
   const seed = seedDirectory(base);
+  const missing = [];
+  const unique = /* @__PURE__ */ new Set();
   for (const content of bundles) {
+    if (typeof content !== "string" || !BUNDLE_CONTENT.test(content)) {
+      throw new Error("a bundle is not named by a digest");
+    }
+    if (unique.has(content)) continue;
+    unique.add(content);
     const target = import_node_path3.default.join(seed, content);
     try {
-      await (0, import_promises4.lstat)(target);
+      const stat2 = await (0, import_promises4.lstat)(target);
+      if (!stat2.isDirectory()) throw new Error("seed target is not a directory");
       continue;
     } catch (error2) {
       if (error2?.code !== "ENOENT") throw error2;
     }
-    await (0, import_promises4.mkdir)(seed, { recursive: true, mode: 448 });
-    await (0, import_promises4.cp)(import_node_path3.default.join(root, "bundles", content), target, { recursive: true, dereference: false, errorOnExist: true });
+    missing.push(content);
   }
+  if (missing.length === 0) return 0;
+  await (0, import_promises4.mkdir)(seed, { recursive: true, mode: 448 });
+  const stage = await (0, import_promises4.mkdtemp)(import_node_path3.default.join(seed, ".stage-"));
+  const promoted = [];
+  let seeded = 0;
+  try {
+    for (const content of missing) {
+      await (0, import_promises4.cp)(import_node_path3.default.join(root, "bundles", content), import_node_path3.default.join(stage, content), {
+        recursive: true,
+        dereference: false,
+        errorOnExist: true
+      });
+    }
+    try {
+      for (const content of missing) {
+        const target = import_node_path3.default.join(seed, content);
+        try {
+          const stat2 = await (0, import_promises4.lstat)(target);
+          if (stat2.isDirectory()) continue;
+          throw new Error("seed target is not a directory");
+        } catch (error2) {
+          if (error2?.code !== "ENOENT") throw error2;
+        }
+        try {
+          await (0, import_promises4.rename)(import_node_path3.default.join(stage, content), target);
+          promoted.push(target);
+          seeded += 1;
+        } catch (error2) {
+          if (error2?.code === "EEXIST" || error2?.code === "ENOTEMPTY" || error2?.code === "EPERM" || error2?.code === "EACCES") {
+            const stat2 = await (0, import_promises4.lstat)(target).catch(() => null);
+            if (stat2?.isDirectory()) continue;
+          }
+          throw error2;
+        }
+      }
+    } catch (error2) {
+      for (const target of promoted) {
+        await (0, import_promises4.rm)(target, { recursive: true, force: true }).catch(() => {
+        });
+      }
+      throw error2;
+    }
+  } finally {
+    await (0, import_promises4.rm)(stage, { recursive: true, force: true }).catch(() => {
+    });
+  }
+  return seeded;
 }
 
 // node_modules/@actions/artifact/lib/internal/shared/config.js
@@ -108357,25 +108439,25 @@ var ArtifactServiceClientJSON = class {
 };
 
 // node_modules/@actions/artifact/lib/internal/upload/retention.js
-function getExpiration(retentionDays) {
-  if (!retentionDays) {
+function getExpiration(retentionDays2) {
+  if (!retentionDays2) {
     return void 0;
   }
   const maxRetentionDays = getRetentionDays();
-  if (maxRetentionDays && maxRetentionDays < retentionDays) {
+  if (maxRetentionDays && maxRetentionDays < retentionDays2) {
     warning(`Retention days cannot be greater than the maximum allowed retention set within the repository. Using ${maxRetentionDays} instead.`);
-    retentionDays = maxRetentionDays;
+    retentionDays2 = maxRetentionDays;
   }
   const expirationDate = /* @__PURE__ */ new Date();
-  expirationDate.setDate(expirationDate.getDate() + retentionDays);
+  expirationDate.setDate(expirationDate.getDate() + retentionDays2);
   return Timestamp.fromDate(expirationDate);
 }
 function getRetentionDays() {
-  const retentionDays = process.env["GITHUB_RETENTION_DAYS"];
-  if (!retentionDays) {
+  const retentionDays2 = process.env["GITHUB_RETENTION_DAYS"];
+  if (!retentionDays2) {
     return void 0;
   }
-  const days = parseInt(retentionDays);
+  const days = parseInt(retentionDays2);
   if (isNaN(days)) {
     return void 0;
   }
@@ -114264,19 +114346,81 @@ function rateOf(headers) {
   }
   return rate;
 }
+function parseNextLink(header) {
+  if (typeof header !== "string" || !header) return void 0;
+  for (const match3 of header.matchAll(/<([^>]+)>\s*;([^,]*)/g)) {
+    const [, href, params] = match3;
+    const relMatch = /(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))/i.exec(params);
+    const rel = relMatch?.[1] ?? relMatch?.[2] ?? "";
+    if (rel.split(/\s+/).includes("next")) return href;
+  }
+  return void 0;
+}
+function validateArtifactNextUrl(rawUrl, { env, name, minPage = 2 }) {
+  if (typeof rawUrl !== "string" || !rawUrl || !env?.GITHUB_REPOSITORY) return void 0;
+  const origin = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
+  let baseUrl2;
+  let originPathPrefix;
+  try {
+    baseUrl2 = new URL(`${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts`);
+    originPathPrefix = new URL(origin).pathname.replace(/\/+$/, "");
+  } catch {
+    return void 0;
+  }
+  const repoId = typeof env.GITHUB_REPOSITORY_ID === "string" && /^\d+$/.test(env.GITHUB_REPOSITORY_ID) ? env.GITHUB_REPOSITORY_ID : "";
+  const repoIdPath = repoId ? `${originPathPrefix}/repositories/${repoId}/actions/artifacts` : "";
+  let parsed;
+  try {
+    parsed = new URL(rawUrl, baseUrl2.origin);
+  } catch {
+    return void 0;
+  }
+  if (parsed.origin !== baseUrl2.origin || parsed.username || parsed.password) return void 0;
+  if (parsed.pathname !== baseUrl2.pathname && (!repoIdPath || parsed.pathname !== repoIdPath)) return void 0;
+  if (parsed.searchParams.get("name") !== name) return void 0;
+  if (parsed.searchParams.has("per_page")) {
+    const perPage = Number(parsed.searchParams.get("per_page"));
+    if (!Number.isSafeInteger(perPage) || perPage < 1 || perPage > 100) return void 0;
+  }
+  let pageNumber;
+  if (parsed.searchParams.has("page")) {
+    pageNumber = Number(parsed.searchParams.get("page"));
+    if (!Number.isSafeInteger(pageNumber) || pageNumber < minPage) return void 0;
+  }
+  return { url: parsed.href, page: pageNumber };
+}
 function shareBackend() {
   return {
     /** One page, up to 100, of this repository's artifacts with exactly this name. */
-    async list({ env, token, name, timeoutMs }) {
+    async list({ env, token, name, page = 1, nextUrl, timeoutMs, signal }) {
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new RangeError("artifact list page must be a positive integer");
+      }
       const origin = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
-      const url2 = `${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`;
+      const baseUrl2 = new URL(`${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts`);
+      let url2;
+      let effectivePage = page;
+      if (nextUrl !== void 0) {
+        const checked = validateArtifactNextUrl(nextUrl, { env, name, minPage: 2 });
+        if (!checked) throw new Error("refused unsafe artifact pagination URL");
+        url2 = checked.url;
+        if (checked.page !== void 0) effectivePage = checked.page;
+      } else {
+        const target = new URL(baseUrl2.href);
+        target.searchParams.set("name", name);
+        target.searchParams.set("per_page", "100");
+        if (page > 1) target.searchParams.set("page", String(page));
+        url2 = target.href;
+      }
+      const timeout = AbortSignal.timeout(Math.max(1, Number(timeoutMs) || 1));
+      const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
       const response = await fetch(url2, {
         headers: {
           accept: "application/vnd.github+json",
           authorization: `Bearer ${token}`,
           "x-github-api-version": "2022-11-28"
         },
-        signal: AbortSignal.timeout(timeoutMs)
+        signal: requestSignal
       });
       const rate = rateOf(response.headers);
       if (!response.ok) {
@@ -114289,7 +114433,14 @@ function shareBackend() {
       }
       const body2 = await response.json();
       const artifacts = Array.isArray(body2?.artifacts) ? body2.artifacts : [];
+      const totalCount = Number.isSafeInteger(body2?.total_count) && body2.total_count >= 0 ? body2.total_count : void 0;
+      const rawNext = parseNextLink(response.headers.get("link"));
+      const checkedNext = rawNext ? validateArtifactNextUrl(rawNext, { env, name, minPage: effectivePage + 1 }) : void 0;
+      const safeNextUrl = checkedNext && checkedNext.url !== url2 && artifacts.length > 0 ? checkedNext.url : void 0;
       Object.defineProperty(artifacts, "rate", { value: rate });
+      Object.defineProperty(artifacts, "page", { value: effectivePage });
+      if (totalCount !== void 0) Object.defineProperty(artifacts, "totalCount", { value: totalCount });
+      if (safeNextUrl) Object.defineProperty(artifacts, "nextUrl", { value: safeNextUrl });
       return artifacts;
     },
     /** Downloads one listed artifact and unpacks it into `into`. */
@@ -114303,8 +114454,8 @@ function shareBackend() {
       if (response.digestMismatch) throw new Error("the artifact does not match its digest");
     },
     /** Uploads `files` under `root` as one artifact of this run. */
-    async upload({ name, files, root, retentionDays }) {
-      return new DefaultArtifactClient().uploadArtifact(name, files, root, { retentionDays, compressionLevel: 6 });
+    async upload({ name, files, root, retentionDays: retentionDays2 }) {
+      return new DefaultArtifactClient().uploadArtifact(name, files, root, { retentionDays: retentionDays2, compressionLevel: 6 });
     }
   };
 }
@@ -114320,7 +114471,13 @@ var import_promises8 = require("node:fs/promises");
 var import_node_net = __toESM(require("node:net"), 1);
 var import_node_path4 = __toESM(require("node:path"), 1);
 var MAX_SOCKET_BYTES = 100;
-var SECRET_NAMES = ["ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_URL", "INPUT_GITHUB-TOKEN"];
+var SECRET_NAMES = [
+  "ACTIONS_RUNTIME_TOKEN",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  "ACTIONS_ID_TOKEN_REQUEST_URL",
+  "INPUT_GITHUB-TOKEN",
+  "GITHUB_TOKEN"
+];
 function probe(socket) {
   return new Promise((resolve4) => {
     const connection = import_node_net.default.connect(socket);
@@ -114333,7 +114490,18 @@ function probe(socket) {
 }
 var sleep2 = (ms) => new Promise((resolve4) => setTimeout(resolve4, ms));
 async function startRelay(options) {
-  const { env, base, script, workspace, nodePath = process.execPath, timeoutMs = 5e3, spawnProcess = import_node_child_process2.spawn } = options;
+  const {
+    env,
+    base,
+    script,
+    workspace,
+    nodePath = process.execPath,
+    timeoutMs = 5e3,
+    spawnProcess = import_node_child_process2.spawn,
+    token,
+    cacheEnabled = true,
+    peer
+  } = options;
   const dir = import_node_path4.default.join(base, "relay");
   const socket = import_node_path4.default.join(dir, "relay.sock");
   if (Buffer.byteLength(socket) > MAX_SOCKET_BYTES) return { reason: "the socket path is too long" };
@@ -114360,7 +114528,14 @@ async function startRelay(options) {
     child2.unref();
     child2.stdin.on("error", () => {
     });
-    child2.stdin.end(JSON.stringify({ runtimeToken: env.ACTIONS_RUNTIME_TOKEN ?? "" }));
+    child2.stdin.end(JSON.stringify({
+      runtimeToken: env.ACTIONS_RUNTIME_TOKEN ?? "",
+      githubToken: token ?? env.GITHUB_TOKEN ?? "",
+      oidcRequestToken: env.ACTIONS_ID_TOKEN_REQUEST_TOKEN ?? "",
+      oidcRequestUrl: env.ACTIONS_ID_TOKEN_REQUEST_URL ?? "",
+      cacheEnabled,
+      peer: peer ?? { enabled: false }
+    }));
     const until = Date.now() + timeoutMs;
     while (reason === void 0) {
       if (await probe(socket)) return { pid: child2.pid, socket, dir };
@@ -114824,15 +114999,31 @@ async function restoreStore({ cacheApi, coreApi, env, keys, store, base, role, f
     }
   }
 }
-async function outputsRelay({ options, env, coreApi, cacheApi, actionDir, base }) {
+async function supportsPeerPack(file, env) {
+  try {
+    const { stdout } = await runBinary(file, ["--help"], {
+      env: childEnv(env),
+      timeout: COMMAND_TIMEOUT_MS2,
+      windowsHide: true
+    });
+    return typeof stdout === "string" && stdout.includes("store pack --key KEY --proof DIGEST");
+  } catch {
+    return false;
+  }
+}
+async function outputsRelay({ options, env, cacheApi, actionDir, base, peer, token }) {
   if (!options.outputsRelay || env.RUNNER_OS === "Windows" || !canReadCache(env.ACTIONS_CACHE_MODE)) return void 0;
-  if (cacheApi.available && !cacheApi.available()) return void 0;
+  const cacheReady = !cacheApi.available || cacheApi.available();
+  if (!cacheReady && !peer?.enabled) return void 0;
   const script = options.relayScript ?? import_node_path6.default.join(actionDir, "dist", "relay.cjs");
   const started = await (options.startRelay ?? startRelay)({
     env,
     base,
     script,
-    workspace: env.GITHUB_WORKSPACE ?? process.cwd()
+    workspace: env.GITHUB_WORKSPACE ?? process.cwd(),
+    token,
+    cacheEnabled: cacheReady,
+    peer
   });
   if ("reason" in started) {
     console.log(`stoop: no outputs relay (${safe(started.reason)}); outputs come only from the outputs store`);
@@ -114856,9 +115047,7 @@ async function eventPayload(env) {
     return void 0;
   }
 }
-async function shareProofs({ options, env, installed, keys, store, base, role }) {
-  const payload = options.payload ?? await eventPayload(env);
-  const share = resolveShare({ input: options.inputRelay, env, payload });
+async function shareProofs({ options, env, installed, keys, store, base, role, payload, share, legacyMinSeconds }) {
   if (!share.on || env.RUNNER_OS === "Windows") return { on: false };
   const name = relayName(installed.version ?? "unreleased", env, keys.scope);
   const api = options.shareApi ?? shareBackend();
@@ -114893,13 +115082,15 @@ async function shareProofs({ options, env, installed, keys, store, base, role })
   try {
     const into = import_node_path6.default.join(base, "relay-baseline");
     await (0, import_promises10.rm)(into, { recursive: true, force: true });
-    await stoop(["store", "pack", "--store", store, "--into", into, "--min-seconds", String(minSeconds(env))]);
+    const packArgs = ["store", "pack", "--store", store, "--into", into];
+    if (legacyMinSeconds) packArgs.push("--min-seconds", "0");
+    await stoop(packArgs);
     baseline = await proofsDigest(into);
     await (0, import_promises10.rm)(into, { recursive: true, force: true });
   } catch {
     baseline = void 0;
   }
-  return { on: true, merged: fetched.merged, name, baseline, publish: mayPublish(env, payload) };
+  return { on: true, merged: fetched.merged, name, baseline, publish: mayPublish(env, payload), legacy: legacyMinSeconds };
 }
 function exportEnvironment(coreApi, env, state3) {
   const set = (name, value) => {
@@ -114917,6 +115108,7 @@ function exportEnvironment(coreApi, env, state3) {
   if (state3.role === "record" && state3.mode !== "off" && !state3.shim) set("STOOP_DROP_ON_FAILURE", "1");
   if (state3.outputs) set("STOOP_OUTPUTS_STORE", state3.outputs.store);
   if (state3.relay) set("STOOP_OUTPUTS_RELAY", state3.relay.socket);
+  if (state3.peerRelay) set("STOOP_PEER_RELAY", "1");
   set("STOOP_STORE_STATE", state3.storeState);
 }
 async function setup(options) {
@@ -114986,12 +115178,48 @@ async function setup(options) {
     let cacheFingerprint;
     if (!installed.shim && resolved.mode !== "off" && validScope(keys.scope)) {
       cacheFingerprint = await fingerprint(store);
-      const used = state3.storeState === "restored" || state3.storeState === "verified";
-      const shared = await shareProofs({ options: { ...options, restoredKey: used ? state3.restoredKey : void 0 }, env, installed, keys, store, base, role: role.role });
-      state3.share = shared;
-      if (!shared.merged) cacheFingerprint = void 0;
-      state3.relay = await outputsRelay({ options, env, coreApi, cacheApi, actionDir, base });
+      const cacheDisabled = !canReadCache(env.ACTIONS_CACHE_MODE) && !canWriteCache(env.ACTIONS_CACHE_MODE);
+      const payload = cacheDisabled ? void 0 : options.payload ?? await eventPayload(env);
+      const share = cacheDisabled ? { on: false, source: "none" } : resolveShare({ input: options.inputRelay, env, payload });
       state3.outputs = await outputsStore({ options, env, cacheApi, base });
+      const token = options.inputToken || env.GITHUB_TOKEN || "";
+      const peerCapable = share.on && env.RUNNER_OS !== "Windows" && !cacheDisabled ? installed.custom ? await supportsPeerPack(installed.file, env) : true : !installed.custom;
+      const canPublishPeer = mayPublishPass(env, payload, role.role);
+      const cacheReady = !cacheApi.available || cacheApi.available();
+      const peerEnabled = Boolean(options.outputsRelay && share.on && peerCapable && env.RUNNER_OS !== "Windows" && canReadCache(env.ACTIONS_CACHE_MODE) && (cacheReady || Boolean(token) || canPublishPeer));
+      const peer = peerEnabled ? {
+        enabled: true,
+        bin: installed.file,
+        store,
+        outputsStore: state3.outputs?.store ?? (env.STOOP_OUTPUTS_STORE || ""),
+        version: installed.version ?? "unreleased",
+        role: role.role,
+        retentionDays: retentionDays(options.inputRetention, env.STOOP_RELAY_RETENTION_DAYS),
+        canPublish: canPublishPeer,
+        canAttest: Boolean(env.ACTIONS_ID_TOKEN_REQUEST_URL)
+      } : { enabled: false };
+      state3.relay = await outputsRelay({ options, env, cacheApi, actionDir, base, peer, token });
+      state3.peerRelay = Boolean(peerEnabled && state3.relay);
+      if (state3.peerRelay) {
+        state3.share = { on: true, peer: true, publish: canPublishPeer };
+        cacheFingerprint = void 0;
+      } else {
+        const used = state3.storeState === "restored" || state3.storeState === "verified";
+        const shared = await shareProofs({
+          options: { ...options, restoredKey: used ? state3.restoredKey : void 0 },
+          env,
+          installed,
+          keys,
+          store,
+          base,
+          role: role.role,
+          payload,
+          share,
+          legacyMinSeconds: Boolean(installed.custom && !peerCapable)
+        });
+        state3.share = shared;
+        if (!shared.merged) cacheFingerprint = void 0;
+      }
     }
     state3.fingerprint = cacheFingerprint ?? await fingerprint(store);
   } catch (error2) {
@@ -115034,7 +115262,8 @@ if (typeof require !== "undefined" && require.main === module) {
     inputDtrace: getInput("dtrace"),
     binary: getInput("binary"),
     inputRelay: getInput("relay"),
-    inputToken: getInput("github-token")
+    inputToken: getInput("github-token"),
+    inputRetention: getInput("relay-retention-days")
   });
 }
 // Annotate the CommonJS export names for ESM import in node:

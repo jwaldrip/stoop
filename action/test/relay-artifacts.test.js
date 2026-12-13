@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {access, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  buildPayload, checkPayload, fetchShared, mayPublish, pickCandidates, proofsDigest, relayName,
-  rateLine, resolveShare, restoredRun, retentionDays, seedDirectory, unavailableMessage,
+  buildPayload, checkPayload, commandScope, fetchShared, keyHash, mayPublish, mayPublishPass,
+  passArtifactName, pickCandidates, pickPassCandidates, proofsDigest, relayName, rateLine, RELAY_LIMITS,
+  resolveShare, restoredRun, retentionDays, seedBundles, seedDirectory, unavailableMessage,
+  validCliKey, validProofDigest,
 } from '../src/lib/relay-artifacts.js';
 import {fetchBundle} from '../src/lib/outputs-relay.js';
 import {shareBackend} from '../src/lib/relay-client.js';
@@ -30,6 +32,37 @@ const pick = (listed, extra = {}) => pickCandidates(listed, {name: 'n', reposito
 
 test('the artifact name carries version, system, architecture and scope', () => {
   assert.equal(relayName('0.12.0', env, 'ci-test'), 'stoop-relay-v1-0.12.0-Linux-X64-ci-test');
+});
+
+test('per-command artifact names and scopes depend on command key hash, version, OS and arch only', () => {
+  const key = 'cargo test --workspace';
+  const expectedHash = keyHash(key);
+  assert.match(expectedHash, /^[0-9a-f]{64}$/);
+  assert.equal(commandScope(key), `pass-${expectedHash}`);
+  const nameA = passArtifactName('0.14.0', {...env, GITHUB_JOB: 'job-a', GITHUB_REF: 'refs/heads/a', GITHUB_RUN_ID: '100'}, key);
+  const nameB = passArtifactName('0.14.0', {...env, GITHUB_JOB: 'job-b', GITHUB_REF: 'refs/heads/main', GITHUB_RUN_ID: '999'}, key);
+  assert.equal(nameA, nameB);
+  assert.equal(nameA, `stoop-pass-v1-0.14.0-Linux-X64-${expectedHash}`);
+  assert.notEqual(nameA, passArtifactName('0.14.0', env, 'cargo test --lib'));
+  assert.notEqual(nameA, passArtifactName('0.14.0', {...env, RUNNER_OS: 'macOS'}, key));
+  assert.equal(passArtifactName('0.14.0', env, key, 0), nameA);
+  assert.equal(passArtifactName('0.14.0', env, key, 1), `${nameA}-1`);
+  assert.equal(passArtifactName('0.14.0', env, key, 7), `${nameA}-7`);
+  assert.throws(() => passArtifactName('0.14.0', env, key, -1), RangeError);
+  assert.throws(() => passArtifactName('0.14.0', env, key, 1.5), RangeError);
+});
+
+test('common CLI keys and Proof::digest values are validated cleanly', () => {
+  for (const ok of ['lint', 'sh-0123456789abcdef0123', 'cargo test --workspace', 'pkg/a:b_c-1', 'x'.repeat(200)]) {
+    assert.equal(validCliKey(ok), true, ok);
+  }
+  for (const bad of ['', '   ', '\n', 'bad\0key', 'bad\nkey', 'x'.repeat(4097), null, 123]) {
+    assert.equal(validCliKey(bad), false, String(bad));
+  }
+  assert.equal(validProofDigest(`p-${'a'.repeat(32)}`), true);
+  for (const bad of ['', `p-${'a'.repeat(31)}`, `p-${'a'.repeat(33)}`, `p-${'A'.repeat(32)}`, 'a'.repeat(64), `r-${'a'.repeat(32)}`, null]) {
+    assert.equal(validProofDigest(bad), false, String(bad));
+  }
 });
 
 test('a private repository shares by default, a public or unknown one does not, and the user has the last word', () => {
@@ -59,6 +92,26 @@ test('only runs whose proofs other refs can use publish', () => {
   assert.equal(run('issue_comment', 'refs/heads/main'), false);
   // Without a default branch to compare, a push is shared rather than lost.
   assert.equal(mayPublish({GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main'}, undefined), true);
+});
+
+test('peer pass publishing permits authorized record runs including main and schedules, and blocks read-only or forks', () => {
+  const payload = {repository: {id: 42, full_name: 'o/r', default_branch: 'main'}};
+  for (const [event, ref] of [
+    ['push', 'refs/heads/main'],
+    ['push', 'refs/heads/feature'],
+    ['schedule', 'refs/heads/main'],
+    ['workflow_dispatch', 'refs/heads/main'],
+    ['pull_request', 'refs/pull/7/merge'],
+    ['merge_group', 'refs/heads/gh-readonly-queue/main/pr-7'],
+  ]) {
+    assert.equal(mayPublishPass({GITHUB_EVENT_NAME: event, GITHUB_REF: ref}, payload, 'record'), true, `${event} ${ref}`);
+    assert.equal(mayPublishPass({GITHUB_EVENT_NAME: event, GITHUB_REF: ref}, payload, 'check'), false, `${event} check`);
+  }
+  for (const event of ['pull_request_target', 'issue_comment']) {
+    assert.equal(mayPublishPass({GITHUB_EVENT_NAME: event, GITHUB_REF: 'refs/heads/main'}, payload, 'record'), false, event);
+  }
+  const forkPayload = {...payload, pull_request: {head: {repo: {id: 99, full_name: 'fork/r'}}}};
+  assert.equal(mayPublishPass({GITHUB_EVENT_NAME: 'pull_request', GITHUB_REF: 'refs/pull/7/merge'}, forkPayload, 'record'), false);
 });
 
 test('retention is whole days from one to ninety, one by default', () => {
@@ -108,6 +161,74 @@ test('every candidate is checked, not only the first, and the newest come first 
   ];
   assert.deepEqual(pick(list).map((item) => item.id), [5, 3, 4]);
   assert.deepEqual(pick(list, {limit: 1}).map((item) => item.id), [5]);
+});
+
+test('peer candidate picking includes active current-run siblings and runs older than restored cache, while skipping own publishes and forks', () => {
+  const list = [
+    artifact({id: 10, created_at: '2026-12-12T08:00:00Z'}, {id: 100, head_branch: 'other'}),
+    artifact({id: 11, created_at: '2026-12-12T11:00:00Z'}, {id: 500, head_branch: 'sibling-in-same-run'}),
+    artifact({id: 12, created_at: '2026-12-12T11:30:00Z'}, {id: 500, head_branch: 'own-publish'}),
+    artifact({id: 13, created_at: '2026-12-12T11:45:00Z'}, {id: 600, head_repository_id: 99}),
+    artifact({id: 14, created_at: '2026-12-12T10:00:00Z'}, {id: 400}),
+    artifact({id: 15, created_at: '2026-12-12T09:00:00Z'}, {id: 300}),
+  ];
+  const picked = pickPassCandidates(list, {
+    name: 'n',
+    repositoryId: '42',
+    currentRun: '500',
+    skipIds: new Set([12]),
+    seenIds: new Set([14]),
+    now,
+    maxBytes: 12 * 1024 * 1024,
+  });
+  assert.deepEqual(picked.map((item) => item.id), [11, 15, 10]);
+  // Without own publish id in skipIds, skipNamesInCurrentRun only suppresses the same artifact name in currentRun.
+  const byName = pickPassCandidates([
+    artifact({id: 20, name: 'n'}, {id: 500}),
+    artifact({id: 21, name: 'n'}, {id: 499}),
+  ], {
+    name: 'n',
+    repositoryId: '42',
+    currentRun: '500',
+    skipNamesInCurrentRun: new Set(['n']),
+    now,
+    maxBytes: 12 * 1024 * 1024,
+  });
+  assert.deepEqual(byName.map((item) => item.id), [21]);
+});
+
+test('seedBundles returns newly seeded count, handles existing bundles cleanly, and stages atomically on failure', async () => {
+  const base = path.join(root, 'seed-count');
+  const payloadDir = await payloadDirectory('seed-src', {
+    'proofs/a.json': '{}',
+    [`bundles/${digest('e')}/objects/m`]: 'one',
+    [`bundles/${digest('f')}/objects/m`]: 'two',
+  });
+  assert.equal(await seedBundles(payloadDir, [digest('e'), digest('f')], base), 2);
+  assert.equal(await seedBundles(payloadDir, [digest('e'), digest('f')], base), 0);
+  assert.deepEqual((await readdir(seedDirectory(base))).filter((n) => n.startsWith('.stage-')), []);
+
+  // Failed second bundle leaves zero partial seeds and fetchBundle sees a miss.
+  const failBase = path.join(root, 'seed-fail');
+  const badPayload = await payloadDirectory('seed-bad', {
+    'proofs/a.json': '{}',
+    [`bundles/${digest('a')}/objects/m`]: 'first-ok',
+  });
+  await assert.rejects(seedBundles(badPayload, [digest('a'), digest('b')], failBase));
+  await assert.rejects(access(path.join(seedDirectory(failBase), digest('a'))));
+  assert.deepEqual(await readdir(seedDirectory(failBase)), []);
+  const incoming = path.join(root, 'seed-fail-incoming');
+  await mkdir(incoming, {recursive: true});
+  const fetchRes = await fetchBundle({
+    request: {op: 'fetch', content: digest('a'), into: path.join(incoming, 'fetch-1-0')},
+    cacheApi: {async resolve() { return null; }},
+    base: failBase,
+    work: path.join(root, 'seed-fail-work'),
+    incoming,
+    workspace: root,
+    seed: seedDirectory(failBase),
+  });
+  assert.deepEqual(fetchRes, {status: 'miss'});
 });
 
 async function payloadDirectory(name, files) {
@@ -304,6 +425,61 @@ test('the listing reads the rate limit headers and tells a rate limit from a mis
   }
 });
 
+test('the listing preserves total_count, validates next links safely, and supports numbered pages', async () => {
+  const original = globalThis.fetch;
+  const seenUrls = [];
+  const backend = shareBackend();
+  const listEnv = {GITHUB_REPOSITORY: 'o/r', GITHUB_REPOSITORY_ID: '42'};
+  try {
+    // Same-origin /repositories/<id>/actions/artifacts with matching name and advancing page is accepted.
+    globalThis.fetch = async (url) => {
+      seenUrls.push(String(url));
+      return new Response(JSON.stringify({total_count: 150, artifacts: [{id: 1}]}), {
+        status: 200,
+        headers: {
+          'x-ratelimit-remaining': '500',
+          link: '<https://api.github.com/repositories/42/actions/artifacts?name=n&per_page=100&page=2>; rel="next"',
+        },
+      });
+    };
+    const p1 = await backend.list({env: listEnv, token: 'tok', name: 'n', timeoutMs: 1000});
+    assert.equal(p1.totalCount, 150);
+    assert.equal(p1.page, 1);
+    assert.equal(p1.nextUrl, 'https://api.github.com/repositories/42/actions/artifacts?name=n&per_page=100&page=2');
+    assert.equal(seenUrls.at(-1), 'https://api.github.com/repos/o/r/actions/artifacts?name=n&per_page=100');
+
+    await backend.list({env: listEnv, token: 'tok', name: 'n', page: 2, nextUrl: p1.nextUrl, timeoutMs: 1000});
+    assert.equal(seenUrls.at(-1), p1.nextUrl);
+
+    await backend.list({env: listEnv, token: 'tok', name: 'n', page: 3, timeoutMs: 1000});
+    assert.equal(seenUrls.at(-1), 'https://api.github.com/repos/o/r/actions/artifacts?name=n&per_page=100&page=3');
+
+    // Unsafe Link headers are discarded: wrong origin, wrong endpoint, missing/different name, non-advancing page, oversized per_page.
+    for (const badLink of [
+      '<https://evil.example/repos/o/r/actions/artifacts?name=n&per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repos/other/r/actions/artifacts?name=n&per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repositories/99/actions/artifacts?name=n&per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repos/o/r/actions/artifacts?per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repos/o/r/actions/artifacts?name=other&per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repos/o/r/actions/artifacts?name=n&per_page=100&page=1>; rel="next"',
+      '<https://api.github.com/repos/o/r/actions/artifacts?name=n&per_page=500&page=2>; rel="next"',
+    ]) {
+      globalThis.fetch = async () => new Response(JSON.stringify({total_count: 1, artifacts: [{id: 1}]}), {
+        status: 200,
+        headers: {link: badLink},
+      });
+      const res = await backend.list({env: listEnv, token: 'tok', name: 'n', timeoutMs: 1000});
+      assert.equal(res.nextUrl, undefined, badLink);
+      await assert.rejects(
+        backend.list({env: listEnv, token: 'tok', name: 'n', nextUrl: badLink.slice(1, badLink.indexOf('>')), timeoutMs: 1000}),
+        /unsafe artifact pagination URL/,
+      );
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
 test('a cache entry newer than every artifact leaves nothing to fetch', async () => {
   const api = fakeApi({listed: [artifact({id: 10}, {id: 410})]});
   const {value, lines} = await capture(() => fetchShared(sharedOptions(api, {
@@ -363,7 +539,7 @@ function fakeRun(over = {}) {
 }
 
 const build = (run, over = {}) => buildPayload({run, store: 's', outputsStore: 'o', into: path.join(root, `out-${Math.random()}`),
-  minSeconds: 60, canAttest: false, scope: 's', ...over});
+  canAttest: false, scope: 's', ...over});
 
 test('a payload is the proofs, the bundles store pack wrote, and an attestation when the job can mint one', async () => {
   const bundles = [{content: digest('1'), bytes: 10}, {content: digest('3'), bytes: 900}];
@@ -390,11 +566,17 @@ test('a payload is the proofs, the bundles store pack wrote, and an attestation 
   assert.equal(quiet.calls.some((call) => call.args[1] === 'attest'), false);
 });
 
-test('no bundles are asked for when the job has no outputs store', async () => {
+test('no bundles are asked for when the job has no outputs store, and --min-seconds is omitted except for legacy binaries', async () => {
   const {run, calls} = fakeRun();
   await build(run, {outputsStore: undefined});
   assert.equal(calls[0].args.includes('--outputs-store'), false);
   assert.equal(calls[0].args.includes('--max-bytes'), false);
+  assert.equal(calls[0].args.includes('--min-seconds'), false);
+
+  const legacy = fakeRun();
+  await build(legacy.run, {legacyMinSeconds: true});
+  const legacyPack = legacy.calls[0].args;
+  assert.equal(legacyPack[legacyPack.indexOf('--min-seconds') + 1], '0');
 });
 
 test('a payload that is over the size limit once its bundles are in is not shared', async () => {

@@ -317,6 +317,147 @@ pub(crate) fn startup_descriptors() -> io::Result<&'static StartupDescriptors> {
     }
 }
 
+/// Checks whether caller-owned descriptors are safe to interrupt and replay under a peer stop.
+#[cfg(target_os = "linux")]
+pub(crate) fn peer_stop_inputs() -> Result<(), String> {
+    let snapshot = startup_descriptors()
+        .map_err(|error| format!("startup descriptors unavailable: {error}"))?;
+    check_peer_stop_descriptors(0, snapshot)
+}
+
+#[cfg(target_os = "linux")]
+fn check_peer_stop_descriptors(stdin_fd: i32, snapshot: &StartupDescriptors) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+
+    if snapshot.count != snapshot.entries.len() {
+        return Err(format!(
+            "{} inherited descriptors exceed the forwarding limit of {}",
+            snapshot.count,
+            snapshot.entries.len()
+        ));
+    }
+    classify_peer_stop_fd(stdin_fd, stdin_fd, true, false, |fd| {
+        std::fs::read_link(format!("/proc/self/fd/{fd}"))
+    })?;
+    for entry in &snapshot.entries {
+        classify_peer_stop_fd(entry.target, entry.source.as_raw_fd(), false, true, |fd| {
+            std::fs::read_link(format!("/proc/self/fd/{fd}"))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+fn classify_peer_stop_fd(
+    label_fd: i32,
+    inspect_fd: i32,
+    allow_cloexec: bool,
+    reject_writable: bool,
+    readlink: impl FnOnce(i32) -> io::Result<PathBuf>,
+) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let fd_flags = unsafe { libc::fcntl(inspect_fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EBADF) {
+            return Ok(());
+        }
+        return Err(format!("fd {label_fd}: fcntl F_GETFD failed: {err}"));
+    }
+    if allow_cloexec && fd_flags & libc::FD_CLOEXEC != 0 {
+        return Ok(());
+    }
+
+    let status_flags = unsafe { libc::fcntl(inspect_fd, libc::F_GETFL) };
+    if status_flags < 0 {
+        return Err(format!(
+            "fd {label_fd}: fcntl F_GETFL failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if status_flags & libc::O_PATH != 0 {
+        return Err(format!("fd {label_fd}: O_PATH descriptor"));
+    }
+    let accmode = status_flags & libc::O_ACCMODE;
+    if reject_writable && accmode != libc::O_RDONLY {
+        return Err(format!("fd {label_fd}: writable descriptor"));
+    }
+
+    let mut stat = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::fstat(inspect_fd, stat.as_mut_ptr()) } != 0 {
+        return Err(format!(
+            "fd {label_fd}: fstat failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let stat = unsafe { stat.assume_init() };
+    match stat.st_mode & libc::S_IFMT {
+        libc::S_IFCHR => {
+            let major = libc::major(stat.st_rdev) as u32;
+            let minor = libc::minor(stat.st_rdev) as u32;
+            if (major, minor) == (1, 3) || (major, minor) == (1, 5) {
+                Ok(())
+            } else {
+                Err(format!("fd {label_fd}: character device {major}:{minor}"))
+            }
+        }
+        libc::S_IFIFO => {
+            if accmode != libc::O_RDONLY {
+                return Err(format!("fd {label_fd}: writable pipe or FIFO"));
+            }
+            let target = readlink(inspect_fd)
+                .map_err(|err| format!("fd {label_fd}: cannot inspect pipe target: {err}"))?;
+            if !target.as_os_str().as_bytes().starts_with(b"pipe:") {
+                return Err(format!("fd {label_fd}: named FIFO"));
+            }
+            let mut poll = libc::pollfd {
+                fd: inspect_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                let rc = unsafe { libc::poll(&mut poll, 1, 0) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(format!("fd {label_fd}: poll failed: {err}"));
+                }
+                break;
+            }
+            if poll.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                return Err(format!("fd {label_fd}: pipe error state"));
+            }
+            if poll.revents & libc::POLLHUP == 0 {
+                return Err(format!("fd {label_fd}: pipe with a writer"));
+            }
+            if poll.revents & libc::POLLIN != 0 {
+                return Err(format!("fd {label_fd}: pipe has unread bytes"));
+            }
+            let mut unread: libc::c_int = 0;
+            if unsafe { libc::ioctl(inspect_fd, libc::FIONREAD, &mut unread) } < 0 {
+                return Err(format!(
+                    "fd {label_fd}: ioctl FIONREAD failed: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+            if unread != 0 {
+                return Err(format!("fd {label_fd}: pipe has unread bytes"));
+            }
+            Ok(())
+        }
+        libc::S_IFREG => Err(format!("fd {label_fd}: regular file")),
+        libc::S_IFSOCK => Err(format!("fd {label_fd}: socket")),
+        libc::S_IFDIR => Err(format!("fd {label_fd}: directory")),
+        libc::S_IFLNK => Err(format!("fd {label_fd}: symlink")),
+        libc::S_IFBLK => Err(format!("fd {label_fd}: block device")),
+        _ => Err(format!("fd {label_fd}: unsupported descriptor type")),
+    }
+}
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::inherited_descriptors;
@@ -644,5 +785,237 @@ mod tests {
         file.lock().expect(
             "a child that inherited the descriptor kept the lock after its owner dropped it",
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn peer_stop_inputs_classifies_descriptors_and_snapshot_limits() {
+        use super::{
+            check_peer_stop_descriptors, classify_peer_stop_fd, StartupDescriptor,
+            StartupDescriptors,
+        };
+        use std::ffi::CString;
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        // Other tests fork with every descriptor in this process. Such a
+        // child could keep a pipe writer alive after this test drops it.
+        const ISOLATED: &str = "STOOP_TEST_PEER_FDS";
+        if std::env::var_os(ISOLATED).is_none() {
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "overlay::launch::tests::peer_stop_inputs_classifies_descriptors_and_snapshot_limits"])
+                .env(ISOLATED, "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "{out:?}"
+            );
+            return;
+        }
+        let readlink = |fd: i32| std::fs::read_link(format!("/proc/self/fd/{fd}"));
+        // File::open sets CLOEXEC. A descriptor acting as stdin must survive
+        // exec for the classifier to inspect what the child would inherit.
+        let inherited = |file: &File| {
+            let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 3) };
+            assert!(fd >= 3);
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+
+        // Safe character devices: /dev/null and /dev/zero (including O_RDWR on stdin).
+        let dev_null_ro = std::fs::File::open("/dev/null").unwrap();
+        assert_eq!(
+            classify_peer_stop_fd(
+                0,
+                inherited(&dev_null_ro).as_raw_fd(),
+                true,
+                false,
+                readlink
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            classify_peer_stop_fd(5, dev_null_ro.as_raw_fd(), false, true, readlink),
+            Ok(())
+        );
+        let dev_null_rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        assert_eq!(
+            classify_peer_stop_fd(
+                0,
+                inherited(&dev_null_rw).as_raw_fd(),
+                true,
+                false,
+                readlink
+            ),
+            Ok(())
+        );
+        assert!(
+            classify_peer_stop_fd(5, dev_null_rw.as_raw_fd(), false, true, readlink)
+                .unwrap_err()
+                .contains("writable")
+        );
+
+        let dev_zero_ro = std::fs::File::open("/dev/zero").unwrap();
+        assert_eq!(
+            classify_peer_stop_fd(
+                0,
+                inherited(&dev_zero_ro).as_raw_fd(),
+                true,
+                false,
+                readlink
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            classify_peer_stop_fd(6, dev_zero_ro.as_raw_fd(), false, true, readlink),
+            Ok(())
+        );
+
+        let dev_urandom = std::fs::File::open("/dev/urandom").unwrap();
+        assert!(classify_peer_stop_fd(
+            0,
+            inherited(&dev_urandom).as_raw_fd(),
+            true,
+            false,
+            readlink
+        )
+        .unwrap_err()
+        .contains("character device"));
+
+        // Closed descriptor (-1 -> EBADF).
+        assert_eq!(classify_peer_stop_fd(0, -1, true, false, readlink), Ok(()));
+
+        // Regular file: refused unless close-on-exec on stdin.
+        let dir = std::env::temp_dir().join(format!("stoop-peer-inputs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let file_path = dir.join("input.txt");
+        std::fs::write(&file_path, b"hello").unwrap();
+        let file_cloexec = std::fs::File::open(&file_path).unwrap();
+        assert_eq!(
+            classify_peer_stop_fd(0, file_cloexec.as_raw_fd(), true, false, readlink),
+            Ok(())
+        );
+        assert!(
+            classify_peer_stop_fd(5, file_cloexec.as_raw_fd(), false, true, readlink)
+                .unwrap_err()
+                .contains("regular file")
+        );
+        let non_cloexec = inherited(&file_cloexec);
+        assert!(
+            classify_peer_stop_fd(0, non_cloexec.as_raw_fd(), true, false, readlink)
+                .unwrap_err()
+                .contains("regular file")
+        );
+
+        // Anonymous pipes: open writer -> refused; hung-up empty -> safe; hung-up with byte -> refused.
+        let (r_open, w_open) = close_on_exec_pipe();
+        let r_open = unsafe { OwnedFd::from_raw_fd(r_open) };
+        let w_open = unsafe { OwnedFd::from_raw_fd(w_open) };
+        assert!(
+            classify_peer_stop_fd(0, r_open.as_raw_fd(), false, false, readlink)
+                .unwrap_err()
+                .contains("pipe with a writer")
+        );
+        drop(w_open);
+        assert_eq!(
+            classify_peer_stop_fd(0, r_open.as_raw_fd(), false, false, readlink),
+            Ok(())
+        );
+        assert_eq!(
+            classify_peer_stop_fd(7, r_open.as_raw_fd(), false, true, readlink),
+            Ok(())
+        );
+
+        let (r_byte, w_byte) = close_on_exec_pipe();
+        let r_byte = unsafe { OwnedFd::from_raw_fd(r_byte) };
+        let mut w_file = unsafe { File::from_raw_fd(w_byte) };
+        w_file.write_all(b"x").unwrap();
+        drop(w_file);
+        assert!(
+            classify_peer_stop_fd(0, r_byte.as_raw_fd(), false, false, readlink)
+                .unwrap_err()
+                .contains("unread bytes")
+        );
+
+        // Socketpair: refused.
+        let (sock_a, _sock_b) = UnixStream::pair().unwrap();
+        assert!(
+            classify_peer_stop_fd(0, sock_a.as_raw_fd(), false, false, readlink)
+                .unwrap_err()
+                .contains("socket")
+        );
+
+        // Named FIFO: refused even when hung up and empty.
+        let fifo_path = dir.join("named.fifo");
+        let fifo_c = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let fifo_r_fd = unsafe {
+            libc::open(
+                fifo_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fifo_r_fd >= 0);
+        let fifo_r = unsafe { OwnedFd::from_raw_fd(fifo_r_fd) };
+        let fifo_w_fd = unsafe {
+            libc::open(
+                fifo_c.as_ptr(),
+                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(fifo_w_fd >= 0);
+        unsafe { libc::close(fifo_w_fd) };
+        assert!(
+            classify_peer_stop_fd(0, fifo_r.as_raw_fd(), false, false, readlink)
+                .unwrap_err()
+                .contains("named FIFO")
+        );
+
+        // Snapshot count exceeding entries is refused; safe snapshot passes.
+        let over_limit = StartupDescriptors {
+            count: 1025,
+            entries: Vec::new(),
+        };
+        assert!(
+            check_peer_stop_descriptors(dev_null_rw.as_raw_fd(), &over_limit)
+                .unwrap_err()
+                .contains("exceed")
+        );
+
+        let dup_null = unsafe { libc::fcntl(dev_null_ro.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(dup_null >= 3);
+        let safe_snapshot = StartupDescriptors {
+            count: 1,
+            entries: vec![StartupDescriptor {
+                target: 5,
+                source: unsafe { OwnedFd::from_raw_fd(dup_null) },
+            }],
+        };
+        assert_eq!(
+            check_peer_stop_descriptors(dev_null_rw.as_raw_fd(), &safe_snapshot),
+            Ok(())
+        );
+
+        let dup_file = unsafe { libc::fcntl(file_cloexec.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        assert!(dup_file >= 3);
+        let file_snapshot = StartupDescriptors {
+            count: 1,
+            entries: vec![StartupDescriptor {
+                target: 5,
+                source: unsafe { OwnedFd::from_raw_fd(dup_file) },
+            }],
+        };
+        assert!(
+            check_peer_stop_descriptors(dev_null_rw.as_raw_fd(), &file_snapshot)
+                .unwrap_err()
+                .contains("regular file")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

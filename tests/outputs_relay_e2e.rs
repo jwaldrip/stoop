@@ -5,6 +5,8 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
+#[path = "support/peer.rs"]
+mod peer;
 mod support;
 
 use serde_json::{json, Value};

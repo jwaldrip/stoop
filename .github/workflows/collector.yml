@@ -72,7 +72,7 @@ jobs:
       - name: Set up stoop
         id: stoop_setup
         if: steps.scope.outputs.run == 'true'
-        uses: jwaldrip/stoop@1023c0678de0aafe365984e1af968ec89c29a128 # v0.13.0
+        uses: jwaldrip/stoop@18675ba8d5c6f29be23dd136a32773e4dba2e777 # v0.13.1
         with:
           scope: collector-test
       - name: Download Go modules
@@ -186,7 +186,7 @@ jobs:
         with:
           terraform_version: 1.15.8
           terraform_wrapper: false
-      - uses: jwaldrip/stoop@1023c0678de0aafe365984e1af968ec89c29a128 # v0.13.0
+      - uses: jwaldrip/stoop@18675ba8d5c6f29be23dd136a32773e4dba2e777 # v0.13.1
         if: steps.scope.outputs.run == 'true'
       - name: Initialize provider plugins
         if: steps.scope.outputs.run == 'true'

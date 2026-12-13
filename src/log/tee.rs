@@ -100,7 +100,14 @@ fn forward(fd: RawFd, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn reader(read: OwnedFd, destination: OwnedFd, stream: Stream, state: Shared) {
+#[cfg(target_os = "linux")]
+type StopSlot = Option<Arc<crate::overlay::stop::StopGate>>;
+#[cfg(not(target_os = "linux"))]
+struct StopSlot;
+
+fn reader(read: OwnedFd, destination: OwnedFd, stream: Stream, state: Shared, stop: StopSlot) {
+    #[cfg(not(target_os = "linux"))]
+    let StopSlot = stop;
     let mut bytes = [0u8; 64 * 1024];
     let mut broken = false;
     loop {
@@ -112,14 +119,30 @@ fn reader(read: OwnedFd, destination: OwnedFd, stream: Stream, state: Shared) {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
+            #[cfg(target_os = "linux")]
+            if let Some(stop) = &stop {
+                stop.mark_output_broken();
+            }
             broken = true;
             break;
         }
         let chunk = &bytes[..n as usize];
+        #[cfg(target_os = "linux")]
+        let permit = match stop.as_ref().map(|gate| gate.output(stream, chunk.len())) {
+            Some(crate::overlay::stop::OutputDecision::Discard) => continue,
+            Some(crate::overlay::stop::OutputDecision::Forward(permit)) => Some(permit),
+            None => None,
+        };
         if forward(destination.as_raw_fd(), chunk).is_err() {
+            #[cfg(target_os = "linux")]
+            if let Some(mut permit) = permit {
+                permit.mark_broken();
+            }
             broken = true;
             break;
         }
+        #[cfg(target_os = "linux")]
+        drop(permit);
         let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(recorder) = &mut guard.recorder {
             recorder.push(stream, chunk);
@@ -138,6 +161,10 @@ fn reader(read: OwnedFd, destination: OwnedFd, stream: Stream, state: Shared) {
 impl Tee {
     /// Err means nothing was changed and the command runs uncaptured.
     pub(crate) fn start() -> Result<Tee, String> {
+        #[cfg(target_os = "linux")]
+        let stop = crate::overlay::stop::current();
+        #[cfg(not(target_os = "linux"))]
+        let stop = StopSlot;
         io::stdout()
             .flush()
             .map_err(|e| format!("could not flush stdout: {e}"))?;
@@ -150,14 +177,14 @@ impl Tee {
         {
             return Err("output capture is already active".into());
         }
-        let result = Self::start_inner();
+        let result = Self::start_inner(stop);
         if result.is_err() {
             release_streams();
         }
         result
     }
 
-    fn start_inner() -> Result<Tee, String> {
+    fn start_inner(stop: StopSlot) -> Result<Tee, String> {
         let merged = same_destination()?;
         let out = duplicate(1)?;
         let err = duplicate(2)?;
@@ -179,6 +206,10 @@ impl Tee {
         ));
         let mut readers = Vec::with_capacity(if merged { 1 } else { 2 });
         let shared = Arc::clone(&state);
+        #[cfg(target_os = "linux")]
+        let err_stop = stop.clone();
+        #[cfg(not(target_os = "linux"))]
+        let err_stop = StopSlot;
         readers.push(
             thread::Builder::new()
                 .name("stoop-stdout".into())
@@ -188,6 +219,7 @@ impl Tee {
                         out_destination,
                         if merged { Stream::Both } else { Stream::Out },
                         shared,
+                        stop,
                     );
                 })
                 .map_err(|e| format!("could not start output reader: {e}"))?,
@@ -198,7 +230,7 @@ impl Tee {
                 thread::Builder::new()
                     .name("stoop-stderr".into())
                     .spawn(move || {
-                        reader(err_read, destination, Stream::Err, shared);
+                        reader(err_read, destination, Stream::Err, shared, err_stop);
                     })
                     .map_err(|e| format!("could not start output reader: {e}"))?,
             );
@@ -615,5 +647,74 @@ mod tests {
             .stderr
             .windows(b"released-err\n".len())
             .any(|s| s == b"released-err\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn committed_stop_discards_held_output_and_natural_exit_forwards_once() {
+        use crate::overlay::stop::StopGate;
+        use std::os::unix::net::UnixStream;
+
+        for natural in [false, true] {
+            let (out_read, out_write) = pipe().unwrap();
+            let (dest_read, dest_write) = pipe().unwrap();
+            let gate = StopGate::new();
+            let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+            gate.begin_attempt(None);
+            gate.mark_started(parent_end);
+            assert!(gate.try_stop());
+
+            let state: Shared = Arc::new((
+                Mutex::new(State {
+                    recorder: Some(Recorder::new(HEAD, TAIL)),
+                    remaining: 1,
+                    broken: [false; 2],
+                }),
+                Condvar::new(),
+            ));
+            let reader_state = Arc::clone(&state);
+            let reader_gate = Some(Arc::clone(&gate));
+            let handle = thread::spawn(move || {
+                reader(out_read, dest_write, Stream::Out, reader_state, reader_gate);
+            });
+
+            write_fd(out_write.as_raw_fd(), b"held-bytes");
+            drop(out_write);
+            std::thread::sleep(Duration::from_millis(25));
+
+            if natural {
+                gate.mark_exited();
+                gate.mark_stopped();
+                assert!(!gate.finish_attempt(true, false, true));
+                assert!(!gate.stopped());
+            } else {
+                gate.mark_stopped();
+                gate.mark_kill_confirmed();
+                assert!(gate.finish_attempt(false, false, true));
+                assert!(gate.stopped());
+            }
+
+            handle.join().unwrap();
+            let mut dest_file = std::fs::File::from(dest_read);
+            let mut forwarded = Vec::new();
+            dest_file.read_to_end(&mut forwarded).unwrap();
+            let body = state
+                .0
+                .lock()
+                .unwrap()
+                .recorder
+                .take()
+                .unwrap()
+                .finish()
+                .body;
+            let recorded = records(&body, Stream::Out);
+            if natural {
+                assert_eq!(forwarded, b"held-bytes");
+                assert_eq!(recorded, b"held-bytes");
+            } else {
+                assert!(forwarded.is_empty());
+                assert!(recorded.is_empty());
+            }
+        }
     }
 }

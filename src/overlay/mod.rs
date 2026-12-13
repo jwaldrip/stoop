@@ -294,5 +294,7 @@ pub(crate) mod launch_windows;
 pub(crate) mod nfs;
 mod recorder;
 mod smb;
+#[cfg(target_os = "linux")]
+pub(crate) mod stop;
 #[cfg(unix)]
 pub(crate) mod trace_adapter;

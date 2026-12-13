@@ -2,6 +2,8 @@
 
 #[path = "hook/mod.rs"]
 pub(crate) mod hook;
+#[cfg(unix)]
+mod peer;
 
 /// Argv text made safe to print on one line of stoop's output. Control characters become
 /// `\u{..}` text; then the plan CLI's escape neutralises `::` and `##[` (GitHub workflow
@@ -948,6 +950,7 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -1016,6 +1019,7 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -1073,6 +1077,7 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: names.clone(),
             env_learned: vec![],
@@ -2006,6 +2011,7 @@ struct Runtime {
     pass_preflight: PassPreflight,
     #[cfg(unix)]
     pass_preflight_started: Option<Instant>,
+    peer_stopped: bool,
     compared: bool,
     command_duration_ms: Option<u64>,
 }
@@ -2402,6 +2408,7 @@ pub(crate) struct RunCx<'a> {
     max_age: u64,
     bypass: bool,
     explain: bool,
+    maintenance: Option<u32>,
     pub(crate) env_now: BTreeMap<String, String>,
     pub(crate) env_excluded: Vec<String>,
     pub(crate) env_learned: Vec<String>,
@@ -2477,8 +2484,16 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     let measure_allowed = !env_switch("STOOP_OFF", true) && o.pass_env.is_empty();
     let caller_skips = o.caller_skips;
     initialize_runtime(&o, record, shadow, full);
+    #[cfg(unix)]
+    let quiet = o.quiet;
     let mut outcome = run_core(o, explain, enable_hooks);
     let mut runtime = RUNTIME.with(|runtime| std::mem::take(&mut *runtime.borrow_mut()));
+    // All store locks, including those protecting newly captured logs and
+    // outputs, must be released before the relay packs a pass for another run.
+    #[cfg(unix)]
+    if may_record && outcome.status == 0 && !runtime.pass_unauthenticated {
+        peer::publish(&outcome, quiet);
+    }
     if may_record && runtime.launched && outcome.status != 0 && env_switch("GITHUB_ACTIONS", true) {
         eprintln!(
             "::error title=stoop::{}: command failed with exit status {}",
@@ -2614,6 +2629,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                 Some(Decision::Failed)
             } else {
                 match &outcome.how {
+                    How::Skipped { .. } if runtime.peer_stopped => Some(Decision::ExitedEarly),
                     How::Skipped { .. } => Some(Decision::Skipped),
                     How::Recorded { .. } => Some(Decision::Recorded),
                     How::Unrecorded(_) if !runtime.launched => None,
@@ -3423,6 +3439,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         max_age,
         bypass,
         explain,
+        maintenance,
         env_now,
         env_excluded,
         env_learned,
@@ -3922,7 +3939,7 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         return None;
     }
     let o = cx.o;
-    let maintenance = maintenance_count();
+    let maintenance = cx.maintenance;
     let generated = maintenance.map(maintenance_slot_names);
     let included = |name: &String| env_is_included(o, name);
     let candidates: Vec<String> = cx
@@ -3945,8 +3962,11 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
     let reasons = crate::env_relevance::current(
         cx.root,
         &proof.inputs,
+        crate::env_relevance::CandidateNames {
+            names: &candidates,
+            maintenance,
+        },
         relevance,
-        &candidates,
         &command_mentions(o),
         &o.env,
         &o.env_mention_ignore,
@@ -4092,8 +4112,17 @@ struct LookupControl {
     preflight: PassPreflight,
 }
 
+// The proof digest deliberately excludes the replay log. An unavailable
+// recording must not disqualify another run of the same inputs with a live log.
+fn replay_id(proof: &Proof) -> (String, Option<String>) {
+    (
+        proof.digest(),
+        proof.log.as_ref().and_then(|l| l.object.clone()),
+    )
+}
+
 struct LookupRejections<'a> {
-    restore: &'a HashMap<String, String>,
+    restore: &'a HashMap<(String, Option<String>), String>,
     vetoes: &'a HashMap<String, crate::pass::Origin>,
 }
 
@@ -4330,6 +4359,19 @@ fn legacy_lookup(cx: &RunCx<'_>, key: &str) -> Lookup {
 /// Runs only the deadline-bound part on a worker. Output restore plans stay on
 /// this thread, so an abandoned worker never holds the outputs-store lock.
 fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
+    lookup_inner(cx, key, seconds, true)
+}
+
+fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Option<Lookup> {
+    #[cfg(not(unix))]
+    let _ = fetch_peer;
+    #[cfg(unix)]
+    let mut courier = (fetch_peer && peer::enabled(cx))
+        .then(crate::outputs_relay::Client::peer)
+        .flatten()
+        .map(|client| (client, false));
+    #[cfg(unix)]
+    let peer_deadline = Instant::now() + Duration::from_secs(30);
     #[cfg(unix)]
     let (preflight, preflight_started) = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
@@ -4370,6 +4412,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
         let max_age = cx.max_age;
         let bypass = cx.bypass;
         let explain = cx.explain;
+        let maintenance = cx.maintenance;
         let env_now = cx.env_now.clone();
         let env_excluded = cx.env_excluded.clone();
         let env_learned = cx.env_learned.clone();
@@ -4395,6 +4438,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
                     max_age,
                     bypass,
                     explain,
+                    maintenance,
                     env_now,
                     env_excluded,
                     env_learned,
@@ -4429,6 +4473,34 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
             return None;
         };
         vetoed.extend(result.contested_signatures.clone());
+        // Ask only after a local miss. Never trust the courier's answer as a
+        // skip: reread the imported file and run the entire comparison again.
+        #[cfg(unix)]
+        if result.lookup.hit_idx.is_none()
+            && !result.unauthenticated
+            && result.lookup.store_error.is_none()
+            && result.lookup.ignore_error.is_none()
+            && vetoed.is_empty()
+            && !cx.store.is_refused(key).unwrap_or(true)
+        {
+            if let Some((client, continuation)) = courier.take() {
+                let end = deadline.map_or(peer_deadline, |d| d.min(peer_deadline));
+                match client.find_pass(key, continuation, end) {
+                    Ok(crate::outputs_relay::Batch::Imported { more }) => {
+                        if more && Instant::now() < end {
+                            courier = Some((client, true));
+                        }
+                        // A previously missing log or output bundle may now be available.
+                        rejected.clear();
+                        continue;
+                    }
+                    Err(e) if !cx.o.quiet => {
+                        eprintln!("stoop: peer lookup unavailable: {}", safe(&e))
+                    }
+                    _ => {}
+                }
+            }
+        }
         // The log is read before any restore plan is built, so no plan, and none of its locks, is
         // held while the relay is asked for it. A proof whose log cannot be read is not a hit.
         if let Some(proof) = result.pending_log.take() {
@@ -4445,7 +4517,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
                 }
                 Err(crate::outputs::LogError::Expired) => return None,
                 Err(reason) => {
-                    rejected.insert(proof.digest(), reason.to_string());
+                    rejected.insert(replay_id(&proof), reason.to_string());
                     continue;
                 }
             }
@@ -4553,7 +4625,7 @@ fn lookup_until(cx: &RunCx<'_>, key: &str, seconds: u64) -> Option<Lookup> {
                 }
                 Err(crate::outputs::RestoreError::Expired) => return None,
                 Err(reason) => {
-                    rejected.insert(proof.digest(), reason.to_string());
+                    rejected.insert(replay_id(&proof), reason.to_string());
                     continue;
                 }
             }
@@ -4910,7 +4982,14 @@ fn lookup_worker(
     control: &LookupControl,
     rejections: LookupRejections<'_>,
 ) -> LookupResult {
-    let rejected = rejections.restore;
+    let rejected = |p: &Proof| {
+        let failed = rejections.restore;
+        if failed.is_empty() {
+            None
+        } else {
+            failed.get(&replay_id(p))
+        }
+    };
     let prior_vetoes = rejections.vetoes;
     #[cfg(feature = "fault-injection")]
     if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("abandoned-lookup-claim") {
@@ -5039,6 +5118,8 @@ fn lookup_worker(
     #[allow(unused_mut)]
     let mut vetoes = prior_vetoes.clone();
     let current_view = std::cell::OnceCell::new();
+    #[cfg(unix)]
+    let check_invocation = crate::outputs_relay::Client::peer().is_some() && cx.hook.is_none();
     loop {
         why = if refused {
             "proof refused after failed command".into()
@@ -5049,7 +5130,15 @@ fn lookup_worker(
         hit_idx = None;
         pending_restore = None;
         pending_log = None;
+        let mut nearest = None;
         for (i, p) in proofs.iter().enumerate() {
+            #[cfg(unix)]
+            if check_invocation && !peer::invocation(o, key, p) {
+                if nearest.is_none() {
+                    why = "command changed".into();
+                }
+                continue;
+            }
             if !vetoes.is_empty() && vetoes.contains_key(&p.signature(key)) {
                 continue;
             }
@@ -5200,7 +5289,7 @@ fn lookup_worker(
                         .as_ref()
                         .is_some_and(|restore| restore_matches(o, restore))
                 {
-                    if let Some(reason) = rejected.get(&p.digest()) {
+                    if let Some(reason) = rejected(p) {
                         candidate_reason = "output";
                         d.push((reason.clone(), ""));
                     } else {
@@ -5313,7 +5402,7 @@ fn lookup_worker(
                         diffs.push(("log".to_string(), "not recorded"));
                     }
                     Some(log) if log.object.is_some() => {
-                        if let Some(reason) = rejected.get(&p.digest()) {
+                        if let Some(reason) = rejected(p) {
                             candidate_reason = "output";
                             diffs.push((reason.clone(), ""));
                         } else {
@@ -5477,7 +5566,18 @@ fn lookup_worker(
                 pending_log = needs_log.then(|| p.clone());
                 break;
             }
-            if i == 0 {
+            // The newest record can belong to a completely different branch.
+            // Explain the closest candidate we actually compared. Prefer the
+            // newest on ties and never change which proofs qualify for a hit.
+            let distance = (
+                diffs
+                    .iter()
+                    .filter(|(name, _)| name.starts_with("input "))
+                    .count(),
+                diffs.len(),
+            );
+            if nearest.is_none_or(|best| distance < best) {
+                nearest = Some(distance);
                 reason_code = candidate_reason;
                 why = describe_differences(&diffs);
             }
@@ -5968,7 +6068,9 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         }
     };
     let command_started = Instant::now();
-    let (launched, log) = launch_traced(cx, &o.argv, &ignore, &real_root);
+    let (launched, log, peer_signature) = launch_traced(cx, &key, &ignore, &real_root);
+    #[cfg(not(target_os = "linux"))]
+    let _ = peer_signature;
     let trace = match launched {
         Ok(t) => t,
         Err(e) => {
@@ -5989,6 +6091,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     };
     let duration_ms = u64::try_from(command_started.elapsed().as_millis()).unwrap_or(u64::MAX);
     RUNTIME.with(|runtime| runtime.borrow_mut().command_duration_ms = Some(duration_ms));
+    #[cfg(target_os = "linux")]
+    if let Some(signature) = peer_signature {
+        return peer::race::finish(cx, key, &signature, &trace, &ignore, &real_root);
+    }
     let status = trace.status;
     if status != 0 {
         return Outcome {
@@ -6000,24 +6106,15 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         };
     }
     #[cfg(unix)]
-    if let Some(identity) = &o.shell_identity {
-        let unchanged = o.argv.get(6).is_some_and(|script| {
-            let path = absolutize(cwd, Path::new(script));
-            crate::input::identify(&path, true, false)
-                .as_deref()
-                .and_then(file_hash)
-                == Some(identity.body_hash.as_str())
-        });
-        if !unchanged {
-            eprintln!("stoop: shell script changed during the run; not recorded or shared");
-            return Outcome {
-                status,
-                key,
-                measure: Default::default(),
-                report: Report::default(),
-                how: How::Unrecorded("shell script changed during the run".into()),
-            };
-        }
+    if !peer::shell_unchanged(cx) {
+        eprintln!("stoop: shell script changed during the run; not recorded or shared");
+        return Outcome {
+            status,
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Unrecorded("shell script changed during the run".into()),
+        };
     }
     // The external state the command saw must still be what it was when it finished.
     let probes = match probes_before {
@@ -6090,7 +6187,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             write_reasons,
             stats,
         }) => {
-            let maintenance = maintenance_count();
+            let maintenance = cx.maintenance;
             let generated = maintenance.map(maintenance_slot_names);
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
             env_candidates.extend(o.env.iter().cloned());
@@ -6994,6 +7091,7 @@ mod overlay_view_tests {
                 max_age: 0,
                 bypass: false,
                 explain: false,
+                maintenance: crate::run::maintenance_count(),
                 env_now: BTreeMap::new(),
                 env_excluded: Vec::new(),
                 env_learned: Vec::new(),
@@ -7082,6 +7180,7 @@ mod overlay_view_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
             env_learned: Vec::new(),
@@ -7246,6 +7345,7 @@ mod overlay_view_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
             env_learned: Vec::new(),
@@ -7793,23 +7893,38 @@ fn trace_scope<'a>(root: &'a Path, real_root: &Path, ignore: &'a Ignore) -> trac
 #[allow(clippy::type_complexity)]
 fn launch_traced(
     cx: &RunCx<'_>,
-    argv: &[OsString],
+    key: &str,
     ignore: &Ignore,
     real_root: &Path,
 ) -> (
     std::io::Result<Trace>,
     Option<Result<crate::log::Body, String>>,
+    Option<String>,
 ) {
     let previously_started = RUNTIME.with(|runtime| runtime.borrow().launched);
     let started = command_started();
+    #[cfg(target_os = "linux")]
+    let race = peer::race::Race::arm(cx);
+    #[cfg(target_os = "linux")]
+    let _installed = race.as_ref().map(|r| r.gate.install());
     // The helpers that start the command take stoop's descriptors 1 and 2 when they are spawned,
     // inside the launch, so the pipes are in place before it and out again right after it.
     #[cfg(unix)]
     let tee = (cx.o.capture_log && cx.hook.is_none()).then(crate::log::tee::Tee::start);
     let mut fallback = None;
-    let mut result = {
+    let (mut result, peer_signature) = {
         let _environment = LaunchEnvGuard::apply();
-        launch_observed(cx, argv, real_root, ignore, &mut fallback)
+        let mut launch = || launch_observed(cx, &cx.o.argv, real_root, ignore, &mut fallback);
+        #[cfg(target_os = "linux")]
+        match race.as_ref().filter(|_| matches!(tee, Some(Ok(_)))) {
+            Some(race) => race.observe(cx, key, launch),
+            None => (launch(), None),
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = key;
+            (launch(), None)
+        }
     };
     #[cfg(unix)]
     let log = tee.map(|tee| tee.and_then(crate::log::tee::Tee::finish));
@@ -7826,12 +7941,17 @@ fn launch_traced(
         Ok(trace) => {
             #[cfg(feature = "fault-injection")]
             drop_trace_for_test(trace);
-            set_exit_kind(trace.exit_kind);
-            command_finished(started, trace.status);
+            if peer_signature.is_some() {
+                RUNTIME
+                    .with(|runtime| runtime.borrow_mut().report.command_ms = milliseconds(started));
+            } else {
+                set_exit_kind(trace.exit_kind);
+                command_finished(started, trace.status);
+            }
         }
         Err(_) => command_not_started(started, previously_started),
     }
-    (result, log)
+    (result, log, peer_signature)
 }
 
 /// Checks a log before a proof names it: the secret guard first, then whether it can be encoded
@@ -8763,8 +8883,6 @@ mod tests {
         let args = vec![OsString::from("argument")];
         let identity = crate::stepkey::ShellIdentity::new(
             &blake3::hash(b"echo hello"),
-            "workflow".into(),
-            "job".into(),
             "src".into(),
             &args,
             Some(r#"{"os":"linux"}"#.into()),
@@ -8780,7 +8898,7 @@ mod tests {
         proof.argv[6] = "/tmp/step-b".into();
         let argv: Vec<OsString> = proof.argv.iter().map(OsString::from).collect();
         assert!(shared_key_matches(&key, &proof, &argv));
-        proof.shell_identity.as_mut().unwrap().job = "other".into();
+        proof.shell_identity.as_mut().unwrap().body_hash = blake3::hash(b"other").to_string();
         assert!(!shared_key_matches(&key, &proof, &argv));
     }
 
@@ -8851,8 +8969,6 @@ mod tests {
         let args = vec![OsString::from("argument")];
         let identity = crate::stepkey::ShellIdentity::new(
             &blake3::hash(b"echo hello"),
-            "workflow".into(),
-            "job".into(),
             "".into(),
             &args,
             None,
@@ -8874,7 +8990,7 @@ mod tests {
             ..Opts::default()
         };
         assert!(shared_invocation_matches(&opts, &key, &proof, &saved));
-        opts.shell_identity.as_mut().unwrap().job = "other".into();
+        opts.shell_identity.as_mut().unwrap().cwd = "other".into();
         assert!(!shared_invocation_matches(&opts, &key, &proof, &saved));
         opts.shell_identity = None;
         assert!(!shared_invocation_matches(&opts, &key, &proof, &saved));
@@ -9015,14 +9131,8 @@ mod tests {
         assert_eq!(accepted(plain, &plain_key, "plain-bad", false), (0, 0));
 
         let args = vec![OsString::from("argument")];
-        let identity = crate::stepkey::ShellIdentity::new(
-            &blake3::hash(b"echo ok"),
-            "workflow".into(),
-            "job".into(),
-            "".into(),
-            &args,
-            None,
-        );
+        let identity =
+            crate::stepkey::ShellIdentity::new(&blake3::hash(b"echo ok"), "".into(), &args, None);
         let shell_key = identity.key(None).unwrap();
         let mut shell: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": ["bash","--noprofile","--norc","-eo","pipefail","--","/tmp/step","argument"],
@@ -9033,7 +9143,7 @@ mod tests {
             accepted(shell.clone(), &shell_key, "shell-good", false),
             (1, 0)
         );
-        shell.shell_identity.as_mut().unwrap().job = "forged".into();
+        shell.shell_identity.as_mut().unwrap().body_hash = blake3::hash(b"forged").to_string();
         assert_eq!(accepted(shell, &shell_key, "shell-bad", false), (0, 0));
     }
 
@@ -9843,6 +9953,7 @@ mod lookup_seen_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: maintenance_count(),
             env_now: BTreeMap::from([("GITHUB_NOISE".into(), "value".into())]),
             env_excluded: vec![],
             env_learned: vec![],
@@ -10048,6 +10159,7 @@ mod lookup_seen_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: maintenance_count(),
             env_now,
             env_excluded,
             env_learned: Vec::new(),
@@ -10160,6 +10272,7 @@ mod restored_lookup_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -10395,6 +10508,7 @@ mod reason_override_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: maintenance_count(),
             env_now: env,
             env_excluded: vec![],
             env_learned: vec![],
@@ -10855,6 +10969,7 @@ mod maintenance_guard_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -10863,7 +10978,22 @@ mod maintenance_guard_tests {
         };
         let same = relevant_environment(&cx, &proof).unwrap();
         assert_eq!(same.saved, same.current);
+        {
+            let _guard = LaunchEnvGuard::apply();
+            let live = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| relevant_environment(&cx, &proof).unwrap())
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(
+                live.saved, live.current,
+                "the child guard must not shift the watcher's Git slots"
+            );
+        }
         std::env::set_var("GIT_CONFIG_COUNT", "1");
+        let mut cx = cx;
+        cx.maintenance = maintenance_count();
         let shifted = relevant_environment(&cx, &proof).unwrap();
         assert_ne!(shifted.saved, shifted.current);
         assert_eq!(
@@ -10872,6 +11002,7 @@ mod maintenance_guard_tests {
         );
 
         std::env::remove_var("GIT_CONFIG_COUNT");
+        cx.maintenance = maintenance_count();
         let mut old_opts = opts.clone();
         old_opts.ignore_env.push("GIT_CONFIG_KEY_1".into());
         let old_names: Vec<_> = maintenance_slot_names(0)
@@ -11079,6 +11210,7 @@ mod lookup_deadline_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -11178,6 +11310,7 @@ mod lookup_deadline_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -11437,6 +11570,7 @@ mod log_lookup_tests {
                 max_age: 0,
                 bypass: false,
                 explain: false,
+                maintenance: crate::run::maintenance_count(),
                 env_now: BTreeMap::new(),
                 env_excluded: vec![],
                 env_learned: vec![],

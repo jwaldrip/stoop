@@ -289,6 +289,10 @@ pub(crate) struct UnixHost {
     /// Set by a frontend that sends no opens: its by-name data paths may use the owner override.
     owner_override: AtomicBool,
     hidden: HashSet<PathBuf>,
+    #[cfg(target_os = "linux")]
+    root_0: Node,
+    #[cfg(target_os = "linux")]
+    stop: Option<Arc<super::stop::StopGate>>,
 }
 
 fn errno(code: i32) -> io::Error {
@@ -443,11 +447,19 @@ impl UnixHost {
             let node = table.intern(alias, stat, Some(handle), export as u32, original)?;
             table.roots.push(node);
         }
+        #[cfg(target_os = "linux")]
+        let root_0 = table.roots[0];
+        #[cfg(target_os = "linux")]
+        let stop = super::stop::current();
         Ok(Self {
             table: Mutex::new(table),
             recorder: Recorder::new(root),
             owner_override: AtomicBool::new(false),
             hidden,
+            #[cfg(target_os = "linux")]
+            root_0,
+            #[cfg(target_os = "linux")]
+            stop,
         })
     }
 
@@ -1145,7 +1157,9 @@ impl Host for UnixHost {
             Ok((stat, _)) => stat,
             Err(_) => stat_fd(entry.handle.as_ref().ok_or_else(|| errno(libc::ESTALE))?)?,
         };
-        self.record(entry, &stat, false);
+        if !self.is_probe_node(node) {
+            self.record(entry, &stat, false);
+        }
         attrs(&stat)
     }
 
@@ -1275,6 +1289,7 @@ impl Host for UnixHost {
     }
 
     fn write(&self, node: Node, offset: u64, data: &[u8]) -> io::Result<Attr> {
+        let permit = self.admit_node_mutation(node)?;
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;
         if entry.kind != Kind::File {
@@ -1288,13 +1303,17 @@ impl Host for UnixHost {
             (None, Ok((stat, _))) => *stat,
             (None, Err(_)) => return Err(errno(libc::ESTALE)),
         };
-        let mut changes = Some(
-            entry
-                .aliases
-                .iter()
-                .map(|item| self.before_change(item, Some(&stat), None, false))
-                .collect(),
-        );
+        let mut changes = if permit.is_probe() {
+            None
+        } else {
+            Some(
+                entry
+                    .aliases
+                    .iter()
+                    .map(|item| self.before_change(item, Some(&stat), None, false))
+                    .collect(),
+            )
+        };
         let file = match (&entry.handle, current) {
             (Some(handle), _) => Arc::clone(handle),
             (None, Ok((_, alias))) => {
@@ -1422,6 +1441,7 @@ impl Host for UnixHost {
     }
 
     fn setattr(&self, node: Node, set: &SetAttr) -> io::Result<Attr> {
+        let permit = self.admit_node_mutation(node)?;
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;
         // The pin is the file the command opened. Mode, size, owner, group and times go through it
@@ -1434,15 +1454,19 @@ impl Host for UnixHost {
         if pinned.is_none() && named.is_err() && owner_or_times {
             return Err(errno(libc::ESTALE));
         }
-        let mut changes = match &named {
-            Ok((stat, _)) => Some(
-                entry
-                    .aliases
-                    .iter()
-                    .map(|item| self.before_change(item, Some(stat), None, false))
-                    .collect(),
-            ),
-            Err(_) => None,
+        let mut changes = if permit.is_probe() {
+            None
+        } else {
+            match &named {
+                Ok((stat, _)) => Some(
+                    entry
+                        .aliases
+                        .iter()
+                        .map(|item| self.before_change(item, Some(stat), None, false))
+                        .collect(),
+                ),
+                Err(_) => None,
+            }
         };
         if let Some(mode) = set.mode {
             if entry.kind == Kind::Symlink {
@@ -1585,40 +1609,53 @@ impl Host for UnixHost {
     }
     #[allow(clippy::unnecessary_cast)]
     fn remove(&self, dir: Node, name: &OsStr, rmdir: bool) -> io::Result<()> {
-        let mut table = self.table.lock().unwrap();
-        let (parent, path) = table.directory(dir)?;
-        let alias = Self::alias(parent, path, name)?;
-        if self.is_hidden(&alias.path) {
-            return Err(errno(libc::EACCES));
-        }
-        let stat = stat_at(&alias.parent, &alias.name)?;
-        let change = self.before_change(&alias, Some(&stat), Some(table.get(dir)?.identity), false);
-        if let Err(error) = syscall_result(unsafe {
-            libc::unlinkat(
-                alias.parent.as_raw_fd(),
-                alias.name.as_ptr(),
-                if rmdir { libc::AT_REMOVEDIR } else { 0 },
-            )
-        }) {
-            if rmdir
-                && matches!(
-                    error.raw_os_error(),
-                    Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+        let permit = self.admit_remove(dir, rmdir, name)?;
+        {
+            let mut table = self.table.lock().unwrap();
+            let (parent, path) = table.directory(dir)?;
+            let alias = Self::alias(parent, path, name)?;
+            if self.is_hidden(&alias.path) {
+                return Err(errno(libc::EACCES));
+            }
+            let stat = stat_at(&alias.parent, &alias.name)?;
+            let is_probe = permit.is_probe()
+                && (stat.st_mode as u32) & (libc::S_IFMT as u32) == libc::S_IFREG as u32;
+            if permit.is_probe() && !is_probe {
+                permit.mark_dirty();
+            }
+            let parent_id = table.get(dir)?.identity;
+            let change = (!is_probe)
+                .then(|| self.before_change(&alias, Some(&stat), Some(parent_id), false));
+            if let Err(error) = syscall_result(unsafe {
+                libc::unlinkat(
+                    alias.parent.as_raw_fd(),
+                    alias.name.as_ptr(),
+                    if rmdir { libc::AT_REMOVEDIR } else { 0 },
                 )
-            {
-                self.recorder.nonempty_directory_removal(&alias.path);
+            }) {
+                if rmdir
+                    && matches!(
+                        error.raw_os_error(),
+                        Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+                    )
+                {
+                    self.recorder.nonempty_directory_removal(&alias.path);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-        self.commit_changes(vec![change]);
-        let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
-        if let Some(node) = table.by_inode.get(&identity).copied() {
-            let entry = table.entries.get_mut(&node).unwrap();
-            entry.detach(&alias.path);
-            if stat.st_nlink <= 1 || rmdir {
-                table.by_inode.remove(&identity);
+            if let Some(change) = change {
+                self.commit_changes(vec![change]);
+            }
+            let identity = (table.get(dir)?.export, stat.st_dev as u64, stat.st_ino);
+            if let Some(node) = table.by_inode.get(&identity).copied() {
+                let entry = table.entries.get_mut(&node).unwrap();
+                entry.detach(&alias.path);
+                if stat.st_nlink <= 1 || rmdir {
+                    table.by_inode.remove(&identity);
+                }
             }
         }
+        permit.note_probe_removed();
         Ok(())
     }
 
@@ -1635,12 +1672,16 @@ impl Host for UnixHost {
         to: &OsStr,
         flags: u32,
     ) -> io::Result<()> {
+        let permit = self.admit_rename(from_dir, to_dir, flags, from, to)?;
         // Linux RENAME_EXCHANGE cannot be combined with NOREPLACE or WHITEOUT.
         if flags & !7 != 0 || (flags & 2 != 0 && flags & 5 != 0) {
             return Err(errno(libc::EINVAL));
         }
         let mut table = self.table.lock().unwrap();
         if table.get(from_dir)?.export != table.get(to_dir)?.export {
+            if permit.is_probe() {
+                permit.mark_dirty();
+            }
             let aliases = table.directory(from_dir).and_then(|(parent, path)| {
                 let source = Self::alias(parent, path, from)?;
                 let (parent, path) = table.directory(to_dir)?;
@@ -1671,33 +1712,37 @@ impl Host for UnixHost {
             return Err(errno(libc::EACCES));
         }
         let source_stat = stat_at(&source.parent, &source.name)?;
-        if source_stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
-            self.recorder.directory_rename(&source.path, &target.path);
-        }
         let target_stat = match stat_at(&target.parent, &target.name) {
             Ok(stat) => Some(stat),
             Err(err) if err.raw_os_error() == Some(libc::ENOENT) => None,
             Err(err) => return Err(err),
         };
-        if flags & 2 != 0
+        let is_probe = permit.is_probe()
+            && flags == 0
+            && target_stat.is_none()
+            && (source_stat.st_mode as u32) & (libc::S_IFMT as u32) == libc::S_IFREG as u32;
+        if permit.is_probe() && !is_probe {
+            permit.mark_dirty();
+        }
+        if !is_probe && source_stat.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            self.recorder.directory_rename(&source.path, &target.path);
+        }
+        if !is_probe
+            && flags & 2 != 0
             && target_stat
                 .as_ref()
                 .is_some_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFDIR)
         {
             self.recorder.directory_rename(&target.path, &source.path);
         }
-        let source_change = self.before_change(
-            &source,
-            Some(&source_stat),
-            Some(table.get(from_dir)?.identity),
-            false,
-        );
-        let target_change = self.before_change(
-            &target,
-            target_stat.as_ref(),
-            Some(table.get(to_dir)?.identity),
-            false,
-        );
+        let from_dir_id = table.get(from_dir)?.identity;
+        let to_dir_id = table.get(to_dir)?.identity;
+        let changes = (!is_probe).then(|| {
+            vec![
+                self.before_change(&source, Some(&source_stat), Some(from_dir_id), false),
+                self.before_change(&target, target_stat.as_ref(), Some(to_dir_id), false),
+            ]
+        });
         let result = if flags == 0 {
             unsafe {
                 libc::renameat(
@@ -1752,7 +1797,9 @@ impl Host for UnixHost {
         }) {
             return Ok(());
         }
-        self.commit_changes(vec![source_change, target_change]);
+        if let Some(changes) = changes {
+            self.commit_changes(changes);
+        }
         let exchange = flags & 2 != 0;
         if !exchange {
             if let Some(replaced) = target_stat {
@@ -1792,6 +1839,7 @@ impl Host for UnixHost {
     }
 
     fn link(&self, node: Node, dir: Node, name: &OsStr) -> io::Result<Attr> {
+        let _permit = self.admit_mutation()?;
         let mut table = self.table.lock().unwrap();
         if table.get(node)?.export != table.get(dir)?.export {
             return Err(errno(libc::EXDEV));
@@ -1894,9 +1942,9 @@ mod host_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    struct Fixture(PathBuf);
+    pub(super) struct Fixture(pub(super) PathBuf);
     impl Fixture {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path = std::env::temp_dir().join(format!(
                 "stoop-overlay-host-{}-{}",
                 std::process::id(),
@@ -3147,6 +3195,194 @@ mod host_tests {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct HostPermit<'a>(Option<super::stop::MutationPermit<'a>>);
+
+#[cfg(target_os = "linux")]
+impl HostPermit<'_> {
+    fn is_probe(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(super::stop::MutationPermit::is_probe)
+    }
+
+    fn mark_dirty(&self) {
+        if let Some(permit) = &self.0 {
+            permit.mark_dirty();
+        }
+    }
+
+    fn note_probe_created(&self) {
+        if let Some(permit) = &self.0 {
+            permit.note_probe_created();
+        }
+    }
+
+    fn set_probe_node(&self, node: Node) {
+        if let Some(permit) = &self.0 {
+            permit.set_probe_node(node.0);
+        }
+    }
+
+    fn note_probe_removed(&self) {
+        if let Some(permit) = &self.0 {
+            permit.note_probe_removed();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct HostPermit;
+
+#[cfg(not(target_os = "linux"))]
+impl HostPermit {
+    #[inline(always)]
+    fn is_probe(&self) -> bool {
+        false
+    }
+    #[inline(always)]
+    fn mark_dirty(&self) {}
+    #[inline(always)]
+    fn note_probe_created(&self) {}
+    #[inline(always)]
+    fn set_probe_node(&self, _node: Node) {}
+    #[inline(always)]
+    fn note_probe_removed(&self) {}
+}
+
+#[cfg(target_os = "linux")]
+impl UnixHost {
+    fn admit_mutation(&self) -> io::Result<HostPermit<'_>> {
+        match &self.stop {
+            Some(stop) => stop.admit_mutation().map(|permit| HostPermit(Some(permit))),
+            None => Ok(HostPermit(None)),
+        }
+    }
+
+    fn admit_create(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: &NewKind,
+        exclusive: bool,
+    ) -> io::Result<HostPermit<'_>> {
+        match &self.stop {
+            Some(stop) => stop
+                .admit_create(
+                    dir == self.root_0,
+                    exclusive,
+                    matches!(kind, NewKind::File { .. }),
+                    name,
+                )
+                .map(|permit| HostPermit(Some(permit))),
+            None => Ok(HostPermit(None)),
+        }
+    }
+
+    fn admit_node_mutation(&self, node: Node) -> io::Result<HostPermit<'_>> {
+        match &self.stop {
+            Some(stop) => stop
+                .admit_node_mutation(node.0)
+                .map(|permit| HostPermit(Some(permit))),
+            None => Ok(HostPermit(None)),
+        }
+    }
+
+    fn admit_rename(
+        &self,
+        from_dir: Node,
+        to_dir: Node,
+        flags: u32,
+        from: &OsStr,
+        to: &OsStr,
+    ) -> io::Result<HostPermit<'_>> {
+        match &self.stop {
+            Some(stop) => stop
+                .admit_rename(
+                    from_dir == self.root_0,
+                    to_dir == self.root_0,
+                    flags,
+                    from,
+                    to,
+                )
+                .map(|permit| HostPermit(Some(permit))),
+            None => Ok(HostPermit(None)),
+        }
+    }
+
+    fn admit_remove(&self, dir: Node, rmdir: bool, name: &OsStr) -> io::Result<HostPermit<'_>> {
+        match &self.stop {
+            Some(stop) => stop
+                .admit_remove(dir == self.root_0, rmdir, name)
+                .map(|permit| HostPermit(Some(permit))),
+            None => Ok(HostPermit(None)),
+        }
+    }
+
+    fn is_probe_absent_lookup(&self, dir: Node, name: &OsStr) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.is_probe_absent_lookup(dir == self.root_0, name))
+    }
+
+    fn is_probe_node(&self, node: Node) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.is_probe_node(node.0))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl UnixHost {
+    #[inline(always)]
+    fn admit_mutation(&self) -> io::Result<HostPermit> {
+        Ok(HostPermit)
+    }
+
+    #[inline(always)]
+    fn admit_create(
+        &self,
+        _dir: Node,
+        _name: &OsStr,
+        _kind: &NewKind,
+        _exclusive: bool,
+    ) -> io::Result<HostPermit> {
+        Ok(HostPermit)
+    }
+
+    #[inline(always)]
+    fn admit_node_mutation(&self, _node: Node) -> io::Result<HostPermit> {
+        Ok(HostPermit)
+    }
+
+    #[inline(always)]
+    fn admit_rename(
+        &self,
+        _from_dir: Node,
+        _to_dir: Node,
+        _flags: u32,
+        _from: &OsStr,
+        _to: &OsStr,
+    ) -> io::Result<HostPermit> {
+        Ok(HostPermit)
+    }
+
+    #[inline(always)]
+    fn admit_remove(&self, _dir: Node, _rmdir: bool, _name: &OsStr) -> io::Result<HostPermit> {
+        Ok(HostPermit)
+    }
+
+    #[inline(always)]
+    fn is_probe_absent_lookup(&self, _dir: Node, _name: &OsStr) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    fn is_probe_node(&self, _node: Node) -> bool {
+        false
+    }
+}
+
 impl UnixHost {
     /// `keep` receives the descriptor that created a regular file, when the caller asked for it.
     fn create_inner(
@@ -3155,7 +3391,39 @@ impl UnixHost {
         name: &OsStr,
         kind: NewKind,
         exclusive: bool,
+        keep: Option<&mut Option<File>>,
+    ) -> io::Result<(Node, Attr)> {
+        let permit = self.admit_create(dir, name, &kind, exclusive)?;
+        let is_probe = permit.is_probe();
+        let mut created_probe = false;
+        let result = self.create_inner_unlocked(
+            dir,
+            name,
+            kind,
+            exclusive,
+            keep,
+            is_probe,
+            &mut created_probe,
+        );
+        if created_probe {
+            permit.note_probe_created();
+            if let Ok((node, _)) = &result {
+                permit.set_probe_node(*node);
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_inner_unlocked(
+        &self,
+        dir: Node,
+        name: &OsStr,
+        kind: NewKind,
+        exclusive: bool,
         mut keep: Option<&mut Option<File>>,
+        is_probe: bool,
+        created_probe: &mut bool,
     ) -> io::Result<(Node, Attr)> {
         let table = self.table.lock().unwrap();
         let (parent, path) = table.directory(dir)?;
@@ -3176,7 +3444,7 @@ impl UnixHost {
             return Err(errno(libc::EEXIST));
         }
         let parent_id = table.get(dir)?.identity;
-        let change = if old.is_some() && matches!(&kind, NewKind::File { .. }) {
+        let change = if is_probe || (old.is_some() && matches!(&kind, NewKind::File { .. })) {
             None
         } else {
             Some(self.before_change(
@@ -3208,6 +3476,9 @@ impl UnixHost {
                     *mode as libc::mode_t,
                 )) {
                     Ok(file) => {
+                        if old.is_none() {
+                            *created_probe = true;
+                        }
                         let result = match &old {
                             Some(old) => {
                                 let current = stat_fd(&file)?;
@@ -3280,14 +3551,17 @@ impl UnixHost {
             self.commit_changes(vec![change]);
         }
         drop(table);
-        let (node, attr) = self.lookup(dir, name)?;
+        let (node, attr) = self.lookup_entry(dir, name, !is_probe)?;
         if created {
             let mut table = self.table.lock().unwrap();
-            table
+            let entry = table
                 .entries
                 .get_mut(&node)
-                .ok_or_else(|| errno(libc::ESTALE))?
-                .created = true;
+                .ok_or_else(|| errno(libc::ESTALE))?;
+            entry.created = true;
+            if is_probe {
+                entry.original.clear();
+            }
         }
         Ok((node, attr))
     }
@@ -3301,7 +3575,9 @@ impl UnixHost {
         let stat = match stat_at(&alias.parent, &alias.name) {
             Ok(stat) => stat,
             Err(err) => {
-                if record && matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR))
+                if record
+                    && matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR))
+                    && !self.is_probe_absent_lookup(dir, name)
                 {
                     self.recorder.touch(&alias.path, Seen::Absent, false);
                 }
@@ -3325,7 +3601,7 @@ impl UnixHost {
         let export = table.get(dir)?.export;
         let original = self.first_sight_originals(&table, dir, &alias)?;
         let node = table.intern(alias, stat, handle, export, original)?;
-        if record {
+        if record && !self.is_probe_node(node) {
             self.record(table.get(node)?, &stat, false);
         }
         Ok((node, attrs(&stat)?))
@@ -3362,5 +3638,290 @@ impl UnixHost {
             .get(&node)
             .map(|entry| entry.original.clone())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod stop_tests {
+    use super::*;
+    use crate::overlay::stop::StopGate;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn host_mutations_mark_dirty_before_syscall_and_refuse_with_eio_after_stop() {
+        let f = host_tests::Fixture::new();
+        std::fs::write(f.0.join("existing"), b"hello").unwrap();
+
+        for (label, action) in [
+            (
+                "create",
+                Box::new(|host: &UnixHost, root: Node| {
+                    host.create(
+                        root,
+                        OsStr::new("made"),
+                        NewKind::File { mode: 0o644 },
+                        true,
+                    )
+                    .map(|_| ())
+                }) as Box<dyn Fn(&UnixHost, Node) -> io::Result<()>>,
+            ),
+            (
+                "write",
+                Box::new(|host: &UnixHost, root: Node| {
+                    let (node, _) = host.lookup(root, OsStr::new("existing"))?;
+                    host.write(node, 0, b"world").map(|_| ())
+                }),
+            ),
+            (
+                "setattr",
+                Box::new(|host: &UnixHost, root: Node| {
+                    let (node, _) = host.lookup(root, OsStr::new("existing"))?;
+                    host.setattr(
+                        node,
+                        &SetAttr {
+                            mode: Some(0o600),
+                            ..SetAttr::default()
+                        },
+                    )
+                    .map(|_| ())
+                }),
+            ),
+            (
+                "remove",
+                Box::new(|host: &UnixHost, root: Node| {
+                    host.remove(root, OsStr::new("existing"), false)
+                }),
+            ),
+            (
+                "rename_flags",
+                Box::new(|host: &UnixHost, root: Node| {
+                    host.rename_flags(root, OsStr::new("existing"), root, OsStr::new("moved"), 0)
+                }),
+            ),
+            (
+                "link",
+                Box::new(|host: &UnixHost, root: Node| {
+                    let (node, _) = host.lookup(root, OsStr::new("existing"))?;
+                    host.link(node, root, OsStr::new("linked")).map(|_| ())
+                }),
+            ),
+        ] {
+            let sub = f.0.join(label);
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("existing"), b"hello").unwrap();
+
+            // 1. Mutation sets dirty and blocks can_stop/try_stop.
+            let gate = StopGate::new();
+            let _guard = gate.install();
+            let host = UnixHost::new(std::slice::from_ref(&sub), []).unwrap();
+            let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+            gate.begin_attempt(None);
+            gate.mark_started(parent_end);
+            let root = host.root(0);
+            action(&host, root).unwrap_or_else(|e| panic!("{label} dirty run failed: {e}"));
+            assert!(!gate.can_stop(), "{label} should mark gate dirty");
+            assert!(!gate.try_stop(), "{label} should refuse stop after dirty");
+            let _ = host.finish();
+
+            // 2. Post-stop mutation returns EIO and writes nothing to disk or recorder.
+            let clean_dir = f.0.join(format!("{label}-stopped"));
+            std::fs::create_dir(&clean_dir).unwrap();
+            std::fs::write(clean_dir.join("existing"), b"hello").unwrap();
+            let gate = StopGate::new();
+            let _guard = gate.install();
+            let host = UnixHost::new(std::slice::from_ref(&clean_dir), []).unwrap();
+            let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+            gate.begin_attempt(None);
+            gate.mark_started(parent_end);
+            assert!(gate.try_stop());
+            gate.mark_stopped();
+            let root = host.root(0);
+            let err = action(&host, root).unwrap_err();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::EIO),
+                "{label} must fail with EIO"
+            );
+            let trace = host.finish();
+            assert!(trace.written.is_empty(), "{label} left recorder writes");
+            assert_eq!(std::fs::read(clean_dir.join("existing")).unwrap(), b"hello");
+            assert!(!clean_dir.join("made").exists());
+            assert!(!clean_dir.join("moved").exists());
+            assert!(!clean_dir.join("linked").exists());
+        }
+    }
+
+    #[test]
+    fn userns_probe_mutations_before_started_leave_gate_stoppable() {
+        let f = host_tests::Fixture::new();
+        let first = OsStr::new(".stoop-write-probe-deadbeef");
+        let second = OsStr::new(".stoop-write-probe-deadbeef-r");
+
+        // 1. Pre-start exact-nonce probe lifecycle leaves trace empty and gate clean.
+        {
+            let gate = StopGate::new();
+            let _guard = gate.install();
+            let host = UnixHost::new(std::slice::from_ref(&f.0), []).unwrap();
+            gate.begin_attempt(Some("deadbeef".into()));
+            let root = host.root(0);
+            assert!(host.lookup(root, first).is_err());
+            let (node, _) = host
+                .create_open(
+                    root,
+                    first,
+                    NewKind::File { mode: 0o600 },
+                    true,
+                    libc::O_RDWR as u32,
+                )
+                .unwrap();
+            host.getattr(node).unwrap();
+            host.write(node, 0, b"x").unwrap();
+            host.release(node);
+            let _ = host.lookup(root, second);
+            let _ = host.lookup(root, first);
+            host.rename(root, first, root, second).unwrap();
+            let _ = host.lookup(root, second);
+            host.remove(root, second, false).unwrap();
+            assert!(gate.can_stop());
+            let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+            gate.mark_started(parent_end);
+            assert!(gate.can_stop());
+            assert!(gate.try_stop());
+            let trace = host.finish();
+            assert!(trace.touched.is_empty(), "{:?}", trace.touched.keys());
+            assert!(trace.seen.as_ref().is_none_or(|seen| seen.is_empty()));
+            assert!(trace.written.is_empty(), "{:?}", trace.written);
+            assert!(
+                trace.file_command_writes.is_empty(),
+                "{:?}",
+                trace.file_command_writes
+            );
+            assert!(trace.created_dirs.is_empty(), "{:?}", trace.created_dirs);
+            assert!(trace.footprint.entries.is_empty());
+            assert!(trace.footprint.inodes.is_empty());
+            assert!(trace.footprint.parent_inodes.is_empty());
+            assert!(trace.keys.is_empty());
+            assert!(trace.priors.is_empty());
+            assert!(trace.unsound.is_empty(), "{:?}", trace.unsound);
+        }
+
+        // 2. Pre-start lookups of real files and probe ops on a wrong nonce are recorded and dirty.
+        {
+            let wrong_dir = f.0.join("wrong-nonce");
+            std::fs::create_dir(&wrong_dir).unwrap();
+            std::fs::write(wrong_dir.join("real-input"), b"real").unwrap();
+            let gate = StopGate::new();
+            let _guard = gate.install();
+            let host = UnixHost::new(std::slice::from_ref(&wrong_dir), []).unwrap();
+            gate.begin_attempt(Some("deadbeef".into()));
+            let root = host.root(0);
+            let (input_node, _) = host.lookup(root, OsStr::new("real-input")).unwrap();
+            let mut buf = [0u8; 4];
+            host.read(input_node, 0, &mut buf).unwrap();
+            assert!(gate.can_stop());
+
+            let wrong_first = OsStr::new(".stoop-write-probe-cafebabe");
+            let wrong_second = OsStr::new(".stoop-write-probe-cafebabe-r");
+            let (wrong_node, _) = host
+                .create_open(
+                    root,
+                    wrong_first,
+                    NewKind::File { mode: 0o600 },
+                    true,
+                    libc::O_RDWR as u32,
+                )
+                .unwrap();
+            host.write(wrong_node, 0, b"x").unwrap();
+            host.release(wrong_node);
+            host.rename(root, wrong_first, root, wrong_second).unwrap();
+            host.remove(root, wrong_second, false).unwrap();
+            assert!(!gate.can_stop());
+            let trace = host.finish();
+            assert!(trace.touched.contains_key(&wrong_dir.join("real-input")));
+            assert!(trace.written.contains(&wrong_dir.join(wrong_first)));
+            assert!(trace.written.contains(&wrong_dir.join(wrong_second)));
+            assert!(trace
+                .file_command_writes
+                .contains(&wrong_dir.join(wrong_first)));
+            assert!(!trace.footprint.entries.is_empty());
+        }
+
+        // 3. Same probe names AFTER mark_started are recorded and mark the gate dirty.
+        {
+            let after_dir = f.0.join("after-start");
+            std::fs::create_dir(&after_dir).unwrap();
+            let gate = StopGate::new();
+            let _guard = gate.install();
+            let host = UnixHost::new(std::slice::from_ref(&after_dir), []).unwrap();
+            let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+            gate.begin_attempt(Some("deadbeef".into()));
+            gate.mark_started(parent_end);
+            let root = host.root(0);
+            let (after_node, _) = host
+                .create_open(
+                    root,
+                    first,
+                    NewKind::File { mode: 0o600 },
+                    true,
+                    libc::O_RDWR as u32,
+                )
+                .unwrap();
+            host.write(after_node, 0, b"x").unwrap();
+            host.release(after_node);
+            host.rename(root, first, root, second).unwrap();
+            host.remove(root, second, false).unwrap();
+            assert!(!gate.can_stop());
+            let trace = host.finish();
+            assert!(trace.written.contains(&after_dir.join(first)));
+            assert!(trace.written.contains(&after_dir.join(second)));
+            assert!(trace.file_command_writes.contains(&after_dir.join(first)));
+            assert!(!trace.footprint.entries.is_empty());
+        }
+
+        // 4. Without a gate, probe-shaped names record normally and real input-changed vetoes hold.
+        {
+            assert!(crate::overlay::stop::current().is_none());
+            let nogate_dir = f.0.join("no-gate");
+            std::fs::create_dir(&nogate_dir).unwrap();
+            std::fs::write(nogate_dir.join("watched"), b"before").unwrap();
+            let host = UnixHost::new(std::slice::from_ref(&nogate_dir), []).unwrap();
+            let root = host.root(0);
+            let (node, _) = host
+                .create_open(
+                    root,
+                    first,
+                    NewKind::File { mode: 0o600 },
+                    true,
+                    libc::O_RDWR as u32,
+                )
+                .unwrap();
+            host.write(node, 0, b"x").unwrap();
+            host.release(node);
+            host.rename(root, first, root, second).unwrap();
+            host.remove(root, second, false).unwrap();
+
+            let (watched, _) = host.lookup(root, OsStr::new("watched")).unwrap();
+            std::fs::write(nogate_dir.join("watched"), b"modified-outside").unwrap();
+            host.write(watched, 0, b"after").unwrap();
+            let trace = host.finish();
+            assert!(trace.written.contains(&nogate_dir.join(first)));
+            assert!(trace.written.contains(&nogate_dir.join(second)));
+            assert!(!trace.unsound.is_empty());
+        }
+
+        // 5. Even a failing non-probe mutation marks dirty before the syscall runs.
+        {
+            let gate = StopGate::new();
+            let _guard = gate.install();
+            let host = UnixHost::new(std::slice::from_ref(&f.0), []).unwrap();
+            let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+            gate.begin_attempt(None);
+            gate.mark_started(parent_end);
+            assert!(host
+                .remove(host.root(0), OsStr::new("does-not-exist"), false)
+                .is_err());
+            assert!(!gate.can_stop());
+            assert!(!gate.try_stop());
+        }
     }
 }

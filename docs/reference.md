@@ -64,10 +64,14 @@ A proof names the observer that made it, and is read only by that observer: a tr
 
 ## Sharing proofs across refs
 
-The GitHub Action shares proofs between refs through workflow artifacts (see the [CI recipes](https://stoop.build/docs/ci.html#relay)). Two commands do the work and can be used by other integrations:
+The GitHub Action shares successful commands between runs of the same repository through workflow artifacts (see the [CI recipes](https://stoop.build/docs/ci.html#relay)). The publishing branch, workflow and job are not command inputs unless the command depends on their names. The receiver compares the actual invocation and proof, including the working directory, matrix, observed reads, environment, probes and required results. No minimum duration applies.
 
-- `stoop store pack --store DIR --into NEW_DIR [--min-seconds N] [--outputs-store DIR] [--max-bytes N]` copies into a new directory the proofs that ran at least N seconds (default 60), leaving out any proof whose text or paths the capture guard refuses. It also copies, from the outputs store the proofs were recorded with, the log and output bundles those proofs name, smallest first, while proofs and bundles together stay within N bytes. `proofs/` and `bundles/` are all it writes; it prints how many proofs and bundles it kept and how many it left out. A bundle that is missing or does not fit is left out and the proofs are still packed. Unix only.
-- `stoop store merge --store DIR --from PACKED_DIR` merges the proofs under `PACKED_DIR/proofs` into the store, newest first per key. It refuses a file that is not a proof for its own name and bounds the payload, so a hostile directory can add proofs and nothing else.
+On Linux a command in an overlay PID namespace can finish early if another run publishes a matching pass. The launcher only stops its own command, before any observed mutation or forwarded output. A command that could consume stdin or another inherited stream finishes normally, as do forced runs, shadow runs and unsupported launchers. The receiver checks the pass again after it confirms teardown, restores required outputs and replays the log. The ledger records `exited-early` separately from `skipped`. Keep commands with external side effects outside stoop.
+
+Other integrations can use the same commands:
+
+- `stoop store pack --store DIR --into NEW_DIR [--key KEY --proof DIGEST] [--outputs-store DIR] [--max-bytes N]` copies proofs and their log and output bundles into a new directory. With `--key` and `--proof` it selects only that command's result and requires every named bundle. The capture guard checks the proof text and paths. The bulk form also includes proofs whose bundles are unavailable, and reports how many it left out. An explicit `--min-seconds N` filters a manual export only. Unix only.
+- `stoop store merge --store DIR --from PACKED_DIR [--key KEY]` merges the proofs under `PACKED_DIR/proofs`, newest first per key. With `--key` it reads only that command's file and requires exactly one proof. That candidate gets a slot for validation even if the local history is full. An existing refusal still wins.
 
 Bundles are read through the proof store they were recorded with: the outputs store belongs to one proof store, and a packed copy is another. Every digest is verified when a bundle is written and again when the Action's outputs relay hands it to the CLI.
 

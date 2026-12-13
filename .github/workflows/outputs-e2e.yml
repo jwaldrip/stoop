@@ -45,6 +45,91 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Exercise the distributed Action and the real artifact provider with only the
+  # fixture's synthetic files, fixed environment and log. The scopes are disjoint
+  # so a ref cache cannot make the consumer pass.
+  peer_record:
+    name: Peer pass producer
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      PEER_SAMPLE: alpha
+    permissions: &peer_permissions
+      contents: read
+      actions: read
+    steps: &peer_steps
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-outputs-${{ github.run_attempt }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - uses: ./
+        with:
+          binary: target/release/stoop
+          scope: peer-${{ github.job }}-${{ env.PEER_SAMPLE }}-${{ github.run_id }}-${{ github.run_attempt }}
+          relay: 'on'
+      - name: Check the command, output and both log streams
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$STOOP_PEER_RELAY" = 1
+          test "$STOOP_STORE_STATE" = cold
+          test ! -e out
+          # One command, two observed input states in the same workflow run.
+          # The second publisher must not lose its pass to a name collision.
+          printf '%s\n' "$PEER_SAMPLE" > e2e-input
+          # In a Git checkout a new untracked path counts as absent. Stage the
+          # fixture in this disposable checkout so its actual bytes count.
+          git update-index --add -- e2e-input
+          log="$RUNNER_TEMP/peer.log"
+          trap 'cat "$log" >&2 || true' ERR
+          # The CLI under test must be the binary the Action just installed.
+          # The marker records execution, not an output users want restored.
+          env -i PATH=/usr/bin:/bin STOOP_STORE="$STOOP_STORE" \
+            STOOP_OUTPUTS_STORE="$STOOP_OUTPUTS_STORE" STOOP_OUTPUTS_RELAY="$STOOP_OUTPUTS_RELAY" \
+            STOOP_PEER_RELAY=1 GITHUB_JOB="$GITHUB_JOB" E2E_NONCE="peer-$E2E_NONCE" \
+            "$(command -v stoop)" sh --restore out --ignore .e2e-marker \
+            action/fixtures/outputs-e2e-command.sh > "$RUNNER_TEMP/peer.out" 2> "$log"
+          cat "$log"
+          test "$(cat out/a)" = "run peer-$E2E_NONCE"
+          test "$(cat "$RUNNER_TEMP/peer.out")" = "out peer-$E2E_NONCE"
+          test "$(grep -Fxc "err peer-$E2E_NONCE" "$log")" = 1
+          if [[ "$GITHUB_JOB" == peer_record* ]]; then
+            grep -Fq 'stoop: shared a pass for' "$log"
+            test -f .e2e-marker
+            jq -e '.proofs[0].inputs | any(.path == "e2e-input" and (.id | startswith("f:")))' \
+              "$STOOP_STORE"/proofs/sh-*.json
+          else
+            grep -Fq 'stoop: skip sh-' "$log"
+            grep -Fq 'stoop: replaying' "$log"
+            test ! -e .e2e-marker
+          fi
+
+  peer_record_other:
+    name: Peer pass producer with changed input
+    needs: peer_record
+    runs-on: ubuntu-latest
+    permissions: *peer_permissions
+    env:
+      PEER_SAMPLE: beta
+    steps: *peer_steps
+
+  peer_consume:
+    name: Peer pass consumer (${{ matrix.sample }})
+    needs: peer_record_other
+    runs-on: ubuntu-latest
+    permissions: *peer_permissions
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [alpha, beta]
+    env:
+      PEER_SAMPLE: ${{ matrix.sample }}
+    steps: *peer_steps
+
   record:
     name: Outputs record
     needs: build
@@ -134,6 +219,7 @@ jobs:
           # A proof of its own for the same outputs: another key, and an input the first one did not read.
           export E2E_KEY=outputs-e2e-again
           printf 'second recording\n' > e2e-input
+          git update-index --add -- e2e-input
           ./action/fixtures/outputs-e2e-run.sh 2> "$log"
           cat "$log"
           grep -Fq 'stoop: run outputs-e2e-again' "$log"
@@ -287,6 +373,7 @@ jobs:
           logkey="stoop-outputs-v2-$REPUBLISHED_LOG"
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$logkey&ref=$GITHUB_REF" --jq .total_count)" = 1
           printf 'second recording\n' > e2e-input
+          git update-index --add -- e2e-input
           stdout="$RUNNER_TEMP/e2e.out"
           ./action/fixtures/outputs-e2e-run.sh > "$stdout" 2> "$log"
           cat "$log"
@@ -333,7 +420,9 @@ jobs:
           test "$(count)" = 1
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF" > /dev/null
           test "$(count)" = 0
-          # A fresh runner has neither the outputs nor a local copy of the bundle.
+          # Both misses must check the original proof. Recording the first rerun
+          # can replace its log digest when stdout and stderr arrive in reverse order.
+          export STOOP_NO_RECORD=1
           test ! -e out
           test ! -e "$STOOP_OUTPUTS_STORE"
           ./action/fixtures/outputs-e2e-run.sh 2> "$log"
@@ -344,14 +433,17 @@ jobs:
           test -f .e2e-marker
           test "$(cat out/a)" = "run $E2E_NONCE"
           echo 'With the bundle evicted the proof did not skip: the command ran'
-          # The same for the log, which is an entry of its own: the log is asked for first, so with
-          # its entry gone the proof does not skip even though the command's outputs could be restored.
+          # Leave the exact outputs in place. Only the log should be missing.
           logkey="stoop-outputs-v2-$LOG_CONTENT"
           logcount() { gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$logkey&ref=$GITHUB_REF" --jq .total_count; }
           test "$(logcount)" = 1
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$logkey&ref=$GITHUB_REF" > /dev/null
           test "$(logcount)" = 0
-          rm -rf out .e2e-marker "$STOOP_OUTPUTS_STORE"
+          rm -rf .e2e-marker "$STOOP_OUTPUTS_STORE"
+          test "$(cat out/a)" = "run $E2E_NONCE"
+          test "$(cat out/sub/b)" = 'second file'
+          test -x out/sub/b
+          test "$(readlink out/link)" = a
           ./action/fixtures/outputs-e2e-run.sh 2> "$log"
           cat "$log"
           grep -Fq 'stoop: run outputs-e2e' "$log"
@@ -364,7 +456,7 @@ jobs:
   cleanup:
     name: Outputs cleanup
     needs: [record, republish, evict]
-    # The evict job's post step saves the bundle again, so it is removed once that job is over.
+    # Wait until the last consumer has checked both evictions.
     if: ${{ always() && needs.record.outputs.content != '' }}
     runs-on: ubuntu-latest
     permissions:

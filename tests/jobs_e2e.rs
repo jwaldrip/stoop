@@ -1,5 +1,9 @@
 #![cfg(target_os = "linux")]
+#[path = "common/proof_digest.rs"]
+mod digest_model;
 mod support;
+
+use digest_model::model_proof_digest;
 
 use serde_json::Value;
 use std::{
@@ -15,48 +19,6 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct RecordedProvenance {
-    os: String,
-    arch: String,
-    tracer: String,
-    version: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    contract: Option<u32>,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct RecordedEnvRelevance {
-    reasons: std::collections::BTreeMap<String, String>,
-    ignored: Vec<String>,
-    complete: bool,
-    mention_hash: String,
-    #[serde(default)]
-    full_environment: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    write_targets: Option<Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    hook_floor: Option<std::collections::BTreeSet<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    hook_enumeration_floor: Option<bool>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    hook_floor_legacy: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    active_runtime_hooks: Option<std::collections::BTreeSet<String>>,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct RecordedOidBasis {
-    text: String,
-    eol: String,
-    filter: String,
-    ident: String,
-    working_tree_encoding: String,
-    export_subst: String,
-    crlf: String,
-    autocrlf: String,
-}
 
 struct ActionApi {
     url: String,
@@ -374,9 +336,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 fn shell_key(script: &str, matrix: Option<&str>) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"stoop-sh-key-v2\0");
+    h.update(b"stoop-sh-key-v3\0");
     let body_hash = blake3::hash(script.as_bytes());
-    for field in [body_hash.as_bytes().as_slice(), b"fixture", b"test", b""] {
+    for field in [body_hash.as_bytes().as_slice(), b""] {
         h.update(&(field.len() as u64).to_le_bytes());
         h.update(field);
     }
@@ -955,48 +917,6 @@ fn failed_job_fetch_never_pushes() {
 
 #[test]
 fn recorded_step_keys_and_digests_resolve_on_remote() {
-    use std::collections::BTreeMap;
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct Input {
-        path: String,
-        id: String,
-        #[serde(default)]
-        oid: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        oid_basis: Option<RecordedOidBasis>,
-    }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct RecordedShellIdentity {
-        body_hash: String,
-        workflow: String,
-        job: String,
-        cwd: String,
-        args: Vec<String>,
-        matrix: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Proof {
-        inputs: Vec<Input>,
-        outputs: Vec<Input>,
-        removed: Vec<String>,
-        env: BTreeMap<String, String>,
-        env_relevance: Option<RecordedEnvRelevance>,
-        probes: BTreeMap<String, String>,
-        #[serde(default)]
-        env_excluded: Vec<String>,
-        #[serde(default)]
-        env_learned: Option<Vec<String>>,
-        ignore: Option<Vec<String>>,
-        #[serde(default)]
-        allow_network: Option<bool>,
-        priors: Option<Vec<Input>>,
-        unplannable: Vec<String>,
-        cwd: Option<String>,
-        scope: Option<String>,
-        provenance: Option<RecordedProvenance>,
-        view: Option<String>,
-        shell_identity: Option<RecordedShellIdentity>,
-    }
     let scripts = ["cat in.txt > /dev/null\n", "true\n"];
     let w = Ws::new("remote-digests", &scripts);
     for script in scripts {
@@ -1013,62 +933,19 @@ fn recorded_step_keys_and_digests_resolve_on_remote() {
             &["cat-file", "blob", &format!("refs/stoop/{key}")],
         );
         let file: Value = serde_json::from_str(&raw).unwrap();
-        let proofs: Vec<Proof> = serde_json::from_value(file["proofs"].clone()).unwrap();
+        let proofs = file["proofs"].as_array().unwrap();
         if script == scripts[0] {
             let input = proofs
                 .iter()
-                .flat_map(|proof| &proof.inputs)
-                .find(|input| input.path == "in.txt")
+                .flat_map(|proof| proof["inputs"].as_array().unwrap())
+                .find(|input| input["path"] == "in.txt")
                 .expect("the proof records in.txt");
-            assert!(input
-                .oid
-                .as_deref()
-                .is_some_and(|oid| oid.starts_with("sha1:")));
-            assert!(input.oid_basis.is_some());
+            assert!(input["oid"].as_str().unwrap().starts_with("sha1:"));
+            assert!(input["oid_basis"].is_object());
         }
-        assert!(proofs.iter().any(|p| {
-            let mut bytes = serde_json::to_vec(&(
-                &p.inputs,
-                &p.outputs,
-                &p.removed,
-                &p.env,
-                &p.probes,
-                &p.env_excluded,
-                &p.ignore,
-                &p.allow_network,
-                &p.priors,
-                &p.unplannable,
-                &p.cwd,
-                &p.scope,
-                &p.provenance,
-            ))
-            .unwrap();
-            if let Some(view) = &p.view {
-                assert_eq!(bytes.pop(), Some(b']'));
-                bytes.extend_from_slice(b",{\"view\":");
-                serde_json::to_writer(&mut bytes, view).unwrap();
-                bytes.extend_from_slice(b"}]");
-            }
-            if let Some(relevance) = &p.env_relevance {
-                assert_eq!(bytes.pop(), Some(b']'));
-                bytes.extend_from_slice(b",{\"env_relevance\":");
-                serde_json::to_writer(&mut bytes, relevance).unwrap();
-                bytes.extend_from_slice(b"}]");
-            }
-            if let Some(learned) = &p.env_learned {
-                assert_eq!(bytes.pop(), Some(b']'));
-                bytes.extend_from_slice(b",{\"env_learned\":");
-                serde_json::to_writer(&mut bytes, learned).unwrap();
-                bytes.extend_from_slice(b"}]");
-            }
-            if let Some(identity) = &p.shell_identity {
-                assert_eq!(bytes.pop(), Some(b']'));
-                bytes.extend_from_slice(b",{\"shell_identity\":");
-                serde_json::to_writer(&mut bytes, identity).unwrap();
-                bytes.extend_from_slice(b"}]");
-            }
-            step["proof"] == format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
-        }));
+        assert!(proofs
+            .iter()
+            .any(|proof| step["proof"] == model_proof_digest(proof)));
     }
 }
 
@@ -1143,47 +1020,6 @@ fn proof_only_writer_cannot_erase_a_concurrent_proof() {
 fn concurrent_proof_race(proof_only: bool) {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct Input {
-        path: String,
-        id: String,
-        #[serde(default)]
-        oid: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        oid_basis: Option<RecordedOidBasis>,
-    }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct RecordedShellIdentity {
-        body_hash: String,
-        workflow: String,
-        job: String,
-        cwd: String,
-        args: Vec<String>,
-        matrix: Option<String>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Proof {
-        inputs: Vec<Input>,
-        outputs: Vec<Input>,
-        removed: Vec<String>,
-        env: std::collections::BTreeMap<String, String>,
-        env_relevance: Option<RecordedEnvRelevance>,
-        probes: std::collections::BTreeMap<String, String>,
-        #[serde(default)]
-        env_excluded: Vec<String>,
-        #[serde(default)]
-        env_learned: Option<Vec<String>>,
-        ignore: Option<Vec<String>>,
-        #[serde(default)]
-        allow_network: Option<bool>,
-        priors: Option<Vec<Input>>,
-        unplannable: Vec<String>,
-        cwd: Option<String>,
-        scope: Option<String>,
-        provenance: Option<RecordedProvenance>,
-        view: Option<String>,
-        shell_identity: Option<RecordedShellIdentity>,
-    }
     let script = "cat in.txt > /dev/null\n";
     let old = Ws::new(
         if proof_only {
@@ -1238,53 +1074,9 @@ fn concurrent_proof_race(proof_only: bool) {
         &["cat-file", "blob", &format!("refs/stoop/{key}")],
     ))
     .unwrap();
-    let competing_proofs: Vec<Proof> =
-        serde_json::from_value(competing_file["proofs"].clone()).unwrap();
+    let competing_proofs = competing_file["proofs"].as_array().unwrap();
     assert!(!competing_proofs.is_empty());
-    let digest = |p: &Proof| {
-        let mut bytes = serde_json::to_vec(&(
-            &p.inputs,
-            &p.outputs,
-            &p.removed,
-            &p.env,
-            &p.probes,
-            &p.env_excluded,
-            &p.ignore,
-            &p.allow_network,
-            &p.priors,
-            &p.unplannable,
-            &p.cwd,
-            &p.scope,
-            &p.provenance,
-        ))
-        .unwrap();
-        if let Some(view) = &p.view {
-            assert_eq!(bytes.pop(), Some(b']'));
-            bytes.extend_from_slice(b",{\"view\":");
-            serde_json::to_writer(&mut bytes, view).unwrap();
-            bytes.extend_from_slice(b"}]");
-        }
-        if let Some(relevance) = &p.env_relevance {
-            assert_eq!(bytes.pop(), Some(b']'));
-            bytes.extend_from_slice(b",{\"env_relevance\":");
-            serde_json::to_writer(&mut bytes, relevance).unwrap();
-            bytes.extend_from_slice(b"}]");
-        }
-        if let Some(learned) = &p.env_learned {
-            assert_eq!(bytes.pop(), Some(b']'));
-            bytes.extend_from_slice(b",{\"env_learned\":");
-            serde_json::to_writer(&mut bytes, learned).unwrap();
-            bytes.extend_from_slice(b"}]");
-        }
-        if let Some(identity) = &p.shell_identity {
-            assert_eq!(bytes.pop(), Some(b']'));
-            bytes.extend_from_slice(b",{\"shell_identity\":");
-            serde_json::to_writer(&mut bytes, identity).unwrap();
-            bytes.extend_from_slice(b"}]");
-        }
-        format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
-    };
-    let competing: Vec<_> = competing_proofs.iter().map(digest).collect();
+    let competing: Vec<_> = competing_proofs.iter().map(model_proof_digest).collect();
     if proof_only {
         assert!(old.records().is_empty());
     }
@@ -1304,8 +1096,8 @@ fn concurrent_proof_race(proof_only: bool) {
         &["cat-file", "blob", &format!("refs/stoop/{key}")],
     );
     let file: Value = serde_json::from_str(&raw).unwrap();
-    let proofs: Vec<Proof> = serde_json::from_value(file["proofs"].clone()).unwrap();
-    let digests: Vec<String> = proofs.iter().map(digest).collect();
+    let proofs = file["proofs"].as_array().unwrap();
+    let digests: Vec<String> = proofs.iter().map(model_proof_digest).collect();
     let first = records[0]["steps"][0]["proof"].as_str().unwrap();
     assert!(digests.iter().any(|d| d == first));
     assert!(competing.iter().all(|d| digests.contains(d)));
