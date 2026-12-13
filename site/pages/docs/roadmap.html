@@ -18,7 +18,13 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.13.0</h2>
+<h2 id="shipped">Released in 0.13.1</h2>
+<ul>
+  <li><code>--env-mention-ignore PATTERN</code> (<code>STOOP_ENV_MENTION_IGNORE</code>, one pattern per line) names input files whose text is not scanned for variable names or environment dumps. A command that reads workflow files as data no longer counts every runner variable those files name. The files stay inputs, so an edit still runs the command again, and a name in the command or forced with <code>--env</code> still counts. The pattern set is part of the proof.</li>
+  <li>A text input counts as an environment dump only when it runs <code>export</code> or <code>set</code> as a standalone command, <code>export -p</code>, <code>declare -px</code>, <code>compgen -e</code> or reads <code>/proc/*/environ</code>. A module's <code>export default</code>, <code>export NAME=value</code> and prose ending in "set" used to make every variable count. Of 859 text files in one large repository, 171 matched the old rule and 4 match the new one.</li>
+</ul>
+
+<h2 id="release-0-13-0">Released in 0.13.0</h2>
 <ul>
   <li>A command under the ptrace tracer sees its signals untouched. The 0.12.0 tracer took SIGSTOP and SIGTRAP for its own, so a process that stopped itself kept running and a SIGTRAP the program raised never reached it. The tracer now seizes the command, leaves a group-stop stopped until SIGCONT, and passes every signal on. The one difference from an untraced run is that <code>ps</code> shows a stopped process as <code>t</code>, stopped by a tracer, instead of <code>T</code>.</li>
   <li>A command under the overlay no longer leaves zombies behind. The overlay runs the command in its own PID namespace, and the process that adopts every orphan there never reaped them, so a killed orphan stayed in state <code>Z</code> and <code>kill(pid, 0)</code> kept answering for it. The namespace init and the <code>fuse-host</code> guard now reap what they adopt, in every tier.</li>
