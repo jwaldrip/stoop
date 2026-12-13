@@ -1217,6 +1217,27 @@ fn control_e1_2_tracked_directory_listing_and_read_run_on_change() {
 
 #[cfg(unix)]
 #[test]
+fn only_observed_config_misses_get_publication_evidence() {
+    let fixture = git_checkout(&[("d/a", b"tracked"), ("d/.env", b"untracked")], &["d/a"]);
+    let recorded = record_with(&fixture, |host| {
+        lookup_absent(host, "d/.npmrc");
+        lookup_absent(host, "d/.env.private");
+        read_path(host, "d/.env");
+    })
+    .unwrap();
+    for name in ["d/.npmrc", "d/.env.private", "d/.env"] {
+        assert!(held_as_absent(&recorded.inputs, name));
+    }
+    assert_eq!(recorded.missing_configs, ["d/.npmrc".into()].into());
+    assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+    std::fs::write(fixture.0.join("d/.npmrc"), b"tracked").unwrap();
+    git_ok(&fixture.0, &["add", "-f", "--", "d/.npmrc"]);
+    let changed = crate::input::verify(&fixture.0, &recorded.inputs, true);
+    assert!(changed.iter().any(|item| item.path == "d/.npmrc"));
+}
+
+#[cfg(unix)]
+#[test]
 fn review_e1_3_absent_name_created_untracked_still_skips() {
     let fixture = git_checkout(&[("d/a", b"tracked")], &["d/a"]);
     let recorded = record_with(&fixture, |host| lookup_absent(host, "d/missing")).unwrap();

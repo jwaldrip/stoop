@@ -3,7 +3,7 @@
 use crate::input::Input;
 use crate::trace::Provenance;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -43,6 +43,10 @@ pub struct Proof {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) env_relevance: Option<crate::env_relevance::EnvRelevance>,
     pub inputs: Vec<Input>,
+    /// Config lookups the observer and post-run check both saw fail. This evidence
+    /// affects publication only. The `a` input still determines replay and identity.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) missing_configs: BTreeSet<String>,
     /// Files the run produced inside the repository. A skip needs them still in
     /// place, because skipping does not run the command that makes them.
     #[serde(default)]
@@ -524,11 +528,17 @@ fn relay_secret(
     {
         return Ok(SecretRefusal::Text);
     }
-    if proof
-        .inputs
-        .iter()
-        .chain(&proof.outputs)
-        .any(|item| guard.path_refusal(&item.path, false).is_some())
+    let protected = |item: &Input| guard.path_refusal(&item.path, false).is_some();
+    // `a` alone also describes a real, untracked file. Older proofs have no
+    // observation evidence, so they keep the original refusal.
+    if proof.inputs.iter().any(|item| {
+        protected(item)
+            && !(item.id == "a"
+                && item.oid.is_none()
+                && item.oid_basis.is_none()
+                && proof.missing_configs.contains(&item.path)
+                && crate::capture_guard::standard_config_probe(&item.path))
+    }) || proof.outputs.iter().any(protected)
     {
         return Ok(SecretRefusal::Path);
     }
@@ -1678,6 +1688,7 @@ mod tests {
             shell_identity: None,
             provenance: Some(Provenance::overlay()),
             env: BTreeMap::new(),
+            missing_configs: BTreeSet::new(),
             inputs: vec![Input {
                 path: "a".into(),
                 id: id.into(),
@@ -1796,6 +1807,44 @@ mod tests {
         );
         let _ = fs::remove_dir_all(local.path());
         let _ = fs::remove_dir_all(payload.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relay_requires_a_witnessed_config_miss_and_still_checks_text_and_outputs() {
+        let guard = relay_guard();
+        let mut p = proof("a");
+        p.inputs[0].path = ".npmrc".into();
+        let legacy: Proof = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
+        assert_eq!(relay_secret(&guard, &legacy).unwrap(), SecretRefusal::Path);
+        p.missing_configs.insert(".npmrc".into());
+        assert_eq!(p.digest(), legacy.digest());
+        assert_eq!(p.signature("key"), legacy.signature("key"));
+        assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::None);
+
+        let source = store("observed-config");
+        let payload = store("observed-config-payload");
+        source.save("key", p.clone()).unwrap();
+        let selection = source.select_for_relay(&payload, 0, &guard).unwrap();
+        assert_eq!(selection.proofs, 1);
+        assert_eq!(payload.load("key")[0].missing_configs, p.missing_configs);
+        let _ = fs::remove_dir_all(source.path());
+        let _ = fs::remove_dir_all(payload.path());
+
+        p.outputs.push(p.inputs[0].clone());
+        assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
+        p.outputs.clear();
+        p.inputs[0].id = "f:1".into();
+        assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
+        p.inputs[0].id = "a".into();
+        for name in [".ssh/.npmrc", ".env.private", "/other/.npmrc", "../.env"] {
+            p.inputs[0].path = name.into();
+            p.missing_configs.insert(name.into());
+            assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
+        }
+        p.inputs[0].path = ".npmrc".into();
+        p.argv.push(format!("ghp_{}", "A".repeat(40)));
+        assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Text);
     }
 
     #[cfg(unix)]

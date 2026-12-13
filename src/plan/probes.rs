@@ -202,6 +202,7 @@ fn record(r: &Repo, x: Rec<'_>) -> Option<String> {
                 }),
                 env: BTreeMap::new(),
                 inputs: x.inputs.clone(),
+                missing_configs: Default::default(),
                 outputs: vec![],
                 removed: vec![],
                 ignore: Some(crate::ignore::Ignore::new(&[], None, &[]).patterns()),
@@ -1748,6 +1749,7 @@ fn control_break_it_fixtures_all_run() {
         .clone();
     let weak = proof::Proof {
         created: now,
+        missing_configs: Default::default(),
         duration_ms: None,
         argv: vec![],
         cwd: Some(String::new()),

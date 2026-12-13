@@ -98,6 +98,22 @@ fn secret_name(name: &str) -> bool {
         })
 }
 
+fn credential_config(name: &str) -> bool {
+    matches!(
+        name,
+        ".npmrc" | ".netrc" | ".pgpass" | ".git-credentials" | ".pypirc"
+    )
+}
+
+/// Only fixed, conventional names can describe an empty config lookup in a relay.
+/// Arbitrary names (including `.env.*`) and protected directories remain private.
+pub(crate) fn standard_config_probe(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    (name == ".env" || credential_config(name))
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && path_rule(path, true).is_none()
+}
+
 /// A path rule for a file name, or `None`. Directories only match the rules that name one.
 fn path_rule(path: &str, is_dir: bool) -> Option<&'static str> {
     let segments: Vec<String> = path.split('/').map(str::to_ascii_lowercase).collect();
@@ -123,13 +139,7 @@ fn path_rule(path: &str, is_dir: bool) -> Option<&'static str> {
     if name == ".env" || name.starts_with(".env.") {
         return Some("an environment file");
     }
-    if matches!(
-        name,
-        ".npmrc" | ".netrc" | ".pgpass" | ".git-credentials" | ".pypirc"
-    ) {
-        return Some("a credentials file");
-    }
-    if name.starts_with("credentials") {
+    if credential_config(name) || name.starts_with("credentials") {
         return Some("a credentials file");
     }
     if ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]

@@ -2677,6 +2677,7 @@ mod tests {
             provenance: Some(crate::trace::Provenance::overlay()),
             env: BTreeMap::new(),
             inputs: vec![],
+            missing_configs: Default::default(),
             outputs: vec![],
             removed: vec![],
             ignore: Some(vec![]),

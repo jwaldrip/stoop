@@ -6180,6 +6180,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     match assemble(root, &real_root, &trace, &ignore) {
         Ok(Assembled {
             mut inputs,
+            missing_configs,
             outputs,
             removed,
             priors,
@@ -6288,6 +6289,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 env_excluded: policy.excluded,
                 env_learned: Some(policy.learned),
                 inputs,
+                missing_configs,
                 outputs,
                 probes,
                 removed,
@@ -8085,6 +8087,7 @@ mod stale_stat_tests {
 
 pub(crate) struct Assembled {
     pub(crate) inputs: Vec<Input>,
+    pub(crate) missing_configs: BTreeSet<String>,
     pub(crate) outputs: Vec<Input>,
     removed: Vec<String>,
     pub(crate) priors: Vec<Input>,
@@ -8186,6 +8189,7 @@ pub(crate) fn assemble(
     let written: BTreeSet<String> = trace.keys.values().cloned().collect();
     let BuiltInputs {
         mut inputs,
+        missing_configs,
         reasons: read_reasons,
         stats,
         held_absent,
@@ -8210,6 +8214,7 @@ pub(crate) fn assemble(
     }
     Ok(Assembled {
         inputs,
+        missing_configs,
         outputs,
         removed,
         priors,
@@ -8419,6 +8424,7 @@ pub fn build_inputs(
 
 struct BuiltInputs {
     inputs: Vec<Input>,
+    missing_configs: BTreeSet<String>,
     reasons: Vec<String>,
     stats: Vec<RecordedStat>,
     held_absent: BTreeSet<String>,
@@ -8725,6 +8731,10 @@ fn build_inputs_with(
         (id, post)
     });
     let mut out: Vec<Input> = Vec::with_capacity(cands.len());
+    #[cfg(unix)]
+    let mut missing_configs = BTreeSet::new();
+    #[cfg(not(unix))]
+    let missing_configs = BTreeSet::new();
     let mut stats: BTreeMap<&str, RecordedStat> = BTreeMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let debug = std::env::var_os("STOOP_DEBUG").is_some();
@@ -8732,6 +8742,17 @@ fn build_inputs_with(
     let mut changed: Option<&str> = None;
     for ((path, key, inside, listed, _, content), (id, post)) in cands.iter().zip(ids) {
         match compare_candidate(trace, path, *listed, &post) {
+            // With an observation map, Ok(None) means the observed identity
+            // matched the post-run identity. Never infer this from a Git marker.
+            #[cfg(unix)]
+            Ok(None)
+                if *inside
+                    && trace.seen.is_some()
+                    && matches!(post, trace::identity::Post::Absent)
+                    && crate::capture_guard::standard_config_probe(key) =>
+            {
+                missing_configs.insert(key.clone());
+            }
             Ok(Some(reason)) if debug => skipped.push((key.as_str(), reason)),
             Ok(_) => {}
             Err(()) => {
@@ -8791,6 +8812,7 @@ fn build_inputs_with(
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(BuiltInputs {
         inputs: out,
+        missing_configs,
         reasons,
         stats: stats.into_values().collect(),
         held_absent,
@@ -10110,6 +10132,7 @@ mod lookup_seen_tests {
             shell_identity: None,
             provenance: Some(trace::Provenance::overlay()),
             env,
+            missing_configs: BTreeSet::new(),
             inputs: vec![],
             outputs: vec![],
             removed: vec![],
