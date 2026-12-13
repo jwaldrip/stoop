@@ -82,7 +82,7 @@ Use `explain` to see the decision without launching the command. It checks local
 
 ## GitHub Actions
 
-After checkout, add `uses: jwaldrip/stoop@v0.5.1` once. Wrap each selected command with `stoop run --`, or set `defaults.run.shell: stoop sh {0}` to wrap whole `run:` steps. The action installs the binary, restores the job's cache, and summarizes the job. To test a custom or locally built binary, pass its path with the action's `binary` input.
+After checkout, add `uses: jwaldrip/stoop@v0.14.0` once. Wrap each selected command with `stoop run --`, or set `defaults.run.shell: stoop sh {0}` to wrap whole `run:` steps. The action installs the binary, restores the job's cache, and summarizes the job. To test a custom or locally built binary, pass its path with the action's `binary` input.
 
 A job that can write the Actions cache uses the record role, whatever its ref or event; a job that cannot (a read-only cache mode) uses the check role, which uses proofs and runs misses without recording. `mode: shadow` runs even on a match; `mode: off` runs plainly. Give jobs `id-token: write` so the action can attest the stores they save; a check job never uses a store without a verified attestation. Any job in the repository with that permission can attest a store, and a verified store can be up to seven days old. GitHub scopes each cache to the ref that saved it, so the cache alone does not share proofs between pull requests or into the merge queue; the relay below shares passes regardless of duration. See https://stoop.build/docs/ci.html#github-actions for the full trust limits and examples.
 
