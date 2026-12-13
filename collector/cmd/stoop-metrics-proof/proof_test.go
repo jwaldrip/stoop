@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/httpapi"
+	"github.com/jwaldrip/stoop/collector/internal/identity"
+	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
@@ -177,14 +179,28 @@ func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accep
 
 func TestProofClaimEnabledDeleteDisabled(t *testing.T) {
 	db := memory.New()
-	h := &httpapi.Handler{Reads: totals.New(db, nil, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{Admissions: []httpapi.Admission{{RepositoryID: "123", OwnerID: "456"}}}, Store: db, Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ClaimRouteAccepted: true}
+	key := make([]byte, 32)
+	project, err := identity.RepositoryIDProject("123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := identity.PKey(key, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := schema.Report{V: 1, Source: schema.GitHubActions, Report: strings.Repeat("a", 32), Seq: 1, Project: project, Counters: schema.Counters{Checks: 2}}
+	if changed, err := ingest.New(db, key, nil).Accept(context.Background(), report, project); err != nil || !changed {
+		t.Fatalf("seeding local counters: changed=%t err=%v", changed, err)
+	}
+	h := &httpapi.Handler{Reads: totals.New(db, nil, []string{handle}), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{Admissions: []httpapi.Admission{{RepositoryID: "123", OwnerID: "456"}}}, Store: db, Key: key, Limits: limits.New(nil), Logs: &logx.Counters{}, ClaimRouteAccepted: true, BadgeReadsAccepted: true}
 	server := httptest.NewServer(h)
 	defer server.Close()
 	base, err := parseOrigin(server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := runner{client: server.Client(), origin: base, audience: "https://metrics.stoop.build", claimRouteAccepted: true, out: io.Discard, token: func(_ context.Context, audience string) (string, error) {
+	var out bytes.Buffer
+	p := runner{client: server.Client(), origin: base, audience: "https://metrics.stoop.build", claimRouteAccepted: true, badgeReadsAccepted: true, out: &out, token: func(_ context.Context, audience string) (string, error) {
 		if audience == "https://metrics.stoop.build" {
 			return proofToken, nil
 		}
@@ -192,6 +208,9 @@ func TestProofClaimEnabledDeleteDisabled(t *testing.T) {
 	}}
 	if err := p.run(context.Background(), true); err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "ok claimed badge includes CI reports") || strings.Contains(out.String(), handle) {
+		t.Fatalf("expected populated badge without handle: %q", out.String())
 	}
 }
 
@@ -216,6 +235,9 @@ func TestSafeProofAgainstRealHandler(t *testing.T) {
 						t.Fatalf("disabled auth output=%q", out.String())
 					}
 					continue
+				}
+				if readsAccepted && !strings.Contains(out.String(), "claimed badge empty: CI intake unverified") {
+					t.Fatalf("empty badge misreported: %q", out.String())
 				}
 				skipped := strings.Contains(out.String(), "ok claimed badge read skipped")
 				if skipped == readsAccepted || !strings.Contains(out.String(), "ok claim checks\n") {
@@ -563,7 +585,7 @@ func TestBadgeAgeAccountsForBothCaches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = checkedBadgeJSON(body, true)
+		err = new(badgeDocument).decodeChecked(body, true)
 		if (err == nil) != tc.valid {
 			t.Fatalf("age=%s err=%v", tc.age, err)
 		}

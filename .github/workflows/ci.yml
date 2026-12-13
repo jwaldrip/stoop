@@ -64,10 +64,11 @@ jobs:
       - run: stoop run -- cargo clippy --all-targets -- -D warnings
       - name: Report job metrics
         if: ${{ always() && !cancelled() && env.STOOP_REPORT == 'end' && steps.stoop_setup.outcome == 'success' }}
-        # stoop: unwrapped -- sending a report is a side effect
+        # stoop: unwrapped -- sending a report is a side effect. Keep only the receipt in public logs.
+        shell: bash
         continue-on-error: true
         timeout-minutes: 1
-        run: stoop report
+        run: stoop report 2>&1 | sed 's/[{][^}]*[}]/[counters omitted]/g'
 
   lint_pr:
     name: fmt and clippy (Linux PR)

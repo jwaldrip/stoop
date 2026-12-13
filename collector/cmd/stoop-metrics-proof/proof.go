@@ -39,6 +39,7 @@ type (
 		out                io.Writer
 	}
 )
+
 type badgeDocument struct {
 	V      int           `json:"v"`
 	AsOf   string        `json:"as_of"`
@@ -167,11 +168,10 @@ func validMetrics(m totals.Metrics) bool {
 	return m.SkippedUnknown <= m.Skipped && m.Skipped <= m.Checks && m.LargestSavedMS <= m.SavedMS && m.NetSavedMS >= -max && m.NetSavedMS <= max
 }
 
-func checkedBadgeJSON(body []byte, empty bool) error {
-	var doc badgeDocument
+func (doc *badgeDocument) decodeChecked(body []byte, empty bool) error {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&doc) != nil {
+	if decoder.Decode(doc) != nil {
 		return errors.New("invalid badge JSON")
 	}
 	encoded, err := json.Marshal(doc)
@@ -260,7 +260,7 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if err != nil {
 			return err
 		}
-		if err = checkedBadgeJSON(result, true); err != nil {
+		if err = new(badgeDocument).decodeChecked(result, true); err != nil {
 			return err
 		}
 	} else {
@@ -451,8 +451,16 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if err != nil {
 			return err
 		}
-		if err = checkedBadgeJSON(body, false); err != nil {
+		var claimed badgeDocument
+		if err = claimed.decodeChecked(body, false); err != nil {
 			return err
+		}
+		// A newly admitted project may have no reports yet. Separate reachability
+		// from evidence of intake without disclosing its handle or counts.
+		if claimed.Last30.Jobs > 0 && claimed.Last30.Checks > 0 {
+			fmt.Fprintln(p.out, "ok claimed badge includes CI reports")
+		} else {
+			fmt.Fprintln(p.out, "claimed badge empty: CI intake unverified")
 		}
 	} else {
 		fmt.Fprintln(p.out, "ok claimed badge read skipped: reads disabled and CDN cache may persist")
