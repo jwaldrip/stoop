@@ -1,8 +1,11 @@
-//! `stoop store pack` hands over the proofs that ran long enough together with the logs and
+//! `stoop store pack` hands over eligible proofs of any duration together with the logs and
 //! outputs they name. The bundles are read through the store the proofs were recorded with: the
 //! packed copy is another proof store, and the outputs store refuses to be read through it.
 #![cfg(unix)]
 
+#[path = "common/proof_digest.rs"]
+mod digest_model;
+use digest_model::model_proof_digest as proof_digest;
 mod support;
 
 use std::fs;
@@ -187,166 +190,6 @@ fn a_pack_of_proofs_that_ran_too_briefly_holds_nothing() {
     assert!(!into.join("bundles").exists());
 }
 
-fn proof_digest(value: &serde_json::Value) -> String {
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct ModelOidBasis {
-        text: String,
-        eol: String,
-        filter: String,
-        ident: String,
-        working_tree_encoding: String,
-        export_subst: String,
-        crlf: String,
-        autocrlf: String,
-    }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct ModelInput {
-        path: String,
-        id: String,
-        #[serde(default)]
-        oid: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        oid_basis: Option<ModelOidBasis>,
-    }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct ModelProvenance {
-        os: String,
-        arch: String,
-        tracer: String,
-        version: u32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        contract: Option<u32>,
-    }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct ModelEnvRelevance {
-        reasons: std::collections::BTreeMap<String, String>,
-        ignored: Vec<String>,
-        complete: bool,
-        mention_hash: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        mention_ignore: Vec<String>,
-        #[serde(default)]
-        full_environment: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        write_targets: Option<Vec<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        hook_floor: Option<std::collections::BTreeSet<String>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        hook_enumeration_floor: Option<bool>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        hook_floor_legacy: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        active_runtime_hooks: Option<std::collections::BTreeSet<String>>,
-    }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct ModelShellIdentity {
-        body_hash: String,
-        cwd: String,
-        args: Vec<String>,
-        matrix: Option<String>,
-    }
-    #[derive(serde::Deserialize, serde::Serialize)]
-    struct ModelRestore {
-        v: u32,
-        roots: Vec<String>,
-        manifest: String,
-        entries: u64,
-        bytes: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        mac: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        content: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        derived: bool,
-    }
-    #[derive(serde::Deserialize)]
-    struct ModelProof {
-        inputs: Vec<ModelInput>,
-        #[serde(default)]
-        outputs: Vec<ModelInput>,
-        #[serde(default)]
-        removed: Vec<String>,
-        env: std::collections::BTreeMap<String, String>,
-        #[serde(default)]
-        probes: std::collections::BTreeMap<String, String>,
-        #[serde(default)]
-        env_excluded: Vec<String>,
-        #[serde(default)]
-        ignore: Option<Vec<String>>,
-        #[serde(default)]
-        allow_network: Option<bool>,
-        #[serde(default)]
-        priors: Option<Vec<ModelInput>>,
-        #[serde(default)]
-        unplannable: Vec<String>,
-        #[serde(default)]
-        cwd: Option<String>,
-        #[serde(default)]
-        scope: Option<String>,
-        #[serde(default)]
-        provenance: Option<ModelProvenance>,
-        #[serde(default)]
-        view: Option<String>,
-        #[serde(default)]
-        env_relevance: Option<ModelEnvRelevance>,
-        #[serde(default)]
-        env_learned: Option<Vec<String>>,
-        #[serde(default)]
-        shell_identity: Option<ModelShellIdentity>,
-        #[serde(default)]
-        restore: Option<ModelRestore>,
-    }
-
-    let proof: ModelProof = serde_json::from_value(value.clone()).unwrap();
-    let mut bytes = serde_json::to_vec(&(
-        &proof.inputs,
-        &proof.outputs,
-        &proof.removed,
-        &proof.env,
-        &proof.probes,
-        &proof.env_excluded,
-        &proof.ignore,
-        &proof.allow_network,
-        &proof.priors,
-        &proof.unplannable,
-        &proof.cwd,
-        &proof.scope,
-        &proof.provenance,
-    ))
-    .unwrap();
-    if let Some(view) = &proof.view {
-        assert_eq!(bytes.pop(), Some(b']'));
-        bytes.extend_from_slice(b",{\"view\":");
-        serde_json::to_writer(&mut bytes, view).unwrap();
-        bytes.extend_from_slice(b"}]");
-    }
-    if let Some(relevance) = &proof.env_relevance {
-        assert_eq!(bytes.pop(), Some(b']'));
-        bytes.extend_from_slice(b",{\"env_relevance\":");
-        serde_json::to_writer(&mut bytes, relevance).unwrap();
-        bytes.extend_from_slice(b"}]");
-    }
-    if let Some(learned) = &proof.env_learned {
-        assert_eq!(bytes.pop(), Some(b']'));
-        bytes.extend_from_slice(b",{\"env_learned\":");
-        serde_json::to_writer(&mut bytes, learned).unwrap();
-        bytes.extend_from_slice(b"}]");
-    }
-    if let Some(identity) = &proof.shell_identity {
-        assert_eq!(bytes.pop(), Some(b']'));
-        bytes.extend_from_slice(b",{\"shell_identity\":");
-        serde_json::to_writer(&mut bytes, identity).unwrap();
-        bytes.extend_from_slice(b"}]");
-    }
-    if let Some(restore) = &proof.restore {
-        assert_eq!(bytes.pop(), Some(b']'));
-        bytes.push(b',');
-        serde_json::to_writer(&mut bytes, restore).unwrap();
-        bytes.push(b']');
-    }
-    format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
-}
-
 fn read_proof_file(path: &Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
@@ -441,8 +284,15 @@ fn selected_pack_carries_complete_log_and_outputs_without_history() {
         .output()
         .unwrap();
     assert!(first.status.success(), "{}", text(&first));
-
-    fs::write(work.root.join("in.txt"), "v2").unwrap();
+    assert!(
+        text(&first).contains("stored 2 outputs"),
+        "{}",
+        text(&first)
+    );
+    // Each capture starts with an absent root. Change the size as well as the
+    // contents so this cannot trip the same-second metadata refusal.
+    fs::remove_dir_all(work.root.join("out")).unwrap();
+    fs::write(work.root.join("in.txt"), "version two").unwrap();
     let second = work
         .stoop()
         .args([
@@ -459,6 +309,11 @@ fn selected_pack_carries_complete_log_and_outputs_without_history() {
         .output()
         .unwrap();
     assert!(second.status.success(), "{}", text(&second));
+    assert!(
+        text(&second).contains("stored 2 outputs"),
+        "{}",
+        text(&second)
+    );
 
     work.record("other", "echo unrelated");
 
@@ -766,10 +621,12 @@ fn duration_change_or_other_matching_proof_cannot_substitute_wrong_log() {
     let mut alpha_json = read_proof_file(&alpha_path);
     let beta_json = read_proof_file(&work.root.join(".stoop/proofs/beta.json"));
 
-    // Craft an identical-digest pair inside `alpha.json`: newest (100ms, alpha log) and older
-    // (90s, beta log). `alpha` and `beta` share identical inputs/env, so they share `digest`.
+    // Construct two records of the same command. Only the log and duration
+    // differ; separate shell bodies also change environment relevance.
     let newest = alpha_json["proofs"][0].clone();
-    let mut older = beta_json["proofs"][0].clone();
+    let mut older = newest.clone();
+    older["log"] = beta_json["proofs"][0]["log"].clone();
+    assert_ne!(newest["log"]["object"], older["log"]["object"]);
     older["duration_ms"] = serde_json::json!(90_000);
     let digest = proof_digest(&newest);
     assert_eq!(proof_digest(&older), digest);

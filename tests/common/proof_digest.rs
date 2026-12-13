@@ -28,6 +28,8 @@ struct ModelProvenance {
     arch: String,
     tracer: String,
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    contract: Option<u32>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -36,6 +38,8 @@ struct ModelEnvRelevance {
     ignored: Vec<String>,
     complete: bool,
     mention_hash: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mention_ignore: Vec<String>,
     #[serde(default)]
     full_environment: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +52,29 @@ struct ModelEnvRelevance {
     hook_floor_legacy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_runtime_hooks: Option<std::collections::BTreeSet<String>>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ModelShellIdentity {
+    body_hash: String,
+    cwd: String,
+    args: Vec<String>,
+    matrix: Option<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ModelRestore {
+    v: u32,
+    roots: Vec<String>,
+    manifest: String,
+    entries: u64,
+    bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    derived: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -79,6 +106,9 @@ struct ModelStoredProof {
     scope: Option<String>,
     #[serde(default)]
     provenance: Option<ModelProvenance>,
+    view: Option<String>,
+    shell_identity: Option<ModelShellIdentity>,
+    restore: Option<ModelRestore>,
 }
 
 pub(crate) fn model_proof_digest(value: &Value) -> String {
@@ -100,6 +130,12 @@ pub(crate) fn model_proof_digest(value: &Value) -> String {
         &proof.provenance,
     ))
     .expect("model proof fields serialize");
+    if let Some(view) = &proof.view {
+        assert_eq!(bytes.pop(), Some(b']'));
+        bytes.extend_from_slice(b",{\"view\":");
+        serde_json::to_writer(&mut bytes, view).unwrap();
+        bytes.extend_from_slice(b"}]");
+    }
     if let Some(relevance) = &proof.env_relevance {
         assert_eq!(bytes.pop(), Some(b']'));
         bytes.extend_from_slice(b",{\"env_relevance\":");
@@ -111,6 +147,18 @@ pub(crate) fn model_proof_digest(value: &Value) -> String {
         bytes.extend_from_slice(b",{\"env_learned\":");
         serde_json::to_writer(&mut bytes, learned).expect("learned names serialize");
         bytes.extend_from_slice(b"}]");
+    }
+    if let Some(identity) = &proof.shell_identity {
+        assert_eq!(bytes.pop(), Some(b']'));
+        bytes.extend_from_slice(b",{\"shell_identity\":");
+        serde_json::to_writer(&mut bytes, identity).unwrap();
+        bytes.extend_from_slice(b"}]");
+    }
+    if let Some(restore) = &proof.restore {
+        assert_eq!(bytes.pop(), Some(b']'));
+        bytes.push(b',');
+        serde_json::to_writer(&mut bytes, restore).unwrap();
+        bytes.push(b']');
     }
     format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
 }

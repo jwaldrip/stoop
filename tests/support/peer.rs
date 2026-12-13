@@ -5,6 +5,7 @@ use crate::support::{self, ClearStoopEnv};
 use serde_json::Value;
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -100,7 +101,9 @@ impl Job {
                 let mut body = vec![0; u32::from_be_bytes(len) as usize];
                 stream.read_exact(&mut body).unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap();
-                if transfer(&checkout, &payload, &request) {
+                let transferred = transfer(&checkout, &payload, &request);
+                eprintln!("{}: {} => {transferred}", checkout.display(), request["op"]);
+                if transferred {
                     send(&mut stream, br#"{"status":"hit"}"#);
                 } else {
                     send(&mut stream, br#"{"status":"miss"}"#);
@@ -137,13 +140,40 @@ impl Job {
         command
     }
 
-    fn start(&self, script: &str) -> Child {
-        self.command(script)
-            .stdin(Stdio::piped())
+    /// Keep stdin replayable. The command opens this rendezvous outside its
+    /// checkout after reading the same input as the other job.
+    fn blocked(&self, script: &str) -> (Child, fs::File) {
+        let gate = self.root.parent().unwrap().join("gate");
+        let name = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let mut child = self
+            .command(script)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&gate)
+            {
+                Ok(writer) => return (child, writer),
+                Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {}
+                Err(e) => panic!("open {}: {e}", gate.display()),
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= end {
+                let _ = child.kill();
+                panic!(
+                    "{} never reached gate: {:?}",
+                    gate.display(),
+                    child.wait_with_output()
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -165,7 +195,9 @@ fn assert_result(job: &Job, out: &Output, expected: &str, data: &str) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success() && stderr.contains(expected),
-        "{stderr}"
+        "{} expected {expected}, got {}: {stderr}",
+        job.root.display(),
+        out.status,
     );
     assert_eq!(out.stdout, b"winner stdout\n");
     assert_eq!(stderr.matches("winner stderr").count(), 1, "{stderr}");
@@ -234,31 +266,31 @@ fn an_identical_loser_exits_early_and_replays_only_the_winner() {
     let tmp = Dir::new("race");
     let first = Job::new(&tmp.0, "first", "one");
     let second = Job::new(&tmp.0, "second", "one");
-    // The start marker is outside the observed checkout, and the pipe is a
-    // barrier. The loser cannot possibly finish normally while we hold its stdin.
+    // The loser cannot reach COPY normally: only the winner gets a line.
     let marker = tmp.0.join("started");
     let script = format!(
-        "cat input >/dev/null; printf x >> '{}'; read -r -t 25 gate || exit 73; {COPY}",
+        "cat input >/dev/null; printf x >> '{}'; read -r -t 25 gate < ../gate || exit 73; {COPY}",
         marker.display()
     );
-    let mut loser = second.start(&script);
-    let hold = loser.stdin.take().unwrap();
-    let end = Instant::now() + Duration::from_secs(15);
-    while !marker.exists() {
-        assert!(
-            Instant::now() < end && loser.try_wait().unwrap().is_none(),
-            "loser failed to reach barrier"
-        );
-        thread::sleep(Duration::from_millis(10));
-    }
-    let mut winner = first.start(&script);
-    winner.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let (loser, hold) = second.blocked(&script);
+    let workers: Vec<_> = fs::read_dir(format!("/proc/{}/task", loser.id()))
+        .unwrap()
+        .flatten()
+        .filter_map(|task| fs::read_to_string(task.path().join("comm")).ok())
+        .collect();
+    eprintln!("at barrier: {workers:?}");
+    let (winner, mut release) = first.blocked(&script);
+    release.write_all(b"go\n").unwrap();
     let recorded = winner.wait_with_output().unwrap();
     assert_result(&first, &recorded, "stoop: recorded", "one");
+    assert!(
+        String::from_utf8_lossy(&recorded.stderr).contains("stoop: shared a pass for"),
+        "{recorded:?}"
+    );
     let out = loser.wait_with_output().unwrap();
     drop(hold);
+    assert_eq!(fs::read(marker).unwrap(), b"xx", "{out:?}");
     assert_result(&second, &out, "stoop: exited early", "one");
-    assert_eq!(fs::read(marker).unwrap(), b"xx");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stderr.contains("stoop: recorded"), "{stderr}");
 }
