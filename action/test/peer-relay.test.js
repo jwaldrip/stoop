@@ -32,7 +32,10 @@ let root;
 let launcher;
 
 test.before(async () => {
-  root = await mkdtemp(path.join(os.tmpdir(), 'stoop-peer-relay-'));
+  // The per-user macOS temp prefix alone can push the nested relay
+  // sockets past sockaddr_un.sun_path. Keep the whole fixture tree short.
+  const parent = process.platform === 'win32' ? os.tmpdir() : '/tmp';
+  root = await mkdtemp(path.join(parent, 'stoop-peer-relay-'));
   launcher = path.join(root, 'stub');
   await writeFile(launcher, `#!/bin/sh\nexec '${process.execPath}' '${stubPath}' "$@"\n`);
   await chmod(launcher, 0o755);
@@ -770,8 +773,7 @@ test('setup and post: exports STOOP_PEER_RELAY=1 only when ready, skips bulk dup
 });
 
 test('detached relay process gets credentials by stdin only and keeps github/OIDC tokens out of environ and CLI', async () => {
-  const shortParent = process.platform === 'darwin' ? '/tmp' : root;
-  const dir = await mkdtemp(path.join(shortParent, 'sp-'));
+  const dir = await mkdtemp(path.join(root, 'sp-'));
   const workspace = path.join(dir, 'ws');
   const store = path.join(dir, 's', 'store');
   await mkdir(workspace, {recursive: true});
