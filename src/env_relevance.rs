@@ -249,6 +249,24 @@ fn open_input(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Shell forms that print the whole environment, as found in a text input.
+///
+/// `export` and `set` only dump when they stand alone as a command: a module's `export default`,
+/// `export FOO=bar` or a line of prose ending in "set" names a value, not the environment. The
+/// command position is a line start, a command separator or opener, or `then`/`do`/`else`; a CRLF
+/// line end counts as a line end. `declare -px`, `compgen -e` and `cat /proc/*/environ` carry
+/// their dump flag or path, so they need no position.
+const SHELL_DUMP: &str = concat!(
+    r"(?m)(?:",
+    r#"(?:^|[;&|({`!'"]|(?:^|[^A-Za-z0-9_])(?:then|do|else)[ \t])[ \t]*"#,
+    r"(?:export(?:[ \t]+-[A-Za-z]*p[A-Za-z]*(?:$|[^A-Za-z0-9_])|[ \t]*(?:[;|)&>`]|\r?$))",
+    r"|set[ \t]*(?:[;|)&>`]|\r?$))",
+    r"|(?:^|[^A-Za-z0-9_])(?:(?:declare|typeset)[ \t]+-[A-Za-z]*[px][A-Za-z]*",
+    r"|compgen[ \t]+-e",
+    r"|cat[ \t]+/proc/[^ \t\n]*/environ)(?:$|[^A-Za-z0-9_])",
+    r")",
+);
+
 struct Scan {
     reasons: BTreeMap<String, String>,
     complete: bool,
@@ -331,10 +349,7 @@ fn scan(
             return result;
         }
     };
-    let shell_dump = regex::bytes::Regex::new(
-        r"(?m)(?:^|[^A-Za-z0-9_])(?:export(?:[ \t]+-[A-Za-z]*p[A-Za-z]*)?|(?:declare|typeset)[ \t]+-[A-Za-z]*[px][A-Za-z]*|compgen[ \t]+-e|set[ \t]*(?:[;|)&>`]|$)|cat[ \t]+/proc/[^ \t\n]*/environ)(?:$|[^A-Za-z0-9_])",
-    )
-    .expect("constant shell dump pattern");
+    let shell_dump = regex::bytes::Regex::new(SHELL_DUMP).expect("constant shell dump pattern");
     let overlap = wanted
         .iter()
         .map(|name| name.len())
@@ -1484,6 +1499,66 @@ mod tests {
             &[],
         );
         assert!(!proof.full_environment);
+    }
+
+    #[test]
+    fn module_exports_and_prose_are_not_environment_dumps() {
+        let fixture = Fixture::new();
+        for (index, text) in [
+            "export default function main() {}\n",
+            "export const mode = 1;\nexport { mode as alias };\n",
+            "export * from './other.js';\n",
+            "export FOO=bar\n",
+            "export FOO=bar BAR=baz; run\n",
+            "const names = new Set();\nnames.set(key, value);\nreturn set;\n",
+            "a closed set; adding a field is deliberate\n",
+            "the value is not set\nif set\n",
+            "a wrapped sentence that ends in set\r\nand goes on\r\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let input = fixture.file(&format!("clean-{index}"), text.as_bytes());
+            let proof = record(
+                &fixture.0,
+                &[input],
+                &names(&["GITHUB_UNUSED"]),
+                "node script",
+                &[],
+            );
+            assert!(!proof.full_environment, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn bare_export_and_set_commands_are_environment_dumps() {
+        let fixture = Fixture::new();
+        for (index, text) in [
+            "export\n",
+            "  export -p\n",
+            "export > env.txt\n",
+            "set\n",
+            "set | sort\n",
+            "echo start; set\n",
+            "ok && export\r\n",
+            "if true; then set; fi\n",
+            "for x in 1; do export -p; done\n",
+            "sh -c 'export -p'\n",
+            "(set)\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let input = fixture.file(&format!("dump-{index}"), text.as_bytes());
+            let proof = record(
+                &fixture.0,
+                &[input],
+                &names(&["GITHUB_UNUSED"]),
+                "sh script",
+                &[],
+            );
+            assert!(proof.full_environment, "{text:?}");
+        }
     }
 
     #[test]
