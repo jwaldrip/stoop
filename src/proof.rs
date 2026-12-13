@@ -47,6 +47,10 @@ pub struct Proof {
     /// affects publication only. The `a` input still determines replay and identity.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub(crate) missing_configs: BTreeSet<String>,
+    /// The Git marker hides the name of a protected read. Keep the refusal
+    /// without recording the name or adding it to the comparison.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) collapsed_protected_read: bool,
     /// Files the run produced inside the repository. A skip needs them still in
     /// place, because skipping does not run the command that makes them.
     #[serde(default)]
@@ -527,6 +531,9 @@ fn relay_secret(
         .is_some_and(|mut scanner| scanner.feed(&text).is_some())
     {
         return Ok(SecretRefusal::Text);
+    }
+    if proof.collapsed_protected_read {
+        return Ok(SecretRefusal::Path);
     }
     let protected = |item: &Input| guard.path_refusal(&item.path, false).is_some();
     // `a` alone also describes a real, untracked file. Older proofs have no
@@ -1689,6 +1696,7 @@ mod tests {
             provenance: Some(Provenance::overlay()),
             env: BTreeMap::new(),
             missing_configs: BTreeSet::new(),
+            collapsed_protected_read: false,
             inputs: vec![Input {
                 path: "a".into(),
                 id: id.into(),
@@ -1831,6 +1839,10 @@ mod tests {
         let _ = fs::remove_dir_all(source.path());
         let _ = fs::remove_dir_all(payload.path());
 
+        p.collapsed_protected_read = true;
+        assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
+        assert_eq!(p.digest(), legacy.digest());
+        p.collapsed_protected_read = false;
         p.outputs.push(p.inputs[0].clone());
         assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
         p.outputs.clear();

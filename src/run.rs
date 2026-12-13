@@ -6181,6 +6181,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         Ok(Assembled {
             mut inputs,
             missing_configs,
+            collapsed_protected_read,
             outputs,
             removed,
             priors,
@@ -6290,6 +6291,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 env_learned: Some(policy.learned),
                 inputs,
                 missing_configs,
+                collapsed_protected_read,
                 outputs,
                 probes,
                 removed,
@@ -8088,6 +8090,7 @@ mod stale_stat_tests {
 pub(crate) struct Assembled {
     pub(crate) inputs: Vec<Input>,
     pub(crate) missing_configs: BTreeSet<String>,
+    pub(crate) collapsed_protected_read: bool,
     pub(crate) outputs: Vec<Input>,
     removed: Vec<String>,
     pub(crate) priors: Vec<Input>,
@@ -8190,6 +8193,7 @@ pub(crate) fn assemble(
     let BuiltInputs {
         mut inputs,
         missing_configs,
+        collapsed_protected_read,
         reasons: read_reasons,
         stats,
         held_absent,
@@ -8215,6 +8219,7 @@ pub(crate) fn assemble(
     Ok(Assembled {
         inputs,
         missing_configs,
+        collapsed_protected_read,
         outputs,
         removed,
         priors,
@@ -8425,6 +8430,7 @@ pub fn build_inputs(
 struct BuiltInputs {
     inputs: Vec<Input>,
     missing_configs: BTreeSet<String>,
+    collapsed_protected_read: bool,
     reasons: Vec<String>,
     stats: Vec<RecordedStat>,
     held_absent: BTreeSet<String>,
@@ -8653,6 +8659,10 @@ fn build_inputs_with(
     // add` of it changes the proof (T7). Nothing under `.git` gets a marker (G1), and neither does an
     // ignored path.
     let mut markers: BTreeSet<String> = BTreeSet::new();
+    #[cfg(unix)]
+    let mut collapsed_protected_read = false;
+    #[cfg(not(unix))]
+    let collapsed_protected_read = false;
     if let Some(names) = &names {
         cands.retain(|(path, key, inside, listed, physical_key, _)| {
             if !*inside || !crate::input::tracked_listing_applies(root, path) {
@@ -8678,6 +8688,19 @@ fn build_inputs_with(
                 root
             };
             let marker = crate::input::untracked_marker(names, base, rel);
+            // A parent marker can hide an actual protected read from the packer.
+            // Retain just the veto, never the untracked name or its contents.
+            #[cfg(unix)]
+            if !collapsed_protected_read && marker != *key {
+                let observed = trace.seen.as_ref().and_then(|seen| seen.get(path));
+                let absent = observed.is_some_and(|o| {
+                    matches!(o.seen, trace::identity::Seen::Absent) && !o.appeared
+                });
+                let directory =
+                    observed.is_some_and(|o| matches!(o.seen, trace::identity::Seen::Dir(_)));
+                collapsed_protected_read =
+                    !absent && crate::capture_guard::path_rule(key, directory).is_some();
+            }
             if !ignore.is_ignored(&marker) {
                 markers.insert(marker);
             }
@@ -8731,10 +8754,6 @@ fn build_inputs_with(
         (id, post)
     });
     let mut out: Vec<Input> = Vec::with_capacity(cands.len());
-    #[cfg(unix)]
-    let mut missing_configs = BTreeSet::new();
-    #[cfg(not(unix))]
-    let missing_configs = BTreeSet::new();
     let mut stats: BTreeMap<&str, RecordedStat> = BTreeMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     let debug = std::env::var_os("STOOP_DEBUG").is_some();
@@ -8742,17 +8761,6 @@ fn build_inputs_with(
     let mut changed: Option<&str> = None;
     for ((path, key, inside, listed, _, content), (id, post)) in cands.iter().zip(ids) {
         match compare_candidate(trace, path, *listed, &post) {
-            // With an observation map, Ok(None) means the observed identity
-            // matched the post-run identity. Never infer this from a Git marker.
-            #[cfg(unix)]
-            Ok(None)
-                if *inside
-                    && trace.seen.is_some()
-                    && matches!(post, trace::identity::Post::Absent)
-                    && crate::capture_guard::standard_config_probe(key) =>
-            {
-                missing_configs.insert(key.clone());
-            }
             Ok(Some(reason)) if debug => skipped.push((key.as_str(), reason)),
             Ok(_) => {}
             Err(()) => {
@@ -8810,9 +8818,30 @@ fn build_inputs_with(
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
+    // An empty Git index projects even a root lookup onto a marker. For
+    // each conventional name, require the original failed lookup as well
+    // as a real absence now, regardless of which route produced the input.
+    #[cfg(unix)]
+    let missing_configs = out
+        .iter()
+        .filter(|i| i.id == "a" && crate::capture_guard::standard_config_probe(&i.path))
+        .filter(|i| {
+            let path = root.join(&i.path);
+            trace.seen.is_some()
+                && matches!(
+                    compare_candidate(trace, &path, false, &trace::identity::Post::Absent),
+                    Ok(None)
+                )
+                && std::fs::symlink_metadata(path).is_err_and(|e| crate::oid_attrs::is_absent(&e))
+        })
+        .map(|i| i.path.clone())
+        .collect();
+    #[cfg(not(unix))]
+    let missing_configs = BTreeSet::new();
     Ok(BuiltInputs {
         inputs: out,
         missing_configs,
+        collapsed_protected_read,
         reasons,
         stats: stats.into_values().collect(),
         held_absent,
@@ -10133,6 +10162,7 @@ mod lookup_seen_tests {
             provenance: Some(trace::Provenance::overlay()),
             env,
             missing_configs: BTreeSet::new(),
+            collapsed_protected_read: false,
             inputs: vec![],
             outputs: vec![],
             removed: vec![],

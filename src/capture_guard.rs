@@ -115,27 +115,34 @@ pub(crate) fn standard_config_probe(path: &str) -> bool {
 }
 
 /// A path rule for a file name, or `None`. Directories only match the rules that name one.
-fn path_rule(path: &str, is_dir: bool) -> Option<&'static str> {
-    let segments: Vec<String> = path.split('/').map(str::to_ascii_lowercase).collect();
-    for (index, segment) in segments.iter().enumerate() {
-        match segment.as_str() {
-            ".aws" => return Some("an .aws directory"),
-            ".ssh" => return Some("an .ssh directory"),
-            ".gnupg" => return Some("a .gnupg directory"),
-            ".docker"
-                if segments
-                    .get(index + 1)
-                    .is_some_and(|next| next == "config.json") =>
-            {
-                return Some("a Docker config file")
-            }
-            _ => {}
+pub(crate) fn path_rule(path: &str, is_dir: bool) -> Option<&'static str> {
+    let mut docker = false;
+    for segment in path.split('/') {
+        if docker && segment.eq_ignore_ascii_case("config.json") {
+            return Some("a Docker config file");
         }
+        if segment.eq_ignore_ascii_case(".aws") {
+            return Some("an .aws directory");
+        }
+        if segment.eq_ignore_ascii_case(".ssh") {
+            return Some("an .ssh directory");
+        }
+        if segment.eq_ignore_ascii_case(".gnupg") {
+            return Some("a .gnupg directory");
+        }
+        docker = segment.eq_ignore_ascii_case(".docker");
     }
     if is_dir {
         return None;
     }
-    let name = segments.last()?.as_str();
+    let basename = path.rsplit('/').next()?;
+    let lower;
+    let name = if basename.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = basename.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        basename
+    };
     if name == ".env" || name.starts_with(".env.") {
         return Some("an environment file");
     }
