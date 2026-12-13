@@ -18,7 +18,12 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.14.0</h2>
+<h2 id="shipped">Released in 0.14.1</h2>
+<ul>
+  <li>A missing <code>.npmrc</code> no longer prevents <a href="ci.html#relay">sharing a pass</a> when the observer and the post-run check both saw that the file was absent. Adding the file to Git still invalidates the pass. Reading an existing protected config file still prevents sharing.</li>
+</ul>
+
+<h2 id="release-0-14-0">Released in 0.14.0</h2>
 <ul>
   <li>The GitHub Action shares each eligible command as soon as it passes, with no minimum duration. A different branch, job or workflow can use the result if its inputs match and stoop can restore the outputs and replay the log. See <a href="ci.html#relay">Proofs across refs</a> for permissions and limits.</li>
   <li><code>stoop sh</code> keys a command by script contents, arguments, working directory and explicit matrix. A workflow or job name counts when the command depends on it. The new keys can make the first run after upgrading cold.</li>

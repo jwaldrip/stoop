@@ -1532,6 +1532,8 @@ mod tests {
             }),
             env: BTreeMap::new(),
             inputs,
+            missing_configs: Default::default(),
+            collapsed_protected_read: false,
             outputs: vec![],
             removed: vec![],
             ignore: Some(crate::ignore::Ignore::new(&[], None, &[]).patterns()),

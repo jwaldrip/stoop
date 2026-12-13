@@ -404,6 +404,135 @@ fn selected_pack_handles_mismatches_sanitized_collisions_and_cli_validation() {
 }
 
 #[test]
+fn missing_config_replays_from_a_cold_store_until_git_tracks_it() {
+    let work = Workspace::new();
+    support::git(&work.root, &["init", "-q"]);
+    let script = "cat .npmrc >/dev/null 2>&1 || :";
+    work.record("check", script);
+    let store = work.root.join(".stoop");
+    let stored = read_proof_file(&store.join("proofs/check.json"));
+    let proof = &stored["proofs"][0];
+    assert!(proof["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["path"] == ".npmrc" && i["id"] == "a"));
+    let payload = work.base.join("payload");
+    let packed = work.pack(
+        &payload,
+        &["--key", "check", "--proof", &proof_digest(proof)],
+    );
+    assert!(packed.status.success(), "{}", text(&packed));
+    assert!(
+        text(&packed).contains("packed 1 proofs"),
+        "{}",
+        text(&packed)
+    );
+
+    fs::rename(&store, work.base.join("old")).unwrap();
+    let merge = work
+        .stoop()
+        .args([
+            "store", "merge", "--store", ".stoop", "--key", "check", "--from",
+        ])
+        .arg(payload)
+        .output()
+        .unwrap();
+    assert!(merge.status.success(), "{}", text(&merge));
+    let run = || {
+        work.stoop()
+            .args(["run", "--key", "check", "--", "sh", "-c", script])
+            .output()
+            .unwrap()
+    };
+    let replay = run();
+    assert!(replay.status.success(), "{}", text(&replay));
+    assert!(
+        text(&replay).contains("stoop: skip check:"),
+        "{}",
+        text(&replay)
+    );
+
+    fs::write(
+        work.root.join(".npmrc"),
+        "registry=https://example.invalid/",
+    )
+    .unwrap();
+    support::git(&work.root, &["add", "-f", "--", ".npmrc"]);
+    let changed = run();
+    assert!(changed.status.success(), "{}", text(&changed));
+    assert!(
+        text(&changed).contains("stoop: run check:"),
+        "{}",
+        text(&changed)
+    );
+    assert!(text(&changed).contains("appeared"), "{}", text(&changed));
+}
+
+#[test]
+fn an_untracked_directory_cannot_hide_a_config_read_from_the_packer() {
+    let work = Workspace::new();
+    support::git(&work.root, &["init", "-q"]);
+    fs::create_dir(work.root.join("temp")).unwrap();
+    fs::write(work.root.join("temp/.env"), "fixture").unwrap();
+    work.record(
+        "check",
+        "cat .npmrc 2>/dev/null || cat temp/.env >/dev/null",
+    );
+    let stored = read_proof_file(&work.root.join(".stoop/proofs/check.json"));
+    let proof = &stored["proofs"][0];
+    assert_eq!(proof["missing_configs"], serde_json::json!([".npmrc"]));
+    let into = work.base.join("payload");
+    let out = work.pack(&into, &["--key", "check", "--proof", &proof_digest(proof)]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("1 path, 0 text"), "{}", text(&out));
+    assert!(!into.exists());
+}
+
+#[test]
+fn real_config_reads_stay_private_even_when_git_records_an_absence() {
+    for mode in ["tracked", "untracked", "ignored"] {
+        let work = Workspace::new();
+        support::git(&work.root, &["init", "-q"]);
+        fs::write(
+            work.root.join(".gitignore"),
+            if mode == "ignored" { ".npmrc" } else { "" },
+        )
+        .unwrap();
+        support::git(&work.root, &["add", ".gitignore"]);
+        fs::write(
+            work.root.join(".npmrc"),
+            "registry=https://example.invalid/",
+        )
+        .unwrap();
+        if mode == "tracked" {
+            support::git(&work.root, &["add", "-f", "--", ".npmrc"]);
+        }
+        work.record("check", "cat .npmrc >/dev/null");
+        let stored = read_proof_file(&work.root.join(".stoop/proofs/check.json"));
+        let proof = &stored["proofs"][0];
+        let config = proof["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["path"] == ".npmrc")
+            .unwrap();
+        assert_eq!(config["id"] == "a", mode != "tracked", "{mode}");
+        fs::remove_file(work.root.join(".npmrc")).unwrap();
+        let into = work.base.join("payload");
+        let out = work.pack(&into, &["--key", "check", "--proof", &proof_digest(proof)]);
+        assert!(out.status.success(), "{}", text(&out));
+        assert!(
+            text(&out).contains("1 path, 0 text"),
+            "{mode}: {}",
+            text(&out)
+        );
+        assert!(!text(&out).contains(".npmrc"));
+        assert!(!into.exists());
+    }
+}
+
+#[test]
 fn secret_guard_refusals_report_path_vs_text_counts_without_leaking_names_or_paths() {
     let work = Workspace::new();
     let token_val = "verysecret_token_value_123456";

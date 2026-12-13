@@ -121,6 +121,13 @@ impl Recorder {
             .as_mut()
             .unwrap()
             .entry(path.to_path_buf())
+            .and_modify(|first| {
+                // A second lookup can succeed even if the file is gone again
+                // by the time we check the first observation.
+                if matches!(first.seen, Seen::Absent) && !matches!(seen, Seen::Absent) {
+                    first.appeared = true;
+                }
+            })
             .or_insert(Observation {
                 seen,
                 route_physical: true,
