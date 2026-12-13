@@ -81,6 +81,9 @@ jobs:
           # One command, two observed input states in the same workflow run.
           # The second publisher must not lose its pass to a name collision.
           printf '%s\n' "$PEER_SAMPLE" > e2e-input
+          # In a Git checkout a new untracked path counts as absent. Stage the
+          # fixture in this disposable checkout so its actual bytes count.
+          git update-index --add -- e2e-input
           log="$RUNNER_TEMP/peer.log"
           trap 'cat "$log" >&2 || true' ERR
           # The CLI under test must be the binary the Action just installed.
@@ -97,6 +100,8 @@ jobs:
           if [[ "$GITHUB_JOB" == peer_record* ]]; then
             grep -Fq 'stoop: shared a pass for' "$log"
             test -f .e2e-marker
+            jq -e '.proofs[0].inputs | any(.path == "e2e-input" and (.id | startswith("f:")))' \
+              "$STOOP_STORE"/proofs/sh-*.json
           else
             grep -Fq 'stoop: skip sh-' "$log"
             grep -Fq 'stoop: replaying' "$log"
@@ -214,6 +219,7 @@ jobs:
           # A proof of its own for the same outputs: another key, and an input the first one did not read.
           export E2E_KEY=outputs-e2e-again
           printf 'second recording\n' > e2e-input
+          git update-index --add -- e2e-input
           ./action/fixtures/outputs-e2e-run.sh 2> "$log"
           cat "$log"
           grep -Fq 'stoop: run outputs-e2e-again' "$log"
@@ -367,6 +373,7 @@ jobs:
           logkey="stoop-outputs-v2-$REPUBLISHED_LOG"
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$logkey&ref=$GITHUB_REF" --jq .total_count)" = 1
           printf 'second recording\n' > e2e-input
+          git update-index --add -- e2e-input
           stdout="$RUNNER_TEMP/e2e.out"
           ./action/fixtures/outputs-e2e-run.sh > "$stdout" 2> "$log"
           cat "$log"
