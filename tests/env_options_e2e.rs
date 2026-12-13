@@ -306,3 +306,74 @@ fn commands_that_are_not_ci_steps_ignore_the_variables() {
     let out = command.output().unwrap();
     assert!(out.status.success(), "{}", text(&out));
 }
+
+const WORKFLOW: &str = "run: echo $GITHUB_RUN_ID\n";
+
+#[test]
+fn files_matching_an_env_mention_ignore_pattern_are_not_read_for_names() {
+    let w = Ws::new("mention-ignore");
+    w.write("wf.yml", WORKFLOW);
+    let script = "cat wf.yml > out.txt";
+    let flags = ["--key", "m", "--env-mention-ignore", "wf.yml"];
+    w.record(&flags, &[("GITHUB_RUN_ID", "1")], script);
+    assert!(w.would_skip(&flags, &[("GITHUB_RUN_ID", "2")], script));
+    // Control: without the pattern the file names the variable, so a change is noticed.
+    let control = Ws::new("mention-ignore-control");
+    control.write("wf.yml", WORKFLOW);
+    control.record(&["--key", "m"], &[("GITHUB_RUN_ID", "1")], script);
+    assert!(!control.would_skip(&["--key", "m"], &[("GITHUB_RUN_ID", "2")], script));
+    // An ignored file is still an input: changing it runs the command again.
+    w.write("wf.yml", "run: echo changed\n");
+    assert!(!w.would_skip(&flags, &[("GITHUB_RUN_ID", "1")], script));
+}
+
+#[test]
+fn a_proof_recorded_with_a_mention_ignore_set_is_not_reused_with_another() {
+    let w = Ws::new("mention-ignore-set");
+    w.write("wf.yml", WORKFLOW);
+    let script = "cat wf.yml > out.txt";
+    let env = [("GITHUB_RUN_ID", "1")];
+    let flags = ["--key", "s", "--env-mention-ignore", "wf.yml"];
+    w.record(&flags, &env, script);
+    assert!(w.would_skip(&flags, &env, script));
+    // The files and the environment are unchanged; only the pattern set differs.
+    assert!(!w.would_skip(&["--key", "s"], &env, script));
+    assert!(!w.would_skip(
+        &["--key", "s", "--env-mention-ignore", "other"],
+        &env,
+        script
+    ));
+    let out = w.stoop("explain", &["--key", "s"], &env, script);
+    assert!(text(&out).contains("env mention ignore"), "{}", text(&out));
+}
+
+#[test]
+fn an_env_mention_ignore_variable_is_the_same_as_its_flag() {
+    let w = Ws::new("mention-ignore-variable");
+    w.write("wf.yml", WORKFLOW);
+    let script = "cat wf.yml > out.txt";
+    w.record(
+        &["--key", "v", "--env-mention-ignore", "wf.yml"],
+        &[("GITHUB_RUN_ID", "1")],
+        script,
+    );
+    let env = [
+        ("STOOP_ENV_MENTION_IGNORE", "wf.yml"),
+        ("GITHUB_RUN_ID", "2"),
+    ];
+    assert!(w.would_skip(&["--key", "v"], &env, script));
+}
+
+#[test]
+fn a_module_that_only_exports_is_not_an_environment_dump() {
+    let w = Ws::new("esm-export");
+    w.write("mod.mjs", "export default 1;\nexport const mode = 'x';\n");
+    let script = "cat mod.mjs > out.txt";
+    w.record(&["--key", "e"], &[("UNRELATED_VAR", "1")], script);
+    assert!(w.would_skip(&["--key", "e"], &[("UNRELATED_VAR", "2")], script));
+    // Control: a file that dumps the environment counts every variable.
+    let control = Ws::new("esm-export-control");
+    control.write("mod.mjs", "export -p\n");
+    control.record(&["--key", "e"], &[("UNRELATED_VAR", "1")], script);
+    assert!(!control.would_skip(&["--key", "e"], &[("UNRELATED_VAR", "2")], script));
+}

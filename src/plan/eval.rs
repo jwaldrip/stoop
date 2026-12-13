@@ -1011,6 +1011,18 @@ fn evaluate(
                 stop!(decision(Code::Unplannable, detail));
             }
         }
+        if proof
+            .env_relevance
+            .as_ref()
+            .is_some_and(|relevance| !relevance.mention_ignore.is_empty())
+        {
+            stop!(decision(
+                Code::Unplannable,
+                format!(
+                    "step {index}: its environment scan skipped files by --env-mention-ignore, which the planner cannot check"
+                ),
+            ));
+        }
         if let Some(name) = proof.env_relevance.as_ref().and_then(|relevance| {
             relevance
                 .reasons
@@ -1714,6 +1726,24 @@ mod tests {
         let result = f.decide(BTreeMap::new());
         assert!(result.skip, "{}", result.detail);
         assert_eq!(result.code, Code::Proved);
+    }
+
+    #[test]
+    fn a_proof_that_skipped_files_by_mention_ignore_is_not_plannable() {
+        let mut f = Fixture::new();
+        let mut p = overlay_proof(vec![]);
+        f.install(vec![p.clone()]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        p.env_relevance.as_mut().unwrap().mention_ignore = vec!["docs".into()];
+        replace_first(&mut f, p);
+        let result = f.decide(BTreeMap::new());
+        assert!(!result.skip);
+        assert_eq!(result.code, Code::Unplannable);
+        assert!(
+            result.detail.contains("--env-mention-ignore"),
+            "{}",
+            result.detail
+        );
     }
 
     #[test]
@@ -3231,6 +3261,7 @@ mod tests {
             &p.inputs,
             &[],
             "",
+            &[],
             &[],
         ));
         f.install(vec![p]);

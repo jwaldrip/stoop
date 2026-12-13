@@ -245,6 +245,28 @@ impl Ignore {
         Ignore { rules, patterns }
     }
 
+    /// Exactly `patterns`, without the path defaults. Blank and `#` lines are skipped as in a
+    /// `.stoopignore`, and a trailing `/` is dropped. `patterns()` returns what was kept.
+    pub(crate) fn only(patterns: &[String]) -> Ignore {
+        let mut rules = Vec::new();
+        let mut kept = Vec::new();
+        for pattern in patterns {
+            let pattern = pattern.trim().trim_end_matches('/');
+            if pattern.is_empty() || pattern.starts_with('#') {
+                continue;
+            }
+            kept.push(pattern.to_string());
+            rules.push(Rule {
+                pat: pattern.as_bytes().to_vec(),
+                anchored: pattern.contains('/'),
+            });
+        }
+        Ignore {
+            rules,
+            patterns: kept,
+        }
+    }
+
     /// A copy that also ignores `pattern`. No proof stores it.
     #[cfg(target_os = "linux")]
     pub(crate) fn with_transient(&self, pattern: &str) -> Ignore {
