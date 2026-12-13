@@ -13,6 +13,8 @@ mod gha;
 mod gitprobe;
 #[allow(dead_code)]
 mod gittree;
+#[cfg(unix)]
+mod guard_diag;
 mod http;
 mod ignore;
 mod input;
@@ -1280,6 +1282,15 @@ fn store_command(args: &[OsString]) -> i32 {
     }
 }
 
+/// One line of counts for the proofs the path guard refused, by how each proof held the name and
+/// the class of rule that named it. It never names a file: see `guard_diag`.
+#[cfg(unix)]
+fn report_guard_counts(counts: &guard_diag::Counts) {
+    if !counts.is_empty() {
+        println!("stoop: guard path refusals: {}", counts.render());
+    }
+}
+
 /// `stoop store pack|merge`: the proofs a job hands to jobs on other refs, and the proofs it takes
 /// from them. `pack` writes only into a directory that does not exist yet. It also copies the log
 /// and output bundles the packed proofs name, from the outputs store the proofs were recorded with,
@@ -1356,6 +1367,7 @@ fn relay_store_command(
                             kept.secret_path,
                             kept.secret_text
                         );
+                        report_guard_counts(&kept.path_counts);
                         0
                     }
                     Ok((kept, Some(selected_proof))) => {
@@ -1405,6 +1417,7 @@ fn relay_store_command(
                                     kept.secret_path,
                                     kept.secret_text
                                 );
+                                report_guard_counts(&kept.path_counts);
                                 if packed.bundles > 0 {
                                     println!(
                                         "stoop: packed {} bundles ({} bytes); left out {}",
@@ -1441,6 +1454,7 @@ fn relay_store_command(
                         kept.secret_path,
                         kept.secret_text
                     );
+                    report_guard_counts(&kept.path_counts);
                     // A payload is proofs and bundles. The ignore file a store keeps for itself is
                     // no part of it, and the consumer refuses an entry it does not know.
                     let _ = std::fs::remove_file(into.join(".gitignore"));

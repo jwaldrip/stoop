@@ -113870,6 +113870,13 @@ function shareBackend() {
   };
 }
 
+// shared/guard-vocabulary.json
+var guard_vocabulary_default = { v: 1, kinds: ["tracked-input", "external-input", "observed-absent", "untracked-marker", "output", "collapsed-parent"], categories: ["docker-config", "aws-dir", "ssh-dir", "gnupg-dir", "env-file", "credential-config", "credentials-name", "ssh-key", "key-material", "terraform-state", "hidden"] };
+
+// src/lib/peer-relay.js
+var GUARD_KINDS = new Set(guard_vocabulary_default.kinds);
+var GUARD_CATEGORIES = new Set(guard_vocabulary_default.categories);
+
 // src/lib/store.js
 var import_node_crypto5 = require("node:crypto");
 var import_promises6 = require("node:fs/promises");

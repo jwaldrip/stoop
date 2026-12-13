@@ -499,6 +499,9 @@ pub(crate) struct RelaySelection {
     /// The cache entries the kept proofs name: the digest of each set of outputs and of each log.
     /// A job that restores one of these proofs needs the entry, so they travel with the proofs.
     pub contents: std::collections::BTreeSet<String>,
+    /// What the path guard refused in those proofs, by observation kind and rule class. Counts
+    /// only: no name is kept.
+    pub path_counts: crate::guard_diag::Counts,
 }
 
 /// What merging a relay payload added to a store.
@@ -519,6 +522,52 @@ enum SecretRefusal {
     Path,
 }
 
+/// What the path guard refuses in a proof, counted by how the proof holds each name and the class
+/// of rule that names it. A name is never part of a count. The result is empty exactly when the
+/// proof is clean of path refusals: `relay_secret` decides on it.
+#[cfg(unix)]
+fn path_counts(
+    guard: &std::sync::Arc<crate::capture_guard::Guard>,
+    proof: &Proof,
+) -> crate::guard_diag::Counts {
+    use crate::guard_diag::{Counts, Kind, HIDDEN};
+    let mut counts = Counts::default();
+    if proof.collapsed_protected_read {
+        counts.add(Kind::CollapsedParent, HIDDEN);
+    }
+    for item in &proof.inputs {
+        let Some(category) = guard.path_class(&item.path, false) else {
+            continue;
+        };
+        // `a` alone also describes a real, untracked file. A failed lookup both the observer and
+        // the post-run check saw, for one of the fixed config names, is not refused. Older proofs
+        // have no observation evidence, so they keep the original refusal.
+        let witnessed = item.id == "a"
+            && item.oid.is_none()
+            && item.oid_basis.is_none()
+            && proof.missing_configs.contains(&item.path);
+        if witnessed && crate::capture_guard::standard_config_probe(&item.path) {
+            continue;
+        }
+        let kind = if witnessed {
+            Kind::ObservedAbsent
+        } else if item.id == "a" {
+            Kind::UntrackedMarker
+        } else if item.path.starts_with('/') {
+            Kind::ExternalInput
+        } else {
+            Kind::TrackedInput
+        };
+        counts.add_path(kind, category);
+    }
+    for item in &proof.outputs {
+        if let Some(category) = guard.path_class(&item.path, false) {
+            counts.add_path(Kind::Output, category);
+        }
+    }
+    counts
+}
+
 /// Whether the guard refuses anything a proof says: its text, or a path it read or wrote.
 #[cfg(unix)]
 fn relay_secret(
@@ -532,21 +581,7 @@ fn relay_secret(
     {
         return Ok(SecretRefusal::Text);
     }
-    if proof.collapsed_protected_read {
-        return Ok(SecretRefusal::Path);
-    }
-    let protected = |item: &Input| guard.path_refusal(&item.path, false).is_some();
-    // `a` alone also describes a real, untracked file. Older proofs have no
-    // observation evidence, so they keep the original refusal.
-    if proof.inputs.iter().any(|item| {
-        protected(item)
-            && !(item.id == "a"
-                && item.oid.is_none()
-                && item.oid_basis.is_none()
-                && proof.missing_configs.contains(&item.path)
-                && crate::capture_guard::standard_config_probe(&item.path))
-    }) || proof.outputs.iter().any(protected)
-    {
+    if !path_counts(guard, proof).is_empty() {
         return Ok(SecretRefusal::Path);
     }
     Ok(SecretRefusal::None)
@@ -744,6 +779,7 @@ fn evaluate_relay_proof(
         SecretRefusal::Path => {
             selection.secret += 1;
             selection.secret_path += 1;
+            selection.path_counts.merge(&path_counts(guard, proof));
             return Ok(false);
         }
         SecretRefusal::None => {}
@@ -1796,6 +1832,7 @@ mod tests {
                 contents: ["c".repeat(64), crate::log::object_content(&"a".repeat(64))]
                     .into_iter()
                     .collect(),
+                path_counts: crate::guard_diag::Counts::parse("tracked-input/env-file=1").unwrap(),
             }
         );
         assert_eq!(identities(&payload.load("keeps")), identities(&[long]));
@@ -1861,6 +1898,84 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn path_counts_say_how_the_proof_held_each_protected_name_and_hold_no_name() {
+        use crate::guard_diag::Counts;
+        let guard = relay_guard();
+        let counts = |p: &Proof| path_counts(&guard, p).render();
+        let item = |path: &str, id: &str| Input {
+            path: path.into(),
+            id: id.into(),
+            oid: None,
+            oid_basis: None,
+        };
+
+        let mut p = proof("a");
+        p.inputs = vec![
+            item("src/credentials_helper.rs", "f:1"),
+            item("tests/fixtures/leaf.pem", "f:2"),
+            item("/home/runner/.npmrc", "f:3"),
+            item(".env.local", "a"),
+            item("package.json", "f:4"),
+        ];
+        p.outputs = vec![item("out/key.p12", "f:5"), item("out/ok.txt", "f:6")];
+        assert_eq!(
+            counts(&p),
+            "external-input/credential-config=1, output/key-material=1, \
+             tracked-input/credentials-name=1, tracked-input/key-material=1, \
+             untracked-marker/env-file=1"
+        );
+
+        // A failed lookup both the observer and the post-run check saw is told from an `a` that
+        // may be a real read of an untracked file, and the fixed config names are not refused.
+        let mut p = proof("a");
+        p.inputs = vec![
+            item(".env.local", "a"),
+            item("sub/.npmrc", "a"),
+            item(".npmrc", "a"),
+        ];
+        p.missing_configs.insert(".env.local".into());
+        p.missing_configs.insert("sub/.npmrc".into());
+        assert_eq!(
+            counts(&p),
+            "observed-absent/env-file=1, untracked-marker/credential-config=1"
+        );
+        p.missing_configs.insert(".npmrc".into());
+        assert_eq!(counts(&p), "observed-absent/env-file=1");
+        p.inputs[2].oid = Some("0".repeat(40));
+        assert_eq!(
+            counts(&p),
+            "observed-absent/env-file=1, untracked-marker/credential-config=1"
+        );
+
+        // A protected read the Git marker collapsed keeps no name and so has no class.
+        let mut p = proof("a");
+        p.collapsed_protected_read = true;
+        assert_eq!(counts(&p), "collapsed-parent/hidden=1");
+
+        // The decision and the counts cannot disagree, and a path the user allowed counts nothing.
+        let allowed = std::sync::Arc::new(
+            crate::capture_guard::Guard::new(Vec::new(), Some("*.pem"), None).unwrap(),
+        );
+        let mut p = proof("a");
+        p.inputs = vec![item("leaf.pem", "f:1")];
+        assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
+        assert_eq!(relay_secret(&allowed, &p).unwrap(), SecretRefusal::None);
+        assert_eq!(path_counts(&allowed, &p), Counts::default());
+
+        // Negative control: no name, not even a fragment, appears in what is rendered.
+        let mut p = proof("a");
+        p.inputs = vec![
+            item("zz-private-name/credentials.json", "f:1"),
+            item("zz-private-name/.env", "a"),
+        ];
+        p.outputs = vec![item("zz-private-name/server.key", "f:2")];
+        let text = counts(&p);
+        assert!(!text.contains("zz") && !text.contains("private"), "{text}");
+        assert!(Counts::parse(&text).is_some(), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn relay_zero_minimum_keeps_unmeasured_and_instant_proofs_and_separates_refusal_reasons() {
         let local = store("relay-zero-min-from");
         let payload = store("relay-zero-min-into");
@@ -1891,6 +2006,7 @@ mod tests {
                 secret_text: 1,
                 secret_path: 1,
                 contents: Default::default(),
+                path_counts: crate::guard_diag::Counts::parse("tracked-input/env-file=1").unwrap(),
             }
         );
         assert_eq!(

@@ -8,6 +8,10 @@ import {
   RELAY_LIMITS, seedBundles, ShareUnavailable, validCliKey, validProofDigest,
 } from './relay-artifacts.js';
 import {validateArtifactNextUrl} from './relay-client.js';
+import vocabulary from '../../shared/guard-vocabulary.json' with {type: 'json'};
+
+const GUARD_KINDS = new Set(vocabulary.kinds);
+const GUARD_CATEGORIES = new Set(vocabulary.categories);
 
 const COMMAND_TIMEOUT_MS = 30000;
 const MAX_SEEN_IDS = 4096;
@@ -194,6 +198,35 @@ function classifyZeroPack(stdout) {
     return 'refused by secret guard';
   }
   return 'proof not found or filtered';
+}
+
+/**
+ * The counts `store pack` prints when the path guard refused the proof: how many names of each
+ * rule class it held, and how. Every word must be on the shared lists and every count a number.
+ * Anything else is dropped whole, so a line that carried a name never reaches the job log.
+ * @returns {string | null} the validated list, or null
+ */
+export function guardCounts(stdout) {
+  const line = /^stoop: guard path refusals: ([^\r\n]*)$/m.exec(stdout);
+  if (!line) return null;
+  const items = line[1].split(', ');
+  if (items.length > GUARD_KINDS.size * GUARD_CATEGORIES.size) return null;
+  const seen = new Set();
+  for (const item of items) {
+    const parts = /^([a-z]+(?:-[a-z]+)*)\/([a-z]+(?:-[a-z]+)*)=([1-9][0-9]{0,9})$/.exec(item);
+    if (!parts || !GUARD_KINDS.has(parts[1]) || !GUARD_CATEGORIES.has(parts[2])) return null;
+    if (Number(parts[3]) > 1_000_000_000) return null;
+    const key = `${parts[1]}/${parts[2]}`;
+    if (seen.has(key)) return null;
+    seen.add(key);
+  }
+  return items.join(', ');
+}
+
+function withGuardCounts(reason, stdout) {
+  if (reason !== 'refused by secret path guard' && reason !== 'refused by secret path and text guard') return reason;
+  const counts = guardCounts(stdout);
+  return counts ? `${reason} [${counts}]` : reason;
 }
 
 function classifyPackFailure(text) {
@@ -414,7 +447,7 @@ export function createPeerCourier(options) {
       if (!packed) return failure('refused', 'pack output unrecognized');
       const proofCount = Number(packed[1]);
       const keyCount = Number(packed[2]);
-      if (proofCount === 0) return failure('refused', classifyZeroPack(packOutput));
+      if (proofCount === 0) return failure('refused', withGuardCounts(classifyZeroPack(packOutput), packOutput));
       if (proofCount !== 1 || keyCount !== 1) return failure('refused', 'unexpected packed proof count');
 
       const problem = await verifyPackedPayload(into, request.key, packOutput, limits);

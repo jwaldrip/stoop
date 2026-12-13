@@ -13,6 +13,11 @@ use std::io::{BufRead, BufReader, Write};
 const SUMMARY_LIMIT: usize = 512 * 1024;
 
 #[cfg(unix)]
+fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
+#[cfg(unix)]
 #[derive(Serialize)]
 struct Totals {
     v: u8,
@@ -49,6 +54,12 @@ struct Totals {
     lookup_ms: u64,
     command_ms: u64,
     saved_ms: u64,
+    /// Commands whose pass the path guard kept out of the relay, and what it refused in them by
+    /// `kind/category`. Counts only; absent when the guard refused nothing.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    guard_refused: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "is_zero")]
+    guard_refused_commands: u64,
 }
 
 #[cfg(unix)]
@@ -106,6 +117,8 @@ impl Totals {
             lookup_ms: 0,
             command_ms: 0,
             saved_ms: 0,
+            guard_refused: BTreeMap::new(),
+            guard_refused_commands: 0,
         }
     }
 
@@ -177,6 +190,17 @@ impl Totals {
                 .saturating_add(queued.saturating_sub(published.saturating_add(failed)));
         }
     }
+
+    fn add_guard(&mut self, guards: &BTreeMap<String, GuardGroup>) {
+        for group in guards.values() {
+            self.guard_refused_commands =
+                self.guard_refused_commands.saturating_add(group.commands);
+            for (key, count) in group.counts.iter() {
+                let slot = self.guard_refused.entry(key.to_owned()).or_default();
+                *slot = slot.saturating_add(count);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -224,6 +248,19 @@ fn report(rows: &[Row], totals: &Totals) -> String {
         text.push_str(&format!(
             "Shared publication: {}.\n\n",
             markdown(reason.message())
+        ));
+    }
+    if !totals.guard_refused.is_empty() {
+        let counts = totals
+            .guard_refused
+            .iter()
+            .map(|(key, count)| format!("{key}={count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(
+            "Path guard kept {} commands out of the relay. By observation and rule class: {}.\n\n",
+            totals.guard_refused_commands,
+            markdown(&counts)
         ));
     }
     text.push_str(&format!(
@@ -296,11 +333,54 @@ fn merge_flush(
         .or_insert(snapshot);
 }
 
+/// The commands in one scope whose pass the path guard refused, and what it refused in them.
+#[cfg(unix)]
+#[derive(Default)]
+struct GuardGroup {
+    commands: u64,
+    counts: crate::guard_diag::Counts,
+}
+
+/// The `stoop: guard-refusals` payload: counts by scope, never a name. `None` when the guard
+/// refused nothing.
+#[cfg(unix)]
+fn guard_line(job: &str, guards: &BTreeMap<String, GuardGroup>) -> Option<String> {
+    #[derive(Serialize)]
+    struct Group<'a> {
+        scope: &'a str,
+        commands: u64,
+        counts: BTreeMap<&'a str, u64>,
+    }
+    #[derive(Serialize)]
+    struct Line<'a> {
+        v: u8,
+        job: &'a str,
+        scopes: Vec<Group<'a>>,
+    }
+    if guards.is_empty() {
+        return None;
+    }
+    let line = Line {
+        v: 1,
+        job,
+        scopes: guards
+            .iter()
+            .map(|(scope, group)| Group {
+                scope,
+                commands: group.commands,
+                counts: group.counts.iter().collect(),
+            })
+            .collect(),
+    };
+    Some(serde_json::to_string(&line).expect("guard refusals serialize"))
+}
+
 #[cfg(unix)]
 pub(crate) fn print() {
-    let (rows, flushes) = match ledger::with_reader(|file| {
+    let (rows, flushes, guards) = match ledger::with_reader(|file| {
         let mut rows = Vec::new();
         let mut flushes = BTreeMap::<String, crate::pass::FlushSnapshot>::new();
+        let mut guards = BTreeMap::<String, GuardGroup>::new();
         for line in BufReader::new(file).lines() {
             let Ok(line) = line else {
                 eprintln!("stoop: ledger: invalid row; continuing");
@@ -333,18 +413,28 @@ pub(crate) fn print() {
                     continue;
                 }
             }
+            if let Ok(guard) = serde_json::from_str::<ledger::GuardRow>(&line) {
+                if guard.v == 1 && guard.kind == ledger::GUARD_ROW_KIND {
+                    if let Some(counts) = crate::guard_diag::Counts::parse(&guard.counts) {
+                        let group = guards.entry(guard.scope).or_default();
+                        group.commands = group.commands.saturating_add(1);
+                        group.counts.merge(&counts);
+                        continue;
+                    }
+                }
+            }
             eprintln!("stoop: ledger: invalid row; continuing");
         }
-        (rows, flushes)
+        (rows, flushes, guards)
     }) {
         Ok(Some(data)) => data,
-        Ok(None) => (Vec::new(), BTreeMap::new()),
+        Ok(None) => (Vec::new(), BTreeMap::new(), BTreeMap::new()),
         Err(error) => {
             eprintln!(
                 "stoop: ledger: {}; continuing",
                 crate::safe_workflow(&error.to_string())
             );
-            (Vec::new(), BTreeMap::new())
+            (Vec::new(), BTreeMap::new(), BTreeMap::new())
         }
     };
     let mut totals = Totals::new();
@@ -352,10 +442,14 @@ pub(crate) fn print() {
         totals.add(row);
     }
     totals.add_shared(&rows, &flushes);
+    totals.add_guard(&guards);
     println!(
         "stoop: totals {}",
         serde_json::to_string(&totals).expect("totals serialize")
     );
+    if let Some(line) = guard_line(&totals.job, &guards) {
+        println!("stoop: guard-refusals {line}");
+    }
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()) {
         let result = ledger::open_summary_file(std::path::Path::new(&path))
             .and_then(|mut file| file.write_all(report(&rows, &totals).as_bytes()));
