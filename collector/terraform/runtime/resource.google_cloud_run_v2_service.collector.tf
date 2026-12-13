@@ -60,6 +60,10 @@ resource "google_cloud_run_v2_service" "collector" {
         value = tostring(var.auth_routes_accepted)
       }
       env {
+        name  = "CLAIM_ROUTE_ACCEPTED"
+        value = tostring(var.claim_route_accepted)
+      }
+      env {
         name  = "PUBLIC_ORIGIN"
         value = module.contract.public_origin
       }
@@ -72,24 +76,8 @@ resource "google_cloud_run_v2_service" "collector" {
         value = module.contract.report_audience
       }
       env {
-        name  = "REPORT_REPOSITORY_IDS"
-        value = join(",", module.contract.report_repository_ids)
-      }
-      env {
-        name  = "REPORT_OWNER_ID"
-        value = "43164"
-      }
-      env {
-        name  = "REPORT_CI_WORKFLOW"
-        value = "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main"
-      }
-      env {
-        name  = "REPORT_COLLECTOR_WORKFLOW"
-        value = "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main"
-      }
-      env {
-        name  = "REPORT_PROOF_WORKFLOW"
-        value = "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main"
+        name  = "REPORT_ADMISSIONS"
+        value = join(",", compact([module.contract.primary_report_admission, var.report_extra_admissions]))
       }
       env {
         name = "PKEY_SECRET"

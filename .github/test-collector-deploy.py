@@ -146,14 +146,33 @@ fi
         self.assertEqual(caller_text.count("./.github/workflows/collector-deploy.yml"), 1)
         self.assertNotIn("false && !cancelled()", caller_text)
         self.assertIn("!cancelled() && github.event_name == 'push'", caller_text)
-        self.assertIn("test:\n    if: github.event_name == 'pull_request'", caller_text)
-        self.assertIn("test_main:\n    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n    permissions:\n      contents: read\n    env:\n      STOOP_REPORT: \"off\"", caller_text)
-        self.assertNotIn("METRICS_CI_REPORT", caller_text)
-        self.assertIn("steps: *collector_test_steps", caller_text)
         ci_text = (WORKFLOW.parent / "ci.yml").read_text()
-        self.assertIn("lint:\n    if: github.event_name == 'pull_request'\n    name: fmt and clippy (Linux)", ci_text)
-        self.assertIn("lint_main:\n    name: fmt and clippy (Linux main)\n    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n    permissions:\n      contents: read\n      id-token: write", ci_text)
-        self.assertIn("steps: *lint_steps", ci_text)
+        for workflow, job, steps in ((caller_text, "test", "collector_test_steps"), (ci_text, "lint", "lint_steps")):
+            def variant(suffix):
+                return re.search(rf"(?ms)^  {job}{suffix}:\n(.*?)(?=^  \w|\Z)", workflow).group(1)
+            plain, reporting, main = variant(""), variant("_pr"), variant("_main")
+            self.assertNotIn("id-token:", plain)
+            self.assertIn('STOOP_REPORT: "off"', plain)
+            self.assertIn(f"steps: &{steps}", plain)
+            for key, value in (
+                ("github.repository_id", "'1461965814'"),
+                ("github.event.pull_request.head.repo.full_name", "github.repository"),
+                ("github.actor", "'dependabot[bot]'"),
+                ("github.event.pull_request.user.login", "'dependabot[bot]'"),
+                ("vars.METRICS_CI_REPORT", "'off'"),
+            ):
+                positive = "==" if key.endswith(("repository_id", "full_name")) else "!="
+                self.assertIn(f"{key} {positive} {value}", reporting)
+                self.assertIn(f"{key} {'!=' if positive == '==' else '=='} {value}", plain)
+            for pr_job in (plain, reporting):
+                self.assertIn("github.event_name == 'pull_request' &&", pr_job)
+            self.assertIn("if: github.event_name == 'push' && github.ref == 'refs/heads/main'", main)
+            self.assertIn("vars.METRICS_CI_REPORT != 'off' && 'end' || 'off'", reporting)
+            self.assertIn("env: *reporting", main)
+            for enabled in (reporting, main):
+                self.assertIn("permissions:\n      contents: read\n      id-token: write", enabled)
+                self.assertIn(f"steps: *{steps}", enabled)
+            self.assertIn("continue-on-error: true\n        timeout-minutes: 1\n        run: stoop report", plain)
         self.assertIn("needs.test_main.outputs.ran == 'true' && needs.terraform.outputs.ran == 'true'", caller_text)
         self.assertIn("STOOP_FULL: ${{ github.event_name == 'push' && '1' || '0' }}", caller_text)
         self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", caller_text)
@@ -427,7 +446,7 @@ esac
     def test_plan_and_proof_contract(self):
         self.assertEqual(
             set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),
-            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256"},
+            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_EXTRA_ADMISSIONS"},
         )
         for action in re.findall(r"(?m)^      - uses: ([^\s#]+)", TEXT):
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
@@ -456,7 +475,7 @@ esac
         reusable = TEXT.partition("\npermissions: {}")[0]
         self.assertIn(
             "      auth_routes_accepted:\n"
-            "        description: Whether authenticated claim and delete requests are accepted\n"
+            "        description: Whether authenticated delete requests are accepted\n"
             "        value: ${{ jobs.deploy.outputs.auth_routes_accepted }}",
             reusable,
         )
@@ -466,12 +485,14 @@ esac
         proof_section = TEXT.partition("      - name: Exercise public endpoints\n")[2].partition("      - name: ")[0]
         self.assertIn("          SERVICE_URI: ${{ needs.deploy.outputs.service_uri }}", proof_section)
         self.assertIn("          AUTH_ROUTES_ACCEPTED: ${{ needs.deploy.outputs.auth_routes_accepted }}", proof_section)
+        self.assertIn("          CLAIM_ROUTE_ACCEPTED: ${{ needs.deploy.outputs.claim_route_accepted }}", proof_section)
+        self.assertEqual(TEXT.count("TF_VAR_report_extra_admissions: ${{ secrets.METRICS_REPORT_EXTRA_ADMISSIONS }}"), 2)
         proof = step_script("Exercise public endpoints")
         commands = [line.strip() for line in proof.splitlines() if line.strip().startswith("collector/scripts/live-proof.sh ")]
         self.assertEqual(commands, [
-            'collector/scripts/live-proof.sh -origin "$SERVICE_URI" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -badge-reads-accepted "$BADGE_READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"',
-            'collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -badge-reads-accepted "$BADGE_READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED"',
-            'collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -badge-reads-accepted "$BADGE_READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED" -report-token -report-audience "$REPORT_AUDIENCE" -claim -claim-audience "$PUBLIC_ORIGIN"',
+            'collector/scripts/live-proof.sh -origin "$SERVICE_URI" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -badge-reads-accepted "$BADGE_READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED" -claim-route-accepted "$CLAIM_ROUTE_ACCEPTED"',
+            'collector/scripts/live-proof.sh -origin "$HOSTING_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -badge-reads-accepted "$BADGE_READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED" -claim-route-accepted "$CLAIM_ROUTE_ACCEPTED"',
+            'collector/scripts/live-proof.sh -origin "$PUBLIC_ORIGIN" -reports-accepted "$REPORTS_ACCEPTED" -reads-accepted "$READS_ACCEPTED" -badge-reads-accepted "$BADGE_READS_ACCEPTED" -auth-routes-accepted "$AUTH_ROUTES_ACCEPTED" -claim-route-accepted "$CLAIM_ROUTE_ACCEPTED" -report-token -report-audience "$REPORT_AUDIENCE" -claim -claim-audience "$PUBLIC_ORIGIN"',
         ])
         self.assertNotIn("/v1/totals", TEXT)
 
@@ -491,6 +512,7 @@ case "$4" in
   auth_routes_accepted)
     [[ "${MOCK_AUTH_MISSING:-false}" != true ]] || exit 91
     printf '%s' "${MOCK_AUTH_VALUE-false}" ;;
+  claim_route_accepted) printf '%s' "${MOCK_CLAIM_VALUE-false}" ;;
   *) exit 92 ;;
 esac
 ''',
@@ -517,7 +539,7 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.output_text(), "")
         self.assertNotIn("deployed=true", result.stdout)
-        for env in ({"MOCK_BADGE_VALUE": "yes"}, {"MOCK_REPORT_AUDIENCE": "https://example.com/v1/reports"}):
+        for env in ({"MOCK_BADGE_VALUE": "yes"}, {"MOCK_CLAIM_VALUE": "yes"}, {"MOCK_REPORT_AUDIENCE": "https://example.com/v1/reports"}):
             self.output.unlink(missing_ok=True)
             result = self.run_step("Publish deployment outputs", **(common | env))
             self.assertNotEqual(result.returncode, 0)
@@ -546,13 +568,14 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
                     "BADGE_READS_ACCEPTED": "false",
                     "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
                     "AUTH_ROUTES_ACCEPTED": value,
+                    "CLAIM_ROUTE_ACCEPTED": value,
                     "PROOF_STUB": str(self.directory / "proof"),
                     "PROOF_CALLS": str(calls),
                 }
                 result = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True,
                                         text=True, timeout=20, check=False)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                common = f"-reports-accepted false -reads-accepted false -badge-reads-accepted false -auth-routes-accepted {value}"
+                common = f"-reports-accepted false -reads-accepted false -badge-reads-accepted false -auth-routes-accepted {value} -claim-route-accepted {value}"
                 self.assertEqual(calls.read_text().splitlines(), [
                     f"-origin https://stoop-metrics-test.run.app {common}",
                     f"-origin https://stoop-example-metrics.web.app {common}",

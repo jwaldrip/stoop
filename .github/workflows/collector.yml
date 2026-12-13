@@ -18,8 +18,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Forks, Dependabot and opted-out PRs use the same steps without token permission.
   test:
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.repository_id != '1461965814' || github.event.pull_request.head.repo.full_name != github.repository ||
+       github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]' ||
+       vars.METRICS_CI_REPORT == 'off')
     env:
       STOOP_REPORT: "off"
     runs-on: ubuntu-latest
@@ -135,6 +140,8 @@ jobs:
       - name: Report job metrics
         if: ${{ always() && !cancelled() && steps.scope.outputs.run == 'true' && env.STOOP_REPORT == 'end' && steps.stoop_setup.outcome == 'success' }}
         # stoop: unwrapped -- sending a report is a side effect
+        continue-on-error: true
+        timeout-minutes: 1
         run: stoop report
       - name: Stop local emulator
         if: always() && steps.scope.outputs.run == 'true'
@@ -142,12 +149,27 @@ jobs:
           if test -f "$RUNNER_TEMP/firestore.pid"; then kill "$(cat "$RUNNER_TEMP/firestore.pid")" || true; fi
           if test -f "$RUNNER_TEMP/storage.pid"; then kill "$(cat "$RUNNER_TEMP/storage.pid")" || true; fi
 
+  test_pr:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository_id == '1461965814' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' &&
+      vars.METRICS_CI_REPORT != 'off'
+    permissions:
+      contents: read
+      id-token: write
+    env: &reporting
+      STOOP_REPORT: ${{ github.repository_id == '1461965814' && vars.METRICS_CI_REPORT != 'off' && 'end' || 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps: *collector_test_steps
+
   test_main:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
-    env:
-      STOOP_REPORT: "off"
+      id-token: write
+    env: *reporting
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -226,3 +248,4 @@ jobs:
     uses: ./.github/workflows/collector-deploy.yml
     secrets:
       METRICS_OWNER_PRINCIPAL_SHA256: ${{ secrets.METRICS_OWNER_PRINCIPAL_SHA256 }}
+      METRICS_REPORT_EXTRA_ADMISSIONS: ${{ secrets.METRICS_REPORT_EXTRA_ADMISSIONS }}

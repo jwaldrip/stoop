@@ -25,10 +25,11 @@ func (s stalledReadStore) Aggregate(ctx context.Context, _ store.Filter) (store.
 	close(s.cancelled)
 	return store.Agg{}, store.ErrUnavailable
 }
+
 func TestReadDeadlineCancelsStalledBackend(t *testing.T) {
 	cancelled := make(chan struct{})
 	db := stalledReadStore{memory.New(), cancelled}
-	h := &Handler{Reads: totals.New(db, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
+	h := &Handler{Reads: totals.New(db, nil, []string{strings.Repeat("a", 26)}), Limits: limits.New(nil), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
 	w := httptest.NewRecorder()
 	start := time.Now()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".svg", nil))

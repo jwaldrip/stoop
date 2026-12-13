@@ -40,8 +40,17 @@ func (v reportVerifier) Verify(context.Context, string) (oidc.Identity, error) {
 }
 
 func fixture() *Handler {
-	return &Handler{Ingest: ingest.New(memory.New(), make([]byte, 32), nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportVerifier: reportVerifier{subject: oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123"}}, ReportRepositories: map[string]struct{}{"*": {}}, ReportsAccepted: true, DeveloperReportsAccepted: true}
+	return &Handler{Ingest: ingest.New(memory.New(), make([]byte, 32), nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportVerifier: reportVerifier{subject: testIdentity()}, ReportPolicy: testPolicy(), ReportsAccepted: true, DeveloperReportsAccepted: true}
 }
+
+func testIdentity() oidc.Identity {
+	return oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123", WorkflowRef: "Example/Repo/.github/workflows/ci.yml@refs/heads/main", Ref: "refs/heads/main", EventName: "push"}
+}
+
+func testPolicy() *ReportPolicy {
+	return &ReportPolicy{Admissions: []Admission{{RepositoryID: "1296269", OwnerID: "42"}, {RepositoryID: "999", OwnerID: "42"}}}
+}
+
 func request(h *Handler, body []byte, contentType string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(body))
 	r.Header.Set("Content-Type", contentType)
@@ -50,6 +59,7 @@ func request(h *Handler, body []byte, contentType string) *httptest.ResponseReco
 	h.ServeHTTP(w, r)
 	return w
 }
+
 func TestStatusAndBodyRules(t *testing.T) {
 	h := fixture()
 	valid := sample(schema.GitHubActions)
@@ -65,7 +75,9 @@ func TestStatusAndBodyRules(t *testing.T) {
 		content string
 		code    int
 	}{
-		{"bad media", valid, "text/plain", 415}, {"malformed", []byte(`{"bad":1}`), "application/json", 400}, {"oversized", bytes.Repeat([]byte("x"), 1025), "application/json", 413},
+		{"bad media", valid, "text/plain", 415},
+		{"malformed", []byte(`{"bad":1}`), "application/json", 400},
+		{"oversized", bytes.Repeat([]byte("x"), 1025), "application/json", 413},
 		{"duplicate", bytes.Replace(valid, []byte(`"v":1`), []byte(`"v":1,"v":1`), 1), "application/json", 400},
 		{"extra", bytes.Replace(valid, []byte(`"v":1`), []byte(`"v":1,"extra":1`), 1), "application/json", 400},
 		{"source", sample("invalid"), "application/json", 400},
@@ -131,6 +143,7 @@ type panicStore struct{ store.Store }
 func (panicStore) Update(context.Context, func(store.Tx) error) error {
 	panic("planted-secret-in-panic")
 }
+
 func TestLogsNeverContainRequestOrPanic(t *testing.T) {
 	h := fixture()
 	h.Ingest = ingest.New(panicStore{memory.New()}, make([]byte, 32), nil)
@@ -152,12 +165,13 @@ func TestLogsNeverContainRequestOrPanic(t *testing.T) {
 		}
 	}
 }
+
 func TestInstanceLimit(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	h := fixture()
 	h.Limits = limits.New(func() time.Time { return now })
 	body := sample(schema.GitHubActions)
-	for range 60 {
+	for range 150 {
 		if got := request(h, body, "application/json").Code; got != 204 {
 			t.Fatalf("unexpected status %d", got)
 		}
@@ -165,7 +179,7 @@ func TestInstanceLimit(t *testing.T) {
 	if got := request(h, body, "application/json").Code; got != 429 {
 		t.Fatalf("limit=%d", got)
 	}
-	h.repoLimits["1296269"] = repoWindow{start: time.Now().Add(-time.Minute), count: 60}
+	h.repoLimits["1296269"] = repoWindow{start: time.Now().Add(-time.Minute), count: 150}
 	now = now.Add(time.Minute)
 	if got := request(h, body, "application/json").Code; got != 204 {
 		t.Fatalf("refill=%d", got)
@@ -177,7 +191,7 @@ func TestAuthenticatedReports(t *testing.T) {
 	h := fixture()
 	db := &countingAuthStore{Store: memory.New()}
 	h.Ingest = ingest.New(db, make([]byte, 32), nil)
-	h.ReportRepositories = map[string]struct{}{"1296269": {}}
+	h.ReportPolicy = testPolicy()
 	call := func(auth []string, body []byte) int {
 		r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
@@ -196,7 +210,7 @@ func TestAuthenticatedReports(t *testing.T) {
 			t.Fatalf("malformed authorization=%d", got)
 		}
 	}
-	subject := oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123"}
+	subject := testIdentity()
 	h.ReportVerifier = reportVerifier{err: oidc.ErrInvalid}
 	for range 300 {
 		if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 401 {
@@ -268,10 +282,132 @@ func TestAuthenticatedReports(t *testing.T) {
 	}
 }
 
+func TestAdmittedEventsAndDelegatedSourceDedup(t *testing.T) {
+	direct := testIdentity()
+	for _, tc := range []struct {
+		event, ref, file string
+	}{
+		{"push", "refs/heads/main", "collector.yml"},
+		{"pull_request", "refs/pull/23/merge", "ci.yml"},
+		{"merge_group", "refs/heads/gh-readonly-queue/main/pr-23", "ci.yml"},
+	} {
+		s := direct
+		s.EventName, s.Ref = tc.event, tc.ref
+		s.WorkflowRef = s.Repository + "/.github/workflows/" + tc.file + "@" + tc.ref
+		if ok, delegated := testPolicy().allows(s); !ok || delegated {
+			t.Fatalf("refused direct %s %s", tc.event, tc.ref)
+		}
+	}
+	for _, ref := range []string{"refs/pull/0/merge", "refs/pull/01/merge", "refs/pull/23/head", "refs/heads/gh-readonly-queue/main/"} {
+		s := direct
+		s.Ref, s.EventName = ref, "pull_request"
+		if strings.Contains(ref, "gh-readonly") {
+			s.EventName = "merge_group"
+		}
+		s.WorkflowRef = s.Repository + "/.github/workflows/ci.yml@" + ref
+		if ok, _ := testPolicy().allows(s); ok {
+			t.Fatalf("accepted invalid ref %s", ref)
+		}
+	}
+
+	db := &countingAuthStore{Store: memory.New()}
+	h := fixture()
+	h.Ingest = ingest.New(db, make([]byte, 32), nil)
+	delegated := direct
+	delegated.RepositoryID = "999"
+	delegated.EventName = "workflow_run"
+	delegated.WorkflowRef = "Example/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+	call := func(s oidc.Identity, source string, headers []string) int {
+		h.ReportVerifier = reportVerifier{subject: s}
+		r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(sample(source)))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
+		for _, header := range headers {
+			r.Header.Add("X-Stoop-Source-Check-Run-Id", header)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, headers := range [][]string{nil, {""}, {"0"}, {"01"}, {"+1"}, {"1,2"}, {"123", "124"}, {strings.Repeat("9", 21)}} {
+		if got := call(delegated, schema.GitHubActions, headers); got != 400 {
+			t.Fatalf("bad delegated header status=%d", got)
+		}
+	}
+	if got := call(direct, schema.GitHubActions, []string{"123"}); got != 400 {
+		t.Fatalf("direct source header status=%d", got)
+	}
+	if got := call(delegated, schema.Developer, []string{"12"}); got != 400 {
+		t.Fatalf("delegated developer status=%d", got)
+	}
+	bad := delegated
+	bad.CheckRunID = "0"
+	if got := call(bad, schema.GitHubActions, []string{"12"}); got != 401 {
+		t.Fatalf("bad caller check run status=%d", got)
+	}
+	bad = delegated
+	bad.OwnerID = "43"
+	if got := call(bad, schema.GitHubActions, []string{"12"}); got != 410 {
+		t.Fatalf("crossed owner status=%d", got)
+	}
+	for name, mutate := range map[string]func(*oidc.Identity){
+		"wrong event": func(s *oidc.Identity) { s.EventName = "push" },
+		"wrong ref":   func(s *oidc.Identity) { s.Ref = "refs/heads/other" },
+		"wrong repository in workflow": func(s *oidc.Identity) {
+			s.WorkflowRef = "Other/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+		},
+		"wrong workflow": func(s *oidc.Identity) { s.WorkflowRef = "Example/Repo/.github/workflows/ci.yml@refs/heads/main" },
+		"reusable workflow": func(s *oidc.Identity) {
+			s.JobWorkflowRef = "Other/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+		},
+		"crossed repo": func(s *oidc.Identity) { s.RepositoryID = "1296269" },
+	} {
+		bad = delegated
+		mutate(&bad)
+		if got := call(bad, schema.GitHubActions, []string{"12"}); got != 410 {
+			t.Fatalf("%s status=%d", name, got)
+		}
+	}
+	if db.calls != 0 {
+		t.Fatalf("invalid requests reached store %d times", db.calls)
+	}
+	for _, id := range []string{"12", "12", "13"} {
+		if got := call(delegated, schema.GitHubActions, []string{id}); got != 204 {
+			t.Fatalf("delegated report status=%d", got)
+		}
+	}
+	if got := call(direct, schema.GitHubActions, nil); got != 204 {
+		t.Fatalf("direct report status=%d", got)
+	}
+	for _, tc := range []struct {
+		repo string
+		jobs int64
+	}{{"999", 2}, {"1296269", 1}} {
+		project, _ := identity.RepositoryIDProject(tc.repo)
+		pkey, _ := identity.PKey(make([]byte, 32), project)
+		agg, err := db.Aggregate(context.Background(), store.Filter{PKey: pkey, Source: store.CI, Days: []string{time.Now().UTC().Format("2006-01-02")}})
+		if err != nil || agg.Jobs != tc.jobs || agg.Counters.Checks != tc.jobs {
+			t.Fatalf("report totals for admitted project: jobs=%d checks=%d err=%v", agg.Jobs, agg.Counters.Checks, err)
+		}
+	}
+	for _, item := range []struct{ repo, id string }{{"999", "12"}, {"999", "13"}, {"1296269", "123"}} {
+		hash := sha256.Sum256([]byte("stoop metrics job v1\n" + item.repo + "\n" + item.id))
+		if err := db.Update(context.Background(), func(tx store.Tx) error {
+			_, found, err := tx.Job(hex.EncodeToString(hash[:16]))
+			if err != nil || !found {
+				return errors.New("expected distinct job missing")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestRepositoryLimitDoesNotLimitOtherRepositories(t *testing.T) {
 	h := fixture()
 	valid := sample(schema.GitHubActions)
-	for range 60 {
+	for range 150 {
 		if got := request(h, valid, "application/json").Code; got != 204 {
 			t.Fatalf("first repository=%d", got)
 		}
@@ -281,8 +417,18 @@ func TestRepositoryLimitDoesNotLimitOtherRepositories(t *testing.T) {
 			t.Fatalf("repository limit=%d", got)
 		}
 	}
-	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: "Example/Repo", RepositoryID: "999", OwnerID: "42", CheckRunID: "123"}}
-	if got := request(h, valid, "application/json").Code; got != 204 {
+	other := testIdentity()
+	other.RepositoryID = "999"
+	other.EventName = "workflow_run"
+	other.WorkflowRef = "Example/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+	h.ReportVerifier = reportVerifier{subject: other}
+	r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(valid))
+	r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("X-Stoop-Source-Check-Run-Id", "123")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if got := w.Code; got != 204 {
 		t.Fatalf("second repository=%d", got)
 	}
 }
@@ -291,9 +437,8 @@ func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
 	h := fixture()
 	db := &countingAuthStore{Store: memory.New()}
 	h.Ingest = ingest.New(db, make([]byte, 32), nil)
-	h.ReportRepositories = map[string]struct{}{"1296269": {}}
-	h.ReportPolicy = &ReportPolicy{OwnerID: "42", CIWorkflow: "ci", CollectorWorkflow: "collector", ProofWorkflow: "proof"}
-	good := oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123", WorkflowRef: "ci", Ref: "refs/heads/main", EventName: "push"}
+	h.ReportPolicy = testPolicy()
+	good := testIdentity()
 	cases := []struct {
 		name string
 		edit func(*oidc.Identity)
@@ -303,7 +448,10 @@ func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
 		{"wrong event", func(s *oidc.Identity) { s.EventName = "pull_request" }},
 		{"wrong ref", func(s *oidc.Identity) { s.Ref = "refs/pull/1/merge" }},
 		{"other workflow", func(s *oidc.Identity) { s.WorkflowRef = "other" }},
-		{"collector without proof", func(s *oidc.Identity) { s.WorkflowRef = "collector" }},
+		{"collector with foreign reusable workflow", func(s *oidc.Identity) {
+			s.WorkflowRef = "Example/Repo/.github/workflows/collector.yml@refs/heads/main"
+			s.JobWorkflowRef = "foreign"
+		}},
 		{"other reusable workflow", func(s *oidc.Identity) { s.WorkflowRef = "collector"; s.JobWorkflowRef = "other" }},
 	}
 	for _, tc := range cases {
@@ -323,7 +471,7 @@ func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
 	}
 	for _, subject := range []oidc.Identity{
 		good,
-		{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "124", WorkflowRef: "collector", JobWorkflowRef: "proof", Ref: "refs/heads/main", EventName: "push"},
+		{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "124", WorkflowRef: "Example/Repo/.github/workflows/collector.yml@refs/heads/main", JobWorkflowRef: "Example/Repo/.github/workflows/collector-deploy.yml@refs/heads/main", Ref: "refs/heads/main", EventName: "push"},
 	} {
 		h.ReportVerifier = reportVerifier{subject: subject}
 		if got := request(h, []byte("{}"), "application/json").Code; got != 400 {
@@ -332,26 +480,19 @@ func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
 	}
 }
 
-// The values below are the production contract pinned by collector/terraform/check-plan.py: one
-// repository, one owner, main-branch pushes, and three exact workflow references.
+// The first configured pair is Stoop's own admitted repository.
 func productionReportHandler() (*Handler, *countingAuthStore) {
 	h := fixture()
 	db := &countingAuthStore{Store: memory.New()}
 	h.Ingest = ingest.New(db, make([]byte, 32), nil)
-	h.ReportRepositories = map[string]struct{}{"1461965814": {}}
-	h.ReportPolicy = &ReportPolicy{
-		OwnerID:           "43164",
-		CIWorkflow:        "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main",
-		CollectorWorkflow: "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main",
-		ProofWorkflow:     "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main",
-	}
+	h.ReportPolicy = &ReportPolicy{Admissions: []Admission{{RepositoryID: "1461965814", OwnerID: "43164"}}}
 	return h, db
 }
 
 func TestProductionReportPolicyAcceptsOnlyStoopsOwnApprovedWorkflows(t *testing.T) {
-	ci := "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main"
-	collector := "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main"
-	proof := "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main"
+	ci := "Example/Repo/.github/workflows/ci.yml@refs/heads/main"
+	collector := "Example/Repo/.github/workflows/collector.yml@refs/heads/main"
+	proof := "Example/Repo/.github/workflows/collector-deploy.yml@refs/heads/main"
 	approved := oidc.Identity{Repository: "Example/Repo", RepositoryID: "1461965814", OwnerID: "43164", CheckRunID: "123", Ref: "refs/heads/main", EventName: "push"}
 	for name, edit := range map[string]func(*oidc.Identity){
 		"ci job without job_workflow_ref":     func(s *oidc.Identity) { s.WorkflowRef = ci },
@@ -372,16 +513,16 @@ func TestProductionReportPolicyAcceptsOnlyStoopsOwnApprovedWorkflows(t *testing.
 		})
 	}
 	foreign := map[string]func(*oidc.Identity){
-		"another repository":          func(s *oidc.Identity) { s.RepositoryID = "1278135054"; s.Repository = "phoneware/monorepo" },
-		"same name, other repository": func(s *oidc.Identity) { s.RepositoryID = "1461965815" },
-		"other owner":                 func(s *oidc.Identity) { s.OwnerID = "1" },
-		"pull request":                func(s *oidc.Identity) { s.EventName = "pull_request"; s.Ref = "refs/pull/1/merge" },
-		"pull_request_target":         func(s *oidc.Identity) { s.EventName = "pull_request_target" },
-		"workflow_run event":          func(s *oidc.Identity) { s.EventName = "workflow_run" },
-		"schedule event":              func(s *oidc.Identity) { s.EventName = "schedule" },
-		"feature branch":              func(s *oidc.Identity) { s.Ref = "refs/heads/feature" },
-		"tag":                         func(s *oidc.Identity) { s.Ref = "refs/tags/v1" },
-		"main in another namespace":   func(s *oidc.Identity) { s.Ref = "refs/heads/main/x" },
+		"another repository":                   func(s *oidc.Identity) { s.RepositoryID = "2"; s.Repository = "foreign/repo" },
+		"same name, other repository":          func(s *oidc.Identity) { s.RepositoryID = "1461965815" },
+		"other owner":                          func(s *oidc.Identity) { s.OwnerID = "1" },
+		"pull request mismatched workflow ref": func(s *oidc.Identity) { s.EventName = "pull_request"; s.Ref = "refs/pull/1/merge" },
+		"pull_request_target":                  func(s *oidc.Identity) { s.EventName = "pull_request_target" },
+		"workflow_run event":                   func(s *oidc.Identity) { s.EventName = "workflow_run" },
+		"schedule event":                       func(s *oidc.Identity) { s.EventName = "schedule" },
+		"feature branch":                       func(s *oidc.Identity) { s.Ref = "refs/heads/feature" },
+		"tag":                                  func(s *oidc.Identity) { s.Ref = "refs/tags/v1" },
+		"main in another namespace":            func(s *oidc.Identity) { s.Ref = "refs/heads/main/x" },
 		"other workflow file": func(s *oidc.Identity) {
 			s.WorkflowRef = "jwaldrip/stoop/.github/workflows/pytest-trial.yml@refs/heads/main"
 		},
@@ -391,10 +532,10 @@ func TestProductionReportPolicyAcceptsOnlyStoopsOwnApprovedWorkflows(t *testing.
 			s.WorkflowRef = ci
 			s.JobWorkflowRef = "other/repo/.github/workflows/x.yml@refs/heads/main"
 		},
-		"collector without proof":      func(s *oidc.Identity) { s.WorkflowRef = collector },
-		"collector with other job ref": func(s *oidc.Identity) { s.WorkflowRef = collector; s.JobWorkflowRef = ci },
-		"proof workflow alone":         func(s *oidc.Identity) { s.WorkflowRef = proof; s.JobWorkflowRef = proof },
-		"no workflow":                  func(s *oidc.Identity) { s.WorkflowRef = "" },
+		"collector with mismatched ref": func(s *oidc.Identity) { s.WorkflowRef = collector; s.Ref = "refs/heads/feature" },
+		"collector with other job ref":  func(s *oidc.Identity) { s.WorkflowRef = collector; s.JobWorkflowRef = ci },
+		"proof workflow alone":          func(s *oidc.Identity) { s.WorkflowRef = proof; s.JobWorkflowRef = proof },
+		"no workflow":                   func(s *oidc.Identity) { s.WorkflowRef = "" },
 	}
 	for name, edit := range foreign {
 		t.Run("refuses "+name, func(t *testing.T) {

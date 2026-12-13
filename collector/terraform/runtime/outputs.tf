@@ -39,8 +39,13 @@ output "report_audience" {
 }
 
 output "auth_routes_accepted" {
-  description = "Whether authenticated claim and delete requests are accepted."
+  description = "Whether authenticated delete requests are accepted."
   value       = var.auth_routes_accepted
+}
+
+output "claim_route_accepted" {
+  description = "Whether authenticated badge claim requests are accepted."
+  value       = var.claim_route_accepted
 }
 
 output "passes_origin" {

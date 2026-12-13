@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -70,11 +71,8 @@ def fixtures():
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
         "BADGE_READS_ACCEPTED": "false",
         "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
-        "REPORT_REPOSITORY_IDS": "1461965814",
-        "REPORT_OWNER_ID": "43164",
-        "REPORT_CI_WORKFLOW": "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main",
-        "REPORT_COLLECTOR_WORKFLOW": "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main",
-        "REPORT_PROOF_WORKFLOW": "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main",
+        "REPORT_ADMISSIONS": "1461965814:43164",
+        "CLAIM_ROUTE_ACCEPTED": "false",
     }
     env = [{"name": name, "value": value} for name, value in env_values.items()]
     env.append({"name": "PKEY_SECRET", "value_source": [{"secret_key_ref": [{"secret": "stoop-metrics-pkey", "version": "1"}]}]})
@@ -109,11 +107,13 @@ def plan(root, *, existing=False, **overrides):
     variables = {"project_id": {"value": PROJECT}}
     if root == "runtime":
         variables.update({"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
-                          "reads_accepted": {"value": False}, "badge_reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False}})
+                          "reads_accepted": {"value": False}, "badge_reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False},
+                          "claim_route_accepted": {"value": False}, "report_extra_admissions": {"value": ""}})
     prior = {"values": {"root_module": {"resources": [{"mode": "managed"}]},
                         "outputs": {"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
                                     "auth_routes_accepted": {"value": False}}}} if existing else None
     planned = {"outputs": {"auth_routes_accepted": {"value": False, "type": "bool", "sensitive": False},
+                           "claim_route_accepted": {"value": False, "type": "bool", "sensitive": False},
                            "badge_reads_accepted": {"value": False, "type": "bool", "sensitive": False},
                            "report_audience": {"value": "https://metrics.stoop.build/v1/reports"}}} if root == "runtime" else {}
     return {"errored": False, "complete": True, "variables": variables, "prior_state": prior,
@@ -130,9 +130,13 @@ def set_path(obj, path, value):
     obj[path[-1]] = value
 
 
-def check(root, candidate):
+def check(root, candidate, *, configured_extra=None):
+    extra = candidate.get("variables", {}).get("report_extra_admissions", {}).get("value", "")
+    env = os.environ | {"TF_VAR_report_extra_admissions": extra if isinstance(extra, str) else ""}
+    if configured_extra is not None:
+        env["TF_VAR_report_extra_admissions"] = configured_extra
     return subprocess.run([sys.executable, str(GUARD), root, "-"], input=json.dumps(candidate),
-                          text=True, capture_output=True, check=False)
+                          text=True, capture_output=True, check=False, env=env)
 
 
 class PlanGuardTest(unittest.TestCase):
@@ -170,7 +174,7 @@ class PlanGuardTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("scheduler must not declare retry_config", result.stderr)
 
-    def test_report_contract_and_badge_switch_are_locked(self):
+    def test_report_contract_and_badge_switch(self):
         candidate = plan("runtime")
         candidate["variables"]["badge_reads_accepted"]["value"] = True
         self.assert_rejects("runtime", candidate)
@@ -182,10 +186,9 @@ class PlanGuardTest(unittest.TestCase):
         env = change["after"]["template"][0]["containers"][0]["env"]
         next(item for item in env if item["name"] == "BADGE_READS_ACCEPTED")["value"] = "true"
         result = check("runtime", candidate)
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("badge reads stay disabled until a reviewed change removes this lock", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
         for name, value in (("REPORT_AUDIENCE", "https://example.com/v1/reports"),
-                            ("REPORT_REPOSITORY_IDS", "*"),
+                            ("REPORT_ADMISSIONS", "*"),
                             ("BADGE_READS_ACCEPTED", "true")):
             candidate = plan("runtime")
             env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
@@ -358,7 +361,6 @@ class PlanGuardTest(unittest.TestCase):
             self.assert_rejects("runtime", candidate)
 
         for name, env_index, finding in (
-            ("reads_accepted", 4, "public totals reads stay disabled"),
             ("developer_reports_accepted", 3, "STOOP-REPORT-01"),
             ("auth_routes_accepted", 5, "STOOP-DELETE-01"),
         ):
@@ -399,8 +401,7 @@ class PlanGuardTest(unittest.TestCase):
                       "badge_reads_accepted=false, auth_routes_accepted=false", result.stdout)
         self.assertIn("actions: create=0, update=1, replace=0, delete=0, no-op=4", result.stdout)
         values = {item["name"]: item.get("value") for item in env}
-        self.assertEqual(values["REPORT_REPOSITORY_IDS"], "1461965814")
-        self.assertEqual(values["REPORT_OWNER_ID"], "43164")
+        self.assertEqual(values["REPORT_ADMISSIONS"], "1461965814:43164")
 
         def set_env(name, value):
             def edit(candidate, env):
@@ -418,17 +419,11 @@ class PlanGuardTest(unittest.TestCase):
 
         cases = {
             "developer reports on": switch("developer_reports_accepted", "DEVELOPER_REPORTS_ACCEPTED"),
-            "reads on": switch("reads_accepted", "READS_ACCEPTED"),
-            "badge reads on": switch("badge_reads_accepted", "BADGE_READS_ACCEPTED"),
             "auth routes on": switch("auth_routes_accepted", "AUTH_ROUTES_ACCEPTED"),
-            "second repository": set_env("REPORT_REPOSITORY_IDS", "1461965814,1278135054"),
-            "other repository": set_env("REPORT_REPOSITORY_IDS", "1278135054"),
-            "every repository": set_env("REPORT_REPOSITORY_IDS", "*"),
-            "other owner": set_env("REPORT_OWNER_ID", "1"),
-            "other ci workflow": set_env("REPORT_CI_WORKFLOW", "jwaldrip/stoop/.github/workflows/other.yml@refs/heads/main"),
-            "ci workflow on a branch": set_env("REPORT_CI_WORKFLOW", "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/feature"),
-            "other collector workflow": set_env("REPORT_COLLECTOR_WORKFLOW", "other/repo/.github/workflows/collector.yml@refs/heads/main"),
-            "other proof workflow": set_env("REPORT_PROOF_WORKFLOW", "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main"),
+            "extra repository without configured admission": set_env("REPORT_ADMISSIONS", "1461965814:43164,123:456"),
+            "other repository": set_env("REPORT_ADMISSIONS", "123:456"),
+            "every repository": set_env("REPORT_ADMISSIONS", "*"),
+            "other owner": set_env("REPORT_ADMISSIONS", "1461965814:1"),
             "other report audience": set_env("REPORT_AUDIENCE", "https://example.com/v1/reports"),
             "variable and environment disagree": set_env("REPORTS_ACCEPTED", "false"),
             "extra environment value": lambda c, e: e.append({"name": "EXTRA_SWITCH", "value": "true"}),
@@ -440,6 +435,48 @@ class PlanGuardTest(unittest.TestCase):
                 edit(candidate, env)
                 self.assert_rejects("runtime", candidate)
 
+    def test_admissions_and_enabled_routes(self):
+        candidate, env = self.enabled_intake()
+        candidate["variables"]["report_extra_admissions"]["value"] = "123:456,789:321"
+        next(item for item in env if item["name"] == "REPORT_ADMISSIONS")["value"] = "1461965814:43164,123:456,789:321"
+        for name, env_name in (("reads_accepted", "READS_ACCEPTED"),
+                               ("badge_reads_accepted", "BADGE_READS_ACCEPTED"),
+                               ("claim_route_accepted", "CLAIM_ROUTE_ACCEPTED")):
+            candidate["variables"][name]["value"] = True
+            next(item for item in env if item["name"] == env_name)["value"] = "true"
+            if name in ("badge_reads_accepted", "claim_route_accepted"):
+                candidate["planned_values"]["outputs"][name]["value"] = True
+        self.assert_accepts("runtime", candidate)
+        self.assertNotEqual(check("runtime", candidate, configured_extra="123:999").returncode, 0)
+        for name, env_name in (("reports_accepted", "REPORTS_ACCEPTED"),
+                               ("reads_accepted", "READS_ACCEPTED"),
+                               ("badge_reads_accepted", "BADGE_READS_ACCEPTED"),
+                               ("claim_route_accepted", "CLAIM_ROUTE_ACCEPTED")):
+            for actions in (["create"], ["delete", "create"], ["create", "delete"]):
+                modified = plan("runtime", existing=True)
+                modified["variables"][name]["value"] = True
+                if name in ("badge_reads_accepted", "claim_route_accepted"):
+                    modified["planned_values"]["outputs"][name]["value"] = True
+                service = resource(modified, "google_cloud_run_v2_service")["change"]
+                service["actions"] = actions
+                next(item for item in service["after"]["template"][0]["containers"][0]["env"] if item["name"] == env_name)["value"] = "true"
+                self.assert_rejects("runtime", modified)
+        for actions in (["create"], ["delete", "create"], ["create", "delete"]):
+            modified = copy.deepcopy(candidate)
+            resource(modified, "google_cloud_run_v2_service")["change"]["actions"] = actions
+            self.assert_rejects("runtime", modified)
+        for extra in ("*", "123:456,", " 123:456", "123:456,123:789", "1461965814:123",
+                      "0:1", "01:1", "123:0", "123:456,234:567,345:678,456:789",
+                      "123456789012345678901:1"):
+            with self.subTest(extra=extra):
+                modified = copy.deepcopy(candidate)
+                modified["variables"]["report_extra_admissions"]["value"] = extra
+                next(item for item in resource(modified, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"] if item["name"] == "REPORT_ADMISSIONS")["value"] = "1461965814:43164," + extra
+                self.assert_rejects("runtime", modified)
+        modified = copy.deepcopy(candidate)
+        next(item for item in resource(modified, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"] if item["name"] == "REPORT_ADMISSIONS")["value"] = "1461965814:43164,123:999"
+        self.assert_rejects("runtime", modified)
+
     def test_enabled_intake_is_refused_on_a_created_or_replaced_service(self):
         for actions in (["create"], ["delete", "create"], ["create", "delete"]):
             with self.subTest(actions=actions):
@@ -447,7 +484,7 @@ class PlanGuardTest(unittest.TestCase):
                 resource(candidate, "google_cloud_run_v2_service")["change"]["actions"] = actions
                 result = check("runtime", candidate)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("Cloud Run creation and replacement require reports and totals off", result.stderr)
+                self.assertIn("Cloud Run creation and replacement require report, read, badge and claim routes off", result.stderr)
 
     def test_intake_can_be_switched_back_off(self):
         candidate = plan("runtime", existing=True)
@@ -456,7 +493,7 @@ class PlanGuardTest(unittest.TestCase):
         self.assert_accepts("runtime", candidate)
 
     def test_auth_routes_plan_lock_and_wiring(self):
-        lock = "claim and delete stay disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)"
+        lock = "delete stays disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)"
         for existing in (False, True):
             with self.subTest(existing=existing):
                 candidate = plan("runtime", existing=existing)

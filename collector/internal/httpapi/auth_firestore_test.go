@@ -25,8 +25,9 @@ import (
 type staticVerifier struct{}
 
 func (staticVerifier) Verify(context.Context, string) (oidc.Identity, error) {
-	return oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42"}, nil
+	return testIdentity(), nil
 }
+
 func TestFirestoreDeleteOnlyRemovesVerifiedProject(t *testing.T) {
 	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	if host == "" {
@@ -91,7 +92,7 @@ func TestFirestoreDeleteOnlyRemovesVerifiedProject(t *testing.T) {
 }
 
 func TestClaimOverLoopback(t *testing.T) {
-	h := &Handler{ClaimVerifier: staticVerifier{}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+	h := &Handler{ClaimVerifier: staticVerifier{}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
 	server := httptest.NewServer(h)
 	defer server.Close()
 	req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/claim", nil)

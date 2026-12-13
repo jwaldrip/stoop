@@ -36,6 +36,7 @@ func badgePath(path string) (string, string, bool) {
 	}
 	return name, ext, true
 }
+
 func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	id, ext, valid := badgePath(r.URL.Path)
 	if r.URL.Path != "/v1/totals" && !valid {
@@ -49,6 +50,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	if h.Reads == nil {
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -78,6 +80,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		h.Logs.Inc(logx.Unavailable)
+		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

@@ -32,22 +32,27 @@ func (s *countedStore) Update(ctx context.Context, fn func(store.Tx) error) erro
 	s.transactions++
 	return s.Store.Update(ctx, func(tx store.Tx) error { return fn(countedTx{tx, s}) })
 }
+
 func (s *countedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
 	s.queries += 5 * ((len(f.Days) + 14) / 15)
 	return s.Store.Aggregate(ctx, f)
 }
+
 func (s *countedStore) ProjectsSince(ctx context.Context, day string) (int64, error) {
 	s.queries++
 	return s.Store.ProjectsSince(ctx, day)
 }
+
 func (s *countedStore) Launch(ctx context.Context) (string, string, error) {
 	s.docs++
 	return s.Store.Launch(ctx)
 }
+
 func (s *countedStore) Checkpoint(ctx context.Context) (store.Checkpoint, bool, error) {
 	s.docs++
 	return s.Store.Checkpoint(ctx)
 }
+
 func (s *countedStore) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
 	s.queries++
 	day, found, err := s.Store.FirstDay(ctx, source, from, to)
@@ -56,14 +61,17 @@ func (s *countedStore) FirstDay(ctx context.Context, source store.Source, from, 
 	}
 	return day, found, err
 }
+
 func (s *countedStore) Days(ctx context.Context, from, to string) ([]store.Day, error) {
 	d, err := s.Store.Days(ctx, from, to)
 	s.docs += len(d)
 	return d, err
 }
+
 func sampleDay(day string) store.Day {
 	return store.Day{Date: day, CI: store.Agg{Jobs: 1, JobsSkipping: 1, Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 100, LargestSavedMS: 100}}, Dev: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 50, LargestSavedMS: 50}}
 }
+
 func seedHistory(t *testing.T, history int, now time.Time) *memory.Store {
 	t.Helper()
 	ctx := context.Background()
@@ -121,6 +129,7 @@ func bruteCounts(history int, now time.Time) (int64, int64) {
 	}
 	return window, all
 }
+
 func TestRefreshCostDoesNotGrowWithHistory(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	for _, history := range []int{40, 800} {
@@ -129,7 +138,7 @@ func TestRefreshCostDoesNotGrowWithHistory(t *testing.T) {
 			wantWindow, wantAll := bruteCounts(history, now)
 			for refresh := range 2 {
 				counted := &countedStore{Store: db}
-				payload, err := New(counted, func() time.Time { return now }).Totals(context.Background(), true, func() bool { return true })
+				payload, err := New(counted, func() time.Time { return now }, nil).Totals(context.Background(), true, func() bool { return true })
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -147,6 +156,7 @@ func TestRefreshCostDoesNotGrowWithHistory(t *testing.T) {
 		})
 	}
 }
+
 func TestLongGapSkipsExpiredHistory(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -172,7 +182,7 @@ func TestLongGapSkipsExpiredHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	counted := &countedStore{Store: db}
-	payload, err := New(counted, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
+	payload, err := New(counted, func() time.Time { return now }, nil).Totals(ctx, true, func() bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,6 +201,7 @@ func TestLongGapSkipsExpiredHistory(t *testing.T) {
 		t.Fatalf("queries=%d transactions=%d", counted.queries, counted.transactions)
 	}
 }
+
 func TestTwoServicesShareFoldSafely(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	db := seedHistory(t, 40, now)
@@ -204,7 +215,7 @@ func TestTwoServicesShareFoldSafely(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			b, err := New(db, func() time.Time { return now }).Totals(context.Background(), true, func() bool { return true })
+			b, err := New(db, func() time.Time { return now }, nil).Totals(context.Background(), true, func() bool { return true })
 			out <- result{b, err}
 		}()
 	}

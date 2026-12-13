@@ -32,8 +32,13 @@ jobs:
           python3 -m unittest discover -s .github -p 'test_check_doc_refs.py'
           python3 .github/check_doc_refs.py
 
+  # Forks, Dependabot and opted-out PRs run the same commands without token permission.
   lint:
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event_name == 'pull_request' &&
+      (github.repository_id != '1461965814' || github.event.pull_request.head.repo.full_name != github.repository ||
+       github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]' ||
+       vars.METRICS_CI_REPORT == 'off')
     name: fmt and clippy (Linux)
     runs-on: ubuntu-latest
     env:
@@ -60,7 +65,24 @@ jobs:
       - name: Report job metrics
         if: ${{ always() && !cancelled() && env.STOOP_REPORT == 'end' && steps.stoop_setup.outcome == 'success' }}
         # stoop: unwrapped -- sending a report is a side effect
+        continue-on-error: true
+        timeout-minutes: 1
         run: stoop report
+
+  lint_pr:
+    name: fmt and clippy (Linux PR)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository_id == '1461965814' && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]' &&
+      vars.METRICS_CI_REPORT != 'off'
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    env: &reporting
+      STOOP_REPORT: ${{ github.repository_id == '1461965814' && vars.METRICS_CI_REPORT != 'off' && 'end' || 'off' }}
+    steps: *lint_steps
 
   lint_main:
     name: fmt and clippy (Linux main)
@@ -69,8 +91,7 @@ jobs:
       contents: read
       id-token: write
     runs-on: ubuntu-latest
-    env:
-      STOOP_REPORT: ${{ vars.METRICS_CI_REPORT == 'on' && 'end' || 'off' }}
+    env: *reporting
     steps: *lint_steps
 
   linux:
