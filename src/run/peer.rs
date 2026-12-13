@@ -19,6 +19,18 @@ pub(super) fn publish(outcome: &Outcome, quiet: bool) {
     }
 }
 
+pub(super) fn shell_unchanged(cx: &RunCx<'_>) -> bool {
+    cx.o.shell_identity.as_ref().is_none_or(|identity| {
+        cx.o.argv.get(6).is_some_and(|script| {
+            let path = absolutize(cx.cwd, Path::new(script));
+            crate::input::identify(&path, true, false)
+                .as_deref()
+                .and_then(file_hash)
+                == Some(identity.body_hash.as_str())
+        })
+    })
+}
+
 /// An explicit key is a label, not permission to reuse a different command.
 /// For shell steps the runner's temporary script filename differs on each run.
 pub(super) fn invocation(o: &Opts, key: &str, p: &Proof) -> bool {
@@ -42,7 +54,6 @@ pub(super) fn invocation(o: &Opts, key: &str, p: &Proof) -> bool {
 pub(super) mod race {
     use super::*;
     use crate::overlay::stop::StopGate;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
 
     pub(in crate::run) struct Race {
@@ -74,17 +85,9 @@ pub(super) mod race {
             {
                 return None;
             }
-            // A write to an inherited descriptor would not go through the Host.
-            let fds = crate::overlay::launch::startup_descriptors().ok()?;
-            if fds.count != fds.entries.len()
-                || fds.entries.iter().any(|entry| {
-                    // SAFETY: the startup snapshot owns this live descriptor.
-                    let flags = unsafe { libc::fcntl(entry.source.as_raw_fd(), libc::F_GETFL) };
-                    flags < 0 || flags & libc::O_ACCMODE != libc::O_RDONLY
-                })
-            {
-                return None;
-            }
+            // Neither a shared input offset nor an inherited write can be
+            // rolled back if post-stop validation has to retry the command.
+            crate::overlay::launch::peer_stop_inputs().ok()?;
             Some(Self {
                 gate: StopGate::new(),
                 client,
@@ -123,8 +126,10 @@ pub(super) mod race {
                     .ok()
                     .map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
             };
-            let mut old = stamp();
+            let mut old = None;
             let mut delay = Duration::from_secs(1);
+            let mut more = false;
+            let mut retry = false;
             while matches!(
                 done.recv_timeout(delay),
                 Err(mpsc::RecvTimeoutError::Timeout)
@@ -132,15 +137,30 @@ pub(super) mod race {
                 if !self.gate.can_stop() {
                     return None;
                 }
-                delay = (delay * 2).min(Duration::from_secs(30));
-                let arrived = self.client.as_ref().is_some_and(|client| {
-                    matches!(
-                        client.find_pass(key, Instant::now() + Duration::from_secs(3)),
-                        Ok(crate::outputs_relay::Batch::Imported { .. })
-                    )
-                });
+                // Do not consume a notification while the mount is still
+                // starting. An artifact already seen may not be offered again.
+                if !self.gate.wait_stoppable(Duration::from_millis(100)) {
+                    continue;
+                }
+                delay = (delay * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
+                let pending = std::mem::take(&mut retry);
+                let arrived = !pending
+                    && self.client.as_ref().is_some_and(|client| {
+                        let continuation = std::mem::take(&mut more);
+                        if let Ok(crate::outputs_relay::Batch::Imported { more: next }) = client
+                            .find_pass(key, continuation, Instant::now() + Duration::from_secs(3))
+                        {
+                            more = next;
+                            if more {
+                                delay = Duration::ZERO;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 let new = stamp();
-                if !arrived && !self.service && old == new {
+                if !pending && !arrived && !self.service && old == new {
                     continue;
                 }
                 old = new;
@@ -164,6 +184,7 @@ pub(super) mod race {
                     max_age: cx.max_age,
                     bypass: false,
                     explain: false,
+                    maintenance: cx.maintenance,
                     env_now: cx.env_now.clone(),
                     env_excluded: cx.env_excluded.clone(),
                     env_learned: cx.env_learned.clone(),
@@ -175,7 +196,10 @@ pub(super) mod race {
                 };
                 let Some(index) = found.hit_idx else { continue };
                 let proof = &found.proofs[index];
-                if !invocation(&options, key, proof) || !self.file_commands.changed().is_empty() {
+                if !invocation(&options, key, proof)
+                    || !shell_unchanged(cx)
+                    || !self.file_commands.changed().is_empty()
+                {
                     return None;
                 }
                 let signature = proof.signature(key);
@@ -183,6 +207,10 @@ pub(super) mod race {
                 if self.gate.try_stop() {
                     return Some(signature);
                 }
+                // An eligible gate can still be busy. Revalidate the pending
+                // proof on the next attempt, even if its inode hasn't changed.
+                retry = true;
+                delay = Duration::from_millis(100);
             }
             None
         }
@@ -233,6 +261,7 @@ pub(super) mod race {
             let proof = &lookup.proofs[index];
             let matches = proof.signature(&key) == signature
                 && invocation(cx.o, &key, proof)
+                && shell_unchanged(cx)
                 && assemble(cx.root, real_root, trace, ignore).is_ok_and(|observed| {
                     observed.outputs.is_empty()
                         && observed.removed.is_empty()

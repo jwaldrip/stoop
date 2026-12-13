@@ -1400,6 +1400,46 @@ impl Store {
         Ok((selection, Some(proof)))
     }
 
+    /// Give the next peer candidate one slot even if eight newer, nonmatching
+    /// results are already cached. A different replay log can rescue a match
+    /// whose local log was evicted. Never clear a local failure marker here.
+    pub(crate) fn merge_peer(&self, from: &Path, key: &str) -> io::Result<RelayMerge> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "expected one peer proof");
+        let path = Store::new(from.to_path_buf()).file(key);
+        let bytes = read_checked(&path)?.ok_or_else(invalid)?;
+        let mut file = import_file(key, &bytes)?.ok_or_else(invalid)?;
+        if file.proofs.len() != 1 {
+            return Err(invalid());
+        }
+        let candidate = file.proofs.pop().ok_or_else(invalid)?;
+        let _guard = self.lock_key(key)?;
+        if self.is_refused(key)? {
+            return Ok(RelayMerge {
+                refused: 1,
+                ..RelayMerge::default()
+            });
+        }
+        let mut proofs = self.load_checked(key)?;
+        let duplicate = proofs.iter().any(|old| {
+            same_proof(old, &candidate)
+                && (candidate.shell_identity.is_some() || old.argv == candidate.argv)
+                && old.log.as_ref().map(|l| &l.object) == candidate.log.as_ref().map(|l| &l.object)
+        });
+        if !duplicate {
+            // Local saves prepend in arrival order, not timestamp order.
+            proofs.sort_by_key(|p| std::cmp::Reverse(p.created));
+            proofs.truncate(MAX_PROOFS - 1);
+            let position = proofs.partition_point(|p| p.created >= candidate.created);
+            proofs.insert(position, candidate);
+            self.write_proofs(key, proofs)?;
+        }
+        Ok(RelayMerge {
+            keys: 1,
+            proofs: usize::from(!duplicate),
+            refused: 0,
+        })
+    }
+
     /// Merges the proofs of a relay payload (`from/proofs/*.json`) into this store, newest first
     /// per key. Anything that is not a regular proof file for its own name is refused, and the
     /// payload is bounded, so a hostile artifact can add proofs but nothing else.
@@ -1954,6 +1994,37 @@ mod tests {
                 .unwrap(),
             RelayMerge::default()
         );
+        let _ = fs::remove_dir_all(sender.path());
+        let _ = fs::remove_dir_all(receiver.path());
+    }
+
+    #[test]
+    fn peer_import_preserves_an_older_replay_candidate_but_never_clears_a_refusal() {
+        let sender = store("peer-one-source");
+        let receiver = store("peer-one-target");
+        let mut other = logged(proof("match"), 'a');
+        other.created = 33;
+        receiver.save("k", other.clone()).unwrap();
+        for i in 1..MAX_PROOFS {
+            let mut different = proof(&format!("different-{i}"));
+            different.created = 32 - i as u64;
+            receiver.save("k", different).unwrap();
+        }
+        let mut incoming = logged(proof("match"), 'b');
+        incoming.created = 1;
+        sender.save("k", incoming.clone()).unwrap();
+        assert!(receiver.merge_peer(sender.path(), "wrong").is_err());
+        assert_eq!(receiver.merge_peer(sender.path(), "k").unwrap().proofs, 1);
+        let got = receiver.load("k");
+        assert_eq!(got.len(), MAX_PROOFS);
+        assert!(got.iter().any(|p| p.log == other.log));
+        assert!(got.iter().any(|p| p.log == incoming.log));
+        assert_eq!(receiver.merge_peer(sender.path(), "k").unwrap().proofs, 0);
+        receiver.mark_refused("k").unwrap();
+        assert_eq!(receiver.merge_peer(sender.path(), "k").unwrap().refused, 1);
+        assert!(receiver.is_refused("k").unwrap());
+        sender.save("k", proof("additional")).unwrap();
+        assert!(receiver.merge_peer(sender.path(), "k").is_err());
         let _ = fs::remove_dir_all(sender.path());
         let _ = fs::remove_dir_all(receiver.path());
     }

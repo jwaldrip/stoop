@@ -57,7 +57,9 @@ fn transfer(root: &Path, payload: &Path, req: &Value) -> bool {
                 return false;
             }
             let out = cli
-                .args(["store", "merge", "--store", ".stoop", "--from"])
+                .args([
+                    "store", "merge", "--store", ".stoop", "--key", key, "--from",
+                ])
                 .arg(payload)
                 .output()
                 .unwrap();
@@ -218,6 +220,29 @@ fn a_short_pass_crosses_branches_but_a_different_read_or_missing_log_runs() {
     let hit = same.command(COPY).output().unwrap();
     assert_result(&same, &hit, "stoop: skip", "one");
     assert!(String::from_utf8_lossy(&hit.stderr).contains("replaying"));
+    // This checkout knows the same pass, but the recorded log is gone. Its
+    // digest is identical to the incoming proof's. Reject only the lost log.
+    let evicted = Job::new(&tmp.0, "evicted", "one");
+    let local = evicted.root.join(".stoop/proofs");
+    fs::create_dir_all(&local).unwrap();
+    let file = fs::read_dir(tmp.0.join("published/proofs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    let mut prior: Value = serde_json::from_slice(&fs::read(file.path()).unwrap()).unwrap();
+    prior["proofs"][0]["log"]["object"] = Value::String("a".repeat(64));
+    fs::write(
+        local.join(file.file_name()),
+        serde_json::to_vec(&prior).unwrap(),
+    )
+    .unwrap();
+    assert_result(
+        &evicted,
+        &evicted.command(COPY).output().unwrap(),
+        "stoop: skip",
+        "one",
+    );
     let changed = Job::new(&tmp.0, "different", "two");
     assert_result(
         &changed,

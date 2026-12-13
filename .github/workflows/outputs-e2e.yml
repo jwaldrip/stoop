@@ -52,6 +52,8 @@ jobs:
     name: Peer pass producer
     needs: build
     runs-on: ubuntu-latest
+    env:
+      PEER_SAMPLE: alpha
     permissions: &peer_permissions
       contents: read
       actions: read
@@ -67,7 +69,7 @@ jobs:
       - uses: ./
         with:
           binary: target/release/stoop
-          scope: peer-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          scope: peer-${{ github.job }}-${{ env.PEER_SAMPLE }}-${{ github.run_id }}-${{ github.run_attempt }}
           relay: 'on'
       - name: Check the command, output and both log streams
         shell: bash
@@ -76,6 +78,9 @@ jobs:
           test "$STOOP_PEER_RELAY" = 1
           test "$STOOP_STORE_STATE" = cold
           test ! -e out
+          # One command, two observed input states in the same workflow run.
+          # The second publisher must not lose its pass to a name collision.
+          printf '%s\n' "$PEER_SAMPLE" > e2e-input
           log="$RUNNER_TEMP/peer.log"
           trap 'cat "$log" >&2 || true' ERR
           # The CLI under test must be the binary the Action just installed.
@@ -89,7 +94,7 @@ jobs:
           test "$(cat out/a)" = "run peer-$E2E_NONCE"
           test "$(cat "$RUNNER_TEMP/peer.out")" = "out peer-$E2E_NONCE"
           test "$(grep -Fxc "err peer-$E2E_NONCE" "$log")" = 1
-          if [[ "$GITHUB_JOB" == peer_record ]]; then
+          if [[ "$GITHUB_JOB" == peer_record* ]]; then
             grep -Fq 'stoop: shared a pass for' "$log"
             test -f .e2e-marker
           else
@@ -98,11 +103,26 @@ jobs:
             test ! -e .e2e-marker
           fi
 
-  peer_consume:
-    name: Peer pass consumer
+  peer_record_other:
+    name: Peer pass producer with changed input
     needs: peer_record
     runs-on: ubuntu-latest
     permissions: *peer_permissions
+    env:
+      PEER_SAMPLE: beta
+    steps: *peer_steps
+
+  peer_consume:
+    name: Peer pass consumer (${{ matrix.sample }})
+    needs: peer_record_other
+    runs-on: ubuntu-latest
+    permissions: *peer_permissions
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [alpha, beta]
+    env:
+      PEER_SAMPLE: ${{ matrix.sample }}
     steps: *peer_steps
 
   record:

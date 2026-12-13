@@ -385,7 +385,7 @@ fn launch_request(
             }
         }
     }
-    let mut fuse_server = if let Some(host) = host {
+    let fuse_server = if let Some(host) = host {
         use super::{Bind, Server};
         use std::os::fd::AsRawFd;
 
@@ -439,6 +439,24 @@ fn launch_request(
     } else {
         None
     };
+    drive_launch_control(
+        stream,
+        req.fuse,
+        fuse_server,
+        &stop_gate,
+        &mut attempt_guard.1,
+        || helper.wait(),
+    )
+}
+
+fn drive_launch_control(
+    stream: UnixStream,
+    fuse: bool,
+    mut fuse_server: Option<Box<dyn Running>>,
+    stop_gate: &Option<Arc<super::stop::StopGate>>,
+    attempt_settled: &mut bool,
+    wait_helper: impl FnOnce() -> io::Result<ExitStatus>,
+) -> Result<ExitStatus, LaunchError> {
     // After `starting`, the command may run even if the helper dies before it can
     // report `started`. Only an explicit `not_started` permits a plain retry.
     let mut started = false;
@@ -466,7 +484,7 @@ fn launch_request(
         if line == "starting" || line == "started" {
             if !started {
                 started = true;
-                if let Some(gate) = &stop_gate {
+                if let Some(gate) = stop_gate {
                     match reader.get_ref().try_clone() {
                         Ok(stopper) => gate.mark_started(stopper),
                         Err(_) => gate.mark_ineligible(),
@@ -475,22 +493,26 @@ fn launch_request(
             }
         } else if let Some(message) = line.strip_prefix("not_started ") {
             started = false;
-            if let Some(gate) = &stop_gate {
+            if let Some(gate) = stop_gate {
                 gate.mark_exited();
             }
             first_error = Some(format!("{}{message}", super::launch::COMMAND_START_FAILED));
         } else if let Some(raw) = line.strip_prefix("status ") {
             saw_status_line = true;
             status = raw.parse::<i32>().ok();
-            if let Some(gate) = &stop_gate {
+            if let Some(gate) = stop_gate {
                 gate.mark_exited();
             }
         } else if line == "stopped" {
-            if let Some(gate) = &stop_gate {
+            if let Some(gate) = stop_gate {
                 gate.mark_stopped();
             }
-        } else if line == "finished" && req.fuse {
-            if let Some(gate) = &stop_gate {
+        } else if line == "killed" {
+            if let Some(gate) = stop_gate {
+                gate.mark_kill_confirmed();
+            }
+        } else if line == "finished" && fuse {
+            if let Some(gate) = stop_gate {
                 gate.mark_finished();
             }
             if let Some(mut server) = fuse_server.take() {
@@ -503,22 +525,20 @@ fn launch_request(
             })?;
         } else if line == "clean" {
             clean = true;
-            if let Some(gate) = &stop_gate {
+            if let Some(gate) = stop_gate {
                 gate.mark_finished();
             }
         } else if let Some(message) = line.strip_prefix("no_mount ") {
             // The helper can close with unconsumed SCM messages, which resets the
             // socket after this acknowledgement. Do not read past the acknowledgement.
-            let helper_status = helper
-                .wait()
-                .map_err(|error| failure(error, started, true))?;
+            let helper_status = wait_helper().map_err(|error| failure(error, started, true))?;
             return Err(failure(
                 io::Error::other(message.to_owned()),
                 started,
                 started || !helper_status.success(),
             ));
         } else if let Some(message) = line.strip_prefix("error ") {
-            if let Some(gate) = &stop_gate {
+            if let Some(gate) = stop_gate {
                 gate.abort_on_error(started);
             }
             // Release an unanswered FUSE request before waiting for init to exit. Errors only
@@ -530,15 +550,15 @@ fn launch_request(
             first_error.get_or_insert_with(|| message.to_owned());
         }
     }
-    let helper_status = helper.wait().map_err(|e| {
+    let helper_status = wait_helper().map_err(|e| {
         let mut error = failure(e, started, true);
         error.status = status.map(ExitStatus::from_raw);
         error
     })?;
     let confirmed = clean && helper_status.success();
     if let Some(message) = first_error {
-        attempt_guard.1 = true;
-        if let Some(gate) = &stop_gate {
+        *attempt_settled = true;
+        if let Some(gate) = stop_gate {
             if server_error.is_some() {
                 gate.mark_ineligible();
             }
@@ -550,8 +570,8 @@ fn launch_request(
         return Err(error);
     }
     if !confirmed {
-        attempt_guard.1 = true;
-        if let Some(gate) = &stop_gate {
+        *attempt_settled = true;
+        if let Some(gate) = stop_gate {
             gate.finish_attempt(saw_status_line, true, false);
         }
         let mut error = failure(
@@ -563,8 +583,8 @@ fn launch_request(
         return Err(error);
     }
     if let Some(error) = server_error {
-        attempt_guard.1 = true;
-        if let Some(gate) = &stop_gate {
+        *attempt_settled = true;
+        if let Some(gate) = stop_gate {
             gate.mark_ineligible();
             gate.finish_attempt(saw_status_line, true, confirmed);
         }
@@ -572,15 +592,15 @@ fn launch_request(
         result.status = status.map(ExitStatus::from_raw);
         return Err(result);
     }
-    attempt_guard.1 = true;
+    *attempt_settled = true;
     if let Some(raw) = status {
-        if let Some(gate) = &stop_gate {
+        if let Some(gate) = stop_gate {
             gate.finish_attempt(true, false, true);
         }
         return Ok(ExitStatus::from_raw(raw));
     }
     if saw_status_line {
-        if let Some(gate) = &stop_gate {
+        if let Some(gate) = stop_gate {
             gate.finish_attempt(true, true, true);
         }
         return Err(failure(
@@ -1142,6 +1162,20 @@ fn waitpid_reap(pid: libc::pid_t, status: &mut libc::c_int) -> io::Result<()> {
     }
 }
 
+fn stop_child_and_confirm_kill(pid: libc::pid_t, control: &mut UnixStream) -> io::Result<()> {
+    let kill_ok = unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
+    // Announce `stopped` before blocking in `waitpid` so the parent unblocks any
+    // FUSE request held in `StopGate` that would otherwise prevent `pid` exiting.
+    let stopped = write_control_line(control, "stopped");
+    let mut status = 0;
+    waitpid_reap(pid, &mut status)?;
+    stopped?;
+    if kill_ok && libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGKILL {
+        write_control_line(control, "killed")?;
+    }
+    Ok(())
+}
+
 fn wait_child_or_stop(pid: libc::pid_t, control: &mut UnixStream) -> io::Result<()> {
     let fd = std::os::fd::AsRawFd::as_raw_fd(control);
     let mut status = 0;
@@ -1174,14 +1208,7 @@ fn wait_child_or_stop(pid: libc::pid_t, control: &mut UnixStream) -> io::Result<
             let n = unsafe { libc::recv(fd, byte.as_mut_ptr().cast(), 1, libc::MSG_DONTWAIT) };
             if n == 1 {
                 if byte[0] == b'K' {
-                    unsafe {
-                        libc::kill(pid, libc::SIGKILL);
-                    }
-                    // Announce `stopped` before blocking in `waitpid` so the parent unblocks any
-                    // FUSE request held in `StopGate` that would otherwise prevent `pid` exiting.
-                    let _ = write_control_line(control, "stopped");
-                    waitpid_reap(pid, &mut status)?;
-                    return Ok(());
+                    return stop_child_and_confirm_kill(pid, control);
                 }
                 unsafe {
                     libc::kill(pid, libc::SIGKILL);
@@ -1631,6 +1658,8 @@ fn main() {
         parent_end.write_all(b"K").unwrap();
         let line = read_control_line(&mut parent_end).unwrap();
         assert_eq!(line, "stopped");
+        let line = read_control_line(&mut parent_end).unwrap();
+        assert_eq!(line, "killed");
         waiter.join().unwrap().unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
@@ -1659,6 +1688,157 @@ fn main() {
         let (mut helper_end, mut parent_end) = UnixStream::pair().unwrap();
         parent_end.write_all(b"X").unwrap();
         assert!(wait_fuse_stop_ack(&mut helper_end).is_err());
+    }
+
+    fn wait_for_zombie(pid: libc::pid_t) {
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let rc = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if rc == 0 {
+                return;
+            }
+            let error = io::Error::last_os_error();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+        }
+    }
+
+    #[test]
+    fn unexpected_child_exit_before_k_gets_stopped_without_killed_and_fails_launch_control() {
+        use crate::overlay::stop::StopGate;
+
+        // 1. A child that _exit(99)s before K emits `stopped` but no `killed`, and
+        // drive_launch_control returns an error with gate.stopped() == false.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe { libc::_exit(99) };
+        }
+        wait_for_zombie(pid);
+
+        let (mut helper_end, parent_end) = UnixStream::pair().unwrap();
+        let gate = StopGate::new();
+        gate.begin_attempt(None);
+        let helper_thread = std::thread::spawn(move || {
+            write_control_line(&mut helper_end, "starting").unwrap();
+            write_control_line(&mut helper_end, "started").unwrap();
+            let mut k = [0u8; 1];
+            helper_end.read_exact(&mut k).unwrap();
+            assert_eq!(&k, b"K");
+            stop_child_and_confirm_kill(pid, &mut helper_end).unwrap();
+            write_control_line(&mut helper_end, "clean").unwrap();
+        });
+
+        let stop_gate = Some(Arc::clone(&gate));
+        let stop_watcher = Arc::clone(&gate);
+        let watcher = std::thread::spawn(move || {
+            assert!(stop_watcher.wait_stoppable(Duration::from_secs(5)));
+            assert!(stop_watcher.try_stop());
+        });
+
+        let mut settled = false;
+        let result =
+            drive_launch_control(parent_end, false, None, &stop_gate, &mut settled, || {
+                Ok(ExitStatus::from_raw(0))
+            });
+        watcher.join().unwrap();
+        helper_thread.join().unwrap();
+        assert!(settled);
+        let err = result.unwrap_err();
+        assert!(
+            err.source
+                .to_string()
+                .contains("helper died while starting or running the command"),
+            "{}",
+            err.source
+        );
+        assert!(!gate.stopped());
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+
+        // 2. A child killed by another signal (SIGTERM) before K gets `stopped` with no `killed`.
+        let sigterm_pid = unsafe { libc::fork() };
+        assert!(sigterm_pid >= 0);
+        if sigterm_pid == 0 {
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        assert_eq!(unsafe { libc::kill(sigterm_pid, libc::SIGTERM) }, 0);
+        wait_for_zombie(sigterm_pid);
+        let (mut helper_end, mut parent_end) = UnixStream::pair().unwrap();
+        let reaper = std::thread::spawn(move || {
+            stop_child_and_confirm_kill(sigterm_pid, &mut helper_end).unwrap();
+        });
+        assert_eq!(read_control_line(&mut parent_end).unwrap(), "stopped");
+        let mut eof = [0u8; 1];
+        assert_eq!(parent_end.read(&mut eof).unwrap(), 0);
+        reaper.join().unwrap();
+
+        // 3. A sleeping child gets `stopped` then `killed`, and drive_launch_control returns SIGKILL.
+        let sleep_pid = unsafe { libc::fork() };
+        assert!(sleep_pid >= 0);
+        if sleep_pid == 0 {
+            loop {
+                unsafe { libc::pause() };
+            }
+        }
+        let (mut helper_end, parent_end) = UnixStream::pair().unwrap();
+        let gate = StopGate::new();
+        gate.begin_attempt(None);
+        let helper_thread = std::thread::spawn(move || {
+            write_control_line(&mut helper_end, "starting").unwrap();
+            write_control_line(&mut helper_end, "started").unwrap();
+            wait_child_or_stop(sleep_pid, &mut helper_end).unwrap();
+            write_control_line(&mut helper_end, "clean").unwrap();
+        });
+        let stop_gate = Some(Arc::clone(&gate));
+        let stop_watcher = Arc::clone(&gate);
+        let watcher = std::thread::spawn(move || {
+            assert!(stop_watcher.wait_stoppable(Duration::from_secs(5)));
+            assert!(stop_watcher.try_stop());
+        });
+        let mut settled = false;
+        let status =
+            drive_launch_control(parent_end, false, None, &stop_gate, &mut settled, || {
+                Ok(ExitStatus::from_raw(0))
+            })
+            .unwrap();
+        watcher.join().unwrap();
+        helper_thread.join().unwrap();
+        assert!(settled);
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(gate.stopped());
+
+        // 4. Natural status wins even if `stopped` and `killed` arrive alongside `status`.
+        let (mut helper_end, parent_end) = UnixStream::pair().unwrap();
+        let gate = StopGate::new();
+        gate.begin_attempt(None);
+        let raw_exit_7 = 7 << 8;
+        let helper_thread = std::thread::spawn(move || {
+            write_control_line(&mut helper_end, "starting").unwrap();
+            write_control_line(&mut helper_end, &format!("status {raw_exit_7}")).unwrap();
+            write_control_line(&mut helper_end, "stopped").unwrap();
+            write_control_line(&mut helper_end, "killed").unwrap();
+            write_control_line(&mut helper_end, "clean").unwrap();
+        });
+        let stop_gate = Some(Arc::clone(&gate));
+        let mut settled = false;
+        let status =
+            drive_launch_control(parent_end, false, None, &stop_gate, &mut settled, || {
+                Ok(ExitStatus::from_raw(0))
+            })
+            .unwrap();
+        helper_thread.join().unwrap();
+        assert!(settled);
+        assert_eq!(status.code(), Some(7));
+        assert!(!gate.stopped());
     }
 
     #[test]

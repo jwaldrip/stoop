@@ -689,6 +689,7 @@ mod tests {
                 assert!(!gate.stopped());
             } else {
                 gate.mark_stopped();
+                gate.mark_kill_confirmed();
                 assert!(gate.finish_attempt(false, false, true));
                 assert!(gate.stopped());
             }

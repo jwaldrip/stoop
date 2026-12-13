@@ -184,8 +184,9 @@ function readRequest(socket) {
 
 /**
  * Serves fetch requests on a Unix socket. A connection that goes away mid-fetch aborts it, so a CLI
- * that gave up does not leave a download running.
- * @param {{socket: string, handle: (request: any, signal: AbortSignal) => Promise<object>}} options
+ * that gave up does not leave a download running. Handlers may pass unsettled background transfer
+ * promises to `retain(promise)` so the concurrency slot stays held until those transfers settle.
+ * @param {{socket: string, handle: (request: any, signal: AbortSignal, retain?: (promise: Promise<any>) => void) => Promise<object>}} options
  * @returns {Promise<net.Server>}
  */
 export function serveRelay({socket, handle}) {
@@ -223,13 +224,23 @@ export function serveRelay({socket, handle}) {
       return;
     }
     await turn();
+    const retained = [];
+    const retain = (promise) => {
+      if (promise && typeof promise.then === 'function') {
+        retained.push(Promise.resolve(promise).catch(() => {}));
+      }
+    };
     let response;
     try {
-      response = controller.signal.aborted ? undefined : await handle(request, controller.signal);
+      response = controller.signal.aborted ? undefined : await handle(request, controller.signal, retain);
     } catch (error) {
       response = classify(error);
     } finally {
-      done();
+      if (retained.length === 0) {
+        done();
+      } else {
+        Promise.allSettled(retained).finally(done);
+      }
     }
     answered = true;
     if (response && !connection.destroyed) connection.end(frame(response));
@@ -256,7 +267,7 @@ export function createRelayDispatcher(options) {
   const handlePeer = createPeerCourier({
     api: shareApi, env, base, work, peer, tokens, run, limits, now,
   });
-  return async function dispatch(request, signal) {
+  return async function dispatch(request, signal, retain) {
     if (typeof request !== 'object' || request === null || Array.isArray(request)) {
       return failure('refused', 'invalid request');
     }
@@ -286,7 +297,7 @@ export function createRelayDispatcher(options) {
       return fetchBundle({request, cacheApi, base, work, incoming, workspace, seed, signal, unpackArchive, limits});
     }
     if (request.op === 'pass-find' || request.op === 'pass-publish') {
-      return handlePeer(request, signal);
+      return handlePeer(request, signal, retain);
     }
     return failure('refused', 'unknown operation');
   };

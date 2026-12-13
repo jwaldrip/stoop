@@ -30294,7 +30294,7 @@ var require_polyfills = __commonJS({
       }
       if (platform2 === "win32") {
         fs11.rename = typeof fs11.rename !== "function" ? fs11.rename : (function(fs$rename) {
-          function rename2(from, to, cb) {
+          function rename3(from, to, cb) {
             var start = Date.now();
             var backoff = 0;
             fs$rename(from, to, function CB(er) {
@@ -30314,8 +30314,8 @@ var require_polyfills = __commonJS({
               if (cb) cb(er);
             });
           }
-          if (Object.setPrototypeOf) Object.setPrototypeOf(rename2, fs$rename);
-          return rename2;
+          if (Object.setPrototypeOf) Object.setPrototypeOf(rename3, fs$rename);
+          return rename3;
         })(fs11.rename);
       }
       fs11.read = typeof fs11.read !== "function" ? fs11.read : (function(fs$read) {
@@ -106450,6 +106450,10 @@ var RELAY_LIMITS = {
   lookupMs: 3e4,
   /** Maximum time for one peer pack + attest + upload. */
   publishMs: 3e4,
+  /** Bound repeated name conflicts per publication, not signatures per command. */
+  maxConflicts: 8,
+  /** Maximum listing calls spent in a single `pass-find` request. */
+  maxListCalls: 10,
   retentionDays: 1,
   /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
   minRateRemaining: 200
@@ -106644,12 +106648,12 @@ async function fetchShared(options) {
           console.log(`stoop: relay: proof set from run ${artifact.workflow_run.id} is not trusted; not used`);
           continue;
         }
-        result.fetched += 1;
-        runs.push(artifact.workflow_run.id);
+        await seedBundles(into, payload.bundles, base);
         const output = await run(["store", "merge", "--store", store, "--from", into]);
         const added = /merged (\d+) new proofs/.exec(output);
+        result.fetched += 1;
+        runs.push(artifact.workflow_run.id);
         result.merged += added ? Number(added[1]) : 0;
-        await seedBundles(into, payload.bundles, base);
       } catch (error2) {
         console.log(`stoop: relay: proof set from run ${artifact.workflow_run.id} was refused: ${safe(describe(error2))}`);
       }
@@ -106667,27 +106671,71 @@ async function fetchShared(options) {
   return result;
 }
 async function seedBundles(root, bundles, base) {
+  if (!Array.isArray(bundles) || bundles.length === 0) return 0;
   const seed = seedDirectory(base);
-  let seeded = 0;
+  const missing = [];
+  const unique = /* @__PURE__ */ new Set();
   for (const content of bundles) {
+    if (typeof content !== "string" || !BUNDLE_CONTENT.test(content)) {
+      throw new Error("a bundle is not named by a digest");
+    }
+    if (unique.has(content)) continue;
+    unique.add(content);
     const target = import_node_path3.default.join(seed, content);
     try {
-      await (0, import_promises4.lstat)(target);
+      const stat2 = await (0, import_promises4.lstat)(target);
+      if (!stat2.isDirectory()) throw new Error("seed target is not a directory");
       continue;
     } catch (error2) {
       if (error2?.code !== "ENOENT") throw error2;
     }
-    await (0, import_promises4.mkdir)(seed, { recursive: true, mode: 448 });
+    missing.push(content);
+  }
+  if (missing.length === 0) return 0;
+  await (0, import_promises4.mkdir)(seed, { recursive: true, mode: 448 });
+  const stage = await (0, import_promises4.mkdtemp)(import_node_path3.default.join(seed, ".stage-"));
+  const promoted = [];
+  let seeded = 0;
+  try {
+    for (const content of missing) {
+      await (0, import_promises4.cp)(import_node_path3.default.join(root, "bundles", content), import_node_path3.default.join(stage, content), {
+        recursive: true,
+        dereference: false,
+        errorOnExist: true
+      });
+    }
     try {
-      await (0, import_promises4.cp)(import_node_path3.default.join(root, "bundles", content), target, { recursive: true, dereference: false, errorOnExist: true });
-      seeded += 1;
+      for (const content of missing) {
+        const target = import_node_path3.default.join(seed, content);
+        try {
+          const stat2 = await (0, import_promises4.lstat)(target);
+          if (stat2.isDirectory()) continue;
+          throw new Error("seed target is not a directory");
+        } catch (error2) {
+          if (error2?.code !== "ENOENT") throw error2;
+        }
+        try {
+          await (0, import_promises4.rename)(import_node_path3.default.join(stage, content), target);
+          promoted.push(target);
+          seeded += 1;
+        } catch (error2) {
+          if (error2?.code === "EEXIST" || error2?.code === "ENOTEMPTY" || error2?.code === "EPERM" || error2?.code === "EACCES") {
+            const stat2 = await (0, import_promises4.lstat)(target).catch(() => null);
+            if (stat2?.isDirectory()) continue;
+          }
+          throw error2;
+        }
+      }
     } catch (error2) {
-      if (error2?.code === "EEXIST" || error2?.code === "ERR_FS_CP_EEXIST") {
-        await (0, import_promises4.lstat)(target);
-        continue;
+      for (const target of promoted) {
+        await (0, import_promises4.rm)(target, { recursive: true, force: true }).catch(() => {
+        });
       }
       throw error2;
     }
+  } finally {
+    await (0, import_promises4.rm)(stage, { recursive: true, force: true }).catch(() => {
+    });
   }
   return seeded;
 }
@@ -114298,13 +114346,73 @@ function rateOf(headers) {
   }
   return rate;
 }
+function parseNextLink(header) {
+  if (typeof header !== "string" || !header) return void 0;
+  for (const match3 of header.matchAll(/<([^>]+)>\s*;([^,]*)/g)) {
+    const [, href, params] = match3;
+    const relMatch = /(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))/i.exec(params);
+    const rel = relMatch?.[1] ?? relMatch?.[2] ?? "";
+    if (rel.split(/\s+/).includes("next")) return href;
+  }
+  return void 0;
+}
+function validateArtifactNextUrl(rawUrl, { env, name, minPage = 2 }) {
+  if (typeof rawUrl !== "string" || !rawUrl || !env?.GITHUB_REPOSITORY) return void 0;
+  const origin = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
+  let baseUrl2;
+  let originPathPrefix;
+  try {
+    baseUrl2 = new URL(`${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts`);
+    originPathPrefix = new URL(origin).pathname.replace(/\/+$/, "");
+  } catch {
+    return void 0;
+  }
+  const repoId = typeof env.GITHUB_REPOSITORY_ID === "string" && /^\d+$/.test(env.GITHUB_REPOSITORY_ID) ? env.GITHUB_REPOSITORY_ID : "";
+  const repoIdPath = repoId ? `${originPathPrefix}/repositories/${repoId}/actions/artifacts` : "";
+  let parsed;
+  try {
+    parsed = new URL(rawUrl, baseUrl2.origin);
+  } catch {
+    return void 0;
+  }
+  if (parsed.origin !== baseUrl2.origin || parsed.username || parsed.password) return void 0;
+  if (parsed.pathname !== baseUrl2.pathname && (!repoIdPath || parsed.pathname !== repoIdPath)) return void 0;
+  if (parsed.searchParams.get("name") !== name) return void 0;
+  if (parsed.searchParams.has("per_page")) {
+    const perPage = Number(parsed.searchParams.get("per_page"));
+    if (!Number.isSafeInteger(perPage) || perPage < 1 || perPage > 100) return void 0;
+  }
+  let pageNumber;
+  if (parsed.searchParams.has("page")) {
+    pageNumber = Number(parsed.searchParams.get("page"));
+    if (!Number.isSafeInteger(pageNumber) || pageNumber < minPage) return void 0;
+  }
+  return { url: parsed.href, page: pageNumber };
+}
 function shareBackend() {
   return {
     /** One page, up to 100, of this repository's artifacts with exactly this name. */
-    async list({ env, token, name, timeoutMs, signal }) {
+    async list({ env, token, name, page = 1, nextUrl, timeoutMs, signal }) {
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new RangeError("artifact list page must be a positive integer");
+      }
       const origin = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
-      const url2 = `${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`;
-      const timeout = AbortSignal.timeout(timeoutMs);
+      const baseUrl2 = new URL(`${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts`);
+      let url2;
+      let effectivePage = page;
+      if (nextUrl !== void 0) {
+        const checked = validateArtifactNextUrl(nextUrl, { env, name, minPage: 2 });
+        if (!checked) throw new Error("refused unsafe artifact pagination URL");
+        url2 = checked.url;
+        if (checked.page !== void 0) effectivePage = checked.page;
+      } else {
+        const target = new URL(baseUrl2.href);
+        target.searchParams.set("name", name);
+        target.searchParams.set("per_page", "100");
+        if (page > 1) target.searchParams.set("page", String(page));
+        url2 = target.href;
+      }
+      const timeout = AbortSignal.timeout(Math.max(1, Number(timeoutMs) || 1));
       const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
       const response = await fetch(url2, {
         headers: {
@@ -114325,7 +114433,14 @@ function shareBackend() {
       }
       const body2 = await response.json();
       const artifacts = Array.isArray(body2?.artifacts) ? body2.artifacts : [];
+      const totalCount = Number.isSafeInteger(body2?.total_count) && body2.total_count >= 0 ? body2.total_count : void 0;
+      const rawNext = parseNextLink(response.headers.get("link"));
+      const checkedNext = rawNext ? validateArtifactNextUrl(rawNext, { env, name, minPage: effectivePage + 1 }) : void 0;
+      const safeNextUrl = checkedNext && checkedNext.url !== url2 && artifacts.length > 0 ? checkedNext.url : void 0;
       Object.defineProperty(artifacts, "rate", { value: rate });
+      Object.defineProperty(artifacts, "page", { value: effectivePage });
+      if (totalCount !== void 0) Object.defineProperty(artifacts, "totalCount", { value: totalCount });
+      if (safeNextUrl) Object.defineProperty(artifacts, "nextUrl", { value: safeNextUrl });
       return artifacts;
     },
     /** Downloads one listed artifact and unpacks it into `into`. */

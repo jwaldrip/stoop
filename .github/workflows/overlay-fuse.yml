@@ -6,6 +6,9 @@ on:
     paths:
       - 'src/overlay/**'
       - 'src/run.rs'
+      - 'src/run/peer.rs'
+      - 'tests/outputs_relay_e2e.rs'
+      - 'tests/support/peer.rs'
       - 'src/main.rs'
       - 'scripts/overlay-fuse-host-proof.sh'
       - 'scripts/overlay-fuse-measure.py'
@@ -83,6 +86,11 @@ jobs:
         env:
           STOOP_PROOF_TIER: fuse-userns
         run: bash scripts/overlay-fuse-proof.sh "$PWD/target/debug/stoop"
+      - name: Verify peer handoff after the user namespace write probe
+        # stoop: unwrapped -- the test launches and stops the observer itself
+        env:
+          STOOP_OVERLAY_TIERS: fuse-userns
+        run: cargo test --locked --features fault-injection --test outputs_relay_e2e 'peer::'
       - name: Write through the mount as a user whose group owns nothing in the checkout
         # stoop: unwrapped -- the proof exercises the observer under a different group
         run: |

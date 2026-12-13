@@ -950,6 +950,7 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -1018,6 +1019,7 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -1075,6 +1077,7 @@ mod env_diagnostics_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: names.clone(),
             env_learned: vec![],
@@ -2405,6 +2408,7 @@ pub(crate) struct RunCx<'a> {
     max_age: u64,
     bypass: bool,
     explain: bool,
+    maintenance: Option<u32>,
     pub(crate) env_now: BTreeMap<String, String>,
     pub(crate) env_excluded: Vec<String>,
     pub(crate) env_learned: Vec<String>,
@@ -3435,6 +3439,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         max_age,
         bypass,
         explain,
+        maintenance,
         env_now,
         env_excluded,
         env_learned,
@@ -3934,7 +3939,7 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         return None;
     }
     let o = cx.o;
-    let maintenance = maintenance_count();
+    let maintenance = cx.maintenance;
     let generated = maintenance.map(maintenance_slot_names);
     let included = |name: &String| env_is_included(o, name);
     let candidates: Vec<String> = cx
@@ -3957,8 +3962,11 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
     let reasons = crate::env_relevance::current(
         cx.root,
         &proof.inputs,
+        crate::env_relevance::CandidateNames {
+            names: &candidates,
+            maintenance,
+        },
         relevance,
-        &candidates,
         &command_mentions(o),
         &o.env,
         &o.env_mention_ignore,
@@ -4104,8 +4112,17 @@ struct LookupControl {
     preflight: PassPreflight,
 }
 
+// The proof digest deliberately excludes the replay log. An unavailable
+// recording must not disqualify another run of the same inputs with a live log.
+fn replay_id(proof: &Proof) -> (String, Option<String>) {
+    (
+        proof.digest(),
+        proof.log.as_ref().and_then(|l| l.object.clone()),
+    )
+}
+
 struct LookupRejections<'a> {
-    restore: &'a HashMap<String, String>,
+    restore: &'a HashMap<(String, Option<String>), String>,
     vetoes: &'a HashMap<String, crate::pass::Origin>,
 }
 
@@ -4351,7 +4368,8 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
     #[cfg(unix)]
     let mut courier = (fetch_peer && peer::enabled(cx))
         .then(crate::outputs_relay::Client::peer)
-        .flatten();
+        .flatten()
+        .map(|client| (client, false));
     #[cfg(unix)]
     let peer_deadline = Instant::now() + Duration::from_secs(30);
     #[cfg(unix)]
@@ -4394,6 +4412,7 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
         let max_age = cx.max_age;
         let bypass = cx.bypass;
         let explain = cx.explain;
+        let maintenance = cx.maintenance;
         let env_now = cx.env_now.clone();
         let env_excluded = cx.env_excluded.clone();
         let env_learned = cx.env_learned.clone();
@@ -4419,6 +4438,7 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                     max_age,
                     bypass,
                     explain,
+                    maintenance,
                     env_now,
                     env_excluded,
                     env_learned,
@@ -4463,12 +4483,12 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
             && vetoed.is_empty()
             && !cx.store.is_refused(key).unwrap_or(true)
         {
-            if let Some(client) = courier.take() {
+            if let Some((client, continuation)) = courier.take() {
                 let end = deadline.map_or(peer_deadline, |d| d.min(peer_deadline));
-                match client.find_pass(key, end) {
+                match client.find_pass(key, continuation, end) {
                     Ok(crate::outputs_relay::Batch::Imported { more }) => {
                         if more && Instant::now() < end {
-                            courier = Some(client);
+                            courier = Some((client, true));
                         }
                         // A previously missing log or output bundle may now be available.
                         rejected.clear();
@@ -4497,7 +4517,7 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                 }
                 Err(crate::outputs::LogError::Expired) => return None,
                 Err(reason) => {
-                    rejected.insert(proof.digest(), reason.to_string());
+                    rejected.insert(replay_id(&proof), reason.to_string());
                     continue;
                 }
             }
@@ -4605,7 +4625,7 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                 }
                 Err(crate::outputs::RestoreError::Expired) => return None,
                 Err(reason) => {
-                    rejected.insert(proof.digest(), reason.to_string());
+                    rejected.insert(replay_id(&proof), reason.to_string());
                     continue;
                 }
             }
@@ -4962,7 +4982,14 @@ fn lookup_worker(
     control: &LookupControl,
     rejections: LookupRejections<'_>,
 ) -> LookupResult {
-    let rejected = rejections.restore;
+    let rejected = |p: &Proof| {
+        let failed = rejections.restore;
+        if failed.is_empty() {
+            None
+        } else {
+            failed.get(&replay_id(p))
+        }
+    };
     let prior_vetoes = rejections.vetoes;
     #[cfg(feature = "fault-injection")]
     if std::env::var("STOOP_TEST_PANIC").as_deref() == Ok("abandoned-lookup-claim") {
@@ -5262,7 +5289,7 @@ fn lookup_worker(
                         .as_ref()
                         .is_some_and(|restore| restore_matches(o, restore))
                 {
-                    if let Some(reason) = rejected.get(&p.digest()) {
+                    if let Some(reason) = rejected(p) {
                         candidate_reason = "output";
                         d.push((reason.clone(), ""));
                     } else {
@@ -5375,7 +5402,7 @@ fn lookup_worker(
                         diffs.push(("log".to_string(), "not recorded"));
                     }
                     Some(log) if log.object.is_some() => {
-                        if let Some(reason) = rejected.get(&p.digest()) {
+                        if let Some(reason) = rejected(p) {
                             candidate_reason = "output";
                             diffs.push((reason.clone(), ""));
                         } else {
@@ -6079,24 +6106,15 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         };
     }
     #[cfg(unix)]
-    if let Some(identity) = &o.shell_identity {
-        let unchanged = o.argv.get(6).is_some_and(|script| {
-            let path = absolutize(cwd, Path::new(script));
-            crate::input::identify(&path, true, false)
-                .as_deref()
-                .and_then(file_hash)
-                == Some(identity.body_hash.as_str())
-        });
-        if !unchanged {
-            eprintln!("stoop: shell script changed during the run; not recorded or shared");
-            return Outcome {
-                status,
-                key,
-                measure: Default::default(),
-                report: Report::default(),
-                how: How::Unrecorded("shell script changed during the run".into()),
-            };
-        }
+    if !peer::shell_unchanged(cx) {
+        eprintln!("stoop: shell script changed during the run; not recorded or shared");
+        return Outcome {
+            status,
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Unrecorded("shell script changed during the run".into()),
+        };
     }
     // The external state the command saw must still be what it was when it finished.
     let probes = match probes_before {
@@ -6169,7 +6187,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             write_reasons,
             stats,
         }) => {
-            let maintenance = maintenance_count();
+            let maintenance = cx.maintenance;
             let generated = maintenance.map(maintenance_slot_names);
             let mut env_candidates: Vec<String> = cx.env_now.keys().cloned().collect();
             env_candidates.extend(o.env.iter().cloned());
@@ -7073,6 +7091,7 @@ mod overlay_view_tests {
                 max_age: 0,
                 bypass: false,
                 explain: false,
+                maintenance: crate::run::maintenance_count(),
                 env_now: BTreeMap::new(),
                 env_excluded: Vec::new(),
                 env_learned: Vec::new(),
@@ -7161,6 +7180,7 @@ mod overlay_view_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
             env_learned: Vec::new(),
@@ -7325,6 +7345,7 @@ mod overlay_view_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: Vec::new(),
             env_learned: Vec::new(),
@@ -9932,6 +9953,7 @@ mod lookup_seen_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: maintenance_count(),
             env_now: BTreeMap::from([("GITHUB_NOISE".into(), "value".into())]),
             env_excluded: vec![],
             env_learned: vec![],
@@ -10137,6 +10159,7 @@ mod lookup_seen_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: maintenance_count(),
             env_now,
             env_excluded,
             env_learned: Vec::new(),
@@ -10249,6 +10272,7 @@ mod restored_lookup_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -10484,6 +10508,7 @@ mod reason_override_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: maintenance_count(),
             env_now: env,
             env_excluded: vec![],
             env_learned: vec![],
@@ -10944,6 +10969,7 @@ mod maintenance_guard_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -10952,7 +10978,22 @@ mod maintenance_guard_tests {
         };
         let same = relevant_environment(&cx, &proof).unwrap();
         assert_eq!(same.saved, same.current);
+        {
+            let _guard = LaunchEnvGuard::apply();
+            let live = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| relevant_environment(&cx, &proof).unwrap())
+                    .join()
+                    .unwrap()
+            });
+            assert_eq!(
+                live.saved, live.current,
+                "the child guard must not shift the watcher's Git slots"
+            );
+        }
         std::env::set_var("GIT_CONFIG_COUNT", "1");
+        let mut cx = cx;
+        cx.maintenance = maintenance_count();
         let shifted = relevant_environment(&cx, &proof).unwrap();
         assert_ne!(shifted.saved, shifted.current);
         assert_eq!(
@@ -10961,6 +11002,7 @@ mod maintenance_guard_tests {
         );
 
         std::env::remove_var("GIT_CONFIG_COUNT");
+        cx.maintenance = maintenance_count();
         let mut old_opts = opts.clone();
         old_opts.ignore_env.push("GIT_CONFIG_KEY_1".into());
         let old_names: Vec<_> = maintenance_slot_names(0)
@@ -11168,6 +11210,7 @@ mod lookup_deadline_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -11267,6 +11310,7 @@ mod lookup_deadline_tests {
             max_age: 0,
             bypass: false,
             explain: false,
+            maintenance: crate::run::maintenance_count(),
             env_now: BTreeMap::new(),
             env_excluded: vec![],
             env_learned: vec![],
@@ -11526,6 +11570,7 @@ mod log_lookup_tests {
                 max_age: 0,
                 bypass: false,
                 explain: false,
+                maintenance: crate::run::maintenance_count(),
                 env_now: BTreeMap::new(),
                 env_excluded: vec![],
                 env_learned: vec![],

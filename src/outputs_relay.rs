@@ -35,7 +35,11 @@ struct FetchRequest<'a> {
 #[serde(tag = "op")]
 enum PeerRequest<'a> {
     #[serde(rename = "pass-find")]
-    Find { key: &'a str },
+    Find {
+        key: &'a str,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        more: bool,
+    },
     #[serde(rename = "pass-publish")]
     Publish { key: &'a str, proof: &'a str },
 }
@@ -47,7 +51,10 @@ enum FetchResponse {
         #[serde(default)]
         more: bool,
     },
-    Miss,
+    Miss {
+        #[serde(default)]
+        more: bool,
+    },
     Error {
         kind: String,
         message: String,
@@ -56,7 +63,7 @@ enum FetchResponse {
 
 pub(crate) enum Batch {
     Imported { more: bool },
-    Miss,
+    Miss { more: bool },
 }
 
 /// Why a fetch did not produce a bundle. `Miss` is the ordinary case (nothing stored, evicted or
@@ -99,14 +106,26 @@ impl Client {
             .map_err(|e| format!("no answer from the relay: {e}"))?
         {
             FetchResponse::Hit { more } => Ok(Batch::Imported { more }),
-            FetchResponse::Miss => Ok(Batch::Miss),
+            FetchResponse::Miss { more } => Ok(Batch::Miss { more }),
             FetchResponse::Error { kind, message } => Err(format!("{kind}: {message}")),
         }
     }
 
     /// A hit means candidates arrived. Only the ordinary lookup can admit one.
-    pub(crate) fn find_pass(&self, key: &str, end: Instant) -> Result<Batch, String> {
-        self.request(&PeerRequest::Find { key }, end)
+    pub(crate) fn find_pass(
+        &self,
+        key: &str,
+        mut more: bool,
+        end: Instant,
+    ) -> Result<Batch, String> {
+        loop {
+            match self.request(&PeerRequest::Find { key, more }, end)? {
+                // The provider can spend a batch on expired or refused artifacts.
+                // Advance without repeating the local file scan for an empty batch.
+                Batch::Miss { more: true } if Instant::now() < end => more = true,
+                batch => return Ok(batch),
+            }
+        }
     }
 
     pub(crate) fn publish_pass(&self, key: &str, proof: &str) -> Result<bool, String> {
@@ -167,7 +186,7 @@ impl Client {
             .map_err(|error| failed(format!("the outputs relay did not answer: {error}")))?;
         match response {
             FetchResponse::Hit { .. } => Ok(()),
-            FetchResponse::Miss => Err(FetchError::Miss),
+            FetchResponse::Miss { .. } => Err(FetchError::Miss),
             FetchResponse::Error { kind, message } if kind == "refused" => {
                 Err(FetchError::Refused(message))
             }
@@ -290,6 +309,44 @@ mod tests {
         );
         assert_eq!(result, Err(FetchError::Expired));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn peer_scan_continues_after_an_empty_batch_and_stops_at_the_first_import() {
+        let dir = scratch("peer-pages");
+        let socket = dir.join("relay.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let worker = std::thread::spawn(move || {
+            for (more, response) in [
+                (None, r#"{"status":"miss","more":true}"#),
+                (Some(true), r#"{"status":"hit","more":true}"#),
+                (Some(true), r#"{"status":"miss"}"#),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req: serde_json::Value = crate::pass::read_frame(&mut stream).unwrap();
+                assert_eq!(req["op"], "pass-find");
+                assert_eq!(req["key"], "k");
+                assert_eq!(req["more"].as_bool(), more);
+                crate::pass::write_frame_until(
+                    &mut stream,
+                    &serde_json::from_str::<serde_json::Value>(response).unwrap(),
+                    Instant::now() + Duration::from_secs(2),
+                )
+                .unwrap();
+            }
+        });
+        let client = Client::for_test(socket);
+        let end = Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            client.find_pass("k", false, end),
+            Ok(Batch::Imported { more: true })
+        ));
+        assert!(matches!(
+            client.find_pass("k", true, end),
+            Ok(Batch::Miss { more: false })
+        ));
+        worker.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

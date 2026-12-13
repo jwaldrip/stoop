@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir, mkdtemp, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {access, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {
   buildPayload, checkPayload, commandScope, fetchShared, keyHash, mayPublish, mayPublishPass,
-  passArtifactName, pickCandidates, pickPassCandidates, proofsDigest, relayName, rateLine,
+  passArtifactName, pickCandidates, pickPassCandidates, proofsDigest, relayName, rateLine, RELAY_LIMITS,
   resolveShare, restoredRun, retentionDays, seedBundles, seedDirectory, unavailableMessage,
   validCliKey, validProofDigest,
 } from '../src/lib/relay-artifacts.js';
@@ -45,6 +45,11 @@ test('per-command artifact names and scopes depend on command key hash, version,
   assert.equal(nameA, `stoop-pass-v1-0.14.0-Linux-X64-${expectedHash}`);
   assert.notEqual(nameA, passArtifactName('0.14.0', env, 'cargo test --lib'));
   assert.notEqual(nameA, passArtifactName('0.14.0', {...env, RUNNER_OS: 'macOS'}, key));
+  assert.equal(passArtifactName('0.14.0', env, key, 0), nameA);
+  assert.equal(passArtifactName('0.14.0', env, key, 1), `${nameA}-1`);
+  assert.equal(passArtifactName('0.14.0', env, key, 7), `${nameA}-7`);
+  assert.throws(() => passArtifactName('0.14.0', env, key, -1), RangeError);
+  assert.throws(() => passArtifactName('0.14.0', env, key, 1.5), RangeError);
 });
 
 test('common CLI keys and Proof::digest values are validated cleanly', () => {
@@ -192,7 +197,7 @@ test('peer candidate picking includes active current-run siblings and runs older
   assert.deepEqual(byName.map((item) => item.id), [21]);
 });
 
-test('seedBundles returns newly seeded count and handles existing bundles cleanly', async () => {
+test('seedBundles returns newly seeded count, handles existing bundles cleanly, and stages atomically on failure', async () => {
   const base = path.join(root, 'seed-count');
   const payloadDir = await payloadDirectory('seed-src', {
     'proofs/a.json': '{}',
@@ -201,6 +206,29 @@ test('seedBundles returns newly seeded count and handles existing bundles cleanl
   });
   assert.equal(await seedBundles(payloadDir, [digest('e'), digest('f')], base), 2);
   assert.equal(await seedBundles(payloadDir, [digest('e'), digest('f')], base), 0);
+  assert.deepEqual((await readdir(seedDirectory(base))).filter((n) => n.startsWith('.stage-')), []);
+
+  // Failed second bundle leaves zero partial seeds and fetchBundle sees a miss.
+  const failBase = path.join(root, 'seed-fail');
+  const badPayload = await payloadDirectory('seed-bad', {
+    'proofs/a.json': '{}',
+    [`bundles/${digest('a')}/objects/m`]: 'first-ok',
+  });
+  await assert.rejects(seedBundles(badPayload, [digest('a'), digest('b')], failBase));
+  await assert.rejects(access(path.join(seedDirectory(failBase), digest('a'))));
+  assert.deepEqual(await readdir(seedDirectory(failBase)), []);
+  const incoming = path.join(root, 'seed-fail-incoming');
+  await mkdir(incoming, {recursive: true});
+  const fetchRes = await fetchBundle({
+    request: {op: 'fetch', content: digest('a'), into: path.join(incoming, 'fetch-1-0')},
+    cacheApi: {async resolve() { return null; }},
+    base: failBase,
+    work: path.join(root, 'seed-fail-work'),
+    incoming,
+    workspace: root,
+    seed: seedDirectory(failBase),
+  });
+  assert.deepEqual(fetchRes, {status: 'miss'});
 });
 
 async function payloadDirectory(name, files) {
@@ -392,6 +420,61 @@ test('the listing reads the rate limit headers and tells a rate limit from a mis
     // A 403 with requests to spare is a missing permission, not a rate limit.
     globalThis.fetch = async () => new Response('{}', {status: 403, headers: {'x-ratelimit-remaining': '4000'}});
     await assert.rejects(ask, (error) => error.rateLimited === false && error.status === 403);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('the listing preserves total_count, validates next links safely, and supports numbered pages', async () => {
+  const original = globalThis.fetch;
+  const seenUrls = [];
+  const backend = shareBackend();
+  const listEnv = {GITHUB_REPOSITORY: 'o/r', GITHUB_REPOSITORY_ID: '42'};
+  try {
+    // Same-origin /repositories/<id>/actions/artifacts with matching name and advancing page is accepted.
+    globalThis.fetch = async (url) => {
+      seenUrls.push(String(url));
+      return new Response(JSON.stringify({total_count: 150, artifacts: [{id: 1}]}), {
+        status: 200,
+        headers: {
+          'x-ratelimit-remaining': '500',
+          link: '<https://api.github.com/repositories/42/actions/artifacts?name=n&per_page=100&page=2>; rel="next"',
+        },
+      });
+    };
+    const p1 = await backend.list({env: listEnv, token: 'tok', name: 'n', timeoutMs: 1000});
+    assert.equal(p1.totalCount, 150);
+    assert.equal(p1.page, 1);
+    assert.equal(p1.nextUrl, 'https://api.github.com/repositories/42/actions/artifacts?name=n&per_page=100&page=2');
+    assert.equal(seenUrls.at(-1), 'https://api.github.com/repos/o/r/actions/artifacts?name=n&per_page=100');
+
+    await backend.list({env: listEnv, token: 'tok', name: 'n', page: 2, nextUrl: p1.nextUrl, timeoutMs: 1000});
+    assert.equal(seenUrls.at(-1), p1.nextUrl);
+
+    await backend.list({env: listEnv, token: 'tok', name: 'n', page: 3, timeoutMs: 1000});
+    assert.equal(seenUrls.at(-1), 'https://api.github.com/repos/o/r/actions/artifacts?name=n&per_page=100&page=3');
+
+    // Unsafe Link headers are discarded: wrong origin, wrong endpoint, missing/different name, non-advancing page, oversized per_page.
+    for (const badLink of [
+      '<https://evil.example/repos/o/r/actions/artifacts?name=n&per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repos/other/r/actions/artifacts?name=n&per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repositories/99/actions/artifacts?name=n&per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repos/o/r/actions/artifacts?per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repos/o/r/actions/artifacts?name=other&per_page=100&page=2>; rel="next"',
+      '<https://api.github.com/repos/o/r/actions/artifacts?name=n&per_page=100&page=1>; rel="next"',
+      '<https://api.github.com/repos/o/r/actions/artifacts?name=n&per_page=500&page=2>; rel="next"',
+    ]) {
+      globalThis.fetch = async () => new Response(JSON.stringify({total_count: 1, artifacts: [{id: 1}]}), {
+        status: 200,
+        headers: {link: badLink},
+      });
+      const res = await backend.list({env: listEnv, token: 'tok', name: 'n', timeoutMs: 1000});
+      assert.equal(res.nextUrl, undefined, badLink);
+      await assert.rejects(
+        backend.list({env: listEnv, token: 'tok', name: 'n', nextUrl: badLink.slice(1, badLink.indexOf('>')), timeoutMs: 1000}),
+        /unsafe artifact pagination URL/,
+      );
+    }
   } finally {
     globalThis.fetch = original;
   }

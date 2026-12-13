@@ -125,7 +125,8 @@ USAGE
                                                 pack proofs and bundles for relay
   stoop store pack --key KEY --proof DIGEST --store DIR --into NEW_DIR [--outputs-store DIR] [--max-bytes N]
                                                 pack one matching proof and its required bundles
-  stoop store merge --store DIR --from DIR      merge relay proofs into the store
+  stoop store merge --store DIR --from DIR [--key KEY]
+                                                merge a relay or one peer candidate
 
 OPTIONS
   --key NAME        name the proof (default: derived from the command)
@@ -1121,8 +1122,10 @@ fn store_command(args: &[OsString]) -> i32 {
         let allowed = match flag {
             "--store" => true,
             "--scope" => matches!(action, "attest" | "verify"),
-            "--into" | "--min-seconds" | "--max-bytes" | "--outputs-store" | "--key"
-            | "--proof" => action == "pack",
+            "--key" => matches!(action, "pack" | "merge"),
+            "--into" | "--min-seconds" | "--max-bytes" | "--outputs-store" | "--proof" => {
+                action == "pack"
+            }
             "--from" => action == "merge",
             _ => false,
         };
@@ -1467,7 +1470,11 @@ fn relay_store_command(
         eprintln!("stoop: store merge needs --from DIR");
         return 2;
     };
-    match store.merge_relay(&from) {
+    let merged = match key {
+        Some(key) => store.merge_peer(&from, &key),
+        None => store.merge_relay(&from),
+    };
+    match merged {
         Ok(merged) => {
             println!(
                 "stoop: merged {} new proofs under {} commands; refused {}",

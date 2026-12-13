@@ -30294,7 +30294,7 @@ var require_polyfills = __commonJS({
       }
       if (platform2 === "win32") {
         fs11.rename = typeof fs11.rename !== "function" ? fs11.rename : (function(fs$rename) {
-          function rename2(from, to, cb) {
+          function rename3(from, to, cb) {
             var start = Date.now();
             var backoff = 0;
             fs$rename(from, to, function CB(er) {
@@ -30314,8 +30314,8 @@ var require_polyfills = __commonJS({
               if (cb) cb(er);
             });
           }
-          if (Object.setPrototypeOf) Object.setPrototypeOf(rename2, fs$rename);
-          return rename2;
+          if (Object.setPrototypeOf) Object.setPrototypeOf(rename3, fs$rename);
+          return rename3;
         })(fs11.rename);
       }
       fs11.read = typeof fs11.read !== "function" ? fs11.read : (function(fs$read) {
@@ -106046,7 +106046,7 @@ function runBinary(file, args, options) {
 }
 
 // src/lib/outputs-publish.js
-var import_promises4 = require("node:fs/promises");
+var import_promises7 = require("node:fs/promises");
 
 // src/lib/outputs-relay.js
 var import_node_path3 = __toESM(require("node:path"), 1);
@@ -106070,6 +106070,10 @@ var RELAY_LIMITS = {
   lookupMs: 3e4,
   /** Maximum time for one peer pack + attest + upload. */
   publishMs: 3e4,
+  /** Bound repeated name conflicts per publication, not signatures per command. */
+  maxConflicts: 8,
+  /** Maximum listing calls spent in a single `pass-find` request. */
+  maxListCalls: 10,
   retentionDays: 1,
   /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
   minRateRemaining: 200
@@ -106144,233 +106148,6 @@ async function listFiles(root) {
   };
   await walk(root);
   return files.sort();
-}
-
-// src/lib/store.js
-var import_node_crypto5 = require("node:crypto");
-var import_promises3 = require("node:fs/promises");
-var import_node_path2 = __toESM(require("node:path"), 1);
-
-// shared/metrics-exclusion.json
-var metrics_exclusion_default = {
-  v: 1,
-  directory: "metrics",
-  cases: [
-    { path: "metrics", kind: "directory", excluded: true },
-    { path: "metrics", kind: "file", excluded: false },
-    { path: "metrics", kind: "symlink", excluded: false },
-    { path: "proofs/metrics", kind: "directory", excluded: false },
-    { path: "metrics/nested", kind: "directory", excluded: false },
-    { path: "metrics-other", kind: "directory", excluded: false },
-    { path: "Metrics", kind: "directory", excluded: false }
-  ]
-};
-
-// src/lib/store.js
-function isLocalMetricsDirectory(relative3, kind) {
-  return kind === "directory" && relative3 === metrics_exclusion_default.directory;
-}
-function cachePaths(store) {
-  const escaped = store.replace(/\\/g, process.platform === "win32" ? "\\" : "\\\\").replace(/\[/g, "[[]").replace(/\?/g, "[?]").replace(/\*/g, "[*]");
-  const exclusion = isLocalMetricsDirectory(metrics_exclusion_default.directory, "directory") ? `!${import_node_path2.default.join(escaped, metrics_exclusion_default.directory)}${import_node_path2.default.sep}` : "";
-  return exclusion ? [import_node_path2.default.join(escaped, "*"), exclusion] : [import_node_path2.default.join(escaped, "*")];
-}
-async function validateCacheMetrics(store) {
-  try {
-    const entry = await (0, import_promises3.lstat)(import_node_path2.default.join(store, metrics_exclusion_default.directory));
-    if (entry.isSymbolicLink()) throw new Error("metrics entry is a symlink");
-  } catch (error2) {
-    if (error2.code !== "ENOENT") throw error2;
-  }
-}
-async function exceedsStoreSize(store, limit) {
-  try {
-    if (!(await (0, import_promises3.lstat)(store)).isDirectory()) throw new Error("store is not a directory");
-  } catch (error2) {
-    if (error2.code === "ENOENT") return false;
-    throw error2;
-  }
-  let total = 0;
-  const directories = [store];
-  while (directories.length) {
-    const directory = directories.pop();
-    for (const entry of await (0, import_promises3.readdir)(directory)) {
-      const name = import_node_path2.default.join(directory, entry);
-      const info2 = await (0, import_promises3.lstat)(name);
-      if (info2.isDirectory()) {
-        directories.push(name);
-      } else {
-        total += info2.size;
-        if (total > limit) return true;
-        if (!info2.isFile()) throw new Error("store contains an unsupported entry");
-      }
-    }
-  }
-  return false;
-}
-async function fingerprint(store) {
-  const files = [];
-  async function visit(dir, relative3) {
-    let entries;
-    try {
-      entries = await (0, import_promises3.readdir)(dir, { withFileTypes: true });
-    } catch (error2) {
-      if (error2.code === "ENOENT") return;
-      throw error2;
-    }
-    for (const entry of entries) {
-      const rel = relative3 ? `${relative3}/${entry.name}` : entry.name;
-      if (isLocalMetricsDirectory(rel, entry.isDirectory() ? "directory" : "other")) continue;
-      if (rel === "attest-v1.json") continue;
-      const name = import_node_path2.default.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await visit(name, rel);
-      } else {
-        const info2 = await (0, import_promises3.lstat)(name);
-        files.push([rel, info2.size, info2.mtimeMs]);
-      }
-    }
-  }
-  await visit(store, "");
-  files.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
-  return (0, import_node_crypto5.createHash)("sha256").update(JSON.stringify(files)).digest("hex");
-}
-async function clearStore(store) {
-  await (0, import_promises3.rm)(store, { recursive: true, force: true });
-}
-
-// src/lib/unpack.js
-var DEFAULT_LIMITS = { maxUnpackedBytes: 1024 ** 3, maxEntries: 262144, maxPathBytes: 4096 };
-var GZIP_MAGIC = Buffer.from([31, 139]);
-var ZSTD_MAGIC = Buffer.from([40, 181, 47, 253]);
-var USTAR_MAGIC = Buffer.from("ustar\0", "ascii");
-var decoder = new TextDecoder("utf-8", { fatal: true });
-
-// src/lib/outputs-relay.js
-var BUNDLE_PREFIX = "stoop-outputs-v2-";
-var MAX_REQUEST_BYTES = 64 * 1024;
-var FETCH_LIMITS = {
-  maxCompressedBytes: 5 * 1024 ** 3,
-  maxUnpackedBytes: 4 * 1024 ** 3 + 64 * 1024 ** 2,
-  maxEntries: 3e5,
-  timeoutMs: 6e5
-};
-function bundleKey(content) {
-  return `${BUNDLE_PREFIX}${content}`;
-}
-function bundleDirectory(base) {
-  return import_node_path3.default.join(base, "outputs-bundle");
-}
-function bundlePaths(base) {
-  return cachePaths(bundleDirectory(base));
-}
-
-// src/lib/outputs-publish.js
-var MIB = 1024 * 1024;
-var PUBLISH_LIMITS = {
-  bundleBytes: 512 * MIB,
-  jobBytes: 2048 * MIB,
-  totalMs: 10 * 60 * 1e3,
-  probeMs: 30 * 1e3,
-  exportMs: 5 * 60 * 1e3,
-  saveMs: 5 * 60 * 1e3
-};
-var short = (content) => content.slice(0, 12);
-var mib = (bytes) => Math.max(1, Math.ceil(bytes / MIB));
-var note = (text) => console.log(`stoop: outputs: ${safe(text)}`);
-function parseList(text) {
-  const bundles = [];
-  for (const line of text.split(/\r?\n/)) {
-    const fields = line.split("	");
-    if (fields.length !== 3 || !/^[0-9a-f]{64}$/.test(fields[0]) || !/^\d{1,15}$/.test(fields[1]) || !/^\d{1,15}$/.test(fields[2])) continue;
-    bundles.push({ content: fields[0], objects: Number(fields[1]), bytes: Number(fields[2]) });
-  }
-  return bundles.sort((a, b) => a.bytes - b.bytes || (a.content < b.content ? -1 : 1));
-}
-function within(operation, ms) {
-  let timer;
-  const pending = Promise.resolve().then(operation).then((value) => ({ value }), (error2) => ({ error: error2 }));
-  const late = new Promise((resolve4) => {
-    timer = setTimeout(() => resolve4({ timedOut: true }), ms);
-  });
-  return Promise.race([pending, late]).finally(() => clearTimeout(timer));
-}
-async function publishOne({ bundle, bundleArgs, run: run2, cacheApi, base, limits }) {
-  const key = bundleKey(bundle.content);
-  const directory = bundleDirectory(base);
-  try {
-    const probe = await within(() => cacheApi.resolve({ key, prefix: key }, bundlePaths(base)), limits.probeMs);
-    if (probe.timedOut) return "timeout";
-    if (!probe.error && probe.value?.key === key) return "cached";
-    await (0, import_promises4.rm)(directory, { recursive: true, force: true });
-    await (0, import_promises4.mkdir)(directory, { recursive: true, mode: 448 });
-    try {
-      await run2(bundleArgs(bundle.content, directory), limits.exportMs);
-    } catch (error2) {
-      note(`bundle ${short(bundle.content)} could not be made: ${describe(error2)}`);
-      return "failed";
-    }
-    const saved = await within(() => cacheApi.save(bundlePaths(base), key), limits.saveMs);
-    if (saved.timedOut) return "timeout";
-    if (saved.error) {
-      note(`bundle ${short(bundle.content)} was not saved: ${describe(saved.error)}`);
-      return "failed";
-    }
-    if (typeof saved.value !== "number" || !Number.isFinite(saved.value) || saved.value <= 0) {
-      note(`bundle ${short(bundle.content)} was not saved (the cache may already hold it, or refused it)`);
-      return "declined";
-    }
-    note(`saved bundle ${short(bundle.content)} (${mib(bundle.bytes)} MiB, ${bundle.objects} objects)`);
-    return "saved";
-  } finally {
-    await (0, import_promises4.rm)(directory, { recursive: true, force: true }).catch(() => {
-    });
-  }
-}
-async function publishBundles(options) {
-  const { list, bundleArgs, run: run2, cacheApi, base, now = Date.now } = options;
-  const limits = { ...PUBLISH_LIMITS, ...options.limits };
-  const result = { saved: 0, cached: 0, skipped: 0, failed: 0 };
-  try {
-    const bundles = parseList(await list());
-    if (bundles.length === 0) return result;
-    const started = now();
-    let spent = 0;
-    for (const bundle of bundles) {
-      if (now() - started > limits.totalMs) {
-        note("out of time; the remaining bundles are not saved");
-        result.skipped += 1;
-        break;
-      }
-      if (bundle.bytes > limits.bundleBytes) {
-        note(`bundle ${short(bundle.content)} is ${mib(bundle.bytes)} MiB, over the ${mib(limits.bundleBytes)} MiB limit for one bundle; not saved`);
-        result.skipped += 1;
-        continue;
-      }
-      if (spent + bundle.bytes > limits.jobBytes) {
-        note(`bundle ${short(bundle.content)} would take this job past ${mib(limits.jobBytes)} MiB; not saved`);
-        result.skipped += 1;
-        continue;
-      }
-      const outcome = await publishOne({ bundle, bundleArgs, run: run2, cacheApi, base, limits });
-      if (outcome === "saved") {
-        spent += bundle.bytes;
-        result.saved += 1;
-      } else if (outcome === "cached") {
-        result.cached += 1;
-      } else {
-        result.failed += 1;
-        if (outcome === "timeout") {
-          note("the cache did not answer in time; no more bundles are saved by this job");
-          break;
-        }
-      }
-    }
-    note(`${result.saved} saved, ${result.cached} already in the cache, ${result.skipped} over budget, ${result.failed} not saved`);
-  } catch (error2) {
-    note(`could not publish bundles: ${describe(error2)}`);
-  }
-  return result;
 }
 
 // node_modules/@actions/artifact/lib/internal/shared/config.js
@@ -106451,7 +106228,7 @@ function getMaxArtifactListCount() {
 
 // node_modules/@actions/artifact/lib/internal/upload/upload-artifact.js
 var fs9 = __toESM(require("fs"), 1);
-var path18 = __toESM(require("path"), 1);
+var path16 = __toESM(require("path"), 1);
 
 // node_modules/@actions/artifact/lib/generated/google/protobuf/timestamp.js
 var import_runtime16 = __toESM(require_commonjs(), 1);
@@ -108653,13 +108430,13 @@ function uploadToBlobStorage(authenticatedUploadURL, uploadStream, contentType2)
 }
 
 // node_modules/@actions/artifact/lib/internal/upload/zip.js
-var import_promises6 = require("fs/promises");
+var import_promises4 = require("fs/promises");
 var import_archiver = __toESM(require_archiver(), 1);
 
 // node_modules/@actions/artifact/lib/internal/upload/stream.js
 var stream2 = __toESM(require("stream"), 1);
 var fs8 = __toESM(require("fs"), 1);
-var import_promises5 = require("fs/promises");
+var import_promises3 = require("fs/promises");
 var __awaiter22 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
     return value instanceof P ? value : new P(function(resolve4) {
@@ -108706,7 +108483,7 @@ function createRawFileUploadStream(filePath) {
     let sourcePath = filePath;
     const stats = yield fs8.promises.lstat(filePath);
     if (stats.isSymbolicLink()) {
-      sourcePath = yield (0, import_promises5.realpath)(filePath);
+      sourcePath = yield (0, import_promises3.realpath)(filePath);
     }
     const fileStream = fs8.createReadStream(sourcePath, {
       highWaterMark: bufferSize
@@ -108765,7 +108542,7 @@ function createZipUploadStream(uploadSpecification_1) {
       if (file.sourcePath !== null) {
         let sourcePath = file.sourcePath;
         if (file.stats.isSymbolicLink()) {
-          sourcePath = yield (0, import_promises6.realpath)(file.sourcePath);
+          sourcePath = yield (0, import_promises4.realpath)(file.sourcePath);
         }
         zip.file(sourcePath, {
           name: file.destinationPath
@@ -108805,7 +108582,7 @@ var zipEndCallback = () => {
 };
 
 // node_modules/@actions/artifact/lib/internal/upload/types.js
-var path17 = __toESM(require("path"), 1);
+var path15 = __toESM(require("path"), 1);
 var mimeTypes = {
   // Text
   ".txt": "text/plain",
@@ -108866,7 +108643,7 @@ var mimeTypes = {
   ".eot": "application/vnd.ms-fontobject"
 };
 function getMimeType(filePath) {
-  const ext2 = path17.extname(filePath).toLowerCase();
+  const ext2 = path15.extname(filePath).toLowerCase();
   return mimeTypes[ext2] || "application/octet-stream";
 }
 
@@ -108911,7 +108688,7 @@ function uploadArtifact(name, files, rootDirectory, options) {
       if (!fs9.existsSync(files[0])) {
         throw new FilesNotFoundError(files);
       }
-      artifactFileName = path18.basename(files[0]);
+      artifactFileName = path16.basename(files[0]);
       name = artifactFileName;
     }
     validateArtifactName(name);
@@ -108976,11 +108753,11 @@ function uploadArtifact(name, files, rootDirectory, options) {
 }
 
 // node_modules/@actions/artifact/lib/internal/download/download-artifact.js
-var import_promises7 = __toESM(require("fs/promises"), 1);
+var import_promises5 = __toESM(require("fs/promises"), 1);
 var fsSync = __toESM(require("fs"), 1);
 var crypto4 = __toESM(require("crypto"), 1);
 var stream3 = __toESM(require("stream"), 1);
-var path19 = __toESM(require("path"), 1);
+var path17 = __toESM(require("path"), 1);
 
 // node_modules/@actions/github/lib/context.js
 var import_fs3 = require("fs");
@@ -113188,7 +112965,7 @@ var scrubQueryParameters = (url2) => {
 function exists2(path21) {
   return __awaiter26(this, void 0, void 0, function* () {
     try {
-      yield import_promises7.default.access(path21);
+      yield import_promises5.default.access(path21);
       return true;
     } catch (error2) {
       if (error2.code === "ENOENT") {
@@ -113233,7 +113010,7 @@ function streamExtractExternal(url_1, directory_1) {
     const filenamePlain = contentDisposition.match(/(?<!\*)filename\s*=\s*['"]?([^;\r\n"']*)['"]?/i);
     const rawName = (filenameStar === null || filenameStar === void 0 ? void 0 : filenameStar[1]) || (filenamePlain === null || filenamePlain === void 0 ? void 0 : filenamePlain[1]);
     if (rawName) {
-      fileName = path19.basename(decodeURIComponent(rawName.trim()));
+      fileName = path17.basename(decodeURIComponent(rawName.trim()));
     }
     debug(`Content-Type: ${contentType2}, mimeType: ${mimeType}, urlEndsWithZip: ${urlEndsWithZip}, isZip: ${isZip}, skipDecompress: ${skipDecompress}`);
     debug(`Content-Disposition: ${contentDisposition}, fileName: ${fileName}`);
@@ -113268,7 +113045,7 @@ function streamExtractExternal(url_1, directory_1) {
       if (isZip && !skipDecompress) {
         passThrough.pipe(import_unzip_stream.default.Extract({ path: directory })).on("close", onClose).on("error", onError);
       } else {
-        const filePath = path19.join(directory, fileName);
+        const filePath = path17.join(directory, fileName);
         const writeStream = fsSync.createWriteStream(filePath);
         info(`Downloading raw file (non-zip) to: ${filePath}`);
         passThrough.pipe(writeStream).on("close", onClose).on("error", onError);
@@ -113363,7 +113140,7 @@ function resolveOrCreateDirectory() {
   return __awaiter26(this, arguments, void 0, function* (downloadPath = getGitHubWorkspaceDir()) {
     if (!(yield exists2(downloadPath))) {
       debug(`Artifact destination folder does not exist, creating: ${downloadPath}`);
-      yield import_promises7.default.mkdir(downloadPath, { recursive: true });
+      yield import_promises5.default.mkdir(downloadPath, { recursive: true });
     } else {
       debug(`Artifact destination folder already exists: ${downloadPath}`);
     }
@@ -113979,13 +113756,73 @@ function rateOf(headers) {
   }
   return rate;
 }
+function parseNextLink(header) {
+  if (typeof header !== "string" || !header) return void 0;
+  for (const match3 of header.matchAll(/<([^>]+)>\s*;([^,]*)/g)) {
+    const [, href, params] = match3;
+    const relMatch = /(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))/i.exec(params);
+    const rel = relMatch?.[1] ?? relMatch?.[2] ?? "";
+    if (rel.split(/\s+/).includes("next")) return href;
+  }
+  return void 0;
+}
+function validateArtifactNextUrl(rawUrl, { env, name, minPage = 2 }) {
+  if (typeof rawUrl !== "string" || !rawUrl || !env?.GITHUB_REPOSITORY) return void 0;
+  const origin = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
+  let baseUrl2;
+  let originPathPrefix;
+  try {
+    baseUrl2 = new URL(`${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts`);
+    originPathPrefix = new URL(origin).pathname.replace(/\/+$/, "");
+  } catch {
+    return void 0;
+  }
+  const repoId = typeof env.GITHUB_REPOSITORY_ID === "string" && /^\d+$/.test(env.GITHUB_REPOSITORY_ID) ? env.GITHUB_REPOSITORY_ID : "";
+  const repoIdPath = repoId ? `${originPathPrefix}/repositories/${repoId}/actions/artifacts` : "";
+  let parsed;
+  try {
+    parsed = new URL(rawUrl, baseUrl2.origin);
+  } catch {
+    return void 0;
+  }
+  if (parsed.origin !== baseUrl2.origin || parsed.username || parsed.password) return void 0;
+  if (parsed.pathname !== baseUrl2.pathname && (!repoIdPath || parsed.pathname !== repoIdPath)) return void 0;
+  if (parsed.searchParams.get("name") !== name) return void 0;
+  if (parsed.searchParams.has("per_page")) {
+    const perPage = Number(parsed.searchParams.get("per_page"));
+    if (!Number.isSafeInteger(perPage) || perPage < 1 || perPage > 100) return void 0;
+  }
+  let pageNumber;
+  if (parsed.searchParams.has("page")) {
+    pageNumber = Number(parsed.searchParams.get("page"));
+    if (!Number.isSafeInteger(pageNumber) || pageNumber < minPage) return void 0;
+  }
+  return { url: parsed.href, page: pageNumber };
+}
 function shareBackend() {
   return {
     /** One page, up to 100, of this repository's artifacts with exactly this name. */
-    async list({ env, token, name, timeoutMs, signal }) {
+    async list({ env, token, name, page = 1, nextUrl, timeoutMs, signal }) {
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new RangeError("artifact list page must be a positive integer");
+      }
       const origin = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
-      const url2 = `${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`;
-      const timeout = AbortSignal.timeout(timeoutMs);
+      const baseUrl2 = new URL(`${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts`);
+      let url2;
+      let effectivePage = page;
+      if (nextUrl !== void 0) {
+        const checked = validateArtifactNextUrl(nextUrl, { env, name, minPage: 2 });
+        if (!checked) throw new Error("refused unsafe artifact pagination URL");
+        url2 = checked.url;
+        if (checked.page !== void 0) effectivePage = checked.page;
+      } else {
+        const target = new URL(baseUrl2.href);
+        target.searchParams.set("name", name);
+        target.searchParams.set("per_page", "100");
+        if (page > 1) target.searchParams.set("page", String(page));
+        url2 = target.href;
+      }
+      const timeout = AbortSignal.timeout(Math.max(1, Number(timeoutMs) || 1));
       const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
       const response = await fetch(url2, {
         headers: {
@@ -114006,7 +113843,14 @@ function shareBackend() {
       }
       const body2 = await response.json();
       const artifacts = Array.isArray(body2?.artifacts) ? body2.artifacts : [];
+      const totalCount = Number.isSafeInteger(body2?.total_count) && body2.total_count >= 0 ? body2.total_count : void 0;
+      const rawNext = parseNextLink(response.headers.get("link"));
+      const checkedNext = rawNext ? validateArtifactNextUrl(rawNext, { env, name, minPage: effectivePage + 1 }) : void 0;
+      const safeNextUrl = checkedNext && checkedNext.url !== url2 && artifacts.length > 0 ? checkedNext.url : void 0;
       Object.defineProperty(artifacts, "rate", { value: rate });
+      Object.defineProperty(artifacts, "page", { value: effectivePage });
+      if (totalCount !== void 0) Object.defineProperty(artifacts, "totalCount", { value: totalCount });
+      if (safeNextUrl) Object.defineProperty(artifacts, "nextUrl", { value: safeNextUrl });
       return artifacts;
     },
     /** Downloads one listed artifact and unpacks it into `into`. */
@@ -114024,6 +113868,233 @@ function shareBackend() {
       return new DefaultArtifactClient().uploadArtifact(name, files, root, { retentionDays: retentionDays2, compressionLevel: 6 });
     }
   };
+}
+
+// src/lib/store.js
+var import_node_crypto5 = require("node:crypto");
+var import_promises6 = require("node:fs/promises");
+var import_node_path2 = __toESM(require("node:path"), 1);
+
+// shared/metrics-exclusion.json
+var metrics_exclusion_default = {
+  v: 1,
+  directory: "metrics",
+  cases: [
+    { path: "metrics", kind: "directory", excluded: true },
+    { path: "metrics", kind: "file", excluded: false },
+    { path: "metrics", kind: "symlink", excluded: false },
+    { path: "proofs/metrics", kind: "directory", excluded: false },
+    { path: "metrics/nested", kind: "directory", excluded: false },
+    { path: "metrics-other", kind: "directory", excluded: false },
+    { path: "Metrics", kind: "directory", excluded: false }
+  ]
+};
+
+// src/lib/store.js
+function isLocalMetricsDirectory(relative3, kind) {
+  return kind === "directory" && relative3 === metrics_exclusion_default.directory;
+}
+function cachePaths(store) {
+  const escaped = store.replace(/\\/g, process.platform === "win32" ? "\\" : "\\\\").replace(/\[/g, "[[]").replace(/\?/g, "[?]").replace(/\*/g, "[*]");
+  const exclusion = isLocalMetricsDirectory(metrics_exclusion_default.directory, "directory") ? `!${import_node_path2.default.join(escaped, metrics_exclusion_default.directory)}${import_node_path2.default.sep}` : "";
+  return exclusion ? [import_node_path2.default.join(escaped, "*"), exclusion] : [import_node_path2.default.join(escaped, "*")];
+}
+async function validateCacheMetrics(store) {
+  try {
+    const entry = await (0, import_promises6.lstat)(import_node_path2.default.join(store, metrics_exclusion_default.directory));
+    if (entry.isSymbolicLink()) throw new Error("metrics entry is a symlink");
+  } catch (error2) {
+    if (error2.code !== "ENOENT") throw error2;
+  }
+}
+async function exceedsStoreSize(store, limit) {
+  try {
+    if (!(await (0, import_promises6.lstat)(store)).isDirectory()) throw new Error("store is not a directory");
+  } catch (error2) {
+    if (error2.code === "ENOENT") return false;
+    throw error2;
+  }
+  let total = 0;
+  const directories = [store];
+  while (directories.length) {
+    const directory = directories.pop();
+    for (const entry of await (0, import_promises6.readdir)(directory)) {
+      const name = import_node_path2.default.join(directory, entry);
+      const info2 = await (0, import_promises6.lstat)(name);
+      if (info2.isDirectory()) {
+        directories.push(name);
+      } else {
+        total += info2.size;
+        if (total > limit) return true;
+        if (!info2.isFile()) throw new Error("store contains an unsupported entry");
+      }
+    }
+  }
+  return false;
+}
+async function fingerprint(store) {
+  const files = [];
+  async function visit(dir, relative3) {
+    let entries;
+    try {
+      entries = await (0, import_promises6.readdir)(dir, { withFileTypes: true });
+    } catch (error2) {
+      if (error2.code === "ENOENT") return;
+      throw error2;
+    }
+    for (const entry of entries) {
+      const rel = relative3 ? `${relative3}/${entry.name}` : entry.name;
+      if (isLocalMetricsDirectory(rel, entry.isDirectory() ? "directory" : "other")) continue;
+      if (rel === "attest-v1.json") continue;
+      const name = import_node_path2.default.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await visit(name, rel);
+      } else {
+        const info2 = await (0, import_promises6.lstat)(name);
+        files.push([rel, info2.size, info2.mtimeMs]);
+      }
+    }
+  }
+  await visit(store, "");
+  files.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  return (0, import_node_crypto5.createHash)("sha256").update(JSON.stringify(files)).digest("hex");
+}
+async function clearStore(store) {
+  await (0, import_promises6.rm)(store, { recursive: true, force: true });
+}
+
+// src/lib/unpack.js
+var DEFAULT_LIMITS = { maxUnpackedBytes: 1024 ** 3, maxEntries: 262144, maxPathBytes: 4096 };
+var GZIP_MAGIC = Buffer.from([31, 139]);
+var ZSTD_MAGIC = Buffer.from([40, 181, 47, 253]);
+var USTAR_MAGIC = Buffer.from("ustar\0", "ascii");
+var decoder = new TextDecoder("utf-8", { fatal: true });
+
+// src/lib/outputs-relay.js
+var BUNDLE_PREFIX = "stoop-outputs-v2-";
+var MAX_REQUEST_BYTES = 64 * 1024;
+var FETCH_LIMITS = {
+  maxCompressedBytes: 5 * 1024 ** 3,
+  maxUnpackedBytes: 4 * 1024 ** 3 + 64 * 1024 ** 2,
+  maxEntries: 3e5,
+  timeoutMs: 6e5
+};
+function bundleKey(content) {
+  return `${BUNDLE_PREFIX}${content}`;
+}
+function bundleDirectory(base) {
+  return import_node_path3.default.join(base, "outputs-bundle");
+}
+function bundlePaths(base) {
+  return cachePaths(bundleDirectory(base));
+}
+
+// src/lib/outputs-publish.js
+var MIB = 1024 * 1024;
+var PUBLISH_LIMITS = {
+  bundleBytes: 512 * MIB,
+  jobBytes: 2048 * MIB,
+  totalMs: 10 * 60 * 1e3,
+  probeMs: 30 * 1e3,
+  exportMs: 5 * 60 * 1e3,
+  saveMs: 5 * 60 * 1e3
+};
+var short = (content) => content.slice(0, 12);
+var mib = (bytes) => Math.max(1, Math.ceil(bytes / MIB));
+var note = (text) => console.log(`stoop: outputs: ${safe(text)}`);
+function parseList(text) {
+  const bundles = [];
+  for (const line of text.split(/\r?\n/)) {
+    const fields = line.split("	");
+    if (fields.length !== 3 || !/^[0-9a-f]{64}$/.test(fields[0]) || !/^\d{1,15}$/.test(fields[1]) || !/^\d{1,15}$/.test(fields[2])) continue;
+    bundles.push({ content: fields[0], objects: Number(fields[1]), bytes: Number(fields[2]) });
+  }
+  return bundles.sort((a, b) => a.bytes - b.bytes || (a.content < b.content ? -1 : 1));
+}
+function within(operation, ms) {
+  let timer;
+  const pending = Promise.resolve().then(operation).then((value) => ({ value }), (error2) => ({ error: error2 }));
+  const late = new Promise((resolve4) => {
+    timer = setTimeout(() => resolve4({ timedOut: true }), ms);
+  });
+  return Promise.race([pending, late]).finally(() => clearTimeout(timer));
+}
+async function publishOne({ bundle, bundleArgs, run: run2, cacheApi, base, limits }) {
+  const key = bundleKey(bundle.content);
+  const directory = bundleDirectory(base);
+  try {
+    const probe = await within(() => cacheApi.resolve({ key, prefix: key }, bundlePaths(base)), limits.probeMs);
+    if (probe.timedOut) return "timeout";
+    if (!probe.error && probe.value?.key === key) return "cached";
+    await (0, import_promises7.rm)(directory, { recursive: true, force: true });
+    await (0, import_promises7.mkdir)(directory, { recursive: true, mode: 448 });
+    try {
+      await run2(bundleArgs(bundle.content, directory), limits.exportMs);
+    } catch (error2) {
+      note(`bundle ${short(bundle.content)} could not be made: ${describe(error2)}`);
+      return "failed";
+    }
+    const saved = await within(() => cacheApi.save(bundlePaths(base), key), limits.saveMs);
+    if (saved.timedOut) return "timeout";
+    if (saved.error) {
+      note(`bundle ${short(bundle.content)} was not saved: ${describe(saved.error)}`);
+      return "failed";
+    }
+    if (typeof saved.value !== "number" || !Number.isFinite(saved.value) || saved.value <= 0) {
+      note(`bundle ${short(bundle.content)} was not saved (the cache may already hold it, or refused it)`);
+      return "declined";
+    }
+    note(`saved bundle ${short(bundle.content)} (${mib(bundle.bytes)} MiB, ${bundle.objects} objects)`);
+    return "saved";
+  } finally {
+    await (0, import_promises7.rm)(directory, { recursive: true, force: true }).catch(() => {
+    });
+  }
+}
+async function publishBundles(options) {
+  const { list, bundleArgs, run: run2, cacheApi, base, now = Date.now } = options;
+  const limits = { ...PUBLISH_LIMITS, ...options.limits };
+  const result = { saved: 0, cached: 0, skipped: 0, failed: 0 };
+  try {
+    const bundles = parseList(await list());
+    if (bundles.length === 0) return result;
+    const started = now();
+    let spent = 0;
+    for (const bundle of bundles) {
+      if (now() - started > limits.totalMs) {
+        note("out of time; the remaining bundles are not saved");
+        result.skipped += 1;
+        break;
+      }
+      if (bundle.bytes > limits.bundleBytes) {
+        note(`bundle ${short(bundle.content)} is ${mib(bundle.bytes)} MiB, over the ${mib(limits.bundleBytes)} MiB limit for one bundle; not saved`);
+        result.skipped += 1;
+        continue;
+      }
+      if (spent + bundle.bytes > limits.jobBytes) {
+        note(`bundle ${short(bundle.content)} would take this job past ${mib(limits.jobBytes)} MiB; not saved`);
+        result.skipped += 1;
+        continue;
+      }
+      const outcome = await publishOne({ bundle, bundleArgs, run: run2, cacheApi, base, limits });
+      if (outcome === "saved") {
+        spent += bundle.bytes;
+        result.saved += 1;
+      } else if (outcome === "cached") {
+        result.cached += 1;
+      } else {
+        result.failed += 1;
+        if (outcome === "timeout") {
+          note("the cache did not answer in time; no more bundles are saved by this job");
+          break;
+        }
+      }
+    }
+    note(`${result.saved} saved, ${result.cached} already in the cache, ${result.skipped} over budget, ${result.failed} not saved`);
+  } catch (error2) {
+    note(`could not publish bundles: ${describe(error2)}`);
+  }
+  return result;
 }
 
 // src/lib/relay-launch.js

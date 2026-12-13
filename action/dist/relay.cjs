@@ -30293,7 +30293,7 @@ var require_polyfills = __commonJS({
       }
       if (platform2 === "win32") {
         fs10.rename = typeof fs10.rename !== "function" ? fs10.rename : (function(fs$rename) {
-          function rename2(from, to, cb) {
+          function rename3(from, to, cb) {
             var start = Date.now();
             var backoff = 0;
             fs$rename(from, to, function CB(er) {
@@ -30313,8 +30313,8 @@ var require_polyfills = __commonJS({
               if (cb) cb(er);
             });
           }
-          if (Object.setPrototypeOf) Object.setPrototypeOf(rename2, fs$rename);
-          return rename2;
+          if (Object.setPrototypeOf) Object.setPrototypeOf(rename3, fs$rename);
+          return rename3;
         })(fs10.rename);
       }
       fs10.read = typeof fs10.read !== "function" ? fs10.read : (function(fs$read) {
@@ -105558,7 +105558,7 @@ function cacheBackend() {
 }
 
 // src/lib/outputs-relay.js
-var import_promises5 = require("node:fs/promises");
+var import_promises8 = require("node:fs/promises");
 var import_node_net = __toESM(require("node:net"), 1);
 var import_node_path5 = __toESM(require("node:path"), 1);
 
@@ -105571,7 +105571,7 @@ function safe(value) {
 }
 
 // src/lib/peer-relay.js
-var import_promises3 = require("node:fs/promises");
+var import_promises6 = require("node:fs/promises");
 var import_node_path2 = __toESM(require("node:path"), 1);
 
 // src/lib/child-env.js
@@ -105622,6 +105622,10 @@ var RELAY_LIMITS = {
   lookupMs: 3e4,
   /** Maximum time for one peer pack + attest + upload. */
   publishMs: 3e4,
+  /** Bound repeated name conflicts per publication, not signatures per command. */
+  maxConflicts: 8,
+  /** Maximum listing calls spent in a single `pass-find` request. */
+  maxListCalls: 10,
   retentionDays: 1,
   /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
   minRateRemaining: 200
@@ -105635,8 +105639,12 @@ function commandScope(key) {
   return `pass-${keyHash(key)}`;
 }
 var cleanSegment = (value) => String(value ?? "unknown").replace(/[":<>|*?\\/\r\n\s]/g, "_");
-function passArtifactName(version4, env, key) {
-  return `${PASS_PREFIX}${cleanSegment(version4)}-${cleanSegment(env.RUNNER_OS)}-${cleanSegment(env.RUNNER_ARCH)}-${keyHash(key)}`;
+function passArtifactName(version4, env, key, slot = 0) {
+  if (!Number.isSafeInteger(slot) || slot < 0) {
+    throw new RangeError("artifact slot must be a non-negative integer");
+  }
+  const baseName = `${PASS_PREFIX}${cleanSegment(version4)}-${cleanSegment(env.RUNNER_OS)}-${cleanSegment(env.RUNNER_ARCH)}-${keyHash(key)}`;
+  return slot === 0 ? baseName : `${baseName}-${slot}`;
 }
 function validCliKey(key) {
   if (typeof key !== "string" || key.length === 0 || key.trim().length === 0) return false;
@@ -105711,27 +105719,71 @@ async function checkPayload(root, limits = RELAY_LIMITS) {
   return { proofs, bundles };
 }
 async function seedBundles(root, bundles, base) {
+  if (!Array.isArray(bundles) || bundles.length === 0) return 0;
   const seed = seedDirectory(base);
-  let seeded = 0;
+  const missing = [];
+  const unique = /* @__PURE__ */ new Set();
   for (const content of bundles) {
+    if (typeof content !== "string" || !BUNDLE_CONTENT.test(content)) {
+      throw new Error("a bundle is not named by a digest");
+    }
+    if (unique.has(content)) continue;
+    unique.add(content);
     const target = import_node_path.default.join(seed, content);
     try {
-      await (0, import_promises2.lstat)(target);
+      const stat2 = await (0, import_promises2.lstat)(target);
+      if (!stat2.isDirectory()) throw new Error("seed target is not a directory");
       continue;
     } catch (error2) {
       if (error2?.code !== "ENOENT") throw error2;
     }
-    await (0, import_promises2.mkdir)(seed, { recursive: true, mode: 448 });
+    missing.push(content);
+  }
+  if (missing.length === 0) return 0;
+  await (0, import_promises2.mkdir)(seed, { recursive: true, mode: 448 });
+  const stage = await (0, import_promises2.mkdtemp)(import_node_path.default.join(seed, ".stage-"));
+  const promoted = [];
+  let seeded = 0;
+  try {
+    for (const content of missing) {
+      await (0, import_promises2.cp)(import_node_path.default.join(root, "bundles", content), import_node_path.default.join(stage, content), {
+        recursive: true,
+        dereference: false,
+        errorOnExist: true
+      });
+    }
     try {
-      await (0, import_promises2.cp)(import_node_path.default.join(root, "bundles", content), target, { recursive: true, dereference: false, errorOnExist: true });
-      seeded += 1;
+      for (const content of missing) {
+        const target = import_node_path.default.join(seed, content);
+        try {
+          const stat2 = await (0, import_promises2.lstat)(target);
+          if (stat2.isDirectory()) continue;
+          throw new Error("seed target is not a directory");
+        } catch (error2) {
+          if (error2?.code !== "ENOENT") throw error2;
+        }
+        try {
+          await (0, import_promises2.rename)(import_node_path.default.join(stage, content), target);
+          promoted.push(target);
+          seeded += 1;
+        } catch (error2) {
+          if (error2?.code === "EEXIST" || error2?.code === "ENOTEMPTY" || error2?.code === "EPERM" || error2?.code === "EACCES") {
+            const stat2 = await (0, import_promises2.lstat)(target).catch(() => null);
+            if (stat2?.isDirectory()) continue;
+          }
+          throw error2;
+        }
+      }
     } catch (error2) {
-      if (error2?.code === "EEXIST" || error2?.code === "ERR_FS_CP_EEXIST") {
-        await (0, import_promises2.lstat)(target);
-        continue;
+      for (const target of promoted) {
+        await (0, import_promises2.rm)(target, { recursive: true, force: true }).catch(() => {
+        });
       }
       throw error2;
     }
+  } finally {
+    await (0, import_promises2.rm)(stage, { recursive: true, force: true }).catch(() => {
+    });
   }
   return seeded;
 }
@@ -105759,1139 +105811,6 @@ async function listFiles(root) {
   };
   await walk(root);
   return files.sort();
-}
-
-// src/lib/peer-relay.js
-var COMMAND_TIMEOUT_MS = 3e4;
-var MAX_SEEN_IDS = 4096;
-var FORBIDDEN_REQUEST_FIELDS = /* @__PURE__ */ new Set([
-  "store",
-  "outputsStore",
-  "outputs_store",
-  "bin",
-  "into",
-  "base",
-  "workspace",
-  "scope",
-  "dir",
-  "path",
-  "from",
-  "file",
-  "command",
-  "args",
-  "token",
-  "runtimeToken",
-  "githubToken",
-  "oidcRequestToken",
-  "oidcRequestUrl"
-]);
-var reply = (status, extra = {}) => ({ status, ...extra });
-var failure = (kind, message) => ({ status: "error", kind, message });
-function isPlainObject(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-function hasForbiddenField(request2) {
-  return Object.keys(request2).some((field2) => FORBIDDEN_REQUEST_FIELDS.has(field2));
-}
-function abortError() {
-  const error2 = new Error("operation aborted");
-  error2.name = "AbortError";
-  return error2;
-}
-async function within(operation, ms, what, signal) {
-  if (signal?.aborted) throw abortError();
-  let timer;
-  let onAbort;
-  const pending = Promise.resolve().then(operation);
-  pending.catch(() => {
-  });
-  try {
-    return await Promise.race([
-      pending,
-      new Promise((_2, reject) => {
-        timer = setTimeout(() => reject(new ShareUnavailable(`${what} timed out`)), ms);
-        if (signal) {
-          onAbort = () => reject(abortError());
-          signal.addEventListener("abort", onAbort, { once: true });
-        }
-      })
-    ]);
-  } finally {
-    clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
-function isMissingArtifactError(error2) {
-  const status = Number(error2?.status);
-  return error2?.name === "ArtifactNotFoundError" || status === 404 || status === 410 || /\b(?:404|410)\b|artifact not found/i.test(describe(error2));
-}
-function isRateLimitError(error2) {
-  const status = Number(error2?.status);
-  if (error2?.rateLimited === true || status === 429) return true;
-  if (status === 403) {
-    const remaining = error2?.rate?.remaining ?? error2?.response?.headers?.["x-ratelimit-remaining"];
-    if (remaining !== void 0 && Number(remaining) === 0) return true;
-  }
-  return false;
-}
-function isForbiddenError(error2) {
-  if (isRateLimitError(error2)) return false;
-  const status = Number(error2?.status);
-  return status === 401 || status === 403 || /\b403\b|forbidden|permission|read denied|unauthorized/i.test(describe(error2));
-}
-function isListForbiddenError(error2) {
-  if (isRateLimitError(error2)) return false;
-  const status = Number(error2?.status);
-  return status === 401 || status === 403 || status === 404;
-}
-function isTimeoutError(error2) {
-  return error2?.name === "AbortError" || error2?.name === "TimeoutError" || error2 instanceof ShareUnavailable && /timed out/i.test(error2.message) || /timed out|timeout/i.test(describe(error2));
-}
-function isDuplicateUploadError(error2) {
-  return Number(error2?.status) === 409 || /already exists|conflict/i.test(describe(error2));
-}
-function rateResetTime(error2, currentMs) {
-  const rate = error2?.rate;
-  if (Number.isSafeInteger(rate?.reset) && rate.reset > 0) {
-    return Math.min(rate.reset * 1e3, currentMs + 36e5);
-  }
-  const retry3 = Number(rate?.retryAfter);
-  if (Number.isFinite(retry3) && retry3 > 0) {
-    return Math.min(currentMs + retry3 * 1e3, currentMs + 36e5);
-  }
-  return currentMs + 6e4;
-}
-function classifyZeroPack(stdout) {
-  const detail = /(\d+)\s+the\s+secret\s+guard\s+refused\s*\(\s*(\d+)\s+path,\s*(\d+)\s+text\s*\)/i.exec(stdout);
-  if (detail) {
-    const [, total, pathCount, textCount] = detail.map(Number);
-    if (total > 0) {
-      if (pathCount > 0 && textCount > 0) return "refused by secret path and text guard";
-      if (pathCount > 0) return "refused by secret path guard";
-      if (textCount > 0) return "refused by secret text guard";
-      return "refused by secret guard";
-    }
-  }
-  const pathHit = /([1-9]\d*)\s+(?:refused\s+by\s+)?path(?:\s+secret)?\s+guard/i.test(stdout) || /path_guard=([1-9]\d*)/i.test(stdout);
-  const textHit = /([1-9]\d*)\s+(?:refused\s+by\s+)?text(?:\s+secret)?\s+guard/i.test(stdout) || /text_guard=([1-9]\d*)/i.test(stdout);
-  if (pathHit && textHit) return "refused by secret path and text guard";
-  if (pathHit) return "refused by secret path guard";
-  if (textHit) return "refused by secret text guard";
-  if (/([1-9]\d*)\s+(?:the\s+)?secret\s+guard\s+refused/i.test(stdout)) {
-    return "refused by secret guard";
-  }
-  return "proof not found or filtered";
-}
-function classifyPackFailure(text) {
-  if (/path\s*(?:secret\s*)?guard|path\s+refus/i.test(text)) return "refused by secret path guard";
-  if (/text\s*(?:secret\s*)?guard|content\s+guard|scanner/i.test(text)) return "refused by secret text guard";
-  if (/secret\s+guard|secret/i.test(text)) return "refused by secret guard";
-  if (/bundle|left out|did not fit/i.test(text)) return "required bundles missing or invalid";
-  if (/max-bytes|budget|size|too large/i.test(text)) return "payload exceeds size limit";
-  if (/not found|missing/i.test(text)) return "proof not found";
-  return "pack failed";
-}
-function classifyCheckPayloadError(error2) {
-  const message = describe(error2);
-  if (/too many entries/i.test(message)) return "payload has too many entries";
-  if (/larger than the limit/i.test(message)) return "payload exceeds size limit";
-  if (/unexpected entry/i.test(message)) return "payload holds unexpected entry";
-  if (/not named by a digest/i.test(message)) return "payload has invalid bundle name";
-  if (/not a file or directory/i.test(message)) return "payload holds unsupported entry";
-  return "invalid payload";
-}
-async function verifyPackedPayload(into, key, stdout, limits) {
-  let payload;
-  try {
-    payload = await checkPayload(into, limits);
-  } catch (error2) {
-    return classifyCheckPayloadError(error2);
-  }
-  if (payload.proofs !== 1) return "unexpected packed proof count";
-  const bytes = await directoryBytes(into);
-  if (bytes > limits.payloadBytes) return "payload exceeds size limit";
-  if (/stoop:\s*no bundles packed:/i.test(stdout)) return "required bundles missing or unreadable";
-  const bundlesLine = /stoop:\s*packed\s+\d+\s+bundles\s+\([^)]*\);\s*left out\s+(\d+)/.exec(stdout);
-  if (bundlesLine && Number(bundlesLine[1]) > 0) return "required bundles missing or over budget";
-  const proofFiles = await (0, import_promises3.readdir)(import_node_path2.default.join(into, "proofs"));
-  if (proofFiles.length !== 1 || !proofFiles[0].endsWith(".json")) return "unexpected packed proof files";
-  let parsed;
-  try {
-    parsed = JSON.parse(await (0, import_promises3.readFile)(import_node_path2.default.join(into, "proofs", proofFiles[0]), "utf8"));
-  } catch {
-    return "invalid packed proof format";
-  }
-  if (!isPlainObject(parsed) || parsed.key !== key || !Array.isArray(parsed.proofs) || parsed.proofs.length !== 1) {
-    return "packed proof key mismatch";
-  }
-  const entry = parsed.proofs[0];
-  let expectedBundles = 0;
-  if (typeof entry?.restore?.content === "string" && entry.restore.content.length > 0) {
-    expectedBundles += 1;
-    const content = entry.restore.content.startsWith("o-") ? entry.restore.content.slice(2) : entry.restore.content;
-    if (!payload.bundles.includes(content)) return "required output bundle missing";
-  }
-  if (typeof entry?.log?.object === "string" && entry.log.object.length > 0) {
-    expectedBundles += 1;
-  }
-  if (payload.bundles.length < expectedBundles) return "required bundles missing";
-  return null;
-}
-async function verifyIncomingProofKeys(into, expectedKey) {
-  const names = await (0, import_promises3.readdir)(import_node_path2.default.join(into, "proofs"));
-  if (names.length === 0) return false;
-  for (const name of names) {
-    if (!name.endsWith(".json")) return false;
-    let parsed;
-    try {
-      const raw = await (0, import_promises3.readFile)(import_node_path2.default.join(into, "proofs", name), "utf8");
-      parsed = JSON.parse(raw);
-    } catch {
-      return false;
-    }
-    if (isPlainObject(parsed) && typeof parsed.key === "string" && parsed.key !== expectedKey) {
-      return false;
-    }
-  }
-  return true;
-}
-function createPeerCourier(options) {
-  const {
-    api,
-    env = process.env,
-    base,
-    work,
-    peer = { enabled: false },
-    tokens = {},
-    run,
-    limits: limitOverrides,
-    now = Date.now
-  } = options;
-  const limits = { ...RELAY_LIMITS, ...limitOverrides };
-  const publishedNames = /* @__PURE__ */ new Set();
-  const publishedIds = /* @__PURE__ */ new Set();
-  const seenIds = /* @__PURE__ */ new Set();
-  const inFlightPublishes = /* @__PURE__ */ new Map();
-  let listingDeniedMessage = null;
-  let rateBlockedUntil = 0;
-  const markSeen = (id) => {
-    if (!Number.isSafeInteger(id) || id <= 0) return;
-    if (seenIds.has(id)) return;
-    if (seenIds.size >= MAX_SEEN_IDS) {
-      const oldest = seenIds.values().next().value;
-      if (oldest !== void 0) seenIds.delete(oldest);
-    }
-    seenIds.add(id);
-  };
-  const runCli = async (args, { oidc = false, signal, timeoutMs = COMMAND_TIMEOUT_MS } = {}) => {
-    if (run) return run(peer.bin, args, { oidc, signal, timeoutMs });
-    const spawnEnv = childEnv(env);
-    delete spawnEnv.GITHUB_TOKEN;
-    if (oidc) {
-      if (tokens.oidcRequestUrl) spawnEnv.ACTIONS_ID_TOKEN_REQUEST_URL = tokens.oidcRequestUrl;
-      if (tokens.oidcRequestToken) spawnEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN = tokens.oidcRequestToken;
-    }
-    return runBinary(peer.bin, args, {
-      env: spawnEnv,
-      signal,
-      timeout: timeoutMs,
-      windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024
-    });
-  };
-  const hasRuntimeToken = () => Boolean(tokens.runtimeToken || env.ACTIONS_RUNTIME_TOKEN);
-  async function handlePublish(request2, signal) {
-    if (!validProofDigest(request2.proof)) return failure("refused", "invalid proof digest");
-    if (!peer.canPublish) return failure("forbidden", "publishing is not permitted in this job");
-    if (!hasRuntimeToken()) return failure("forbidden", "missing artifact upload token");
-    const artifactName = passArtifactName(peer.version, env, request2.key);
-    if (publishedNames.has(artifactName)) return reply("miss");
-    const active = inFlightPublishes.get(artifactName);
-    if (active) {
-      await active.catch(() => {
-      });
-      if (signal?.aborted) return failure("timeout", "publish cancelled");
-      if (publishedNames.has(artifactName)) return reply("miss");
-    }
-    const execute = async () => {
-      const started = now();
-      const left = () => Math.max(1e3, limits.publishMs - (now() - started));
-      let stage;
-      try {
-        await (0, import_promises3.mkdir)(work, { recursive: true, mode: 448 });
-        stage = await (0, import_promises3.mkdtemp)(import_node_path2.default.join(work, "publish-"));
-        const into = import_node_path2.default.join(stage, "payload");
-        const packArgs = [
-          "store",
-          "pack",
-          "--store",
-          peer.store,
-          "--into",
-          into,
-          "--key",
-          request2.key,
-          "--proof",
-          request2.proof,
-          "--max-bytes",
-          String(limits.payloadBytes)
-        ];
-        if (peer.outputsStore) packArgs.push("--outputs-store", peer.outputsStore);
-        let packOutput;
-        try {
-          const res = await runCli(packArgs, { oidc: false, signal, timeoutMs: Math.min(COMMAND_TIMEOUT_MS, left()) });
-          packOutput = typeof res === "string" ? res : String(res?.stdout ?? "");
-        } catch (error2) {
-          if (signal?.aborted || isTimeoutError(error2)) return failure("timeout", "pack timed out");
-          const detail = `${error2?.stdout ?? ""}
-${error2?.stderr ?? ""}
-${describe(error2)}`;
-          return failure("refused", classifyPackFailure(detail));
-        }
-        const packed = /stoop:\s*packed\s+(\d+)\s+proofs\s+under\s+(\d+)\s+commands([^\r\n]*)/.exec(packOutput);
-        if (!packed) return failure("refused", "pack output unrecognized");
-        const proofCount = Number(packed[1]);
-        const keyCount = Number(packed[2]);
-        if (proofCount === 0) return failure("refused", classifyZeroPack(packOutput));
-        if (proofCount !== 1 || keyCount !== 1) return failure("refused", "unexpected packed proof count");
-        const problem = await verifyPackedPayload(into, request2.key, packOutput, limits);
-        if (problem) return failure("refused", problem);
-        if (peer.canAttest) {
-          try {
-            await runCli(["store", "attest", "--store", into, "--scope", commandScope(request2.key)], {
-              oidc: true,
-              signal,
-              timeoutMs: Math.min(COMMAND_TIMEOUT_MS, left())
-            });
-            await (0, import_promises3.access)(import_node_path2.default.join(into, "attest-v1.json"));
-          } catch (error2) {
-            if (signal?.aborted || isTimeoutError(error2)) return failure("timeout", "attestation timed out");
-            return failure("unavailable", "attestation failed");
-          }
-          if (await directoryBytes(into) > limits.payloadBytes) {
-            return failure("refused", "payload exceeds size limit");
-          }
-        }
-        const files = await listFiles(into);
-        try {
-          const uploaded = await within(
-            () => api.upload({ name: artifactName, files, root: into, retentionDays: peer.retentionDays }),
-            left(),
-            "the artifact upload",
-            signal
-          );
-          publishedNames.add(artifactName);
-          if (Number.isSafeInteger(uploaded?.id) && uploaded.id > 0) {
-            publishedIds.add(uploaded.id);
-            markSeen(uploaded.id);
-          }
-          return reply("hit");
-        } catch (error2) {
-          if (isDuplicateUploadError(error2)) {
-            publishedNames.add(artifactName);
-            return reply("miss");
-          }
-          if (isForbiddenError(error2)) return failure("forbidden", "artifact upload denied");
-          if (isRateLimitError(error2) || error2?.name === "UsageError" || /quota|insufficient usage/i.test(describe(error2))) {
-            return failure("unavailable", "artifact upload quota or rate limit reached");
-          }
-          if (signal?.aborted || isTimeoutError(error2)) return failure("timeout", "artifact upload timed out");
-          return failure("unavailable", "artifact upload failed");
-        }
-      } finally {
-        if (stage) await (0, import_promises3.rm)(stage, { recursive: true, force: true }).catch(() => {
-        });
-      }
-    };
-    const pending = execute();
-    inFlightPublishes.set(artifactName, pending);
-    try {
-      return await pending;
-    } finally {
-      if (inFlightPublishes.get(artifactName) === pending) inFlightPublishes.delete(artifactName);
-    }
-  }
-  async function handleFind(request2, signal) {
-    const token = tokens.githubToken;
-    if (!token) return failure("forbidden", "missing artifact listing token");
-    if (listingDeniedMessage) return failure("forbidden", listingDeniedMessage);
-    if (rateBlockedUntil && now() < rateBlockedUntil) {
-      return failure("unavailable", "API rate limit reserve reached");
-    }
-    const started = now();
-    const left = () => Math.max(1e3, limits.lookupMs - (now() - started));
-    const name = passArtifactName(peer.version, env, request2.key);
-    const scope = commandScope(request2.key);
-    let listed;
-    try {
-      listed = await within(
-        () => api.list({ env, token, name, timeoutMs: left(), signal }),
-        left(),
-        "the artifact listing",
-        signal
-      );
-    } catch (error2) {
-      if (isRateLimitError(error2)) {
-        rateBlockedUntil = rateResetTime(error2, now());
-        return failure("unavailable", "API rate limit reached");
-      }
-      if (isListForbiddenError(error2)) {
-        listingDeniedMessage = "artifact listing denied";
-        return failure("forbidden", listingDeniedMessage);
-      }
-      if (signal?.aborted || isTimeoutError(error2)) return failure("timeout", "artifact listing timed out");
-      return failure("unavailable", "artifact listing unavailable");
-    }
-    const remaining = listed?.rate?.remaining;
-    if (Number.isFinite(remaining) && remaining < limits.minRateRemaining) {
-      if (Number.isSafeInteger(listed.rate.reset) && listed.rate.reset > 0) {
-        rateBlockedUntil = Math.min(listed.rate.reset * 1e3, now() + 36e5);
-      }
-      return failure("unavailable", "API rate limit reserve reached");
-    }
-    const candidates = pickPassCandidates(listed, {
-      name,
-      repositoryId: env.GITHUB_REPOSITORY_ID,
-      currentRun: env.GITHUB_RUN_ID,
-      skipIds: publishedIds,
-      skipNamesInCurrentRun: publishedNames,
-      seenIds,
-      now: now(),
-      maxBytes: limits.artifactBytes
-    });
-    if (candidates.length === 0) return reply("miss");
-    let stage;
-    let hits = 0;
-    let attempts = 0;
-    let nextIndex = 0;
-    let hadTimeout = false;
-    let hadUnavailable = false;
-    let forbidden = false;
-    let rateLimited = false;
-    try {
-      await (0, import_promises3.mkdir)(work, { recursive: true, mode: 448 });
-      stage = await (0, import_promises3.mkdtemp)(import_node_path2.default.join(work, "find-"));
-      for (let i = 0; i < candidates.length; i += 1) {
-        if (signal?.aborted) break;
-        if (now() - started >= limits.lookupMs) {
-          hadTimeout = true;
-          break;
-        }
-        if (hits >= limits.candidates || attempts >= limits.maxAttempts) break;
-        nextIndex = i + 1;
-        attempts += 1;
-        const artifact = candidates[i];
-        const into = import_node_path2.default.join(stage, String(artifact.id));
-        try {
-          await (0, import_promises3.mkdir)(into, { recursive: true, mode: 448 });
-          try {
-            await within(
-              () => api.download({ env, token, artifact, into, signal }),
-              left(),
-              "the artifact download",
-              signal
-            );
-          } catch (error2) {
-            if (signal?.aborted) break;
-            if (isMissingArtifactError(error2)) {
-              markSeen(artifact.id);
-              continue;
-            }
-            if (isRateLimitError(error2)) {
-              rateBlockedUntil = rateResetTime(error2, now());
-              rateLimited = true;
-              break;
-            }
-            if (isForbiddenError(error2)) {
-              forbidden = true;
-              break;
-            }
-            if (isTimeoutError(error2)) {
-              hadTimeout = true;
-              continue;
-            }
-            if (/digest/i.test(describe(error2))) {
-              markSeen(artifact.id);
-              continue;
-            }
-            hadUnavailable = true;
-            continue;
-          }
-          let payload;
-          try {
-            payload = await checkPayload(into, limits);
-          } catch {
-            markSeen(artifact.id);
-            continue;
-          }
-          if (payload.proofs === 0 || await directoryBytes(into) > limits.payloadBytes) {
-            markSeen(artifact.id);
-            continue;
-          }
-          if (!await verifyIncomingProofKeys(into, request2.key)) {
-            markSeen(artifact.id);
-            continue;
-          }
-          const attested = await (0, import_promises3.access)(import_node_path2.default.join(into, "attest-v1.json")).then(() => true, () => false);
-          if (peer.role !== "record" || peer.canAttest || attested) {
-            try {
-              await runCli(["store", "verify", "--store", into, "--scope", scope], {
-                oidc: false,
-                signal,
-                timeoutMs: Math.min(COMMAND_TIMEOUT_MS, left())
-              });
-            } catch (error2) {
-              if (signal?.aborted || isTimeoutError(error2)) {
-                hadTimeout = true;
-                break;
-              }
-              markSeen(artifact.id);
-              continue;
-            }
-          }
-          let mergeOutput;
-          try {
-            const res = await runCli(["store", "merge", "--store", peer.store, "--from", into], {
-              oidc: false,
-              signal,
-              timeoutMs: Math.min(COMMAND_TIMEOUT_MS, left())
-            });
-            mergeOutput = typeof res === "string" ? res : String(res?.stdout ?? "");
-          } catch (error2) {
-            if (signal?.aborted || isTimeoutError(error2)) {
-              hadTimeout = true;
-              break;
-            }
-            markSeen(artifact.id);
-            continue;
-          }
-          const addedMatch = /merged\s+(\d+)\s+new proofs/.exec(mergeOutput);
-          const added = addedMatch ? Number(addedMatch[1]) : 0;
-          const seeded = await seedBundles(into, payload.bundles, base);
-          markSeen(artifact.id);
-          if (added > 0 || seeded > 0) hits += 1;
-        } finally {
-          await (0, import_promises3.rm)(into, { recursive: true, force: true }).catch(() => {
-          });
-        }
-      }
-    } finally {
-      if (stage) await (0, import_promises3.rm)(stage, { recursive: true, force: true }).catch(() => {
-      });
-    }
-    if (signal?.aborted) return failure("timeout", "artifact lookup cancelled");
-    const more = candidates.slice(nextIndex).some((candidate) => !seenIds.has(candidate.id));
-    if (hits > 0) return more ? reply("hit", { more: true }) : reply("hit");
-    if (rateLimited) return failure("unavailable", "API rate limit reached");
-    if (forbidden) return failure("forbidden", "artifact download denied");
-    if (hadTimeout) return failure("timeout", "artifact lookup timed out");
-    if (hadUnavailable) return failure("unavailable", "artifact download unavailable");
-    return reply("miss");
-  }
-  return async function handlePeerRequest(request2, signal) {
-    if (!isPlainObject(request2)) return failure("refused", "invalid request");
-    if (!peer?.enabled) return failure("refused", "peer relay is disabled");
-    if (!peer.bin || !peer.store) return failure("unavailable", "peer relay is not configured");
-    if (hasForbiddenField(request2)) return failure("refused", "unexpected request field");
-    if (!validCliKey(request2.key)) return failure("refused", "invalid key");
-    if (request2.op === "pass-find") return handleFind(request2, signal);
-    if (request2.op === "pass-publish") return handlePublish(request2, signal);
-    return failure("refused", "unknown peer operation");
-  };
-}
-
-// src/lib/store.js
-var import_node_path3 = __toESM(require("node:path"), 1);
-
-// shared/metrics-exclusion.json
-var metrics_exclusion_default = {
-  v: 1,
-  directory: "metrics",
-  cases: [
-    { path: "metrics", kind: "directory", excluded: true },
-    { path: "metrics", kind: "file", excluded: false },
-    { path: "metrics", kind: "symlink", excluded: false },
-    { path: "proofs/metrics", kind: "directory", excluded: false },
-    { path: "metrics/nested", kind: "directory", excluded: false },
-    { path: "metrics-other", kind: "directory", excluded: false },
-    { path: "Metrics", kind: "directory", excluded: false }
-  ]
-};
-
-// src/lib/store.js
-function isLocalMetricsDirectory(relative3, kind) {
-  return kind === "directory" && relative3 === metrics_exclusion_default.directory;
-}
-function cachePaths(store) {
-  const escaped = store.replace(/\\/g, process.platform === "win32" ? "\\" : "\\\\").replace(/\[/g, "[[]").replace(/\?/g, "[?]").replace(/\*/g, "[*]");
-  const exclusion = isLocalMetricsDirectory(metrics_exclusion_default.directory, "directory") ? `!${import_node_path3.default.join(escaped, metrics_exclusion_default.directory)}${import_node_path3.default.sep}` : "";
-  return exclusion ? [import_node_path3.default.join(escaped, "*"), exclusion] : [import_node_path3.default.join(escaped, "*")];
-}
-function isLocalMetricsMember(relative3, isDirectory2) {
-  const parts = relative3.split("/");
-  return isLocalMetricsDirectory(parts[0], parts.length > 1 || isDirectory2 ? "directory" : "file");
-}
-
-// src/lib/unpack.js
-var import_node_fs2 = require("node:fs");
-var import_promises4 = require("node:fs/promises");
-var import_node_path4 = __toESM(require("node:path"), 1);
-var import_node_zlib2 = require("node:zlib");
-var ArchiveRefusal = class extends Error {
-};
-var BLOCK = 512;
-var CHUNK = 65536;
-var MAX_METADATA_BYTES = 65536;
-var DEFAULT_LIMITS = { maxUnpackedBytes: 1024 ** 3, maxEntries: 262144, maxPathBytes: 4096 };
-var GZIP_MAGIC = Buffer.from([31, 139]);
-var ZSTD_MAGIC = Buffer.from([40, 181, 47, 253]);
-var USTAR_MAGIC = Buffer.from("ustar\0", "ascii");
-var TYPE_FILE = 0;
-var TYPE_REGULAR = 48;
-var TYPE_DIRECTORY = 53;
-var TYPE_PAX = 120;
-var TYPE_GLOBAL_PAX = 103;
-var TYPE_LONG_NAME = 76;
-var decoder = new TextDecoder("utf-8", { fatal: true });
-function refuse(reason) {
-  throw new ArchiveRefusal(reason);
-}
-function decode(bytes) {
-  try {
-    return decoder.decode(bytes);
-  } catch {
-    return refuse("a name is not UTF-8");
-  }
-}
-function field(header, start, length) {
-  const bytes = header.subarray(start, start + length);
-  const end = bytes.indexOf(0);
-  return decode(end === -1 ? bytes : bytes.subarray(0, end));
-}
-function octal(header, start, length, label) {
-  if ((header[start] & 128) !== 0) refuse(`invalid ${label}`);
-  const text = field(header, start, length).trim();
-  if (text === "") return 0;
-  if (!/^[0-7]+$/.test(text)) refuse(`invalid ${label}`);
-  const value = Number.parseInt(text, 8);
-  if (!Number.isSafeInteger(value)) refuse(`invalid ${label}`);
-  return value;
-}
-function isZero(block) {
-  return block.every((byte) => byte === 0);
-}
-function padding(size) {
-  return (BLOCK - size % BLOCK) % BLOCK;
-}
-function checkChecksum(header) {
-  const expected = octal(header, 148, 8, "header checksum");
-  let actual = 0;
-  for (let i = 0; i < BLOCK; i++) actual += i >= 148 && i < 156 ? 32 : header[i];
-  if (actual !== expected) refuse("bad tar header checksum");
-}
-function parsePax(data) {
-  const values = {};
-  let position = 0;
-  while (position < data.length) {
-    const space = data.indexOf(32, position);
-    if (space === -1) refuse("malformed pax record");
-    const digits = data.subarray(position, space).toString("ascii");
-    if (!/^[1-9][0-9]*$/.test(digits)) refuse("malformed pax record");
-    const end = position + Number(digits);
-    if (!Number.isSafeInteger(end) || end > data.length || end - 1 <= space || data[end - 1] !== 10) {
-      refuse("malformed pax record");
-    }
-    const record = data.subarray(space + 1, end - 1);
-    const equals = record.indexOf(61);
-    if (equals < 1) refuse("malformed pax record");
-    const key = record.subarray(0, equals).toString("ascii");
-    if (key === "linkpath") refuse("pax linkpath is not allowed");
-    if (key.startsWith("GNU.sparse.")) refuse("pax sparse entries are not allowed");
-    if (key === "path" || key === "size") values[key] = decode(record.subarray(equals + 1));
-    position = end;
-  }
-  return values;
-}
-var ChunkReader = class {
-  #chunks;
-  #signal;
-  #chunk = Buffer.alloc(0);
-  #offset = 0;
-  constructor(stream4, signal) {
-    this.#chunks = stream4[Symbol.asyncIterator]();
-    this.#signal = signal;
-  }
-  async take(length) {
-    const out = Buffer.allocUnsafe(length);
-    let filled = 0;
-    while (filled < length) {
-      this.#signal.throwIfAborted();
-      if (this.#offset === this.#chunk.length) {
-        const next = await this.#chunks.next();
-        if (next.done) refuse("the archive ends early");
-        this.#chunk = next.value;
-        this.#offset = 0;
-        continue;
-      }
-      const count = Math.min(length - filled, this.#chunk.length - this.#offset);
-      this.#chunk.copy(out, filled, this.#offset, this.#offset + count);
-      this.#offset += count;
-      filled += count;
-    }
-    return out;
-  }
-  async finish() {
-    for (; ; ) {
-      this.#signal.throwIfAborted();
-      if ((await this.#chunks.next()).done) return;
-    }
-  }
-};
-function memberName(header, pax, longName, limits) {
-  let name = pax.path ?? longName;
-  if (name === void 0) {
-    const prefix2 = header.subarray(257, 263).equals(USTAR_MAGIC) ? field(header, 345, 155) : "";
-    const base = field(header, 0, 100);
-    name = prefix2 ? `${prefix2}/${base}` : base;
-  }
-  if (Buffer.byteLength(name, "utf8") > limits.maxPathBytes) refuse("a member path is too long");
-  if (/[\\\0:]/.test(name)) refuse("a member path has a forbidden character");
-  return name;
-}
-function relativeMember(name, prefix2, isDirectory2) {
-  const trimmed = isDirectory2 && name.endsWith("/") ? name.slice(0, -1) : name;
-  if (trimmed === prefix2) return "";
-  if (!trimmed.startsWith(`${prefix2}/`)) refuse("a member is outside the store");
-  const relative3 = trimmed.slice(prefix2.length + 1);
-  if (relative3.split("/").some((part) => part === "" || part === "." || part === "..")) {
-    refuse("a member path escapes the store");
-  }
-  return relative3;
-}
-async function mkdirPrivate(stage, parts, signal) {
-  let current = stage;
-  for (const part of parts) {
-    signal.throwIfAborted();
-    current = import_node_path4.default.join(current, part);
-    try {
-      await (0, import_promises4.mkdir)(current, { mode: 448 });
-    } catch (error2) {
-      if (error2.code !== "EEXIST") throw error2;
-      if (!(await (0, import_promises4.lstat)(current)).isDirectory()) refuse("a member conflicts with a file");
-    }
-  }
-}
-async function writeMember(reader, destination, size, mtime, signal) {
-  signal.throwIfAborted();
-  const file = await (0, import_promises4.open)(destination, "wx", 384);
-  try {
-    for (let remaining = size; remaining > 0; ) {
-      signal.throwIfAborted();
-      const chunk = await reader.take(Math.min(remaining, CHUNK));
-      await file.writeFile(chunk);
-      remaining -= chunk.length;
-    }
-    await file.utimes(mtime, mtime);
-  } finally {
-    await file.close();
-  }
-}
-async function readEntries(reader, stage, prefix2, limits, signal) {
-  const seen = /* @__PURE__ */ new Set();
-  let entries = 0;
-  let unpacked = 0;
-  let pax = {};
-  let longName;
-  let metricsFile = false;
-  let metricsDescendants = false;
-  for (; ; ) {
-    signal.throwIfAborted();
-    const header = await reader.take(BLOCK);
-    if (isZero(header)) {
-      if (!isZero(await reader.take(BLOCK))) refuse("the archive has data after its end marker");
-      return;
-    }
-    if (++entries > limits.maxEntries) refuse("the archive has too many entries");
-    checkChecksum(header);
-    const type = header[156];
-    const declared = octal(header, 124, 12, "entry size");
-    if (type === TYPE_PAX || type === TYPE_GLOBAL_PAX || type === TYPE_LONG_NAME) {
-      if (type === TYPE_GLOBAL_PAX) refuse("global pax headers are not allowed");
-      if (declared > MAX_METADATA_BYTES) refuse("a metadata entry is too large");
-      const data = await reader.take(declared);
-      await reader.take(padding(declared));
-      if (type === TYPE_PAX) pax = { ...pax, ...parsePax(data) };
-      if (type === TYPE_LONG_NAME) longName = decode(data).replace(/\0+$/, "");
-      continue;
-    }
-    if (type !== TYPE_FILE && type !== TYPE_REGULAR && type !== TYPE_DIRECTORY) {
-      refuse("an unsupported member type");
-    }
-    let size = declared;
-    if (pax.size !== void 0) {
-      if (!/^[0-9]+$/.test(pax.size)) refuse("malformed pax size");
-      size = Number(pax.size);
-      if (!Number.isSafeInteger(size)) refuse("malformed pax size");
-    }
-    const isDirectory2 = type === TYPE_DIRECTORY;
-    const relative3 = relativeMember(memberName(header, pax, longName, limits), prefix2, isDirectory2);
-    const mtime = octal(header, 136, 12, "entry mtime");
-    pax = {};
-    longName = void 0;
-    if (seen.has(relative3)) refuse("a member appears twice");
-    seen.add(relative3);
-    if (isDirectory2 && size !== 0) refuse("a directory has data");
-    if (size > limits.maxUnpackedBytes - unpacked) refuse("the archive is too large when unpacked");
-    unpacked += size;
-    const metricsRoot = isLocalMetricsDirectory(relative3, "directory");
-    const localMetrics = isLocalMetricsMember(relative3, isDirectory2);
-    if (metricsRoot && !isDirectory2) {
-      if (metricsDescendants) refuse("a member conflicts with a file");
-      metricsFile = true;
-    } else if (localMetrics && !metricsRoot) {
-      if (metricsFile) refuse("a member conflicts with a file");
-      metricsDescendants = true;
-    }
-    if (localMetrics) {
-      for (let remaining = size; remaining > 0; ) {
-        const count = Math.min(remaining, CHUNK);
-        await reader.take(count);
-        remaining -= count;
-      }
-      await reader.take(padding(size));
-      continue;
-    }
-    const parts = relative3 === "" ? [] : relative3.split("/");
-    if (isDirectory2) {
-      await mkdirPrivate(stage, parts, signal);
-    } else {
-      if (parts.length === 0) refuse("the store itself is not a directory");
-      await mkdirPrivate(stage, parts.slice(0, -1), signal);
-      await writeMember(reader, import_node_path4.default.join(stage, ...parts), size, mtime, signal);
-    }
-    await reader.take(padding(size));
-  }
-}
-function memberPrefix(store, workspace) {
-  const relative3 = import_node_path4.default.relative(workspace, store);
-  if (relative3 === "" || import_node_path4.default.isAbsolute(relative3)) refuse("the store is not under the workspace");
-  return relative3.split(import_node_path4.default.sep).join("/");
-}
-async function compressionOf(archive) {
-  const file = await (0, import_promises4.open)(archive, "r");
-  try {
-    const magic = Buffer.alloc(4);
-    const { bytesRead } = await file.read(magic, 0, 4, 0);
-    if (bytesRead >= 2 && magic.subarray(0, 2).equals(GZIP_MAGIC)) return "gzip";
-    if (bytesRead === 4 && magic.equals(ZSTD_MAGIC)) return "zstd";
-    return refuse("the archive is neither gzip nor zstd");
-  } finally {
-    await file.close();
-  }
-}
-async function unpack(archive, stage, store, workspace, overrides = {}) {
-  const { signal = new AbortController().signal, ...options } = overrides;
-  const limits = { ...DEFAULT_LIMITS, ...options };
-  let input;
-  let decompressor;
-  let created = false;
-  const stop = () => {
-    input?.destroy();
-    decompressor?.destroy();
-  };
-  signal.addEventListener("abort", stop, { once: true });
-  try {
-    const prefix2 = memberPrefix(store, workspace);
-    const compression = await compressionOf(archive);
-    signal.throwIfAborted();
-    await (0, import_promises4.mkdir)(stage, { mode: 448 });
-    created = true;
-    signal.throwIfAborted();
-    input = (0, import_node_fs2.createReadStream)(archive);
-    decompressor = compression === "gzip" ? (0, import_node_zlib2.createGunzip)() : (0, import_node_zlib2.createZstdDecompress)({ params: { [import_node_zlib2.constants.ZSTD_d_windowLogMax]: 30 } });
-    input.on("error", (error2) => decompressor.destroy(error2));
-    input.pipe(decompressor);
-    const reader = new ChunkReader(decompressor, signal);
-    await readEntries(reader, stage, prefix2, limits, signal);
-    await reader.finish();
-    signal.throwIfAborted();
-  } catch (error2) {
-    if (created) await (0, import_promises4.rm)(stage, { recursive: true, force: true });
-    if (signal.aborted) throw new ArchiveRefusal("cache unpack was cancelled");
-    if (error2 instanceof ArchiveRefusal) throw error2;
-    const code = error2?.code;
-    const suffix = typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code) ? `: ${code}` : "";
-    throw new ArchiveRefusal(`cannot read the archive${suffix}`);
-  } finally {
-    signal.removeEventListener("abort", stop);
-    input?.destroy();
-    decompressor?.destroy();
-  }
-}
-
-// src/lib/outputs-relay.js
-var BUNDLE_PREFIX = "stoop-outputs-v2-";
-var MAX_REQUEST_BYTES = 64 * 1024;
-var REQUEST_TIMEOUT_MS = 1e4;
-var FETCH_LIMITS = {
-  maxCompressedBytes: 5 * 1024 ** 3,
-  maxUnpackedBytes: 4 * 1024 ** 3 + 64 * 1024 ** 2,
-  maxEntries: 3e5,
-  timeoutMs: 6e5
-};
-var MAX_PARALLEL_FETCHES = 2;
-function bundleKey(content) {
-  return `${BUNDLE_PREFIX}${content}`;
-}
-function bundleDirectory(base) {
-  return import_node_path5.default.join(base, "outputs-bundle");
-}
-function bundlePaths(base) {
-  return cachePaths(bundleDirectory(base));
-}
-var reply2 = (status, extra = {}) => ({ status, ...extra });
-function failure2(kind, message) {
-  const text = safe(message).replace(/https?:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim().slice(0, 200);
-  return reply2("error", { kind, message: text || "no detail" });
-}
-function classify(error2) {
-  const message = error2 instanceof Error ? error2.message : String(error2);
-  if (error2 instanceof ArchiveRefusal) return failure2("refused", message);
-  if (/\b403\b|forbidden|read denied/i.test(message)) return failure2("forbidden", message);
-  if (error2?.name === "AbortError" || error2?.name === "TimeoutError" || /timed out|timeout/i.test(message)) {
-    return failure2("timeout", message);
-  }
-  if (error2 instanceof CacheUnavailable) return failure2("unavailable", message);
-  return failure2("unavailable", message);
-}
-async function refusal(request2, incoming) {
-  if (typeof request2 !== "object" || request2 === null || request2.op !== "fetch") return "unknown operation";
-  if (typeof request2.content !== "string" || !/^[0-9a-f]{64}$/.test(request2.content)) return "invalid content digest";
-  const into = request2.into;
-  if (typeof into !== "string" || !import_node_path5.default.isAbsolute(into) || import_node_path5.default.dirname(into) !== incoming || !/^fetch-\d+-\d+$/.test(import_node_path5.default.basename(into))) {
-    return "the staging directory is not a fresh child of the incoming directory";
-  }
-  try {
-    await (0, import_promises5.lstat)(into);
-    return "the staging directory already exists";
-  } catch (error2) {
-    if (error2?.code !== "ENOENT") return "the staging directory cannot be checked";
-  }
-  return void 0;
-}
-async function fetchBundle(options) {
-  const {
-    request: request2,
-    cacheApi,
-    base,
-    work,
-    incoming,
-    workspace,
-    seed,
-    signal = new AbortController().signal,
-    unpackArchive = unpack,
-    limits = {}
-  } = options;
-  const refused = await refusal(request2, incoming);
-  if (refused) return failure2("unavailable", refused);
-  if (seed) {
-    const seeded = import_node_path5.default.join(seed, request2.content);
-    let present = false;
-    try {
-      present = (await (0, import_promises5.lstat)(seeded)).isDirectory();
-    } catch {
-    }
-    if (present) {
-      try {
-        await (0, import_promises5.cp)(seeded, request2.into, { recursive: true, dereference: false, errorOnExist: true });
-        return reply2("hit");
-      } catch {
-        await (0, import_promises5.rm)(request2.into, { recursive: true, force: true });
-      }
-    }
-  }
-  const { maxCompressedBytes, maxUnpackedBytes, maxEntries, timeoutMs } = { ...FETCH_LIMITS, ...limits };
-  const key = bundleKey(request2.content);
-  let staging;
-  try {
-    const found = await cacheApi.resolve({ key, prefix: key }, bundlePaths(base));
-    signal.throwIfAborted();
-    if (!found || found.key !== key) return reply2("miss");
-    await (0, import_promises5.mkdir)(work, { recursive: true, mode: 448 });
-    staging = await (0, import_promises5.mkdtemp)(import_node_path5.default.join(work, "fetch-"));
-    const archive = import_node_path5.default.join(staging, "archive");
-    await cacheApi.download(found.location, archive, { maxBytes: maxCompressedBytes, timeoutMs, signal });
-    signal.throwIfAborted();
-    await unpackArchive(archive, request2.into, bundleDirectory(base), workspace, { maxUnpackedBytes, maxEntries, signal });
-    return reply2("hit");
-  } catch (error2) {
-    await (0, import_promises5.rm)(request2.into, { recursive: true, force: true });
-    return classify(error2);
-  } finally {
-    if (staging) await (0, import_promises5.rm)(staging, { recursive: true, force: true });
-  }
-}
-function frame(value) {
-  const body2 = Buffer.from(JSON.stringify(value), "utf8");
-  const prefix2 = Buffer.alloc(4);
-  prefix2.writeUInt32BE(body2.length);
-  return Buffer.concat([prefix2, body2]);
-}
-function readRequest(socket) {
-  return new Promise((resolve4, reject) => {
-    const chunks = [];
-    let expected;
-    const finish = (error2, value) => {
-      socket.off("data", onData);
-      socket.off("end", onEnd);
-      socket.off("close", onEnd);
-      socket.off("error", onError);
-      socket.off("timeout", onTimeout);
-      socket.setTimeout(0);
-      if (error2) reject(error2);
-      else resolve4(value);
-    };
-    const onData = (chunk) => {
-      chunks.push(chunk);
-      const all = Buffer.concat(chunks);
-      if (expected === void 0 && all.length >= 4) {
-        expected = all.readUInt32BE(0);
-        if (expected < 1 || expected > MAX_REQUEST_BYTES) return finish(new Error("invalid frame length"));
-      }
-      if (expected !== void 0 && all.length >= 4 + expected) {
-        try {
-          finish(void 0, JSON.parse(all.subarray(4, 4 + expected).toString("utf8")));
-        } catch {
-          finish(new Error("invalid request"));
-        }
-      }
-    };
-    const onEnd = () => finish(void 0, null);
-    const onError = (error2) => finish(error2);
-    const onTimeout = () => finish(new Error("request timed out"));
-    socket.setTimeout(REQUEST_TIMEOUT_MS);
-    socket.on("data", onData);
-    socket.once("end", onEnd);
-    socket.once("close", onEnd);
-    socket.once("error", onError);
-    socket.once("timeout", onTimeout);
-  });
-}
-function serveRelay({ socket, handle }) {
-  let active = 0;
-  const waiting = [];
-  const turn = async () => {
-    if (active < MAX_PARALLEL_FETCHES) {
-      active += 1;
-      return;
-    }
-    await new Promise((resolve4) => waiting.push(resolve4));
-  };
-  const done = () => {
-    const next = waiting.shift();
-    if (next) next();
-    else active -= 1;
-  };
-  const server = import_node_net.default.createServer(async (connection) => {
-    const controller = new AbortController();
-    let answered = false;
-    connection.on("error", () => controller.abort());
-    connection.on("close", () => {
-      if (!answered) controller.abort();
-    });
-    let request2;
-    try {
-      request2 = await readRequest(connection);
-    } catch (error2) {
-      connection.end(frame(failure2("unavailable", error2.message)));
-      return;
-    }
-    if (request2 === null) {
-      connection.destroy();
-      return;
-    }
-    await turn();
-    let response;
-    try {
-      response = controller.signal.aborted ? void 0 : await handle(request2, controller.signal);
-    } catch (error2) {
-      response = classify(error2);
-    } finally {
-      done();
-    }
-    answered = true;
-    if (response && !connection.destroyed) connection.end(frame(response));
-    else connection.destroy();
-  });
-  return new Promise((resolve4, reject) => {
-    server.once("error", reject);
-    server.listen(socket, () => {
-      server.off("error", reject);
-      resolve4(server);
-    });
-  });
-}
-function createRelayDispatcher(options) {
-  const {
-    cacheApi,
-    shareApi,
-    env = process.env,
-    base,
-    work,
-    incoming,
-    workspace,
-    seed,
-    cacheEnabled = true,
-    peer = { enabled: false },
-    tokens = {},
-    run,
-    limits,
-    now,
-    unpackArchive
-  } = options;
-  const handlePeer = createPeerCourier({
-    api: shareApi,
-    env,
-    base,
-    work,
-    peer,
-    tokens,
-    run,
-    limits,
-    now
-  });
-  return async function dispatch(request2, signal) {
-    if (typeof request2 !== "object" || request2 === null || Array.isArray(request2)) {
-      return failure2("refused", "invalid request");
-    }
-    if (request2.op === "fetch") {
-      if (!cacheEnabled) {
-        const refused = await refusal(request2, incoming);
-        if (refused) return failure2("unavailable", refused);
-        if (seed) {
-          const seeded = import_node_path5.default.join(seed, request2.content);
-          let present = false;
-          try {
-            present = (await (0, import_promises5.lstat)(seeded)).isDirectory();
-          } catch {
-          }
-          if (present) {
-            try {
-              await (0, import_promises5.cp)(seeded, request2.into, { recursive: true, dereference: false, errorOnExist: true });
-              return reply2("hit");
-            } catch {
-              await (0, import_promises5.rm)(request2.into, { recursive: true, force: true });
-            }
-          }
-        }
-        return failure2("unavailable", "cache service is unavailable");
-      }
-      return fetchBundle({ request: request2, cacheApi, base, work, incoming, workspace, seed, signal, unpackArchive, limits });
-    }
-    if (request2.op === "pass-find" || request2.op === "pass-publish") {
-      return handlePeer(request2, signal);
-    }
-    return failure2("refused", "unknown operation");
-  };
 }
 
 // node_modules/@actions/artifact/lib/internal/shared/config.js
@@ -106972,7 +105891,7 @@ function getMaxArtifactListCount() {
 
 // node_modules/@actions/artifact/lib/internal/upload/upload-artifact.js
 var fs8 = __toESM(require("fs"), 1);
-var path18 = __toESM(require("path"), 1);
+var path14 = __toESM(require("path"), 1);
 
 // node_modules/@actions/artifact/lib/generated/google/protobuf/timestamp.js
 var import_runtime16 = __toESM(require_commonjs(), 1);
@@ -109174,13 +108093,13 @@ function uploadToBlobStorage(authenticatedUploadURL, uploadStream, contentType2)
 }
 
 // node_modules/@actions/artifact/lib/internal/upload/zip.js
-var import_promises7 = require("fs/promises");
+var import_promises4 = require("fs/promises");
 var import_archiver = __toESM(require_archiver(), 1);
 
 // node_modules/@actions/artifact/lib/internal/upload/stream.js
 var stream2 = __toESM(require("stream"), 1);
 var fs7 = __toESM(require("fs"), 1);
-var import_promises6 = require("fs/promises");
+var import_promises3 = require("fs/promises");
 var __awaiter19 = function(thisArg, _arguments, P, generator) {
   function adopt(value) {
     return value instanceof P ? value : new P(function(resolve4) {
@@ -109227,7 +108146,7 @@ function createRawFileUploadStream(filePath) {
     let sourcePath = filePath;
     const stats = yield fs7.promises.lstat(filePath);
     if (stats.isSymbolicLink()) {
-      sourcePath = yield (0, import_promises6.realpath)(filePath);
+      sourcePath = yield (0, import_promises3.realpath)(filePath);
     }
     const fileStream = fs7.createReadStream(sourcePath, {
       highWaterMark: bufferSize
@@ -109286,7 +108205,7 @@ function createZipUploadStream(uploadSpecification_1) {
       if (file.sourcePath !== null) {
         let sourcePath = file.sourcePath;
         if (file.stats.isSymbolicLink()) {
-          sourcePath = yield (0, import_promises7.realpath)(file.sourcePath);
+          sourcePath = yield (0, import_promises4.realpath)(file.sourcePath);
         }
         zip.file(sourcePath, {
           name: file.destinationPath
@@ -109326,7 +108245,7 @@ var zipEndCallback = () => {
 };
 
 // node_modules/@actions/artifact/lib/internal/upload/types.js
-var path17 = __toESM(require("path"), 1);
+var path13 = __toESM(require("path"), 1);
 var mimeTypes = {
   // Text
   ".txt": "text/plain",
@@ -109387,7 +108306,7 @@ var mimeTypes = {
   ".eot": "application/vnd.ms-fontobject"
 };
 function getMimeType(filePath) {
-  const ext2 = path17.extname(filePath).toLowerCase();
+  const ext2 = path13.extname(filePath).toLowerCase();
   return mimeTypes[ext2] || "application/octet-stream";
 }
 
@@ -109432,7 +108351,7 @@ function uploadArtifact(name, files, rootDirectory, options) {
       if (!fs8.existsSync(files[0])) {
         throw new FilesNotFoundError(files);
       }
-      artifactFileName = path18.basename(files[0]);
+      artifactFileName = path14.basename(files[0]);
       name = artifactFileName;
     }
     validateArtifactName(name);
@@ -109497,11 +108416,11 @@ function uploadArtifact(name, files, rootDirectory, options) {
 }
 
 // node_modules/@actions/artifact/lib/internal/download/download-artifact.js
-var import_promises8 = __toESM(require("fs/promises"), 1);
+var import_promises5 = __toESM(require("fs/promises"), 1);
 var fsSync = __toESM(require("fs"), 1);
 var crypto3 = __toESM(require("crypto"), 1);
 var stream3 = __toESM(require("stream"), 1);
-var path19 = __toESM(require("path"), 1);
+var path15 = __toESM(require("path"), 1);
 
 // node_modules/@actions/github/lib/context.js
 var import_fs3 = require("fs");
@@ -109764,7 +108683,7 @@ function lowercaseKeys2(object) {
     return newObj;
   }, {});
 }
-function isPlainObject2(value) {
+function isPlainObject(value) {
   if (typeof value !== "object" || value === null) return false;
   if (Object.prototype.toString.call(value) !== "[object Object]") return false;
   const proto = Object.getPrototypeOf(value);
@@ -109775,7 +108694,7 @@ function isPlainObject2(value) {
 function mergeDeep(defaults3, options) {
   const result = Object.assign({}, defaults3);
   Object.keys(options).forEach((key) => {
-    if (isPlainObject2(options[key])) {
+    if (isPlainObject(options[key])) {
       if (!(key in defaults3)) Object.assign(result, { [key]: options[key] });
       else result[key] = mergeDeep(defaults3[key], options[key]);
     } else {
@@ -110626,7 +109545,7 @@ var defaults_default = {
     "user-agent": `octokit-request.js/${VERSION2} ${getUserAgent()}`
   }
 };
-function isPlainObject3(value) {
+function isPlainObject2(value) {
   if (typeof value !== "object" || value === null) return false;
   if (Object.prototype.toString.call(value) !== "[object Object]") return false;
   const proto = Object.getPrototypeOf(value);
@@ -110644,7 +109563,7 @@ async function fetchWrapper(requestOptions) {
   }
   const log2 = requestOptions.request?.log || console;
   const parseSuccessResponseBody = requestOptions.request?.parseSuccessResponseBody !== false;
-  const body2 = isPlainObject3(requestOptions.body) || Array.isArray(requestOptions.body) ? JSONStringify(requestOptions.body) : requestOptions.body;
+  const body2 = isPlainObject2(requestOptions.body) || Array.isArray(requestOptions.body) ? JSONStringify(requestOptions.body) : requestOptions.body;
   const requestHeaders = Object.fromEntries(
     Object.entries(requestOptions.headers).map(([name, value]) => [
       name,
@@ -113709,7 +112628,7 @@ var scrubQueryParameters = (url2) => {
 function exists2(path21) {
   return __awaiter23(this, void 0, void 0, function* () {
     try {
-      yield import_promises8.default.access(path21);
+      yield import_promises5.default.access(path21);
       return true;
     } catch (error2) {
       if (error2.code === "ENOENT") {
@@ -113754,7 +112673,7 @@ function streamExtractExternal(url_1, directory_1) {
     const filenamePlain = contentDisposition.match(/(?<!\*)filename\s*=\s*['"]?([^;\r\n"']*)['"]?/i);
     const rawName = (filenameStar === null || filenameStar === void 0 ? void 0 : filenameStar[1]) || (filenamePlain === null || filenamePlain === void 0 ? void 0 : filenamePlain[1]);
     if (rawName) {
-      fileName = path19.basename(decodeURIComponent(rawName.trim()));
+      fileName = path15.basename(decodeURIComponent(rawName.trim()));
     }
     debug(`Content-Type: ${contentType2}, mimeType: ${mimeType}, urlEndsWithZip: ${urlEndsWithZip}, isZip: ${isZip}, skipDecompress: ${skipDecompress}`);
     debug(`Content-Disposition: ${contentDisposition}, fileName: ${fileName}`);
@@ -113789,7 +112708,7 @@ function streamExtractExternal(url_1, directory_1) {
       if (isZip && !skipDecompress) {
         passThrough.pipe(import_unzip_stream.default.Extract({ path: directory })).on("close", onClose).on("error", onError);
       } else {
-        const filePath = path19.join(directory, fileName);
+        const filePath = path15.join(directory, fileName);
         const writeStream = fsSync.createWriteStream(filePath);
         info(`Downloading raw file (non-zip) to: ${filePath}`);
         passThrough.pipe(writeStream).on("close", onClose).on("error", onError);
@@ -113884,7 +112803,7 @@ function resolveOrCreateDirectory() {
   return __awaiter23(this, arguments, void 0, function* (downloadPath = getGitHubWorkspaceDir()) {
     if (!(yield exists2(downloadPath))) {
       debug(`Artifact destination folder does not exist, creating: ${downloadPath}`);
-      yield import_promises8.default.mkdir(downloadPath, { recursive: true });
+      yield import_promises5.default.mkdir(downloadPath, { recursive: true });
     } else {
       debug(`Artifact destination folder already exists: ${downloadPath}`);
     }
@@ -114500,13 +113419,73 @@ function rateOf(headers) {
   }
   return rate;
 }
+function parseNextLink(header) {
+  if (typeof header !== "string" || !header) return void 0;
+  for (const match3 of header.matchAll(/<([^>]+)>\s*;([^,]*)/g)) {
+    const [, href, params] = match3;
+    const relMatch = /(?:^|;)\s*rel\s*=\s*(?:"([^"]*)"|([^\s;]+))/i.exec(params);
+    const rel = relMatch?.[1] ?? relMatch?.[2] ?? "";
+    if (rel.split(/\s+/).includes("next")) return href;
+  }
+  return void 0;
+}
+function validateArtifactNextUrl(rawUrl, { env, name, minPage = 2 }) {
+  if (typeof rawUrl !== "string" || !rawUrl || !env?.GITHUB_REPOSITORY) return void 0;
+  const origin = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
+  let baseUrl2;
+  let originPathPrefix;
+  try {
+    baseUrl2 = new URL(`${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts`);
+    originPathPrefix = new URL(origin).pathname.replace(/\/+$/, "");
+  } catch {
+    return void 0;
+  }
+  const repoId = typeof env.GITHUB_REPOSITORY_ID === "string" && /^\d+$/.test(env.GITHUB_REPOSITORY_ID) ? env.GITHUB_REPOSITORY_ID : "";
+  const repoIdPath = repoId ? `${originPathPrefix}/repositories/${repoId}/actions/artifacts` : "";
+  let parsed;
+  try {
+    parsed = new URL(rawUrl, baseUrl2.origin);
+  } catch {
+    return void 0;
+  }
+  if (parsed.origin !== baseUrl2.origin || parsed.username || parsed.password) return void 0;
+  if (parsed.pathname !== baseUrl2.pathname && (!repoIdPath || parsed.pathname !== repoIdPath)) return void 0;
+  if (parsed.searchParams.get("name") !== name) return void 0;
+  if (parsed.searchParams.has("per_page")) {
+    const perPage = Number(parsed.searchParams.get("per_page"));
+    if (!Number.isSafeInteger(perPage) || perPage < 1 || perPage > 100) return void 0;
+  }
+  let pageNumber;
+  if (parsed.searchParams.has("page")) {
+    pageNumber = Number(parsed.searchParams.get("page"));
+    if (!Number.isSafeInteger(pageNumber) || pageNumber < minPage) return void 0;
+  }
+  return { url: parsed.href, page: pageNumber };
+}
 function shareBackend() {
   return {
     /** One page, up to 100, of this repository's artifacts with exactly this name. */
-    async list({ env, token, name, timeoutMs, signal }) {
+    async list({ env, token, name, page = 1, nextUrl, timeoutMs, signal }) {
+      if (!Number.isSafeInteger(page) || page < 1) {
+        throw new RangeError("artifact list page must be a positive integer");
+      }
       const origin = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/, "");
-      const url2 = `${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts?name=${encodeURIComponent(name)}&per_page=100`;
-      const timeout = AbortSignal.timeout(timeoutMs);
+      const baseUrl2 = new URL(`${origin}/repos/${env.GITHUB_REPOSITORY}/actions/artifacts`);
+      let url2;
+      let effectivePage = page;
+      if (nextUrl !== void 0) {
+        const checked = validateArtifactNextUrl(nextUrl, { env, name, minPage: 2 });
+        if (!checked) throw new Error("refused unsafe artifact pagination URL");
+        url2 = checked.url;
+        if (checked.page !== void 0) effectivePage = checked.page;
+      } else {
+        const target = new URL(baseUrl2.href);
+        target.searchParams.set("name", name);
+        target.searchParams.set("per_page", "100");
+        if (page > 1) target.searchParams.set("page", String(page));
+        url2 = target.href;
+      }
+      const timeout = AbortSignal.timeout(Math.max(1, Number(timeoutMs) || 1));
       const requestSignal = signal ? AbortSignal.any([timeout, signal]) : timeout;
       const response = await fetch(url2, {
         headers: {
@@ -114527,7 +113506,14 @@ function shareBackend() {
       }
       const body2 = await response.json();
       const artifacts = Array.isArray(body2?.artifacts) ? body2.artifacts : [];
+      const totalCount = Number.isSafeInteger(body2?.total_count) && body2.total_count >= 0 ? body2.total_count : void 0;
+      const rawNext = parseNextLink(response.headers.get("link"));
+      const checkedNext = rawNext ? validateArtifactNextUrl(rawNext, { env, name, minPage: effectivePage + 1 }) : void 0;
+      const safeNextUrl = checkedNext && checkedNext.url !== url2 && artifacts.length > 0 ? checkedNext.url : void 0;
       Object.defineProperty(artifacts, "rate", { value: rate });
+      Object.defineProperty(artifacts, "page", { value: effectivePage });
+      if (totalCount !== void 0) Object.defineProperty(artifacts, "totalCount", { value: totalCount });
+      if (safeNextUrl) Object.defineProperty(artifacts, "nextUrl", { value: safeNextUrl });
       return artifacts;
     },
     /** Downloads one listed artifact and unpacks it into `into`. */
@@ -114544,6 +113530,1542 @@ function shareBackend() {
     async upload({ name, files, root, retentionDays }) {
       return new DefaultArtifactClient().uploadArtifact(name, files, root, { retentionDays, compressionLevel: 6 });
     }
+  };
+}
+
+// src/lib/peer-relay.js
+var COMMAND_TIMEOUT_MS = 3e4;
+var MAX_SEEN_IDS = 4096;
+var MAX_PARALLEL_TRANSFERS = 2;
+var FORBIDDEN_REQUEST_FIELDS = /* @__PURE__ */ new Set([
+  "store",
+  "outputsStore",
+  "outputs_store",
+  "bin",
+  "into",
+  "base",
+  "workspace",
+  "scope",
+  "dir",
+  "path",
+  "from",
+  "file",
+  "command",
+  "args",
+  "token",
+  "runtimeToken",
+  "githubToken",
+  "oidcRequestToken",
+  "oidcRequestUrl"
+]);
+var reply = (status, extra = {}) => ({ status, ...extra });
+var failure = (kind, message) => ({ status: "error", kind, message });
+function isPlainObject3(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function hasForbiddenField(request2) {
+  return Object.keys(request2).some((field2) => FORBIDDEN_REQUEST_FIELDS.has(field2));
+}
+function abortError() {
+  const error2 = new Error("operation aborted");
+  error2.name = "AbortError";
+  return error2;
+}
+async function within(operation, ms, what, signal) {
+  if (signal?.aborted) throw abortError();
+  let timer;
+  let onAbort;
+  const pending = Promise.resolve().then(operation);
+  pending.catch(() => {
+  });
+  try {
+    return await Promise.race([
+      pending,
+      new Promise((_2, reject) => {
+        timer = setTimeout(() => reject(new ShareUnavailable(`${what} timed out`)), ms);
+        if (signal) {
+          onAbort = () => reject(abortError());
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+function isMissingArtifactError(error2) {
+  const status = Number(error2?.status);
+  return error2?.name === "ArtifactNotFoundError" || status === 404 || status === 410 || /\b(?:404|410)\b|artifact not found/i.test(describe(error2));
+}
+function isRateLimitError(error2) {
+  const status = Number(error2?.status);
+  if (error2?.rateLimited === true || status === 429) return true;
+  if (status === 403) {
+    const remaining = error2?.rate?.remaining ?? error2?.response?.headers?.["x-ratelimit-remaining"];
+    if (remaining !== void 0 && Number(remaining) === 0) return true;
+  }
+  return false;
+}
+function isForbiddenError(error2) {
+  if (isRateLimitError(error2)) return false;
+  const status = Number(error2?.status);
+  return status === 401 || status === 403 || /\b403\b|forbidden|permission|read denied|unauthorized/i.test(describe(error2));
+}
+function isListForbiddenError(error2) {
+  if (isRateLimitError(error2)) return false;
+  const status = Number(error2?.status);
+  return status === 401 || status === 403 || status === 404;
+}
+function isTimeoutError(error2) {
+  return error2?.name === "AbortError" || error2?.name === "TimeoutError" || Boolean(error2?.killed) && error2?.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || error2 instanceof ShareUnavailable && /timed out/i.test(error2.message) || /timed out|timeout/i.test(describe(error2));
+}
+function isDuplicateUploadError(error2) {
+  return Number(error2?.status) === 409 || /\(409\)|already exists|conflict/i.test(describe(error2));
+}
+function createSlotGate(limit) {
+  let active = 0;
+  const waiting = [];
+  const releaseOne = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else active -= 1;
+  };
+  return {
+    acquire(ms, signal) {
+      if (signal?.aborted) return Promise.reject(abortError());
+      if (active < limit) {
+        active += 1;
+        let freed = false;
+        return Promise.resolve(() => {
+          if (!freed) {
+            freed = true;
+            releaseOne();
+          }
+        });
+      }
+      return new Promise((resolve4, reject) => {
+        let settled = false;
+        let timer;
+        let onAbort;
+        const waiter = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          let freed = false;
+          resolve4(() => {
+            if (!freed) {
+              freed = true;
+              releaseOne();
+            }
+          });
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+          const idx = waiting.indexOf(waiter);
+          if (idx !== -1) waiting.splice(idx, 1);
+        };
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ShareUnavailable("transfer slot timed out"));
+        }, Math.max(1, ms));
+        if (signal) {
+          onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(abortError());
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+        waiting.push(waiter);
+      });
+    }
+  };
+}
+function rateResetTime(error2, currentMs) {
+  const rate = error2?.rate;
+  if (Number.isSafeInteger(rate?.reset) && rate.reset > 0) {
+    return Math.min(rate.reset * 1e3, currentMs + 36e5);
+  }
+  const retry3 = Number(rate?.retryAfter);
+  if (Number.isFinite(retry3) && retry3 > 0) {
+    return Math.min(currentMs + retry3 * 1e3, currentMs + 36e5);
+  }
+  return currentMs + 6e4;
+}
+function classifyZeroPack(stdout) {
+  const detail = /(\d+)\s+the\s+secret\s+guard\s+refused\s*\(\s*(\d+)\s+path,\s*(\d+)\s+text\s*\)/i.exec(stdout);
+  if (detail) {
+    const [, total, pathCount, textCount] = detail.map(Number);
+    if (total > 0) {
+      if (pathCount > 0 && textCount > 0) return "refused by secret path and text guard";
+      if (pathCount > 0) return "refused by secret path guard";
+      if (textCount > 0) return "refused by secret text guard";
+      return "refused by secret guard";
+    }
+  }
+  const pathHit = /([1-9]\d*)\s+(?:refused\s+by\s+)?path(?:\s+secret)?\s+guard/i.test(stdout) || /path_guard=([1-9]\d*)/i.test(stdout);
+  const textHit = /([1-9]\d*)\s+(?:refused\s+by\s+)?text(?:\s+secret)?\s+guard/i.test(stdout) || /text_guard=([1-9]\d*)/i.test(stdout);
+  if (pathHit && textHit) return "refused by secret path and text guard";
+  if (pathHit) return "refused by secret path guard";
+  if (textHit) return "refused by secret text guard";
+  if (/([1-9]\d*)\s+(?:the\s+)?secret\s+guard\s+refused/i.test(stdout)) {
+    return "refused by secret guard";
+  }
+  return "proof not found or filtered";
+}
+function classifyPackFailure(text) {
+  if (/path\s*(?:secret\s*)?guard|path\s+refus/i.test(text)) return "refused by secret path guard";
+  if (/text\s*(?:secret\s*)?guard|content\s+guard|scanner/i.test(text)) return "refused by secret text guard";
+  if (/secret\s+guard|secret/i.test(text)) return "refused by secret guard";
+  if (/bundle|left out|did not fit/i.test(text)) return "required bundles missing or invalid";
+  if (/max-bytes|budget|size|too large/i.test(text)) return "payload exceeds size limit";
+  if (/not found|missing/i.test(text)) return "proof not found";
+  return "pack failed";
+}
+function classifyCheckPayloadError(error2) {
+  const message = describe(error2);
+  if (/too many entries/i.test(message)) return "payload has too many entries";
+  if (/larger than the limit/i.test(message)) return "payload exceeds size limit";
+  if (/unexpected entry/i.test(message)) return "payload holds unexpected entry";
+  if (/not named by a digest/i.test(message)) return "payload has invalid bundle name";
+  if (/not a file or directory/i.test(message)) return "payload holds unsupported entry";
+  return "invalid payload";
+}
+async function verifyPackedPayload(into, key, stdout, limits) {
+  let payload;
+  try {
+    payload = await checkPayload(into, limits);
+  } catch (error2) {
+    return classifyCheckPayloadError(error2);
+  }
+  if (payload.proofs !== 1) return "unexpected packed proof count";
+  const bytes = await directoryBytes(into);
+  if (bytes > limits.payloadBytes) return "payload exceeds size limit";
+  if (/stoop:\s*no bundles packed:/i.test(stdout)) return "required bundles missing or unreadable";
+  const bundlesLine = /stoop:\s*packed\s+\d+\s+bundles\s+\([^)]*\);\s*left out\s+(\d+)/.exec(stdout);
+  if (bundlesLine && Number(bundlesLine[1]) > 0) return "required bundles missing or over budget";
+  const proofFiles = await (0, import_promises6.readdir)(import_node_path2.default.join(into, "proofs"));
+  if (proofFiles.length !== 1 || !proofFiles[0].endsWith(".json")) return "unexpected packed proof files";
+  let parsed;
+  try {
+    parsed = JSON.parse(await (0, import_promises6.readFile)(import_node_path2.default.join(into, "proofs", proofFiles[0]), "utf8"));
+  } catch {
+    return "invalid packed proof format";
+  }
+  if (!isPlainObject3(parsed) || parsed.key !== key || !Array.isArray(parsed.proofs) || parsed.proofs.length !== 1) {
+    return "packed proof key mismatch";
+  }
+  const entry = parsed.proofs[0];
+  let expectedBundles = 0;
+  if (typeof entry?.restore?.content === "string" && entry.restore.content.length > 0) {
+    expectedBundles += 1;
+    const content = entry.restore.content.startsWith("o-") ? entry.restore.content.slice(2) : entry.restore.content;
+    if (!payload.bundles.includes(content)) return "required output bundle missing";
+  }
+  if (typeof entry?.log?.object === "string" && entry.log.object.length > 0) {
+    expectedBundles += 1;
+  }
+  if (payload.bundles.length < expectedBundles) return "required bundles missing";
+  return null;
+}
+async function verifyIncomingProofKeys(into, expectedKey) {
+  const names = await (0, import_promises6.readdir)(import_node_path2.default.join(into, "proofs"));
+  if (names.length === 0) return false;
+  for (const name of names) {
+    if (!name.endsWith(".json")) return false;
+    let parsed;
+    try {
+      const raw = await (0, import_promises6.readFile)(import_node_path2.default.join(into, "proofs", name), "utf8");
+      parsed = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (isPlainObject3(parsed) && typeof parsed.key === "string" && parsed.key !== expectedKey) {
+      return false;
+    }
+  }
+  return true;
+}
+function createPeerCourier(options) {
+  const {
+    api,
+    env = process.env,
+    base,
+    work,
+    peer = { enabled: false },
+    tokens = {},
+    run,
+    limits: limitOverrides,
+    now = Date.now
+  } = options;
+  const limits = { ...RELAY_LIMITS, ...limitOverrides };
+  const maxTransfers = Math.max(1, Number(limits.maxParallelTransfers) || MAX_PARALLEL_TRANSFERS);
+  const transferGate = createSlotGate(maxTransfers);
+  const publishedPairs = /* @__PURE__ */ new Set();
+  const publishedIds = /* @__PURE__ */ new Set();
+  const ownPublishedNamesWithoutId = /* @__PURE__ */ new Set();
+  const takenNames = /* @__PURE__ */ new Set();
+  const seenIds = /* @__PURE__ */ new Set();
+  const inFlightKeys = /* @__PURE__ */ new Map();
+  const cursors = /* @__PURE__ */ new Map();
+  let listingDeniedMessage = null;
+  let rateBlockedUntil = 0;
+  const markSeen = (id) => {
+    if (!Number.isSafeInteger(id) || id <= 0) return;
+    if (seenIds.has(id)) return;
+    if (seenIds.size >= MAX_SEEN_IDS) {
+      const oldest = seenIds.values().next().value;
+      if (oldest !== void 0) seenIds.delete(oldest);
+    }
+    seenIds.add(id);
+  };
+  const invokeCli = (args, { oidc = false, signal, timeoutMs = COMMAND_TIMEOUT_MS } = {}) => {
+    const effectiveTimeout = Math.max(1, Number(timeoutMs) || 1);
+    const timeoutSignal = AbortSignal.timeout(effectiveTimeout);
+    const cliSignal = signal ? AbortSignal.any([timeoutSignal, signal]) : timeoutSignal;
+    let promise;
+    try {
+      if (run) {
+        promise = Promise.resolve(run(peer.bin, args, { oidc, signal: cliSignal, timeoutMs: effectiveTimeout }));
+      } else {
+        const spawnEnv = childEnv(env);
+        delete spawnEnv.GITHUB_TOKEN;
+        if (oidc) {
+          if (tokens.oidcRequestUrl) spawnEnv.ACTIONS_ID_TOKEN_REQUEST_URL = tokens.oidcRequestUrl;
+          if (tokens.oidcRequestToken) spawnEnv.ACTIONS_ID_TOKEN_REQUEST_TOKEN = tokens.oidcRequestToken;
+        }
+        promise = runBinary(peer.bin, args, {
+          env: spawnEnv,
+          signal: cliSignal,
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024
+        });
+      }
+    } catch (error2) {
+      promise = Promise.reject(error2);
+    }
+    const child2 = promise?.child;
+    const closed = child2 && typeof child2.once === "function" ? new Promise((resolve4) => child2.once("close", resolve4)) : Promise.resolve();
+    const settled = Promise.allSettled([promise, closed]);
+    return { promise, settled };
+  };
+  const hasRuntimeToken = () => Boolean(tokens.runtimeToken || env.ACTIONS_RUNTIME_TOKEN);
+  async function handlePublish(request2, signal, retain) {
+    if (!validProofDigest(request2.proof)) return failure("refused", "invalid proof digest");
+    if (!peer.canPublish) return failure("forbidden", "publishing is not permitted in this job");
+    if (!hasRuntimeToken()) return failure("forbidden", "missing artifact upload token");
+    const kh = keyHash(request2.key);
+    const pairKey = `${kh}:${request2.proof}`;
+    if (publishedPairs.has(pairKey)) return reply("miss");
+    const prevTurn = inFlightKeys.get(kh) ?? Promise.resolve();
+    let resolveOwnTurn;
+    const ownTurn = new Promise((resolve4) => {
+      resolveOwnTurn = resolve4;
+    });
+    const queueEntry = Promise.allSettled([prevTurn, ownTurn]);
+    inFlightKeys.set(kh, queueEntry);
+    const started = now();
+    const left = () => Math.max(1, limits.publishMs - (now() - started));
+    let stage;
+    let handedOff = false;
+    const cleanupWaiters = [];
+    const finishOwnTurn = () => {
+      resolveOwnTurn();
+      if (inFlightKeys.get(kh) === queueEntry) inFlightKeys.delete(kh);
+    };
+    try {
+      try {
+        await within(() => prevTurn.catch(() => {
+        }), left(), "publish queue", signal);
+      } catch (error2) {
+        if (signal?.aborted || isTimeoutError(error2)) return failure("timeout", "publish timed out");
+        return failure("unavailable", "publish failed");
+      }
+      if (publishedPairs.has(pairKey)) return reply("miss");
+      if (signal?.aborted) return failure("timeout", "publish cancelled");
+      if (now() - started >= limits.publishMs) return failure("timeout", "publish timed out");
+      await (0, import_promises6.mkdir)(work, { recursive: true, mode: 448 });
+      stage = await (0, import_promises6.mkdtemp)(import_node_path2.default.join(work, "publish-"));
+      const into = import_node_path2.default.join(stage, "payload");
+      const packArgs = [
+        "store",
+        "pack",
+        "--store",
+        peer.store,
+        "--into",
+        into,
+        "--key",
+        request2.key,
+        "--proof",
+        request2.proof,
+        "--max-bytes",
+        String(limits.payloadBytes)
+      ];
+      if (peer.outputsStore) packArgs.push("--outputs-store", peer.outputsStore);
+      let packOutput;
+      const packCall = invokeCli(packArgs, {
+        oidc: false,
+        signal,
+        timeoutMs: Math.min(COMMAND_TIMEOUT_MS, left())
+      });
+      cleanupWaiters.push(packCall.settled);
+      try {
+        const res = await packCall.promise;
+        await packCall.settled;
+        packOutput = typeof res === "string" ? res : String(res?.stdout ?? "");
+      } catch (error2) {
+        if (signal?.aborted || isTimeoutError(error2)) {
+          handedOff = true;
+          const settlement = Promise.allSettled(cleanupWaiters).finally(async () => {
+            if (stage) await (0, import_promises6.rm)(stage, { recursive: true, force: true }).catch(() => {
+            });
+            finishOwnTurn();
+          });
+          retain?.(settlement);
+          return failure("timeout", "pack timed out");
+        }
+        await packCall.settled;
+        const detail = `${error2?.stdout ?? ""}
+${error2?.stderr ?? ""}
+${describe(error2)}`;
+        return failure("refused", classifyPackFailure(detail));
+      }
+      const packed = /stoop:\s*packed\s+(\d+)\s+proofs\s+under\s+(\d+)\s+commands([^\r\n]*)/.exec(packOutput);
+      if (!packed) return failure("refused", "pack output unrecognized");
+      const proofCount = Number(packed[1]);
+      const keyCount = Number(packed[2]);
+      if (proofCount === 0) return failure("refused", classifyZeroPack(packOutput));
+      if (proofCount !== 1 || keyCount !== 1) return failure("refused", "unexpected packed proof count");
+      const problem = await verifyPackedPayload(into, request2.key, packOutput, limits);
+      if (problem) return failure("refused", problem);
+      if (peer.canAttest) {
+        if (now() - started >= limits.publishMs) return failure("timeout", "attestation timed out");
+        const attestCall = invokeCli(["store", "attest", "--store", into, "--scope", commandScope(request2.key)], {
+          oidc: true,
+          signal,
+          timeoutMs: Math.min(COMMAND_TIMEOUT_MS, left())
+        });
+        cleanupWaiters.push(attestCall.settled);
+        try {
+          await attestCall.promise;
+          await attestCall.settled;
+          await (0, import_promises6.access)(import_node_path2.default.join(into, "attest-v1.json"));
+        } catch (error2) {
+          if (signal?.aborted || isTimeoutError(error2)) {
+            handedOff = true;
+            const settlement = Promise.allSettled(cleanupWaiters).finally(async () => {
+              if (stage) await (0, import_promises6.rm)(stage, { recursive: true, force: true }).catch(() => {
+              });
+              finishOwnTurn();
+            });
+            retain?.(settlement);
+            return failure("timeout", "attestation timed out");
+          }
+          await attestCall.settled;
+          return failure("unavailable", "attestation failed");
+        }
+        if (await directoryBytes(into) > limits.payloadBytes) {
+          return failure("refused", "payload exceeds size limit");
+        }
+      }
+      const files = await listFiles(into);
+      let conflicts = 0;
+      for (let slot = 0; conflicts < limits.maxConflicts; slot += 1) {
+        const slotName = passArtifactName(peer.version, env, request2.key, slot);
+        if (takenNames.has(slotName)) continue;
+        if (signal?.aborted) return failure("timeout", "publish cancelled");
+        if (now() - started >= limits.publishMs) return failure("timeout", "artifact upload timed out");
+        let releaseSlot;
+        try {
+          releaseSlot = await transferGate.acquire(left(), signal);
+        } catch (error2) {
+          if (signal?.aborted || isTimeoutError(error2)) return failure("timeout", "artifact upload timed out");
+          return failure("unavailable", "artifact upload unavailable");
+        }
+        let uploadSettled = false;
+        const uploadPromise = Promise.resolve().then(() => api.upload({ name: slotName, files, root: into, retentionDays: peer.retentionDays }));
+        uploadPromise.then(
+          () => {
+            uploadSettled = true;
+          },
+          () => {
+            uploadSettled = true;
+          }
+        );
+        try {
+          const uploaded = await within(() => uploadPromise, left(), "the artifact upload", signal);
+          releaseSlot();
+          takenNames.add(slotName);
+          publishedPairs.add(pairKey);
+          if (Number.isSafeInteger(uploaded?.id) && uploaded.id > 0) {
+            publishedIds.add(uploaded.id);
+            markSeen(uploaded.id);
+          } else {
+            ownPublishedNamesWithoutId.add(slotName);
+          }
+          return reply("hit");
+        } catch (error2) {
+          if (!uploadSettled && (signal?.aborted || isTimeoutError(error2))) {
+            handedOff = true;
+            const settlement = Promise.allSettled([
+              ...cleanupWaiters,
+              uploadPromise.then(
+                (uploaded) => {
+                  takenNames.add(slotName);
+                  publishedPairs.add(pairKey);
+                  if (Number.isSafeInteger(uploaded?.id) && uploaded.id > 0) {
+                    publishedIds.add(uploaded.id);
+                    markSeen(uploaded.id);
+                  } else {
+                    ownPublishedNamesWithoutId.add(slotName);
+                  }
+                },
+                (uploadError) => {
+                  if (isDuplicateUploadError(uploadError)) {
+                    takenNames.add(slotName);
+                  }
+                }
+              )
+            ]).finally(async () => {
+              releaseSlot();
+              if (stage) await (0, import_promises6.rm)(stage, { recursive: true, force: true }).catch(() => {
+              });
+              finishOwnTurn();
+            });
+            retain?.(settlement);
+            return failure("timeout", signal?.aborted ? "publish cancelled" : "artifact upload timed out");
+          }
+          releaseSlot();
+          if (isDuplicateUploadError(error2)) {
+            takenNames.add(slotName);
+            conflicts += 1;
+            continue;
+          }
+          if (isForbiddenError(error2)) return failure("forbidden", "artifact upload denied");
+          if (isRateLimitError(error2) || error2?.name === "UsageError" || /quota|insufficient usage/i.test(describe(error2))) {
+            return failure("unavailable", "artifact upload quota or rate limit reached");
+          }
+          if (signal?.aborted || isTimeoutError(error2)) return failure("timeout", "artifact upload timed out");
+          return failure("unavailable", "artifact upload failed");
+        }
+      }
+      return failure("unavailable", "no free pass slot");
+    } finally {
+      if (!handedOff) {
+        if (stage) await (0, import_promises6.rm)(stage, { recursive: true, force: true }).catch(() => {
+        });
+        finishOwnTurn();
+      }
+    }
+  }
+  async function handleFind(request2, signal, retain) {
+    if (request2.more !== void 0 && typeof request2.more !== "boolean") {
+      return failure("refused", "invalid more flag");
+    }
+    const token = tokens.githubToken;
+    if (!token) return failure("forbidden", "missing artifact listing token");
+    if (listingDeniedMessage) return failure("forbidden", listingDeniedMessage);
+    if (rateBlockedUntil && now() < rateBlockedUntil) {
+      return failure("unavailable", "API rate limit reserve reached");
+    }
+    const started = now();
+    const left = () => Math.max(1, limits.lookupMs - (now() - started));
+    const kh = keyHash(request2.key);
+    const scope = commandScope(request2.key);
+    const maxSlots = limits.maxSlots ?? Infinity;
+    const maxPages = limits.maxPages ?? Infinity;
+    const maxListCalls = Math.max(1, Number(limits.maxListCalls) || 1);
+    const maxAttempts = Math.max(1, Number(limits.maxAttempts) || 1);
+    const existing = cursors.get(kh);
+    let cursor;
+    if (request2.more === true && existing && now() - existing.updatedAt <= limits.lookupMs) {
+      cursor = existing;
+    } else {
+      cursor = {
+        slot: 0,
+        page: 1,
+        listed: false,
+        rawCount: 0,
+        slotHadAny: false,
+        totalCount: void 0,
+        nextUrl: void 0,
+        candidates: [],
+        index: 0,
+        visitedPages: /* @__PURE__ */ new Set(),
+        updatedAt: started
+      };
+    }
+    const canAdvancePage = (cur) => cur.listed && cur.rawCount > 0 && cur.page < maxPages && (Boolean(cur.nextUrl) || Number.isSafeInteger(cur.totalCount) && cur.totalCount > cur.page * 100);
+    const canAdvanceSlot = (cur) => cur.listed && cur.slotHadAny && cur.slot + 1 < maxSlots;
+    const hasUnseenInPage = (cur) => cur.listed && cur.candidates.slice(cur.index).some((candidate) => !seenIds.has(candidate.id) && !publishedIds.has(candidate.id));
+    const hasMoreWork = (cur) => !cur.listed || hasUnseenInPage(cur) || canAdvancePage(cur) || canAdvanceSlot(cur);
+    let stage;
+    let hits = 0;
+    let attempts = 0;
+    let listCalls = 0;
+    let hadTimeout = false;
+    let hadUnavailable = false;
+    let forbidden = false;
+    let rateLimited = false;
+    let rateLimitReserve = false;
+    let stoppedOnBudget = false;
+    let handedOff = false;
+    const cleanupWaiters = [];
+    const handoffCleanup = (extraPromises) => {
+      handedOff = true;
+      const settlement = Promise.allSettled([...cleanupWaiters, ...extraPromises]).finally(async () => {
+        if (stage) await (0, import_promises6.rm)(stage, { recursive: true, force: true }).catch(() => {
+        });
+      });
+      retain?.(settlement);
+    };
+    try {
+      while (!signal?.aborted) {
+        if (hits >= 1) break;
+        if (now() - started >= limits.lookupMs) {
+          hadTimeout = true;
+          break;
+        }
+        if (!cursor.listed) {
+          if (listCalls >= maxListCalls) {
+            stoppedOnBudget = true;
+            break;
+          }
+          if (rateBlockedUntil && now() < rateBlockedUntil) {
+            rateLimited = true;
+            rateLimitReserve = true;
+            break;
+          }
+          const pageKey = `${cursor.slot}:${cursor.page}`;
+          if (cursor.visitedPages.has(pageKey)) break;
+          cursor.visitedPages.add(pageKey);
+          listCalls += 1;
+          const slotName = passArtifactName(peer.version, env, request2.key, cursor.slot);
+          const listController = new AbortController();
+          const onParentAbort = () => listController.abort();
+          signal?.addEventListener("abort", onParentAbort, { once: true });
+          const listArgs = {
+            env,
+            token,
+            name: slotName,
+            timeoutMs: left(),
+            signal: listController.signal
+          };
+          if (cursor.page > 1) listArgs.page = cursor.page;
+          if (cursor.nextUrl) {
+            listArgs.nextUrl = cursor.nextUrl;
+            cursor.nextUrl = void 0;
+          }
+          let listed;
+          try {
+            listed = await within(
+              () => api.list(listArgs),
+              left(),
+              "the artifact listing",
+              signal
+            );
+          } catch (error2) {
+            listController.abort();
+            if (isRateLimitError(error2)) {
+              rateBlockedUntil = rateResetTime(error2, now());
+              rateLimited = true;
+              break;
+            }
+            if (isListForbiddenError(error2)) {
+              listingDeniedMessage = "artifact listing denied";
+              forbidden = true;
+              break;
+            }
+            if (signal?.aborted || isTimeoutError(error2)) {
+              hadTimeout = true;
+              break;
+            }
+            hadUnavailable = true;
+            break;
+          } finally {
+            signal?.removeEventListener("abort", onParentAbort);
+          }
+          const remaining = listed?.rate?.remaining;
+          if (Number.isFinite(remaining) && remaining < limits.minRateRemaining) {
+            if (Number.isSafeInteger(listed.rate.reset) && listed.rate.reset > 0) {
+              rateBlockedUntil = Math.min(listed.rate.reset * 1e3, now() + 36e5);
+            }
+            rateLimited = true;
+            rateLimitReserve = true;
+            break;
+          }
+          const rawArray = Array.isArray(listed) ? listed : [];
+          cursor.listed = true;
+          cursor.rawCount = rawArray.length;
+          if (rawArray.some((artifact) => artifact?.name === slotName)) cursor.slotHadAny = true;
+          const totalCount = Number.isSafeInteger(listed?.totalCount) ? listed.totalCount : Number.isSafeInteger(listed?.total_count) ? listed.total_count : void 0;
+          cursor.totalCount = totalCount;
+          if (rawArray.length > 0 && typeof listed?.nextUrl === "string") {
+            const checked = validateArtifactNextUrl(listed.nextUrl, {
+              env,
+              name: slotName,
+              minPage: cursor.page + 1
+            });
+            cursor.nextUrl = checked?.url;
+          } else {
+            cursor.nextUrl = void 0;
+          }
+          cursor.candidates = pickPassCandidates(rawArray, {
+            name: slotName,
+            repositoryId: env.GITHUB_REPOSITORY_ID,
+            currentRun: env.GITHUB_RUN_ID,
+            skipIds: publishedIds,
+            skipNamesInCurrentRun: ownPublishedNamesWithoutId,
+            seenIds,
+            now: now(),
+            maxBytes: limits.artifactBytes
+          });
+          cursor.index = 0;
+          cursor.updatedAt = now();
+        }
+        while (cursor.index < cursor.candidates.length) {
+          if (signal?.aborted) break;
+          if (now() - started >= limits.lookupMs) {
+            hadTimeout = true;
+            break;
+          }
+          const artifact = cursor.candidates[cursor.index];
+          if (seenIds.has(artifact.id) || publishedIds.has(artifact.id)) {
+            cursor.index += 1;
+            continue;
+          }
+          if (attempts >= maxAttempts) {
+            stoppedOnBudget = true;
+            break;
+          }
+          if (!stage) {
+            await (0, import_promises6.mkdir)(work, { recursive: true, mode: 448 });
+            stage = await (0, import_promises6.mkdtemp)(import_node_path2.default.join(work, "find-"));
+          }
+          const into = import_node_path2.default.join(stage, String(artifact.id));
+          await (0, import_promises6.mkdir)(into, { recursive: true, mode: 448 });
+          let releaseSlot;
+          try {
+            releaseSlot = await transferGate.acquire(left(), signal);
+          } catch (error2) {
+            if (signal?.aborted || isTimeoutError(error2)) hadTimeout = true;
+            else hadUnavailable = true;
+            break;
+          }
+          cursor.index += 1;
+          cursor.updatedAt = now();
+          attempts += 1;
+          let keepIntoForPending = false;
+          try {
+            let downloadSettled = false;
+            const downloadPromise = Promise.resolve().then(() => api.download({ env, token, artifact, into, signal }));
+            downloadPromise.then(
+              () => {
+                downloadSettled = true;
+              },
+              () => {
+                downloadSettled = true;
+              }
+            );
+            try {
+              await within(() => downloadPromise, left(), "the artifact download", signal);
+              releaseSlot();
+            } catch (error2) {
+              if (!downloadSettled && (signal?.aborted || isTimeoutError(error2))) {
+                keepIntoForPending = true;
+                hadTimeout = true;
+                handoffCleanup([downloadPromise.catch(() => {
+                }).finally(() => releaseSlot())]);
+                break;
+              }
+              releaseSlot();
+              if (signal?.aborted) break;
+              if (isMissingArtifactError(error2)) {
+                markSeen(artifact.id);
+                continue;
+              }
+              if (isRateLimitError(error2)) {
+                rateBlockedUntil = rateResetTime(error2, now());
+                rateLimited = true;
+                break;
+              }
+              if (isForbiddenError(error2)) {
+                forbidden = true;
+                break;
+              }
+              if (isTimeoutError(error2)) {
+                hadTimeout = true;
+                continue;
+              }
+              if (/digest/i.test(describe(error2))) {
+                markSeen(artifact.id);
+                continue;
+              }
+              hadUnavailable = true;
+              continue;
+            }
+            let payload;
+            try {
+              payload = await checkPayload(into, limits);
+            } catch {
+              markSeen(artifact.id);
+              continue;
+            }
+            if (payload.proofs === 0 || await directoryBytes(into) > limits.payloadBytes) {
+              markSeen(artifact.id);
+              continue;
+            }
+            if (!await verifyIncomingProofKeys(into, request2.key)) {
+              markSeen(artifact.id);
+              continue;
+            }
+            const attested = await (0, import_promises6.access)(import_node_path2.default.join(into, "attest-v1.json")).then(() => true, () => false);
+            if (peer.role !== "record" || peer.canAttest || attested) {
+              const verifyCall = invokeCli(["store", "verify", "--store", into, "--scope", scope], {
+                oidc: false,
+                signal,
+                timeoutMs: Math.min(COMMAND_TIMEOUT_MS, left())
+              });
+              cleanupWaiters.push(verifyCall.settled);
+              try {
+                await verifyCall.promise;
+                await verifyCall.settled;
+              } catch (error2) {
+                if (signal?.aborted || isTimeoutError(error2)) {
+                  keepIntoForPending = true;
+                  hadTimeout = true;
+                  handoffCleanup([]);
+                  break;
+                }
+                await verifyCall.settled;
+                markSeen(artifact.id);
+                continue;
+              }
+            }
+            let seeded;
+            try {
+              seeded = await seedBundles(into, payload.bundles, base);
+            } catch {
+              markSeen(artifact.id);
+              continue;
+            }
+            let mergeOutput;
+            const mergeCall = invokeCli(
+              ["store", "merge", "--store", peer.store, "--from", into, "--key", request2.key],
+              { oidc: false, signal, timeoutMs: Math.min(COMMAND_TIMEOUT_MS, left()) }
+            );
+            cleanupWaiters.push(mergeCall.settled);
+            try {
+              const res = await mergeCall.promise;
+              await mergeCall.settled;
+              mergeOutput = typeof res === "string" ? res : String(res?.stdout ?? "");
+            } catch (error2) {
+              if (signal?.aborted || isTimeoutError(error2)) {
+                keepIntoForPending = true;
+                hadTimeout = true;
+                handoffCleanup([]);
+                break;
+              }
+              await mergeCall.settled;
+              markSeen(artifact.id);
+              continue;
+            }
+            const addedMatch = /merged\s+(\d+)\s+new proofs/.exec(mergeOutput);
+            const added = addedMatch ? Number(addedMatch[1]) : 0;
+            markSeen(artifact.id);
+            if (added > 0 || seeded > 0) {
+              hits += 1;
+              break;
+            }
+          } finally {
+            if (!keepIntoForPending) {
+              await (0, import_promises6.rm)(into, { recursive: true, force: true }).catch(() => {
+              });
+            }
+          }
+        }
+        if (hits >= 1 || signal?.aborted || hadTimeout || rateLimited || forbidden || stoppedOnBudget) break;
+        if (canAdvancePage(cursor)) {
+          cursor.page += 1;
+          cursor.listed = false;
+          cursor.candidates = [];
+          cursor.index = 0;
+          cursor.updatedAt = now();
+          continue;
+        }
+        if (canAdvanceSlot(cursor)) {
+          cursor.slot += 1;
+          cursor.page = 1;
+          cursor.listed = false;
+          cursor.rawCount = 0;
+          cursor.slotHadAny = false;
+          cursor.totalCount = void 0;
+          cursor.nextUrl = void 0;
+          cursor.candidates = [];
+          cursor.index = 0;
+          cursor.updatedAt = now();
+          continue;
+        }
+        break;
+      }
+    } finally {
+      if (!handedOff && stage) {
+        await Promise.allSettled(cleanupWaiters);
+        await (0, import_promises6.rm)(stage, { recursive: true, force: true }).catch(() => {
+        });
+      }
+    }
+    if (signal?.aborted) return failure("timeout", "artifact lookup cancelled");
+    if (hits > 0) {
+      if (hasMoreWork(cursor)) {
+        cursor.updatedAt = now();
+        cursors.set(kh, cursor);
+        return reply("hit", { more: true });
+      }
+      cursors.delete(kh);
+      return reply("hit");
+    }
+    if (rateLimited) {
+      cursors.delete(kh);
+      return failure("unavailable", rateLimitReserve ? "API rate limit reserve reached" : "API rate limit reached");
+    }
+    if (forbidden) {
+      cursors.delete(kh);
+      return failure("forbidden", listingDeniedMessage || "artifact download denied");
+    }
+    if (hadTimeout) return failure("timeout", "artifact lookup timed out");
+    if (stoppedOnBudget && hasMoreWork(cursor)) {
+      cursor.updatedAt = now();
+      cursors.set(kh, cursor);
+      return reply("miss", { more: true });
+    }
+    if (hadUnavailable) {
+      cursors.delete(kh);
+      return failure("unavailable", "artifact download unavailable");
+    }
+    cursors.delete(kh);
+    return reply("miss");
+  }
+  return async function handlePeerRequest(request2, signal, retain) {
+    if (!isPlainObject3(request2)) return failure("refused", "invalid request");
+    if (!peer?.enabled) return failure("refused", "peer relay is disabled");
+    if (!peer.bin || !peer.store) return failure("unavailable", "peer relay is not configured");
+    if (hasForbiddenField(request2)) return failure("refused", "unexpected request field");
+    if (!validCliKey(request2.key)) return failure("refused", "invalid key");
+    if (request2.op === "pass-find") return handleFind(request2, signal, retain);
+    if (request2.op === "pass-publish") return handlePublish(request2, signal, retain);
+    return failure("refused", "unknown peer operation");
+  };
+}
+
+// src/lib/store.js
+var import_node_path3 = __toESM(require("node:path"), 1);
+
+// shared/metrics-exclusion.json
+var metrics_exclusion_default = {
+  v: 1,
+  directory: "metrics",
+  cases: [
+    { path: "metrics", kind: "directory", excluded: true },
+    { path: "metrics", kind: "file", excluded: false },
+    { path: "metrics", kind: "symlink", excluded: false },
+    { path: "proofs/metrics", kind: "directory", excluded: false },
+    { path: "metrics/nested", kind: "directory", excluded: false },
+    { path: "metrics-other", kind: "directory", excluded: false },
+    { path: "Metrics", kind: "directory", excluded: false }
+  ]
+};
+
+// src/lib/store.js
+function isLocalMetricsDirectory(relative3, kind) {
+  return kind === "directory" && relative3 === metrics_exclusion_default.directory;
+}
+function cachePaths(store) {
+  const escaped = store.replace(/\\/g, process.platform === "win32" ? "\\" : "\\\\").replace(/\[/g, "[[]").replace(/\?/g, "[?]").replace(/\*/g, "[*]");
+  const exclusion = isLocalMetricsDirectory(metrics_exclusion_default.directory, "directory") ? `!${import_node_path3.default.join(escaped, metrics_exclusion_default.directory)}${import_node_path3.default.sep}` : "";
+  return exclusion ? [import_node_path3.default.join(escaped, "*"), exclusion] : [import_node_path3.default.join(escaped, "*")];
+}
+function isLocalMetricsMember(relative3, isDirectory2) {
+  const parts = relative3.split("/");
+  return isLocalMetricsDirectory(parts[0], parts.length > 1 || isDirectory2 ? "directory" : "file");
+}
+
+// src/lib/unpack.js
+var import_node_fs2 = require("node:fs");
+var import_promises7 = require("node:fs/promises");
+var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_zlib2 = require("node:zlib");
+var ArchiveRefusal = class extends Error {
+};
+var BLOCK = 512;
+var CHUNK = 65536;
+var MAX_METADATA_BYTES = 65536;
+var DEFAULT_LIMITS = { maxUnpackedBytes: 1024 ** 3, maxEntries: 262144, maxPathBytes: 4096 };
+var GZIP_MAGIC = Buffer.from([31, 139]);
+var ZSTD_MAGIC = Buffer.from([40, 181, 47, 253]);
+var USTAR_MAGIC = Buffer.from("ustar\0", "ascii");
+var TYPE_FILE = 0;
+var TYPE_REGULAR = 48;
+var TYPE_DIRECTORY = 53;
+var TYPE_PAX = 120;
+var TYPE_GLOBAL_PAX = 103;
+var TYPE_LONG_NAME = 76;
+var decoder = new TextDecoder("utf-8", { fatal: true });
+function refuse(reason) {
+  throw new ArchiveRefusal(reason);
+}
+function decode(bytes) {
+  try {
+    return decoder.decode(bytes);
+  } catch {
+    return refuse("a name is not UTF-8");
+  }
+}
+function field(header, start, length) {
+  const bytes = header.subarray(start, start + length);
+  const end = bytes.indexOf(0);
+  return decode(end === -1 ? bytes : bytes.subarray(0, end));
+}
+function octal(header, start, length, label) {
+  if ((header[start] & 128) !== 0) refuse(`invalid ${label}`);
+  const text = field(header, start, length).trim();
+  if (text === "") return 0;
+  if (!/^[0-7]+$/.test(text)) refuse(`invalid ${label}`);
+  const value = Number.parseInt(text, 8);
+  if (!Number.isSafeInteger(value)) refuse(`invalid ${label}`);
+  return value;
+}
+function isZero(block) {
+  return block.every((byte) => byte === 0);
+}
+function padding(size) {
+  return (BLOCK - size % BLOCK) % BLOCK;
+}
+function checkChecksum(header) {
+  const expected = octal(header, 148, 8, "header checksum");
+  let actual = 0;
+  for (let i = 0; i < BLOCK; i++) actual += i >= 148 && i < 156 ? 32 : header[i];
+  if (actual !== expected) refuse("bad tar header checksum");
+}
+function parsePax(data) {
+  const values = {};
+  let position = 0;
+  while (position < data.length) {
+    const space = data.indexOf(32, position);
+    if (space === -1) refuse("malformed pax record");
+    const digits = data.subarray(position, space).toString("ascii");
+    if (!/^[1-9][0-9]*$/.test(digits)) refuse("malformed pax record");
+    const end = position + Number(digits);
+    if (!Number.isSafeInteger(end) || end > data.length || end - 1 <= space || data[end - 1] !== 10) {
+      refuse("malformed pax record");
+    }
+    const record = data.subarray(space + 1, end - 1);
+    const equals = record.indexOf(61);
+    if (equals < 1) refuse("malformed pax record");
+    const key = record.subarray(0, equals).toString("ascii");
+    if (key === "linkpath") refuse("pax linkpath is not allowed");
+    if (key.startsWith("GNU.sparse.")) refuse("pax sparse entries are not allowed");
+    if (key === "path" || key === "size") values[key] = decode(record.subarray(equals + 1));
+    position = end;
+  }
+  return values;
+}
+var ChunkReader = class {
+  #chunks;
+  #signal;
+  #chunk = Buffer.alloc(0);
+  #offset = 0;
+  constructor(stream4, signal) {
+    this.#chunks = stream4[Symbol.asyncIterator]();
+    this.#signal = signal;
+  }
+  async take(length) {
+    const out = Buffer.allocUnsafe(length);
+    let filled = 0;
+    while (filled < length) {
+      this.#signal.throwIfAborted();
+      if (this.#offset === this.#chunk.length) {
+        const next = await this.#chunks.next();
+        if (next.done) refuse("the archive ends early");
+        this.#chunk = next.value;
+        this.#offset = 0;
+        continue;
+      }
+      const count = Math.min(length - filled, this.#chunk.length - this.#offset);
+      this.#chunk.copy(out, filled, this.#offset, this.#offset + count);
+      this.#offset += count;
+      filled += count;
+    }
+    return out;
+  }
+  async finish() {
+    for (; ; ) {
+      this.#signal.throwIfAborted();
+      if ((await this.#chunks.next()).done) return;
+    }
+  }
+};
+function memberName(header, pax, longName, limits) {
+  let name = pax.path ?? longName;
+  if (name === void 0) {
+    const prefix2 = header.subarray(257, 263).equals(USTAR_MAGIC) ? field(header, 345, 155) : "";
+    const base = field(header, 0, 100);
+    name = prefix2 ? `${prefix2}/${base}` : base;
+  }
+  if (Buffer.byteLength(name, "utf8") > limits.maxPathBytes) refuse("a member path is too long");
+  if (/[\\\0:]/.test(name)) refuse("a member path has a forbidden character");
+  return name;
+}
+function relativeMember(name, prefix2, isDirectory2) {
+  const trimmed = isDirectory2 && name.endsWith("/") ? name.slice(0, -1) : name;
+  if (trimmed === prefix2) return "";
+  if (!trimmed.startsWith(`${prefix2}/`)) refuse("a member is outside the store");
+  const relative3 = trimmed.slice(prefix2.length + 1);
+  if (relative3.split("/").some((part) => part === "" || part === "." || part === "..")) {
+    refuse("a member path escapes the store");
+  }
+  return relative3;
+}
+async function mkdirPrivate(stage, parts, signal) {
+  let current = stage;
+  for (const part of parts) {
+    signal.throwIfAborted();
+    current = import_node_path4.default.join(current, part);
+    try {
+      await (0, import_promises7.mkdir)(current, { mode: 448 });
+    } catch (error2) {
+      if (error2.code !== "EEXIST") throw error2;
+      if (!(await (0, import_promises7.lstat)(current)).isDirectory()) refuse("a member conflicts with a file");
+    }
+  }
+}
+async function writeMember(reader, destination, size, mtime, signal) {
+  signal.throwIfAborted();
+  const file = await (0, import_promises7.open)(destination, "wx", 384);
+  try {
+    for (let remaining = size; remaining > 0; ) {
+      signal.throwIfAborted();
+      const chunk = await reader.take(Math.min(remaining, CHUNK));
+      await file.writeFile(chunk);
+      remaining -= chunk.length;
+    }
+    await file.utimes(mtime, mtime);
+  } finally {
+    await file.close();
+  }
+}
+async function readEntries(reader, stage, prefix2, limits, signal) {
+  const seen = /* @__PURE__ */ new Set();
+  let entries = 0;
+  let unpacked = 0;
+  let pax = {};
+  let longName;
+  let metricsFile = false;
+  let metricsDescendants = false;
+  for (; ; ) {
+    signal.throwIfAborted();
+    const header = await reader.take(BLOCK);
+    if (isZero(header)) {
+      if (!isZero(await reader.take(BLOCK))) refuse("the archive has data after its end marker");
+      return;
+    }
+    if (++entries > limits.maxEntries) refuse("the archive has too many entries");
+    checkChecksum(header);
+    const type = header[156];
+    const declared = octal(header, 124, 12, "entry size");
+    if (type === TYPE_PAX || type === TYPE_GLOBAL_PAX || type === TYPE_LONG_NAME) {
+      if (type === TYPE_GLOBAL_PAX) refuse("global pax headers are not allowed");
+      if (declared > MAX_METADATA_BYTES) refuse("a metadata entry is too large");
+      const data = await reader.take(declared);
+      await reader.take(padding(declared));
+      if (type === TYPE_PAX) pax = { ...pax, ...parsePax(data) };
+      if (type === TYPE_LONG_NAME) longName = decode(data).replace(/\0+$/, "");
+      continue;
+    }
+    if (type !== TYPE_FILE && type !== TYPE_REGULAR && type !== TYPE_DIRECTORY) {
+      refuse("an unsupported member type");
+    }
+    let size = declared;
+    if (pax.size !== void 0) {
+      if (!/^[0-9]+$/.test(pax.size)) refuse("malformed pax size");
+      size = Number(pax.size);
+      if (!Number.isSafeInteger(size)) refuse("malformed pax size");
+    }
+    const isDirectory2 = type === TYPE_DIRECTORY;
+    const relative3 = relativeMember(memberName(header, pax, longName, limits), prefix2, isDirectory2);
+    const mtime = octal(header, 136, 12, "entry mtime");
+    pax = {};
+    longName = void 0;
+    if (seen.has(relative3)) refuse("a member appears twice");
+    seen.add(relative3);
+    if (isDirectory2 && size !== 0) refuse("a directory has data");
+    if (size > limits.maxUnpackedBytes - unpacked) refuse("the archive is too large when unpacked");
+    unpacked += size;
+    const metricsRoot = isLocalMetricsDirectory(relative3, "directory");
+    const localMetrics = isLocalMetricsMember(relative3, isDirectory2);
+    if (metricsRoot && !isDirectory2) {
+      if (metricsDescendants) refuse("a member conflicts with a file");
+      metricsFile = true;
+    } else if (localMetrics && !metricsRoot) {
+      if (metricsFile) refuse("a member conflicts with a file");
+      metricsDescendants = true;
+    }
+    if (localMetrics) {
+      for (let remaining = size; remaining > 0; ) {
+        const count = Math.min(remaining, CHUNK);
+        await reader.take(count);
+        remaining -= count;
+      }
+      await reader.take(padding(size));
+      continue;
+    }
+    const parts = relative3 === "" ? [] : relative3.split("/");
+    if (isDirectory2) {
+      await mkdirPrivate(stage, parts, signal);
+    } else {
+      if (parts.length === 0) refuse("the store itself is not a directory");
+      await mkdirPrivate(stage, parts.slice(0, -1), signal);
+      await writeMember(reader, import_node_path4.default.join(stage, ...parts), size, mtime, signal);
+    }
+    await reader.take(padding(size));
+  }
+}
+function memberPrefix(store, workspace) {
+  const relative3 = import_node_path4.default.relative(workspace, store);
+  if (relative3 === "" || import_node_path4.default.isAbsolute(relative3)) refuse("the store is not under the workspace");
+  return relative3.split(import_node_path4.default.sep).join("/");
+}
+async function compressionOf(archive) {
+  const file = await (0, import_promises7.open)(archive, "r");
+  try {
+    const magic = Buffer.alloc(4);
+    const { bytesRead } = await file.read(magic, 0, 4, 0);
+    if (bytesRead >= 2 && magic.subarray(0, 2).equals(GZIP_MAGIC)) return "gzip";
+    if (bytesRead === 4 && magic.equals(ZSTD_MAGIC)) return "zstd";
+    return refuse("the archive is neither gzip nor zstd");
+  } finally {
+    await file.close();
+  }
+}
+async function unpack(archive, stage, store, workspace, overrides = {}) {
+  const { signal = new AbortController().signal, ...options } = overrides;
+  const limits = { ...DEFAULT_LIMITS, ...options };
+  let input;
+  let decompressor;
+  let created = false;
+  const stop = () => {
+    input?.destroy();
+    decompressor?.destroy();
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    const prefix2 = memberPrefix(store, workspace);
+    const compression = await compressionOf(archive);
+    signal.throwIfAborted();
+    await (0, import_promises7.mkdir)(stage, { mode: 448 });
+    created = true;
+    signal.throwIfAborted();
+    input = (0, import_node_fs2.createReadStream)(archive);
+    decompressor = compression === "gzip" ? (0, import_node_zlib2.createGunzip)() : (0, import_node_zlib2.createZstdDecompress)({ params: { [import_node_zlib2.constants.ZSTD_d_windowLogMax]: 30 } });
+    input.on("error", (error2) => decompressor.destroy(error2));
+    input.pipe(decompressor);
+    const reader = new ChunkReader(decompressor, signal);
+    await readEntries(reader, stage, prefix2, limits, signal);
+    await reader.finish();
+    signal.throwIfAborted();
+  } catch (error2) {
+    if (created) await (0, import_promises7.rm)(stage, { recursive: true, force: true });
+    if (signal.aborted) throw new ArchiveRefusal("cache unpack was cancelled");
+    if (error2 instanceof ArchiveRefusal) throw error2;
+    const code = error2?.code;
+    const suffix = typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code) ? `: ${code}` : "";
+    throw new ArchiveRefusal(`cannot read the archive${suffix}`);
+  } finally {
+    signal.removeEventListener("abort", stop);
+    input?.destroy();
+    decompressor?.destroy();
+  }
+}
+
+// src/lib/outputs-relay.js
+var BUNDLE_PREFIX = "stoop-outputs-v2-";
+var MAX_REQUEST_BYTES = 64 * 1024;
+var REQUEST_TIMEOUT_MS = 1e4;
+var FETCH_LIMITS = {
+  maxCompressedBytes: 5 * 1024 ** 3,
+  maxUnpackedBytes: 4 * 1024 ** 3 + 64 * 1024 ** 2,
+  maxEntries: 3e5,
+  timeoutMs: 6e5
+};
+var MAX_PARALLEL_FETCHES = 2;
+function bundleKey(content) {
+  return `${BUNDLE_PREFIX}${content}`;
+}
+function bundleDirectory(base) {
+  return import_node_path5.default.join(base, "outputs-bundle");
+}
+function bundlePaths(base) {
+  return cachePaths(bundleDirectory(base));
+}
+var reply2 = (status, extra = {}) => ({ status, ...extra });
+function failure2(kind, message) {
+  const text = safe(message).replace(/https?:\/\/\S+/gi, "<url>").replace(/\s+/g, " ").trim().slice(0, 200);
+  return reply2("error", { kind, message: text || "no detail" });
+}
+function classify(error2) {
+  const message = error2 instanceof Error ? error2.message : String(error2);
+  if (error2 instanceof ArchiveRefusal) return failure2("refused", message);
+  if (/\b403\b|forbidden|read denied/i.test(message)) return failure2("forbidden", message);
+  if (error2?.name === "AbortError" || error2?.name === "TimeoutError" || /timed out|timeout/i.test(message)) {
+    return failure2("timeout", message);
+  }
+  if (error2 instanceof CacheUnavailable) return failure2("unavailable", message);
+  return failure2("unavailable", message);
+}
+async function refusal(request2, incoming) {
+  if (typeof request2 !== "object" || request2 === null || request2.op !== "fetch") return "unknown operation";
+  if (typeof request2.content !== "string" || !/^[0-9a-f]{64}$/.test(request2.content)) return "invalid content digest";
+  const into = request2.into;
+  if (typeof into !== "string" || !import_node_path5.default.isAbsolute(into) || import_node_path5.default.dirname(into) !== incoming || !/^fetch-\d+-\d+$/.test(import_node_path5.default.basename(into))) {
+    return "the staging directory is not a fresh child of the incoming directory";
+  }
+  try {
+    await (0, import_promises8.lstat)(into);
+    return "the staging directory already exists";
+  } catch (error2) {
+    if (error2?.code !== "ENOENT") return "the staging directory cannot be checked";
+  }
+  return void 0;
+}
+async function fetchBundle(options) {
+  const {
+    request: request2,
+    cacheApi,
+    base,
+    work,
+    incoming,
+    workspace,
+    seed,
+    signal = new AbortController().signal,
+    unpackArchive = unpack,
+    limits = {}
+  } = options;
+  const refused = await refusal(request2, incoming);
+  if (refused) return failure2("unavailable", refused);
+  if (seed) {
+    const seeded = import_node_path5.default.join(seed, request2.content);
+    let present = false;
+    try {
+      present = (await (0, import_promises8.lstat)(seeded)).isDirectory();
+    } catch {
+    }
+    if (present) {
+      try {
+        await (0, import_promises8.cp)(seeded, request2.into, { recursive: true, dereference: false, errorOnExist: true });
+        return reply2("hit");
+      } catch {
+        await (0, import_promises8.rm)(request2.into, { recursive: true, force: true });
+      }
+    }
+  }
+  const { maxCompressedBytes, maxUnpackedBytes, maxEntries, timeoutMs } = { ...FETCH_LIMITS, ...limits };
+  const key = bundleKey(request2.content);
+  let staging;
+  try {
+    const found = await cacheApi.resolve({ key, prefix: key }, bundlePaths(base));
+    signal.throwIfAborted();
+    if (!found || found.key !== key) return reply2("miss");
+    await (0, import_promises8.mkdir)(work, { recursive: true, mode: 448 });
+    staging = await (0, import_promises8.mkdtemp)(import_node_path5.default.join(work, "fetch-"));
+    const archive = import_node_path5.default.join(staging, "archive");
+    await cacheApi.download(found.location, archive, { maxBytes: maxCompressedBytes, timeoutMs, signal });
+    signal.throwIfAborted();
+    await unpackArchive(archive, request2.into, bundleDirectory(base), workspace, { maxUnpackedBytes, maxEntries, signal });
+    return reply2("hit");
+  } catch (error2) {
+    await (0, import_promises8.rm)(request2.into, { recursive: true, force: true });
+    return classify(error2);
+  } finally {
+    if (staging) await (0, import_promises8.rm)(staging, { recursive: true, force: true });
+  }
+}
+function frame(value) {
+  const body2 = Buffer.from(JSON.stringify(value), "utf8");
+  const prefix2 = Buffer.alloc(4);
+  prefix2.writeUInt32BE(body2.length);
+  return Buffer.concat([prefix2, body2]);
+}
+function readRequest(socket) {
+  return new Promise((resolve4, reject) => {
+    const chunks = [];
+    let expected;
+    const finish = (error2, value) => {
+      socket.off("data", onData);
+      socket.off("end", onEnd);
+      socket.off("close", onEnd);
+      socket.off("error", onError);
+      socket.off("timeout", onTimeout);
+      socket.setTimeout(0);
+      if (error2) reject(error2);
+      else resolve4(value);
+    };
+    const onData = (chunk) => {
+      chunks.push(chunk);
+      const all = Buffer.concat(chunks);
+      if (expected === void 0 && all.length >= 4) {
+        expected = all.readUInt32BE(0);
+        if (expected < 1 || expected > MAX_REQUEST_BYTES) return finish(new Error("invalid frame length"));
+      }
+      if (expected !== void 0 && all.length >= 4 + expected) {
+        try {
+          finish(void 0, JSON.parse(all.subarray(4, 4 + expected).toString("utf8")));
+        } catch {
+          finish(new Error("invalid request"));
+        }
+      }
+    };
+    const onEnd = () => finish(void 0, null);
+    const onError = (error2) => finish(error2);
+    const onTimeout = () => finish(new Error("request timed out"));
+    socket.setTimeout(REQUEST_TIMEOUT_MS);
+    socket.on("data", onData);
+    socket.once("end", onEnd);
+    socket.once("close", onEnd);
+    socket.once("error", onError);
+    socket.once("timeout", onTimeout);
+  });
+}
+function serveRelay({ socket, handle }) {
+  let active = 0;
+  const waiting = [];
+  const turn = async () => {
+    if (active < MAX_PARALLEL_FETCHES) {
+      active += 1;
+      return;
+    }
+    await new Promise((resolve4) => waiting.push(resolve4));
+  };
+  const done = () => {
+    const next = waiting.shift();
+    if (next) next();
+    else active -= 1;
+  };
+  const server = import_node_net.default.createServer(async (connection) => {
+    const controller = new AbortController();
+    let answered = false;
+    connection.on("error", () => controller.abort());
+    connection.on("close", () => {
+      if (!answered) controller.abort();
+    });
+    let request2;
+    try {
+      request2 = await readRequest(connection);
+    } catch (error2) {
+      connection.end(frame(failure2("unavailable", error2.message)));
+      return;
+    }
+    if (request2 === null) {
+      connection.destroy();
+      return;
+    }
+    await turn();
+    const retained = [];
+    const retain = (promise) => {
+      if (promise && typeof promise.then === "function") {
+        retained.push(Promise.resolve(promise).catch(() => {
+        }));
+      }
+    };
+    let response;
+    try {
+      response = controller.signal.aborted ? void 0 : await handle(request2, controller.signal, retain);
+    } catch (error2) {
+      response = classify(error2);
+    } finally {
+      if (retained.length === 0) {
+        done();
+      } else {
+        Promise.allSettled(retained).finally(done);
+      }
+    }
+    answered = true;
+    if (response && !connection.destroyed) connection.end(frame(response));
+    else connection.destroy();
+  });
+  return new Promise((resolve4, reject) => {
+    server.once("error", reject);
+    server.listen(socket, () => {
+      server.off("error", reject);
+      resolve4(server);
+    });
+  });
+}
+function createRelayDispatcher(options) {
+  const {
+    cacheApi,
+    shareApi,
+    env = process.env,
+    base,
+    work,
+    incoming,
+    workspace,
+    seed,
+    cacheEnabled = true,
+    peer = { enabled: false },
+    tokens = {},
+    run,
+    limits,
+    now,
+    unpackArchive
+  } = options;
+  const handlePeer = createPeerCourier({
+    api: shareApi,
+    env,
+    base,
+    work,
+    peer,
+    tokens,
+    run,
+    limits,
+    now
+  });
+  return async function dispatch(request2, signal, retain) {
+    if (typeof request2 !== "object" || request2 === null || Array.isArray(request2)) {
+      return failure2("refused", "invalid request");
+    }
+    if (request2.op === "fetch") {
+      if (!cacheEnabled) {
+        const refused = await refusal(request2, incoming);
+        if (refused) return failure2("unavailable", refused);
+        if (seed) {
+          const seeded = import_node_path5.default.join(seed, request2.content);
+          let present = false;
+          try {
+            present = (await (0, import_promises8.lstat)(seeded)).isDirectory();
+          } catch {
+          }
+          if (present) {
+            try {
+              await (0, import_promises8.cp)(seeded, request2.into, { recursive: true, dereference: false, errorOnExist: true });
+              return reply2("hit");
+            } catch {
+              await (0, import_promises8.rm)(request2.into, { recursive: true, force: true });
+            }
+          }
+        }
+        return failure2("unavailable", "cache service is unavailable");
+      }
+      return fetchBundle({ request: request2, cacheApi, base, work, incoming, workspace, seed, signal, unpackArchive, limits });
+    }
+    if (request2.op === "pass-find" || request2.op === "pass-publish") {
+      return handlePeer(request2, signal, retain);
+    }
+    return failure2("refused", "unknown operation");
   };
 }
 

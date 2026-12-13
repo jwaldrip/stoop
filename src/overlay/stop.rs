@@ -73,17 +73,23 @@ impl ProbeState {
         }
     }
 
+    fn matches_name(&self, name: &OsStr) -> bool {
+        let bytes = name.as_bytes();
+        bytes == self.first.as_slice() || bytes == self.second.as_slice()
+    }
+
     fn matches_create(&self, name: &OsStr) -> bool {
         name.as_bytes() == self.first.as_slice()
     }
 
     fn matches_remove(&self, name: &OsStr) -> bool {
-        let bytes = name.as_bytes();
-        bytes == self.first.as_slice() || bytes == self.second.as_slice()
+        self.created && self.matches_name(name)
     }
 
     fn matches_rename(&self, from: &OsStr, to: &OsStr) -> bool {
-        from.as_bytes() == self.first.as_slice() && to.as_bytes() == self.second.as_slice()
+        self.created
+            && from.as_bytes() == self.first.as_slice()
+            && to.as_bytes() == self.second.as_slice()
     }
 }
 
@@ -97,10 +103,21 @@ struct State {
     ever_started: bool,
     exited: bool,
     stopped_ack: bool,
+    kill_confirmed: bool,
     ineligible: bool,
     peer_stopped: bool,
     stopper: Option<UnixStream>,
     probe: Option<ProbeState>,
+}
+
+fn is_eligible(state: &State) -> bool {
+    state.phase == Phase::Open
+        && !state.dirty
+        && !state.output_seen
+        && state.forwarded == [0, 0]
+        && !state.exited
+        && !state.ineligible
+        && !state.peer_stopped
 }
 
 /// Coordinates a scoped early stop across `UnixHost`, `Tee`, `launch_linux`, and a watcher.
@@ -147,6 +164,15 @@ impl MutationPermit<'_> {
         if let Some(probe) = &mut guard.probe {
             probe.created = false;
             probe.node = None;
+        }
+    }
+
+    pub(crate) fn mark_dirty(&self) {
+        let mut guard = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.probe = None;
+        if !guard.dirty {
+            guard.dirty = true;
+            self.gate.cvar.notify_all();
         }
     }
 }
@@ -231,6 +257,7 @@ impl StopGate {
                 ever_started: false,
                 exited: false,
                 stopped_ack: false,
+                kill_confirmed: false,
                 ineligible: false,
                 peer_stopped: false,
                 stopper: None,
@@ -253,13 +280,37 @@ impl StopGate {
     /// scoped watcher can retry until `try_stop()` succeeds or eligibility ends.
     pub(crate) fn can_stop(&self) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.phase == Phase::Open
-            && !guard.dirty
-            && !guard.output_seen
-            && guard.forwarded == [0, 0]
-            && !guard.exited
-            && !guard.ineligible
-            && !guard.peer_stopped
+        is_eligible(&guard)
+    }
+
+    /// Waits up to `timeout` until a stopper is present and the gate is eligible.
+    ///
+    /// Returns false immediately if the run is or becomes ineligible, or if `timeout` expires.
+    pub(crate) fn wait_stoppable(&self, timeout: Duration) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !is_eligible(&guard) {
+                return false;
+            }
+            if guard.stopper.is_some() {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next, wait) = self
+                .cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if wait.timed_out() {
+                return is_eligible(&guard) && guard.stopper.is_some();
+            }
+        }
     }
 
     /// Attempts to hold new mutations/output, confirm clean state, and signal the owned helper.
@@ -347,8 +398,9 @@ impl StopGate {
             match guard.phase {
                 Phase::Open => {
                     let is_probe = matches_probe(&guard);
-                    if !is_probe {
+                    if !is_probe && !guard.dirty {
                         guard.dirty = true;
+                        self.cvar.notify_all();
                     }
                     guard.inflight_mut = guard
                         .inflight_mut
@@ -448,7 +500,10 @@ impl StopGate {
                 }
                 Phase::Closed if guard.peer_stopped => return OutputDecision::Discard,
                 Phase::Open | Phase::Closed => {
-                    guard.output_seen = true;
+                    if !guard.output_seen {
+                        guard.output_seen = true;
+                        self.cvar.notify_all();
+                    }
                     guard.inflight_out = guard
                         .inflight_out
                         .checked_add(1)
@@ -470,16 +525,39 @@ impl StopGate {
         self.cvar.notify_all();
     }
 
+    pub(crate) fn is_probe_absent_lookup(&self, is_root_0: bool, name: &OsStr) -> bool {
+        if !is_root_0 {
+            return false;
+        }
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.ever_started
+            && guard
+                .probe
+                .as_ref()
+                .is_some_and(|probe| probe.matches_name(name))
+    }
+
+    pub(crate) fn is_probe_node(&self, node: u64) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.ever_started
+            && guard
+                .probe
+                .as_ref()
+                .is_some_and(|probe| probe.created && probe.node == Some(node))
+    }
+
     pub(crate) fn begin_attempt(&self, probe_nonce: Option<String>) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if guard.ever_started || guard.phase != Phase::Open {
             guard.ineligible = true;
             guard.stopper = None;
             guard.probe = None;
+            self.cvar.notify_all();
             return;
         }
         guard.stopper = None;
         guard.stopped_ack = false;
+        guard.kill_confirmed = false;
         guard.probe = probe_nonce.as_deref().map(ProbeState::new);
     }
 
@@ -534,6 +612,14 @@ impl StopGate {
         guard.stopper = None;
         if guard.phase == Phase::Committed {
             guard.phase = Phase::Killed;
+        }
+        self.cvar.notify_all();
+    }
+
+    pub(crate) fn mark_kill_confirmed(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped_ack && guard.phase == Phase::Killed {
+            guard.kill_confirmed = true;
         }
         self.cvar.notify_all();
     }
@@ -593,6 +679,7 @@ impl StopGate {
         }
         let peer_stopped = guard.phase == Phase::Killed
             && guard.stopped_ack
+            && guard.kill_confirmed
             && !saw_status_line
             && !guard.exited
             && !failed
@@ -728,6 +815,8 @@ mod tests {
         waiter.join().unwrap();
 
         assert!(!gate.stopped());
+        gate.mark_kill_confirmed();
+        assert!(!gate.stopped());
         assert!(gate.finish_attempt(false, false, true));
         assert!(gate.stopped());
     }
@@ -741,6 +830,7 @@ mod tests {
         assert!(natural.try_stop());
         natural.mark_exited();
         natural.mark_stopped();
+        natural.mark_kill_confirmed();
         assert!(!natural.finish_attempt(true, false, true));
         assert!(!natural.stopped());
 
@@ -750,6 +840,7 @@ mod tests {
         unconfirmed.mark_started(parent_end);
         assert!(unconfirmed.try_stop());
         unconfirmed.mark_stopped();
+        unconfirmed.mark_kill_confirmed();
         assert!(!unconfirmed.finish_attempt(false, false, false));
         assert!(!unconfirmed.stopped());
 
@@ -760,6 +851,16 @@ mod tests {
         assert!(no_ack.try_stop());
         assert!(!no_ack.finish_attempt(false, false, true));
         assert!(!no_ack.stopped());
+
+        // `stopped` alone (without `killed` confirmation) must not report a peer stop.
+        let unkilled = StopGate::new();
+        let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+        unkilled.begin_attempt(None);
+        unkilled.mark_started(parent_end);
+        assert!(unkilled.try_stop());
+        unkilled.mark_stopped();
+        assert!(!unkilled.finish_attempt(false, false, true));
+        assert!(!unkilled.stopped());
     }
 
     #[test]
@@ -866,5 +967,84 @@ mod tests {
         assert!(!post_start.is_probe());
         drop(post_start);
         assert!(!gate.can_stop());
+
+        // Rename or remove without an active probe creation is treated as a real mutation.
+        let uncreated = StopGate::new();
+        uncreated.begin_attempt(Some("feedface".into()));
+        let rename_without_create = uncreated
+            .admit_rename(
+                true,
+                true,
+                0,
+                OsStr::new(".stoop-write-probe-feedface"),
+                OsStr::new(".stoop-write-probe-feedface-r"),
+            )
+            .unwrap();
+        assert!(!rename_without_create.is_probe());
+        drop(rename_without_create);
+        assert!(!uncreated.can_stop());
+    }
+
+    #[test]
+    fn wait_stoppable_reports_ready_ineligible_and_timeout() {
+        // 1. Already started and eligible returns true immediately even with zero timeout.
+        let ready = StopGate::new();
+        let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+        ready.begin_attempt(None);
+        ready.mark_started(parent_end);
+        assert!(ready.wait_stoppable(Duration::ZERO));
+
+        // 2. Unstarted gate wakes promptly and returns true once mark_started runs.
+        let start_later = StopGate::new();
+        start_later.begin_attempt(None);
+        let gate_thread = Arc::clone(&start_later);
+        let waiter = std::thread::spawn(move || gate_thread.wait_stoppable(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(20));
+        let (_helper_end, parent_end) = UnixStream::pair().unwrap();
+        start_later.mark_started(parent_end);
+        assert!(waiter.join().unwrap());
+
+        // 3. Exit, mutation, output, and mark_ineligible all return false immediately.
+        let exited = StopGate::new();
+        exited.begin_attempt(None);
+        let gate_thread = Arc::clone(&exited);
+        let started_wait = Instant::now();
+        let waiter = std::thread::spawn(move || gate_thread.wait_stoppable(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(20));
+        exited.mark_exited();
+        assert!(!waiter.join().unwrap());
+        assert!(started_wait.elapsed() < Duration::from_secs(2));
+        assert!(!exited.wait_stoppable(Duration::from_secs(5)));
+
+        let dirty = StopGate::new();
+        dirty.begin_attempt(None);
+        let gate_thread = Arc::clone(&dirty);
+        let started_wait = Instant::now();
+        let waiter = std::thread::spawn(move || gate_thread.wait_stoppable(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(20));
+        drop(dirty.admit_mutation().unwrap());
+        assert!(!waiter.join().unwrap());
+        assert!(started_wait.elapsed() < Duration::from_secs(2));
+
+        let loud = StopGate::new();
+        loud.begin_attempt(None);
+        let gate_thread = Arc::clone(&loud);
+        let started_wait = Instant::now();
+        let waiter = std::thread::spawn(move || gate_thread.wait_stoppable(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(20));
+        if let OutputDecision::Forward(permit) = loud.output(Stream::Out, 1) {
+            drop(permit);
+        }
+        assert!(!waiter.join().unwrap());
+        assert!(started_wait.elapsed() < Duration::from_secs(2));
+
+        // 4. Timeout expires cleanly with false while still eligible.
+        let waiting = StopGate::new();
+        waiting.begin_attempt(None);
+        assert!(!waiting.wait_stoppable(Duration::ZERO));
+        let started_wait = Instant::now();
+        assert!(!waiting.wait_stoppable(Duration::from_millis(25)));
+        assert!(started_wait.elapsed() >= Duration::from_millis(20));
+        assert!(waiting.can_stop());
     }
 }

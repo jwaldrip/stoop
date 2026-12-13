@@ -125,7 +125,7 @@ See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode
 
 A merge queue can use the pass a pull request just earned. In a private repository the Action shares a successful command through a GitHub artifact as soon as it records the proof. There is no minimum run time. The same command on another branch can skip if its inputs still match, even in a different job or workflow. A changed source file, relevant environment variable or probe still runs the command.
 
-If two copies race, a Linux command running in its own overlay PID namespace can exit early and use the winner's verified result. Once the losing command has printed or started writing, it finishes normally. Missing logs or outputs never count as a successful handoff.
+If two copies race, a Linux command running in its own overlay PID namespace can exit early and use the winner's verified result. A command with consumable stdin or other shared I/O, or one that has printed or started writing, finishes normally. Missing logs or outputs never count as a successful handoff.
 
 Reading artifacts needs `permissions: actions: read`. A pass includes command lines, paths, logs and captured outputs, up to 8 MiB, kept for one day by default. Anyone who can read the repository's artifacts can read these too. Public repositories must opt in with `relay: on`. Set `relay: off` to disable sharing.
 

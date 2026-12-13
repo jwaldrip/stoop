@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {cp, lstat, mkdir, mkdtemp, readdir, readFile, rm} from 'node:fs/promises';
+import {cp, lstat, mkdir, mkdtemp, readdir, readFile, rename, rm} from 'node:fs/promises';
 import path from 'node:path';
 import {describe, safe} from './log.js';
 
@@ -28,6 +28,10 @@ export const RELAY_LIMITS = {
   lookupMs: 30000,
   /** Maximum time for one peer pack + attest + upload. */
   publishMs: 30000,
+  /** Bound repeated name conflicts per publication, not signatures per command. */
+  maxConflicts: 8,
+  /** Maximum listing calls spent in a single `pass-find` request. */
+  maxListCalls: 10,
   retentionDays: 1,
   /** Requests the job token must have left for the lookup to download anything. Every job of a repository spends the same hourly quota. */
   minRateRemaining: 200,
@@ -53,9 +57,13 @@ export function commandScope(key) {
 
 const cleanSegment = (value) => String(value ?? 'unknown').replace(/[":<>|*?\\/\r\n\s]/g, '_');
 
-/** Per-command artifact name keyed by version, runner OS, runner arch, and key hash only. */
-export function passArtifactName(version, env, key) {
-  return `${PASS_PREFIX}${cleanSegment(version)}-${cleanSegment(env.RUNNER_OS)}-${cleanSegment(env.RUNNER_ARCH)}-${keyHash(key)}`;
+/** Per-command artifact name keyed by version, runner OS, runner arch, and key hash, with optional slot suffix for >0. */
+export function passArtifactName(version, env, key, slot = 0) {
+  if (!Number.isSafeInteger(slot) || slot < 0) {
+    throw new RangeError('artifact slot must be a non-negative integer');
+  }
+  const baseName = `${PASS_PREFIX}${cleanSegment(version)}-${cleanSegment(env.RUNNER_OS)}-${cleanSegment(env.RUNNER_ARCH)}-${keyHash(key)}`;
+  return slot === 0 ? baseName : `${baseName}-${slot}`;
 }
 
 /** Accepts any non-empty common CLI key without control characters or excessive length. */
@@ -337,12 +345,12 @@ export async function fetchShared(options) {
           console.log(`stoop: relay: proof set from run ${artifact.workflow_run.id} is not trusted; not used`);
           continue;
         }
-        result.fetched += 1;
-        runs.push(artifact.workflow_run.id);
+        await seedBundles(into, payload.bundles, base);
         const output = await run(['store', 'merge', '--store', store, '--from', into]);
         const added = /merged (\d+) new proofs/.exec(output);
+        result.fetched += 1;
+        runs.push(artifact.workflow_run.id);
         result.merged += added ? Number(added[1]) : 0;
-        await seedBundles(into, payload.bundles, base);
       } catch (error) {
         console.log(`stoop: relay: proof set from run ${artifact.workflow_run.id} was refused: ${safe(describe(error))}`);
       }
@@ -360,31 +368,74 @@ export async function fetchShared(options) {
 }
 
 /**
- * Moves each bundle of a payload under the seed directory, where the outputs relay looks first.
+ * Stages each missing bundle under a private temporary directory inside `seed` and atomically renames
+ * complete bundles into `<content>`. If any bundle fails, none of the bundles from this call remain
+ * in `seed`.
  * @returns {Promise<number>} number of newly seeded bundles
  */
 export async function seedBundles(root, bundles, base) {
+  if (!Array.isArray(bundles) || bundles.length === 0) return 0;
   const seed = seedDirectory(base);
-  let seeded = 0;
+  const missing = [];
+  const unique = new Set();
   for (const content of bundles) {
+    if (typeof content !== 'string' || !BUNDLE_CONTENT.test(content)) {
+      throw new Error('a bundle is not named by a digest');
+    }
+    if (unique.has(content)) continue;
+    unique.add(content);
     const target = path.join(seed, content);
     try {
-      await lstat(target);
+      const stat = await lstat(target);
+      if (!stat.isDirectory()) throw new Error('seed target is not a directory');
       continue;
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
     }
-    await mkdir(seed, {recursive: true, mode: 0o700});
+    missing.push(content);
+  }
+  if (missing.length === 0) return 0;
+
+  await mkdir(seed, {recursive: true, mode: 0o700});
+  const stage = await mkdtemp(path.join(seed, '.stage-'));
+  const promoted = [];
+  let seeded = 0;
+  try {
+    for (const content of missing) {
+      await cp(path.join(root, 'bundles', content), path.join(stage, content), {
+        recursive: true, dereference: false, errorOnExist: true,
+      });
+    }
     try {
-      await cp(path.join(root, 'bundles', content), target, {recursive: true, dereference: false, errorOnExist: true});
-      seeded += 1;
+      for (const content of missing) {
+        const target = path.join(seed, content);
+        try {
+          const stat = await lstat(target);
+          if (stat.isDirectory()) continue;
+          throw new Error('seed target is not a directory');
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error;
+        }
+        try {
+          await rename(path.join(stage, content), target);
+          promoted.push(target);
+          seeded += 1;
+        } catch (error) {
+          if (error?.code === 'EEXIST' || error?.code === 'ENOTEMPTY' || error?.code === 'EPERM' || error?.code === 'EACCES') {
+            const stat = await lstat(target).catch(() => null);
+            if (stat?.isDirectory()) continue;
+          }
+          throw error;
+        }
+      }
     } catch (error) {
-      if (error?.code === 'EEXIST' || error?.code === 'ERR_FS_CP_EEXIST') {
-        await lstat(target);
-        continue;
+      for (const target of promoted) {
+        await rm(target, {recursive: true, force: true}).catch(() => {});
       }
       throw error;
     }
+  } finally {
+    await rm(stage, {recursive: true, force: true}).catch(() => {});
   }
   return seeded;
 }

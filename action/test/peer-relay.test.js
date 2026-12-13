@@ -70,17 +70,21 @@ function fakeMirror(over = {}) {
     seed(artifact, files) {
       artifacts.push({artifact, files});
     },
-    async list({env, token, name, timeoutMs}) {
-      calls.list.push({name, token, timeoutMs, repo: env.GITHUB_REPOSITORY});
-      if (over.onList) return over.onList({env, token, name, timeoutMs, artifacts});
+    async list({env, token, name, page = 1, nextUrl, timeoutMs, signal}) {
+      calls.list.push({name, token, page, nextUrl, timeoutMs, repo: env.GITHUB_REPOSITORY});
+      if (over.onList) return over.onList({env, token, name, page, nextUrl, timeoutMs, signal, artifacts});
       const matching = artifacts.filter((entry) => entry.artifact.name === name).map((entry) => entry.artifact);
-      return Object.defineProperty(matching, 'rate', {
+      const start = (page - 1) * 100;
+      const slice = matching.slice(start, start + 100);
+      Object.defineProperty(slice, 'rate', {
         value: over.rate ?? {limit: 15000, remaining: 4000, used: 11000, reset: Math.floor(Date.now() / 1000) + 3600},
       });
+      Object.defineProperty(slice, 'totalCount', {value: matching.length});
+      return slice;
     },
-    async download({artifact, into, token}) {
+    async download({artifact, into, token, signal}) {
       calls.download.push({id: artifact.id, token});
-      if (over.onDownload) return over.onDownload({artifact, into, token});
+      if (over.onDownload) return over.onDownload({artifact, into, token, signal});
       const entry = artifacts.find((item) => item.artifact.id === artifact.id);
       if (!entry) {
         const error = new Error('Artifact not found');
@@ -340,7 +344,8 @@ test('uploads from first branch over real socket and finds from different job/br
     try {
       const findRes = await captureLogs(() => exchange(socketB, {op: 'pass-find', key}));
       logs.push(...findRes.lines);
-      assert.deepEqual(findRes.value, {status: 'hit'});
+      assert.deepEqual(findRes.value, {status: 'hit', more: true});
+      assert.equal(mirror.calls.list.filter((c) => c.token === 'gh-secret-b').length, 1, 'wsB listed slot 0 once without slot 1');
       assert.equal(mirror.calls.download.length, 1);
       assert.ok((await readdir(path.join(wsB.store, 'proofs'))).length > 0);
       assert.equal(
@@ -350,6 +355,9 @@ test('uploads from first branch over real socket and finds from different job/br
       const verifyCall = runnerB.invocations.find((c) => c.args[0] === 'store' && c.args[1] === 'verify');
       assert.equal(verifyCall.args[verifyCall.args.indexOf('--scope') + 1], commandScope(key));
       assert.deepEqual(verifyCall.seenSecrets, []);
+      const mergeCall = runnerB.invocations.find((c) => c.args[0] === 'store' && c.args[1] === 'merge');
+      assert.ok(mergeCall);
+      assert.equal(mergeCall.args[mergeCall.args.indexOf('--key') + 1], key);
 
       // Subsequent fetch serves the seeded bundle even when Actions cache has a miss.
       const fetchInto = path.join(wsB.incoming, 'fetch-1-0');
@@ -403,7 +411,7 @@ test('same-run active sibling job finds upload; duplicate proof with newly seede
     tokens: {runtimeToken: 'rt', githubToken: 'gh'},
     run: stubRunner(wsB.env).run,
   });
-  assert.deepEqual(await dispatchB({op: 'pass-find', key}), {status: 'hit'});
+  assert.deepEqual(await dispatchB({op: 'pass-find', key}), {status: 'hit', more: true});
   // Repeating pass-find sees nothing new (neither proof nor bundle) -> miss, 0 extra downloads!
   assert.deepEqual(await dispatchB({op: 'pass-find', key}), {status: 'miss'});
   assert.equal(mirror.calls.download.length, 1);
@@ -468,14 +476,14 @@ test('scans past more than 3 recent nonmatches and supports paging across >3 val
   });
 
   // Skips fork (14), 404 (13), wrong key (15), stray file (12), wrong attestation scope (11) -> merges 10!
-  assert.deepEqual(await dispatch({op: 'pass-find', key}), {status: 'hit'});
+  assert.deepEqual(await dispatch({op: 'pass-find', key}), {status: 'hit', more: true});
   assert.deepEqual(mirror.calls.download.map((d) => d.id), [15, 13, 12, 11, 10]);
 
   // Repeating pass-find does not re-download missing/refused/seen artifacts.
   assert.deepEqual(await dispatch({op: 'pass-find', key}), {status: 'miss'});
   assert.equal(mirror.calls.download.length, 5);
 
-  // Paging across >3 valid candidates sets more:true on first batch, omits on final batch.
+  // One distinct import per call with more:true continuation avoids extra listing until slot 0 is exhausted.
   const pageMirror = fakeMirror();
   for (let i = 1; i <= 5; i += 1) {
     pageMirror.seed(mkArtifact(20 + i, `2026-12-12T11:0${i}:00Z`), {
@@ -492,9 +500,14 @@ test('scans past more than 3 recent nonmatches and supports paging across >3 val
     run: stubRunner(pageWs.env).run,
   });
   assert.deepEqual(await pageDispatch({op: 'pass-find', key}), {status: 'hit', more: true});
-  assert.deepEqual(pageMirror.calls.download.map((d) => d.id), [25, 24, 23]);
-  assert.deepEqual(await pageDispatch({op: 'pass-find', key}), {status: 'hit'});
-  assert.deepEqual(pageMirror.calls.download.map((d) => d.id), [25, 24, 23, 22, 21]);
+  assert.deepEqual(pageMirror.calls.download.map((d) => d.id), [25]);
+  for (const expectedId of [24, 23, 22, 21]) {
+    assert.deepEqual(await pageDispatch({op: 'pass-find', key, more: true}), {status: 'hit', more: true});
+    assert.equal(pageMirror.calls.download.at(-1).id, expectedId);
+    assert.equal(pageMirror.calls.list.length, 1, 'continuation uses cached slot 0 listing without re-listing');
+  }
+  assert.deepEqual(await pageDispatch({op: 'pass-find', key, more: true}), {status: 'miss'});
+  assert.equal(pageMirror.calls.list.length, 2, 'only lists slot 1 once slot 0 is exhausted');
 });
 
 test('enforces secret guards, completeness, size limits, read-only, rate reserve, duplicate, bad request, and mirror errors', async () => {
@@ -544,6 +557,8 @@ test('enforces secret guards, completeness, size limits, read-only, rate reserve
     {op: 'pass-other', key},
     {op: 'pass-find', key: ''},
     {op: 'pass-find', key: 'bad\nkey'},
+    {op: 'pass-find', key, more: 'yes'},
+    {op: 'pass-find', key, more: 1},
     {op: 'pass-find', key, store: '/tmp/evil'},
     {op: 'pass-publish', key, proof: 'a'.repeat(64)},
     {op: 'pass-publish', key, proof: `p-${'A'.repeat(32)}`},
@@ -560,7 +575,7 @@ test('enforces secret guards, completeness, size limits, read-only, rate reserve
   assert.equal((await roDispatch({op: 'pass-publish', key, proof: DIGEST_A})).kind, 'forbidden');
   assert.equal(roMirror.calls.upload.length, 0);
 
-  // Duplicate publish in same relay AND cross-job conflict both return miss.
+  // Duplicate publish in same relay returns miss; sibling 409 on slot 0 advances to slot 1.
   const dupMirror = fakeMirror({runId: 500});
   const {dispatch: dup1} = await mkDispatch(dupMirror);
   assert.deepEqual(await dup1({op: 'pass-publish', key, proof: DIGEST_A}), {status: 'hit'});
@@ -568,7 +583,8 @@ test('enforces secret guards, completeness, size limits, read-only, rate reserve
   assert.equal(dupMirror.calls.upload.length, 1);
 
   const {dispatch: dup2} = await mkDispatch(dupMirror);
-  assert.deepEqual(await dup2({op: 'pass-publish', key, proof: DIGEST_A}), {status: 'miss'});
+  assert.deepEqual(await dup2({op: 'pass-publish', key, proof: DIGEST_A}), {status: 'hit'});
+  assert.equal(dupMirror.calls.upload.at(-1).name, passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 1));
 
   // Rate reserve stops downloads before touching artifacts.
   const lowRateMirror = fakeMirror({
@@ -830,4 +846,572 @@ test('detached relay process gets credentials by stdin only and keeps github/OID
     await new Promise((resolve) => apiServer.close(resolve));
     await rm(dir, {recursive: true, force: true});
   }
+});
+
+test('initial empty miss costs 1 list call; distinct digests use slots 0 and 1 and dedup; sibling 409 never suppresses sibling find', async () => {
+  const key = 'cargo test --lib';
+  const name0 = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 0);
+  const name1 = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 1);
+  const safeName = key.replace(/[^A-Za-z0-9._-]/g, '_');
+
+  // Ordinary empty miss: 1 list call, miss.
+  const emptyMirror = fakeMirror();
+  const emptyWs = await makeWorkspace('empty-miss');
+  const emptyDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: emptyMirror, env: emptyWs.env, base: emptyWs.base, work: emptyWs.work,
+    incoming: emptyWs.incoming, workspace: emptyWs.workspace, seed: seedDirectory(emptyWs.base),
+    peer: {enabled: true, bin: launcher, store: emptyWs.store, outputsStore: emptyWs.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(emptyWs.env).run,
+  });
+  assert.deepEqual(await emptyDispatch({op: 'pass-find', key}), {status: 'miss'});
+  assert.equal(emptyMirror.calls.list.length, 1);
+  assert.equal(emptyMirror.calls.list[0].name, name0);
+
+  // Two distinct proof digests in one job go to slots 0 and 1; same digest twice uploads once.
+  const mirror = fakeMirror({runId: 500});
+  const wsA = await makeWorkspace('multi-digest', {ACTIONS_RUNTIME_TOKEN: 'rt'});
+  const dispatchA = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: mirror, env: wsA.env, base: wsA.base, work: wsA.work,
+    incoming: wsA.incoming, workspace: wsA.workspace, seed: seedDirectory(wsA.base),
+    peer: {enabled: true, bin: launcher, store: wsA.store, outputsStore: wsA.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
+    tokens: {runtimeToken: 'rt', githubToken: 'gh'},
+    run: stubRunner(wsA.env).run,
+  });
+  assert.deepEqual(await dispatchA({op: 'pass-publish', key, proof: DIGEST_A}), {status: 'hit'});
+  assert.deepEqual(await dispatchA({op: 'pass-publish', key, proof: DIGEST_A}), {status: 'miss'});
+  assert.deepEqual(await dispatchA({op: 'pass-publish', key, proof: DIGEST_B}), {status: 'hit'});
+  assert.deepEqual(mirror.calls.upload.map((u) => u.name), [name0, name1]);
+
+  // The collision budget does not cap the number of distinct passes.
+  for (let slot = 2; slot <= 8; slot++) {
+    const proof = `p-${slot.toString().padStart(32, '0')}`;
+    assert.deepEqual(await dispatchA({op: 'pass-publish', key, proof}), {status: 'hit'});
+  }
+  assert.equal(mirror.calls.upload.at(-1).name, `${name0}-8`);
+
+  // A sibling already using slot 0 can still supply a pass to this job.
+  const wrappedMirror = fakeMirror({
+    runId: 500,
+    onUpload({name, captured}) {
+      if (name === name0) {
+        throw new Error('Failed to CreateArtifact: Received non-retryable error: Failed request: (409) Conflict');
+      }
+      const id = 900 + wrappedMirror.artifacts.length;
+      const bytes = Object.values(captured).reduce((sum, b) => sum + b.length, 0);
+      const art = {
+        id,
+        name,
+        size_in_bytes: Math.max(1, bytes),
+        expired: false,
+        created_at: new Date(1797100000000 + id * 1000).toISOString(),
+        expires_at: '2999-01-01T00:00:00Z',
+        workflow_run: {id: 500, repository_id: 42, head_repository_id: 42},
+      };
+      wrappedMirror.seed(art, captured);
+      return {id, size: bytes};
+    },
+  });
+  wrappedMirror.seed({
+    id: 801,
+    name: name0,
+    size_in_bytes: 500,
+    expired: false,
+    created_at: '2026-12-12T10:00:00Z',
+    expires_at: '2999-01-01T00:00:00Z',
+    workflow_run: {id: 500, repository_id: 42, head_repository_id: 42},
+  }, {[`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_A}]})});
+
+  const wsB = await makeWorkspace('sibling-409', {ACTIONS_RUNTIME_TOKEN: 'rt', STUB_MERGE_FROM_PAYLOAD: '1'});
+  const dispatchB = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: wrappedMirror, env: wsB.env, base: wsB.base, work: wsB.work,
+    incoming: wsB.incoming, workspace: wsB.workspace, seed: seedDirectory(wsB.base),
+    peer: {enabled: true, bin: launcher, store: wsB.store, outputsStore: wsB.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
+    tokens: {runtimeToken: 'rt', githubToken: 'gh'},
+    run: stubRunner(wsB.env).run,
+  });
+  assert.deepEqual(await dispatchB({op: 'pass-publish', key, proof: DIGEST_B}), {status: 'hit'});
+  assert.deepEqual(wrappedMirror.calls.upload.map((u) => u.name), [name0, name1]);
+  assert.deepEqual(await dispatchB({op: 'pass-find', key}), {status: 'hit', more: true});
+  assert.deepEqual(wrappedMirror.calls.download.map((d) => d.id), [801]);
+
+  // All slots returning (409) gives error unavailable 'no free pass slot'.
+  const fullMirror = fakeMirror({
+    onUpload() {
+      throw new Error('Failed to CreateArtifact: Received non-retryable error: Failed request: (409) Conflict');
+    },
+  });
+  const wsFull = await makeWorkspace('all-409', {ACTIONS_RUNTIME_TOKEN: 'rt'});
+  const fullDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: fullMirror, env: wsFull.env, base: wsFull.base, work: wsFull.work,
+    incoming: wsFull.incoming, workspace: wsFull.workspace, seed: seedDirectory(wsFull.base),
+    peer: {enabled: true, bin: launcher, store: wsFull.store, outputsStore: wsFull.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
+    tokens: {runtimeToken: 'rt', githubToken: 'gh'},
+    run: stubRunner(wsFull.env).run,
+  });
+  const fullRes = await fullDispatch({op: 'pass-publish', key, proof: DIGEST_A});
+  assert.equal(fullRes.status, 'error');
+  assert.equal(fullRes.kind, 'unavailable');
+  assert.match(fullRes.message, /no free pass slot/);
+  assert.equal(fullMirror.calls.upload.length, 8);
+});
+
+test('fresh scan reaches slot 1 when slot 0 has only seen artifacts; stops at slot 1 hit; supports page 2 and continuation past 16 invalid/duplicate', async () => {
+  const key = 'pkg/slot-and-page';
+  const name0 = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 0);
+  const name1 = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 1);
+  const name2 = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 2);
+  const safeName = key.replace(/[^A-Za-z0-9._-]/g, '_');
+
+  const mkArt = (id, name, digest = DIGEST_A, extra = {}) => ({
+    id,
+    name,
+    size_in_bytes: 500,
+    expired: false,
+    created_at: new Date(1797100000000 + id * 1000).toISOString(),
+    expires_at: '2999-01-01T00:00:00Z',
+    workflow_run: {id: 400 + id, repository_id: 42, head_repository_id: 42},
+    ...extra,
+  });
+
+  // Slot 0 has only seen artifact (or duplicate proof on slot 0), slot 1 has a fresh artifact; slot 2 is never listed on slot 1 hit.
+  const slotMirror = fakeMirror();
+  slotMirror.seed(mkArt(10, name0), {[`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_A}]})});
+  slotMirror.seed(mkArt(11, name1), {[`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_B}]})});
+  slotMirror.seed(mkArt(12, name2), {[`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest: `p-${'c'.repeat(32)}`}]})});
+
+  const wsSlot = await makeWorkspace('slot-scan', {STUB_MERGE_FROM_PAYLOAD: '1'});
+  const slotDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: slotMirror, env: wsSlot.env, base: wsSlot.base, work: wsSlot.work,
+    incoming: wsSlot.incoming, workspace: wsSlot.workspace, seed: seedDirectory(wsSlot.base),
+    peer: {enabled: true, bin: launcher, store: wsSlot.store, outputsStore: wsSlot.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(wsSlot.env).run,
+  });
+  // First call hits slot 0 (replies hit{more:true}, slot 1 NOT listed yet).
+  assert.deepEqual(await slotDispatch({op: 'pass-find', key}), {status: 'hit', more: true});
+  assert.deepEqual(slotMirror.calls.list.map((c) => c.name), [name0]);
+
+  // Fresh scan now sees slot 0 artifact 10 is already seen -> advances to slot 1 -> hits 11 -> stops before slot 2!
+  assert.deepEqual(await slotDispatch({op: 'pass-find', key}), {status: 'hit', more: true});
+  assert.deepEqual(slotMirror.calls.list.map((c) => c.name), [name0, name0, name1]);
+  assert.deepEqual(slotMirror.calls.download.map((d) => d.id), [10, 11]);
+  assert.equal(slotMirror.calls.list.some((c) => c.name === name2), false);
+
+  // total_count: 150 leads to page 2 when page 1 yields no hit.
+  const p2Mirror = fakeMirror();
+  for (let i = 1; i <= 150; i += 1) {
+    // First 100 entries (page 1) are expired; entry 150 on page 2 is valid!
+    const isPage1 = i <= 100;
+    p2Mirror.seed(
+      mkArt(i, name0, DIGEST_A, isPage1 ? {expired: true} : {}),
+      {[`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_A}]})},
+    );
+  }
+  const wsP2 = await makeWorkspace('page-2', {STUB_MERGE_FROM_PAYLOAD: '1'});
+  const p2Dispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: p2Mirror, env: wsP2.env, base: wsP2.base, work: wsP2.work,
+    incoming: wsP2.incoming, workspace: wsP2.workspace, seed: seedDirectory(wsP2.base),
+    peer: {enabled: true, bin: launcher, store: wsP2.store, outputsStore: wsP2.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(wsP2.env).run,
+  });
+  assert.deepEqual(await p2Dispatch({op: 'pass-find', key}), {status: 'hit', more: true});
+  assert.deepEqual(p2Mirror.calls.list.map((c) => c.page), [1, 2]);
+  assert.deepEqual(p2Mirror.calls.download.map((d) => d.id), [150]);
+
+  // 16 invalid/duplicate downloads reply miss{more:true}; next more:true call does NOT re-list and tries candidate 17.
+  const contMirror = fakeMirror();
+  for (let i = 1; i <= 18; i += 1) {
+    if (i <= 2) {
+      contMirror.seed(mkArt(i, name0), {[`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_B}]})});
+    } else {
+      // 16 newest (ids 18..3) have corrupt payload (stray file) -> rejected without hitting.
+      contMirror.seed(mkArt(i, name0), {[`proofs/${safeName}.json`]: '{}', 'bad.sh': 'x'});
+    }
+  }
+  const wsCont = await makeWorkspace('cont-16', {STUB_MERGE_FROM_PAYLOAD: '1'});
+  const contDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: contMirror, env: wsCont.env, base: wsCont.base, work: wsCont.work,
+    incoming: wsCont.incoming, workspace: wsCont.workspace, seed: seedDirectory(wsCont.base),
+    peer: {enabled: true, bin: launcher, store: wsCont.store, outputsStore: wsCont.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(wsCont.env).run,
+  });
+  assert.deepEqual(await contDispatch({op: 'pass-find', key}), {status: 'miss', more: true});
+  assert.equal(contMirror.calls.list.length, 1);
+  assert.equal(contMirror.calls.download.length, 16);
+  assert.deepEqual(await contDispatch({op: 'pass-find', key, more: true}), {status: 'hit', more: true});
+  assert.equal(contMirror.calls.list.length, 1, 'continuation does not re-list page 1');
+  assert.equal(contMirror.calls.download.at(-1).id, 2, '17th candidate tried immediately');
+
+  // Zero-hit pages exceeding maxListCalls return miss{more:true} with progress and terminate without loops.
+  const zeroMirror = fakeMirror({
+    onList({name, page}) {
+      const items = [mkArt(1, name, DIGEST_A, {expired: true})];
+      Object.defineProperty(items, 'totalCount', {value: 200});
+      return items;
+    },
+  });
+  const wsZero = await makeWorkspace('zero-progress');
+  const zeroDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: zeroMirror, env: wsZero.env, base: wsZero.base, work: wsZero.work,
+    incoming: wsZero.incoming, workspace: wsZero.workspace, seed: seedDirectory(wsZero.base),
+    peer: {enabled: true, bin: launcher, store: wsZero.store, outputsStore: wsZero.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(wsZero.env).run,
+    limits: {maxSlots: 2, maxPages: 2, maxListCalls: 3},
+  });
+  assert.deepEqual(await zeroDispatch({op: 'pass-find', key}), {status: 'miss', more: true});
+  assert.deepEqual(zeroMirror.calls.list.map((c) => [c.name === name0 ? 0 : 1, c.page]), [[0, 1], [0, 2], [1, 1]]);
+  assert.deepEqual(await zeroDispatch({op: 'pass-find', key, more: true}), {status: 'miss'});
+  assert.deepEqual(zeroMirror.calls.list.map((c) => [c.name === name0 ? 0 : 1, c.page]), [[0, 1], [0, 2], [1, 1], [1, 2]]);
+
+  // Rate limit reserve enforced on page 2 / slot 1 list calls too.
+  let rateCall = 0;
+  const rateLaterMirror = fakeMirror({
+    onList({name}) {
+      rateCall += 1;
+      const items = rateCall === 1 ? [mkArt(1, name, DIGEST_A, {expired: true})] : [mkArt(2, name)];
+      Object.defineProperty(items, 'rate', {value: {limit: 1000, remaining: rateCall === 1 ? 400 : 100, reset: Math.floor(Date.now() / 1000) + 60}});
+      return items;
+    },
+  });
+  const wsRate = await makeWorkspace('rate-later');
+  const rateLaterDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: rateLaterMirror, env: wsRate.env, base: wsRate.base, work: wsRate.work,
+    incoming: wsRate.incoming, workspace: wsRate.workspace, seed: seedDirectory(wsRate.base),
+    peer: {enabled: true, bin: launcher, store: wsRate.store, outputsStore: wsRate.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(wsRate.env).run,
+  });
+  const rateLaterRes = await rateLaterDispatch({op: 'pass-find', key});
+  assert.equal(rateLaterRes.status, 'error');
+  assert.equal(rateLaterRes.kind, 'unavailable');
+  assert.equal(rateLaterMirror.calls.download.length, 0);
+});
+
+test('failed second bundle leaves no merged proof and no partial seed, and fetch never sees a partial bundle', async () => {
+  const key = 'pkg/failed-seed';
+  const name0 = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 0);
+  const safeName = key.replace(/[^A-Za-z0-9._-]/g, '_');
+  const bundle1 = '1'.repeat(64);
+  const bundle2 = '2'.repeat(64);
+
+  // Create a payload where bundles/bundle1 is a regular dir and bundles/bundle2 is a symlink/unreadable dir
+  // Wait: checkPayload checks bundles before seedBundles, so simulate bundle2 failing during seedBundles by
+  // making seed/<bundle2> a pre-existing regular FILE (non-directory) which triggers seed target refusal after bundle1 stages!
+  const mirror = fakeMirror();
+  mirror.seed({
+    id: 91,
+    name: name0,
+    size_in_bytes: 500,
+    expired: false,
+    created_at: '2026-12-12T10:00:00Z',
+    expires_at: '2999-01-01T00:00:00Z',
+    workflow_run: {id: 491, repository_id: 42, head_repository_id: 42},
+  }, {
+    [`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_A}]}),
+    [`bundles/${bundle1}/objects/m`]: 'one',
+    [`bundles/${bundle2}/objects/m`]: 'two',
+  });
+
+  const ws = await makeWorkspace('failed-seed', {STUB_MERGE_FROM_PAYLOAD: '1'});
+  const seedDir = seedDirectory(ws.base);
+  await mkdir(seedDir, {recursive: true});
+  await writeFile(path.join(seedDir, bundle2), 'not-a-directory');
+
+  const runner = stubRunner(ws.env);
+  const dispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: mirror, env: ws.env, base: ws.base, work: ws.work,
+    incoming: ws.incoming, workspace: ws.workspace, seed: seedDir,
+    peer: {enabled: true, bin: launcher, store: ws.store, outputsStore: ws.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: runner.run,
+  });
+
+  assert.deepEqual(await dispatch({op: 'pass-find', key}), {status: 'miss'});
+  assert.equal(runner.invocations.some((c) => c.args[0] === 'store' && c.args[1] === 'merge'), false, 'merge does not run if seeding fails');
+  assert.deepEqual(await readdir(path.join(ws.store, 'proofs')).catch(() => []), []);
+  await assert.rejects(access(path.join(seedDir, bundle1)));
+  assert.deepEqual(await dispatch({op: 'fetch', content: bundle1, into: path.join(ws.incoming, 'fetch-1-0')}), {status: 'miss'});
+});
+
+test('delayed downloads hold slot and staging until settled across 3 concurrent requests; delayed uploads hold staging and serialize duplicates', async () => {
+  const key = 'pkg/delayed';
+  const name0 = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 0);
+  const safeName = key.replace(/[^A-Za-z0-9._-]/g, '_');
+
+  let inFlightDownloads = 0;
+  let peakDownloads = 0;
+  const releaseDownloads = [];
+  const downloadPaths = [];
+  const dlMirror = fakeMirror({
+    onDownload({into}) {
+      inFlightDownloads += 1;
+      peakDownloads = Math.max(peakDownloads, inFlightDownloads);
+      downloadPaths.push(into);
+      return new Promise((resolve) => {
+        releaseDownloads.push(() => {
+          inFlightDownloads -= 1;
+          resolve();
+        });
+      });
+    },
+  });
+  dlMirror.seed({
+    id: 301,
+    name: name0,
+    size_in_bytes: 500,
+    expired: false,
+    created_at: '2026-12-12T10:00:00Z',
+    expires_at: '2999-01-01T00:00:00Z',
+    workflow_run: {id: 401, repository_id: 42, head_repository_id: 42},
+  }, {[`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_A}]})});
+
+  const wsDl = await makeWorkspace('delayed-dl');
+  const dlDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: dlMirror, env: wsDl.env, base: wsDl.base, work: wsDl.work,
+    incoming: wsDl.incoming, workspace: wsDl.workspace, seed: seedDirectory(wsDl.base),
+    peer: {enabled: true, bin: launcher, store: wsDl.store, outputsStore: wsDl.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(wsDl.env).run,
+    limits: {lookupMs: 25},
+  });
+  const dlSocket = path.join(wsDl.relayDir, 'dl.sock');
+  const dlServer = await serveRelay({socket: dlSocket, handle: dlDispatch});
+  try {
+    const req1 = exchange(dlSocket, {op: 'pass-find', key});
+    const req2 = exchange(dlSocket, {op: 'pass-find', key});
+    const req3 = exchange(dlSocket, {op: 'pass-find', key});
+
+    for (let i = 0; i < 100 && releaseDownloads.length < 2; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(releaseDownloads.length, 2);
+    const [res1, res2] = await Promise.all([req1, req2]);
+    assert.equal(res1.kind, 'timeout');
+    assert.equal(res2.kind, 'timeout');
+
+    // Even after timeout replies, slots stay held (req3 has NOT started download #3) and staging dirs still exist!
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(inFlightDownloads, 2);
+    assert.equal(peakDownloads, 2);
+    assert.equal(releaseDownloads.length, 2, '3rd request waits until one delayed download settles');
+    await access(downloadPaths[0]);
+    await access(downloadPaths[1]);
+
+    // Settle the two delayed downloads -> staging cleaned up, 3rd request now runs and also gets timeout at 25ms.
+    releaseDownloads.shift()();
+    releaseDownloads.shift()();
+    for (let i = 0; i < 100 && releaseDownloads.length < 1; i += 1) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(releaseDownloads.length, 1);
+    assert.equal(peakDownloads, 2);
+    await assert.rejects(access(downloadPaths[0]));
+    await assert.rejects(access(downloadPaths[1]));
+    const res3 = await req3;
+    assert.equal(res3.kind, 'timeout');
+    releaseDownloads.shift()();
+    await new Promise((r) => setTimeout(r, 30));
+    await assert.rejects(access(downloadPaths[2]));
+  } finally {
+    dlServer.close();
+    dlServer.closeAllConnections?.();
+  }
+
+  // Delayed upload: keeps staging until upload settles, and a duplicate publish waits for it without re-uploading.
+  let uploadCount = 0;
+  let uploadRoot;
+  let releaseUpload;
+  const ulMirror = fakeMirror({
+    onUpload({root: r}) {
+      uploadCount += 1;
+      uploadRoot = r;
+      return new Promise((resolve) => {
+        releaseUpload = () => resolve({id: 555, size: 100});
+      });
+    },
+  });
+  const wsUl = await makeWorkspace('delayed-ul', {ACTIONS_RUNTIME_TOKEN: 'rt'});
+  const ulDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: ulMirror, env: wsUl.env, base: wsUl.base, work: wsUl.work,
+    incoming: wsUl.incoming, workspace: wsUl.workspace, seed: seedDirectory(wsUl.base),
+    peer: {enabled: true, bin: launcher, store: wsUl.store, outputsStore: wsUl.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
+    tokens: {runtimeToken: 'rt', githubToken: 'gh'},
+    run: stubRunner(wsUl.env).run,
+    limits: {publishMs: 120},
+  });
+
+  const controller = new AbortController();
+  const ulPromise1 = ulDispatch({op: 'pass-publish', key, proof: DIGEST_A}, controller.signal);
+  for (let i = 0; i < 100 && !releaseUpload; i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(releaseUpload);
+  controller.abort();
+  const ulRes1 = await ulPromise1;
+  assert.equal(ulRes1.kind, 'timeout');
+  await access(uploadRoot);
+
+  // Duplicate publish arrives while delayed upload is still unsettled -> waits for it, then gets miss with 0 extra uploads!
+  const ulPromise2 = ulDispatch({op: 'pass-publish', key, proof: DIGEST_A});
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(uploadCount, 1);
+  releaseUpload();
+  assert.deepEqual(await ulPromise2, {status: 'miss'});
+  assert.equal(uploadCount, 1);
+  await assert.rejects(access(uploadRoot));
+
+  // Concurrent distinct digests for the same key serialize per key and take slots 0 and 1 without colliding.
+  const uploadEvents = [];
+  let releaseFirst;
+  const serialMirror = fakeMirror({
+    onUpload({name}) {
+      uploadEvents.push(`start:${name}`);
+      if (uploadEvents.length === 1) {
+        return new Promise((resolve) => {
+          releaseFirst = () => {
+            uploadEvents.push(`end:${name}`);
+            resolve({id: 701, size: 10});
+          };
+        });
+      }
+      uploadEvents.push(`end:${name}`);
+      return {id: 702, size: 10};
+    },
+  });
+  const wsSer = await makeWorkspace('serial-key', {ACTIONS_RUNTIME_TOKEN: 'rt'});
+  const serDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: serialMirror, env: wsSer.env, base: wsSer.base, work: wsSer.work,
+    incoming: wsSer.incoming, workspace: wsSer.workspace, seed: seedDirectory(wsSer.base),
+    peer: {enabled: true, bin: launcher, store: wsSer.store, outputsStore: wsSer.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
+    tokens: {runtimeToken: 'rt', githubToken: 'gh'},
+    run: stubRunner(wsSer.env).run,
+  });
+  const pA = serDispatch({op: 'pass-publish', key, proof: DIGEST_A});
+  const pB = serDispatch({op: 'pass-publish', key, proof: DIGEST_B});
+  for (let i = 0; i < 100 && !releaseFirst; i += 1) await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(uploadEvents, [`start:${name0}`], 'second distinct publish waits for first on same key');
+  releaseFirst();
+  assert.deepEqual(await Promise.all([pA, pB]), [{status: 'hit'}, {status: 'hit'}]);
+  assert.deepEqual(uploadEvents, [
+    `start:${name0}`,
+    `end:${name0}`,
+    `start:${passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 1)}`,
+    `end:${passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 1)}`,
+  ]);
+});
+
+test('continuation after 16 duplicates, cursor TTL expiry, safe nextUrl handling, and child close staging retention', async () => {
+  const key = 'pkg/dup16';
+  const name0 = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key, 0);
+  const safeName = key.replace(/[^A-Za-z0-9._-]/g, '_');
+
+  // 16 distinct-id artifacts that all hold an already-merged proof (added=0, seeded=0) -> miss{more:true};
+  // next more:true call tries candidate 17 without re-listing and imports DIGEST_B!
+  const dupMirror = fakeMirror();
+  const existingProof = JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_A}]});
+  const newProof = JSON.stringify({v: 1, key, proofs: [{digest: DIGEST_B}]});
+  const mkArt = (id) => ({
+    id,
+    name: name0,
+    size_in_bytes: 500,
+    expired: false,
+    created_at: new Date(1797100000000 + id * 1000).toISOString(),
+    expires_at: '2999-01-01T00:00:00Z',
+    workflow_run: {id: 400 + id, repository_id: 42, head_repository_id: 42},
+  });
+  dupMirror.seed(mkArt(1), {[`proofs/${safeName}.json`]: newProof});
+  for (let i = 2; i <= 17; i += 1) {
+    dupMirror.seed(mkArt(i), {[`proofs/${safeName}.json`]: existingProof});
+  }
+
+  const wsDup = await makeWorkspace('dup-16', {STUB_MERGE_FROM_PAYLOAD: '1'});
+  await mkdir(path.join(wsDup.store, 'proofs'), {recursive: true});
+  await writeFile(path.join(wsDup.store, 'proofs', `${safeName}.json`), existingProof);
+
+  let clock = 1000;
+  const dupDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: dupMirror, env: wsDup.env, base: wsDup.base, work: wsDup.work,
+    incoming: wsDup.incoming, workspace: wsDup.workspace, seed: seedDirectory(wsDup.base),
+    peer: {enabled: true, bin: launcher, store: wsDup.store, outputsStore: wsDup.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(wsDup.env).run,
+    now: () => clock,
+    limits: {lookupMs: 5000},
+  });
+  assert.deepEqual(await dupDispatch({op: 'pass-find', key}), {status: 'miss', more: true});
+  assert.equal(dupMirror.calls.list.length, 1);
+  assert.equal(dupMirror.calls.download.length, 16);
+  assert.deepEqual(await dupDispatch({op: 'pass-find', key, more: true}), {status: 'hit', more: true});
+  assert.equal(dupMirror.calls.list.length, 1);
+  assert.equal(dupMirror.calls.download.at(-1).id, 1);
+
+  // Cursor older than lookupMs resets and re-lists from slot 0 page 1 even with more:true.
+  clock += 10000;
+  assert.deepEqual(await dupDispatch({op: 'pass-find', key, more: true}), {status: 'miss'});
+  assert.equal(dupMirror.calls.list.length, 3, 'expired cursor re-listed slot 0 and empty slot 1');
+
+  // Validates nextUrl from backend and ignores unsafe nextUrl; uses safe nextUrl for page 2.
+  const linkMirror = fakeMirror({
+    onList({page, nextUrl}) {
+      if (page === 1) {
+        const items = [mkArt(101)];
+        Object.defineProperty(items, 'nextUrl', {
+          value: `https://api.github.com/repos/o/r/actions/artifacts?name=${encodeURIComponent(name0)}&per_page=100&page=2`,
+        });
+        return items;
+      }
+      assert.equal(nextUrl, `https://api.github.com/repos/o/r/actions/artifacts?name=${encodeURIComponent(name0)}&per_page=100&page=2`);
+      const items = [mkArt(102)];
+      Object.defineProperty(items, 'nextUrl', {
+        value: 'https://evil.example/repos/o/r/actions/artifacts?name=x&page=3',
+      });
+      return items;
+    },
+  });
+  linkMirror.artifacts.length = 0;
+  linkMirror.seed(mkArt(101), {[`proofs/${safeName}.json`]: existingProof});
+  linkMirror.seed(mkArt(102), {[`proofs/${safeName}.json`]: newProof});
+  const wsLink = await makeWorkspace('next-link', {STUB_MERGE_FROM_PAYLOAD: '1'});
+  await mkdir(path.join(wsLink.store, 'proofs'), {recursive: true});
+  await writeFile(path.join(wsLink.store, 'proofs', `${safeName}.json`), existingProof);
+  const linkDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: linkMirror, env: wsLink.env, base: wsLink.base, work: wsLink.work,
+    incoming: wsLink.incoming, workspace: wsLink.workspace, seed: seedDirectory(wsLink.base),
+    peer: {enabled: true, bin: launcher, store: wsLink.store, outputsStore: wsLink.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'},
+    run: stubRunner(wsLink.env).run,
+    limits: {maxSlots: 1},
+  });
+  assert.deepEqual(await linkDispatch({op: 'pass-find', key}), {status: 'hit'});
+  assert.equal(linkMirror.calls.list.length, 2);
+  assert.equal(linkMirror.calls.list[1].nextUrl?.startsWith('https://api.github.com/repos/o/r/'), true);
+
+  // Real child process close wait: aborted runCli holds publish staging until child actually closes.
+  const slowBin = path.join(root, 'slow-child-close');
+  await writeFile(
+    slowBin,
+    `#!/bin/sh\n'${process.execPath}' -e 'process.on("SIGTERM", () => setTimeout(() => process.exit(0), 90)); setInterval(() => {}, 1000);'\n`,
+  );
+  await chmod(slowBin, 0o755);
+  const wsChild = await makeWorkspace('child-close', {ACTIONS_RUNTIME_TOKEN: 'rt'});
+  const retained = [];
+  const childDispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: fakeMirror(), env: wsChild.env, base: wsChild.base, work: wsChild.work,
+    incoming: wsChild.incoming, workspace: wsChild.workspace, seed: seedDirectory(wsChild.base),
+    peer: {enabled: true, bin: slowBin, store: wsChild.store, outputsStore: wsChild.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
+    tokens: {runtimeToken: 'rt', githubToken: 'gh'},
+    limits: {publishMs: 30},
+  });
+  const childRes = await childDispatch({op: 'pass-publish', key, proof: DIGEST_A}, undefined, (p) => retained.push(p));
+  assert.equal(childRes.kind, 'timeout');
+  assert.equal(retained.length, 1);
+  // Staging directory still exists immediately after timeout return until child closes!
+  assert.equal((await readdir(wsChild.work)).length, 1);
+  await Promise.all(retained);
+  assert.equal((await readdir(wsChild.work)).length, 0);
 });
