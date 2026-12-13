@@ -51,12 +51,19 @@ after(async () => {
   await chrome?.close();
 });
 
+// The collector the built home page reads its totals from, if any. Its requests are refused
+// inside the browser, so no test reaches it; test/live.browser.test.mjs covers what the page
+// shows then.
+const collector = () => /\sdata-collector="(https:\/\/[^"]+)"/.exec(readFileSync(join(SITE_DIR, "index.html"), "utf8"))?.[1];
+
 // Opens a new isolated target, installs the stub, loads the path, and returns the client.
 async function openPage(path, stub = DOCUMENT_STUB) {
   const cdp = await newTarget(chrome);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
   const problems = cdp.trackProblems();
+  const origin = collector();
+  if (origin) await cdp.intercept(`${origin}/*`, () => null);
   if (stub) await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: stub });
   const loaded = cdp.nextEvent("Page.loadEventFired");
   await cdp.send("Page.navigate", { url: `${site.origin}/${path}` });

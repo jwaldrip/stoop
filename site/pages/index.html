@@ -181,26 +181,26 @@ proof 1 (0s ago):
   <div class="sky"><img src="images/07-dusk.webp" srcset="images/07-dusk-800.webp 800w, images/07-dusk.webp 1536w" sizes="100vw" width="1536" height="1024" loading="lazy" alt="A lone peregrine high over a limestone escarpment at dusk."></div>
   <div class="inner">
     <div class="head">
-      <h2>From the jobs that report.</h2>
+      <h2>CI totals</h2>
       <div>
-        <p>Totals from the GitHub Actions jobs that turn reporting on, as stoop's collector counts them. Reporting is optional, and every report is printed in the job's log.</p>
-        <p class="self">Authentication shows which repository and job sent a report. It does not check the numbers in it, which the job counts itself and could exaggerate.</p>
+        <p>Each time you load this page, stoop reads the latest totals from participating GitHub Actions workflows. A job counts if its repository also reported on one of the previous 29 UTC days. That leaves out each repository's first day.</p>
+        <p class="self">Jobs report their own counts and timings for wrapped commands. Runner setup and checkout are excluded. GitHub verifies the sender, not the measurements.</p>
       </div>
     </div>
     <div class="board" data-live="totals"{{collector}}><noscript><p>These totals are read with JavaScript.</p></noscript></div>
 
     <div class="facts">
       <h3>How a number gets here.</h3>
-      <div class="fact"><h4>Off unless a job opts in</h4><p>stoop sends usage counters and a project identifier only when reporting is enabled and the job opts in, and prints the report body in the job log.</p></div>
-      <div class="fact"><h4>Signed by GitHub</h4><p>stoop 0.5.1 sends a GitHub Actions OIDC token with each report; reports without one are refused. The token identifies the job, not the truth of its counts.</p></div>
-      <div class="fact"><h4>No raw token kept</h4><p>The collector derives pseudonymous project and job identifiers, keeps records under expiry policies, and adds them into the totals.</p></div>
-      <div class="fact"><h4>Switched on in steps</h4><p>Reporting, totals and badges start switched off. Each needs its own change before it is used. <a href="docs/privacy.html">Metrics privacy</a></p></div>
+      <div class="fact"><h4>Sent only where CI sets it</h4><p>stoop sends nothing unless a job sets <code>STOOP_REPORT</code>, and never from a developer machine. CI in the admitted repositories is set up to report. <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on a job, or on a step that runs stoop, stops stoop sending that job's report.</p></div>
+      <div class="fact"><h4>Signed by GitHub</h4><p>The collector takes a report only with a GitHub Actions OIDC token from a repository it admits; stoop has sent one since 0.5.1. The token identifies the job, not the truth of its counts. Each job's own GitHub log and summary still show those counts.</p></div>
+      <div class="fact"><h4>No raw token kept</h4><p>The collector keeps hashed repository and job identifiers under expiry policies, never the token or its claims. A report one workflow sends for another job names that job's check-run ID, hashed the same way.</p></div>
+      <div class="fact"><h4>What is on</h4><p>Reports and badge claims from admitted repositories are on, and so are these totals and badge reads. Developer reports, deletion and reports from anyone else are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
     </div>
 
     <div class="badges">
       <div>
-        <h3>A badge for your README.</h3>
-        <p>The collector can draw a badge with a project's net time saved over the last 30 days. Badge routes are switched off, so there is no badge to embed yet.</p>
+        <h3>A badge for a README.</h3>
+        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. Only an admitted repository's CI can claim the unlisted address. Anyone with the address can also read that repository's 30 days of counters as JSON.</p>
       </div>
       <figure>
         <ul class="samples">
@@ -366,7 +366,7 @@ proof 1 (0s ago):
       <li><span class="n">vi</span><a href="docs/stoopignore.html">.stoopignore</a><p>Paths whose reads don't count.</p></li>
       <li><span class="n">vii</span><a href="docs/blind-spots.html">Blind spots</a><p>The network, the clock, randomness, and the knobs that cover them.</p></li>
       <li><span class="n">viii</span><a href="docs/faq.html">FAQ</a><p>Short answers to the questions people ask first.</p></li>
-      <li><span class="n">ix</span><a href="docs/privacy.html">Metrics privacy</a><p>What optional CI metrics contain, how the collector authenticates them, and what stays off.</p></li>
+      <li><span class="n">ix</span><a href="docs/privacy.html">Metrics privacy</a><p>What CI reports contain, which ones the collector accepts, and how the public totals and badges count.</p></li>
       <li><span class="n">x</span><a href="docs/roadmap.html">Roadmap</a><p>Where it is going and what has shipped.</p></li>
     </ol>
     <p class="agents">Every page is also served as Markdown at the same path with <code>.md</code>, with <a href="llms.txt">llms.txt</a> and an <a href="AGENTS.md">agent guide</a> beside them.</p>

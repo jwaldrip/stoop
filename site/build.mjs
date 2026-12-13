@@ -48,14 +48,18 @@ if (!VERSION || !/^\d+\.\d+\.\d+$/.test(VERSION)) {
   process.exit(1);
 }
 
-// Where the home page reads its totals. Public reads are switched off on the collector
-// (see docs/privacy.html), so by default the page sends no request and says the totals
-// are off. STOOP_SITE_COLLECTOR names an origin to read from; the browser tests use it.
-const COLLECTOR = process.env.STOOP_SITE_COLLECTOR || "";
+// Where the home page reads its totals. The published build reads them from the stoop metrics
+// collector: one plain GET each time the page loads (see docs/privacy.html#totals). The Pages
+// workflow leaves STOOP_SITE_COLLECTOR unset and uploads whatever the site tests leave in _site,
+// so this default is what visitors get. STOOP_SITE_COLLECTOR names another https origin; set to
+// an empty value, it builds an offline copy whose page asks for nothing and says so.
+const PUBLISHED_COLLECTOR = "https://metrics.stoop.build";
+const COLLECTOR = process.env.STOOP_SITE_COLLECTOR ?? PUBLISHED_COLLECTOR;
 if (COLLECTOR && !/^https:\/\/[a-z0-9.-]+$/.test(COLLECTOR)) {
-  console.error(`site build failed:\n  STOOP_SITE_COLLECTOR must be an https origin, got ${COLLECTOR}`);
+  console.error(`site build failed:\n  STOOP_SITE_COLLECTOR must be an https origin or empty, got ${COLLECTOR}`);
   process.exit(1);
 }
+console.log(`totals: ${COLLECTOR ? `read from ${COLLECTOR}` : "not read (STOOP_SITE_COLLECTOR is empty)"}`);
 const ORIGIN_TRIAL = token ? `<meta http-equiv="origin-trial" content="${token}">\n` : "";
 
 // The lockup and mark, inlined so their ink follows the page theme.
@@ -96,7 +100,7 @@ const SUMMARY = {
   stoopignore: "Paths whose reads do not count, and outputs that need not stay in place.",
   "blind-spots": "What the overlay cannot see, and ways to cover each gap.",
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
-  privacy: "What optional CI metrics contain, how the collector authenticates them, and what remains disabled.",
+  privacy: "What CI reports contain, which ones the collector accepts, and how its public totals and badges count.",
   roadmap: "Where stoop is going and what has shipped.",
 };
 
