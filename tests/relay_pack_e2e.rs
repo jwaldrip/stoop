@@ -841,37 +841,36 @@ fn guard_line(report: &str) -> Option<&str> {
         .find_map(|line| line.strip_prefix("stoop: guard path refusals: "))
 }
 
-#[test]
-fn guard_counts_tell_how_each_proof_held_a_protected_name_without_naming_it() {
+/// A workspace holding one recorded command, and what packing that command's proof printed.
+/// Each scenario has its own workspace: an observer may report more reads than a command makes
+/// (the macOS runners do), so a protected file planted for one scenario must not exist for another.
+fn guard_scenario(tracked_file: bool, key: &str, script: &str) -> (Workspace, String) {
     let work = Workspace::new();
     support::git(&work.root, &["init", "-q"]);
-    fs::create_dir(work.root.join("zzdir")).unwrap();
-    fs::write(work.root.join("zzdir/credentials-zzcreds.yml"), "tracked\n").unwrap();
-    support::git(&work.root, &["add", "--", "zzdir/credentials-zzcreds.yml"]);
-
-    // A lookup of a protected-looking name that does not exist.
-    work.record("absent", "cat .env.zzprivate >/dev/null 2>&1 || :");
-    // A read of a protected file Git tracks.
-    work.record("tracked", "cat zzdir/credentials-zzcreds.yml >/dev/null");
-    // A write of a protected-looking output.
-    work.record(
-        "written",
-        "mkdir -p zzdir/out; printf x > zzdir/out/zzmaterial.pem",
+    if tracked_file {
+        fs::create_dir(work.root.join("zzdir")).unwrap();
+        fs::write(work.root.join("zzdir/credentials-zzcreds.yml"), "tracked\n").unwrap();
+        support::git(&work.root, &["add", "--", "zzdir/credentials-zzcreds.yml"]);
+    }
+    work.record(key, script);
+    let stored = read_proof_file(&work.root.join(format!(".stoop/proofs/{key}.json")));
+    let into = work.base.join("selected");
+    let out = work.pack(
+        &into,
+        &["--key", key, "--proof", &proof_digest(&stored["proofs"][0])],
     );
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!into.exists(), "{key} was packed");
+    let report = text(&out);
+    assert_names_absent(&report);
+    (work, report)
+}
 
-    let digest = |key: &str| {
-        let stored = read_proof_file(&work.root.join(format!(".stoop/proofs/{key}.json")));
-        proof_digest(&stored["proofs"][0])
-    };
-    let one = |key: &str| {
-        let into = work.base.join(format!("selected-{key}"));
-        let out = work.pack(&into, &["--key", key, "--proof", &digest(key)]);
-        assert!(out.status.success(), "{}", text(&out));
-        assert!(!into.exists(), "{key} was packed");
-        text(&out)
-    };
-
-    let absent = one("absent");
+#[test]
+fn guard_counts_tell_how_each_proof_held_a_protected_name_without_naming_it() {
+    // A lookup of a protected-looking name that does not exist.
+    let (_work, absent) =
+        guard_scenario(false, "absent", "cat .env.zzprivate >/dev/null 2>&1 || :");
     assert!(
         absent.contains("1 the secret guard refused (1 path, 0 text)"),
         "{absent}"
@@ -881,38 +880,74 @@ fn guard_counts_tell_how_each_proof_held_a_protected_name_without_naming_it() {
         Some("untracked-marker/env-file=1"),
         "{absent}"
     );
-    assert_names_absent(&absent);
 
-    let tracked = one("tracked");
+    // A read of a protected file Git tracks.
+    let (_work, tracked) = guard_scenario(
+        true,
+        "tracked",
+        "cat zzdir/credentials-zzcreds.yml >/dev/null",
+    );
     assert_eq!(
         guard_line(&tracked),
         Some("tracked-input/credentials-name=1"),
         "{tracked}"
     );
-    assert_names_absent(&tracked);
 
-    let written = one("written");
+    // A write of a protected-looking output.
+    let (_work, written) = guard_scenario(
+        false,
+        "written",
+        "mkdir -p zzdir/out; printf x > zzdir/out/zzmaterial.pem",
+    );
     assert_eq!(
         guard_line(&written),
         Some("output/key-material=1"),
         "{written}"
     );
-    assert_names_absent(&written);
+}
 
-    // The whole store adds the counts of every refused proof.
+#[test]
+fn the_whole_store_adds_the_counts_of_every_refused_proof() {
+    let work = Workspace::new();
+    support::git(&work.root, &["init", "-q"]);
+    fs::create_dir(work.root.join("zzdir")).unwrap();
+    fs::write(work.root.join("zzdir/credentials-zzcreds.yml"), "tracked\n").unwrap();
+    support::git(&work.root, &["add", "--", "zzdir/credentials-zzcreds.yml"]);
+    work.record("absent", "cat .env.zzprivate >/dev/null 2>&1 || :");
+    work.record("tracked", "cat zzdir/credentials-zzcreds.yml >/dev/null");
+    work.record(
+        "written",
+        "mkdir -p zzdir/out; printf x > zzdir/out/zzmaterial.pem",
+    );
+
     let into = work.base.join("bulk");
     let bulk = work.pack(&into, &["--min-seconds", "0"]);
     let report = text(&bulk);
     assert!(bulk.status.success(), "{report}");
-    assert!(!into.join("proofs/absent.json").exists(), "{report}");
-    assert_eq!(
-        guard_line(&report),
-        Some(
-            "output/key-material=1, tracked-input/credentials-name=1, \
-             untracked-marker/env-file=1"
-        ),
+    assert!(!into.exists(), "{report}");
+    assert!(
+        report.contains("3 the secret guard refused (3 path, 0 text)"),
         "{report}"
     );
+    // An observer may report reads a command did not make, so a count can exceed the one planted
+    // for its command; each planted class must be there and no other class may be.
+    let counts = guard_line(&report).unwrap_or_default();
+    let mut found = std::collections::BTreeMap::new();
+    for item in counts.split(", ") {
+        let (key, count) = item.split_once('=').unwrap_or((item, "0"));
+        found.insert(key, count.parse::<u32>().unwrap_or(0));
+    }
+    for key in [
+        "output/key-material",
+        "tracked-input/credentials-name",
+        "untracked-marker/env-file",
+    ] {
+        assert!(
+            found.remove(key).is_some_and(|count| count >= 1),
+            "{key}: {report}"
+        );
+    }
+    assert!(found.is_empty(), "unplanted classes {found:?}: {report}");
     assert_names_absent(&report);
 }
 
