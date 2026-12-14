@@ -105,13 +105,15 @@ fn credential_config(name: &str) -> bool {
     )
 }
 
-/// Only fixed, conventional names can describe an empty config lookup in a relay.
-/// Arbitrary names (including `.env.*`) and protected directories remain private.
-pub(crate) fn standard_config_probe(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default();
-    (name == ".env" || credential_config(name))
-        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
-        && path_rule(path, true).is_none()
+/// A proof may carry a repository-relative input name and its fingerprint, not a
+/// link target, an external path or the bytes of a protected file.
+pub(crate) fn protected_input(path: &str) -> bool {
+    path_category(path, false).is_some()
+        && !path.contains(['\\', ':', '\u{fffd}'])
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | ".." | ".git"))
 }
 
 /// The class of file name the guard refuses. Its `id` is a fixed word that names the class and
@@ -305,12 +307,8 @@ impl Guard {
     }
 
     pub(crate) fn from_process_env() -> Result<Guard, String> {
-        use std::os::unix::ffi::OsStrExt;
         let vars = std::env::vars_os().filter_map(|(name, value)| {
-            Some((
-                name.to_str()?.to_owned(),
-                value.as_os_str().as_bytes().to_vec(),
-            ))
+            Some((name.to_str()?.to_owned(), value.into_encoded_bytes()))
         });
         let allow = std::env::var("STOOP_CAPTURE_ALLOW").ok();
         let extra = std::env::var("STOOP_SECRET_ENV").ok();

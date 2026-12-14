@@ -70,9 +70,9 @@ The full rules for what counts as an input, how proofs are keyed and stored, and
 
 | Counts as an input | How |
 |---|---|
-| Tracked files the command opens or inspects | Count by content when opened, and by attributes when a stat or an attribute-bearing listing returns them. Untracked content never counts |
-| Absent names and directory listings | Eligible missing or untracked names are held absent from Git; a names-only listing counts tracked names, except at the repository root |
-| The environment | Names count when named by the command or a qualifying input, or on the implicit runtime list. Runner names count from tracked input files in ordinary runs. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
+| Files the command opens or inspects | Tracked files count by content, including files inspected through a stat or an attribute-bearing listing. Protected inputs such as `.env.test` count even when Git ignores them |
+| Absent names and directory listings | A witnessed missing protected input must still be absent on disk. Ordinary untracked names are held absent from Git. A names-only listing counts tracked names, except at the repository root |
+| The environment | Stoop checks the command and the input bytes it read for names. Listing or inspecting file metadata alone does not introduce variable names. Runtime settings can also count implicitly. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless stoop kept a copy (the files the run created, or paths named with `--restore`) and it is absent; throwaway output goes in `.stoopignore` |
 
@@ -85,7 +85,7 @@ The overlay's limits include:
 - Network activity: a network-dependent command can be recorded and skipped. Use `--probe` to check external state.
 - The clock and randomness: proofs expire after 7 days (`--max-age`), and `STOOP_FULL=1` re-proves everything.
 - Files outside the repository, including toolchains, and output written outside it.
-- Files Git does not track, even when the command reads them.
+- Ordinary untracked files. Protected inputs are the exception: the proof can share a repository-relative name and fingerprint or a witnessed absence. `STOOP_ENV_SALT` keys fingerprints of protected files and environment values. Without a salt, a reader can test guesses about low-entropy values.
 - Another process changing the repository during a run, and the repository root's directory listing.
 - A command that renames an existing folder and then reads a file inside it can miss that file's prior bytes and produce a stale skip ([issue #330](https://github.com/jwaldrip/stoop/issues/330)).
 

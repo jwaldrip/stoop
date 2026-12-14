@@ -3,7 +3,7 @@
 use crate::input::Input;
 use crate::trace::Provenance;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -43,10 +43,6 @@ pub struct Proof {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) env_relevance: Option<crate::env_relevance::EnvRelevance>,
     pub inputs: Vec<Input>,
-    /// Config lookups the observer and post-run check both saw fail. This evidence
-    /// affects publication only. The `a` input still determines replay and identity.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub(crate) missing_configs: BTreeSet<String>,
     /// The Git marker hides the name of a protected read. Keep the refusal
     /// without recording the name or adding it to the comparison.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -129,12 +125,21 @@ impl Proof {
             encoded_argv: Option<Vec<String>>,
         }
         let shared: SharedProof = serde_json::from_slice(bytes).ok()?;
-        (shared.v == PROOF_VERSION && !shared.proof.has_legacy_runtime_evidence())
+        (shared.v == PROOF_VERSION && !shared.proof.has_unverifiable_evidence())
             .then_some((shared.proof, shared.encoded_argv))
     }
 
-    /// Old runtime-hook observations cannot establish an overlay-only proof.
-    fn has_legacy_runtime_evidence(&self) -> bool {
+    /// A legacy Git marker can stand for a real untracked read. It cannot
+    /// establish whether a protected file has changed or disappeared.
+    fn has_unverifiable_evidence(&self) -> bool {
+        if self.collapsed_protected_read
+            || self
+                .inputs
+                .iter()
+                .any(|input| input.id == "a" && crate::capture_guard::protected_input(&input.path))
+        {
+            return true;
+        }
         self.env_relevance.as_ref().is_some_and(|relevance| {
             relevance.runtime_hooks.is_some()
                 || relevance.active_runtime_hooks.is_some()
@@ -323,6 +328,11 @@ pub(crate) fn pathset_content(root: &Path, set: &crate::pass::Pathset) -> Option
             return None;
         }
         let id = crate::input::identify(&path, path.starts_with(root), item.listed)?;
+        let id = if crate::capture_guard::protected_input(&item.path) {
+            crate::input::protected_identity(&item.path, &id)?
+        } else {
+            id
+        };
         if id == "u" {
             return None;
         }
@@ -348,7 +358,7 @@ impl ProofFile {
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut file: Self = serde_json::from_slice(bytes).ok()?;
         file.proofs
-            .retain(|proof| !proof.has_legacy_runtime_evidence());
+            .retain(|proof| !proof.has_unverifiable_evidence());
         (file.v == PROOF_VERSION).then_some(file)
     }
 }
@@ -365,7 +375,7 @@ fn import_file(key: &str, bytes: &[u8]) -> io::Result<Option<ProofFile>> {
         return Err(bad());
     }
     file.proofs
-        .retain(|proof| !proof.has_legacy_runtime_evidence());
+        .retain(|proof| !proof.has_unverifiable_evidence());
     Ok((file.v == PROOF_VERSION).then_some(file))
 }
 
@@ -539,17 +549,16 @@ fn path_counts(
         let Some(category) = guard.path_class(&item.path, false) else {
             continue;
         };
-        // `a` alone also describes a real, untracked file. A failed lookup both the observer and
-        // the post-run check saw, for one of the fixed config names, is not refused. Older proofs
-        // have no observation evidence, so they keep the original refusal.
-        let witnessed = item.id == "a"
+        // Only exact, repository-relative fingerprints can travel. A Git
+        // marker, symlink target, protected output or external path cannot.
+        if crate::capture_guard::protected_input(&item.path)
+            && crate::input::protected_id(&item.id)
             && item.oid.is_none()
             && item.oid_basis.is_none()
-            && proof.missing_configs.contains(&item.path);
-        if witnessed && crate::capture_guard::standard_config_probe(&item.path) {
+        {
             continue;
         }
-        let kind = if witnessed {
+        let kind = if item.id == "n" {
             Kind::ObservedAbsent
         } else if item.id == "a" {
             Kind::UntrackedMarker
@@ -1731,7 +1740,6 @@ mod tests {
             shell_identity: None,
             provenance: Some(Provenance::overlay()),
             env: BTreeMap::new(),
-            missing_configs: BTreeSet::new(),
             collapsed_protected_read: false,
             inputs: vec![Input {
                 path: "a".into(),
@@ -1856,15 +1864,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn relay_requires_a_witnessed_config_miss_and_still_checks_text_and_outputs() {
+    fn relay_requires_bound_inputs_and_still_checks_text_and_outputs() {
         let guard = relay_guard();
         let mut p = proof("a");
         p.inputs[0].path = ".npmrc".into();
-        let legacy: Proof = serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap();
-        assert_eq!(relay_secret(&guard, &legacy).unwrap(), SecretRefusal::Path);
-        p.missing_configs.insert(".npmrc".into());
-        assert_eq!(p.digest(), legacy.digest());
-        assert_eq!(p.signature("key"), legacy.signature("key"));
+        assert!(p.has_unverifiable_evidence());
+        assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
+        let old_digest = p.digest();
+        p.inputs[0].id = "n".into();
+        assert_ne!(p.digest(), old_digest);
+        assert!(!p.has_unverifiable_evidence());
         assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::None);
 
         let source = store("observed-config");
@@ -1872,24 +1881,35 @@ mod tests {
         source.save("key", p.clone()).unwrap();
         let selection = source.select_for_relay(&payload, 0, &guard).unwrap();
         assert_eq!(selection.proofs, 1);
-        assert_eq!(payload.load("key")[0].missing_configs, p.missing_configs);
+        assert_eq!(payload.load("key")[0].inputs, p.inputs);
         let _ = fs::remove_dir_all(source.path());
         let _ = fs::remove_dir_all(payload.path());
 
         p.collapsed_protected_read = true;
+        assert!(p.has_unverifiable_evidence());
         assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
-        assert_eq!(p.digest(), legacy.digest());
         p.collapsed_protected_read = false;
         p.outputs.push(p.inputs[0].clone());
         assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
         p.outputs.clear();
-        p.inputs[0].id = "f:1".into();
-        assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
-        p.inputs[0].id = "a".into();
-        for name in [".ssh/.npmrc", ".env.private", "/other/.npmrc", "../.env"] {
-            p.inputs[0].path = name.into();
-            p.missing_configs.insert(name.into());
+        for id in ["f:1", "pf:1", "l:/outside", "d", "u"] {
+            p.inputs[0].id = id.into();
             assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
+        }
+        for id in [
+            "n".to_owned(),
+            format!("pf:{}", "a".repeat(64)),
+            format!("px:{}", "b".repeat(64)),
+        ] {
+            p.inputs[0].id = id;
+            for name in ["sub/.npmrc", ".env.private", "src/credentials.ts"] {
+                p.inputs[0].path = name.into();
+                assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::None);
+            }
+            for name in ["/other/.npmrc", "../.env", "dir/../.env", "C:/folder/.env"] {
+                p.inputs[0].path = name.into();
+                assert_eq!(relay_secret(&guard, &p).unwrap(), SecretRefusal::Path);
+            }
         }
         p.inputs[0].path = ".npmrc".into();
         p.argv.push(format!("ghp_{}", "A".repeat(40)));
@@ -1925,27 +1945,14 @@ mod tests {
              untracked-marker/env-file=1"
         );
 
-        // A failed lookup both the observer and the post-run check saw is told from an `a` that
-        // may be a real read of an untracked file, and the fixed config names are not refused.
+        // Only a real negative witness can travel. A Git-only marker cannot.
         let mut p = proof("a");
-        p.inputs = vec![
-            item(".env.local", "a"),
-            item("sub/.npmrc", "a"),
-            item(".npmrc", "a"),
-        ];
-        p.missing_configs.insert(".env.local".into());
-        p.missing_configs.insert("sub/.npmrc".into());
-        assert_eq!(
-            counts(&p),
-            "observed-absent/env-file=1, untracked-marker/credential-config=1"
-        );
-        p.missing_configs.insert(".npmrc".into());
-        assert_eq!(counts(&p), "observed-absent/env-file=1");
-        p.inputs[2].oid = Some("0".repeat(40));
-        assert_eq!(
-            counts(&p),
-            "observed-absent/env-file=1, untracked-marker/credential-config=1"
-        );
+        p.inputs = vec![item(".env.local", "n"), item("sub/.npmrc", "a")];
+        assert_eq!(counts(&p), "untracked-marker/credential-config=1");
+        p.inputs[1].id = "n".into();
+        assert_eq!(counts(&p), "");
+        p.inputs[1].oid = Some("0".repeat(40));
+        assert_eq!(counts(&p), "observed-absent/credential-config=1");
 
         // A protected read the Git marker collapsed keeps no name and so has no class.
         let mut p = proof("a");

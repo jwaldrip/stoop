@@ -11,7 +11,7 @@
 <p>Below the root, a names-only listing counts Git-tracked names after ignore rules; untracked names do not count. Outside Git and inside a nested repository, every name counts. A listing that returns attributes also observes the tracked files it returns: Windows enumerations carry attributes, while on Linux and macOS this depends on the tool.</p>
 
 <h2 id="untracked">Files Git does not track</h2>
-<p>In a Git repository only tracked files count by content. An untracked file's content does not cause a run when it changes, even when the command reads it. The usual cases follow.</p>
+<p>Ordinary untracked content changes do not cause a run. <a href="ci.html#relay">Protected inputs</a> are the exception: a repository-relative fingerprint or witnessed absence still has to match on disk.</p>
 <ul>
   <li><strong>Installed dependencies.</strong> A test step that reads only <code>node_modules</code> does not run again after a lockfile-only bump, because it never reads the lockfile.</li>
   <li><strong>Build output from an earlier step.</strong> A test step that reads only <code>dist</code> is skipped when <code>dist</code> changed, because <code>dist</code> is not tracked.</li>

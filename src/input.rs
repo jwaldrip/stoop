@@ -3,7 +3,9 @@
 //! An input is a path plus an id describing its state:
 //! - `f:<hash>`  regular file with no execute bit (hash of every byte)
 //! - `x:<hash>`  regular file with an execute bit set (the same hash; the bit is part of the identity)
-//! - `a`         does not exist (recorded only inside the root)
+//! - `a`         absent, including paths projected to absence by Git
+//! - `n`         witnessed missing protected input, compared against disk, not Git
+//! - `pf:`/`px:` protected regular input, optionally keyed with the proof salt
 //! - `d`         directory that was looked at, not listed
 //! - `dl:<hash>` directory whose entries were listed
 //! - `l:<text>`  symbolic link (its target is recorded as a separate input)
@@ -31,8 +33,48 @@ pub struct Input {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oid_basis: Option<crate::oid_attrs::OidBasis>,
 }
+pub(crate) fn protected_id(id: &str) -> bool {
+    id == "n"
+        || id
+            .strip_prefix("pf:")
+            .or_else(|| id.strip_prefix("px:"))
+            .is_some_and(|digest| {
+                digest.len() == 64
+                    && digest
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+}
+
+/// Use a separate namespace so older readers cannot mistake a failed lookup
+/// for Git absence. A keyed proof never includes the unkeyed Git blob id.
+pub(crate) fn protected_identity(path: &str, raw: &str) -> Option<String> {
+    if raw == "a" {
+        return Some("n".to_owned());
+    }
+    let (kind, hash) = raw.split_once(':')?;
+    if !matches!(kind, "f" | "x") {
+        return None;
+    }
+    let digest = protected_digest(path, hash);
+    Some(format!("p{kind}:{digest}"))
+}
+
+pub(crate) fn protected_digest<'a>(path: &str, hash: &'a str) -> std::borrow::Cow<'a, str> {
+    let Some(salt) = crate::run::env_salt() else {
+        return hash.into();
+    };
+    let key = blake3::derive_key("stoop protected input v1", &salt);
+    let mut h = blake3::Hasher::new_keyed(&key);
+    h.update(path.as_bytes())
+        .update(&[0])
+        .update(hash.as_bytes());
+    h.finalize().to_hex().to_string().into()
+}
+
 pub(crate) fn known_id(id: &str) -> bool {
     matches!(id, "a" | "d" | "u")
+        || protected_id(id)
         || ["f:", "x:", "dl:", "l:"]
             .iter()
             .any(|prefix| id.starts_with(prefix))
@@ -750,7 +792,13 @@ pub fn verify_with(
         let inside = !inp.path.starts_with('/');
         let listed = inp.id.starts_with("dl:");
         let path = from_key(root, &inp.path);
-        let now = if listed {
+        let now = if protected_id(&inp.id) {
+            if !crate::capture_guard::protected_input(&inp.path) {
+                None
+            } else {
+                identify(&path, true, false).and_then(|raw| protected_identity(&inp.path, &raw))
+            }
+        } else if listed {
             listed_id_now(root, &path, inside, ignore, &names)
         } else if inp.id == "a" {
             absent_adjust(root, &inp.path, identify(&path, inside, false), &names)
@@ -772,8 +820,8 @@ fn mismatch(inp: &Input, now: Option<&str>) -> Option<Mismatch> {
     }
     let why = match now {
         None => "unreadable",
-        Some("a") => "removed",
-        Some(_) if inp.id == "a" => "appeared",
+        Some("a" | "n") => "removed",
+        Some(_) if matches!(inp.id.as_str(), "a" | "n") => "appeared",
         Some(_) => "changed",
     };
     Some(Mismatch {

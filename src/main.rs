@@ -2,7 +2,7 @@
 compile_error!("fault-injection is not available in release builds");
 
 mod attest;
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 mod capture_guard;
 mod env_relevance;
 mod envopts;

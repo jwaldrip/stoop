@@ -4,9 +4,11 @@ The details that do not fit the README. The [field guide](https://stoop.build/do
 
 ## What counts as an input
 
-In a Git repository only tracked files count by content. A file Git does not track never counts by content, even when the command reads it, and nothing under a directory that holds no tracked file counts by content, such as `node_modules`, `dist` or `target`. An observed untracked path outside `.git` and the ignore rules can be held as absent from Git at its topmost untracked prefix. Adding that prefix or a path below it makes a matching proof run again. A tracked file counts by content when the command opens it, and also when the command gets its attributes through a stat or an attribute-bearing listing. A names-only directory listing counts the tracked names in that directory, except at the repository root, whose listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.
+A tracked file counts by content when the command opens it or gets its attributes through a stat or an attribute-bearing listing. A names-only directory listing counts the tracked names in that directory, except at the repository root, whose listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.
 
-The overlay does not observe files outside the repository, network activity, the clock, or randomness. Files Git does not track are served through the mount, but their content never counts. A toolchain updated in place outside the repository is not detected. A command that renames an existing folder and then reads a file inside it can miss that file's prior bytes and produce a stale skip ([issue #330](https://github.com/jwaldrip/stoop/issues/330)).
+Ordinary untracked paths outside `.git` and the ignore rules can be held as absent from Git at their topmost untracked prefix. Adding that prefix or a path below it makes a matching proof run again. Protected regular inputs such as `.env.test` count by fingerprint even when Git ignores them. A failed lookup must still be absent on disk. The relay can share the relative name and fingerprint or witnessed absence. Set `STOOP_ENV_SALT` to key fingerprints and prevent readers without the salt from testing guesses. The Git-only planner leaves these comparisons to the runner.
+
+The overlay does not observe files outside the repository, network activity, the clock, or randomness. Stoop separately fingerprints the Actions event payload when `GITHUB_EVENT_PATH` counts. A toolchain updated in place outside the repository is not detected. A command that renames an existing folder and then reads a file inside it can miss that file's prior bytes and produce a stale skip ([issue #330](https://github.com/jwaldrip/stoop/issues/330)).
 
 By default, the proof key includes the command and its working directory relative to the repository root. The root is the nearest ancestor containing a `.git` directory or file, so a nested repository uses its own root. Without `.git`, the working directory is the root. `--root DIR` chooses a root explicitly. Paths inside it are stored relative to it, so a proof stored with the checkout can move with it.
 
@@ -128,6 +130,8 @@ stoop run -- npx jest '{changed:*.test.ts}'
 On a miss, stoop removes the placeholder and its owning option before running the full command. The environment spelling `'$STOOP_CHANGED'` is also accepted. An unchanged command can skip through its whole-command proof. Legacy `.stoop.toml` unit settings produce a warning; option arity declarations still guide placeholder removal. Use `--literal` to pass a placeholder as ordinary text.
 
 ## Inputs and blind spots
+
+Stoop scans the command's own inputs for environment names. On the overlay, files the command only listed or inspected for metadata stay in the proof but do not contribute names. Adding a variable later uses the same set of reads. A name found only in a new version of an input is a file change, not evidence of a previous environment dependency. Runner variables and `STOOP_` controls need a qualifying mention or `--env`.
 
 Another process can change the repository during a run without that change being observed. If a file differs from what an earlier recorded run of the same step read, but keeps its size and whole-second modification time, stoop refuses a new proof. The check needs the earlier proof and witness in the same store. [Read the limits](https://stoop.build/docs/blind-spots.html#metadata).
 
