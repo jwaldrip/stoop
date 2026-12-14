@@ -55,37 +55,40 @@ func TestIndexesCoverQueryShapes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	type field struct {
+		Path  string `json:"fieldPath"`
+		Order string `json:"order"`
+	}
 	var index struct {
 		Indexes []struct {
-			Fields []struct {
-				Path  string `json:"fieldPath"`
-				Order string `json:"order"`
-			} `json:"fields"`
+			Collection string  `json:"collectionGroup"`
+			Scope      string  `json:"queryScope"`
+			Fields     []field `json:"fields"`
 		} `json:"indexes"`
 	}
 	if err := json.Unmarshal(b, &index); err != nil {
 		t.Fatal(err)
 	}
-	for _, base := range []string{"pkey", "established"} {
-		for _, suffix := range []string{"", "skipped", "largest_saved_ms", "longest_unchanged_s"} {
-			found := false
-			for _, entry := range index.Indexes {
-				want := 3
-				if suffix != "" {
-					want = 4
-				}
-				if len(entry.Fields) != want || entry.Fields[0].Path != base || entry.Fields[1].Path != "source" || entry.Fields[2].Path != "day" {
-					continue
-				}
-				if suffix != "" && entry.Fields[3].Path != suffix {
-					continue
-				}
-				found = true
-			}
-			if !found {
-				t.Fatalf("missing index %s/%s", base, suffix)
+	requireIndex := func(fields ...field) {
+		t.Helper()
+		for _, entry := range index.Indexes {
+			if entry.Collection == "jobs" && entry.Scope == "COLLECTION" && reflect.DeepEqual(entry.Fields, fields) {
+				return
 			}
 		}
+		t.Errorf("missing jobs index: %v", fields)
+	}
+	asc := func(name string) field { return field{name, "ASCENDING"} }
+	for _, base := range []string{"pkey", "established"} {
+		requireIndex(asc(base), asc("source"), asc("day"))
+		requireIndex(asc(base), asc("source"), asc("day"), asc("skipped"))
+		for _, maximum := range []string{"largest_saved_ms", "longest_unchanged_s"} {
+			requireIndex(asc(base), asc("source"), asc("day"), field{maximum, "DESCENDING"})
+		}
+		// Firestore needs one covering index per SUM group in aggregateChunk.
+		// The emulator also answers these queries with only the count indexes.
+		requireIndex(asc("day"), asc(base), asc("source"), asc("checks"), asc("saved_ms"), asc("skipped"), asc("skipped_unknown"))
+		requireIndex(asc("day"), asc(base), asc("source"), asc("inputs_checked"), asc("overhead_ms"))
 	}
 }
 
