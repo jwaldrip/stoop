@@ -8,7 +8,7 @@
 //! * a repeatable option (`STOOP_ENV`, `STOOP_IGNORE_ENV`, `STOOP_ENV_MENTION_IGNORE`,
 //!   `STOOP_IGNORE`, `STOOP_PROBE`) takes one
 //!   value per line and adds to the flags, flags first, as `STOOP_RESTORE` does;
-//! * a switch (`STOOP_ALLOW_ID_TOKEN`, `STOOP_QUIET`, `STOOP_LITERAL`) is on unless empty, `0`,
+//! * a switch (`STOOP_ALLOW_ID_TOKEN`, `STOOP_QUIET`, `STOOP_LITERAL`, `STOOP_ENABLE_CI_ENV`) is on unless empty, `0`,
 //!   `false`, `no` or `off`, and a flag turns it on regardless.
 //!
 //! The values land in [`Opts`] before anything reads it, so a probe or an ignore rule given by
@@ -34,6 +34,7 @@ pub(crate) const VARIABLES: &[(&str, &str)] = &[
     ("STOOP_QUIET", "--quiet"),
     ("STOOP_LITERAL", "--literal"),
     ("STOOP_NO_OUTPUTS", "--no-outputs"),
+    ("STOOP_ENABLE_CI_ENV", "--enable-ci-env"),
 ];
 
 /// Whether `name` is one of these option variables.
@@ -74,6 +75,7 @@ fn apply_from(o: &mut Opts, get: &dyn Fn(&str) -> Option<OsString>) -> Result<()
     o.quiet |= switch(get, "STOOP_QUIET");
     o.literal |= switch(get, "STOOP_LITERAL");
     o.no_outputs |= switch(get, "STOOP_NO_OUTPUTS");
+    o.enable_ci_env |= switch(get, "STOOP_ENABLE_CI_ENV");
     Ok(())
 }
 
@@ -138,7 +140,7 @@ mod tests {
         assert!(o.key.is_none() && o.root.is_none() && o.max_age.is_none());
         assert!(o.env.is_empty() && o.ignore_env.is_empty() && o.ignore.is_empty());
         assert!(o.probes.is_empty());
-        assert!(!o.allow_id_token && !o.quiet && !o.literal);
+        assert!(!o.allow_id_token && !o.quiet && !o.literal && !o.enable_ci_env);
     }
 
     #[test]
@@ -231,25 +233,37 @@ mod tests {
                 ("STOOP_ALLOW_ID_TOKEN", on),
                 ("STOOP_QUIET", on),
                 ("STOOP_LITERAL", on),
+                ("STOOP_ENABLE_CI_ENV", on),
             ])
             .unwrap();
-            assert!(o.allow_id_token && o.quiet && o.literal, "{on}");
+            assert!(
+                o.allow_id_token && o.quiet && o.literal && o.enable_ci_env,
+                "{on}"
+            );
         }
         for off in ["", "0", "false", "no", "off", " OFF ", "False"] {
             let o = env_only(&[
                 ("STOOP_ALLOW_ID_TOKEN", off),
                 ("STOOP_QUIET", off),
                 ("STOOP_LITERAL", off),
+                ("STOOP_ENABLE_CI_ENV", off),
             ])
             .unwrap();
-            assert!(!o.allow_id_token && !o.quiet && !o.literal, "{off:?}");
+            assert!(
+                !o.allow_id_token && !o.quiet && !o.literal && !o.enable_ci_env,
+                "{off:?}"
+            );
         }
     }
 
     #[test]
     fn a_flag_turns_a_switch_on_even_when_the_variable_is_off() {
-        let o = with(&[("STOOP_QUIET", "0")], |o| o.quiet = true).unwrap();
-        assert!(o.quiet);
+        let o = with(&[("STOOP_QUIET", "0"), ("STOOP_ENABLE_CI_ENV", "0")], |o| {
+            o.quiet = true;
+            o.enable_ci_env = true;
+        })
+        .unwrap();
+        assert!(o.quiet && o.enable_ci_env);
     }
 
     #[test]

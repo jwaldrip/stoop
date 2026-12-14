@@ -298,7 +298,19 @@ fn setup_flags_and_annotations_are_enforced() {
         let (status, report) = repo.json();
         assert_eq!(status, 0, "{flag}: {report}");
     }
+    for flag in ["--enable-ci-env", "--env GITHUB_SHA"] {
+        let repo = Repo::new();
+        repo.replace(
+            ".github/workflows/check.yml",
+            "stoop run -- cargo check",
+            &format!("stoop run {flag} -- cargo check"),
+        );
+        let (status, report) = repo.json();
+        assert_eq!(status, 0, "{flag}: {report}");
+    }
     for command in [
+        "stoop run --enable-ci-env cargo check",
+        "stoop run --env -- cargo check",
         "stoop run --sync git -- cargo check",
         "stoop sh script.sh",
         "stoop run --probe git-status -- cargo check",

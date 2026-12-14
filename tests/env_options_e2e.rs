@@ -330,10 +330,11 @@ fn only_commands_that_read_the_file_inherit_its_environment_mentions() {
     ];
     let stat = "stat -c %s notes >/dev/null; cat in.txt";
     let read = "cat notes";
-    w.record(&[], &initial, stat);
-    w.record(&[], &initial, read);
+    let enabled = ["--enable-ci-env"];
+    w.record(&enabled, &initial, stat);
+    w.record(&enabled, &initial, read);
     fs::write(&event, "merge_group").unwrap();
-    let repeat = w.stoop("run", &[], &changed, stat);
+    let repeat = w.stoop("run", &enabled, &changed, stat);
     assert!(
         repeat.status.success() && text(&repeat).contains("stoop: skip "),
         "{}",
@@ -341,16 +342,280 @@ fn only_commands_that_read_the_file_inherit_its_environment_mentions() {
     );
     assert_eq!(repeat.stdout, b"one");
     assert!(
-        !w.would_skip(&[], &initial, read),
+        !w.would_skip(&enabled, &initial, read),
         "referenced event changed"
     );
     fs::write(&event, "pull_request").unwrap();
-    assert!(w.would_skip(&[], &initial, read));
-    assert!(!w.would_skip(&[], &changed, read));
-    assert!(!w.would_skip(&["--env", "GITHUB_SHA"], &changed, stat));
+    assert!(w.would_skip(&enabled, &initial, read));
+    assert!(!w.would_skip(&enabled, &changed, read));
+    assert!(!w.would_skip(&["--enable-ci-env", "--env", "GITHUB_SHA"], &changed, stat));
     w.write("notes", "different size");
-    assert!(!w.would_skip(&[], &initial, stat));
+    assert!(!w.would_skip(&enabled, &initial, stat));
     fs::remove_file(event).unwrap();
+}
+
+#[test]
+fn ci_and_stoop_mentions_require_opt_in_on_real_proofs() {
+    let w = Ws::new("ci-env-policy");
+    w.write(
+        "notes",
+        "CI GITHUB_SHA GITHUB_WORKFLOW_SHA GITHUB_EVENT_PATH CI_COMMIT_SHA CIRCLE_BUILD_NUM BUILDKITE_BUILD_ID BUILD_NUMBER JENKINS_URL STOOP_FUTURE_CONTROL APP_SETTING\n",
+    );
+    support::git(&w.root, &["init", "-q"]);
+    support::git(&w.root, &["add", "notes", "in.txt"]);
+    let event = w.outside("ci-policy-event");
+    fs::write(&event, "first event").unwrap();
+    let path = event.to_str().unwrap();
+    let initial = [
+        ("CI", "true"),
+        ("GITHUB_SHA", "first"),
+        ("GITHUB_WORKFLOW_SHA", "workflow-first"),
+        ("GITHUB_EVENT_PATH", path),
+        ("CI_COMMIT_SHA", "gitlab-first"),
+        ("GITHUB_RUN_NUMBER", "1"),
+        ("CIRCLE_BUILD_NUM", "101"),
+        ("BUILDKITE_BUILD_ID", "build-first"),
+        ("BUILD_NUMBER", "201"),
+        ("JENKINS_URL", "https://jenkins.example/"),
+        ("STOOP_FUTURE_CONTROL", "first"),
+        ("APP_SETTING", "same"),
+    ];
+    let mut changed = initial;
+    for (name, value) in &mut changed {
+        match *name {
+            "CI" => *value = "other",
+            "GITHUB_SHA" => *value = "second",
+            "GITHUB_WORKFLOW_SHA" => *value = "workflow-second",
+            "CI_COMMIT_SHA" => *value = "gitlab-second",
+            "CIRCLE_BUILD_NUM" => *value = "102",
+            "BUILDKITE_BUILD_ID" => *value = "build-second",
+            "BUILD_NUMBER" => *value = "202",
+            "STOOP_FUTURE_CONTROL" => *value = "second",
+            _ => {}
+        }
+    }
+    let script = "cat notes >/dev/null; printf '%s' \"$GITHUB_SHA\" >/dev/null";
+    let key = ["--key", "policy"];
+    w.record(&key, &initial, script);
+    let proof: serde_json::Value =
+        serde_json::from_slice(&fs::read(w.store.join("proofs/policy.json")).unwrap()).unwrap();
+    let record = &proof["proofs"][0];
+    for name in [
+        "CI",
+        "GITHUB_SHA",
+        "GITHUB_WORKFLOW_SHA",
+        "GITHUB_EVENT_PATH",
+        "CI_COMMIT_SHA",
+        "CIRCLE_BUILD_NUM",
+        "BUILDKITE_BUILD_ID",
+        "BUILD_NUMBER",
+        "STOOP_FUTURE_CONTROL",
+    ] {
+        assert!(record["env"].get(name).is_none(), "{name}: {record}");
+        assert!(
+            record["env_relevance"]["reasons"].get(name).is_none(),
+            "{name}: {record}"
+        );
+        assert!(
+            !record["env_relevance"]["ignored"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == name),
+            "{name}: {record}"
+        );
+    }
+    assert!(!record["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["path"] == path));
+    fs::write(&event, "second event").unwrap();
+    let repeat = w.stoop("run", &key, &changed, script);
+    assert!(
+        repeat.status.success() && text(&repeat).contains("stoop: skip"),
+        "{}",
+        text(&repeat)
+    );
+
+    // The same key must not reuse the default proof when relevance is enabled.
+    let enabled = ["--key", "policy", "--enable-ci-env"];
+    let switched = w.stoop("run", &enabled, &changed, script);
+    assert!(
+        switched.status.success() && !text(&switched).contains("stoop: skip"),
+        "{}",
+        text(&switched)
+    );
+    let mut enabled_env = changed.to_vec();
+    enabled_env.push(("STOOP_ENABLE_CI_ENV", "1"));
+    assert!(w.would_skip(&key, &enabled_env, script));
+    enabled_env
+        .iter_mut()
+        .find(|(name, _)| *name == "GITHUB_RUN_NUMBER")
+        .unwrap()
+        .1 = "2";
+    assert!(w.would_skip(&key, &enabled_env, script));
+    enabled_env
+        .iter_mut()
+        .find(|(name, _)| *name == "GITHUB_SHA")
+        .unwrap()
+        .1 = "third";
+    assert!(!w.would_skip(&key, &enabled_env, script));
+    let rerun = w.stoop("run", &key, &enabled_env, script);
+    assert!(
+        rerun.status.success() && !text(&rerun).contains("stoop: skip"),
+        "{}",
+        text(&rerun)
+    );
+
+    let ordinary = ["--key", "ordinary"];
+    w.record(&ordinary, &initial, script);
+    let mut app_changed = initial;
+    app_changed
+        .iter_mut()
+        .find(|(name, _)| *name == "APP_SETTING")
+        .unwrap()
+        .1 = "different";
+    assert!(!w.would_skip(&ordinary, &app_changed, script));
+    w.write("notes", "changed file");
+    assert!(!w.would_skip(&ordinary, &initial, script));
+    fs::remove_file(event).unwrap();
+}
+
+#[test]
+fn enabling_ci_relevance_also_counts_mentioned_stoop_controls() {
+    let w = Ws::new("stoop-control-policy");
+    let script = "printf '%s' \"$STOOP_FUTURE_CONTROL\" >/dev/null; cat in.txt >/dev/null";
+    let key = ["--key", "control"];
+    w.record(&key, &[("STOOP_FUTURE_CONTROL", "first")], script);
+    let default = w.stoop("run", &key, &[("STOOP_FUTURE_CONTROL", "second")], script);
+    assert!(
+        default.status.success() && text(&default).contains("stoop: skip"),
+        "{}",
+        text(&default)
+    );
+
+    let enabled = ["--key", "control", "--enable-ci-env"];
+    let switched = w.stoop(
+        "run",
+        &enabled,
+        &[("STOOP_FUTURE_CONTROL", "second")],
+        script,
+    );
+    assert!(
+        switched.status.success() && !text(&switched).contains("stoop: skip"),
+        "{}",
+        text(&switched)
+    );
+    let env = [
+        ("STOOP_ENABLE_CI_ENV", "1"),
+        ("STOOP_FUTURE_CONTROL", "third"),
+    ];
+    let changed = w.stoop("run", &key, &env, script);
+    assert!(
+        changed.status.success() && !text(&changed).contains("stoop: skip"),
+        "{}",
+        text(&changed)
+    );
+}
+
+#[test]
+fn generic_build_number_is_ordinary_without_a_provider_marker() {
+    let w = Ws::new("generic-build-number");
+    let script = "printf '%s' \"$BUILD_NUMBER\" >/dev/null; cat in.txt >/dev/null";
+    let flags = ["--key", "generic"];
+    w.record(&flags, &[("BUILD_NUMBER", "first")], script);
+    assert!(!w.would_skip(&flags, &[("BUILD_NUMBER", "second")], script));
+}
+
+#[test]
+fn shell_step_accepts_both_ci_relevance_switches() {
+    let w = Ws::new("shell-ci-policy");
+    w.write(
+        "step.sh",
+        "printf '%s' \"$GITHUB_SHA\" >/dev/null; cat in.txt >/dev/null\n",
+    );
+    support::git(&w.root, &["init", "-q"]);
+    support::git(&w.root, &["add", "step.sh", "in.txt"]);
+    let invoke = |sha: &str, flag: bool, env_switch: bool| {
+        let mut cmd = support::stoop();
+        cmd.current_dir(&w.root)
+            .clear_stoop_env()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &w.root)
+            .env("STOOP_STORE", &w.store)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("GITHUB_SHA", sha)
+            .arg("sh");
+        if flag {
+            cmd.arg("--enable-ci-env");
+        }
+        if env_switch {
+            cmd.env("STOOP_ENABLE_CI_ENV", "1");
+        }
+        cmd.arg("step.sh").output().unwrap()
+    };
+    let first = invoke("first", true, false);
+    assert!(
+        first.status.success() && text(&first).contains("stoop: recorded "),
+        "{}",
+        text(&first)
+    );
+    let same = invoke("first", false, true);
+    assert!(
+        same.status.success() && text(&same).contains("stoop: skip"),
+        "{}",
+        text(&same)
+    );
+    let changed = invoke("second", false, true);
+    assert!(
+        changed.status.success() && !text(&changed).contains("stoop: skip"),
+        "{}",
+        text(&changed)
+    );
+}
+
+#[test]
+fn explicit_ci_names_include_their_value_and_event_payload() {
+    let w = Ws::new("force-ci-names");
+    let event = w.outside("forced-event");
+    fs::write(&event, "first").unwrap();
+    let path = event.to_str().unwrap();
+    let script = "cat in.txt >/dev/null";
+    let initial = [("GITHUB_SHA", "first"), ("GITHUB_EVENT_PATH", path)];
+    let changed_sha = [("GITHUB_SHA", "second"), ("GITHUB_EVENT_PATH", path)];
+    let sha = ["--key", "sha", "--env", "GITHUB_SHA"];
+    w.record(&sha, &initial, script);
+    assert!(!w.would_skip(&sha, &changed_sha, script));
+    let event_flags = ["--key", "event", "--env", "GITHUB_EVENT_PATH"];
+    w.record(&event_flags, &initial, script);
+    fs::write(&event, "second").unwrap();
+    assert!(!w.would_skip(&event_flags, &initial, script));
+    fs::remove_file(event).unwrap();
+}
+
+#[test]
+fn a_full_environment_dump_does_not_record_ci_or_stoop_names_by_default() {
+    let w = Ws::new("dump-ci-policy");
+    let script = "printenv >/dev/null; cat in.txt >/dev/null";
+    let initial = [
+        ("CI", "true"),
+        ("GITHUB_SHA", "first"),
+        ("STOOP_FUTURE_CONTROL", "first"),
+    ];
+    let changed = [
+        ("CI", "other"),
+        ("GITHUB_SHA", "second"),
+        ("STOOP_FUTURE_CONTROL", "second"),
+    ];
+    w.record(&["--key", "dump"], &initial, script);
+    let repeat = w.stoop("run", &["--key", "dump"], &changed, script);
+    assert!(
+        repeat.status.success() && text(&repeat).contains("stoop: skip"),
+        "{}",
+        text(&repeat)
+    );
+    assert!(!w.would_skip(&["--key", "dump"], &[("APP_SETTING", "new")], script));
 }
 
 #[test]
@@ -368,7 +633,7 @@ fn an_unmentioned_control_added_after_a_full_environment_scan_is_not_a_dependenc
     assert!(!w.would_skip(&[], &[("REAL_SETTING", "1")], script));
 }
 
-const WORKFLOW: &str = "run: echo $GITHUB_RUN_ID\n";
+const WORKFLOW: &str = "run: echo $APP_BUILD_ID\n";
 
 #[test]
 fn files_matching_an_env_mention_ignore_pattern_are_not_read_for_names() {
@@ -376,16 +641,16 @@ fn files_matching_an_env_mention_ignore_pattern_are_not_read_for_names() {
     w.write("wf.yml", WORKFLOW);
     let script = "cat wf.yml > out.txt";
     let flags = ["--key", "m", "--env-mention-ignore", "wf.yml"];
-    w.record(&flags, &[("GITHUB_RUN_ID", "1")], script);
-    assert!(w.would_skip(&flags, &[("GITHUB_RUN_ID", "2")], script));
+    w.record(&flags, &[("APP_BUILD_ID", "1")], script);
+    assert!(w.would_skip(&flags, &[("APP_BUILD_ID", "2")], script));
     // Control: without the pattern the file names the variable, so a change is noticed.
     let control = Ws::new("mention-ignore-control");
     control.write("wf.yml", WORKFLOW);
-    control.record(&["--key", "m"], &[("GITHUB_RUN_ID", "1")], script);
-    assert!(!control.would_skip(&["--key", "m"], &[("GITHUB_RUN_ID", "2")], script));
+    control.record(&["--key", "m"], &[("APP_BUILD_ID", "1")], script);
+    assert!(!control.would_skip(&["--key", "m"], &[("APP_BUILD_ID", "2")], script));
     // An ignored file is still an input: changing it runs the command again.
     w.write("wf.yml", "run: echo changed\n");
-    assert!(!w.would_skip(&flags, &[("GITHUB_RUN_ID", "1")], script));
+    assert!(!w.would_skip(&flags, &[("APP_BUILD_ID", "1")], script));
 }
 
 #[test]
@@ -393,7 +658,7 @@ fn a_proof_recorded_with_a_mention_ignore_set_is_not_reused_with_another() {
     let w = Ws::new("mention-ignore-set");
     w.write("wf.yml", WORKFLOW);
     let script = "cat wf.yml > out.txt";
-    let env = [("GITHUB_RUN_ID", "1")];
+    let env = [("APP_BUILD_ID", "1")];
     let flags = ["--key", "s", "--env-mention-ignore", "wf.yml"];
     w.record(&flags, &env, script);
     assert!(w.would_skip(&flags, &env, script));
@@ -415,12 +680,12 @@ fn an_env_mention_ignore_variable_is_the_same_as_its_flag() {
     let script = "cat wf.yml > out.txt";
     w.record(
         &["--key", "v", "--env-mention-ignore", "wf.yml"],
-        &[("GITHUB_RUN_ID", "1")],
+        &[("APP_BUILD_ID", "1")],
         script,
     );
     let env = [
         ("STOOP_ENV_MENTION_IGNORE", "wf.yml"),
-        ("GITHUB_RUN_ID", "2"),
+        ("APP_BUILD_ID", "2"),
     ];
     assert!(w.would_skip(&["--key", "v"], &env, script));
 }

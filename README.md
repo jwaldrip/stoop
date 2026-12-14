@@ -72,7 +72,7 @@ The full rules for what counts as an input, how proofs are keyed and stored, and
 |---|---|
 | Files the command opens or inspects | Tracked files count by content, including files inspected through a stat or an attribute-bearing listing. Protected inputs such as `.env.test` count even when Git ignores them |
 | Absent names and directory listings | A witnessed missing protected input must still be absent on disk. Ordinary untracked names are held absent from Git. A names-only listing counts tracked names, except at the repository root |
-| The environment | Stoop checks the command and the input bytes it read for names. Listing or inspecting file metadata alone does not introduce variable names. Runtime settings can also count implicitly. `--env NAME` forces a name; `--ignore-env NAME` exempts it unless forced |
+| The environment | Stoop checks the command and input bytes for names; runtime settings can also count implicitly. CI metadata, including `CI`, and `STOOP_*` controls are omitted by default. Use `--env NAME` or `STOOP_ENV` for a dependency, or `--enable-ci-env` / `STOOP_ENABLE_CI_ENV=1` to restore ordinary relevance for both families. See [environment variables](https://stoop.build/docs/environment.html) |
 | External state you can check | `--probe CMD`: its output must match for a skip |
 | What the run wrote in the repository | Must still be in place for a skip, unless stoop kept a copy (the files the run created, or paths named with `--restore`) and it is absent; throwaway output goes in `.stoopignore` |
 

@@ -4,6 +4,7 @@ compile_error!("fault-injection is not available in release builds");
 mod attest;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod capture_guard;
+mod ci_env;
 mod env_relevance;
 mod envopts;
 mod gc;
@@ -140,7 +141,8 @@ OPTIONS
   --outputs-store DIR  where captured outputs live (default: <store>/outputs)
   --outputs        prune the local outputs store instead of remote proofs
   --grace DUR      spare recently modified outputs (default 1h; 0 = no grace)
-  --env NAME        count this variable, even if it is not mentioned
+  --env NAME        count this one variable even if unmentioned, including CI or STOOP_ names
+  --enable-ci-env   include CI and STOOP_ variables under normal relevance rules
   --ignore-env NAME exempt a variable (unless also named by --env)
   --env-mention-ignore PATTERN  do not scan matching input files for variable names or dumps
   --no-learn-volatile  do not update the local volatility history
@@ -194,9 +196,10 @@ ENVIRONMENT
   STOOP_ENV, STOOP_IGNORE_ENV, STOOP_ENV_MENTION_IGNORE, STOOP_IGNORE, STOOP_PROBE  add to --env,
                     --ignore-env, --env-mention-ignore, --ignore, --probe; one value per line,
                     flags first
-  STOOP_ALLOW_ID_TOKEN, STOOP_QUIET, STOOP_LITERAL, STOOP_NO_OUTPUTS  switches for --allow-id-token,
-                    --quiet, --literal, --no-outputs
-                     (these twelve take effect for run, explain and sh only; sh ignores STOOP_KEY)
+  STOOP_ALLOW_ID_TOKEN, STOOP_QUIET, STOOP_LITERAL, STOOP_NO_OUTPUTS, STOOP_ENABLE_CI_ENV
+                    switches for --allow-id-token, --quiet, --literal, --no-outputs,
+                    --enable-ci-env
+                    (these options take effect for run, explain and sh only; sh ignores STOOP_KEY)
   STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
                     reporting is off by default; off disables it for the job
   STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
@@ -233,13 +236,14 @@ BLIND SPOTS
   List throwaway output in .stoopignore. On Unix, a non-terminal run captures its log;
   a skip replays it or runs again if it is unavailable. Logs are plaintext in the store.
   Environment names count when the command or its inputs name them, a runtime
-  hook observes them, or they are implicit tool settings. In ordinary runs,
-  runner names only count as file mentions inside the repository. A tool can
-  read an unnamed variable and cause a stale skip; use --env NAME for it.
+  hook observes them, or they are implicit tool settings. CI and STOOP_ variables
+  are omitted by default, including CI itself. Use --enable-ci-env or
+  STOOP_ENABLE_CI_ENV=1 to apply normal relevance rules to them, or use --env NAME
+  to count one variable. A tool can read an unnamed variable and cause a stale skip.
   --ignore-env NAME exempts one, unless --env also names it.
   --env-mention-ignore PATTERN skips input files that match it when scanning for names and
   environment dumps; the file is still an input, and the pattern set is part of the proof.
-  STOOP_ENV_COUNT_ALL=1 restores counting unnamed non-runner names;
+  STOOP_ENV_COUNT_ALL=1 counts unnamed variables subject to the CI environment policy;
   STOOP_ENV_SCAN_ALL is accepted but no longer changes the policy.
 ";
 
@@ -1878,6 +1882,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--no-outputs" => o.no_outputs = true,
             "--grace" => o.grace = Some(run::parse_age(&val("--grace")?)?),
             "--env" => o.env.push(val("--env")?),
+            "--enable-ci-env" => o.enable_ci_env = true,
             "--ignore" => o.ignore.push(val("--ignore")?),
             "--no-record" => o.no_record = true,
             "--allow-id-token" => o.allow_id_token = true,
@@ -2509,7 +2514,23 @@ mod help_tests {
         let text = HELP.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(text.contains("STOOP_ENV_COUNT_ALL=1"), "{text}");
         assert!(text.contains("STOOP_ENV_SCAN_ALL is accepted"), "{text}");
-        assert!(text.contains("use --env NAME"), "{text}");
+        assert!(text.contains("--env NAME"), "{text}");
+        assert!(text.contains("--enable-ci-env"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod ci_env_option_tests {
+    use super::*;
+
+    #[test]
+    fn flag_enables_ci_environment_without_consuming_the_command() {
+        let args = ["--enable-ci-env", "--", "echo", "hello"].map(OsString::from);
+        let (opts, command) = parse(&args).unwrap();
+        assert!(opts.enable_ci_env);
+        assert_eq!(command, [OsString::from("echo"), OsString::from("hello")]);
+        let (opts, _) = parse(&[OsString::from("echo")]).unwrap();
+        assert!(!opts.enable_ci_env);
     }
 }
 

@@ -493,9 +493,11 @@ fn scan<'a>(
     result
 }
 
-pub(crate) fn mention_hash(mention: &str) -> String {
-    // Deliberately incompatible with the old policy in both directions.
-    blake3::hash(format!("env-relevance-v2:{}:{mention}", count_all()).as_bytes())
+pub(crate) fn mention_hash(mention: &str, enable_ci_env: bool) -> String {
+    // v2 considered runner and Stoop names. Never let a reader expecting that coverage
+    // (including an older binary) reuse a proof recorded without it.
+    let version = if enable_ci_env { 2 } else { 3 };
+    blake3::hash(format!("env-relevance-v{version}:{}:{mention}", count_all()).as_bytes())
         .to_hex()
         .to_string()
 }
@@ -528,7 +530,17 @@ fn stoop_control(name: &str) -> bool {
         })
 }
 
-/// Stoop's own mode selectors are not command inputs unless the command names them.
+/// Remove ambient CI and Stoop settings before learning, hashing or scanning. An explicit
+/// --env is added separately, even for an unset variable. Hook payloads are command data.
+pub(crate) fn opt_in_only(name: &str, markers: &BTreeSet<String>) -> bool {
+    if name.starts_with('\0') {
+        let raw = crate::run::env_name(name);
+        return crate::ci_env::is_ci(&raw.to_string_lossy(), markers) || stoop_control(name);
+    }
+    stoop_control(name) || crate::ci_env::is_ci(name, markers)
+}
+
+/// With CI tracking enabled, these names still need evidence even in count-all mode.
 pub(crate) fn requires_mention(name: &str) -> bool {
     runner_volatile(name) || stoop_control(name)
 }
@@ -617,8 +629,9 @@ pub(crate) fn record<'a>(
     mention: &str,
     forced: &[String],
     mention_ignore: &[String],
+    enable_ci_env: bool,
 ) -> EnvRelevance {
-    // Environment dumps expose every name, including names absent from input files.
+    // Environment dumps expose every candidate, including names absent from input files.
     let words: Vec<_> = mention
         .split(|c: char| {
             c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '`')
@@ -660,12 +673,28 @@ pub(crate) fn record<'a>(
         .into_iter()
         .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
     if dumps_environment {
-        return record_full(root, inputs, candidates, mention, forced, mention_ignore);
+        return record_full(
+            root,
+            inputs,
+            candidates,
+            mention,
+            forced,
+            mention_ignore,
+            enable_ci_env,
+        );
     }
     let skip = Ignore::only(mention_ignore);
     let mut scanned = scan(root, inputs.clone(), candidates, true, true, &skip);
     if scanned.shell_dump {
-        return record_full(root, inputs, candidates, mention, forced, mention_ignore);
+        return record_full(
+            root,
+            inputs,
+            candidates,
+            mention,
+            forced,
+            mention_ignore,
+            enable_ci_env,
+        );
     }
     let maintenance = crate::run::maintenance_count();
     for name in candidates {
@@ -694,7 +723,7 @@ pub(crate) fn record<'a>(
         reasons: scanned.reasons,
         ignored,
         complete: scanned.complete,
-        mention_hash: mention_hash(mention),
+        mention_hash: mention_hash(mention, enable_ci_env),
         mention_ignore: normalized_mention_ignore(mention_ignore),
         full_environment: false,
         write_targets: Some(Vec::new()),
@@ -708,7 +737,11 @@ pub(crate) fn record<'a>(
 }
 
 /// Changed-unit hooks retain their existing conservative whole-environment guard.
-pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
+pub(crate) fn record_all(
+    candidates: &[String],
+    mention: &str,
+    enable_ci_env: bool,
+) -> EnvRelevance {
     EnvRelevance {
         reasons: candidates
             .iter()
@@ -722,7 +755,7 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         ignored: Vec::new(),
         // New names must count too, without relying on a recorded file scan.
         complete: false,
-        mention_hash: mention_hash(mention),
+        mention_hash: mention_hash(mention, enable_ci_env),
         mention_ignore: Vec::new(),
         full_environment: true,
         write_targets: Some(Vec::new()),
@@ -744,10 +777,11 @@ pub(crate) fn record_full<'a>(
     mention: &str,
     forced: &[String],
     mention_ignore: &[String],
+    enable_ci_env: bool,
 ) -> EnvRelevance {
     let skip = Ignore::only(mention_ignore);
     let scanned = scan(root, inputs, candidates, false, true, &skip);
-    let mut result = record_all(candidates, mention);
+    let mut result = record_all(candidates, mention, enable_ci_env);
     result.mention_ignore = normalized_mention_ignore(mention_ignore);
     result.reasons.retain(|name, reason| {
         if forced.contains(name) {
@@ -777,6 +811,7 @@ pub(crate) fn record_full<'a>(
 pub(crate) struct CandidateNames<'a> {
     pub names: &'a [String],
     pub maintenance: Option<u32>,
+    pub enable_ci_env: bool,
 }
 
 /// Classify the current environment against the recorded names. Newly appearing names
@@ -793,9 +828,15 @@ pub(crate) fn current(
     let CandidateNames {
         names: candidates,
         maintenance,
+        enable_ci_env,
     } = source;
     let wanted = normalized_mention_ignore(mention_ignore);
-    if saved.mention_hash != mention_hash(mention) || saved.mention_ignore != wanted {
+    // The caller already rejected proofs with dependencies omitted by the current policy.
+    // An older proof with no such dependencies remains valid under the new default.
+    if saved.mention_ignore != wanted
+        || (saved.mention_hash != mention_hash(mention, enable_ci_env)
+            && (enable_ci_env || saved.mention_hash != mention_hash(mention, true)))
+    {
         return None;
     }
     let skip = Ignore::only(&wanted);
@@ -885,7 +926,7 @@ mod tests {
         mention: &str,
         forced: &[String],
     ) -> EnvRelevance {
-        super::record(root, inputs, candidates, mention, forced, &[])
+        super::record(root, inputs, candidates, mention, forced, &[], true)
     }
 
     fn record_full(
@@ -895,7 +936,7 @@ mod tests {
         mention: &str,
         forced: &[String],
     ) -> EnvRelevance {
-        super::record_full(root, inputs, candidates, mention, forced, &[])
+        super::record_full(root, inputs, candidates, mention, forced, &[], true)
     }
 
     fn current(
@@ -913,6 +954,7 @@ mod tests {
             CandidateNames {
                 names: candidates,
                 maintenance: crate::run::maintenance_count(),
+                enable_ci_env: true,
             },
             saved,
             mention,
@@ -1192,6 +1234,7 @@ mod tests {
             "run",
             &[],
             &[],
+            true,
         );
         saved.metadata_only = only_stats;
         let saved: EnvRelevance =
@@ -1709,7 +1752,15 @@ mod tests {
         assert!(plain.reasons["GITHUB_RUN_ID"].starts_with("named in file .github/workflows/"));
 
         let skip = [".github/workflows/**".to_string()];
-        let proof = super::record(&fixture.0, &inputs, &candidates, "node test", &[], &skip);
+        let proof = super::record(
+            &fixture.0,
+            &inputs,
+            &candidates,
+            "node test",
+            &[],
+            &skip,
+            true,
+        );
         assert!(
             !proof.full_environment,
             "the workflow is not read for dumps"
@@ -1729,6 +1780,7 @@ mod tests {
             "node test --run $GITHUB_RUN_ID",
             &[],
             &skip,
+            true,
         );
         assert_eq!(named.reasons["GITHUB_RUN_ID"], "named in command");
         let forced = super::record(
@@ -1738,6 +1790,7 @@ mod tests {
             "node test",
             &["GITHUB_RUN_ID".to_string()],
             &skip,
+            true,
         );
         assert_eq!(forced.reasons["GITHUB_RUN_ID"], "forced by --env");
     }
@@ -1759,6 +1812,7 @@ mod tests {
                 "run",
                 &[],
                 &[pattern.to_string()],
+                true,
             )
             .reasons
             .contains_key("GITHUB_RUN_ID")
@@ -1782,7 +1836,7 @@ mod tests {
         let candidates = names(&["GITHUB_RUN_ID"]);
         let skip = ["ci.yml".to_string(), "docs".to_string()];
         let inputs = std::slice::from_ref(&input);
-        let with = super::record(&fixture.0, inputs, &candidates, "run", &[], &skip);
+        let with = super::record(&fixture.0, inputs, &candidates, "run", &[], &skip, true);
         let without = record(&fixture.0, inputs, &candidates, "run", &[]);
         let same = |saved: &EnvRelevance, patterns: &[String]| {
             current(&fixture.0, inputs, saved, &candidates, "run", &[], patterns)
@@ -2056,6 +2110,52 @@ mod tests {
             .into_owned();
         let proof = record(&repo.0, &[repo_file], &candidates, "run", &[]);
         assert!(proof.reasons.contains_key("HOSTNAME"));
+    }
+
+    #[test]
+    fn a_proof_that_omitted_ci_cannot_supply_an_opted_in_run() {
+        let repo = Fixture::new();
+        let file = repo.file("input", b"GITHUB_SHA STOOP_FUTURE_CONTROL");
+        let inputs = std::slice::from_ref(&file);
+        let saved = super::record(&repo.0, inputs, &[], "test", &[], &[], false);
+        assert!(current(&repo.0, inputs, &saved, &[], "test", &[], &[]).is_none());
+        let old = record(&repo.0, inputs, &[], "test", &[]);
+        assert!(super::current(
+            &repo.0,
+            inputs,
+            CandidateNames {
+                names: &[],
+                maintenance: None,
+                enable_ci_env: false
+            },
+            &old,
+            "test",
+            &[],
+            &[],
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn only_controls_and_runner_metadata_require_opt_in() {
+        let markers = BTreeSet::new();
+        for name in [
+            "CI",
+            "GITHUB_SHA",
+            "STOOP_OFF",
+            "STOOP_ENABLE_CI_ENV",
+            "\u{0}53544f4f505fff",
+        ] {
+            assert!(opt_in_only(name, &markers), "{name}");
+        }
+        #[cfg(unix)]
+        assert!(opt_in_only("\u{0}4749544855425fff", &markers));
+        for name in crate::run::HOOK_ENV
+            .into_iter()
+            .chain(["NODE_ENV", "PATH", "\u{0}e0"])
+        {
+            assert!(!opt_in_only(name, &markers), "{name}");
+        }
     }
 
     #[test]

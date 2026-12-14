@@ -49,7 +49,7 @@ new_case() {
 reset_env() {
   export HOME="$T/$1/home"
   export PATH="$ORIGINAL_PATH"
-  unset RUNNER_TOOL_CACHE GITHUB_EVENT_PATH REVIEW_SENTINEL
+  unset RUNNER_TOOL_CACHE GITHUB_EVENT_PATH STOOP_ENABLE_CI_ENV REVIEW_SENTINEL
 }
 
 # run_once <name> <iteration> <command>: one stoop run of the command in the case's checkout.
@@ -272,7 +272,7 @@ case_e1_event_payload_read() {
   printf '{"sel":"a"}\n' > "$T/$n/runner/event.json"
   printf 'A\n' > "$T/$n/work/a"
   printf 'B\n' > "$T/$n/work/b"
-  export GITHUB_EVENT_PATH="$T/$n/runner/event.json"
+  export STOOP_ENABLE_CI_ENV=1 GITHUB_EVENT_PATH="$T/$n/runner/event.json"
   local cmd='sel=$(grep -o "[ab]" "$GITHUB_EVENT_PATH"); cat "$sel" > result'
   run_once "$n" 1 "$cmd"
   recorded "$n" 1
@@ -293,7 +293,7 @@ case_e1_control_unchanged_payload() {
   printf '{"sel":"a"}\n' > "$T/$n/runner/event.json"
   printf 'A\n' > "$T/$n/work/a"
   printf 'B\n' > "$T/$n/work/b"
-  export GITHUB_EVENT_PATH="$T/$n/runner/event.json"
+  export STOOP_ENABLE_CI_ENV=1 GITHUB_EVENT_PATH="$T/$n/runner/event.json"
   local cmd='sel=$(grep -o "[ab]" "$GITHUB_EVENT_PATH"); cat "$sel" > result'
   run_once "$n" 1 "$cmd"
   recorded "$n" 1
@@ -311,7 +311,7 @@ case_e1_control_unnamed_payload() {
   mkdir -p "$T/$n/runner"
   printf '{"sel":"a"}\n' > "$T/$n/runner/event.json"
   printf 'A\n' > "$T/$n/work/a"
-  export GITHUB_EVENT_PATH="$T/$n/runner/event.json"
+  export STOOP_ENABLE_CI_ENV=1 GITHUB_EVENT_PATH="$T/$n/runner/event.json"
   local cmd='cat a > result'
   run_once "$n" 1 "$cmd"
   recorded "$n" 1

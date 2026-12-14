@@ -116,6 +116,8 @@ pub struct Opts {
     pub literal: bool,
     /// Environment variables exempted from the whole-environment input.
     pub ignore_env: Vec<String>,
+    /// Consider CI metadata and Stoop controls during environment relevance scans.
+    pub enable_ci_env: bool,
     /// Input files matching these patterns are data: their text is not scanned for environment
     /// names or dumps (`--env-mention-ignore`). Part of the proof's environment identity.
     pub env_mention_ignore: Vec<String>,
@@ -905,6 +907,7 @@ mod env_diagnostics_tests {
             &command_mentions(&opts),
             &[],
             &[],
+            opts.enable_ci_env,
         );
         assert_eq!(relevance.hook_floor, Some(BTreeSet::new()));
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
@@ -987,7 +990,10 @@ mod env_diagnostics_tests {
             oid: None,
             oid_basis: None,
         };
-        let opts = Opts::default();
+        let opts = Opts {
+            enable_ci_env: true,
+            ..Opts::default()
+        };
         let relevance = crate::env_relevance::record(
             &first,
             std::slice::from_ref(&input),
@@ -995,6 +1001,7 @@ mod env_diagnostics_tests {
             &command_mentions(&opts),
             &[],
             &[],
+            opts.enable_ci_env,
         );
         let proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": {}, "inputs": [input],
@@ -1040,7 +1047,10 @@ mod env_diagnostics_tests {
     fn excluded_full_environment_names_do_not_gain_unset_sentinels() {
         let root = std::env::temp_dir().join(format!("stoop-full-env-{}", std::process::id()));
         let store = Store::new(root.join("store"));
-        let opts = Opts::default();
+        let opts = Opts {
+            enable_ci_env: true,
+            ..Opts::default()
+        };
         let names: Vec<String> = ["NSC_INSTANCE_ID", "NSC_INSTANCE_URL", "NSC_VM_ID"]
             .iter()
             .map(|name| (*name).to_owned())
@@ -1054,7 +1064,7 @@ mod env_diagnostics_tests {
         let mut relevance_names = names.clone();
         relevance_names.extend(slots);
         let relevance =
-            crate::env_relevance::record_all(&relevance_names, &command_mentions(&opts));
+            crate::env_relevance::record_all(&relevance_names, &command_mentions(&opts), true);
         let proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": slot_env.clone(), "inputs": [],
             "env_excluded": names, "env_relevance": relevance
@@ -3348,7 +3358,10 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     let maintenance = maintenance_count();
     let injected = |name: &str| maintenance.is_some_and(|count| maintenance_override(name, count));
     let mut candidates = ambient_env(&mention, &o.ignore_env);
-    candidates.retain(|name| !injected(name));
+    let markers = crate::ci_env::markers();
+    candidates.retain(|name| {
+        !injected(name) && (o.enable_ci_env || !crate::env_relevance::opt_in_only(name, &markers))
+    });
     let forced = if o.env.iter().any(|name| injected(name)) {
         std::borrow::Cow::Owned(
             o.env
@@ -3384,7 +3397,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             );
         }
     }
-    // Hook workloads inherit these variables too, including runner variables.
+    // Explicit inputs win over both the family default and --ignore-env.
     candidates.extend(o.env.iter().cloned());
     if let Some(count) = maintenance {
         candidates.extend(
@@ -3400,7 +3413,11 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         .plan
         .learned
         .into_iter()
-        .filter(|name| !injected(name) && volatile::marker_gated(name))
+        .filter(|name| {
+            !injected(name)
+                && volatile::marker_gated(name)
+                && (o.enable_ci_env || !crate::env_relevance::opt_in_only(name, &markers))
+        })
         .collect();
     let env_excluded = if hook.is_some() {
         Vec::new()
@@ -3896,10 +3913,10 @@ fn env_policy(
     cx: &RunCx<'_>,
     reasons: BTreeMap<String, String>,
     full_environment: bool,
+    markers: &BTreeSet<String>,
 ) -> EnvPolicy {
     let count_all = crate::env_relevance::count_all();
     let track_exclusions = count_all || full_environment;
-    let markers = volatile::markers_set();
     let mut policy = env_policy_with(
         reasons,
         &cx.env_now,
@@ -3917,7 +3934,7 @@ fn env_policy(
         |name| {
             count_all
                 && !crate::env_relevance::requires_mention(name)
-                && volatile::unvouched(name, std::env::var_os(env_name(name)).as_deref(), &markers)
+                && volatile::unvouched(name, std::env::var_os(env_name(name)).as_deref(), markers)
         },
     );
     if !full_environment {
@@ -3941,6 +3958,17 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
     let o = cx.o;
     let maintenance = cx.maintenance;
     let generated = maintenance.map(maintenance_slot_names);
+    let markers = crate::ci_env::markers();
+    // A previously counted name can also carry a synthetic input (the event payload).
+    // Refresh that proof rather than partially stripping it or checking a stale event.
+    if !o.enable_ci_env
+        && relevance
+            .reasons
+            .keys()
+            .any(|name| crate::env_relevance::opt_in_only(name, &markers) && !o.env.contains(name))
+    {
+        return None;
+    }
     let included = |name: &String| env_is_included(o, name);
     let candidates: Vec<String> = cx
         .env_now
@@ -3950,7 +3978,7 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
             relevance
                 .ignored
                 .iter()
-                .filter(|name| crate::env_relevance::runner_volatile(name)),
+                .filter(|name| o.enable_ci_env && crate::env_relevance::runner_volatile(name)),
         )
         .chain(o.env.iter())
         .chain(generated.iter().flatten())
@@ -3965,13 +3993,14 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         crate::env_relevance::CandidateNames {
             names: &candidates,
             maintenance,
+            enable_ci_env: o.enable_ci_env,
         },
         relevance,
         &command_mentions(o),
         &o.env,
         &o.env_mention_ignore,
     )?;
-    let policy = env_policy(cx, reasons, relevance.full_environment);
+    let policy = env_policy(cx, reasons, relevance.full_environment, &markers);
     let saved: BTreeMap<_, _> = proof
         .env
         .iter()
@@ -6221,6 +6250,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     &mention,
                     &o.env,
                     &o.env_mention_ignore,
+                    o.enable_ci_env,
                 )
             } else {
                 crate::env_relevance::record(
@@ -6230,6 +6260,7 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                     &mention,
                     &o.env,
                     &o.env_mention_ignore,
+                    o.enable_ci_env,
                 )
             };
             relevance.metadata_only = metadata_only;
@@ -6262,7 +6293,12 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 }
             }
             let n = inputs.len();
-            let policy = env_policy(cx, relevance.reasons.clone(), relevance.full_environment);
+            let policy = env_policy(
+                cx,
+                relevance.reasons.clone(),
+                relevance.full_environment,
+                &crate::ci_env::markers(),
+            );
             let mut env: BTreeMap<_, _> = cx
                 .env_now
                 .iter()
@@ -7069,8 +7105,15 @@ mod overlay_view_tests {
         let root = std::fs::canonicalize(root).unwrap();
         let store = Store::new(root.join("store"));
         let options = Opts::default();
-        let relevance =
-            crate::env_relevance::record(&root, &[], &[], &command_mentions(&options), &[], &[]);
+        let relevance = crate::env_relevance::record(
+            &root,
+            &[],
+            &[],
+            &command_mentions(&options),
+            &[],
+            &[],
+            options.enable_ci_env,
+        );
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "cwd": "", "env": {}, "inputs": [],
             "env_relevance": relevance
@@ -10001,6 +10044,7 @@ mod lookup_seen_tests {
             &mention,
             &[],
             &[],
+            opts.enable_ci_env,
         );
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": {}, "inputs": [input.clone()],
@@ -10080,6 +10124,7 @@ mod lookup_seen_tests {
             &mention,
             &[],
             &[],
+            opts.enable_ci_env,
         );
         let mut excluded_proof = proof.clone();
         excluded_proof.env = BTreeMap::from([("NODE_ENV".into(), "same".into())]);
@@ -10101,7 +10146,15 @@ mod lookup_seen_tests {
         );
 
         std::fs::write(&path, b"before").unwrap();
-        let mut relevance = crate::env_relevance::record(&dir, &[input], &[], &mention, &[], &[]);
+        let mut relevance = crate::env_relevance::record(
+            &dir,
+            &[input],
+            &[],
+            &mention,
+            &[],
+            &[],
+            opts.enable_ci_env,
+        );
         relevance.complete = false;
         proof.env_relevance = Some(relevance);
         store.save("incomplete", proof).unwrap();
@@ -10206,6 +10259,7 @@ mod lookup_seen_tests {
             env_relevance: Some(crate::env_relevance::record_all(
                 &relevance_names,
                 &command_mentions(&Opts::default()),
+                true,
             )),
         };
         store.save("with-marker", proof.clone()).unwrap();
@@ -10220,7 +10274,10 @@ mod lookup_seen_tests {
                 },
             )
             .unwrap();
-        let o = Opts::default();
+        let o = Opts {
+            enable_ci_env: true,
+            ..Opts::default()
+        };
         let rel_cwd = String::new();
         let scope = None;
         let hook = None;
@@ -10552,6 +10609,7 @@ mod reason_override_tests {
             proof.env_relevance = Some(crate::env_relevance::record_all(
                 &slots,
                 &command_mentions(&opts),
+                opts.enable_ci_env,
             ));
             proof.ignore = Some(
                 crate::ignore::catalog_ignore(&root, &[], &[])
@@ -10956,7 +11014,8 @@ mod maintenance_guard_tests {
         std::fs::create_dir_all(&root).unwrap();
         let mut candidates = maintenance_slot_names(0).to_vec();
         candidates.push("GIT_CONFIG_GLOBAL".into());
-        let ordinary = crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &[]);
+        let ordinary =
+            crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &[], false);
         assert!(!ordinary.reasons.contains_key("GIT_CONFIG_KEY_0"));
         assert!(!ordinary.reasons.contains_key("GIT_CONFIG_KEY_1"));
         assert!(ordinary.reasons.contains_key("GIT_CONFIG_GLOBAL"));
@@ -10967,6 +11026,7 @@ mod maintenance_guard_tests {
             "echo $GIT_CONFIG_KEY_1",
             &[],
             &[],
+            false,
         );
         assert_eq!(command.reasons["GIT_CONFIG_KEY_1"], "named in command");
         let bytes = b"GIT_CONFIG_KEY_0";
@@ -10977,15 +11037,24 @@ mod maintenance_guard_tests {
             oid: None,
             oid_basis: None,
         };
-        let file =
-            crate::env_relevance::record(&root, &[input], &candidates, "sh script", &[], &[]);
+        let file = crate::env_relevance::record(
+            &root,
+            &[input],
+            &candidates,
+            "sh script",
+            &[],
+            &[],
+            false,
+        );
         assert_eq!(file.reasons["GIT_CONFIG_KEY_0"], "named in file script");
-        let full = crate::env_relevance::record_full(&root, &[], &candidates, "env", &[], &[]);
+        let full =
+            crate::env_relevance::record_full(&root, &[], &candidates, "env", &[], &[], false);
         for name in maintenance_slot_names(0) {
             assert!(full.reasons.contains_key(&name), "{name}");
         }
         std::env::set_var("STOOP_ENV_COUNT_ALL", "1");
-        let count_all = crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &[]);
+        let count_all =
+            crate::env_relevance::record(&root, &[], &candidates, "echo hi", &[], &[], false);
         for name in maintenance_slot_names(0) {
             assert!(count_all.reasons.contains_key(&name), "{name}");
         }
@@ -11024,7 +11093,7 @@ mod maintenance_guard_tests {
             .into_iter()
             .filter(|name| env_is_included(&opts, name))
             .collect();
-        let relevance = crate::env_relevance::record_all(&names, &mention);
+        let relevance = crate::env_relevance::record_all(&names, &mention, opts.enable_ci_env);
         let saved = env_hashes(&names, None);
         let mut proof: Proof = serde_json::from_value(serde_json::json!({
             "created": now(), "argv": [], "env": saved, "inputs": [input.clone()],
@@ -11097,6 +11166,7 @@ mod maintenance_guard_tests {
             &mention,
             &[],
             &[],
+            old_opts.enable_ci_env,
         ));
         let included = relevant_environment(&cx, &proof).unwrap();
         assert!(!included.saved.contains_key("GIT_CONFIG_KEY_1"));
@@ -11598,9 +11668,10 @@ mod log_lookup_tests {
             .unwrap();
             proof.provenance = Some(trace::Provenance::overlay());
             proof.env_relevance = Some(crate::env_relevance::EnvRelevance {
-                mention_hash: crate::env_relevance::mention_hash(&command_mentions(
-                    &Opts::default(),
-                )),
+                mention_hash: crate::env_relevance::mention_hash(
+                    &command_mentions(&Opts::default()),
+                    false,
+                ),
                 complete: true,
                 write_targets: Some(Vec::new()),
                 hook_floor: Some(Default::default()),
