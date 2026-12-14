@@ -18,7 +18,7 @@
 <p>On Unix with both streams non-terminal, stoop records an eligible run's log and replays it on a skip. A missing or refused log makes the command run instead. <code>--no-outputs</code> disables log capture; see <a href="cli.html#opt-log">recorded logs</a>.</p>
 
 <h2 id="node">Does it work with Node, Python, Go, Java?</h2>
-<p>It works with programs rather than languages. Requests for tracked files that pass through the mount can count as inputs; untracked files and files outside the repository do not.</p>
+<p>It works with programs rather than languages. The mount observes requests for tracked files and <a href="ci.html#relay">protected inputs</a> in the checkout. Ordinary untracked file contents and files outside the mount are blind spots.</p>
 
 <h2 id="monorepo">Monorepos?</h2>
 <p>Yes, and that's where it shines: wrap each package's step, and each one only runs when something it actually read changed. The key includes the working directory, so <code>npm test</code> in two packages gets two keys.</p>

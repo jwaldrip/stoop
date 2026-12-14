@@ -52,6 +52,8 @@ struct ModelEnvRelevance {
     hook_floor_legacy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_runtime_hooks: Option<std::collections::BTreeSet<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    metadata_only: std::collections::BTreeSet<String>,
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]

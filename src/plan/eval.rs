@@ -881,6 +881,12 @@ fn evaluate(
             };
         }
         for input in &proof.inputs {
+            if crate::input::protected_id(&input.id) {
+                stop!(decision(
+                    Code::Unplannable,
+                    format!("step {index}: a protected input needs a checkout comparison"),
+                ));
+            }
             if input.path.contains('\u{fffd}')
                 || input.path.chars().any(char::is_control)
                 || !(input.id == "a"
@@ -1532,7 +1538,6 @@ mod tests {
             }),
             env: BTreeMap::new(),
             inputs,
-            missing_configs: Default::default(),
             collapsed_protected_read: false,
             outputs: vec![],
             removed: vec![],
@@ -1845,6 +1850,17 @@ mod tests {
         assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
         commit_paths(&mut f, &["dir/b"]);
         assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+    }
+
+    #[test]
+    fn a_git_tree_alone_cannot_prove_checkout_specific_protected_inputs() {
+        for id in ["n".to_owned(), format!("pf:{}", "1".repeat(64))] {
+            let mut f = Fixture::new();
+            f.install(vec![proof(vec![input(".env.local", &id)])]);
+            let result = f.decide(BTreeMap::new());
+            assert_eq!(result.code, Code::Unplannable);
+            assert!(!result.skip);
+        }
     }
 
     #[test]

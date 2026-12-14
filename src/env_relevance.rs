@@ -53,6 +53,10 @@ pub(crate) struct EnvRelevance {
     /// Runtime hooks actually injected into the command that made this proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_runtime_hooks: Option<BTreeSet<String>>,
+    /// Regular inputs the observer saw only through metadata. Keep their file identities,
+    /// but never use their text as evidence, including on a later checkout.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub metadata_only: BTreeSet<String>,
 }
 
 #[derive(Serialize, Eq, PartialEq)]
@@ -74,6 +78,8 @@ pub(crate) struct EnvRelevanceIdentity<'a> {
     hook_floor_legacy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     active_runtime_hooks: Option<&'a BTreeSet<String>>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    metadata_only: &'a BTreeSet<String>,
 }
 
 impl EnvRelevance {
@@ -90,6 +96,7 @@ impl EnvRelevance {
             hook_enumeration_floor: self.hook_enumeration_floor,
             hook_floor_legacy: self.hook_floor_legacy,
             active_runtime_hooks: self.active_runtime_hooks.as_ref(),
+            metadata_only: &self.metadata_only,
         }
     }
 }
@@ -239,7 +246,7 @@ fn scannable(name: &str) -> bool {
     // in input bytes without treating all other non-UTF-8 names as text.
     #[cfg(unix)]
     if let Some(hex) = name.strip_prefix('\0') {
-        return reserved_retired_runtime_control(name)
+        return stoop_control(name)
             && hex.len() % 2 == 0
             && hex.bytes().all(|byte| byte.is_ascii_hexdigit());
     }
@@ -311,10 +318,17 @@ fn inside_repository(root: Option<&Path>, path: &Path) -> Option<bool> {
     physical.ok().map(|path| path.starts_with(root))
 }
 
+pub(crate) fn content_inputs<'a>(
+    inputs: &'a [Input],
+    metadata_only: &'a BTreeSet<String>,
+) -> impl Iterator<Item = &'a Input> + Clone {
+    inputs.iter().filter(|i| !metadata_only.contains(&i.path))
+}
+
 /// Scan regular input bytes, including executable data, while verifying their proof hashes.
-fn scan(
+fn scan<'a>(
     root: &Path,
-    inputs: &[Input],
+    inputs: impl IntoIterator<Item = &'a Input>,
     candidates: &[String],
     runner_repo_only: bool,
     detect_dump: bool,
@@ -369,6 +383,7 @@ fn scan(
     let mut bytes = vec![0; SCAN_CHUNK_BYTES];
     let mut tail = Vec::new();
     let mut window = Vec::with_capacity(SCAN_CHUNK_BYTES.saturating_add(overlap));
+    let mut matches = BTreeSet::new();
     for input in inputs {
         // The caller declared this file data: it is hashed as an input but not read for names.
         if mention_ignore.is_ignored(&input.path) {
@@ -379,10 +394,10 @@ fn scan(
         if runner_repo_only && !detect_dump && only_runner_names && inside == Some(false) {
             continue;
         }
-        let Some(expected_hash) = input
-            .id
+        let file_id = input.id.strip_prefix('p').unwrap_or(&input.id);
+        let Some(expected_hash) = file_id
             .strip_prefix("f:")
-            .or_else(|| input.id.strip_prefix("x:"))
+            .or_else(|| file_id.strip_prefix("x:"))
         else {
             if input.id == "u" {
                 result.incomplete(inside);
@@ -402,10 +417,12 @@ fn scan(
         }
         let mut hasher = blake3::Hasher::new();
         tail.clear();
-        let mut scan_shell = detect_dump && input.id.starts_with("f:");
+        let mut scan_shell = detect_dump && file_id.starts_with("f:");
         let mut first_chunk = true;
         let mut skip_shebang = false;
         let mut read_ok = true;
+        let mut found_dump = false;
+        matches.clear();
         loop {
             let count = match file.read(&mut bytes) {
                 Ok(count) => count,
@@ -435,27 +452,42 @@ fn scan(
                 if let Some(end) = window.iter().position(|byte| *byte == b'\n') {
                     skip_shebang = false;
                     if scan_shell && shell_dump.is_match(&window[end + 1..]) {
-                        result.shell_dump = true;
+                        found_dump = true;
                     }
                 }
             } else if scan_shell && shell_dump.is_match(&window) {
-                result.shell_dump = true;
+                found_dump = true;
             }
             for index in matcher.matches(&window).iter() {
                 let name = wanted[index];
-                if !runner_repo_only || !runner_volatile(name) || inside == Some(true) {
-                    result
-                        .reasons
-                        .entry(name.to_owned())
-                        .or_insert_with(|| format!("named in file {}", input.path));
+                if (!runner_repo_only || !runner_volatile(name) || inside == Some(true))
+                    && !result.reasons.contains_key(name)
+                {
+                    matches.insert(index);
                 }
             }
             let keep = overlap.min(window.len());
             tail.clear();
             tail.extend_from_slice(&window[window.len() - keep..]);
         }
-        if read_ok && hasher.finalize().to_hex().as_str() != expected_hash {
+        // A new checkout may have added the name to the file. That is a file change,
+        // not evidence that the previous command depended on this variable.
+        let hash = hasher.finalize().to_hex();
+        let matches_hash = if input.id.starts_with('p') {
+            crate::input::protected_digest(&input.path, hash.as_str()) == expected_hash
+        } else {
+            hash.as_str() == expected_hash
+        };
+        if !read_ok || !matches_hash {
             result.incomplete(inside);
+            continue;
+        }
+        result.shell_dump |= found_dump;
+        for &index in &matches {
+            result.reasons.insert(
+                wanted[index].to_owned(),
+                format!("named in file {}", input.path),
+            );
         }
     }
     result
@@ -486,61 +518,67 @@ pub(crate) fn runner_volatile(name: &str) -> bool {
         .any(|prefix| name.starts_with(prefix))
 }
 
-/// Preserve the retired control prefix's environment classification for existing proofs.
-fn reserved_retired_runtime_control(name: &str) -> bool {
-    const PREFIX: &str = "STOOP_SHIM";
-    name.starts_with(PREFIX)
+/// The control namespace includes new and retired settings. Hook values, in contrast,
+/// are data explicitly passed to the command.
+fn stoop_control(name: &str) -> bool {
+    (name.starts_with("STOOP_") && !crate::run::HOOK_ENV.contains(&name))
         || name.strip_prefix('\0').is_some_and(|hex| {
-            hex.get(..20)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("53544f4f505f5348494d"))
+            hex.get(..12)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("53544f4f505f"))
         })
 }
 
 /// Stoop's own mode selectors are not command inputs unless the command names them.
 pub(crate) fn requires_mention(name: &str) -> bool {
-    runner_volatile(name)
-        || reserved_retired_runtime_control(name)
-        || name == "STOOP_TEST_TRACE_DROP"
-        || crate::envopts::option_variable(name)
-        || matches!(
-            name,
-            "STOOP_FULL"
-                | "STOOP_OFF"
-                | "STOOP_SHADOW"
-                | "STOOP_NO_RECORD"
-                | "STOOP_SPLIT"
-                | "STOOP_SPLIT_GROUP"
-                | "STOOP_DEBUG"
-                | "STOOP_MAX_AGE"
-                | "STOOP_DROP_ON_FAILURE"
-                | "STOOP_LOOKUP_TIMEOUT"
-                | "STOOP_ENV_SCAN_ALL"
-                | "STOOP_ENV_COUNT_ALL"
-                | "STOOP_STORE"
-                | "STOOP_STORE_STATE"
-                | "STOOP_OUTPUTS_STORE"
-                | "STOOP_OUTPUTS_RELAY"
-                | "STOOP_PEER_RELAY"
-                | "STOOP_SCOPE"
-                | "STOOP_RESTORE"
-                | "STOOP_CAPTURE_ALLOW"
-                | "STOOP_SECRET_ENV"
-                | "STOOP_SYNC"
-                | "STOOP_SYNC_WRITE"
-                | "STOOP_PASS"
-                | "STOOP_PASS_MODE"
-                | "STOOP_REPORT"
-                | "STOOP_LEARN_VOLATILE"
-                | "STOOP_ENV_SALT"
-                | "STOOP_REDACT_PATHS"
-                | "STOOP_STRICT_ACTIONS"
-                | "STOOP_DEFAULT_BRANCH"
-                | "STOOP_RUN_NUMBER"
-                | "STOOP_JOB_WORKFLOW_REF"
-                | "STOOP_ALLOW_USES"
-                | "STOOP_MATRIX"
-                | "STOOP_PASS_ENV"
-        )
+    runner_volatile(name) || stoop_control(name)
+}
+
+/// `explain` omits the CLI's own settings, but still explains user-defined
+/// names in the same namespace. This list never decides whether to skip.
+pub(crate) fn internal_setting(name: &str) -> bool {
+    name.starts_with("STOOP_")
+        && (crate::envopts::option_variable(name)
+            || name.starts_with("STOOP_SHIM")
+            || matches!(
+                name,
+                "STOOP_TEST_TRACE_DROP"
+                    | "STOOP_FULL"
+                    | "STOOP_OFF"
+                    | "STOOP_SHADOW"
+                    | "STOOP_NO_RECORD"
+                    | "STOOP_SPLIT"
+                    | "STOOP_SPLIT_GROUP"
+                    | "STOOP_DEBUG"
+                    | "STOOP_DROP_ON_FAILURE"
+                    | "STOOP_LOOKUP_TIMEOUT"
+                    | "STOOP_ENV_SCAN_ALL"
+                    | "STOOP_ENV_COUNT_ALL"
+                    | "STOOP_STORE"
+                    | "STOOP_STORE_STATE"
+                    | "STOOP_OUTPUTS_STORE"
+                    | "STOOP_OUTPUTS_RELAY"
+                    | "STOOP_PEER_RELAY"
+                    | "STOOP_RELAY_MIN_SECONDS"
+                    | "STOOP_SCOPE"
+                    | "STOOP_RESTORE"
+                    | "STOOP_CAPTURE_ALLOW"
+                    | "STOOP_SECRET_ENV"
+                    | "STOOP_SYNC"
+                    | "STOOP_SYNC_WRITE"
+                    | "STOOP_PASS"
+                    | "STOOP_PASS_MODE"
+                    | "STOOP_REPORT"
+                    | "STOOP_LEARN_VOLATILE"
+                    | "STOOP_ENV_SALT"
+                    | "STOOP_REDACT_PATHS"
+                    | "STOOP_STRICT_ACTIONS"
+                    | "STOOP_DEFAULT_BRANCH"
+                    | "STOOP_RUN_NUMBER"
+                    | "STOOP_JOB_WORKFLOW_REF"
+                    | "STOOP_ALLOW_USES"
+                    | "STOOP_MATRIX"
+                    | "STOOP_PASS_ENV"
+            ))
 }
 
 fn direct_reason(
@@ -572,9 +610,9 @@ pub(crate) fn normalized_mention_ignore(patterns: &[String]) -> Vec<String> {
     kept
 }
 
-pub(crate) fn record(
+pub(crate) fn record<'a>(
     root: &Path,
-    inputs: &[Input],
+    inputs: impl IntoIterator<Item = &'a Input> + Clone,
     candidates: &[String],
     mention: &str,
     forced: &[String],
@@ -618,13 +656,14 @@ pub(crate) fn record(
                     .get(i + 1)
                     .is_some_and(|arg| arg.starts_with("/proc/") && arg.ends_with("/environ")))
     }) || inputs
-        .iter()
+        .clone()
+        .into_iter()
         .any(|input| input.path.starts_with("/proc/") && input.path.ends_with("/environ"));
     if dumps_environment {
         return record_full(root, inputs, candidates, mention, forced, mention_ignore);
     }
     let skip = Ignore::only(mention_ignore);
-    let mut scanned = scan(root, inputs, candidates, true, true, &skip);
+    let mut scanned = scan(root, inputs.clone(), candidates, true, true, &skip);
     if scanned.shell_dump {
         return record_full(root, inputs, candidates, mention, forced, mention_ignore);
     }
@@ -664,6 +703,7 @@ pub(crate) fn record(
         hook_enumeration_floor: Some(false),
         hook_floor_legacy: false,
         active_runtime_hooks: None,
+        metadata_only: BTreeSet::new(),
     }
 }
 
@@ -691,14 +731,15 @@ pub(crate) fn record_all(candidates: &[String], mention: &str) -> EnvRelevance {
         hook_enumeration_floor: Some(false),
         hook_floor_legacy: false,
         active_runtime_hooks: None,
+        metadata_only: BTreeSet::new(),
     }
 }
 
 /// Full-environment operations still exclude runner noise unless repository
 /// inputs or the command name it explicitly. An incomplete scan counts it.
-pub(crate) fn record_full(
+pub(crate) fn record_full<'a>(
     root: &Path,
-    inputs: &[Input],
+    inputs: impl IntoIterator<Item = &'a Input>,
     candidates: &[String],
     mention: &str,
     forced: &[String],
@@ -758,6 +799,7 @@ pub(crate) fn current(
         return None;
     }
     let skip = Ignore::only(&wanted);
+    let inputs = content_inputs(inputs, &saved.metadata_only);
     if saved.full_environment {
         let ignored: BTreeSet<&str> = saved.ignored.iter().map(String::as_str).collect();
         let mut reasons = BTreeMap::new();
@@ -781,6 +823,8 @@ pub(crate) fn current(
             for name in new_names {
                 if let Some(reason) = scanned.reasons.get(&name) {
                     reasons.insert(name, reason.clone());
+                } else if !scanned.complete_for(&name) {
+                    reasons.insert(name, "input scan incomplete; counted conservatively".into());
                 }
             }
         }
@@ -1075,7 +1119,7 @@ mod tests {
     }
 
     #[test]
-    fn no_hook_full_environment_keeps_main_incomplete_scan_behavior() {
+    fn full_environment_cannot_exclude_a_new_name_on_an_incomplete_scan() {
         let fixture = Fixture::new();
         let unreadable = Input {
             path: "unreadable".into(),
@@ -1102,7 +1146,69 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(!current.contains_key("GITHUB_APPEARED"));
+        assert_eq!(
+            current["GITHUB_APPEARED"],
+            "input scan incomplete; counted conservatively"
+        );
+    }
+
+    #[test]
+    fn a_new_name_in_replacement_bytes_is_not_evidence_of_a_previous_read() {
+        let fixture = Fixture::new();
+        let input = fixture.file("script", b"original bytes");
+        let candidates = names(&["GITHUB_SHA", "STOOP_IGNORE_ENV"]);
+        fs::write(fixture.0.join("script"), b"GITHUB_SHA STOOP_IGNORE_ENV").unwrap();
+        for command in ["run", "printenv"] {
+            let saved = record(&fixture.0, &[], &[], command, &[]);
+            let reasons = current(
+                &fixture.0,
+                std::slice::from_ref(&input),
+                &saved,
+                &candidates,
+                command,
+                &[],
+                &[],
+            )
+            .unwrap();
+            for key in &candidates {
+                assert_eq!(
+                    reasons[key],
+                    "input scan incomplete; counted conservatively"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn metadata_does_not_introduce_names_or_environment_dumps() {
+        let fixture = Fixture::new();
+        let files = [fixture.file("note", b"export\nGITHUB_EVENT_PATH STOOP_RELAY_MIN_SECONDS")];
+        let names = names(&["GITHUB_EVENT_PATH", "STOOP_RELAY_MIN_SECONDS", "UNRELATED"]);
+        let only_stats = BTreeSet::from(["note".to_owned()]);
+        let mut saved = super::record(
+            &fixture.0,
+            content_inputs(&files, &only_stats),
+            &[],
+            "run",
+            &[],
+            &[],
+        );
+        saved.metadata_only = only_stats;
+        let saved: EnvRelevance =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert!(!saved.full_environment);
+        assert!(current(&fixture.0, &files, &saved, &names, "run", &[], &[])
+            .unwrap()
+            .is_empty());
+        let read = record(&fixture.0, &files, &names, "run", &[]);
+        assert!(read.full_environment);
+        assert!(names.iter().all(|name| read.reasons.contains_key(name)));
+        assert!(record_full(&fixture.0, &[], &names, "printenv", &[])
+            .reasons
+            .contains_key("UNRELATED"));
+        assert!(!record_full(&fixture.0, &[], &names, "printenv", &[])
+            .reasons
+            .contains_key("STOOP_RELAY_MIN_SECONDS"));
     }
 
     #[test]

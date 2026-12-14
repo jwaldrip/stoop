@@ -18,7 +18,13 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.14.2</h2>
+<h2 id="shipped">Released in 0.14.3</h2>
+<ul>
+  <li>Listing a file or checking its attributes no longer makes the overlay treat names in its text as <a href="environment.html">environment dependencies</a>. Stoop also checks new names against the version the command read. Unmentioned runner and Stoop controls need no ignore list.</li>
+  <li>Commands that read protected inputs can <a href="ci.html#relay">share their passes</a> by repository-relative name and fingerprint. A file that appears, changes or disappears makes the command run again, even when Git ignores it. A required log that cannot be replayed still prevents a skip.</li>
+</ul>
+
+<h2 id="release-0-14-2">Released in 0.14.2</h2>
 <ul>
   <li>When the path guard keeps a pass out of the relay, the log, the job summary and <code>stoop: totals</code> now say which kinds of protected name its proof held and how, as counts only: never a file name, a fragment of one or a hash. See <a href="ci.html#guard-diagnostics">why the path guard kept a pass out</a>. What the guard refuses is unchanged.</li>
 </ul>

@@ -5469,8 +5469,7 @@ fn lookup_worker(
                     for name in cx.env_now.keys() {
                         if env_is_included(o, name)
                             && !env.reasons.contains_key(name)
-                            && !(name.starts_with("STOOP_")
-                                && crate::env_relevance::requires_mention(name))
+                            && !crate::env_relevance::internal_setting(name)
                             && !maintenance.is_some_and(|count| maintenance_override(name, count))
                         {
                             eprintln!(
@@ -6180,7 +6179,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
     match assemble(root, &real_root, &trace, &ignore) {
         Ok(Assembled {
             mut inputs,
-            missing_configs,
             collapsed_protected_read,
             outputs,
             removed,
@@ -6203,10 +6201,22 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             env_candidates.sort();
             env_candidates.dedup();
             let mention = command_mentions(o);
+            // Bind the current observation, not a cache witness from an earlier pass.
+            // A directory walk can stat thousands of files without consuming their bytes.
+            let metadata_only = if trace.overlay_view.is_some() {
+                stats
+                    .iter()
+                    .filter(|stat| !stat.content)
+                    .map(|stat| stat.key.clone())
+                    .collect()
+            } else {
+                BTreeSet::new()
+            };
+            let read_inputs = crate::env_relevance::content_inputs(&inputs, &metadata_only);
             let mut relevance = if hook.is_some() || trace.reads_full_environment {
                 crate::env_relevance::record_full(
                     root,
-                    &inputs,
+                    read_inputs,
                     &env_candidates,
                     &mention,
                     &o.env,
@@ -6215,13 +6225,14 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             } else {
                 crate::env_relevance::record(
                     root,
-                    &inputs,
+                    read_inputs,
                     &env_candidates,
                     &mention,
                     &o.env,
                     &o.env_mention_ignore,
                 )
             };
+            relevance.metadata_only = metadata_only;
             relevance.write_targets =
                 Some(persistent_write_targets(root, &trace.file_command_writes));
             // The Actions event payload is a proof input when the command can read it: env-relevance
@@ -6230,6 +6241,8 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             match event_payload_input(&relevance.reasons, env_str("GITHUB_EVENT_PATH").as_deref()) {
                 Ok(Some(input)) => {
                     if inputs.iter().all(|known| known.path != input.path) {
+                        // A synthetic dependency is not a command read for future name scans.
+                        relevance.metadata_only.insert(input.path.clone());
                         inputs.push(input);
                         inputs.sort_by(|a, b| a.path.cmp(&b.path));
                     }
@@ -6290,7 +6303,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 env_excluded: policy.excluded,
                 env_learned: Some(policy.learned),
                 inputs,
-                missing_configs,
                 collapsed_protected_read,
                 outputs,
                 probes,
@@ -7457,6 +7469,17 @@ fn overlay_result(
         Err(error) => Ok((error.status, Some(error.source.to_string()))),
     }
 }
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn host_still_in_use(refusal: &mut Option<String>) {
+    const MSG: &str = "overlay host remained in use after shutdown";
+    if let Some(reason) = refusal {
+        reason.push_str("; ");
+        reason.push_str(MSG);
+    } else {
+        *refusal = Some(MSG.into());
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn launch_linux_overlay(
     spec: &crate::overlay::launch::LaunchSpec,
@@ -7673,7 +7696,7 @@ fn launch_overlay(
     let mut trace = match Arc::try_unwrap(host) {
         Ok(host) => crate::overlay::trace_adapter::into_trace(host, code, kind),
         Err(_) => {
-            refusal = Some("overlay host remained in use after shutdown".into());
+            host_still_in_use(&mut refusal);
             Trace {
                 status: code,
                 exit_kind: kind,
@@ -7753,7 +7776,7 @@ fn launch_overlay(
     let mut trace = match Arc::try_unwrap(host) {
         Ok(host) => host.finish(),
         Err(_) => {
-            refusal = Some("overlay host remained in use after shutdown".into());
+            host_still_in_use(&mut refusal);
             Trace::default()
         }
     };
@@ -8010,6 +8033,7 @@ fn seconds(mtime_ns: i128) -> i64 {
 }
 
 fn file_hash(id: &str) -> Option<&str> {
+    let id = id.strip_prefix('p').unwrap_or(id);
     id.strip_prefix("f:").or_else(|| id.strip_prefix("x:"))
 }
 
@@ -8089,7 +8113,6 @@ mod stale_stat_tests {
 
 pub(crate) struct Assembled {
     pub(crate) inputs: Vec<Input>,
-    pub(crate) missing_configs: BTreeSet<String>,
     pub(crate) collapsed_protected_read: bool,
     pub(crate) outputs: Vec<Input>,
     removed: Vec<String>,
@@ -8192,7 +8215,6 @@ pub(crate) fn assemble(
     let written: BTreeSet<String> = trace.keys.values().cloned().collect();
     let BuiltInputs {
         mut inputs,
-        missing_configs,
         collapsed_protected_read,
         reasons: read_reasons,
         stats,
@@ -8218,7 +8240,6 @@ pub(crate) fn assemble(
     }
     Ok(Assembled {
         inputs,
-        missing_configs,
         collapsed_protected_read,
         outputs,
         removed,
@@ -8429,7 +8450,6 @@ pub fn build_inputs(
 
 struct BuiltInputs {
     inputs: Vec<Input>,
-    missing_configs: BTreeSet<String>,
     collapsed_protected_read: bool,
     reasons: Vec<String>,
     stats: Vec<RecordedStat>,
@@ -8679,7 +8699,11 @@ fn build_inputs_with(
                 Some(physical) => real_root.join(physical),
                 None => path.clone(),
             };
-            if crate::input::counts_as_tracked(names, rel, &abs, *listed) {
+            // A protected file has to be rechecked even when Git ignores it.
+            // Keep the leaf, rather than projecting a real read onto an absent parent.
+            if crate::input::counts_as_tracked(names, rel, &abs, *listed)
+                || (physical_key.is_some() && crate::capture_guard::protected_input(key))
+            {
                 return true;
             }
             let base = if physical_key.is_some() {
@@ -8727,7 +8751,9 @@ fn build_inputs_with(
         // A Git OID names the blob at the input's own tree path. A read reached through
         // another spelling (a directory alias) keeps its evidence but claims no OID.
         let names_tree_path = physical_key.as_deref() == Some(key.as_str());
-        let with_oid = names_tree_path && basis.is_some_and(|basis| basis.allows_oid());
+        let protected = physical_key.is_some() && crate::capture_guard::protected_input(key);
+        let with_oid =
+            !protected && names_tree_path && basis.is_some_and(|basis| basis.allows_oid());
         let need_names = trace
             .listings
             .get(path)
@@ -8744,6 +8770,11 @@ fn build_inputs_with(
             _ => id,
         };
         let id = id.map(|(id, oid)| {
+            if protected && id != "a" {
+                if let Some(fingerprint) = crate::input::protected_identity(key, &id) {
+                    return (fingerprint, None, None);
+                }
+            }
             // Evidence describes a file's attributes even when conversion or a
             // length-changing read prevents a raw Git OID from being emitted.
             let oid_basis = (id.starts_with("f:") || id.starts_with("x:"))
@@ -8759,8 +8790,16 @@ fn build_inputs_with(
     let debug = std::env::var_os("STOOP_DEBUG").is_some();
     let mut skipped = Vec::new();
     let mut changed: Option<&str> = None;
-    for ((path, key, inside, listed, _, content), (id, post)) in cands.iter().zip(ids) {
-        match compare_candidate(trace, path, *listed, &post) {
+    for ((path, key, inside, listed, physical_key, content), (id, post)) in cands.iter().zip(ids) {
+        let comparison = compare_candidate(trace, path, *listed, &post);
+        let witnessed_absence = matches!(post, trace::identity::Post::Absent)
+            && matches!(comparison, Ok(None))
+            && trace
+                .seen
+                .as_ref()
+                .and_then(|seen| seen.get(path))
+                .is_some_and(|o| matches!(o.seen, trace::identity::Seen::Absent) && !o.appeared);
+        match comparison {
             Ok(Some(reason)) if debug => skipped.push((key.as_str(), reason)),
             Ok(_) => {}
             Err(()) => {
@@ -8769,7 +8808,13 @@ fn build_inputs_with(
                 }
             }
         }
-        if let Some((id, oid, oid_basis)) = id {
+        if let Some((mut id, oid, oid_basis)) = id {
+            if witnessed_absence
+                && physical_key.is_some()
+                && crate::capture_guard::protected_input(key)
+            {
+                id = "n".to_owned();
+            }
             if let (true, trace::identity::Post::File { stat, .. }) = (*inside, &post) {
                 if let Some(existing) = stats.get_mut(key.as_str()) {
                     existing.content |= *content;
@@ -8818,29 +8863,8 @@ fn build_inputs_with(
         });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
-    // An empty Git index projects even a root lookup onto a marker. For
-    // each conventional name, require the original failed lookup as well
-    // as a real absence now, regardless of which route produced the input.
-    #[cfg(unix)]
-    let missing_configs = out
-        .iter()
-        .filter(|i| i.id == "a" && crate::capture_guard::standard_config_probe(&i.path))
-        .filter(|i| {
-            let path = root.join(&i.path);
-            trace.seen.is_some()
-                && matches!(
-                    compare_candidate(trace, &path, false, &trace::identity::Post::Absent),
-                    Ok(None)
-                )
-                && std::fs::symlink_metadata(path).is_err_and(|e| crate::oid_attrs::is_absent(&e))
-        })
-        .map(|i| i.path.clone())
-        .collect();
-    #[cfg(not(unix))]
-    let missing_configs = BTreeSet::new();
     Ok(BuiltInputs {
         inputs: out,
-        missing_configs,
         collapsed_protected_read,
         reasons,
         stats: stats.into_values().collect(),
@@ -8862,10 +8886,14 @@ mod flag_tests {
                 status,
             };
         let status = std::process::ExitStatus::from_raw(7 << 8);
-        let (result, veto) =
+        let (result, mut veto) =
             super::overlay_result(Err(failure(true, true, Some(status))), Ok(())).unwrap();
         assert_eq!(result.unwrap().code(), Some(7));
-        assert!(veto.is_some());
+        super::host_still_in_use(&mut veto);
+        assert_eq!(
+            veto.as_deref(),
+            Some("launcher failed; overlay host remained in use after shutdown")
+        );
         assert!(
             super::overlay_result(Err(failure(true, true, None)), Ok(()))
                 .unwrap()
@@ -10161,7 +10189,6 @@ mod lookup_seen_tests {
             shell_identity: None,
             provenance: Some(trace::Provenance::overlay()),
             env,
-            missing_configs: BTreeSet::new(),
             collapsed_protected_read: false,
             inputs: vec![],
             outputs: vec![],

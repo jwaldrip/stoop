@@ -404,7 +404,7 @@ fn selected_pack_handles_mismatches_sanitized_collisions_and_cli_validation() {
 }
 
 #[test]
-fn missing_config_replays_from_a_cold_store_until_git_tracks_it() {
+fn missing_config_replays_from_a_cold_store_until_it_appears_even_outside_git() {
     let work = Workspace::new();
     support::git(&work.root, &["init", "-q"]);
     let script = "cat .npmrc >/dev/null 2>&1 || :";
@@ -416,7 +416,7 @@ fn missing_config_replays_from_a_cold_store_until_git_tracks_it() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|i| i["path"] == ".npmrc" && i["id"] == "a"));
+        .any(|i| i["path"] == ".npmrc" && i["id"] == "n"));
     let payload = work.base.join("payload");
     let packed = work.pack(
         &payload,
@@ -458,7 +458,6 @@ fn missing_config_replays_from_a_cold_store_until_git_tracks_it() {
         "registry=https://example.invalid/",
     )
     .unwrap();
-    support::git(&work.root, &["add", "-f", "--", ".npmrc"]);
     let changed = run();
     assert!(changed.status.success(), "{}", text(&changed));
     assert!(
@@ -470,66 +469,142 @@ fn missing_config_replays_from_a_cold_store_until_git_tracks_it() {
 }
 
 #[test]
-fn an_untracked_directory_cannot_hide_a_config_read_from_the_packer() {
-    let work = Workspace::new();
-    support::git(&work.root, &["init", "-q"]);
-    fs::create_dir(work.root.join("temp")).unwrap();
-    fs::write(work.root.join("temp/.env"), "fixture").unwrap();
-    work.record(
-        "check",
-        "cat .npmrc 2>/dev/null || cat temp/.env >/dev/null",
-    );
-    let stored = read_proof_file(&work.root.join(".stoop/proofs/check.json"));
-    let proof = &stored["proofs"][0];
-    assert_eq!(proof["missing_configs"], serde_json::json!([".npmrc"]));
-    let into = work.base.join("payload");
-    let out = work.pack(&into, &["--key", "check", "--proof", &proof_digest(proof)]);
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("1 path, 0 text"), "{}", text(&out));
-    assert!(!into.exists());
-}
-
-#[test]
-fn real_config_reads_stay_private_even_when_git_records_an_absence() {
-    for mode in ["tracked", "untracked", "ignored"] {
+fn protected_reads_travel_by_fingerprint_and_changes_force_execution() {
+    for mode in ["tracked", "untracked", "ignored", "nested"] {
         let work = Workspace::new();
         support::git(&work.root, &["init", "-q"]);
+        let rel = if mode == "nested" {
+            "temp/.env.test"
+        } else {
+            ".npmrc"
+        };
+        fs::create_dir(work.root.join("temp")).unwrap();
         fs::write(
             work.root.join(".gitignore"),
-            if mode == "ignored" { ".npmrc" } else { "" },
+            if mode == "ignored" { rel } else { "" },
         )
         .unwrap();
         support::git(&work.root, &["add", ".gitignore"]);
-        fs::write(
-            work.root.join(".npmrc"),
-            "registry=https://example.invalid/",
-        )
-        .unwrap();
+        let file = work.root.join(rel);
+        fs::write(&file, "private fixture number one").unwrap();
         if mode == "tracked" {
-            support::git(&work.root, &["add", "-f", "--", ".npmrc"]);
+            support::git(&work.root, &["add", "-f", "--", rel]);
         }
-        work.record("check", "cat .npmrc >/dev/null");
-        let stored = read_proof_file(&work.root.join(".stoop/proofs/check.json"));
+        let script = format!("cat {rel} >/dev/null");
+        let run = || {
+            work.stoop()
+                .args(["run", "--key", "check", "--", "sh", "-c", &script])
+                .output()
+                .unwrap()
+        };
+        work.record("check", &script);
+        let store = work.root.join(".stoop");
+        let stored = read_proof_file(&store.join("proofs/check.json"));
         let proof = &stored["proofs"][0];
-        let config = proof["inputs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|i| i["path"] == ".npmrc")
-            .unwrap();
-        assert_eq!(config["id"] == "a", mode != "tracked", "{mode}");
-        fs::remove_file(work.root.join(".npmrc")).unwrap();
         let into = work.base.join("payload");
         let out = work.pack(&into, &["--key", "check", "--proof", &proof_digest(proof)]);
-        assert!(out.status.success(), "{}", text(&out));
         assert!(
-            text(&out).contains("1 path, 0 text"),
+            out.status.success() && text(&out).contains("packed 1 proofs"),
             "{mode}: {}",
             text(&out)
         );
-        assert!(!text(&out).contains(".npmrc"));
-        assert!(!into.exists());
+        let packed = fs::read_to_string(into.join("proofs/check.json")).unwrap();
+        assert!(!packed.contains("private fixture number one"));
+        assert!(!text(&out).contains(rel));
+        fs::rename(&store, work.base.join("old")).unwrap();
+        let merge = work
+            .stoop()
+            .args([
+                "store", "merge", "--store", ".stoop", "--key", "check", "--from",
+            ])
+            .arg(&into)
+            .output()
+            .unwrap();
+        assert!(merge.status.success(), "{}", text(&merge));
+        let same = run();
+        assert!(
+            same.status.success() && text(&same).contains("stoop: skip check:"),
+            "{mode}: {}",
+            text(&same)
+        );
+        fs::write(file, "private fixture number two").unwrap();
+        let changed = run();
+        assert!(
+            changed.status.success() && text(&changed).contains("stoop: run check:"),
+            "{mode}: {}",
+            text(&changed)
+        );
     }
+}
+
+#[test]
+fn salted_protected_input_has_no_plain_hash_and_still_matches_a_cold_lookup() {
+    let work = Workspace::new();
+    let bytes = b"test-only input fixture";
+    fs::write(work.root.join(".env.fixture"), bytes).unwrap();
+    let run = |salt: &str| {
+        work.stoop()
+            .env("STOOP_ENV_SALT", salt)
+            .args([
+                "run",
+                "--key",
+                "salted",
+                "--",
+                "sh",
+                "-c",
+                "cat .env.fixture >/dev/null",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = run("fixture salt");
+    assert!(first.status.success() && text(&first).contains("stoop: recorded "));
+    let data = fs::read_to_string(work.root.join(".stoop/proofs/salted.json")).unwrap();
+    assert!(!data.contains("fixture salt") && !data.contains("test-only input fixture"));
+    assert!(!data.contains(blake3::hash(bytes).to_hex().as_str()));
+    assert!(text(&run("fixture salt")).contains("stoop: skip salted:"));
+    assert!(text(&run("different salt")).contains("stoop: run salted:"));
+    assert!(text(&run("")).contains("stoop: run salted:"));
+}
+
+#[test]
+fn secret_environment_values_are_compared_without_publishing_them() {
+    let work = Workspace::new();
+    let run = |value: Option<&str>| {
+        let mut command = work.stoop();
+        command.env_remove("MY_TEST_SECRET_TOKEN");
+        if let Some(value) = value {
+            command.env("MY_TEST_SECRET_TOKEN", value);
+        }
+        command
+            .args([
+                "run",
+                "--key",
+                "secret-env",
+                "--",
+                "sh",
+                "-c",
+                "test -n \"$MY_TEST_SECRET_TOKEN\" || :",
+            ])
+            .output()
+            .unwrap()
+    };
+    let value = "private-environment-fixture";
+    let first = run(Some(value));
+    assert!(first.status.success() && text(&first).contains("stoop: recorded "));
+    let into = work.base.join("payload");
+    let out = work.pack(&into, &[]);
+    assert!(
+        out.status.success() && text(&out).contains("packed 1 proofs"),
+        "{}",
+        text(&out)
+    );
+    let packed = fs::read_to_string(into.join("proofs/secret-env.json")).unwrap();
+    assert!(!packed.contains(value) && !text(&out).contains(value));
+    assert!(text(&run(Some(value))).contains("stoop: skip secret-env:"));
+    assert!(text(&run(Some("another-environment-fixture"))).contains("stoop: run secret-env:"));
+    assert!(text(&run(None)).contains("stoop: run secret-env:"));
+    assert!(text(&run(Some("newly-set-environment-fixture"))).contains("stoop: run secret-env:"));
 }
 
 #[test]
@@ -559,7 +634,6 @@ fn secret_guard_refusals_report_path_vs_text_counts_without_leaking_names_or_pat
     write_proof_file(&text_file, &text_json);
     let text_digest = proof_digest(&text_json["proofs"][0]);
 
-    fs::write(work.root.join(".env"), "TOP_SECRET=1\n").unwrap();
     let path_out = work
         .stoop()
         .args([
@@ -569,7 +643,7 @@ fn secret_guard_refusals_report_path_vs_text_counts_without_leaking_names_or_pat
             "--",
             "sh",
             "-c",
-            "cat .env >/dev/null",
+            "printf 'fixture' > .env",
         ])
         .output()
         .unwrap();
@@ -860,7 +934,6 @@ fn guard_scenario(tracked_file: bool, key: &str, script: &str) -> (Workspace, St
         &["--key", key, "--proof", &proof_digest(&stored["proofs"][0])],
     );
     assert!(out.status.success(), "{}", text(&out));
-    assert!(!into.exists(), "{key} was packed");
     let report = text(&out);
     assert_names_absent(&report);
     (work, report)
@@ -868,30 +941,18 @@ fn guard_scenario(tracked_file: bool, key: &str, script: &str) -> (Workspace, St
 
 #[test]
 fn guard_counts_tell_how_each_proof_held_a_protected_name_without_naming_it() {
-    // A lookup of a protected-looking name that does not exist.
-    let (_work, absent) =
-        guard_scenario(false, "absent", "cat .env.zzprivate >/dev/null 2>&1 || :");
-    assert!(
-        absent.contains("1 the secret guard refused (1 path, 0 text)"),
-        "{absent}"
-    );
-    assert_eq!(
-        guard_line(&absent),
-        Some("untracked-marker/env-file=1"),
-        "{absent}"
-    );
-
-    // A read of a protected file Git tracks.
-    let (_work, tracked) = guard_scenario(
-        true,
-        "tracked",
-        "cat zzdir/credentials-zzcreds.yml >/dev/null",
-    );
-    assert_eq!(
-        guard_line(&tracked),
-        Some("tracked-input/credentials-name=1"),
-        "{tracked}"
-    );
+    for (tracked, key, cmd) in [
+        (false, "absent", "cat .env.zzprivate >/dev/null 2>&1 || :"),
+        (
+            true,
+            "tracked",
+            "cat zzdir/credentials-zzcreds.yml >/dev/null",
+        ),
+    ] {
+        let (_work, report) = guard_scenario(tracked, key, cmd);
+        assert!(report.contains("packed 1 proofs"), "{report}");
+        assert_eq!(guard_line(&report), None);
+    }
 
     // A write of a protected-looking output.
     let (_work, written) = guard_scenario(
@@ -924,30 +985,16 @@ fn the_whole_store_adds_the_counts_of_every_refused_proof() {
     let bulk = work.pack(&into, &["--min-seconds", "0"]);
     let report = text(&bulk);
     assert!(bulk.status.success(), "{report}");
-    assert!(!into.exists(), "{report}");
     assert!(
-        report.contains("3 the secret guard refused (3 path, 0 text)"),
+        report.contains("packed 2 proofs under 2 commands"),
         "{report}"
     );
-    // An observer may report reads a command did not make, so a count can exceed the one planted
-    // for its command; each planted class must be there and no other class may be.
-    let counts = guard_line(&report).unwrap_or_default();
-    let mut found = std::collections::BTreeMap::new();
-    for item in counts.split(", ") {
-        let (key, count) = item.split_once('=').unwrap_or((item, "0"));
-        found.insert(key, count.parse::<u32>().unwrap_or(0));
-    }
-    for key in [
-        "output/key-material",
-        "tracked-input/credentials-name",
-        "untracked-marker/env-file",
-    ] {
-        assert!(
-            found.remove(key).is_some_and(|count| count >= 1),
-            "{key}: {report}"
-        );
-    }
-    assert!(found.is_empty(), "unplanted classes {found:?}: {report}");
+    assert!(
+        report.contains("1 the secret guard refused (1 path, 0 text)"),
+        "{report}"
+    );
+    assert_eq!(guard_line(&report), Some("output/key-material=1"));
+    assert!(!into.join("proofs/written.json").exists());
     assert_names_absent(&report);
 }
 

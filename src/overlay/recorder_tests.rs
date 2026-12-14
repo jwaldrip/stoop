@@ -1231,20 +1231,26 @@ fn config_that_appeared_during_the_run_cannot_be_a_witnessed_miss() {
 
 #[cfg(unix)]
 #[test]
-fn a_protected_read_under_an_untracked_parent_keeps_a_veto_not_the_name() {
+fn a_protected_read_under_an_untracked_parent_binds_the_file_itself() {
     let fixture = git_checkout(
         &[("d/a", b"tracked"), ("scratch/.env", b"untracked")],
         &["d/a"],
     );
-    let recorded = record_with(&fixture, |host| {
-        lookup_absent(host, "d/.npmrc");
-        read_path(host, "scratch/.env");
-    })
-    .unwrap();
-    assert!(recorded.missing_configs.contains("d/.npmrc"));
-    assert!(held_as_absent(&recorded.inputs, "scratch"));
-    assert!(!input_has(&recorded.inputs, "scratch/.env"));
-    assert!(recorded.collapsed_protected_read);
+    let recorded = record_with(&fixture, |host| read_path(host, "scratch/.env")).unwrap();
+    let input = recorded
+        .inputs
+        .iter()
+        .find(|i| i.path == "scratch/.env")
+        .unwrap();
+    assert!(input.id.starts_with("pf:"));
+    assert!(input.oid.is_none() && input.oid_basis.is_none());
+    assert!(!recorded.collapsed_protected_read);
+    assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+    std::fs::write(fixture.0.join("scratch/.env"), b"changed").unwrap();
+    let changed = crate::input::verify(&fixture.0, &recorded.inputs, true);
+    assert!(changed
+        .iter()
+        .any(|i| i.path == "scratch/.env" && i.why == "changed"));
 }
 
 #[cfg(unix)]
@@ -1252,14 +1258,16 @@ fn a_protected_read_under_an_untracked_parent_keeps_a_veto_not_the_name() {
 fn an_empty_index_preserves_a_root_config_lookup() {
     let fixture = git_checkout(&[], &[]);
     let recorded = record_with(&fixture, |host| lookup_absent(host, "/.npmrc")).unwrap();
-    assert!(held_as_absent(&recorded.inputs, ".npmrc"));
-    assert!(recorded.missing_configs.contains(".npmrc"));
+    assert!(recorded
+        .inputs
+        .iter()
+        .any(|i| i.path == ".npmrc" && i.id == "n"));
     assert!(!recorded.collapsed_protected_read);
 }
 
 #[cfg(unix)]
 #[test]
-fn only_observed_config_misses_get_publication_evidence() {
+fn protected_lookups_distinguish_real_reads_from_missing_files() {
     let fixture = git_checkout(&[("d/a", b"tracked"), ("d/.env", b"untracked")], &["d/a"]);
     let recorded = record_with(&fixture, |host| {
         lookup_absent(host, "d/.npmrc");
@@ -1267,15 +1275,24 @@ fn only_observed_config_misses_get_publication_evidence() {
         read_path(host, "d/.env");
     })
     .unwrap();
-    for name in ["d/.npmrc", "d/.env.private", "d/.env"] {
-        assert!(held_as_absent(&recorded.inputs, name));
+    let verify = || crate::input::verify(&fixture.0, &recorded.inputs, true);
+    assert!(verify().is_empty());
+    for name in ["d/.npmrc", "d/.env.private"] {
+        assert!(recorded
+            .inputs
+            .iter()
+            .any(|i| i.path == name && i.id == "n"));
+        std::fs::write(fixture.0.join(name), b"appeared").unwrap();
+        assert!(verify()
+            .iter()
+            .any(|i| i.path == name && i.why == "appeared"));
+        std::fs::remove_file(fixture.0.join(name)).unwrap();
+        assert!(verify().is_empty());
     }
-    assert_eq!(recorded.missing_configs, ["d/.npmrc".into()].into());
-    assert!(crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
-    std::fs::write(fixture.0.join("d/.npmrc"), b"tracked").unwrap();
-    git_ok(&fixture.0, &["add", "-f", "--", "d/.npmrc"]);
-    let changed = crate::input::verify(&fixture.0, &recorded.inputs, true);
-    assert!(changed.iter().any(|item| item.path == "d/.npmrc"));
+    std::fs::remove_file(fixture.0.join("d/.env")).unwrap();
+    assert!(verify()
+        .iter()
+        .any(|i| i.path == "d/.env" && i.why == "removed"));
 }
 
 #[cfg(unix)]

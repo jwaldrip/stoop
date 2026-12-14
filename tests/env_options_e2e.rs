@@ -307,6 +307,67 @@ fn commands_that_are_not_ci_steps_ignore_the_variables() {
     assert!(out.status.success(), "{}", text(&out));
 }
 
+#[test]
+fn only_commands_that_read_the_file_inherit_its_environment_mentions() {
+    let w = Ws::new("stat-vs-read");
+    w.write(
+        "notes",
+        "GITHUB_EVENT_PATH GITHUB_SHA STOOP_IGNORE_ENV STOOP_RELAY_MIN_SECONDS\n",
+    );
+    w.write("unrelated", "GITHUB_EVENT_NAME\n");
+    support::git(&w.root, &["init", "-q"]);
+    support::git(&w.root, &["add", "notes", "unrelated", "in.txt"]);
+    let event = w.outside("event");
+    fs::write(&event, "pull_request").unwrap();
+    let path = event.to_str().unwrap();
+    let initial = [("GITHUB_EVENT_PATH", path), ("GITHUB_SHA", "first")];
+    let changed = [
+        ("GITHUB_EVENT_PATH", path),
+        ("GITHUB_SHA", "second"),
+        ("GITHUB_EVENT_NAME", "merge_group"),
+        ("STOOP_IGNORE_ENV", "UNUSED"),
+        ("STOOP_RELAY_MIN_SECONDS", "0"),
+    ];
+    let stat = "stat -c %s notes >/dev/null; cat in.txt";
+    let read = "cat notes";
+    w.record(&[], &initial, stat);
+    w.record(&[], &initial, read);
+    fs::write(&event, "merge_group").unwrap();
+    let repeat = w.stoop("run", &[], &changed, stat);
+    assert!(
+        repeat.status.success() && text(&repeat).contains("stoop: skip "),
+        "{}",
+        text(&repeat)
+    );
+    assert_eq!(repeat.stdout, b"one");
+    assert!(
+        !w.would_skip(&[], &initial, read),
+        "referenced event changed"
+    );
+    fs::write(&event, "pull_request").unwrap();
+    assert!(w.would_skip(&[], &initial, read));
+    assert!(!w.would_skip(&[], &changed, read));
+    assert!(!w.would_skip(&["--env", "GITHUB_SHA"], &changed, stat));
+    w.write("notes", "different size");
+    assert!(!w.would_skip(&[], &initial, stat));
+    fs::remove_file(event).unwrap();
+}
+
+#[test]
+fn an_unmentioned_control_added_after_a_full_environment_scan_is_not_a_dependency() {
+    let w = Ws::new("retired-controls");
+    let script = "printenv > /dev/null; cat in.txt";
+    w.record(&[], &[], script);
+    for name in [
+        "STOOP_RELAY_MIN_SECONDS",
+        "STOOP_FUTURE_CONTROL",
+        "GITHUB_SHA",
+    ] {
+        assert!(w.would_skip(&[], &[(name, "1")], script), "{name}");
+    }
+    assert!(!w.would_skip(&[], &[("REAL_SETTING", "1")], script));
+}
+
 const WORKFLOW: &str = "run: echo $GITHUB_RUN_ID\n";
 
 #[test]

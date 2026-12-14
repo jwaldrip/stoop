@@ -807,7 +807,6 @@ mod tests {
                 contract: Some(2),
             }),
             env: BTreeMap::new(),
-            missing_configs: Default::default(),
             collapsed_protected_read: false,
             inputs: vec![input::Input {
                 path: "a.txt".into(),

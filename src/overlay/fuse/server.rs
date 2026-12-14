@@ -7,6 +7,7 @@ use super::{
 use crate::overlay::{Bind, Endpoint, Host, Running, Server};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -49,6 +50,7 @@ impl Drop for InFlight {
 struct Active {
     endpoint: Endpoint,
     stop: Arc<AtomicBool>,
+    wake: Option<UnixStream>,
     requests: RequestGate,
     threads: Vec<JoinHandle<()>>,
 }
@@ -63,12 +65,18 @@ impl Running for Active {
         let (lock, _) = &*self.requests;
         lock.lock().unwrap_or_else(|e| e.into_inner()).stopping = true;
         self.stop.store(true, Ordering::Release);
+        // Closing one writer wakes every idle export, including one about to poll.
+        // A blocked host call must still finish within the original shutdown bound.
+        drop(self.wake.take());
         let deadline = Instant::now() + Duration::from_millis(100);
         while !self.threads.iter().all(JoinHandle::is_finished) {
             if Instant::now() >= deadline {
+                let active = lock.lock().unwrap_or_else(|e| e.into_inner()).in_flight;
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "FUSE transport threads have not stopped",
+                    format!(
+                        "FUSE transport threads have not stopped (requests in flight: {active})"
+                    ),
                 ));
             }
             thread::sleep(Duration::from_millis(1));
@@ -135,6 +143,8 @@ impl Server for FuseServer {
             .map(duplicate)
             .collect::<io::Result<Vec<_>>>()?;
         let stop = Arc::new(AtomicBool::new(false));
+        let (wake, receiver) = UnixStream::pair()?;
+        let receiver = Arc::new(receiver);
         let mut active = Active {
             endpoint: Endpoint {
                 bind,
@@ -142,6 +152,7 @@ impl Server for FuseServer {
                 secret: String::new(),
             },
             stop: Arc::clone(&stop),
+            wake: Some(wake),
             requests: Arc::new((Mutex::new(Requests::default()), Condvar::new())),
             threads: Vec::new(),
         };
@@ -151,9 +162,10 @@ impl Server for FuseServer {
             state.mapped_gid = mapped_gid;
             let state = Arc::new(state);
             let stopped = Arc::clone(&stop);
+            let receiver = Arc::clone(&receiver);
             let thread = thread::Builder::new()
                 .name(format!("stoop-fuse-{export}"))
-                .spawn(move || serve(fd, state, stopped, requests))?;
+                .spawn(move || serve(fd, state, stopped, requests, receiver))?;
             active.threads.push(thread);
         }
         Ok(Box::new(active))
@@ -233,28 +245,42 @@ fn connection_gone(error: &io::Error) -> bool {
     )
 }
 
-fn serve(fd: OwnedFd, state: Arc<State>, stop: Arc<AtomicBool>, gate: RequestGate) {
+fn serve(
+    fd: OwnedFd,
+    state: Arc<State>,
+    stop: Arc<AtomicBool>,
+    gate: RequestGate,
+    receiver: Arc<UnixStream>,
+) {
     let _transport_exit = TransportExit(Arc::clone(&gate));
     let raw = fd.as_raw_fd();
     let mut seen_request = false;
     let mut buffer = vec![0u8; MAX_REQUEST];
     while !stop.load(Ordering::Acquire) {
-        let mut pollfd = libc::pollfd {
-            fd: raw,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let count = unsafe { libc::poll(&mut pollfd, 1, 20) };
+        let mut fds = [
+            libc::pollfd {
+                fd: raw,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: receiver.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // Both descriptors stay owned by this worker for the entire call.
+        let count = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
         if count < 0 {
             if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
             break;
         }
-        if count == 0 {
-            continue;
+        if fds[1].revents != 0 || stop.load(Ordering::Acquire) {
+            break;
         }
-        let events = pollfd.revents;
+        let events = fds[0].revents;
         if events & (libc::POLLHUP | libc::POLLNVAL) != 0 {
             break;
         }
