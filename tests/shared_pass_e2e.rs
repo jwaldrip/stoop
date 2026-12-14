@@ -1303,10 +1303,18 @@ fn concurrent_recorders_publish_one_signature() {
     let relay = Relay::concurrent(temp.0.join("relay.sock"));
     let a = workspace(&temp.0, "race-a");
     let b = workspace(&temp.0, "race-b");
-    // macOS can probe .hidden and AppleDouble sidecars on either NFS
-    // mount. Keep this fixture's two read sets identical without changing
-    // which paths a real user command observes.
-    let options = ["--ignore", ".hidden", "--ignore", "._*"];
+    // macOS can probe metadata on just one NFS mount. Exclude those paths
+    // only in this fixture so both recorders publish the same read set.
+    let options = [
+        "--ignore",
+        ".hidden",
+        "--ignore",
+        "._*",
+        "--ignore",
+        ".DS_Store",
+        "--ignore",
+        ".localized",
+    ];
     let mut left = command(&a, &relay.path, SCRIPT, &options);
     let mut right = command(&b, &relay.path, SCRIPT, &options);
     left.stdout(Stdio::piped()).stderr(Stdio::piped());
