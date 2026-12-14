@@ -19,7 +19,8 @@ hello overlay
 stoop: recorded 1 inputs for demo</code></pre>
 <p>Run it again with nothing changed and it skips:</p>
 <pre><code><span class="p">$</span> stoop run --key demo -- cat sample.txt
-stoop: skip demo: 1 inputs unchanged since 0s ago (6ms); the recorded run took 123ms</code></pre>
+stoop: skip demo: 1 inputs unchanged since 0s ago (6ms); the recorded run took 123ms
+stoop: saved 0:00.115 for demo (0:00.123 recorded, 0:00.008 spent)</code></pre>
 <p>In a terminal this example records no log. In CI on Unix, where both streams are non-terminals, a skip also replays the recorded log. A proof without that log makes a capturing run execute the command again.</p>
 <p><code>run</code> is the default, so <code>stoop --key demo -- cat sample.txt</code> does the same. The exit code is the command's own, and 0 on a skip.</p>
 <p>Proofs live in <code>.stoop/</code> at the repository root. Add it to <code>.gitignore</code>; it is a cache, not source.</p>

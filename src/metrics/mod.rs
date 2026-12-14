@@ -11,8 +11,10 @@ pub(crate) mod place;
 pub(crate) mod send;
 pub(crate) mod stats;
 
-use measure::Measure;
+use crate::run::{Decision, Outcome};
+use measure::{Counters, Measure};
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
@@ -97,8 +99,44 @@ pub(crate) fn observe_opt_out(args: &[OsString]) {
 #[cfg(not(unix))]
 pub(crate) fn observe_opt_out(_: &[OsString]) {}
 
-pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
-    stats::note(store, measure, started);
+pub(crate) fn elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+// Stop after restore and replay, before any sink can add its own lock or I/O time.
+pub(crate) fn settle(outcome: &Outcome, started: Instant, quiet: bool) -> Option<Counters> {
+    settle_at(outcome, elapsed_ms(started), (!quiet).then(std::io::stderr))
+}
+
+fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<Counters> {
+    let counters = outcome.measure.contribution(spent)?;
+    if let (
+        Some(mut log),
+        Some(Decision::Skipped | Decision::ExitedEarly),
+        Measure::Skip { duration_ms, .. },
+    ) = (log, outcome.report.decision, outcome.measure)
+    {
+        let key = crate::run::safe(&outcome.key);
+        let spent = format::Clock(spent);
+        // A failed diagnostic must not turn a successful skip into a retry.
+        let _ = match duration_ms {
+            Some(ms) => writeln!(
+                log,
+                "stoop: saved {} for {key} ({} recorded, {spent} spent)",
+                format::Clock(counters.saved_ms),
+                format::Clock(ms)
+            ),
+            None => writeln!(
+                log,
+                "stoop: savings unknown for {key} (no recorded duration, {spent} spent)"
+            ),
+        };
+    }
+    Some(counters)
+}
+
+pub(crate) fn note(store: &Path, contribution: Option<Counters>) {
+    stats::note(store, contribution);
     let mode = mode(true);
     #[cfg(unix)]
     {
@@ -111,8 +149,7 @@ pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
         if !crate::overlay::available() || crate::run::env_switch("STOOP_OFF", true) {
             return;
         }
-        let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let Some(contribution) = measure.contribution(elapsed) else {
+        let Some(contribution) = contribution else {
             return;
         };
         let result = update(contribution);
@@ -331,7 +368,7 @@ fn transmit(explicit: bool) {
             if !token_failed && matches!(response, send::Response::Http(400 | 410 | 413)) {
                 directory.mark_off()?;
             }
-            let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let elapsed = elapsed_ms(started);
             let (off, failures) = {
                 let _lock = directory.lock()?;
                 let mut state = directory.read()?.ok_or("no metrics")?;
@@ -374,5 +411,82 @@ fn transmit(explicit: bool) {
     })();
     if explicit && !matches!(result, Ok(true)) {
         eprintln!("stoop: metrics: nothing to send for this job");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::{How, Report};
+
+    #[test]
+    fn savings_log_and_counters_charge_the_same_elapsed_time_once() {
+        let mut outcome = Outcome {
+            status: 0,
+            key: "build".into(),
+            how: How::Skipped {
+                proof: "proof".into(),
+                restored: None,
+            },
+            report: Report::default(),
+            measure: Measure::None,
+        };
+        let mut log = Vec::new();
+        for (recorded, spent, decision, saved, overhead, expected) in [
+            (
+                Some(180_000),
+                5_000,
+                Decision::Skipped,
+                175_000,
+                0,
+                "stoop: saved 2:55.000 for build (3:00.000 recorded, 0:05.000 spent)\n",
+            ),
+            (
+                Some(180_000),
+                110_005,
+                Decision::ExitedEarly,
+                69_995,
+                0,
+                "stoop: saved 1:09.995 for build (3:00.000 recorded, 1:50.005 spent)\n",
+            ),
+            (
+                Some(500),
+                500,
+                Decision::Skipped,
+                0,
+                0,
+                "stoop: saved 0:00.000 for build (0:00.500 recorded, 0:00.500 spent)\n",
+            ),
+            (
+                Some(500),
+                750,
+                Decision::Skipped,
+                0,
+                250,
+                "stoop: saved 0:00.000 for build (0:00.500 recorded, 0:00.750 spent)\n",
+            ),
+            (
+                None,
+                750,
+                Decision::Skipped,
+                0,
+                750,
+                "stoop: savings unknown for build (no recorded duration, 0:00.750 spent)\n",
+            ),
+        ] {
+            outcome.measure = Measure::Skip {
+                duration_ms: recorded,
+                age_s: 4,
+                inputs: 17,
+            };
+            outcome.report.decision = Some(decision);
+            log.clear();
+            let c = settle_at(&outcome, spent, Some(&mut log)).unwrap();
+            assert_eq!(log, expected.as_bytes());
+            assert_eq!((c.saved_ms, c.largest_saved_ms), (saved, saved));
+            assert_eq!(c.overhead_ms, overhead);
+            assert_eq!(c.skipped_unknown, u64::from(recorded.is_none()));
+            assert_eq!(settle_at(&outcome, spent, None::<std::io::Sink>), Some(c));
+        }
     }
 }

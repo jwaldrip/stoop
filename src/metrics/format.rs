@@ -1,3 +1,19 @@
+/// Keep all three terms of a savings calculation exact to the millisecond.
+pub(super) struct Clock(pub u64);
+
+impl std::fmt::Display for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = self.0;
+        write!(
+            f,
+            "{}:{:02}.{:03}",
+            ms / 60_000,
+            ms / 1_000 % 60,
+            ms % 1_000
+        )
+    }
+}
+
 /// Format a recorded duration, flooring each displayed unit.
 pub(crate) fn fmt_duration(ms: u64) -> String {
     if ms < 1_000 {

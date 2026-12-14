@@ -612,6 +612,80 @@ mod traced {
     }
 
     #[test]
+    fn skip_savings_match_the_ledger_and_wire_even_when_local_stats_are_locked() {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        let run = || {
+            let output = fixture.cli(
+                &server,
+                &["run", "--no-outputs", "--key", "build", "--", "true"],
+            );
+            success(&output);
+            stderr(&output)
+        };
+        assert!(run().contains("stoop: recorded "));
+        let store = fixture.root.join("work/.stoop");
+        let path = store.join("proofs/build.json");
+        let mut file: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        file["proofs"][0]["duration_ms"] = json!(180_000);
+        fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
+        let before: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+
+        // The stats writer times out on this lock. Its wait must not reduce reported savings.
+        let lock = fs::File::open(store.join("metrics/v1/days.lock")).unwrap();
+        lock.lock().unwrap();
+        let held = run();
+        drop(lock);
+        let free = run();
+        let rows: Vec<Value> = fs::read_to_string(fixture.temp.join("stoop/ledger-v1.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str(row).unwrap())
+            .collect();
+        assert_eq!(rows.len(), 3);
+        let clock = |ms: u64| format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000);
+        let mut savings = Vec::new();
+        for (row, log) in rows[1..].iter().zip([held, free]) {
+            assert_eq!(row["decision"], "skipped");
+            let saved = row["saved_ms"].as_u64().unwrap();
+            assert!(saved > 0 && saved <= 180_000);
+            let expected = format!(
+                "stoop: saved {} for build (3:00.000 recorded, {} spent)",
+                clock(saved),
+                clock(180_000 - saved)
+            );
+            let lines: Vec<_> = log
+                .lines()
+                .filter(|s| s.starts_with("stoop: saved "))
+                .collect();
+            assert_eq!(lines, [expected]);
+            savings.push(saved);
+        }
+
+        let stats = fixture.cli(&server, &["stats", "--json"]);
+        success(&stats);
+        let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+        assert_eq!(stats["windows"][0]["saved_ms"], savings[1]);
+        let summary = fixture.cli(&server, &["summary"]);
+        success(&summary);
+        let totals: Value = serde_json::from_str(
+            std::str::from_utf8(&summary.stdout)
+                .unwrap()
+                .strip_prefix("stoop: totals ")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(totals["saved_ms"], savings[0] + savings[1]);
+        success(&fixture.cli(&server, &["report"]));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let wire: Value = serde_json::from_str(body(&requests[0])).unwrap();
+        assert_eq!(wire["saved_ms"], totals["saved_ms"]);
+        assert_eq!(wire["largest_saved_ms"], savings[0].max(savings[1]));
+        assert_eq!(wire["overhead_ms"], before["counters"]["overhead_ms"]);
+    }
+
+    #[test]
     fn end_and_off_keep_local_counts_but_only_end_sends() {
         let server = Capture::new(204);
         let end = Fixture::new();

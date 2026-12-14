@@ -317,5 +317,14 @@ fn an_identical_loser_exits_early_and_replays_only_the_winner() {
     assert_eq!(fs::read(marker).unwrap(), b"xx", "{out:?}");
     assert_result(&second, &out, "stoop: exited early", "one");
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("stoop: saved ").count(), 1, "{stderr}");
+    assert!(
+        stderr
+            .split_once("stoop: exited early")
+            .unwrap()
+            .1
+            .contains("stoop: saved "),
+        "{stderr}"
+    );
     assert!(!stderr.contains("stoop: recorded"), "{stderr}");
 }

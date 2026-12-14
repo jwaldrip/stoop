@@ -1,3 +1,4 @@
+use crate::metrics::measure::Counters;
 use crate::run::Outcome;
 #[cfg(unix)]
 use crate::run::{self, Decision};
@@ -161,12 +162,12 @@ pub(crate) fn append(
     argv: &[OsString],
     root: &Path,
     cwd: &Path,
-    started: std::time::Instant,
+    contribution: Option<&Counters>,
 ) {
     let Some(dir) = directory() else {
         return;
     };
-    let Some(row) = row_for(outcome, argv, root, cwd, started) else {
+    let Some(row) = row_for(outcome, argv, root, cwd, contribution) else {
         return;
     };
     if let Err(error) = unix::append_row(&dir, &row) {
@@ -183,7 +184,7 @@ pub(crate) fn append(
     _argv: &[OsString],
     _root: &Path,
     _cwd: &Path,
-    _started: std::time::Instant,
+    _contribution: Option<&Counters>,
 ) {
 }
 
@@ -206,7 +207,7 @@ fn row_for(
     argv: &[OsString],
     root: &Path,
     cwd: &Path,
-    started: std::time::Instant,
+    contribution: Option<&Counters>,
 ) -> Option<Row> {
     let decision = outcome.report.decision?;
     let relative = crate::pathutil::cwd_key(root, cwd);
@@ -220,10 +221,7 @@ fn row_for(
         full: outcome.report.full,
         lookup_ms: outcome.report.lookup_ms,
         command_ms: outcome.report.command_ms,
-        saved_ms: outcome
-            .measure
-            .contribution(started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
-            .map_or(0, |counters| counters.saved_ms),
+        saved_ms: contribution.map_or(0, |c| c.saved_ms),
         dropped: outcome.report.dropped,
         reason: outcome.report.reason.chars().take(200).collect(),
         reason_code: reason_code(outcome.report.reason_code).to_owned(),
@@ -662,7 +660,7 @@ mod tests {
                 &argv,
                 Path::new("/work"),
                 Path::new("/work/sub"),
-                std::time::Instant::now(),
+                None,
             )
             .unwrap();
             assert_eq!(row.decision, expected);
@@ -678,20 +676,12 @@ mod tests {
             measure: Default::default(),
             report: Report::default(),
         };
-        assert!(row_for(
-            &outcome,
-            &[],
-            Path::new("."),
-            Path::new("."),
-            std::time::Instant::now()
-        )
-        .is_none());
+        assert!(row_for(&outcome, &[], Path::new("."), Path::new("."), None).is_none());
     }
 
     #[test]
     fn skipped_rows_use_net_saved_time_and_unknown_durations_are_zero() {
         use crate::metrics::measure::Measure;
-        use std::time::{Duration, Instant};
 
         let mut outcome = Outcome {
             status: 0,
@@ -710,15 +700,17 @@ mod tests {
                 ..Report::default()
             },
         };
-        let started = Instant::now() - Duration::from_millis(200);
-        let row = row_for(&outcome, &[], Path::new("."), Path::new("."), started).unwrap();
-        assert!(row.saved_ms <= 59_800 && row.saved_ms > 0);
+        let dir = Path::new(".");
+        let counters = outcome.measure.contribution(200);
+        let row = row_for(&outcome, &[], dir, dir, counters.as_ref()).unwrap();
+        assert_eq!(row.saved_ms, 59_800);
         outcome.measure = Measure::Skip {
             duration_ms: None,
             age_s: 0,
             inputs: 0,
         };
-        let row = row_for(&outcome, &[], Path::new("."), Path::new("."), started).unwrap();
+        let counters = outcome.measure.contribution(200);
+        let row = row_for(&outcome, &[], dir, dir, counters.as_ref()).unwrap();
         assert_eq!(row.saved_ms, 0);
     }
 }
@@ -749,7 +741,7 @@ mod windows_tests {
                 &[OsString::from("command")],
                 Path::new("."),
                 Path::new("."),
-                std::time::Instant::now(),
+                None,
             );
             let temp = std::env::var_os("RUNNER_TEMP").unwrap();
             assert!(!Path::new(&temp).join("stoop").exists());

@@ -1,5 +1,5 @@
 use super::format::fmt_duration;
-use super::measure::{Counters, Measure};
+use super::measure::Counters;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -128,7 +128,7 @@ fn child_directory(parent: &Path, name: &str) -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-fn update(store: &Path, measure: Measure, started: Instant) -> io::Result<()> {
+fn update(store: &Path, contribution: Counters) -> io::Result<()> {
     fs::create_dir_all(store)?;
     let metrics = child_directory(store, super::exclusion::directory())?;
     let dir = child_directory(&metrics, "v1")?;
@@ -161,10 +161,6 @@ fn update(store: &Path, measure: Measure, started: Instant) -> io::Result<()> {
         Err(LoadError::Io(error)) => return Err(error),
     };
     let day = today();
-    let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    let Some(contribution) = measure.contribution(elapsed) else {
-        return Ok(());
-    };
     let cutoff = date(day.saturating_sub(400));
     data.days.retain(|key, _| key >= &cutoff);
     data.days.entry(date(day)).or_default().add(contribution);
@@ -179,14 +175,14 @@ fn update(store: &Path, measure: Measure, started: Instant) -> io::Result<()> {
     fs::rename(temporary, path)
 }
 
-pub(crate) fn note(store: &Path, measure: Measure, started: Instant) {
-    if !crate::overlay::available()
-        || crate::run::env_switch("STOOP_OFF", true)
-        || matches!(measure, Measure::None)
-    {
+pub(crate) fn note(store: &Path, contribution: Option<Counters>) {
+    let Some(contribution) = contribution else {
+        return;
+    };
+    if !crate::overlay::available() || crate::run::env_switch("STOOP_OFF", true) {
         return;
     }
-    if let Err(error) = update(store, measure, started) {
+    if let Err(error) = update(store, contribution) {
         if crate::run::env_flag("STOOP_DEBUG") {
             eprintln!("stoop: metrics: {error}");
         }
@@ -463,6 +459,7 @@ pub(crate) fn store_path(o: &crate::run::Opts) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::measure::Measure;
     #[test]
     fn calendar_boundaries_and_leap_years() {
         assert_eq!(date(0), "1970-01-01");
@@ -540,9 +537,9 @@ mod tests {
         let dir = store.join("metrics/v1");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("days.json"), b"bad json").unwrap();
-        assert!(update(&store, Measure::ExplainRun, Instant::now()).is_err());
+        assert!(update(&store, Measure::ExplainRun.contribution(0).unwrap()).is_err());
         assert!(!dir.join("days.json").exists());
-        update(&store, Measure::ExplainRun, Instant::now()).unwrap();
+        update(&store, Measure::ExplainRun.contribution(0).unwrap()).unwrap();
         let data = load(&dir.join("days.json")).unwrap();
         assert_eq!(data.days[&date(today())].checks, 1);
         fs::remove_dir_all(store).unwrap();
@@ -566,8 +563,9 @@ mod tests {
                         duration_ms: None,
                         age_s: 0,
                         inputs: 0,
-                    },
-                    Instant::now(),
+                    }
+                    .contribution(0)
+                    .unwrap(),
                 )
             }));
         }
@@ -598,7 +596,7 @@ mod tests {
         data.days.insert(date(day - 401), Counters::default());
         data.days.insert(date(day - 400), Counters::default());
         fs::write(dir.join("days.json"), serde_json::to_vec(&data).unwrap()).unwrap();
-        update(&store, Measure::ExplainRun, Instant::now()).unwrap();
+        update(&store, Measure::ExplainRun.contribution(0).unwrap()).unwrap();
         let data = load(&dir.join("days.json")).unwrap();
         assert!(!data.days.contains_key(&date(day - 401)));
         assert!(data.days.contains_key(&date(day - 400)));
@@ -616,7 +614,7 @@ mod tests {
         fs::create_dir_all(&store).unwrap();
         fs::create_dir_all(&outside).unwrap();
         symlink(&outside, store.join("metrics")).unwrap();
-        assert!(update(&store, Measure::ExplainRun, Instant::now()).is_err());
+        assert!(update(&store, Measure::ExplainRun.contribution(0).unwrap()).is_err());
         assert!(!outside.join("v1").exists());
         fs::remove_dir_all(base).unwrap();
     }
@@ -637,7 +635,7 @@ mod tests {
             dir.join(format!("days.tmp{}", std::process::id())),
         )
         .unwrap();
-        assert!(update(&store, Measure::ExplainRun, Instant::now()).is_err());
+        assert!(update(&store, Measure::ExplainRun.contribution(0).unwrap()).is_err());
         assert_eq!(fs::read(&outside).unwrap(), b"keep");
         fs::remove_dir_all(base).unwrap();
     }

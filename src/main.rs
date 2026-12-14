@@ -775,8 +775,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 };
                 metrics::note(
                     &metrics::stats::store_path(&o),
-                    metrics::measure::Measure::Overhead,
-                    started,
+                    metrics::measure::Measure::Overhead.contribution(metrics::elapsed_ms(started)),
                 );
                 result
             }
@@ -849,7 +848,10 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                     let no_metrics = o.no_metrics;
                     let outcome = run::run(o, true);
                     if !no_metrics {
-                        metrics::note(&store, outcome.measure, started);
+                        metrics::note(
+                            &store,
+                            outcome.measure.contribution(metrics::elapsed_ms(started)),
+                        );
                     }
                     outcome.status
                 }
@@ -962,6 +964,7 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
     let root = run::root_for(&o, &cwd);
     let store = run::store_for(&o, &cwd, &root);
     let argv = o.argv.clone();
+    let quiet = o.quiet;
     let outcome = if enable_hooks {
         run::run_observed(o)
     } else {
@@ -969,8 +972,9 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
     };
     #[cfg(feature = "fault-injection")]
     inject_after();
-    ledger::append(&outcome, &argv, &root, &cwd, started);
-    metrics::note(&store, outcome.measure, started);
+    let contribution = metrics::settle(&outcome, started, quiet);
+    ledger::append(&outcome, &argv, &root, &cwd, contribution.as_ref());
+    metrics::note(&store, contribution);
     outcome.status
 }
 
@@ -2153,7 +2157,7 @@ fn shell_publishing(
                     ..run::Report::default()
                 },
             };
-            ledger::append(&outcome, &o.argv, root, &cwd, started);
+            ledger::append(&outcome, &o.argv, root, &cwd, None);
         }
         return status;
     }
@@ -2166,10 +2170,12 @@ fn shell_publishing(
     o.defer_push = true;
     let cwd = std::env::current_dir().unwrap_or_default();
     let argv = o.argv.clone();
+    let quiet = o.quiet;
     let outcome = run::run_outcome(std::mem::take(o), false);
     #[cfg(feature = "fault-injection")]
     inject_after();
-    ledger::append(&outcome, &argv, root, &cwd, started);
+    let contribution = metrics::settle(&outcome, started, quiet);
+    ledger::append(&outcome, &argv, root, &cwd, contribution.as_ref());
     let finished = (|| -> Result<(), String> {
         let _lock = state.lock()?;
         if state.blocked()? {
@@ -2201,7 +2207,7 @@ fn shell_publishing(
     if let Err(error) = finished {
         warn_job_record(&error);
     }
-    metrics::note(&metric_store, outcome.measure, started);
+    metrics::note(&metric_store, contribution);
     outcome.status
 }
 
@@ -2353,7 +2359,9 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         return 2;
     }
     let metric_store = metrics::stats::store_path(&o);
+    let quiet = o.quiet;
     let outcome = run::run_observed(o);
+    let contribution = metrics::settle(&outcome, started, quiet);
     let (decision, how, traced) = match &outcome.how {
         run::How::Skipped { .. } => ("skipped", "skipped", true),
         run::How::Recorded { .. } => ("ran", "recorded", true),
@@ -2380,7 +2388,7 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         status["restored"] = serde_json::json!(restored);
     }
     emit_decision(fd, status);
-    metrics::note(&metric_store, outcome.measure, started);
+    metrics::note(&metric_store, contribution);
     outcome.status
 }
 
