@@ -31,7 +31,7 @@ func TestStoredFieldsMatchSchema(t *testing.T) {
 	if err := json.Unmarshal(b, &spec); err != nil {
 		t.Fatal(err)
 	}
-	maps := map[string]map[string]interface{}{"jobs": jobMap(store.Job{}), "projects": projectMap(store.Project{}), "days": dayMap(store.Day{}), "checkpoints": checkpointMap(store.Checkpoint{}), "meta": {"first_day": "", "developer_first_day": ""}}
+	maps := map[string]map[string]interface{}{"jobs": jobMap(store.Job{}), "projects": projectMap(store.Project{}), "days": dayMap(store.Day{}), "checkpoints": checkpointMap(store.Checkpoint{}), "days-v2": dayMap(store.Day{}), "checkpoints-v2": checkpointMap(store.Checkpoint{}), "meta": {"first_day": "", "developer_first_day": ""}}
 	for _, entry := range spec.Stored {
 		m, ok := maps[entry.Collection]
 		if !ok {
@@ -110,12 +110,38 @@ func TestEmulatorContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	storetest.Run(t, NewForEmulator(client))
+	legacyDay := map[string]interface{}{"sentinel": "legacy day"}
+	legacyCheckpoint := map[string]interface{}{"sentinel": "legacy checkpoint", "v": int64(1)}
+	legacyDayRef := client.Collection("days").Doc("2026-12-01")
+	legacyCheckpointRef := client.Collection("checkpoints").Doc("totals")
+	if _, err := legacyDayRef.Set(ctx, legacyDay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyCheckpointRef.Set(ctx, legacyCheckpoint); err != nil {
+		t.Fatal(err)
+	}
+	db := NewForEmulator(client)
+	if _, exists, err := db.Checkpoint(ctx); err != nil || exists {
+		t.Fatalf("legacy checkpoint must be ignored: exists=%v err=%v", exists, err)
+	}
+	storetest.Run(t, db)
+	for _, legacy := range []struct {
+		ref  *firestore.DocumentRef
+		want map[string]interface{}
+	}{{legacyDayRef, legacyDay}, {legacyCheckpointRef, legacyCheckpoint}} {
+		snapshot, err := legacy.ref.Get(ctx)
+		if err != nil || !reflect.DeepEqual(snapshot.Data(), legacy.want) {
+			t.Fatalf("legacy document changed: err=%v", err)
+		}
+	}
+	checkpoint, err := client.Collection("checkpoints-v2").Doc("totals").Get(ctx)
+	if err != nil || checkpoint.Data()["v"] != int64(2) {
+		t.Fatalf("v2 checkpoint version: err=%v", err)
+	}
 	empty, err := NewForEmulator(client).Aggregate(ctx, store.Filter{PKey: "missing", Source: store.CI, Days: []string{"2026-12-02"}})
 	if err != nil || empty.Jobs != 0 || empty.Counters.Checks != 0 {
 		t.Fatalf("empty aggregate=%+v err=%v", empty, err)
 	}
-	db := NewForEmulator(client)
 	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 	err = db.Update(ctx, func(tx store.Tx) error {
 		if err := tx.PutJob(store.Job{ID: "proof-job", PKey: "proof", Source: store.CI, Day: "2026-12-02", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1}}); err != nil {
@@ -147,13 +173,17 @@ func TestEmulatorContract(t *testing.T) {
 		Stored []struct {
 			Collection string   `json:"collection"`
 			Fields     []string `json:"fields"`
+			Legacy     bool     `json:"legacy"`
 		} `json:"stored"`
 	}
 	if err := json.Unmarshal(b, &spec); err != nil {
 		t.Fatal(err)
 	}
-	ids := map[string]string{"jobs": "proof-job", "projects": "proof", "days": "2026-12-01", "checkpoints": "totals", "meta": "launch"}
+	ids := map[string]string{"jobs": "proof-job", "projects": "proof", "days-v2": "2026-12-01", "checkpoints-v2": "totals", "meta": "launch"}
 	for _, entry := range spec.Stored {
+		if entry.Legacy {
+			continue
+		}
 		doc, err := client.Collection(entry.Collection).Doc(ids[entry.Collection]).Get(ctx)
 		if err != nil {
 			t.Fatal(err)

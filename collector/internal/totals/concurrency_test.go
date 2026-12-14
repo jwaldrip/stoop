@@ -49,48 +49,40 @@ func (s *observedStore) Aggregate(ctx context.Context, f store.Filter) (store.Ag
 	return s.Store.Aggregate(ctx, f)
 }
 
-func TestConcurrentBadgeMissesShareSnapshot(t *testing.T) {
+func TestConcurrentBadgeReadsUseBoundedWaves(t *testing.T) {
 	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 16), release: make(chan struct{}), blockAll: true}
 	s := New(backend, nil, []string{"a", "b", "c", "d"})
 	var permits atomic.Int64
-	allow := func() bool { permits.Add(1); return true }
-	type result struct {
-		badge Badge
-		err   error
+	queued := make(chan struct{})
+	allow := func() bool {
+		if permits.Add(1) == 2 {
+			close(queued)
+		}
+		return true
 	}
-	out := make(chan result, 8)
-	for i := range 8 {
-		go func(i int) {
-			badge, err := s.Badge(context.Background(), string(rune('a'+i)), true, allow)
-			out <- result{badge, err}
-		}(i)
-	}
-	select {
-	case <-backend.started:
-	case <-time.After(time.Second):
-		t.Fatal("snapshot did not start")
+	out := make(chan error, 2)
+	go func() { _, err := s.Badge(context.Background(), "a", true, allow); out <- err }()
+	<-backend.started
+	go func() { _, err := s.Badge(context.Background(), "b", true, allow); out <- err }()
+	<-queued
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.Badge(ctx, "c", true, allow); !errors.Is(err, context.Canceled) {
+		t.Fatalf("joined waiter=%v", err)
 	}
 	close(backend.release)
-	var first Badge
-	for i := range 8 {
-		item := <-out
-		if item.err != nil {
-			t.Fatal(item.err)
-		}
-		if i == 0 {
-			first = item.badge
-		}
-		if string(item.badge.JSON) != string(first.JSON) || string(item.badge.SVG) != string(first.SVG) {
-			t.Fatal("empty snapshot responses differ")
+	for range 2 {
+		if err := <-out; err != nil {
+			t.Fatal(err)
 		}
 	}
 	backend.mu.Lock()
 	defer backend.mu.Unlock()
-	if permits.Load() != 1 || backend.peak != 1 || len(backend.calls) != 4 {
+	if permits.Load() != 2 || backend.peak != 1 || len(backend.calls) != 4 {
 		t.Fatalf("permits=%d peak=%d calls=%v", permits.Load(), backend.peak, backend.calls)
 	}
 	for _, id := range []string{"a", "b", "c", "d"} {
-		if backend.calls[id] != 2 {
+		if backend.calls[id] != 4 {
 			t.Fatalf("%s: calls=%d", id, backend.calls[id])
 		}
 	}
@@ -114,13 +106,13 @@ func TestMissingAndEmptyBadgesUseSameLookup(t *testing.T) {
 	if string(a.SVG) != string(b.SVG) || string(a.JSON) != string(b.JSON) {
 		t.Fatal("empty results differ")
 	}
-	if backend.calls["known"] != 2 || backend.calls["missing"] != 0 {
+	if backend.calls["known"] != 4 || backend.calls["missing"] != 0 {
 		t.Fatalf("unexpected backend calls: %v", backend.calls)
 	}
 }
 
 func TestWaiterCancellationDoesNotBlockLeader(t *testing.T) {
-	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
+	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 8), release: make(chan struct{})}
 	s := New(backend, nil, []string{"slow"})
 	done := make(chan error, 1)
 	go func() {
@@ -145,13 +137,14 @@ type blockedLaunch struct {
 	release chan struct{}
 	calls   int
 	mu      sync.Mutex
+	once    sync.Once
 }
 
 func (s *blockedLaunch) Launch(ctx context.Context) (string, string, error) {
 	s.mu.Lock()
 	s.calls++
 	s.mu.Unlock()
-	close(s.started)
+	s.once.Do(func() { close(s.started) })
 	select {
 	case <-s.release:
 		return s.Store.Launch(ctx)
@@ -178,18 +171,18 @@ func TestCanceledTotalsLeaderDoesNotPoisonFollowers(t *testing.T) {
 		t.Fatalf("follower=%v", err)
 	}
 	if _, err := s.Totals(context.Background(), true, func() bool { return true }); err != nil {
-		t.Fatalf("cache=%v", err)
+		t.Fatalf("subsequent read=%v", err)
 	}
 	backend.mu.Lock()
 	calls := backend.calls
 	backend.mu.Unlock()
-	if calls != 1 {
+	if calls != 3 {
 		t.Fatalf("backend calls=%d", calls)
 	}
 }
 
 func TestCanceledBadgeLeaderDoesNotPoisonFollowers(t *testing.T) {
-	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 2), release: make(chan struct{})}
+	backend := &observedStore{Store: memory.New(), calls: map[string]int{}, started: make(chan string, 8), release: make(chan struct{})}
 	s := New(backend, nil, []string{"slow"})
 	ctx, cancel := context.WithCancel(context.Background())
 	first := make(chan error, 1)
@@ -211,7 +204,7 @@ func TestCanceledBadgeLeaderDoesNotPoisonFollowers(t *testing.T) {
 	backend.mu.Lock()
 	calls := backend.calls["slow"]
 	backend.mu.Unlock()
-	if calls != 2 {
+	if calls != 4 {
 		t.Fatalf("aggregate calls=%d", calls)
 	}
 }
@@ -280,9 +273,8 @@ func TestDisabledTotalsDoesNotJoinRefresh(t *testing.T) {
 	if first.err != nil {
 		t.Fatal(first.err)
 	}
-	cached, err := s.Totals(context.Background(), false, allow)
-	if err != nil || string(cached) != string(first.body) || permits.Load() != 1 {
-		t.Fatalf("disabled cache after refresh: %v", err)
+	if _, err := s.Totals(context.Background(), false, allow); !errors.Is(err, ErrDisabled) || permits.Load() != 1 {
+		t.Fatalf("disabled after refresh: %v", err)
 	}
 }
 
@@ -324,11 +316,11 @@ func TestDisabledBadgeDoesNotJoinRefresh(t *testing.T) {
 	if first.err != nil {
 		t.Fatal(first.err)
 	}
-	cached, err := s.Badge(context.Background(), "slow", false, allow)
+	_, err := s.Badge(context.Background(), "slow", false, allow)
 	backend.mu.Lock()
 	calls = backend.calls["slow"]
 	backend.mu.Unlock()
-	if err != nil || string(cached.JSON) != string(first.badge.JSON) || string(cached.SVG) != string(first.badge.SVG) || calls != 2 || permits.Load() != 1 {
-		t.Fatalf("disabled cache after refresh: err=%v calls=%d permits=%d", err, calls, permits.Load())
+	if !errors.Is(err, ErrDisabled) || calls != 2 || permits.Load() != 1 {
+		t.Fatalf("disabled after refresh: err=%v calls=%d permits=%d", err, calls, permits.Load())
 	}
 }

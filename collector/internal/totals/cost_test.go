@@ -34,7 +34,12 @@ func (s *countedStore) Update(ctx context.Context, fn func(store.Tx) error) erro
 }
 
 func (s *countedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
-	s.queries += 5 * ((len(f.Days) + 14) / 15)
+	for n := len(f.Days); n > 0; n -= 15 {
+		s.queries += 5
+		if f.PKey == "" && n > 12 {
+			s.queries++ // only the global count of jobs with skips needs a split
+		}
+	}
 	return s.Store.Aggregate(ctx, f)
 }
 
@@ -54,7 +59,7 @@ func (s *countedStore) Checkpoint(ctx context.Context) (store.Checkpoint, bool, 
 }
 
 func (s *countedStore) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
-	s.queries++
+	s.queries += 2 // one earliest-day query per established value
 	day, found, err := s.Store.FirstDay(ctx, source, from, to)
 	if found {
 		s.docs++

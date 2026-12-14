@@ -57,10 +57,35 @@ after(async () => {
 
 // Opens the home page with the collector answered by `answer`, and waits for the totals to settle
 // unless `settle` is false.
-async function openHome(answer, { scripts = true, settle = true } = {}) {
+async function openHome(answer, { scripts = true, settle = true, clock = false } = {}) {
   const cdp = await newTarget(chrome);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
+  if (clock) await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+    const set = window.setTimeout, clear = window.clearTimeout;
+    let next = 1000000, timers = new Map(), hidden = false;
+    window.setTimeout = (fn, ms, ...args) => {
+      if (ms !== 15000 && ms !== 8000) return set(fn, ms, ...args);
+      const id = next++; timers.set(id, { ms, fn: () => fn(...args) }); return id;
+    };
+    window.clearTimeout = (id) => { if (timers.has(id)) timers.delete(id); else clear(id); };
+    const fire = (ms) => {
+      const matching = [...timers.entries()].filter(([, timer]) => timer.ms === ms);
+      matching.forEach(([id, timer]) => { timers.delete(id); timer.fn(); });
+      return matching.length;
+    };
+    window.testRefresh = () => fire(15000);
+    window.testTimeout = () => fire(8000);
+    window.testTimers = (ms) => [...timers.values()].filter((timer) => timer.ms === ms).length;
+    const fetch = window.fetch.bind(window);
+    window.testRequests = [];
+    window.fetch = (url, options) => {
+      window.testRequests.push({ url, credentials: options.credentials, cache: options.cache, signal: Boolean(options.signal) });
+      return fetch(url, options);
+    };
+    window.testVisibility = (value) => { hidden = value; document.dispatchEvent(new Event("visibilitychange")); };
+    Object.defineProperty(document, "hidden", { get: () => hidden });
+  })()` });
   if (!scripts) await cdp.send("Emulation.setScriptExecutionDisabled", { value: true });
   const problems = cdp.trackProblems();
   const requests = await cdp.intercept(`${COLLECTOR}/*`, answer);
@@ -120,7 +145,7 @@ test("the section says which jobs count and that they are self-reported, and off
   const { cdp, problems } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
   const intro = await textOf(cdp, "#totals .head");
   assert.match(intro, /participating GitHub Actions workflows/);
-  assert.match(intro, /one of the previous 29 UTC days/);
+  assert.match(intro, /Every accepted job counts, including a repository's first day/);
   assert.match(intro, /Runner setup and checkout are excluded/);
   assert.match(intro, /GitHub verifies the sender, not the measurements/);
   assert.match(await textOf(cdp, "#totals .facts"), /STOOP_REPORT=off or DO_NOT_TRACK=1 on a job, or on a step that runs stoop, stops stoop sending that job's report\./);
@@ -133,10 +158,10 @@ test("the section says which jobs count and that they are self-reported, and off
   cdp.close();
 });
 
-test("the totals are read once with a plain GET, and every number shown comes from the response", async () => {
+test("the totals use a plain GET on load, and every number shown comes from the response", async () => {
   const { cdp, problems, requests, state } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
   assert.equal(state, "ready");
-  assert.equal(requests.length, 1, "one request per page load");
+  assert.equal(requests.length, 1, "one initial request");
   const [request] = requests;
   assert.equal(request.method, "GET");
   assert.equal(request.url, `${COLLECTOR}/v1/totals`, "no query string, so nothing busts the cache");
@@ -150,7 +175,7 @@ test("the totals are read once with a plain GET, and every number shown comes fr
     key: "5,553 skipped1,866 ran",
     rows: [
       ["Net time saved", `219${T}h`, `224${T}h saved by skips, less 4.3${T}h of stoop's own time.`],
-      ["Repositories", "5", "That reported on two or more of these days."],
+      ["Repositories", "5", "That reported during these days, including their first day."],
       ["Inputs checked", "1,763,820", "A skip compares its recorded inputs before the command runs."],
       ["Largest single skip", `3${T}min`, "The most time one skipped command saved."],
       ["Longest unchanged", `22.0${T}h`, "The age of the oldest proof a skip used."],
@@ -163,7 +188,7 @@ test("the totals are read once with a plain GET, and every number shown comes fr
   assert.equal(since.of, "of 7,419 checks skipped: 5,553 skips in 933 jobs, 12 Nov 2026 to 3 Dec 2026, UTC.");
   assert.equal(since.rows.length, 4, "no repository count for since launch");
   const text = await textOf(cdp, '[data-live="totals"]');
-  assert.ok(text.endsWith("As of 3 Dec 2026, 18:20 UTC."), text);
+  assert.ok(text.endsWith("As of 3 Dec 2026, 18:20:05 UTC."), text);
   assert.doesNotMatch(text, /incomplete/);
   assert.equal(await textOf(cdp, '[data-live="tick"]'), "5,553 of 7,419 checks skipped across 933 jobs in the last 30 days. See the totals");
   assert.deepEqual(problems, []);
@@ -184,7 +209,7 @@ test("the period buttons switch views without reading again", async () => {
 test("a collector with nothing counted says so, with no numbers", async () => {
   const { cdp, problems, state } = await openHome(totalsAnswer(json(fixture("totals-empty.json"))));
   assert.equal(state, "empty");
-  assert.equal(await textOf(cdp, '[data-live="totals"]'), "No reports counted yet.\nAs of 3 Dec 2026, 18:20 UTC.");
+  assert.equal(await textOf(cdp, '[data-live="totals"]'), "No reports counted yet.\nAs of 3 Dec 2026, 18:20:05 UTC.");
   assert.equal(await numbersShown(cdp), false);
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
   assert.deepEqual(problems, []);
@@ -247,7 +272,7 @@ test("a paused, failing or unreachable collector, or an answer of the wrong shap
   const unreadable = "The collector's answer could not be read, so the totals cannot be shown.";
   const cases = [
     ["paused", bare(410), "Reading is paused on the collector, so the totals cannot be shown."],
-    ["unavailable", bare(429), "The collector is busy, so the totals cannot be shown. Try again in a minute."],
+    ["unavailable", bare(429), "The collector is busy, so the totals cannot be shown."],
     ["unavailable", bare(503), "The collector answered HTTP 503, so the totals cannot be shown."],
     ["unavailable", null, "The collector could not be reached, so the totals cannot be shown."],
     ["unavailable", { status: 200, headers: { "content-type": "application/json" }, body: populated }, "The collector could not be reached, so the totals cannot be shown."],
@@ -271,6 +296,113 @@ test("a paused, failing or unreachable collector, or an answer of the wrong shap
   }
 });
 
+// Wait for DevTools interception and DOM updates without relying on the refresh interval.
+async function until(check) {
+  const end = Date.now() + 10000;
+  while (!(await check())) {
+    if (Date.now() >= end) throw new Error("timed out waiting for live totals");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+test("visible refresh updates both periods and the hero while retaining selection and focus", async () => {
+  const first = JSON.parse(fixture("totals-populated.json"));
+  const second = structuredClone(first);
+  second.as_of = "2026-12-03T18:20:25Z";
+  Object.assign(second.last_30_days, { jobs: 1, jobs_skipping: 0, projects: 1, checks: 2, skipped: 0, skipped_unknown: 0, net_saved_ms: -51656 });
+  Object.assign(second.since_launch, { jobs: 1, jobs_skipping: 0, checks: 2, skipped: 0, skipped_unknown: 0, net_saved_ms: -51656 });
+  let calls = 0;
+  const { cdp, requests, problems } = await openHome(() => json(JSON.stringify(calls++ ? second : first)), { clock: true });
+  await cdp.evaluate(`document.querySelector('button[data-period="since_launch"]').focus(); document.activeElement.click()`);
+  assert.equal(await cdp.evaluate("testRefresh()"), 1);
+  await until(async () => (await textOf(cdp, '[data-live="totals"]')).includes("18:20:25 UTC"));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(await cdp.evaluate("testRequests"), [
+    { url: `${COLLECTOR}/v1/totals`, credentials: "omit", cache: "no-store", signal: true },
+    { url: `${COLLECTOR}/v1/totals`, credentials: "omit", cache: "no-store", signal: true },
+  ]);
+  assert.equal((await period(cdp, "since_launch")).hidden, false);
+  assert.equal((await period(cdp, "since_launch")).of, "of 2 checks skipped: 0 skips in 1 job, 12 Nov 2026 to 3 Dec 2026, UTC.");
+  assert.equal(await cdp.evaluate(`document.activeElement.dataset.period`), "since_launch");
+  assert.equal(await textOf(cdp, '[data-live="tick"]'), "0 of 2 checks skipped across 1 job in the last 30 days. See the totals");
+  await cdp.evaluate(`document.querySelector('button[data-period="last_30_days"]').click()`);
+  const last = await period(cdp, "last_30_days");
+  assert.equal(last.rows[0][1], `\u221251${T}s`);
+  assert.equal(last.rows[1][1], "1");
+  assert.equal(requests.length, 2, "switching periods reads no new data");
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("failed refresh retains visibly stale values, recovers, and paused or empty clears them", async () => {
+  const good = fixture("totals-populated.json");
+  const replies = [json(good), bare(503), json(good), bare(410), json(good), json(fixture("totals-empty.json"))];
+  const { cdp, requests, problems } = await openHome(() => replies.shift(), { clock: true });
+  const advance = async (expected) => {
+    const previous = requests.length;
+    assert.equal(await cdp.evaluate("testRefresh()"), 1);
+    await until(() => requests.length > previous);
+    await until(async () => (await cdp.evaluate(`document.querySelector('[data-live="totals"]').dataset.state`)) === expected);
+  };
+  await advance("unavailable");
+  assert.match(await textOf(cdp, '[data-live="totals"]'), /Refresh failed.*stale.*3 Dec 2026, 18:20:05 UTC/);
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
+  assert.equal(await numbersShown(cdp), true);
+  await cdp.evaluate(`document.querySelector('button[data-period="since_launch"]').click()`);
+  assert.match(await textOf(cdp, '[data-live="totals"]'), /stale/);
+  await advance("ready");
+  assert.doesNotMatch(await textOf(cdp, '[data-live="totals"]'), /stale/);
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), false);
+  assert.equal((await period(cdp, "since_launch")).hidden, false);
+  await advance("paused");
+  assert.equal(await numbersShown(cdp), false);
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
+  await advance("ready");
+  await advance("empty");
+  assert.equal(await numbersShown(cdp), false);
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("hidden pages pause refreshes, and visibility return never overlaps a pending read", async () => {
+  let calls = 0;
+  const good = json(fixture("totals-populated.json"));
+  const { cdp, requests, problems } = await openHome(() => ++calls === 2 ? undefined : good, { clock: true });
+  await cdp.evaluate("testVisibility(true)");
+  assert.equal(await cdp.evaluate("testRefresh()"), 0);
+  assert.equal(requests.length, 1);
+  const pending = cdp.nextEvent("Fetch.requestPaused");
+  await cdp.evaluate("testVisibility(false)");
+  const heldRequest = await pending;
+  await cdp.evaluate("testVisibility(true); testVisibility(false)");
+  assert.equal(requests.length, 2, "visibility does not overlap the pending request");
+  await cdp.send("Fetch.fulfillRequest", {
+    requestId: heldRequest.requestId,
+    responseCode: good.status,
+    responseHeaders: Object.entries(good.headers).map(([name, value]) => ({ name, value })),
+    body: Buffer.from(good.body).toString("base64"),
+  });
+  await until(() => requests.length === 3);
+  await until(async () => await cdp.evaluate("testTimers(15000)") === 1);
+  assert.equal(requests.length, 3, "a visibility change while reading queues one refresh");
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("a stalled response times out and allows the next scheduled refresh", async () => {
+  let calls = 0;
+  const { cdp, requests, problems } = await openHome(() => ++calls === 1 ? undefined : json(fixture("totals-populated.json")), { clock: true, settle: false });
+  await until(() => requests.length === 1);
+  assert.equal(await cdp.evaluate("testTimeout()"), 1);
+  await until(async () => await cdp.evaluate(`document.querySelector('[data-live="totals"]').dataset.state`) === "unavailable");
+  assert.equal(await cdp.evaluate("testRefresh()"), 1);
+  await until(async () => await cdp.evaluate(`document.querySelector('[data-live="totals"]').dataset.state`) === "ready");
+  assert.equal(requests.length, 2);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
 test("without scripts the page asks for nothing", async () => {
   const { cdp, requests } = await openHome(() => null, { scripts: false });
   assert.equal(requests.length, 0);
@@ -279,8 +411,9 @@ test("without scripts the page asks for nothing", async () => {
 
 test("an offline copy, built with STOOP_SITE_COLLECTOR empty, asks for nothing and says so", async () => {
   assert.doesNotMatch(build(OFFLINE), /data-collector/);
-  const { cdp, problems, requests, state } = await openHome(() => null);
+  const { cdp, problems, requests, state } = await openHome(() => null, { clock: true });
   assert.equal(state, "off");
+  await cdp.evaluate("testVisibility(true); testVisibility(false); testRefresh()");
   assert.equal(requests.length, 0, "no request to the collector");
   assert.equal(await textOf(cdp, '[data-live="totals"]'), "This copy of the site was built without a collector, so it asks for nothing and shows no numbers.\nThe published site reads the totals from the collector each time the page loads. How they are counted");
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="totals"] a').getAttribute("href")`), "docs/privacy.html#totals");

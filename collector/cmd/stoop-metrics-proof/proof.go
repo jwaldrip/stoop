@@ -67,7 +67,7 @@ func (p runner) request(ctx context.Context, method, path, contentType, token st
 	if err != nil {
 		return 0, nil, nil, errors.New("request setup failed")
 	}
-	if method == http.MethodGet && path == "/v1/totals" && !p.readsAccepted {
+	if method == http.MethodGet {
 		// Firebase Hosting includes __session in the CDN cache key.
 		nonce, err := randomBadge()
 		if err != nil {
@@ -182,11 +182,6 @@ func (doc *badgeDocument) decodeChecked(body []byte, empty bool) error {
 	if err != nil {
 		return errors.New("invalid badge timestamp")
 	}
-	// A process cache hit can be cached again by Hosting.
-	age := time.Since(asof)
-	if age < -2*time.Minute || age > 22*time.Minute {
-		return errors.New("stale badge timestamp")
-	}
 	to := asof.UTC().Format("2006-01-02")
 	from := asof.UTC().AddDate(0, 0, -29).Format("2006-01-02")
 	if doc.Last30.To != to || doc.Last30.From != from {
@@ -201,28 +196,55 @@ func (doc *badgeDocument) decodeChecked(body []byte, empty bool) error {
 	return nil
 }
 
-func checkedTotalsJSON(body []byte) error {
+func (p runner) readTotals(ctx context.Context) (time.Time, error) {
+	start := time.Now()
+	body, err := p.check(ctx, "totals", http.MethodGet, "/v1/totals", "", "", nil, 200, "no-store", "application/json")
+	end := time.Now()
+	if err != nil {
+		return time.Time{}, err
+	}
 	var doc totals.Response
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&doc) != nil {
-		return errors.New("invalid totals JSON")
+		return time.Time{}, errors.New("invalid totals JSON")
 	}
 	canonical, err := json.Marshal(doc)
 	if err != nil || !bytes.Equal(canonical, body) || doc.V != 1 {
-		return errors.New("invalid totals shape")
+		return time.Time{}, errors.New("invalid totals shape")
 	}
-	asof, err := time.Parse(time.RFC3339, doc.AsOf)
-	if err != nil || time.Since(asof) < -2*time.Minute || time.Since(asof) > 22*time.Minute {
-		return errors.New("invalid totals timestamp")
+	return checkedFreshTime(doc.AsOf, start, end)
+}
+
+// Timestamps have second precision. Permit one minute of clock skew in either
+// direction, but require each response to have been generated for this request.
+func checkedFreshTime(value string, start, end time.Time) (time.Time, error) {
+	asof, err := time.Parse(time.RFC3339, value)
+	if err != nil || asof.Before(start.Add(-time.Minute)) || asof.After(end.Add(time.Minute)) {
+		return time.Time{}, errors.New("stale response timestamp")
 	}
-	return nil
+	return asof, nil
+}
+
+// Wait more than the timestamp precision, independent of clock alignment.
+func waitTimestampTick(ctx context.Context) error {
+	timer := time.NewTimer(1100 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (p runner) check(ctx context.Context, label, method, path, contentType, token string, body []byte, want int, cache, media string) ([]byte, error) {
 	status, headers, response, err := p.request(ctx, method, path, contentType, token, body)
 	if err != nil || status != want {
 		return nil, fmt.Errorf("%s: unexpected response", label)
+	}
+	if path == "/v1/totals" && headers.Get("Access-Control-Allow-Origin") != "*" {
+		return nil, errors.New("totals: invalid CORS headers")
 	}
 	if headers.Get("X-Content-Type-Options") != "nosniff" || headers.Get("Cache-Control") != cache {
 		return nil, fmt.Errorf("%s: invalid headers", label)
@@ -248,7 +270,7 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		return err
 	}
 	if p.badgeReadsAccepted {
-		svg, err := p.check(ctx, "empty badge SVG", http.MethodGet, "/b/"+id+".svg", "", "", nil, 200, "public, max-age=3600", "image/svg+xml")
+		svg, err := p.check(ctx, "empty badge SVG", http.MethodGet, "/b/"+id+".svg", "", "", nil, 200, "no-store", "image/svg+xml")
 		if err != nil {
 			return err
 		}
@@ -256,12 +278,18 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if err != nil || !bytes.Equal(svg, expected) {
 			return errors.New("empty badge SVG: unexpected content")
 		}
-		result, err := p.check(ctx, "empty badge JSON", http.MethodGet, "/b/"+id+".json", "", "", nil, 200, "public, max-age=600", "application/json")
+		start := time.Now()
+		result, err := p.check(ctx, "empty badge JSON", http.MethodGet, "/b/"+id+".json", "", "", nil, 200, "no-store", "application/json")
+		end := time.Now()
 		if err != nil {
 			return err
 		}
-		if err = new(badgeDocument).decodeChecked(result, true); err != nil {
+		var doc badgeDocument
+		if err = doc.decodeChecked(result, true); err != nil {
 			return err
+		}
+		if _, err = checkedFreshTime(doc.AsOf, start, end); err != nil {
+			return fmt.Errorf("empty badge JSON: %w", err)
 		}
 	} else {
 		for _, ext := range []string{"svg", "json"} {
@@ -275,25 +303,23 @@ func (p runner) run(ctx context.Context, claim bool) error {
 			return err
 		}
 	}
-	wantTotals, cache, media := http.StatusGone, "no-store", ""
 	if p.readsAccepted {
-		wantTotals, cache, media = http.StatusOK, "public, max-age=600", "application/json"
-	}
-	status, headers, totalsBody, err := p.request(ctx, http.MethodGet, "/v1/totals", "", "", nil)
-	if err != nil || status != wantTotals || headers.Get("Access-Control-Allow-Origin") != "*" ||
-		headers.Get("X-Content-Type-Options") != "nosniff" || headers.Get("Cache-Control") != cache {
-		return errors.New("totals: unexpected response")
-	}
-	if wantTotals == http.StatusOK {
-		actual, _, err := mime.ParseMediaType(headers.Get("Content-Type"))
-		if err != nil || actual != media {
-			return errors.New("totals: invalid content type")
+		first, err := p.readTotals(ctx)
+		if err != nil {
+			return fmt.Errorf("totals: %w", err)
 		}
-		if err := checkedTotalsJSON(totalsBody); err != nil {
+		if err := waitTimestampTick(ctx); err != nil {
 			return err
 		}
-	} else if len(totalsBody) != 0 {
-		return errors.New("totals: unexpected error body")
+		next, err := p.readTotals(ctx)
+		if err != nil {
+			return fmt.Errorf("totals: %w", err)
+		}
+		if !next.After(first) {
+			return errors.New("totals: timestamp did not advance")
+		}
+	} else if _, err := p.check(ctx, "totals", http.MethodGet, "/v1/totals", "", "", nil, 410, "no-store", ""); err != nil {
+		return err
 	}
 	status, headers, body, err := p.request(ctx, http.MethodGet, "/v1/reports", "", "", nil)
 	if err != nil || status != 405 || headers.Get("Allow") != "POST" || headers.Get("Cache-Control") != "no-store" || headers.Get("X-Content-Type-Options") != "nosniff" || len(body) != 0 {
@@ -447,13 +473,31 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		return err
 	}
 	if p.badgeReadsAccepted {
-		body, err = p.check(ctx, "claimed badge", http.MethodGet, "/b/"+previous+".json", "", "", nil, 200, "public, max-age=600", "application/json")
-		if err != nil {
-			return err
-		}
 		var claimed badgeDocument
-		if err = claimed.decodeChecked(body, false); err != nil {
-			return err
+		var first time.Time
+		for i := range 2 {
+			if i > 0 {
+				if err := waitTimestampTick(ctx); err != nil {
+					return err
+				}
+			}
+			start := time.Now()
+			data, err := p.check(ctx, "claimed badge", http.MethodGet, "/b/"+previous+".json", "", "", nil, 200, "no-store", "application/json")
+			end := time.Now()
+			if err != nil {
+				return err
+			}
+			if err := claimed.decodeChecked(data, false); err != nil {
+				return err
+			}
+			stamp, err := checkedFreshTime(claimed.AsOf, start, end)
+			if err != nil {
+				return fmt.Errorf("claimed badge: %w", err)
+			}
+			if i > 0 && !stamp.After(first) {
+				return errors.New("claimed badge: timestamp did not advance")
+			}
+			first = stamp
 		}
 		// A newly admitted project may have no reports yet. Separate reachability
 		// from evidence of intake without disclosing its handle or counts.
@@ -463,7 +507,7 @@ func (p runner) run(ctx context.Context, claim bool) error {
 			fmt.Fprintln(p.out, "claimed badge empty: CI intake unverified")
 		}
 	} else {
-		fmt.Fprintln(p.out, "ok claimed badge read skipped: reads disabled and CDN cache may persist")
+		fmt.Fprintln(p.out, "ok claimed badge read skipped: reads disabled")
 	}
 	fmt.Fprintln(p.out, "ok claim checks")
 	return nil

@@ -49,7 +49,7 @@ if (!VERSION || !/^\d+\.\d+\.\d+$/.test(VERSION)) {
 }
 
 // Where the home page reads its totals. The published build reads them from the stoop metrics
-// collector: one plain GET each time the page loads (see docs/privacy.html#totals). The Pages
+// collector: GET on load and visible refreshes (see docs/privacy.html#totals). The Pages
 // workflow leaves STOOP_SITE_COLLECTOR unset and uploads whatever the site tests leave in _site,
 // so this default is what visitors get. STOOP_SITE_COLLECTOR names another https origin; set to
 // an empty value, it builds an offline copy whose page asks for nothing and says so.

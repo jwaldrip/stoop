@@ -1,8 +1,8 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"github.com/jwaldrip/stoop/collector/internal/identity"
+	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/schema"
@@ -26,8 +28,13 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
-func TestReadMemory(t *testing.T) { runReadContract(t, memory.New()) }
-func TestReadFirestore(t *testing.T) {
+func TestReadMemory(t *testing.T)                { runReadContract(t, memory.New()) }
+func TestReadFirestore(t *testing.T)             { firestoreReads(t, runReadContract) }
+func TestImmediateReportsMemory(t *testing.T)    { runFreshContract(t, memory.New()) }
+func TestImmediateReportsFirestore(t *testing.T) { firestoreReads(t, runFreshContract) }
+
+func firestoreReads(t *testing.T, contract func(*testing.T, store.Store)) {
+	t.Helper()
 	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	if host == "" {
 		if os.Getenv("STORE_REQUIRE_EMULATOR") == "1" {
@@ -44,7 +51,95 @@ func TestReadFirestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	runReadContract(t, firestorestore.NewForEmulator(client))
+	contract(t, firestorestore.NewForEmulator(client))
+}
+
+type readClock struct{ now time.Time }
+
+func (c readClock) Now() time.Time { return c.now }
+
+// Use independent handlers, one store and a fixed clock. Neither advancing a cache
+// clock nor invalidating only the writer's local copy can make this pass.
+func runFreshContract(t *testing.T, db store.Store) {
+	t.Helper()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	clock := readClock{now}
+	key := make([]byte, 32)
+	project, err := identity.RepositoryIDProject(testIdentity().RepositoryID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := identity.PKey(key, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := fixture()
+	writer.Ingest = ingest.New(db, key, clock)
+	reader := func() *Handler {
+		return &Handler{
+			Reads:         totals.New(db, clock.Now, []string{handle}),
+			ReadsAccepted: true, BadgeReadsAccepted: true,
+			Limits: limits.New(clock.Now), Logs: &logx.Counters{},
+		}
+	}
+	a, b := reader(), reader()
+	get := func(h *Handler, path string) string {
+		t.Helper()
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("read status=%d cache=%q", w.Code, w.Header().Get("Cache-Control"))
+		}
+		return w.Body.String()
+	}
+	base := "/b/" + handle
+	check := func(h *Handler, jobs, checks, net int64) string {
+		t.Helper()
+		var all, badge totals.Response
+		if err := json.Unmarshal([]byte(get(h, "/v1/totals")), &all); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal([]byte(get(h, base+".json")), &badge); err != nil {
+			t.Fatal(err)
+		}
+		if all.Last30.Projects == nil || *all.Last30.Projects != jobs || !all.Since.Complete {
+			t.Fatalf("wrong project count or missing history: %+v", all)
+		}
+		for _, w := range []totals.Window{all.Last30, all.Since.Window, badge.Last30} {
+			if w.Jobs != jobs || w.JobsSkipping != jobs || w.Checks != checks || w.Skipped != checks || w.NetSavedMS != net {
+				t.Fatalf("want %d jobs, %d checks and %d ms net, got %+v", jobs, checks, net, w)
+			}
+		}
+		return get(h, base+".svg")
+	}
+	var report schema.Report
+	if err := json.Unmarshal(sample(schema.GitHubActions), &report); err != nil {
+		t.Fatal(err)
+	}
+	send := func(seq int64) {
+		t.Helper()
+		report.Seq = seq
+		report.Counters = schema.Counters{Checks: seq, Skipped: seq, SavedMS: seq * 180000, LargestSavedMS: 180000, OverheadMS: seq * 5000}
+		body, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := request(writer, body, "application/json"); got.Code != http.StatusNoContent {
+			t.Fatalf("report %d: %d", seq, got.Code)
+		}
+	}
+	empty := check(a, 0, 0, 0)
+	send(1)
+	first := check(a, 1, 1, 175000)
+	if first == empty || check(b, 1, 1, 175000) != first {
+		t.Fatal("first report not reflected in both badges")
+	}
+	send(2)
+	send(1) // A stale delivery cannot replace the newer report.
+	second := check(a, 1, 2, 350000)
+	if second == first || check(b, 1, 2, 350000) != second {
+		t.Fatal("replacement not reflected in both badges")
+	}
 }
 
 func runReadContract(t *testing.T, db store.Store) {
@@ -118,7 +213,7 @@ func runReadContract(t *testing.T, db store.Store) {
 	if totalsBody.Code != 200 {
 		t.Fatalf("totals status=%d", totalsBody.Code)
 	}
-	want := `{"v":1,"as_of":"2026-12-02T12:00:00Z","last_30_days":{"from":"2026-11-03","to":"2026-12-02","projects":1,"jobs":2,"jobs_skipping":2,"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":180000,"overhead_ms":50000,"net_saved_ms":130000,"largest_saved_ms":120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7}},"since_launch":{"from":"2026-11-27","to":"2026-12-02","jobs":2,"jobs_skipping":2,"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":180000,"overhead_ms":50000,"net_saved_ms":130000,"largest_saved_ms":120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7},"complete":true,"complete_from":"2026-11-27","unverified_days":0,"pending_days":0}}`
+	want := `{"v":1,"as_of":"2026-12-02T12:00:00Z","last_30_days":{"from":"2026-11-03","to":"2026-12-02","projects":2,"jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7}},"since_launch":{"from":"2026-11-27","to":"2026-12-02","jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7},"complete":true,"complete_from":"2026-11-27","unverified_days":0,"pending_days":0}}`
 	if totalsBody.Body.String() != want {
 		t.Fatalf("totals mismatch:\n%s", totalsBody.Body.String())
 	}
@@ -146,7 +241,6 @@ func runReadContract(t *testing.T, db store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	now = now.Add(11 * time.Minute)
 	again := get("/b/" + a + ".svg")
 	if again.Body.String() != svg.Body.String() {
 		t.Fatal("developer changed CI badge")
@@ -169,12 +263,10 @@ func (s *readSwitchStore) Aggregate(ctx context.Context, f store.Filter) (store.
 	return s.Store.Aggregate(ctx, f)
 }
 
-func TestHTTPReadSwitchPreservesWarmCache(t *testing.T) {
-	var clock atomic.Int64
+func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 	fixed := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	clock.Store(fixed.Unix())
 	db := &readSwitchStore{Store: memory.New()}
-	reads := totals.New(db, func() time.Time { return time.Unix(clock.Load(), 0) }, []string{strings.Repeat("a", 26)})
+	reads := totals.New(db, func() time.Time { return fixed }, []string{strings.Repeat("a", 26)})
 	limiter := limits.New(func() time.Time { return fixed })
 	enabled := httptest.NewServer(&Handler{Reads: reads, ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}})
 	defer enabled.Close()
@@ -224,44 +316,31 @@ func TestHTTPReadSwitchPreservesWarmCache(t *testing.T) {
 	if db.launches.Load() != 0 || db.aggregates.Load() != 0 {
 		t.Fatal("disabled cold reads reached backend")
 	}
-	total := request(enabled, http.MethodGet, "/v1/totals")
-	svg := request(enabled, http.MethodGet, badge+".svg")
-	json := request(enabled, http.MethodGet, badge+".json")
-	if total.status != http.StatusOK || svg.status != http.StatusOK || json.status != http.StatusOK {
-		t.Fatalf("warming failed: total=%d svg=%d json=%d", total.status, svg.status, json.status)
+	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
+		got := request(enabled, http.MethodGet, path)
+		if got.status != http.StatusOK || got.header.Get("Cache-Control") != "no-store" || len(got.body) == 0 {
+			t.Fatalf("enabled %s: status=%d cache=%q", path, got.status, got.header.Get("Cache-Control"))
+		}
 	}
 	launches, aggregates := db.launches.Load(), db.aggregates.Load()
 	if launches == 0 || aggregates == 0 {
-		t.Fatalf("warming did not reach backend: launches=%d aggregates=%d", launches, aggregates)
+		t.Fatalf("reads did not reach backend: launches=%d aggregates=%d", launches, aggregates)
 	}
-	for _, tc := range []struct {
-		path, cache string
-		body        []byte
-	}{
-		{"/v1/totals", "public, max-age=600", total.body},
-		{badge + ".svg", "public, max-age=3600", svg.body},
-		{badge + ".json", "public, max-age=600", json.body},
-	} {
-		got := request(disabled, http.MethodGet, tc.path)
-		if got.status != http.StatusOK || got.header.Get("Cache-Control") != tc.cache || !bytes.Equal(got.body, tc.body) {
-			t.Fatalf("warm %s: status=%d cache=%q", tc.path, got.status, got.header.Get("Cache-Control"))
-		}
-	}
-	clock.Add(int64((10 * time.Minute).Seconds()))
 	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
 		assertError(request(disabled, http.MethodGet, path), http.StatusGone)
 	}
 	if db.launches.Load() != launches || db.aggregates.Load() != aggregates {
-		t.Fatal("disabled warm or expired reads reached backend")
+		t.Fatal("disabled reads reached backend")
 	}
-	for _, take := range []func() bool{limiter.Totals, limiter.Badge} {
-		for i := range 299 {
+	for kind, take := range []func() bool{limiter.Totals, limiter.Badge} {
+		// One enabled totals request and two enabled badge requests. Disabled reads spend nothing.
+		for i := range 299 - kind {
 			if !take() {
 				t.Fatalf("refresh token %d missing", i)
 			}
 		}
 		if take() {
-			t.Fatal("warming did not consume exactly one token per read class")
+			t.Fatal("wrong quota usage for enabled and disabled reads")
 		}
 	}
 }

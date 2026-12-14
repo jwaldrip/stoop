@@ -1,10 +1,6 @@
-// Live numbers on the home page: the site totals from the stoop metrics collector. The page reads
-// them when the build names a collector (data-collector on the totals region), as the published
-// build does: one plain GET per page load, with no credentials and no added headers, and every
-// number shown comes from the response. An offline copy built without a collector asks for nothing
-// and says so. When the collector is paused, cannot be reached, or answers with something this
-// script does not recognize, the page says which and shows no numbers. The response becomes text,
-// never markup.
+// Live numbers on the home page come from the collector when the build names one.
+// Refresh after each response while visible, and when the page becomes visible again.
+// An offline copy asks for nothing. Response values become text, never markup.
 (() => {
   const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
   const COUNTERS = ["checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"];
@@ -13,21 +9,24 @@
   const MINUS = "\u2212";
   const count = new Intl.NumberFormat("en-US");
 
-  // ---- Reading: one GET. It resolves with a state and never throws.
+  // Bound both the response and body read. A stalled collector cannot stop future refreshes.
   async function read(origin, path) {
-    let response;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
     try {
-      response = await fetch(origin + path, { credentials: "omit" });
+      const response = await fetch(origin + path, { credentials: "omit", cache: "no-store", signal: controller.signal });
+      if (response.status === 410) return { state: "paused" };
+      if (response.status === 429) return { state: "busy" };
+      if (response.status !== 200) return { state: "failed", status: response.status };
+      try {
+        return { state: "ok", body: await response.json() };
+      } catch {
+        return { state: "unreadable" };
+      }
     } catch {
       return { state: "unreachable" };
-    }
-    if (response.status === 410) return { state: "paused" };
-    if (response.status === 429) return { state: "busy" };
-    if (response.status !== 200) return { state: "failed", status: response.status };
-    try {
-      return { state: "ok", body: await response.json() };
-    } catch {
-      return { state: "unreadable" };
+    } finally {
+      clearTimeout(timeout);
     }
   }
 
@@ -84,7 +83,7 @@
   const two = (n) => String(n).padStart(2, "0");
   const moment = (iso) => {
     const t = new Date(iso);
-    return `${t.getUTCDate()} ${MONTHS[t.getUTCMonth()]} ${t.getUTCFullYear()}, ${two(t.getUTCHours())}:${two(t.getUTCMinutes())} UTC`;
+    return `${t.getUTCDate()} ${MONTHS[t.getUTCMonth()]} ${t.getUTCFullYear()}, ${two(t.getUTCHours())}:${two(t.getUTCMinutes())}:${two(t.getUTCSeconds())} UTC`;
   };
 
   // ---- Building. Text goes in as text nodes only.
@@ -118,7 +117,7 @@
     const row = (label, value, why) => el("div", null, el("dt", null, label), el("dd", null, value), why ? el("p", { class: "why" }, why) : null);
     const ledger = el("dl", { class: "ledger" },
       row("Net time saved", signed(w.net_saved_ms), saved(w)),
-      name === "last_30_days" ? row("Repositories", count.format(w.projects), "That reported on two or more of these days.") : null,
+      name === "last_30_days" ? row("Repositories", count.format(w.projects), "That reported during these days, including their first day.") : null,
       row("Inputs checked", count.format(w.inputs_checked), "A skip compares its recorded inputs before the command runs."),
       row("Largest single skip", duration(w.largest_saved_ms), "The most time one skipped command saved."),
       row("Longest unchanged", duration(w.longest_unchanged_s * 1000), "The age of the oldest proof a skip used."));
@@ -147,42 +146,52 @@
   function trouble(answer) {
     switch (answer.state) {
       case "paused": return "Reading is paused on the collector, so the totals cannot be shown.";
-      case "busy": return "The collector is busy, so the totals cannot be shown. Try again in a minute.";
+      case "busy": return "The collector is busy, so the totals cannot be shown.";
       case "failed": return `The collector answered HTTP ${answer.status}, so the totals cannot be shown.`;
       case "unreachable": return "The collector could not be reached, so the totals cannot be shown.";
       default: return "The collector's answer could not be read, so the totals cannot be shown.";
     }
   }
 
-  // Two periods, one shown at a time; the buttons switch between them without reading again.
-  function ready(region, body) {
-    const last = body.last_30_days;
-    const since = body.since_launch;
-    const views = { last_30_days: view("last_30_days", last), since_launch: view("since_launch", since) };
-    views.since_launch.append(...[gaps(since)].filter(Boolean));
-    const buttons = Object.keys(views).map((name) => el("button", { type: "button", "data-period": name, "aria-pressed": String(name === "last_30_days") }, LABEL[name]));
-    const show = (name) => {
-      for (const b of buttons) b.setAttribute("aria-pressed", String(b.dataset.period === name));
-      for (const [key, v] of Object.entries(views)) v.hidden = key !== name;
-    };
-    for (const b of buttons) b.addEventListener("click", () => show(b.dataset.period));
-    region.replaceChildren(el("div", { class: "periods", role: "group", "aria-label": "Period" }, ...buttons), views.last_30_days, views.since_launch, asOf(body));
-    show("last_30_days");
+  // Keep the period controls in place across refreshes, including keyboard focus.
+  function ready(region, body, selected, choose) {
+    let controls = region.querySelector(".periods");
+    if (!controls) {
+      const buttons = Object.keys(LABEL).map((name) => el("button", { type: "button", "data-period": name }, LABEL[name]));
+      controls = el("div", { class: "periods", role: "group", "aria-label": "Period" }, ...buttons);
+      for (const button of buttons) button.addEventListener("click", () => choose(button.dataset.period));
+      region.replaceChildren(controls);
+    }
+    for (const node of [...region.children]) if (node !== controls) node.remove();
+    for (const name of Object.keys(LABEL)) {
+      const current = view(name, body[name]);
+      if (name === "since_launch") current.append(...[gaps(body.since_launch)].filter(Boolean));
+      current.hidden = name !== selected;
+      region.append(current);
+    }
+    for (const button of controls.children) button.setAttribute("aria-pressed", String(button.dataset.period === selected));
+    region.append(asOf(body));
   }
 
   // The line under the hero names the 30-day skips, only once they have been read.
   function tick(body) {
     const line = document.querySelector('[data-live="tick"]');
     const w = body.last_30_days;
-    if (!line || quiet(w)) return;
-    line.replaceChildren(
-      el("b", null, `${count.format(w.skipped)} of ${many(w.checks, "check")}`), ` skipped across ${many(w.jobs, "job")} in the last 30 days. `,
-      el("a", { href: "#totals" }, "See the totals"));
+    if (!line) return;
+    if (quiet(w)) {
+      line.hidden = true;
+      line.replaceChildren();
+      return;
+    }
+    if (!line.querySelector("b")) {
+      line.replaceChildren(el("b"), document.createTextNode(""), el("a", { href: "#totals" }, "See the totals"));
+    }
+    line.firstChild.textContent = `${count.format(w.skipped)} of ${many(w.checks, "check")}`;
+    line.childNodes[1].textContent = ` skipped across ${many(w.jobs, "job")} in the last 30 days. `;
     line.hidden = false;
   }
 
-  // ---- The site totals, read once per page load when the build names a collector.
-  async function totals(region) {
+  function totals(region) {
     const origin = region.dataset.collector;
     if (!origin) {
       region.dataset.state = "off";
@@ -191,25 +200,70 @@
         el("p", { class: "asof" }, "The published site reads the totals from the collector each time the page loads. ", el("a", { href: "docs/privacy.html#totals" }, "How they are counted")));
       return;
     }
+    let selected = "last_30_days";
+    let lastGood = null;
+    let active = false;
+    let refreshOnSettle = false;
+    let timer;
+    const choose = (name) => {
+      selected = name;
+      for (const button of region.querySelectorAll(".periods button")) button.setAttribute("aria-pressed", String(button.dataset.period === name));
+      for (const current of region.querySelectorAll(".view")) current.hidden = current.dataset.period !== name;
+    };
+    const clearTick = () => {
+      const line = document.querySelector('[data-live="tick"]');
+      if (line) { line.hidden = true; line.replaceChildren(); }
+    };
+    const refresh = async () => {
+      clearTimeout(timer);
+      if (active) { refreshOnSettle = true; return; }
+      active = true;
+      const answer = await read(origin, "/v1/totals");
+      const body = answer.body;
+      if (answer.state === "ok" && fits(totalsShape, body)) {
+        if (quiet(body.last_30_days) && quiet(body.since_launch)) {
+          lastGood = null;
+          region.dataset.state = "empty";
+          region.replaceChildren(state("No reports counted yet."), asOf(body));
+          clearTick();
+        } else {
+          lastGood = body;
+          region.dataset.state = "ready";
+          ready(region, body, selected, choose);
+          tick(body);
+        }
+      } else if (answer.state === "paused") {
+        lastGood = null;
+        region.dataset.state = "paused";
+        region.replaceChildren(state(trouble(answer)));
+        clearTick();
+      } else {
+        region.dataset.state = "unavailable";
+        clearTick();
+        if (lastGood) {
+          ready(region, lastGood, selected, choose);
+          region.append(state(`Refresh failed. The totals above are stale; last successful count was ${moment(lastGood.as_of)}.`));
+        } else {
+          region.replaceChildren(state(trouble(answer.state === "ok" ? { state: "unreadable" } : answer)));
+        }
+      }
+      region.removeAttribute("aria-busy");
+      active = false;
+      if (!document.hidden) {
+        if (refreshOnSettle) { refreshOnSettle = false; refresh(); }
+        else timer = setTimeout(refresh, 15000);
+      } else {
+        refreshOnSettle = false;
+      }
+    };
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) clearTimeout(timer);
+      else refresh();
+    });
     region.dataset.state = "loading";
     region.setAttribute("aria-busy", "true");
     region.replaceChildren(state("Reading the totals from the collector."));
-    const answer = await read(origin, "/v1/totals");
-    const body = answer.body;
-    if (answer.state === "ok" && fits(totalsShape, body)) {
-      if (quiet(body.last_30_days) && quiet(body.since_launch)) {
-        region.dataset.state = "empty";
-        region.replaceChildren(state("No reports counted yet."), asOf(body));
-      } else {
-        region.dataset.state = "ready";
-        ready(region, body);
-        tick(body);
-      }
-    } else {
-      region.dataset.state = answer.state === "paused" ? "paused" : "unavailable";
-      region.replaceChildren(state(trouble(answer.state === "ok" ? { state: "unreadable" } : answer)));
-    }
-    region.removeAttribute("aria-busy");
+    refresh();
   }
 
   function init() {
