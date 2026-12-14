@@ -1293,14 +1293,14 @@ test('delayed downloads hold slot and staging until settled across 3 concurrent 
   // Delayed upload: keeps staging until upload settles, and a duplicate publish waits for it without re-uploading.
   let uploadCount = 0;
   let uploadRoot;
-  let releaseUpload;
+  const started = Promise.withResolvers();
+  const upload = Promise.withResolvers();
   const ulMirror = fakeMirror({
     onUpload({root: r}) {
       uploadCount += 1;
       uploadRoot = r;
-      return new Promise((resolve) => {
-        releaseUpload = () => resolve({id: 555, size: 100});
-      });
+      started.resolve();
+      return upload.promise;
     },
   });
   const wsUl = await makeWorkspace('delayed-ul', {ACTIONS_RUNTIME_TOKEN: 'rt'});
@@ -1310,15 +1310,15 @@ test('delayed downloads hold slot and staging until settled across 3 concurrent 
     peer: {enabled: true, bin: launcher, store: wsUl.store, outputsStore: wsUl.outputsStore, version: '0.14.0', role: 'record', retentionDays: 1, canPublish: true, canAttest: false},
     tokens: {runtimeToken: 'rt', githubToken: 'gh'},
     run: stubRunner(wsUl.env).run,
-    limits: {publishMs: 120},
   });
 
   const controller = new AbortController();
   const ulPromise1 = ulDispatch({op: 'pass-publish', key, proof: DIGEST_A}, controller.signal);
-  for (let i = 0; i < 100 && !releaseUpload; i += 1) {
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  assert.ok(releaseUpload);
+  // Abort an in-flight upload, never the pack subprocess that prepares it.
+  await Promise.race([
+    started.promise,
+    ulPromise1.then((result) => assert.fail(`publish ended before upload: ${JSON.stringify(result)}`)),
+  ]);
   controller.abort();
   const ulRes1 = await ulPromise1;
   assert.equal(ulRes1.kind, 'timeout');
@@ -1328,7 +1328,7 @@ test('delayed downloads hold slot and staging until settled across 3 concurrent 
   const ulPromise2 = ulDispatch({op: 'pass-publish', key, proof: DIGEST_A});
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(uploadCount, 1);
-  releaseUpload();
+  upload.resolve({id: 555, size: 100});
   assert.deepEqual(await ulPromise2, {status: 'miss'});
   assert.equal(uploadCount, 1);
   await assert.rejects(access(uploadRoot));
