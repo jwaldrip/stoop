@@ -30,6 +30,7 @@ type (
 		audience           string
 		reportAudience     string
 		reportToken        bool
+		canonical          bool
 		accepted           bool
 		readsAccepted      bool
 		badgeReadsAccepted bool
@@ -67,7 +68,7 @@ func (p runner) request(ctx context.Context, method, path, contentType, token st
 	if err != nil {
 		return 0, nil, nil, errors.New("request setup failed")
 	}
-	if method == http.MethodGet {
+	if method == http.MethodGet && !p.canonical {
 		// Firebase Hosting includes __session in the CDN cache key.
 		nonce, err := randomBadge()
 		if err != nil {
@@ -303,6 +304,10 @@ func (p runner) run(ctx context.Context, claim bool) error {
 			return err
 		}
 	}
+	// The public run checks the ordinary cookie-free URL after the origin
+	// diagnostic. The other origins and disabled routes keep the fresh key.
+	visitor := p
+	visitor.canonical = claim
 	if p.readsAccepted {
 		first, err := p.readTotals(ctx)
 		if err != nil {
@@ -311,7 +316,7 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if err := waitTimestampTick(ctx); err != nil {
 			return err
 		}
-		next, err := p.readTotals(ctx)
+		next, err := visitor.readTotals(ctx)
 		if err != nil {
 			return fmt.Errorf("totals: %w", err)
 		}
@@ -475,14 +480,20 @@ func (p runner) run(ctx context.Context, claim bool) error {
 	if p.badgeReadsAccepted {
 		var claimed badgeDocument
 		var first time.Time
-		for i := range 2 {
+		var firstWindow totals.Window
+		var svg []byte
+		for i, reader := range []runner{p, visitor} {
 			if i > 0 {
+				svg, err = visitor.check(ctx, "claimed badge SVG", http.MethodGet, "/b/"+previous+".svg", "", "", nil, 200, "no-store", "image/svg+xml")
+				if err != nil {
+					return err
+				}
 				if err := waitTimestampTick(ctx); err != nil {
 					return err
 				}
 			}
 			start := time.Now()
-			data, err := p.check(ctx, "claimed badge", http.MethodGet, "/b/"+previous+".json", "", "", nil, 200, "no-store", "application/json")
+			data, err := reader.check(ctx, "claimed badge", http.MethodGet, "/b/"+previous+".json", "", "", nil, 200, "no-store", "application/json")
 			end := time.Now()
 			if err != nil {
 				return err
@@ -497,7 +508,22 @@ func (p runner) run(ctx context.Context, claim bool) error {
 			if i > 0 && !stamp.After(first) {
 				return errors.New("claimed badge: timestamp did not advance")
 			}
-			first = stamp
+			if i == 0 {
+				firstWindow = claimed.Last30
+				first = stamp
+			}
+		}
+		// Reports can arrive between reads. Compare exact SVG bytes only if
+		// the JSON windows bracketing the image agree.
+		if firstWindow == claimed.Last30 {
+			var net *int64
+			if claimed.Last30.Jobs > 0 {
+				net = &claimed.Last30.NetSavedMS
+			}
+			expected, err := badge.SVG("ci", net)
+			if err != nil || !bytes.Equal(svg, expected) {
+				return errors.New("claimed badge SVG: unexpected content")
+			}
 		}
 		// A newly admitted project may have no reports yet. Separate reachability
 		// from evidence of intake without disclosing its handle or counts.

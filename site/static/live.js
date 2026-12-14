@@ -18,6 +18,8 @@
       if (response.status === 410) return { state: "paused" };
       if (response.status === 429) return { state: "busy" };
       if (response.status !== 200) return { state: "failed", status: response.status };
+      // The previous counting policy returned the same JSON version, but allowed caching.
+      if (response.headers.get("Cache-Control") !== "no-store") return { state: "stale" };
       try {
         return { state: "ok", body: await response.json() };
       } catch {
@@ -147,6 +149,7 @@
     switch (answer.state) {
       case "paused": return "Reading is paused on the collector, so the totals cannot be shown.";
       case "busy": return "The collector is busy, so the totals cannot be shown.";
+      case "stale": return "Current totals are unavailable. This page will try again.";
       case "failed": return `The collector answered HTTP ${answer.status}, so the totals cannot be shown.`;
       case "unreachable": return "The collector could not be reached, so the totals cannot be shown.";
       default: return "The collector's answer could not be read, so the totals cannot be shown.";
@@ -202,6 +205,8 @@
     }
     let selected = "last_30_days";
     let lastGood = null;
+    let lastStamp = -Infinity;
+    let lastRead = 0;
     let active = false;
     let refreshOnSettle = false;
     let timer;
@@ -218,9 +223,26 @@
       clearTimeout(timer);
       if (active) { refreshOnSettle = true; return; }
       active = true;
+      const started = Date.now();
       const answer = await read(origin, "/v1/totals");
       const body = answer.body;
-      if (answer.state === "ok" && fits(totalsShape, body)) {
+      if (answer.state === "ok") {
+        if (!fits(totalsShape, body)) {
+          answer.state = "unreadable";
+        } else {
+          const stamp = Date.parse(body.as_of);
+          // Match the deployment check's clock tolerance. Two quick visibility
+          // changes may legitimately read the same second, but a poll may not.
+          if (stamp < started - 60_000 || stamp > Date.now() + 60_000 || stamp < lastStamp ||
+              (stamp === lastStamp && started - lastRead >= 1000)) {
+            answer.state = "stale";
+          } else if (stamp > lastStamp) {
+            lastStamp = stamp;
+            lastRead = started;
+          }
+        }
+      }
+      if (answer.state === "ok") {
         if (quiet(body.last_30_days) && quiet(body.since_launch)) {
           lastGood = null;
           region.dataset.state = "empty";
@@ -244,7 +266,7 @@
           ready(region, lastGood, selected, choose);
           region.append(state(`Refresh failed. The totals above are stale; last successful count was ${moment(lastGood.as_of)}.`));
         } else {
-          region.replaceChildren(state(trouble(answer.state === "ok" ? { state: "unreadable" } : answer)));
+          region.replaceChildren(state(trouble(answer)));
         }
       }
       region.removeAttribute("aria-busy");

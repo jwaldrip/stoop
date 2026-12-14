@@ -36,7 +36,7 @@ const build = (collector) => {
 const PUBLISHED = undefined;
 const OFFLINE = "";
 
-const json = (body, status = 200) => ({ status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" }, body });
+const json = (body, status = 200) => ({ status, headers: { "content-type": "application/json", "access-control-allow-origin": "*", "cache-control": "no-store" }, body });
 const bare = (status) => ({ status, headers: { "access-control-allow-origin": "*" }, body: "" });
 const totalsAnswer = (reply) => (request) => (request.url === `${COLLECTOR}/v1/totals` ? reply : null);
 // Leaves the totals request pending, so the page stays in its loading state.
@@ -61,6 +61,11 @@ async function openHome(answer, { scripts = true, settle = true, clock = false }
   const cdp = await newTarget(chrome);
   await cdp.send("Page.enable");
   await cdp.send("Runtime.enable");
+  // The fixtures share one UTC timestamp. Keep the page clock ticking relative to it.
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+    const start = Date.parse("2026-12-03T18:20:05Z");
+    Date.now = () => start + Math.floor(performance.now());
+  })()` });
   if (clock) await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
     const set = window.setTimeout, clear = window.clearTimeout;
     let next = 1000000, timers = new Map(), hidden = false;
@@ -270,7 +275,13 @@ test("a paused, failing or unreachable collector, or an answer of the wrong shap
     return json(JSON.stringify(body));
   };
   const unreadable = "The collector's answer could not be read, so the totals cannot be shown.";
+  const stale = "Current totals are unavailable. This page will try again.";
+  const legacy = json(populated);
+  legacy.headers["cache-control"] = "public, max-age=600";
   const cases = [
+    ["unavailable", legacy, stale],
+    ["unavailable", altered((b) => { b.as_of = "2026-12-03T18:18:05Z"; }), stale],
+    ["unavailable", altered((b) => { b.as_of = "2026-12-03T18:22:05Z"; }), stale],
     ["paused", bare(410), "Reading is paused on the collector, so the totals cannot be shown."],
     ["unavailable", bare(429), "The collector is busy, so the totals cannot be shown."],
     ["unavailable", bare(503), "The collector answered HTTP 503, so the totals cannot be shown."],
@@ -330,6 +341,23 @@ test("visible refresh updates both periods and the hero while retaining selectio
   assert.equal(last.rows[0][1], `\u221251${T}s`);
   assert.equal(last.rows[1][1], "1");
   assert.equal(requests.length, 2, "switching periods reads no new data");
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("an older count cannot replace the last good one during rollout", async () => {
+  const good = JSON.parse(fixture("totals-populated.json"));
+  const older = JSON.parse(fixture("totals-empty.json"));
+  older.as_of = "2026-12-03T18:20:04Z";
+  const replies = [good, older, { ...good, as_of: "2026-12-03T18:20:20Z" }];
+  const { cdp, problems } = await openHome(() => json(JSON.stringify(replies.shift())), { clock: true });
+  for (const expected of ["unavailable", "ready"]) {
+    assert.equal(await cdp.evaluate("testRefresh()"), 1);
+    await until(async () => (await cdp.evaluate(`document.querySelector('[data-live="totals"]').dataset.state`)) === expected);
+    assert.equal(await numbersShown(cdp), true);
+    assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), expected === "unavailable");
+    assert.equal((await textOf(cdp, '[data-live="totals"]')).includes("stale"), expected === "unavailable");
+  }
   assert.deepEqual(problems, []);
   cdp.close();
 });

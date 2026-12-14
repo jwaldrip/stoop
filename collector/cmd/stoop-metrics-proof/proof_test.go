@@ -94,6 +94,16 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 			w.Header().Set("Cache-Control", "public, max-age=600")
 		}
 		data := capture.Body.Bytes()
+		if r.Method == http.MethodGet && r.Header.Get("Cookie") == "" && capture.Code == http.StatusOK {
+			if (mutate == "visitor-totals" && r.URL.Path == "/v1/totals") ||
+				(claimComplete.Load() && mutate == "visitor-json" && strings.HasSuffix(r.URL.Path, ".json")) ||
+				(claimComplete.Load() && mutate == "visitor-svg" && strings.HasSuffix(r.URL.Path, ".svg")) {
+				w.Header().Set("Cache-Control", "public, max-age=600")
+			}
+			if claimComplete.Load() && mutate == "visitor-wrong-image" && strings.HasSuffix(r.URL.Path, ".svg") {
+				data = []byte("<svg/>")
+			}
+		}
 		if capture.Code == http.StatusOK && r.URL.Path == "/v1/totals" {
 			switch mutate {
 			case "totals-cache":
@@ -364,7 +374,25 @@ func TestForeignReportTokensRewriteClaimsAndKeepTheSignature(t *testing.T) {
 	}
 }
 
-func TestEveryGetUsesFreshHostingCacheKey(t *testing.T) {
+func TestRejectsStaleVisitorResponsesEvenWhenOriginIsFresh(t *testing.T) {
+	for mutation, message := range map[string]string{
+		"visitor-totals":      "totals: invalid headers",
+		"visitor-json":        "claimed badge: invalid headers",
+		"visitor-svg":         "claimed badge SVG: invalid headers",
+		"visitor-wrong-image": "claimed badge SVG: unexpected content",
+	} {
+		t.Run(mutation, func(t *testing.T) {
+			t.Parallel()
+			server, out := proofServer(t, false, true, true, mutation)
+			defer server.Close()
+			if err := runProof(t, server, out, false, true, true, true); err == nil || !strings.Contains(err.Error(), message) {
+				t.Fatalf("expected %q, got %v", message, err)
+			}
+		})
+	}
+}
+
+func TestDisabledOriginChecksUseFreshHostingCacheKeys(t *testing.T) {
 	server, out := proofServer(t, false, false, false, "")
 	defer server.Close()
 	seen := map[string]bool{}

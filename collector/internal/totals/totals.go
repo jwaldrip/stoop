@@ -282,6 +282,14 @@ func (s *Service) countTotals(ctx context.Context, now time.Time) ([]byte, error
 		if err != nil {
 			return err
 		}
+		// ProjectsSince uses the latest reporting day. If midnight fell between
+		// the jobs and project queries, count both in the new UTC window.
+		if fresh := s.now().UTC(); date(fresh) > result.Last30.To {
+			result, err = s.computeTotals(ctx, fresh)
+			if err != nil {
+				return err
+			}
+		}
 		payload, err = json.Marshal(result)
 		if err != nil {
 			return store.ErrBadDoc

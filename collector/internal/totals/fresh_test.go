@@ -143,6 +143,37 @@ func (s *blockedProjects) ProjectsSince(ctx context.Context, from string) (int64
 	return s.Store.ProjectsSince(ctx, from)
 }
 
+func TestFirstReportAcrossUTCMidnight(t *testing.T) {
+	before := time.Date(2026, 12, 14, 23, 59, 59, 0, time.UTC)
+	after := before.Add(time.Second)
+	db := memory.New()
+	putFreshJob(t, db, "old", "existing", before, 1)
+	if err := db.MarkLaunch(context.Background(), store.CI, date(before)); err != nil {
+		t.Fatal(err)
+	}
+	backend := &blockedProjects{Store: db, started: make(chan struct{}), release: make(chan struct{})}
+	var crossed atomic.Bool
+	s := New(backend, func() time.Time {
+		if crossed.Load() {
+			return after
+		}
+		return before
+	}, nil)
+	go func() {
+		<-backend.started
+		crossed.Store(true)
+		close(backend.release)
+	}()
+	// Store the first report for tomorrow before the project query. The
+	// initial job aggregation is still restricted to yesterday.
+	putFreshJob(t, db, "new", "first", after, 2)
+	got := readFreshTotals(t, s)
+	if got.Last30.To != date(after) || got.Since.To != date(after) || got.Last30.Jobs != 2 ||
+		got.Since.Checks != 3 || got.Last30.Projects == nil || *got.Last30.Projects != 2 {
+		t.Fatalf("mixed UTC windows: %+v", got)
+	}
+}
+
 type waitingContext struct {
 	context.Context
 	waiting chan struct{}
