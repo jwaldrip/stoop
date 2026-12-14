@@ -58,6 +58,10 @@ env:
   STOOP_PASSES_PROVISIONED: ${{ vars.STOOP_PASSES_PROVISIONED || 'false' }}
   TF_IN_AUTOMATION: 'true'
   TF_INPUT: 'false'
+  # Restore the paused public routes after the first live badge and totals reads failed.
+  TF_VAR_reads_accepted: 'false'
+  TF_VAR_badge_reads_accepted: 'false'
+  TF_VAR_claim_route_accepted: 'false'
 
 # Serialize deploy and proof without canceling an in-progress operation.
 concurrency:
