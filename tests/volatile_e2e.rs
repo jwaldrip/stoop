@@ -336,7 +336,11 @@ fn learning_a_marker_gated_unnamed_name_does_not_invalidate_a_skip() {
 fn restore_mode_does_not_let_runner_learning_invalidate_a_skip() {
     let w = Ws::new("runner-learning-restore");
     for i in 0..6 {
-        let stderr = w.run(&[("STOOP_ENV_COUNT_ALL", "1"), ("NSC_VM_ID", &opaque(i))]);
+        let stderr = w.run(&[
+            ("STOOP_ENABLE_CI_ENV", "1"),
+            ("STOOP_ENV_COUNT_ALL", "1"),
+            ("NSC_VM_ID", &opaque(i)),
+        ]);
         if i == 0 {
             assert!(stderr.contains("stoop: recorded "), "{stderr}");
         } else {
@@ -434,7 +438,7 @@ fn forget_volatile_resets_what_was_learned() {
 #[test]
 fn ls_still_lists_a_proof_with_irrelevant_environment_names() {
     let w = Ws::new("ls");
-    w.run(&[("CI_COMMIT_SHA", "1111111")]);
+    w.run(&[("CI_COMMIT_SHA", "1111111"), ("STOOP_ENABLE_CI_ENV", "1")]);
     let out = support::stoop()
         .args(["ls", "--root", "."])
         .current_dir(w.repo())

@@ -733,12 +733,9 @@ fn unnamed_ordinary_name_skips_and_a_repository_mention_runs() {
         explain.contains("ignored env `SHLVL`: not named by the command or its qualifying files"),
         "{explain}"
     );
-    assert!(!explain.contains("ignored env `STOOP_SPLIT`"), "{explain}");
-    assert!(
-        explain.contains("ignored env `STOOP_USER_NOTE`"),
-        "{explain}"
-    );
-    assert!(explain.contains("ignored env `GITHUB_RUN_ID`"), "{explain}");
+    for omitted in ["STOOP_SPLIT", "STOOP_USER_NOTE", "GITHUB_RUN_ID"] {
+        assert!(!explain.contains(omitted), "{explain}");
+    }
     assert!(!explain.contains("ignored env `GIT_CONFIG_"), "{explain}");
     assert!(skipped(&env_direct(
         &unnamed,
@@ -1083,6 +1080,30 @@ fn github_file_command_writes_refuse_recording() {
             "{name}: {stderr}"
         );
     }
+}
+
+#[test]
+fn newly_available_action_output_runs_the_conditional_writer() {
+    let w = Ws::new("conditional-file-command");
+    let dest = w.root.with_extension("conditional-output");
+    fs::write(&dest, "").unwrap();
+    let command = [
+        "sh",
+        "-c",
+        r#"if [ -n "$GITHUB_OUTPUT" ]; then echo ready=1 >> "$GITHUB_OUTPUT"; fi; cat in.txt >/dev/null"#,
+    ];
+    let first = env_direct(&w, "run", &[], &[], &command);
+    assert!(first.contains("stoop: recorded "), "{first}");
+    let second = env_direct(
+        &w,
+        "run",
+        &[("GITHUB_OUTPUT", dest.to_str().unwrap())],
+        &[],
+        &command,
+    );
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "ready=1\n");
+    fs::remove_file(dest).unwrap();
 }
 
 #[test]
@@ -1566,16 +1587,29 @@ fn environment_dump_readers_count_unnamed_variables() {
 }
 
 #[test]
-fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
+fn a_local_host_name_remains_an_input_without_ci_opt_in() {
+    let w = Ws::new("local-hostname");
+    let script = "printf '%s' \"$HOSTNAME\" >/dev/null; cat in.txt >/dev/null";
+    assert!(env_case_script(&w, "HOSTNAME", "one", &[], "run", script).contains("stoop: recorded "));
+    let out = env_case_script(&w, "HOSTNAME", "two", &[], "run", script);
+    assert!(
+        !skipped(&out) && out.contains("env `HOSTNAME` changed"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_ci_variable_named_in_a_read_file_counts_when_enabled() {
     let w = Ws::new("env-in-file");
     w.write("in.txt", "Use CI_VARIANT when selecting a build.\n");
-    assert!(env_case(&w, "CI_VARIANT", "one", &[], "run").contains("stoop: recorded "));
-    let output = env_case(&w, "CI_VARIANT", "two", &[], "explain");
+    let enabled = ["--enable-ci-env"];
+    assert!(env_case(&w, "CI_VARIANT", "one", &enabled, "run").contains("stoop: recorded "));
+    let output = env_case(&w, "CI_VARIANT", "two", &enabled, "explain");
     assert!(
         output.contains("env `CI_VARIANT` changed") && output.contains("named in file in.txt"),
         "{output}"
     );
-    let output = env_case(&w, "CI_VARIANT", "two", &[], "run");
+    let output = env_case(&w, "CI_VARIANT", "two", &enabled, "run");
     assert!(
         !skipped(&output) && output.contains("env `CI_VARIANT` changed"),
         "{output}"
@@ -1583,18 +1617,20 @@ fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
 }
 
 #[test]
-fn a_ci_variable_named_in_the_command_counts() {
+fn a_ci_variable_named_in_the_command_counts_when_enabled() {
     let w = Ws::new("ci-env-in-command");
     let script = "echo CI_VARIANT > /dev/null; cat in.txt > /dev/null";
+    let enabled = ["--enable-ci-env"];
     assert!(
-        env_case_script(&w, "CI_VARIANT", "one", &[], "run", script).contains("stoop: recorded ")
+        env_case_script(&w, "CI_VARIANT", "one", &enabled, "run", script)
+            .contains("stoop: recorded ")
     );
-    let output = env_case_script(&w, "CI_VARIANT", "two", &[], "explain", script);
+    let output = env_case_script(&w, "CI_VARIANT", "two", &enabled, "explain", script);
     assert!(
         output.contains("env `CI_VARIANT` changed") && output.contains("named in command"),
         "{output}"
     );
-    let output = env_case_script(&w, "CI_VARIANT", "two", &[], "run", script);
+    let output = env_case_script(&w, "CI_VARIANT", "two", &enabled, "run", script);
     assert!(
         !skipped(&output) && output.contains("env `CI_VARIANT` changed"),
         "{output}"
@@ -1614,7 +1650,7 @@ fn explicitly_forcing_or_ignoring_a_ci_variable_takes_precedence() {
 
     let ignored = Ws::new("ci-env-ignored");
     ignored.write("in.txt", "CI_VARIANT");
-    let options = ["--ignore-env", "CI_VARIANT"];
+    let options = ["--enable-ci-env", "--ignore-env", "CI_VARIANT"];
     assert!(env_case(&ignored, "CI_VARIANT", "one", &options, "run").contains("stoop: recorded "));
     assert!(skipped(&env_case(
         &ignored,

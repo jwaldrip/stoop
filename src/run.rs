@@ -3606,17 +3606,11 @@ fn diagnostic_path(path: &str, explain: bool) -> String {
 }
 
 fn file_command_targets_match(root: &Path, relevance: &crate::env_relevance::EnvRelevance) -> bool {
-    let destinations: Vec<_> = [
-        "GITHUB_OUTPUT",
-        "GITHUB_ENV",
-        "GITHUB_PATH",
-        "GITHUB_STATE",
-        "GITHUB_STEP_SUMMARY",
-    ]
-    .into_iter()
-    .filter_map(std::env::var_os)
-    .map(PathBuf::from)
-    .collect();
+    let destinations: Vec<_> = crate::gha::file_commands::FILE_COMMANDS
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .collect();
     file_command_targets_match_with(root, relevance, &destinations)
 }
 
@@ -3974,12 +3968,10 @@ pub(crate) fn relevant_environment(cx: &RunCx<'_>, proof: &Proof) -> Option<EnvC
         .env_now
         .keys()
         .chain(relevance.reasons.keys())
-        .chain(
-            relevance
-                .ignored
-                .iter()
-                .filter(|name| o.enable_ci_env && crate::env_relevance::runner_volatile(name)),
-        )
+        .chain(relevance.ignored.iter().filter(|name| {
+            crate::env_relevance::runner_volatile(name)
+                && (o.enable_ci_env || !crate::env_relevance::opt_in_only(name, &markers))
+        }))
         .chain(o.env.iter())
         .chain(generated.iter().flatten())
         .filter(|name| included(name))

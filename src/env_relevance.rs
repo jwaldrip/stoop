@@ -496,10 +496,16 @@ fn scan<'a>(
 pub(crate) fn mention_hash(mention: &str, enable_ci_env: bool) -> String {
     // v2 considered runner and Stoop names. Never let a reader expecting that coverage
     // (including an older binary) reuse a proof recorded without it.
-    let version = if enable_ci_env { 2 } else { 3 };
-    blake3::hash(format!("env-relevance-v{version}:{}:{mention}", count_all()).as_bytes())
-        .to_hex()
-        .to_string()
+    let channels = crate::gha::file_commands::channels();
+    let input = if enable_ci_env && channels == 0 {
+        format!("env-relevance-v2:{}:{mention}", count_all())
+    } else {
+        format!(
+            "env-relevance-v3:{enable_ci_env}:{channels}:{}:{mention}",
+            count_all()
+        )
+    };
+    blake3::hash(input.as_bytes()).to_hex().to_string()
 }
 
 pub(crate) fn count_all() -> bool {
@@ -508,16 +514,7 @@ pub(crate) fn count_all() -> bool {
 
 pub(crate) fn runner_volatile(name: &str) -> bool {
     ["HOSTNAME", "INVOCATION_ID", "JOURNAL_STREAM"].contains(&name)
-        || [
-            "GITHUB_",
-            "ACTIONS_",
-            "RUNNER_",
-            "NSC_",
-            "NAMESPACE_",
-            "CI_",
-        ]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
+        || crate::ci_env::runner_metadata(name)
 }
 
 /// The control namespace includes new and retired settings. Hook values, in contrast,
@@ -533,6 +530,15 @@ fn stoop_control(name: &str) -> bool {
 /// Remove ambient CI and Stoop settings before learning, hashing or scanning. An explicit
 /// --env is added separately, even for an unset variable. Hook payloads are command data.
 pub(crate) fn opt_in_only(name: &str, markers: &BTreeSet<String>) -> bool {
+    #[cfg(windows)]
+    let folded;
+    #[cfg(windows)]
+    let name = if name.bytes().any(|byte| byte.is_ascii_lowercase()) && !name.starts_with('\0') {
+        folded = name.to_ascii_uppercase();
+        folded.as_str()
+    } else {
+        name
+    };
     if name.starts_with('\0') {
         let raw = crate::run::env_name(name);
         return crate::ci_env::is_ci(&raw.to_string_lossy(), markers) || stoop_control(name);
@@ -2156,6 +2162,17 @@ mod tests {
         {
             assert!(!opt_in_only(name, &markers), "{name}");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn provider_and_control_names_follow_windows_case_rules() {
+        let markers = BTreeSet::new();
+        for name in ["ci", "Github_Sha", "Stoop_User_Note", "Buildkite_Branch"] {
+            assert!(opt_in_only(name, &markers), "{name}");
+        }
+        assert!(!opt_in_only("App_Mode", &markers));
+        assert!(!opt_in_only("Stoop_Changed", &markers));
     }
 
     #[test]

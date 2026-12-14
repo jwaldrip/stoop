@@ -13,6 +13,10 @@ const EXTRA_MARKERS: &[&str] = &[
     "NETLIFY",
     "HUDSON_URL",
     "HUDSON_HOME",
+    "BUILD_ID",
+    "PROJECT_ID",
+    "PROJECT_NUMBER",
+    "LOCATION",
 ];
 
 /// Capture marker names, not their values, once for a proof decision.
@@ -27,9 +31,23 @@ pub(crate) fn markers() -> BTreeSet<String> {
     markers
 }
 
+/// These providers also have the stricter repository-only evidence rule on opt-in.
+pub(crate) fn runner_metadata(name: &str) -> bool {
+    [
+        "GITHUB_",
+        "ACTIONS_",
+        "RUNNER_",
+        "NSC_",
+        "NAMESPACE_",
+        "CI_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
 pub(crate) fn is_ci(name: &str, markers: &BTreeSet<String>) -> bool {
     if name == "CI"
-        || crate::env_relevance::runner_volatile(name)
+        || runner_metadata(name)
         || [
             "GITLAB_",
             "CIRCLE_",
@@ -99,10 +117,13 @@ pub(crate) fn is_ci(name: &str, markers: &BTreeSet<String>) -> bool {
         has("JENKINS_URL") || has("JENKINS_HOME") || has("HUDSON_URL") || has("HUDSON_HOME");
     let teamcity = has("TEAMCITY_VERSION");
     let azure = has("TF_BUILD");
-    let cloud_build = has("CLOUD_BUILD") || has("GOOGLE_CLOUD_BUILD");
+    // Cloud Build's automapSubstitutions exports these four built-ins together.
+    // An isolated BUILD_ID or PROJECT_ID is ordinary application configuration.
+    let cloud_build = has("CLOUD_BUILD")
+        || has("GOOGLE_CLOUD_BUILD")
+        || (has("BUILD_ID") && has("PROJECT_ID") && has("PROJECT_NUMBER") && has("LOCATION"));
 
-    ((jenkins || teamcity || cloud_build)
-        && ["BUILD_ID", "BUILD_NUMBER", "BUILD_URL"].contains(&name))
+    ((jenkins || teamcity) && ["BUILD_ID", "BUILD_NUMBER", "BUILD_URL"].contains(&name))
         || (jenkins
             && [
                 "BUILD_TAG",
@@ -196,9 +217,20 @@ pub(crate) fn is_ci(name: &str, markers: &BTreeSet<String>) -> bool {
                 .any(|prefix| name.starts_with(prefix))))
         || (cloud_build
             && [
+                "BUILD_ID",
                 "PROJECT_ID",
                 "PROJECT_NUMBER",
-                "BUILD_TRIGGER_ID",
+                "LOCATION",
+                "TRIGGER_NAME",
+                "TRIGGER_BUILD_CONFIG_PATH",
+                "SERVICE_ACCOUNT_EMAIL",
+                "SERVICE_ACCOUNT",
+                "REF_NAME",
+                "REPO_FULL_NAME",
+                "_HEAD_BRANCH",
+                "_BASE_BRANCH",
+                "_HEAD_REPO_URL",
+                "_PR_NUMBER",
                 "COMMIT_SHA",
                 "SHORT_SHA",
                 "REVISION_ID",
@@ -277,6 +309,29 @@ mod tests {
     }
 
     #[test]
+    fn cloud_build_automatic_substitutions_identify_the_runner() {
+        let mut builtins = BTreeSet::from([
+            "BUILD_ID".to_owned(),
+            "PROJECT_ID".to_owned(),
+            "PROJECT_NUMBER".to_owned(),
+            "LOCATION".to_owned(),
+        ]);
+        for name in [
+            "BUILD_ID",
+            "PROJECT_ID",
+            "COMMIT_SHA",
+            "REF_NAME",
+            "REPO_FULL_NAME",
+            "_PR_NUMBER",
+        ] {
+            assert!(is_ci(name, &builtins), "{name}");
+        }
+        builtins.remove("LOCATION");
+        assert!(!is_ci("BUILD_ID", &builtins));
+        assert!(!is_ci("COMMIT_SHA", &builtins));
+    }
+
+    #[test]
     fn ordinary_names_are_not_ci() {
         for name in [
             "BUILD_MODE",
@@ -287,6 +342,9 @@ mod tests {
             "AWS_REGION",
             "PATH",
             "STOOP_CACHE_DIR",
+            "HOSTNAME",
+            "INVOCATION_ID",
+            "JOURNAL_STREAM",
         ] {
             assert!(!is_ci(name, &BTreeSet::new()), "{name}");
             assert!(!is_ci(name, &marker("TF_BUILD")), "{name}");

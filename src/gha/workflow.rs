@@ -1157,7 +1157,9 @@ fn build(
         {
             return Err("no traced steps".into());
         }
-        let key = json!({"schema": 1, "provider":"github", "workflow":w.name, "job":job, "matrix":leg, "runs_on":spec.runs_on, "container": static_value(j.get("container").unwrap_or(&Value::Null))?, "services": static_value(j.get("services").unwrap_or(&Value::Null))?, "env": all_env, "defaults":defaults, "workflow_cache_mode":static_value(w.root.get("cache-mode").unwrap_or(&Value::Null))?, "cache_mode":static_value(j.get("cache-mode").unwrap_or(&Value::Null))?, "steps":keyed_steps});
+        // A v1 planner assumes CI metadata was considered, and does not inspect a step's
+        // environment policy fingerprint. Keep v2 job records out of its namespace.
+        let key = json!({"schema": 2, "provider":"github", "workflow":w.name, "job":job, "matrix":leg, "runs_on":spec.runs_on, "container": static_value(j.get("container").unwrap_or(&Value::Null))?, "services": static_value(j.get("services").unwrap_or(&Value::Null))?, "env": all_env, "defaults":defaults, "workflow_cache_mode":static_value(w.root.get("cache-mode").unwrap_or(&Value::Null))?, "cache_mode":static_value(j.get("cache-mode").unwrap_or(&Value::Null))?, "steps":keyed_steps});
         let bytes = serde_json::to_vec(&key).map_err(|e| e.to_string())?;
         spec.key = Some(format!("job-{}", &blake3::hash(&bytes).to_hex()[..32]));
         Ok(())
@@ -1550,6 +1552,8 @@ mod tests {
     fn ci_environment_switch_is_keyed_at_every_scope_and_in_shell() {
         let base = fixture("", RUN);
         let base_key = key(&base);
+        // The published 0.14.4 planner's key for this exact fixture.
+        assert_ne!(base_key, "job-240fea5004d42f27b230ea4f32d1f4a4");
         let forced = fixture("    env: {STOOP_ENV: GITHUB_SHA}\n", RUN);
         assert_ne!(base_key, key(&forced));
         let workflow = base.replace("on: push\n", "on: push\nenv: {STOOP_ENABLE_CI_ENV: '1'}\n");
