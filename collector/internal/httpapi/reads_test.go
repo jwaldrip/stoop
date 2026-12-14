@@ -46,6 +46,7 @@ func TestReadFirestore(t *testing.T) {
 	defer client.Close()
 	runReadContract(t, firestorestore.NewForEmulator(client))
 }
+
 func runReadContract(t *testing.T, db store.Store) {
 	t.Helper()
 	ctx := context.Background()
@@ -82,7 +83,7 @@ func runReadContract(t *testing.T, db store.Store) {
 	if err = db.MarkLaunch(ctx, store.Developer, "2026-12-01"); err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{Reads: totals.New(db, func() time.Time { return now }), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
+	h := &Handler{Reads: totals.New(db, func() time.Time { return now }, []string{a, b, empty}), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
 	get := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
@@ -127,7 +128,7 @@ func runReadContract(t *testing.T, db store.Store) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := totals.New(db, func() time.Time { return now }).Totals(ctx, true, func() bool { return true })
+			_, err := totals.New(db, func() time.Time { return now }, nil).Totals(ctx, true, func() bool { return true })
 			errs <- err
 		}()
 	}
@@ -173,7 +174,7 @@ func TestHTTPReadSwitchPreservesWarmCache(t *testing.T) {
 	fixed := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	clock.Store(fixed.Unix())
 	db := &readSwitchStore{Store: memory.New()}
-	reads := totals.New(db, func() time.Time { return time.Unix(clock.Load(), 0) })
+	reads := totals.New(db, func() time.Time { return time.Unix(clock.Load(), 0) }, []string{strings.Repeat("a", 26)})
 	limiter := limits.New(func() time.Time { return fixed })
 	enabled := httptest.NewServer(&Handler{Reads: reads, ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}})
 	defer enabled.Close()
@@ -287,7 +288,7 @@ func TestPublicReadCORS(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &Handler{
-				Reads:              totals.New(memory.New(), func() time.Time { return now }),
+				Reads:              totals.New(memory.New(), func() time.Time { return now }, []string{strings.Repeat("a", 26)}),
 				ReadsAccepted:      true,
 				BadgeReadsAccepted: true,
 				Limits:             limits.New(func() time.Time { return now }),
@@ -316,7 +317,7 @@ func TestPublicReadCORS(t *testing.T) {
 }
 
 func TestTotalsAndBadgesHaveSeparateSwitches(t *testing.T) {
-	h := &Handler{Reads: totals.New(memory.New(), nil), ReadsAccepted: true, BadgeReadsAccepted: false, Limits: limits.New(nil), Logs: &logx.Counters{}}
+	h := &Handler{Reads: totals.New(memory.New(), nil, nil), ReadsAccepted: true, BadgeReadsAccepted: false, Limits: limits.New(nil), Logs: &logx.Counters{}}
 	for path, want := range map[string]int{"/v1/totals": http.StatusOK, "/b/" + strings.Repeat("a", 26) + ".json": http.StatusGone} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
@@ -334,7 +335,7 @@ func TestBadgeRefreshQuotaDoesNotDrainTotals(t *testing.T) {
 			t.Fatal("badge quota exhausted early")
 		}
 	}
-	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }), ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
+	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }, []string{strings.Repeat("a", 26)}), ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".json", nil))
 	if w.Code != http.StatusTooManyRequests {

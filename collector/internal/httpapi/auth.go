@@ -87,6 +87,24 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
+	if !isDelete {
+		if _, err := identity.RepositoryProject(subject.Repository); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if _, err := identity.RepositoryIDProject(subject.OwnerID); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if _, err := identity.RepositoryIDProject(subject.CheckRunID); err != nil {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if admitted, _ := h.ReportPolicy.allows(subject); !admitted {
+			w.WriteHeader(http.StatusGone)
+			return
+		}
+	}
 	var allowed bool
 	if isDelete {
 		allowed = h.Limits.Delete()

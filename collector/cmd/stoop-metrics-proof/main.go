@@ -54,6 +54,7 @@ func actionsToken(client *http.Client) tokenSource {
 		return result.Value, nil
 	}
 }
+
 func main() {
 	origin := flag.String("origin", "", "collector origin")
 	audience := flag.String("claim-audience", "", "claim token audience")
@@ -63,6 +64,7 @@ func main() {
 	reportAudience := flag.String("report-audience", "", "report token audience")
 	reportToken := flag.Bool("report-token", false, "exercise rejected reports with a GitHub token")
 	authRoutesAccepted := flag.String("auth-routes-accepted", "", "true or false")
+	claimRouteAccepted := flag.String("claim-route-accepted", "", "true or false")
 	claim := flag.Bool("claim", false, "exercise a read-only claim")
 	flag.Parse()
 	base, err := parseOrigin(*origin)
@@ -90,12 +92,16 @@ func main() {
 		fmt.Fprintln(os.Stderr, "proof: auth-routes-accepted must be true or false")
 		os.Exit(2)
 	}
+	if *claimRouteAccepted != "true" && *claimRouteAccepted != "false" {
+		fmt.Fprintln(os.Stderr, "proof: claim-route-accepted must be true or false")
+		os.Exit(2)
+	}
 	if *claim && (*audience == "" || *audience != base.String()) {
 		fmt.Fprintln(os.Stderr, "proof: claim audience must equal origin")
 		os.Exit(2)
 	}
 	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	p := runner{client: client, origin: base, audience: *audience, reportAudience: *reportAudience, reportToken: *reportToken, accepted: *accepted == "true", readsAccepted: *readsAccepted == "true", badgeReadsAccepted: *badgeReadsAccepted == "true", authRoutesAccepted: *authRoutesAccepted == "true", token: actionsToken(client), out: os.Stdout}
+	p := runner{client: client, origin: base, audience: *audience, reportAudience: *reportAudience, reportToken: *reportToken, accepted: *accepted == "true", readsAccepted: *readsAccepted == "true", badgeReadsAccepted: *badgeReadsAccepted == "true", authRoutesAccepted: *authRoutesAccepted == "true", claimRouteAccepted: *claimRouteAccepted == "true", token: actionsToken(client), out: os.Stdout}
 	if err := p.run(context.Background(), *claim); err != nil {
 		fmt.Fprintln(os.Stderr, "proof:", err)
 		os.Exit(1)

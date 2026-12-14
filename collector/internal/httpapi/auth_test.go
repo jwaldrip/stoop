@@ -42,11 +42,12 @@ func (t localTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	copy.URL = &u
 	return t.base.RoundTrip(copy)
 }
+
 func signedToken(t *testing.T, key *rsa.PrivateKey, audience string) string {
 	t.Helper()
 	now := time.Now().Unix()
 	head, _ := json.Marshal(map[string]any{"alg": "RS256", "kid": "test"})
-	body, _ := json.Marshal(map[string]any{"iss": "https://token.actions.githubusercontent.com", "aud": audience, "repository": "Example/Repo", "repository_id": "1296269", "repository_owner_id": "42", "exp": now + 600, "nbf": now - 1, "iat": now - 1})
+	body, _ := json.Marshal(map[string]any{"iss": "https://token.actions.githubusercontent.com", "aud": audience, "repository": "Example/Repo", "repository_id": "1296269", "repository_owner_id": "42", "check_run_id": "123", "event_name": "push", "ref": "refs/heads/main", "workflow_ref": "Example/Repo/.github/workflows/ci.yml@refs/heads/main", "exp": now + 600, "nbf": now - 1, "iat": now - 1})
 	enc := base64.RawURLEncoding
 	input := enc.EncodeToString(head) + "." + enc.EncodeToString(body)
 	digest := sha256.Sum256([]byte(input))
@@ -56,6 +57,7 @@ func signedToken(t *testing.T, key *rsa.PrivateKey, audience string) string {
 	}
 	return input + "." + enc.EncodeToString(sig)
 }
+
 func authRequest(h *Handler, path, token string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(http.MethodPost, path, nil)
 	if token != "" {
@@ -65,6 +67,38 @@ func authRequest(h *Handler, path, token string) *httptest.ResponseRecorder {
 	h.ServeHTTP(w, r)
 	return w
 }
+
+func TestClaimAdmissionAndSwitches(t *testing.T) {
+	db := &countingAuthStore{Store: memory.New()}
+	subject := testIdentity()
+	subject.RepositoryID = "999"
+	subject.EventName = "workflow_run"
+	subject.WorkflowRef = "Example/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+	h := &Handler{ClaimVerifier: reportVerifier{subject: subject}, DeleteVerifier: reportVerifier{subject: subject}, Store: db, Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
+	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != 200 {
+		t.Fatalf("delegated claim status=%d", w.Code)
+	}
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != 410 {
+		t.Fatalf("disabled delete status=%d", w.Code)
+	}
+	subject.OwnerID = "43"
+	h.ClaimVerifier = reportVerifier{subject: subject}
+	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != 410 {
+		t.Fatalf("crossed owner claim status=%d", w.Code)
+	}
+	if db.calls != 0 || db.deletes != 0 {
+		t.Fatal("claim or disabled delete touched store")
+	}
+	h.ClaimRouteAccepted = false
+	h.AuthRoutesAccepted = true
+	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != 410 {
+		t.Fatalf("disabled claim status=%d", w.Code)
+	}
+	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != 200 {
+		t.Fatalf("enabled delete status=%d", w.Code)
+	}
+}
+
 func TestClaimAndDeleteAreScoped(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -105,7 +139,7 @@ func TestClaimAndDeleteAreScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	logs := &logx.Counters{}
-	h := &Handler{ClaimVerifier: oidc.New("https://metrics.stoop.build"), DeleteVerifier: oidc.New("https://metrics.stoop.build/v1/delete"), Store: db, Key: key, Limits: limits.New(nil), Logs: logs, AuthRoutesAccepted: true}
+	h := &Handler{ClaimVerifier: oidc.New("https://metrics.stoop.build"), DeleteVerifier: oidc.New("https://metrics.stoop.build/v1/delete"), Store: db, Key: key, Limits: limits.New(nil), Logs: logs, AuthRoutesAccepted: true, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
 	server := httptest.NewServer(h)
 	defer server.Close()
 	httpClient := &http.Client{Transport: original}
@@ -196,12 +230,13 @@ type fakeVerifier struct{ err error }
 func (v fakeVerifier) Verify(context.Context, string) (oidc.Identity, error) {
 	return oidc.Identity{}, v.err
 }
+
 func TestVerifierFailureClasses(t *testing.T) {
 	for _, tc := range []struct {
 		err  error
 		want int
 	}{{oidc.ErrInvalid, 401}, {oidc.ErrUnavailable, 503}} {
-		h := &Handler{ClaimVerifier: fakeVerifier{tc.err}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+		h := &Handler{ClaimVerifier: fakeVerifier{tc.err}, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, AuthRoutesAccepted: true, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
 		w := authRequest(h, "/v1/claim", "e30.e30.AA")
 		if w.Code != tc.want || w.Body.Len() != 0 {
 			t.Fatalf("status=%d", w.Code)
@@ -216,13 +251,13 @@ type countingVerifier struct {
 
 func (v *countingVerifier) Verify(context.Context, string) (oidc.Identity, error) {
 	v.calls++
-	return oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42"}, v.err
+	return testIdentity(), v.err
 }
 
 func TestMalformedAuthorizationDoesNotSpendAuthCapacity(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	verifier := &countingVerifier{}
-	h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+	h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, AuthRoutesAccepted: true, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
 	headers := [][]string{
 		nil,
 		{""},
@@ -276,7 +311,7 @@ func TestForgedTokensHaveBoundedPreAuthCapacity(t *testing.T) {
 	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	forged := &countingVerifier{err: oidc.ErrInvalid}
 	valid := &countingVerifier{}
-	h := &Handler{ClaimVerifier: forged, DeleteVerifier: valid, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+	h := &Handler{ClaimVerifier: forged, DeleteVerifier: valid, Store: memory.New(), Key: make([]byte, 32), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, AuthRoutesAccepted: true, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
 	for i := range 30 {
 		if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != http.StatusUnauthorized {
 			t.Fatalf("forgery %d: status=%d", i, w.Code)
@@ -306,7 +341,7 @@ func TestPostVerificationQuotasAreIndependent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			verifier := &countingVerifier{}
 			limiter := limits.New(func() time.Time { return now })
-			h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limiter, Logs: &logx.Counters{}, AuthRoutesAccepted: true}
+			h := &Handler{ClaimVerifier: verifier, DeleteVerifier: verifier, Store: memory.New(), Key: make([]byte, 32), Limits: limiter, Logs: &logx.Counters{}, AuthRoutesAccepted: true, ClaimRouteAccepted: true, ReportPolicy: testPolicy()}
 			for range 30 {
 				if !tc.take(limiter) {
 					t.Fatal("could not exhaust post-verification quota")
@@ -463,6 +498,8 @@ func TestDisabledAuthRoutesAreInert(t *testing.T) {
 			}
 
 			h.AuthRoutesAccepted = true
+			h.ClaimRouteAccepted = true
+			h.ReportPolicy = testPolicy()
 			for i := range 30 {
 				w := authRequest(h, enabledPath, "e30.e30.AA")
 				if w.Code != http.StatusOK {

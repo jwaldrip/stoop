@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/httpapi"
+	"github.com/jwaldrip/stoop/collector/internal/identity"
+	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
@@ -25,21 +27,24 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
-const proofToken = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.eyJldmVudF9uYW1lIjoicHVzaCIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlcG9zaXRvcnkiOiJFeGFtcGxlL1JlcG8iLCJyZXBvc2l0b3J5X2lkIjoiMTIzIiwicmVwb3NpdG9yeV9vd25lcl9pZCI6IjQ1NiIsIndvcmtmbG93X3JlZiI6IkV4YW1wbGUvUmVwby8uZ2l0aHViL3dvcmtmbG93cy9jaS55bWxAcmVmcy9oZWFkcy9tYWluIn0.AA"
-const wrongAudienceToken = "d3Jvbmc.YXVkaWVuY2U.AA"
+const (
+	proofToken         = "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsifQ.eyJldmVudF9uYW1lIjoicHVzaCIsInJlZiI6InJlZnMvaGVhZHMvbWFpbiIsInJlcG9zaXRvcnkiOiJFeGFtcGxlL1JlcG8iLCJyZXBvc2l0b3J5X2lkIjoiMTIzIiwicmVwb3NpdG9yeV9vd25lcl9pZCI6IjQ1NiIsIndvcmtmbG93X3JlZiI6IkV4YW1wbGUvUmVwby8uZ2l0aHViL3dvcmtmbG93cy9jaS55bWxAcmVmcy9oZWFkcy9tYWluIn0.AA"
+	wrongAudienceToken = "d3Jvbmc.YXVkaWVuY2U.AA"
+)
 
 type proofVerifier struct{}
 
 func (proofVerifier) Verify(_ context.Context, token string) (oidc.Identity, error) {
 	if token == proofToken {
-		return oidc.Identity{Repository: "Example/Repo", RepositoryID: "123", OwnerID: "456", CheckRunID: "789"}, nil
+		return oidc.Identity{Repository: "Example/Repo", RepositoryID: "123", OwnerID: "456", CheckRunID: "789", EventName: "push", Ref: "refs/heads/main", WorkflowRef: "Example/Repo/.github/workflows/ci.yml@refs/heads/main"}, nil
 	}
 	return oidc.Identity{}, oidc.ErrInvalid
 }
+
 func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool, mutate string) (*httptest.Server, *bytes.Buffer) {
 	t.Helper()
 	db := memory.New()
-	h := &httpapi.Handler{Reads: totals.New(db, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportVerifier: proofVerifier{}, ReportRepositories: map[string]struct{}{"*": {}}, Store: db, Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: accepted, ReadsAccepted: readsAccepted, BadgeReadsAccepted: readsAccepted, AuthRoutesAccepted: authRoutesAccepted}
+	h := &httpapi.Handler{Reads: totals.New(db, nil, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{Admissions: []httpapi.Admission{{RepositoryID: "123", OwnerID: "456"}}}, Store: db, Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: accepted, ReadsAccepted: readsAccepted, BadgeReadsAccepted: readsAccepted, AuthRoutesAccepted: authRoutesAccepted, ClaimRouteAccepted: authRoutesAccepted}
 	output := &bytes.Buffer{}
 	var claims atomic.Int64
 	var claimComplete atomic.Bool
@@ -142,6 +147,7 @@ func foreignClaims(authorization string) bool {
 	got, want := strings.Split(token, "."), strings.Split(proofToken, ".")
 	return len(got) == 3 && got[0] == want[0] && got[1] != want[1] && got[2] == want[2]
 }
+
 func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accepted, readsAccepted, authRoutesAccepted, claim bool) error {
 	t.Helper()
 	base, err := parseOrigin(server.URL)
@@ -150,7 +156,7 @@ func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accep
 	}
 	client := &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	tokenCalls := 0
-	p := runner{client: client, origin: base, audience: "https://metrics.stoop.build", reportAudience: "https://metrics.stoop.build/v1/reports", reportToken: true, accepted: accepted, readsAccepted: readsAccepted, badgeReadsAccepted: readsAccepted, authRoutesAccepted: authRoutesAccepted, out: output, token: func(_ context.Context, audience string) (string, error) {
+	p := runner{client: client, origin: base, audience: "https://metrics.stoop.build", reportAudience: "https://metrics.stoop.build/v1/reports", reportToken: true, accepted: accepted, readsAccepted: readsAccepted, badgeReadsAccepted: readsAccepted, authRoutesAccepted: authRoutesAccepted, claimRouteAccepted: authRoutesAccepted, out: output, token: func(_ context.Context, audience string) (string, error) {
 		tokenCalls++
 		if audience == "https://metrics.stoop.build" || audience == "https://metrics.stoop.build/v1/reports" {
 			return proofToken, nil
@@ -170,6 +176,44 @@ func runProof(t *testing.T, server *httptest.Server, output *bytes.Buffer, accep
 	}
 	return err
 }
+
+func TestProofClaimEnabledDeleteDisabled(t *testing.T) {
+	db := memory.New()
+	key := make([]byte, 32)
+	project, err := identity.RepositoryIDProject("123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handle, err := identity.PKey(key, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := schema.Report{V: 1, Source: schema.GitHubActions, Report: strings.Repeat("a", 32), Seq: 1, Project: project, Counters: schema.Counters{Checks: 2}}
+	if changed, err := ingest.New(db, key, nil).Accept(context.Background(), report, project); err != nil || !changed {
+		t.Fatalf("seeding local counters: changed=%t err=%v", changed, err)
+	}
+	h := &httpapi.Handler{Reads: totals.New(db, nil, []string{handle}), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{Admissions: []httpapi.Admission{{RepositoryID: "123", OwnerID: "456"}}}, Store: db, Key: key, Limits: limits.New(nil), Logs: &logx.Counters{}, ClaimRouteAccepted: true, BadgeReadsAccepted: true}
+	server := httptest.NewServer(h)
+	defer server.Close()
+	base, err := parseOrigin(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	p := runner{client: server.Client(), origin: base, audience: "https://metrics.stoop.build", claimRouteAccepted: true, badgeReadsAccepted: true, out: &out, token: func(_ context.Context, audience string) (string, error) {
+		if audience == "https://metrics.stoop.build" {
+			return proofToken, nil
+		}
+		return wrongAudienceToken, nil
+	}}
+	if err := p.run(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "ok claimed badge includes CI reports") || strings.Contains(out.String(), handle) {
+		t.Fatalf("expected populated badge without handle: %q", out.String())
+	}
+}
+
 func TestSafeProofAgainstRealHandler(t *testing.T) {
 	for _, accepted := range []bool{true, false} {
 		for _, readsAccepted := range []bool{true, false} {
@@ -187,10 +231,13 @@ func TestSafeProofAgainstRealHandler(t *testing.T) {
 					t.Fatalf("missing safe checks: %q", out.String())
 				}
 				if !authRoutesAccepted {
-					if !strings.Contains(out.String(), "ok claim checks skipped: auth routes disabled\n") || strings.Contains(out.String(), "ok claimed badge read skipped") {
+					if !strings.Contains(out.String(), "ok claim checks skipped: claim route disabled\n") || strings.Contains(out.String(), "ok claimed badge read skipped") {
 						t.Fatalf("disabled auth output=%q", out.String())
 					}
 					continue
+				}
+				if readsAccepted && !strings.Contains(out.String(), "claimed badge empty: CI intake unverified") {
+					t.Fatalf("empty badge misreported: %q", out.String())
 				}
 				skipped := strings.Contains(out.String(), "ok claimed badge read skipped")
 				if skipped == readsAccepted || !strings.Contains(out.String(), "ok claim checks\n") {
@@ -200,6 +247,7 @@ func TestSafeProofAgainstRealHandler(t *testing.T) {
 		}
 	}
 }
+
 func TestProofRejectsBrokenResponses(t *testing.T) {
 	for _, kind := range []string{"media", "svg", "redirect", "json", "claim"} {
 		t.Run(kind, func(t *testing.T) {
@@ -263,6 +311,7 @@ func TestForeignReportTokensRewriteClaimsAndKeepTheSignature(t *testing.T) {
 		}
 	}
 }
+
 func TestDisabledTotalsUsesFreshHostingCacheKey(t *testing.T) {
 	server, out := proofServer(t, false, false, false, "")
 	defer server.Close()
@@ -340,7 +389,7 @@ func TestProofCLIBadgeAndReportFlags(t *testing.T) {
 		{"wrong report audience", []string{"-badge-reads-accepted", "false", "-report-token", "-report-audience", "https://wrong.example/v1/reports"}, "report audience must equal origin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			args := []string{"-test.run=^TestProofCLIBadgeAndReportFlags$", "--", "-origin", "http://127.0.0.1:1", "-reports-accepted", "false", "-reads-accepted", "false", "-auth-routes-accepted", "false"}
+			args := []string{"-test.run=^TestProofCLIBadgeAndReportFlags$", "--", "-origin", "http://127.0.0.1:1", "-reports-accepted", "false", "-reads-accepted", "false", "-auth-routes-accepted", "false", "-claim-route-accepted", "false"}
 			args = append(args, tc.args...)
 			cmd := exec.Command(os.Args[0], args...)
 			cmd.Env = append(os.Environ(), "STOOP_PROOF_TEST_PROCESS=1")
@@ -441,7 +490,7 @@ func TestProofCLIReadSwitch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server, _ := proofServer(t, false, tc.reads, false, "")
 			defer server.Close()
-			args := []string{"-test.run=^TestProofCLIReadSwitch$", "--", "-origin", server.URL, "-reports-accepted", "false", "-badge-reads-accepted", tc.value, "-auth-routes-accepted", "false"}
+			args := []string{"-test.run=^TestProofCLIReadSwitch$", "--", "-origin", server.URL, "-reports-accepted", "false", "-badge-reads-accepted", tc.value, "-auth-routes-accepted", "false", "-claim-route-accepted", "false"}
 			if tc.value != "" {
 				args = append(args, "-reads-accepted", tc.value)
 			}
@@ -482,7 +531,7 @@ func TestProofCLIAuthRoutesSwitch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server, _ := proofServer(t, false, false, tc.auth, "")
 			defer server.Close()
-			args := []string{"-test.run=^TestProofCLIAuthRoutesSwitch$", "--", "-origin", server.URL, "-reports-accepted", "false", "-reads-accepted", "false", "-badge-reads-accepted", "false"}
+			args := []string{"-test.run=^TestProofCLIAuthRoutesSwitch$", "--", "-origin", server.URL, "-reports-accepted", "false", "-reads-accepted", "false", "-badge-reads-accepted", "false", "-claim-route-accepted", tc.value}
 			if tc.provided {
 				args = append(args, "-auth-routes-accepted", tc.value)
 			}
@@ -496,7 +545,7 @@ func TestProofCLIAuthRoutesSwitch(t *testing.T) {
 				if err != nil || !strings.Contains(string(out), "ok safe endpoint checks") {
 					t.Fatalf("proof CLI: %v, output=%s", err, out)
 				}
-				if !tc.auth && !strings.Contains(string(out), "ok claim checks skipped: auth routes disabled") {
+				if !tc.auth && !strings.Contains(string(out), "ok claim checks skipped: claim route disabled") {
 					t.Fatalf("disabled claim was not skipped: %s", out)
 				}
 			} else {
@@ -508,6 +557,7 @@ func TestProofCLIAuthRoutesSwitch(t *testing.T) {
 		})
 	}
 }
+
 func TestOriginAndTokenEndpointValidation(t *testing.T) {
 	for _, origin := range []string{"http://example.com", "https://user@example.com", "https://example.com/path", "https://example.com?x=1"} {
 		if _, err := parseOrigin(origin); err == nil {
@@ -535,7 +585,7 @@ func TestBadgeAgeAccountsForBothCaches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		err = checkedBadgeJSON(body, true)
+		err = new(badgeDocument).decodeChecked(body, true)
 		if (err == nil) != tc.valid {
 			t.Fatalf("age=%s err=%v", tc.age, err)
 		}

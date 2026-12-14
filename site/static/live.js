@@ -1,10 +1,10 @@
 // Live numbers on the home page: the site totals from the stoop metrics collector. The page reads
-// them only when the build names a collector (data-collector on the totals region); public reads are
-// switched off today, so the published page asks for nothing and says the totals are off. When it
-// does read, it sends one plain GET with no credentials and no added headers, and every number shown
-// comes from the response. When the collector is paused, cannot be reached, or answers with
-// something this script does not recognize, the page says which and shows no numbers. The response
-// becomes text, never markup.
+// them when the build names a collector (data-collector on the totals region), as the published
+// build does: one plain GET per page load, with no credentials and no added headers, and every
+// number shown comes from the response. An offline copy built without a collector asks for nothing
+// and says so. When the collector is paused, cannot be reached, or answers with something this
+// script does not recognize, the page says which and shows no numbers. The response becomes text,
+// never markup.
 (() => {
   const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
   const COUNTERS = ["checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"];
@@ -175,7 +175,7 @@
     const w = body.last_30_days;
     if (!line || quiet(w)) return;
     line.replaceChildren(
-      el("b", null, count.format(w.skipped)), ` checks skipped in the last 30 days by ${count.format(w.projects)} ${w.projects === 1 ? "repository that reports" : "repositories that report"}. `,
+      el("b", null, `${count.format(w.skipped)} of ${many(w.checks, "check")}`), ` skipped across ${many(w.jobs, "job")} in the last 30 days. `,
       el("a", { href: "#totals" }, "See the totals"));
     line.hidden = false;
   }
@@ -186,8 +186,8 @@
     if (!origin) {
       region.dataset.state = "off";
       region.replaceChildren(
-        state("Public totals are switched off on the collector for now, so this page asks it for nothing and shows no numbers."),
-        el("p", { class: "asof" }, "They appear here once reads are switched on. ", el("a", { href: "docs/privacy.html#status" }, "Where that stands")));
+        state("This copy of the site was built without a collector, so it asks for nothing and shows no numbers."),
+        el("p", { class: "asof" }, "The published site reads the totals from the collector each time the page loads. ", el("a", { href: "docs/privacy.html#totals" }, "How they are counted")));
       return;
     }
     region.dataset.state = "loading";

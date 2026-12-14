@@ -22,20 +22,24 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
-type tokenSource func(context.Context, string) (string, error)
-type runner struct {
-	client             *http.Client
-	origin             *url.URL
-	audience           string
-	reportAudience     string
-	reportToken        bool
-	accepted           bool
-	readsAccepted      bool
-	badgeReadsAccepted bool
-	authRoutesAccepted bool
-	token              tokenSource
-	out                io.Writer
-}
+type (
+	tokenSource func(context.Context, string) (string, error)
+	runner      struct {
+		client             *http.Client
+		origin             *url.URL
+		audience           string
+		reportAudience     string
+		reportToken        bool
+		accepted           bool
+		readsAccepted      bool
+		badgeReadsAccepted bool
+		authRoutesAccepted bool
+		claimRouteAccepted bool
+		token              tokenSource
+		out                io.Writer
+	}
+)
+
 type badgeDocument struct {
 	V      int           `json:"v"`
 	AsOf   string        `json:"as_of"`
@@ -55,6 +59,7 @@ func parseOrigin(value string) (*url.URL, error) {
 	}
 	return u, nil
 }
+
 func (p runner) request(ctx context.Context, method, path, contentType, token string, body []byte) (int, http.Header, []byte, error) {
 	target := *p.origin
 	target.Path = path
@@ -131,6 +136,7 @@ func foreignReportTokens(parts []string) ([]struct{ label, token string }, error
 	}
 	return result, nil
 }
+
 func randomBadge() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -138,6 +144,7 @@ func randomBadge() (string, error) {
 	}
 	return strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b[:])), nil
 }
+
 func validBadgeID(value string) bool {
 	if len(value) != 26 {
 		return false
@@ -149,6 +156,7 @@ func validBadgeID(value string) bool {
 	}
 	return true
 }
+
 func validMetrics(m totals.Metrics) bool {
 	const max = int64(9_007_199_254_740_991)
 	values := []int64{m.Checks, m.Skipped, m.SkippedUnknown, m.SavedMS, m.OverheadMS, m.LargestSavedMS, m.LongestUnchangedS, m.InputsChecked}
@@ -159,11 +167,11 @@ func validMetrics(m totals.Metrics) bool {
 	}
 	return m.SkippedUnknown <= m.Skipped && m.Skipped <= m.Checks && m.LargestSavedMS <= m.SavedMS && m.NetSavedMS >= -max && m.NetSavedMS <= max
 }
-func checkedBadgeJSON(body []byte, empty bool) error {
-	var doc badgeDocument
+
+func (doc *badgeDocument) decodeChecked(body []byte, empty bool) error {
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&doc) != nil {
+	if decoder.Decode(doc) != nil {
 		return errors.New("invalid badge JSON")
 	}
 	encoded, err := json.Marshal(doc)
@@ -192,6 +200,7 @@ func checkedBadgeJSON(body []byte, empty bool) error {
 	}
 	return nil
 }
+
 func checkedTotalsJSON(body []byte) error {
 	var doc totals.Response
 	decoder := json.NewDecoder(bytes.NewReader(body))
@@ -209,6 +218,7 @@ func checkedTotalsJSON(body []byte) error {
 	}
 	return nil
 }
+
 func (p runner) check(ctx context.Context, label, method, path, contentType, token string, body []byte, want int, cache, media string) ([]byte, error) {
 	status, headers, response, err := p.request(ctx, method, path, contentType, token, body)
 	if err != nil || status != want {
@@ -231,6 +241,7 @@ func (p runner) check(ctx context.Context, label, method, path, contentType, tok
 	}
 	return response, nil
 }
+
 func (p runner) run(ctx context.Context, claim bool) error {
 	id, err := randomBadge()
 	if err != nil {
@@ -249,7 +260,7 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if err != nil {
 			return err
 		}
-		if err = checkedBadgeJSON(result, true); err != nil {
+		if err = new(badgeDocument).decodeChecked(result, true); err != nil {
 			return err
 		}
 	} else {
@@ -357,14 +368,18 @@ func (p runner) run(ctx context.Context, claim bool) error {
 			}
 		}
 	}
-	if p.authRoutesAccepted {
-		for _, x := range []struct{ label, path, token string }{{"claim authorization", "/v1/claim", ""}, {"delete authorization", "/v1/delete", ""}, {"invalid delete token", "/v1/delete", "not-a-token"}} {
-			if _, err = p.check(ctx, x.label, http.MethodPost, x.path, "", x.token, nil, 401, "no-store", ""); err != nil {
-				return err
+	for _, route := range []struct {
+		path    string
+		enabled bool
+	}{{"/v1/claim", p.claimRouteAccepted}, {"/v1/delete", p.authRoutesAccepted}} {
+		path := route.path
+		if route.enabled {
+			for _, token := range []string{"", "not-a-token"} {
+				if _, err = p.check(ctx, path+" authorization", http.MethodPost, path, "", token, nil, 401, "no-store", ""); err != nil {
+					return err
+				}
 			}
-		}
-	} else {
-		for _, path := range []string{"/v1/claim", "/v1/delete"} {
+		} else {
 			for _, x := range []struct {
 				label, method, contentType, token string
 				body                              []byte
@@ -395,8 +410,8 @@ func (p runner) run(ctx context.Context, claim bool) error {
 	if !claim {
 		return nil
 	}
-	if !p.authRoutesAccepted {
-		fmt.Fprintln(p.out, "ok claim checks skipped: auth routes disabled")
+	if !p.claimRouteAccepted {
+		fmt.Fprintln(p.out, "ok claim checks skipped: claim route disabled")
 		return nil
 	}
 	if p.token == nil {
@@ -436,8 +451,16 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if err != nil {
 			return err
 		}
-		if err = checkedBadgeJSON(body, false); err != nil {
+		var claimed badgeDocument
+		if err = claimed.decodeChecked(body, false); err != nil {
 			return err
+		}
+		// A newly admitted project may have no reports yet. Separate reachability
+		// from evidence of intake without disclosing its handle or counts.
+		if claimed.Last30.Jobs > 0 && claimed.Last30.Checks > 0 {
+			fmt.Fprintln(p.out, "ok claimed badge includes CI reports")
+		} else {
+			fmt.Fprintln(p.out, "claimed badge empty: CI intake unverified")
 		}
 	} else {
 		fmt.Fprintln(p.out, "ok claimed badge read skipped: reads disabled and CDN cache may persist")

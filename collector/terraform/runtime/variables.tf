@@ -32,7 +32,7 @@ variable "commit_sha" {
 }
 
 variable "reports_accepted" {
-  description = "Accept ordinary reports from stoop's own repository on main-branch pushes from the approved workflows; set false to return 410. Enabled by the reviewed change that made this default true; check-plan.py rejects enabling it on a created or replaced service."
+  description = "Accept CI reports from admitted GitHub workflows. Set false to stop intake. The plan guard refuses active routes on a created or replaced service."
   type        = bool
   nullable    = false
   default     = true
@@ -49,21 +49,45 @@ variable "reads_accepted" {
   description = "Accept uncached totals reads; set false to return 410."
   type        = bool
   nullable    = false
-  default     = false
+  default     = true
 }
 
 variable "badge_reads_accepted" {
   description = "Accept uncached badge reads; set false to return 410."
   type        = bool
   nullable    = false
-  default     = false
+  default     = true
 }
 
 variable "auth_routes_accepted" {
-  description = "Accept authenticated claim and delete requests; set false to return 410."
+  description = "Accept authenticated delete requests; set false to return 410."
   type        = bool
   nullable    = false
   default     = false
+}
+
+variable "claim_route_accepted" {
+  description = "Accept authenticated badge claim requests; set false to return 410."
+  type        = bool
+  nullable    = false
+  default     = true
+}
+
+variable "report_extra_admissions" {
+  description = "Optional comma-separated repository ID and owner ID pairs admitted to report aggregate CI results."
+  type        = string
+  sensitive   = true
+  nullable    = false
+  default     = ""
+
+  validation {
+    condition = var.report_extra_admissions == "" ? true : (
+      length(split(",", var.report_extra_admissions)) <= 3 &&
+      alltrue([for pair in split(",", var.report_extra_admissions) : can(regex("^[1-9][0-9]{0,19}:[1-9][0-9]{0,19}$", pair))]) &&
+      length(distinct(concat(["1461965814"], [for pair in split(",", var.report_extra_admissions) : split(":", pair)[0]]))) == 1 + length(split(",", var.report_extra_admissions))
+    )
+    error_message = "Extra admissions must contain at most three unique numeric repository ID and owner ID pairs."
+  }
 }
 
 variable "project_number" {
@@ -91,7 +115,7 @@ variable "passes_repositories" {
     quota_bytes = optional(number)
   }))
   default = {
-    "1278135054" = {} # phoneware/monorepo
+    "1278135054" = {}
     "1461965814" = {} # jwaldrip/stoop
   }
   validation {

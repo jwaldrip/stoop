@@ -1,13 +1,14 @@
 // The live totals on the home page, in an isolated headless Chrome on the built site.
 //
-// The published build names no collector, because public reads are switched off: the page must
-// then ask for nothing and say so. The other tests build the site with STOOP_SITE_COLLECTOR set,
-// and requests to the collector never leave the browser: the DevTools Fetch domain answers them
-// from test/fixtures/collector. Those files are responses the collector's own code produced
+// The tests run on the published build, which reads https://metrics.stoop.build. Requests to the
+// collector never leave the browser: the DevTools Fetch domain answers them from
+// test/fixtures/collector. Those files are responses the collector's own code produced
 // (collector/internal/totals, from reports accepted through its ingest path, with the clock at
 // 2026-12-03T18:20:05Z), and every answer carries the collector's CORS header, so the page reads
-// them as it would read https://metrics.stoop.build. Expected text is written out by hand, so a
-// formatting change shows up here. The last test rebuilds the published site.
+// them as it would read the real collector. Expected text is written out by hand, so a formatting
+// change shows up here. One test builds the offline copy, which names no collector. The Pages
+// workflow uploads whatever the site tests leave in _site, so the hooks build the published site
+// before and after the tests, and the last hook checks that it names the collector.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -21,10 +22,19 @@ const FIXTURES = join(SITE, "test", "fixtures", "collector");
 const fixture = (name) => readFileSync(join(FIXTURES, name), "utf8");
 const T = "\u2009";
 
-const build = (env) => {
-  const result = spawnSync(process.execPath, [join(SITE, "build.mjs")], { encoding: "utf8", env: { ...process.env, ...env } });
+// Builds the site with STOOP_SITE_COLLECTOR set to `collector`, or unset when it is undefined,
+// whatever this process's environment holds.
+const build = (collector) => {
+  const env = { ...process.env };
+  delete env.STOOP_SITE_COLLECTOR;
+  if (collector !== undefined) env.STOOP_SITE_COLLECTOR = collector;
+  const result = spawnSync(process.execPath, [join(SITE, "build.mjs")], { encoding: "utf8", env });
   if (result.status !== 0) throw new Error(`site/build.mjs failed:\n${result.stdout}${result.stderr}`);
+  return readFileSync(join(SITE_DIR, "index.html"), "utf8");
 };
+// What the Pages workflow builds and uploads: no STOOP_SITE_COLLECTOR at all.
+const PUBLISHED = undefined;
+const OFFLINE = "";
 
 const json = (body, status = 200) => ({ status, headers: { "content-type": "application/json", "access-control-allow-origin": "*" }, body });
 const bare = (status) => ({ status, headers: { "access-control-allow-origin": "*" }, body: "" });
@@ -35,14 +45,14 @@ const held = (request) => (request.url === `${COLLECTOR}/v1/totals` ? undefined 
 let chrome;
 let site;
 before(async () => {
-  build({ STOOP_SITE_COLLECTOR: COLLECTOR });
+  build(PUBLISHED);
   chrome = await launchChrome(findChrome());
   site = await serveSite(SITE_DIR);
 });
 after(async () => {
   await site?.close();
   await chrome?.close();
-  build({ STOOP_SITE_COLLECTOR: "" });
+  assert.match(build(PUBLISHED), / data-collector="https:\/\/metrics\.stoop\.build"/, "the tests leave the published build in _site for the Pages workflow");
 });
 
 // Opens the home page with the collector answered by `answer`, and waits for the totals to settle
@@ -100,11 +110,23 @@ test("while the totals are being read the region says so and is busy", async () 
   cdp.close();
 });
 
-test("the section says the numbers are self-reported, and the page offers no badge to embed", async () => {
+test("the published build names https://metrics.stoop.build as its only collector", () => {
+  const html = readFileSync(join(SITE_DIR, "index.html"), "utf8");
+  assert.deepEqual(html.match(/data-collector="[^"]*"/g), [`data-collector="${COLLECTOR}"`]);
+  assert.match(html, /<div class="board" data-live="totals" data-collector="https:\/\/metrics\.stoop\.build">/);
+});
+
+test("the section says which jobs count and that they are self-reported, and offers no badge to embed", async () => {
   const { cdp, problems } = await openHome(totalsAnswer(json(fixture("totals-populated.json"))));
   const intro = await textOf(cdp, "#totals .head");
-  assert.match(intro, /It does not check the numbers in it, which the job counts itself and could exaggerate\./);
-  assert.match(await textOf(cdp, "#totals .badges"), /Badge routes are switched off, so there is no badge to embed yet\./);
+  assert.match(intro, /participating GitHub Actions workflows/);
+  assert.match(intro, /one of the previous 29 UTC days/);
+  assert.match(intro, /Runner setup and checkout are excluded/);
+  assert.match(intro, /GitHub verifies the sender, not the measurements/);
+  assert.match(await textOf(cdp, "#totals .facts"), /STOOP_REPORT=off or DO_NOT_TRACK=1 on a job, or on a step that runs stoop, stops stoop sending that job's report\./);
+  const badges = await textOf(cdp, "#totals .badges");
+  assert.match(badges, /A badge shows one repository's net time saved over the last 30 UTC days, its first day included\./);
+  assert.match(badges, /Only an admitted repository's CI can claim the unlisted address\./);
   assert.match(await textOf(cdp, "#totals .badges figcaption"), /not any project's numbers/);
   assert.equal(await cdp.evaluate(`document.querySelectorAll("main form, main input").length`), 0);
   assert.deepEqual(problems, []);
@@ -143,7 +165,7 @@ test("the totals are read once with a plain GET, and every number shown comes fr
   const text = await textOf(cdp, '[data-live="totals"]');
   assert.ok(text.endsWith("As of 3 Dec 2026, 18:20 UTC."), text);
   assert.doesNotMatch(text, /incomplete/);
-  assert.equal(await textOf(cdp, '[data-live="tick"]'), "5,553 checks skipped in the last 30 days by 5 repositories that report. See the totals");
+  assert.equal(await textOf(cdp, '[data-live="tick"]'), "5,553 of 7,419 checks skipped across 933 jobs in the last 30 days. See the totals");
   assert.deepEqual(problems, []);
   cdp.close();
 });
@@ -241,13 +263,13 @@ test("without scripts the page asks for nothing", async () => {
   cdp.close();
 });
 
-test("the published build names no collector: the page asks for nothing and says the totals are off", async () => {
-  build({ STOOP_SITE_COLLECTOR: "" });
-  assert.doesNotMatch(readFileSync(join(SITE_DIR, "index.html"), "utf8"), /data-collector/);
+test("an offline copy, built with STOOP_SITE_COLLECTOR empty, asks for nothing and says so", async () => {
+  assert.doesNotMatch(build(OFFLINE), /data-collector/);
   const { cdp, problems, requests, state } = await openHome(() => null);
   assert.equal(state, "off");
   assert.equal(requests.length, 0, "no request to the collector");
-  assert.equal(await textOf(cdp, '[data-live="totals"]'), "Public totals are switched off on the collector for now, so this page asks it for nothing and shows no numbers.\nThey appear here once reads are switched on. Where that stands");
+  assert.equal(await textOf(cdp, '[data-live="totals"]'), "This copy of the site was built without a collector, so it asks for nothing and shows no numbers.\nThe published site reads the totals from the collector each time the page loads. How they are counted");
+  assert.equal(await cdp.evaluate(`document.querySelector('[data-live="totals"] a').getAttribute("href")`), "docs/privacy.html#totals");
   assert.equal(await numbersShown(cdp), false);
   assert.equal(await cdp.evaluate(`document.querySelector('[data-live="tick"]').hidden`), true);
   assert.deepEqual(problems, []);

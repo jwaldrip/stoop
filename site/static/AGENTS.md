@@ -96,6 +96,8 @@ Manual cache restores can trust entries a pull request's own runs saved. Git syn
 
 CI ledger rows are advisory and can be changed by a same-user process. On Windows the ledger is a no-op, `summary` and `prune --local` exit 2, and `stoop sh` publishes no job journal. See https://stoop.build/docs/cli.html#ci-ledger.
 
+stoop sends no metrics unless a job sets `STOOP_REPORT`, and only from GitHub Actions. Where a repository's CI sets it, `STOOP_REPORT=off` on the job, or on any step that runs stoop, stops stoop sending that job's report. `DO_NOT_TRACK=1` stops it too, but setting or clearing it re-records proofs. The hosted collector counts reports only from the repositories it admits and refuses the rest. See https://stoop.build/docs/privacy.html#reports.
+
 ## The changed-unit placeholder
 
 Legacy commands may still pass `'{changed}'` or `'$STOOP_CHANGED'` as a quoted argument. On a miss, stoop removes the placeholder and its owning option, then runs the full command. An unchanged command can skip through its whole-command proof. Existing `.stoop.toml` unit settings produce a warning; option arity declarations still guide removal. Use `--literal` to pass a placeholder as ordinary text. See https://stoop.build/docs/cli.html#changed-hook.

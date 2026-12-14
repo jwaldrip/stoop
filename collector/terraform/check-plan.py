@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import re
 import sys
 
@@ -100,7 +101,7 @@ def has_managed_resources(module):
 
 
 def check_switches(plan, values):
-    names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "badge_reads_accepted", "auth_routes_accepted")
+    names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "badge_reads_accepted", "auth_routes_accepted", "claim_route_accepted")
     current = {name: variable(plan, name) for name in names}
     require(all(type(value) is bool for value in current.values()), "switches must be known booleans")
     outputs = values.get("outputs")
@@ -113,12 +114,8 @@ def check_switches(plan, values):
                 f"invalid prior {name} output")
     require(not current["developer_reports_accepted"],
             "developer report intake stays disabled (STOOP-REPORT-01, STOOP-DELETE-01)")
-    require(not current["reads_accepted"],
-            "public totals reads stay disabled until a reviewed change removes this lock")
-    require(not current["badge_reads_accepted"],
-            "badge reads stay disabled until a reviewed change removes this lock")
     require(not current["auth_routes_accepted"],
-            "claim and delete stay disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)")
+            "delete stays disabled until a reviewed change removes this lock (STOOP-DELETE-01, STOOP-LIMIT-01)")
     planned = plan.get("planned_values")
     require(isinstance(planned, dict) and isinstance(planned.get("outputs"), dict),
             "missing planned outputs")
@@ -126,6 +123,10 @@ def check_switches(plan, values):
     require(isinstance(auth_output, dict) and type(auth_output.get("value")) is bool
             and auth_output["value"] is current["auth_routes_accepted"],
             "planned auth_routes_accepted output must match the configured switch")
+    claim_output = planned["outputs"].get("claim_route_accepted")
+    require(isinstance(claim_output, dict) and type(claim_output.get("value")) is bool
+            and claim_output["value"] is current["claim_route_accepted"],
+            "planned claim_route_accepted output must match the configured switch")
     badge_output = planned["outputs"].get("badge_reads_accepted")
     require(isinstance(badge_output, dict) and type(badge_output.get("value")) is bool
             and badge_output["value"] is current["badge_reads_accepted"],
@@ -136,7 +137,7 @@ def check_switches(plan, values):
     return current
 
 
-def check_run(after, change, project, switches):
+def check_run(after, change, project, switches, plan):
     for key in ("project", "name", "location", "ingress", "invoker_iam_disabled", "default_uri_disabled"):
         known(change, key)
     require(after.get("project") == project and after.get("name") == "stoop-metrics"
@@ -166,6 +167,13 @@ def check_run(after, change, project, switches):
     require(isinstance(env, list) and all(isinstance(item, dict) and isinstance(item.get("name"), str)
                                           for item in env), "invalid Cloud Run environment")
     by_name = {item["name"]: item for item in env}
+    extra = variable(plan, "report_extra_admissions")
+    require(isinstance(extra, str) and extra == os.environ.get("TF_VAR_report_extra_admissions", ""),
+            "plan extra admissions do not match configured admissions")
+    pairs = ["1461965814:43164"] + (extra.split(",") if extra else [])
+    require(len(pairs) <= 4 and all(re.fullmatch(r"[1-9][0-9]{0,19}:[1-9][0-9]{0,19}", pair) for pair in pairs)
+            and len({pair.split(":")[0] for pair in pairs}) == len(pairs),
+            "invalid extra admissions")
     expected = {
         "GOOGLE_CLOUD_PROJECT": project,
         "FIRESTORE_DATABASE": "(default)",
@@ -174,14 +182,11 @@ def check_run(after, change, project, switches):
         "READS_ACCEPTED": str(switches["reads_accepted"]).lower(),
         "BADGE_READS_ACCEPTED": str(switches["badge_reads_accepted"]).lower(),
         "AUTH_ROUTES_ACCEPTED": str(switches["auth_routes_accepted"]).lower(),
+        "CLAIM_ROUTE_ACCEPTED": str(switches["claim_route_accepted"]).lower(),
         "PUBLIC_ORIGIN": "https://metrics.stoop.build",
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
         "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
-        "REPORT_REPOSITORY_IDS": "1461965814",
-        "REPORT_OWNER_ID": "43164",
-        "REPORT_CI_WORKFLOW": "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/main",
-        "REPORT_COLLECTOR_WORKFLOW": "jwaldrip/stoop/.github/workflows/collector.yml@refs/heads/main",
-        "REPORT_PROOF_WORKFLOW": "jwaldrip/stoop/.github/workflows/collector-deploy.yml@refs/heads/main",
+        "REPORT_ADMISSIONS": ",".join(pairs),
     }
     require(len(env) == len(by_name) and set(by_name) == set(expected) | {"PKEY_SECRET"},
             "Cloud Run environment names must match the contract exactly")
@@ -349,7 +354,7 @@ def check_after(kind, after, change, project, switches, plan):
         if after.get("name") == "stoop-passes":
             check_pass_run(after, change, project, plan)
         else:
-            check_run(after, change, project, switches)
+            check_run(after, change, project, switches, plan)
     elif kind == "google_cloud_scheduler_job":
         check_scheduler(after, change, project)
     elif kind == "google_firebase_hosting_version":
@@ -477,8 +482,9 @@ def check_plan(root, plan):
             raise ValueError("unknown resource action")
         if (kind == "google_cloud_run_v2_service" and "create" in actions
                 and (change.get("after") or {}).get("name") != "stoop-passes"):
-            require(not switches["reports_accepted"] and not switches["reads_accepted"],
-                    "Cloud Run creation and replacement require reports and totals off")
+            require(not any(switches[name] for name in
+                            ("reports_accepted", "reads_accepted", "badge_reads_accepted", "claim_route_accepted")),
+                    "Cloud Run creation and replacement require report, read, badge and claim routes off")
         if actions != ["delete"]:
             check_after(kind, change.get("after"), change, project, switches, plan)
     if root == "runtime" and "passes_enabled" in plan.get("variables", {}):
@@ -525,7 +531,7 @@ def main():
         return 1
     print(f"plan accepted: {args.root}, {count} managed changes, {'initial' if first_plan else 'existing'} state")
     if args.root == "runtime":
-        names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "badge_reads_accepted", "auth_routes_accepted")
+        names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "badge_reads_accepted", "auth_routes_accepted", "claim_route_accepted")
         print("switches: " + ", ".join(f"{name}={str(variable(plan, name)).lower()}" for name in names))
     actions = {"create": 0, "update": 0, "replace": 0, "delete": 0, "no-op": 0}
     for resource in plan.get("resource_changes", []):

@@ -26,9 +26,10 @@ func TestClampingKeepsNetBeforeClamping(t *testing.T) {
 		t.Fatal("negative counters accepted")
 	}
 }
+
 func TestCacheOnlyConsumesLimitOnMiss(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	s := New(memory.New(), func() time.Time { return now })
+	s := New(memory.New(), func() time.Time { return now }, nil)
 	calls := 0
 	allow := func() bool { calls++; return calls == 1 }
 	first, err := s.Totals(context.Background(), true, allow)
@@ -58,7 +59,7 @@ func (s *failingRefresh) Launch(context.Context) (string, string, error) {
 func TestFailedRefreshHasMinimumInterval(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	db := &failingRefresh{Store: memory.New()}
-	service := New(db, func() time.Time { return now })
+	service := New(db, func() time.Time { return now }, nil)
 	for range 2 {
 		if _, err := service.Totals(context.Background(), true, func() bool { return true }); !errors.Is(err, store.ErrUnavailable) {
 			t.Fatalf("refresh=%v", err)
@@ -93,7 +94,7 @@ func TestDisabledReadsServeOnlyFreshCache(t *testing.T) {
 	var clock atomic.Int64
 	clock.Store(time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC).Unix())
 	db := &readTrackedStore{Store: memory.New()}
-	s := New(db, func() time.Time { return time.Unix(clock.Load(), 0) })
+	s := New(db, func() time.Time { return time.Unix(clock.Load(), 0) }, []string{"badge"})
 	var permits atomic.Int64
 	allow := func() bool { permits.Add(1); return true }
 	ctx := context.Background()
@@ -143,7 +144,7 @@ func TestDisabledReadsServeOnlyFreshCache(t *testing.T) {
 func TestDisabledTotalsOverridesBackoff(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	db := &failingRefresh{Store: memory.New()}
-	s := New(db, func() time.Time { return now })
+	s := New(db, func() time.Time { return now }, nil)
 	calls := 0
 	allow := func() bool { calls++; return true }
 	if _, err := s.Totals(context.Background(), true, allow); !errors.Is(err, store.ErrUnavailable) {

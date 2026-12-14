@@ -28,10 +28,21 @@ import (
 )
 
 type config struct {
-	key                                                                 []byte
-	project, database, origin, port, deleteAudience, reportAudience     string
-	reports, developer, reads, badgeReads, authRoutes                   bool
-	repositoryID, ownerID, ciWorkflow, collectorWorkflow, proofWorkflow string
+	key                                                             []byte
+	project, database, origin, port, deleteAudience, reportAudience string
+	reports, developer, reads, badgeReads, authRoutes, claimRoute   bool
+	admissions                                                      []httpapi.Admission
+}
+
+func configBool(name string) (bool, error) {
+	switch os.Getenv(name) {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, errors.New("invalid boolean configuration")
+	}
 }
 
 func readConfig() (config, error) {
@@ -39,7 +50,7 @@ func readConfig() (config, error) {
 	if _, exists := os.LookupEnv("FIRESTORE_EMULATOR_HOST"); exists {
 		return c, errors.New("emulator configuration is forbidden")
 	}
-	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_REPOSITORY_IDS", "REPORT_OWNER_ID", "REPORT_CI_WORKFLOW", "REPORT_COLLECTOR_WORKFLOW", "REPORT_PROOF_WORKFLOW", "PORT"} {
+	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "CLAIM_ROUTE_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_ADMISSIONS", "PORT"} {
 		if os.Getenv(name) == "" {
 			return c, errors.New("required configuration missing")
 		}
@@ -54,37 +65,34 @@ func readConfig() (config, error) {
 	c.origin = os.Getenv("PUBLIC_ORIGIN")
 	c.deleteAudience = os.Getenv("DELETE_AUDIENCE")
 	c.reportAudience = os.Getenv("REPORT_AUDIENCE")
-	c.repositoryID = os.Getenv("REPORT_REPOSITORY_IDS")
-	c.ownerID = os.Getenv("REPORT_OWNER_ID")
-	c.ciWorkflow = os.Getenv("REPORT_CI_WORKFLOW")
-	c.collectorWorkflow = os.Getenv("REPORT_COLLECTOR_WORKFLOW")
-	c.proofWorkflow = os.Getenv("REPORT_PROOF_WORKFLOW")
-	if _, err := identity.RepositoryIDProject(c.repositoryID); err != nil {
-		return config{}, errors.New("invalid report repository")
-	}
-	if _, err := identity.RepositoryIDProject(c.ownerID); err != nil {
-		return config{}, errors.New("invalid report owner")
+	c.admissions, err = httpapi.ParseAdmissions(os.Getenv("REPORT_ADMISSIONS"))
+	if err != nil {
+		return config{}, err
 	}
 	c.port = os.Getenv("PORT")
-	c.reports, err = strconv.ParseBool(os.Getenv("REPORTS_ACCEPTED"))
+	c.reports, err = configBool("REPORTS_ACCEPTED")
 	if err != nil {
 		return config{}, errors.New("invalid report switch")
 	}
-	c.developer, err = strconv.ParseBool(os.Getenv("DEVELOPER_REPORTS_ACCEPTED"))
+	c.developer, err = configBool("DEVELOPER_REPORTS_ACCEPTED")
 	if err != nil {
 		return config{}, errors.New("invalid developer switch")
 	}
-	c.reads, err = strconv.ParseBool(os.Getenv("READS_ACCEPTED"))
+	c.reads, err = configBool("READS_ACCEPTED")
 	if err != nil {
 		return config{}, errors.New("invalid reads switch")
 	}
-	c.badgeReads, err = strconv.ParseBool(os.Getenv("BADGE_READS_ACCEPTED"))
+	c.badgeReads, err = configBool("BADGE_READS_ACCEPTED")
 	if err != nil {
 		return config{}, errors.New("invalid badge reads switch")
 	}
-	c.authRoutes, err = strconv.ParseBool(os.Getenv("AUTH_ROUTES_ACCEPTED"))
+	c.authRoutes, err = configBool("AUTH_ROUTES_ACCEPTED")
 	if err != nil {
 		return config{}, errors.New("invalid auth route switch")
+	}
+	c.claimRoute, err = configBool("CLAIM_ROUTE_ACCEPTED")
+	if err != nil {
+		return config{}, errors.New("invalid claim route switch")
 	}
 	origin, err := url.Parse(c.origin)
 	if err != nil || origin.Scheme != "https" || origin.Host == "" || origin.User != nil || origin.Path != "" || origin.RawQuery != "" || origin.Fragment != "" {
@@ -124,9 +132,21 @@ func run() error {
 	defer client.Close()
 	counters := &logx.Counters{}
 	db := firestorestore.New(client)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), ReportVerifier: oidc.New(cfg.reportAudience), ReportRepositories: map[string]struct{}{cfg.repositoryID: {}}, ReportPolicy: &httpapi.ReportPolicy{OwnerID: cfg.ownerID, CIWorkflow: cfg.ciWorkflow, CollectorWorkflow: cfg.collectorWorkflow, ProofWorkflow: cfg.proofWorkflow}, Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, BadgeReadsAccepted: cfg.badgeReads, AuthRoutesAccepted: cfg.authRoutes}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), ReportVerifier: oidc.New(cfg.reportAudience), ReportPolicy: &httpapi.ReportPolicy{Admissions: cfg.admissions}, Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, BadgeReadsAccepted: cfg.badgeReads, AuthRoutesAccepted: cfg.authRoutes, ClaimRouteAccepted: cfg.claimRoute}
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
-	handler.Reads = totals.New(db, nil)
+	handles := make([]string, 0, len(cfg.admissions))
+	for _, admission := range cfg.admissions {
+		project, err := identity.RepositoryIDProject(admission.RepositoryID)
+		if err != nil {
+			return errors.New("invalid report admissions")
+		}
+		handle, err := identity.PKey(cfg.key, project)
+		if err != nil {
+			return errors.New("invalid report admissions")
+		}
+		handles = append(handles, handle)
+	}
+	handler.Reads = totals.New(db, nil, handles)
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	go func() {
@@ -156,6 +176,7 @@ func run() error {
 		return nil
 	}
 }
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "stoop-metrics:", err)

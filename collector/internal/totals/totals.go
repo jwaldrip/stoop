@@ -1,7 +1,6 @@
 package totals
 
 import (
-	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,14 +12,20 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/store"
 )
 
-var ErrRate = errors.New("read rate limit")
-var ErrDisabled = errors.New("reads disabled")
+var (
+	ErrRate     = errors.New("read rate limit")
+	ErrDisabled = errors.New("reads disabled")
+)
 
-const maxSafe int64 = 9_007_199_254_740_991
-const cacheLife = 10 * time.Minute
+const (
+	maxSafe   int64 = 9_007_199_254_740_991
+	cacheLife       = 10 * time.Minute
+)
 
-var maxBound = big.NewInt(maxSafe)
-var minBound = big.NewInt(-maxSafe)
+var (
+	maxBound = big.NewInt(maxSafe)
+	minBound = big.NewInt(-maxSafe)
+)
 
 type Metrics struct {
 	Checks            int64 `json:"checks"`
@@ -89,6 +94,7 @@ func (a *accumulator) add(v store.Agg) error {
 	}
 	return nil
 }
+
 func clamp(v *big.Int) int64 {
 	if v.Cmp(maxBound) > 0 {
 		return maxSafe
@@ -98,11 +104,13 @@ func clamp(v *big.Int) int64 {
 	}
 	return v.Int64()
 }
+
 func (a *accumulator) metrics() Metrics {
 	var net big.Int
 	net.Sub(&a.sums[5], &a.sums[6])
 	return Metrics{Checks: clamp(&a.sums[2]), Skipped: clamp(&a.sums[3]), SkippedUnknown: clamp(&a.sums[4]), SavedMS: clamp(&a.sums[5]), OverheadMS: clamp(&a.sums[6]), NetSavedMS: clamp(&net), LargestSavedMS: min(a.largest, maxSafe), LongestUnchangedS: min(a.longest, maxSafe), InputsChecked: clamp(&a.sums[7])}
 }
+
 func (a *accumulator) window(from, to string, projects *int64, dev *accumulator) Window {
 	return Window{From: from, To: to, Projects: projects, Jobs: clamp(&a.sums[0]), JobsSkipping: clamp(&a.sums[1]), Metrics: a.metrics(), Developer: dev.metrics()}
 }
@@ -112,6 +120,7 @@ func midnight(t time.Time) time.Time {
 	u := t.UTC()
 	return time.Date(u.Year(), u.Month(), u.Day(), 0, 0, 0, 0, time.UTC)
 }
+
 func days(today time.Time, n int) []string {
 	out := make([]string, n)
 	for i := range n {
@@ -120,10 +129,9 @@ func days(today time.Time, n int) []string {
 	return out
 }
 
-type entry struct {
-	id      string
-	expires time.Time
-	result  Badge
+type badgeSnapshot struct {
+	badges map[string]Badge
+	empty  Badge
 }
 
 type flight[T any] struct {
@@ -149,20 +157,35 @@ type Service struct {
 	totals            []byte
 	totalsUntil       time.Time
 	nextTotalsAttempt time.Time
-	badges            map[string]*list.Element
-	lru               *list.List
+	handles           []string
+	badges            badgeSnapshot
+	badgesUntil       time.Time
+	nextBadgeAttempt  time.Time
 	totalFlight       *flight[[]byte]
-	badgeFlights      map[string]*flight[Badge]
+	badgeFlight       *flight[badgeSnapshot]
 	gate              chan struct{}
-	badgeGate         chan struct{}
 }
 
-func New(s store.Store, now func() time.Time) *Service {
+func New(s store.Store, now func() time.Time, handles []string) *Service {
 	if now == nil {
 		now = time.Now
 	}
-	return &Service{store: s, now: now, badges: map[string]*list.Element{}, lru: list.New(), badgeFlights: map[string]*flight[Badge]{}, gate: make(chan struct{}, 4), badgeGate: make(chan struct{}, 3)}
+	if len(handles) > 4 {
+		panic("too many badge handles")
+	}
+	seen := make(map[string]struct{}, len(handles))
+	for _, handle := range handles {
+		if handle == "" {
+			panic("empty badge handle")
+		}
+		if _, exists := seen[handle]; exists {
+			panic("duplicate badge handle")
+		}
+		seen[handle] = struct{}{}
+	}
+	return &Service{store: s, now: now, handles: append([]string(nil), handles...), gate: make(chan struct{}, 4)}
 }
+
 func (s *Service) acquire(ctx context.Context) error {
 	select {
 	case s.gate <- struct{}{}:
@@ -183,16 +206,6 @@ func (s *Service) withGate(ctx context.Context, fn func() error) (err error) {
 		}
 	}()
 	return fn()
-}
-
-func (s *Service) withBadgeGate(ctx context.Context, fn func() error) error {
-	select {
-	case s.badgeGate <- struct{}{}:
-		defer func() { <-s.badgeGate }()
-		return s.withGate(ctx, fn)
-	case <-ctx.Done():
-		return ctx.Err()
-	}
 }
 
 func (s *Service) Totals(ctx context.Context, readsAccepted bool, allow func() bool) ([]byte, error) {
@@ -252,63 +265,83 @@ func (s *Service) refreshTotals(f *flight[[]byte]) {
 	s.mu.Unlock()
 }
 
+func (snapshot badgeSnapshot) badge(id string) Badge {
+	if value, ok := snapshot.badges[id]; ok {
+		return value
+	}
+	return snapshot.empty
+}
+
 func (s *Service) Badge(ctx context.Context, id string, readsAccepted bool, allow func() bool) (Badge, error) {
 	s.mu.Lock()
 	now := s.now().UTC()
-	if e := s.badges[id]; e != nil {
-		item := e.Value.(*entry)
-		if now.Before(item.expires) {
-			s.lru.MoveToFront(e)
-			value := item.result
-			s.mu.Unlock()
-			return value, nil
-		}
-		s.lru.Remove(e)
-		delete(s.badges, id)
+	if now.Before(s.badgesUntil) {
+		value := s.badges.badge(id)
+		s.mu.Unlock()
+		return value, nil
 	}
 	if !readsAccepted {
 		s.mu.Unlock()
 		return Badge{}, ErrDisabled
 	}
-	if f := s.badgeFlights[id]; f != nil {
-		s.mu.Unlock()
-		return await(ctx, f)
+	f := s.badgeFlight
+	if f == nil {
+		if now.Before(s.nextBadgeAttempt) {
+			s.mu.Unlock()
+			return Badge{}, store.ErrUnavailable
+		}
+		if !allow() {
+			s.mu.Unlock()
+			return Badge{}, ErrRate
+		}
+		f = &flight[badgeSnapshot]{done: make(chan struct{})}
+		s.badgeFlight = f
+		go s.refreshBadge(f, now)
 	}
-	if !allow() {
-		s.mu.Unlock()
-		return Badge{}, ErrRate
-	}
-	f := &flight[Badge]{done: make(chan struct{})}
-	s.badgeFlights[id] = f
 	s.mu.Unlock()
-	go s.refreshBadge(f, id)
-	return await(ctx, f)
+	snapshot, err := await(ctx, f)
+	if err != nil {
+		return Badge{}, err
+	}
+	return snapshot.badge(id), nil
 }
 
-func (s *Service) refreshBadge(f *flight[Badge], id string) {
+func (s *Service) refreshBadge(f *flight[badgeSnapshot], now time.Time) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
-	now := s.now().UTC()
-	err := s.withBadgeGate(ctx, func() error {
-		var err error
-		f.value, err = s.computeBadge(ctx, id, now)
-		return err
-	})
+	var snapshot badgeSnapshot
+	err := func() (err error) {
+		defer func() {
+			if recover() != nil {
+				err = store.ErrUnavailable
+			}
+		}()
+		var ci, dev accumulator
+		snapshot.empty, err = renderBadge(ci.window(date(midnight(now).AddDate(0, 0, -29)), date(midnight(now)), nil, &dev), now)
+		if err != nil {
+			return err
+		}
+		snapshot.badges = make(map[string]Badge, len(s.handles))
+		for _, handle := range s.handles {
+			value, err := s.computeBadge(ctx, handle, now)
+			if err != nil {
+				return err
+			}
+			snapshot.badges[handle] = value
+		}
+		return nil
+	}()
 	s.mu.Lock()
 	f.err = err
 	if err == nil {
-		e := s.lru.PushFront(&entry{id: id, expires: now.Add(cacheLife), result: f.value})
-		s.badges[id] = e
-		if s.lru.Len() > 10_000 {
-			old := s.lru.Back()
-			delete(s.badges, old.Value.(*entry).id)
-			s.lru.Remove(old)
-		}
+		f.value = snapshot
+		s.badges, s.badgesUntil = snapshot, now.Add(cacheLife)
+	} else {
+		s.nextBadgeAttempt = s.now().UTC().Add(time.Minute)
 	}
-	delete(s.badgeFlights, id)
+	s.badgeFlight = nil
 	close(f.done)
 	s.mu.Unlock()
-	return
 }
 
 func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (Badge, error) {
@@ -328,7 +361,10 @@ func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (B
 			return Badge{}, err
 		}
 	}
-	window := ci.window(from, to, nil, &dev)
+	return renderBadge(ci.window(from, to, nil, &dev), now)
+}
+
+func renderBadge(window Window, now time.Time) (Badge, error) {
 	payload, err := json.Marshal(badgeResponse{V: 1, AsOf: now.Format(time.RFC3339), Last30: window})
 	if err != nil {
 		return Badge{}, store.ErrBadDoc

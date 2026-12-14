@@ -48,7 +48,7 @@ func (v audienceVerifier) Verify(_ context.Context, token string) (oidc.Identity
 	if json.Unmarshal(payload, &claims) != nil || claims.Audience != v.audience {
 		return oidc.Identity{}, oidc.ErrInvalid
 	}
-	return oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123"}, nil
+	return oidc.Identity{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "123", EventName: "push", Ref: "refs/heads/main", WorkflowRef: "Example/Repo/.github/workflows/ci.yml@refs/heads/main"}, nil
 }
 
 func TestClientReportsRealChecks(t *testing.T) {
@@ -64,7 +64,7 @@ func TestClientReportsRealChecks(t *testing.T) {
 	binary := filepath.Join(root, "target/debug/stoop")
 	db := memory.New()
 	key := make([]byte, 32)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, key, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, DeveloperReportsAccepted: true, ReportRepositories: map[string]struct{}{"1296269": {}}}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, key, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, DeveloperReportsAccepted: true, ReportPolicy: &httpapi.ReportPolicy{Admissions: []httpapi.Admission{{RepositoryID: "1296269", OwnerID: "42"}}}}
 	var mu sync.Mutex
 	var bodies [][]byte
 	var statuses []int
