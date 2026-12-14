@@ -609,6 +609,7 @@ fn shutdown_returns_while_a_host_request_is_blocked() {
     let start = Instant::now();
     let error = kernel.server.shutdown().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(error.to_string().contains("requests in flight: 1"));
     assert!(start.elapsed() < Duration::from_secs(1));
     let (lock, cond) = &*gate;
     *lock.lock().unwrap() = true;

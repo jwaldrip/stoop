@@ -7469,6 +7469,17 @@ fn overlay_result(
         Err(error) => Ok((error.status, Some(error.source.to_string()))),
     }
 }
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+fn host_still_in_use(refusal: &mut Option<String>) {
+    const MSG: &str = "overlay host remained in use after shutdown";
+    if let Some(reason) = refusal {
+        reason.push_str("; ");
+        reason.push_str(MSG);
+    } else {
+        *refusal = Some(MSG.into());
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn launch_linux_overlay(
     spec: &crate::overlay::launch::LaunchSpec,
@@ -7685,7 +7696,7 @@ fn launch_overlay(
     let mut trace = match Arc::try_unwrap(host) {
         Ok(host) => crate::overlay::trace_adapter::into_trace(host, code, kind),
         Err(_) => {
-            refusal = Some("overlay host remained in use after shutdown".into());
+            host_still_in_use(&mut refusal);
             Trace {
                 status: code,
                 exit_kind: kind,
@@ -7765,7 +7776,7 @@ fn launch_overlay(
     let mut trace = match Arc::try_unwrap(host) {
         Ok(host) => host.finish(),
         Err(_) => {
-            refusal = Some("overlay host remained in use after shutdown".into());
+            host_still_in_use(&mut refusal);
             Trace::default()
         }
     };
@@ -8875,10 +8886,14 @@ mod flag_tests {
                 status,
             };
         let status = std::process::ExitStatus::from_raw(7 << 8);
-        let (result, veto) =
+        let (result, mut veto) =
             super::overlay_result(Err(failure(true, true, Some(status))), Ok(())).unwrap();
         assert_eq!(result.unwrap().code(), Some(7));
-        assert!(veto.is_some());
+        super::host_still_in_use(&mut veto);
+        assert_eq!(
+            veto.as_deref(),
+            Some("launcher failed; overlay host remained in use after shutdown")
+        );
         assert!(
             super::overlay_result(Err(failure(true, true, None)), Ok(()))
                 .unwrap()
