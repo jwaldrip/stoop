@@ -62,6 +62,7 @@
 
   // ---- Formatting. A number is rounded down to the precision it is shown at, so none is overstated.
   function duration(ms) {
+    if (ms > 0 && ms < 1000) return `${ms}${THIN}ms`;
     if (ms < 60_000) return `${Math.floor(ms / 1000)}${THIN}s`;
     if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}${THIN}min`;
     const tenths = Math.floor(ms / 360_000);
