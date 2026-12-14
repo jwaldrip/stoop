@@ -533,6 +533,54 @@ pub(crate) fn requires_mention(name: &str) -> bool {
     runner_volatile(name) || stoop_control(name)
 }
 
+/// `explain` omits the CLI's own settings, but still explains user-defined
+/// names in the same namespace. This list never decides whether to skip.
+pub(crate) fn internal_setting(name: &str) -> bool {
+    name.starts_with("STOOP_")
+        && (crate::envopts::option_variable(name)
+            || name.starts_with("STOOP_SHIM")
+            || matches!(
+                name,
+                "STOOP_TEST_TRACE_DROP"
+                    | "STOOP_FULL"
+                    | "STOOP_OFF"
+                    | "STOOP_SHADOW"
+                    | "STOOP_NO_RECORD"
+                    | "STOOP_SPLIT"
+                    | "STOOP_SPLIT_GROUP"
+                    | "STOOP_DEBUG"
+                    | "STOOP_DROP_ON_FAILURE"
+                    | "STOOP_LOOKUP_TIMEOUT"
+                    | "STOOP_ENV_SCAN_ALL"
+                    | "STOOP_ENV_COUNT_ALL"
+                    | "STOOP_STORE"
+                    | "STOOP_STORE_STATE"
+                    | "STOOP_OUTPUTS_STORE"
+                    | "STOOP_OUTPUTS_RELAY"
+                    | "STOOP_PEER_RELAY"
+                    | "STOOP_RELAY_MIN_SECONDS"
+                    | "STOOP_SCOPE"
+                    | "STOOP_RESTORE"
+                    | "STOOP_CAPTURE_ALLOW"
+                    | "STOOP_SECRET_ENV"
+                    | "STOOP_SYNC"
+                    | "STOOP_SYNC_WRITE"
+                    | "STOOP_PASS"
+                    | "STOOP_PASS_MODE"
+                    | "STOOP_REPORT"
+                    | "STOOP_LEARN_VOLATILE"
+                    | "STOOP_ENV_SALT"
+                    | "STOOP_REDACT_PATHS"
+                    | "STOOP_STRICT_ACTIONS"
+                    | "STOOP_DEFAULT_BRANCH"
+                    | "STOOP_RUN_NUMBER"
+                    | "STOOP_JOB_WORKFLOW_REF"
+                    | "STOOP_ALLOW_USES"
+                    | "STOOP_MATRIX"
+                    | "STOOP_PASS_ENV"
+            ))
+}
+
 fn direct_reason(
     name: &str,
     mention: &str,

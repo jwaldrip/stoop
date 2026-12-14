@@ -5469,8 +5469,7 @@ fn lookup_worker(
                     for name in cx.env_now.keys() {
                         if env_is_included(o, name)
                             && !env.reasons.contains_key(name)
-                            && !(name.starts_with("STOOP_")
-                                && crate::env_relevance::requires_mention(name))
+                            && !crate::env_relevance::internal_setting(name)
                             && !maintenance.is_some_and(|count| maintenance_override(name, count))
                         {
                             eprintln!(
