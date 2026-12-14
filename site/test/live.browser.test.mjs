@@ -223,6 +223,20 @@ test("small and negative numbers keep their units and signs, and developer count
   cdp.close();
 });
 
+test("subsecond skips and overhead keep their milliseconds instead of reading as zero", async () => {
+  const body = JSON.parse(fixture("totals-populated.json"));
+  Object.assign(body.last_30_days, { saved_ms: 554, overhead_ms: 555, net_saved_ms: -1, largest_saved_ms: 186 });
+  Object.assign(body.since_launch, { saved_ms: 1000, overhead_ms: 999, net_saved_ms: 1, largest_saved_ms: 446 });
+  const { cdp, problems } = await openHome(totalsAnswer(json(JSON.stringify(body))));
+  const last = await period(cdp, "last_30_days");
+  assert.deepEqual(last.rows[0], ["Net time saved", `\u22121${T}ms`, `554${T}ms saved by skips, less 555${T}ms of stoop's own time.`]);
+  assert.equal(last.rows.find(([label]) => label === "Largest single skip")[1], `186${T}ms`);
+  const since = await period(cdp, "since_launch");
+  assert.deepEqual(since.rows[0], ["Net time saved", `1${T}ms`, `1${T}s saved by skips, less 999${T}ms of stoop's own time.`]);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
 test("a paused, failing or unreachable collector, or an answer of the wrong shape, shows no numbers", async () => {
   const populated = fixture("totals-populated.json");
   const altered = (change) => {
