@@ -609,7 +609,9 @@ jobs:
 
   proof:
     needs: deploy
+    # The implicit success() would skip proof when deployment didn't need bootstrap.
     if: >-
+      !cancelled() && needs.deploy.result == 'success' &&
       github.repository == 'jwaldrip/stoop' &&
       github.repository_id == '1461965814' &&
       github.repository_owner_id == '43164' &&
