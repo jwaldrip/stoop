@@ -733,12 +733,9 @@ fn unnamed_ordinary_name_skips_and_a_repository_mention_runs() {
         explain.contains("ignored env `SHLVL`: not named by the command or its qualifying files"),
         "{explain}"
     );
-    assert!(!explain.contains("ignored env `STOOP_SPLIT`"), "{explain}");
-    assert!(
-        explain.contains("ignored env `STOOP_USER_NOTE`"),
-        "{explain}"
-    );
-    assert!(explain.contains("ignored env `GITHUB_RUN_ID`"), "{explain}");
+    for omitted in ["STOOP_SPLIT", "STOOP_USER_NOTE", "GITHUB_RUN_ID"] {
+        assert!(!explain.contains(omitted), "{explain}");
+    }
     assert!(!explain.contains("ignored env `GIT_CONFIG_"), "{explain}");
     assert!(skipped(&env_direct(
         &unnamed,
@@ -808,10 +805,21 @@ fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do()
         let repo = Ws::new(&format!("inside-runner-{name}"));
         repo.write("in.txt", name);
         let command = ["cat", "in.txt"];
-        assert!(
-            env_direct(&repo, "run", &[(name, "old")], &[], &command).contains("stoop: recorded ")
+        assert!(env_direct(
+            &repo,
+            "run",
+            &[(name, "old")],
+            &["--enable-ci-env"],
+            &command
+        )
+        .contains("stoop: recorded "));
+        let explain = env_direct(
+            &repo,
+            "explain",
+            &[(name, "new")],
+            &["--enable-ci-env"],
+            &command,
         );
-        let explain = env_direct(&repo, "explain", &[(name, "new")], &[], &command);
         assert!(
             explain.contains("named in file in.txt"),
             "{name}: {explain}"
@@ -820,23 +828,33 @@ fn outside_runner_mentions_do_not_count_but_repository_and_command_mentions_do()
             &repo,
             "run",
             &[(name, "new")],
-            &[],
+            &["--enable-ci-env"],
             &command
         )));
 
         let mentioned = Ws::new(&format!("command-runner-{name}"));
         let command = ["printf", "%s", name];
-        assert!(
-            env_direct(&mentioned, "run", &[(name, "old")], &[], &command)
-                .contains("stoop: recorded ")
+        assert!(env_direct(
+            &mentioned,
+            "run",
+            &[(name, "old")],
+            &["--enable-ci-env"],
+            &command
+        )
+        .contains("stoop: recorded "));
+        let explain = env_direct(
+            &mentioned,
+            "explain",
+            &[(name, "new")],
+            &["--enable-ci-env"],
+            &command,
         );
-        let explain = env_direct(&mentioned, "explain", &[(name, "new")], &[], &command);
         assert!(explain.contains("named in command"), "{name}: {explain}");
         assert!(!skipped(&env_direct(
             &mentioned,
             "run",
             &[(name, "new")],
-            &[],
+            &["--enable-ci-env"],
             &command
         )));
     }
@@ -1065,6 +1083,30 @@ fn github_file_command_writes_refuse_recording() {
 }
 
 #[test]
+fn newly_available_action_output_runs_the_conditional_writer() {
+    let w = Ws::new("conditional-file-command");
+    let dest = w.root.with_extension("conditional-output");
+    fs::write(&dest, "").unwrap();
+    let command = [
+        "sh",
+        "-c",
+        r#"if [ -n "$GITHUB_OUTPUT" ]; then echo ready=1 >> "$GITHUB_OUTPUT"; fi; cat in.txt >/dev/null"#,
+    ];
+    let first = env_direct(&w, "run", &[], &[], &command);
+    assert!(first.contains("stoop: recorded "), "{first}");
+    let second = env_direct(
+        &w,
+        "run",
+        &[("GITHUB_OUTPUT", dest.to_str().unwrap())],
+        &[],
+        &command,
+    );
+    assert!(!skipped(&second), "{second}");
+    assert_eq!(fs::read_to_string(&dest).unwrap(), "ready=1\n");
+    fs::remove_file(dest).unwrap();
+}
+
+#[test]
 fn newly_assigned_file_command_destination_blocks_an_old_proof() {
     let w = Ws::new("new-file-command-destination");
     let path = w.root.join("fixed-output");
@@ -1211,8 +1253,16 @@ fn unmentioned_github_execution_context_changes_skip() {
     assert!(skipped(&next), "{next}");
     let w = Ws::new("mentioned-actor");
     w.write("in.txt", "GITHUB_ACTOR");
-    assert!(env_case(&w, "GITHUB_ACTOR", "x", &[], "run").contains("stoop: recorded "));
-    assert!(!skipped(&env_case(&w, "GITHUB_ACTOR", "y", &[], "run")));
+    assert!(
+        env_case(&w, "GITHUB_ACTOR", "x", &["--enable-ci-env"], "run").contains("stoop: recorded ")
+    );
+    assert!(!skipped(&env_case(
+        &w,
+        "GITHUB_ACTOR",
+        "y",
+        &["--enable-ci-env"],
+        "run"
+    )));
 }
 
 #[test]
@@ -1220,15 +1270,27 @@ fn runner_variable_read_by_script_invalidates_the_proof() {
     let w = Ws::new("runner-env-read");
     w.write("reader.sh", "printf '%s' \"$GITHUB_OUTPUT\" > result.txt\n");
     let script = "sh reader.sh";
-    assert!(
-        env_case_script(&w, "GITHUB_OUTPUT", "old", &[], "run", script)
-            .contains("stoop: recorded ")
-    );
+    assert!(env_case_script(
+        &w,
+        "GITHUB_OUTPUT",
+        "old",
+        &["--enable-ci-env"],
+        "run",
+        script
+    )
+    .contains("stoop: recorded "));
     assert_eq!(
         fs::read_to_string(w.root.join("result.txt")).unwrap(),
         "old"
     );
-    let result = env_case_script(&w, "GITHUB_OUTPUT", "new", &[], "run", script);
+    let result = env_case_script(
+        &w,
+        "GITHUB_OUTPUT",
+        "new",
+        &["--enable-ci-env"],
+        "run",
+        script,
+    );
     assert!(!skipped(&result), "{result}");
     assert_eq!(
         fs::read_to_string(w.root.join("result.txt")).unwrap(),
@@ -1405,45 +1467,51 @@ fn nested_printenv_ignores_unnamed_runner_values() {
 }
 
 #[test]
-fn hook_proofs_count_inherited_runner_and_stoop_names() {
+fn hook_proofs_count_inherited_runner_and_stoop_names_only_when_enabled() {
     for name in ["GITHUB_HOOK_DEPENDENCY", "STOOP_HOOK_DEPENDENCY"] {
-        let w = Ws::new(&format!("hook-env-{name}"));
-        w.write(
-            "reader.sh",
-            &format!("printf '%s' \"${name}\" > result.txt\n"),
-        );
-        let invoke = |value: &str| {
-            let out = support::stoop()
-                .current_dir(&w.root)
-                .clear_stoop_env()
-                .env("PATH", "/usr/bin:/bin")
-                .env("HOME", &w.root)
-                .env("STOOP_STORE", w.root.with_extension("hook-store"))
-                .env(name, value)
-                .args([
-                    "run",
-                    "--root",
-                    ".",
-                    "--key",
-                    "hook-env",
-                    "--",
-                    "sh",
-                    "-c",
-                    "sh reader.sh",
-                    "sh",
-                    "{changed:*.t}",
-                ])
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stderr).into_owned()
-        };
-        assert!(invoke("old").contains("stoop: recorded "));
-        let output = invoke("new");
-        assert!(!skipped(&output), "{output}");
-        assert_eq!(
-            fs::read_to_string(w.root.join("result.txt")).unwrap(),
-            "new"
-        );
+        for enabled in [false, true] {
+            let w = Ws::new(&format!("hook-env-{name}-{enabled}"));
+            w.write(
+                "reader.sh",
+                &format!("printf '%s' \"${name}\" > result.txt\n"),
+            );
+            let invoke = |value: &str| {
+                let mut command = support::stoop();
+                command
+                    .current_dir(&w.root)
+                    .clear_stoop_env()
+                    .env("PATH", "/usr/bin:/bin")
+                    .env("HOME", &w.root)
+                    .env("STOOP_STORE", w.root.with_extension("hook-store"))
+                    .env(name, value)
+                    .args([
+                        "run",
+                        "--root",
+                        ".",
+                        "--key",
+                        "hook-env",
+                        "--",
+                        "sh",
+                        "-c",
+                        "sh reader.sh",
+                        "sh",
+                        "{changed:*.t}",
+                    ]);
+                if enabled {
+                    command.env("STOOP_ENABLE_CI_ENV", "1");
+                }
+                let out = command.output().unwrap();
+                assert!(out.status.success());
+                String::from_utf8_lossy(&out.stderr).into_owned()
+            };
+            assert!(invoke("old").contains("stoop: recorded "));
+            let output = invoke("new");
+            assert_eq!(skipped(&output), !enabled, "{name}: {output}");
+            assert_eq!(
+                fs::read_to_string(w.root.join("result.txt")).unwrap(),
+                if enabled { "new" } else { "old" }
+            );
+        }
     }
 }
 
@@ -1519,16 +1587,29 @@ fn environment_dump_readers_count_unnamed_variables() {
 }
 
 #[test]
-fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
+fn a_local_host_name_remains_an_input_without_ci_opt_in() {
+    let w = Ws::new("local-hostname");
+    let script = "printf '%s' \"$HOSTNAME\" >/dev/null; cat in.txt >/dev/null";
+    assert!(env_case_script(&w, "HOSTNAME", "one", &[], "run", script).contains("stoop: recorded "));
+    let out = env_case_script(&w, "HOSTNAME", "two", &[], "run", script);
+    assert!(
+        !skipped(&out) && out.contains("env `HOSTNAME` changed"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_ci_variable_named_in_a_read_file_counts_when_enabled() {
     let w = Ws::new("env-in-file");
     w.write("in.txt", "Use CI_VARIANT when selecting a build.\n");
-    assert!(env_case(&w, "CI_VARIANT", "one", &[], "run").contains("stoop: recorded "));
-    let output = env_case(&w, "CI_VARIANT", "two", &[], "explain");
+    let enabled = ["--enable-ci-env"];
+    assert!(env_case(&w, "CI_VARIANT", "one", &enabled, "run").contains("stoop: recorded "));
+    let output = env_case(&w, "CI_VARIANT", "two", &enabled, "explain");
     assert!(
         output.contains("env `CI_VARIANT` changed") && output.contains("named in file in.txt"),
         "{output}"
     );
-    let output = env_case(&w, "CI_VARIANT", "two", &[], "run");
+    let output = env_case(&w, "CI_VARIANT", "two", &enabled, "run");
     assert!(
         !skipped(&output) && output.contains("env `CI_VARIANT` changed"),
         "{output}"
@@ -1536,18 +1617,20 @@ fn a_variable_named_in_a_read_file_counts_even_if_it_is_a_ci_variable() {
 }
 
 #[test]
-fn a_ci_variable_named_in_the_command_counts() {
+fn a_ci_variable_named_in_the_command_counts_when_enabled() {
     let w = Ws::new("ci-env-in-command");
     let script = "echo CI_VARIANT > /dev/null; cat in.txt > /dev/null";
+    let enabled = ["--enable-ci-env"];
     assert!(
-        env_case_script(&w, "CI_VARIANT", "one", &[], "run", script).contains("stoop: recorded ")
+        env_case_script(&w, "CI_VARIANT", "one", &enabled, "run", script)
+            .contains("stoop: recorded ")
     );
-    let output = env_case_script(&w, "CI_VARIANT", "two", &[], "explain", script);
+    let output = env_case_script(&w, "CI_VARIANT", "two", &enabled, "explain", script);
     assert!(
         output.contains("env `CI_VARIANT` changed") && output.contains("named in command"),
         "{output}"
     );
-    let output = env_case_script(&w, "CI_VARIANT", "two", &[], "run", script);
+    let output = env_case_script(&w, "CI_VARIANT", "two", &enabled, "run", script);
     assert!(
         !skipped(&output) && output.contains("env `CI_VARIANT` changed"),
         "{output}"
@@ -1567,7 +1650,7 @@ fn explicitly_forcing_or_ignoring_a_ci_variable_takes_precedence() {
 
     let ignored = Ws::new("ci-env-ignored");
     ignored.write("in.txt", "CI_VARIANT");
-    let options = ["--ignore-env", "CI_VARIANT"];
+    let options = ["--enable-ci-env", "--ignore-env", "CI_VARIANT"];
     assert!(env_case(&ignored, "CI_VARIANT", "one", &options, "run").contains("stoop: recorded "));
     assert!(skipped(&env_case(
         &ignored,

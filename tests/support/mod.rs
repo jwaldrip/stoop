@@ -63,6 +63,7 @@ pub fn stoop() -> Command {
     ] {
         result.env_remove(name);
     }
+    result.env_remove("STOOP_ENABLE_CI_ENV");
     result.env("STOOP_REPORT", "off");
     result
 }

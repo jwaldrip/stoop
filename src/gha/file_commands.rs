@@ -2,13 +2,26 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-const FILE_COMMANDS: [&str; 5] = [
+pub(crate) const FILE_COMMANDS: [&str; 5] = [
     "GITHUB_OUTPUT",
     "GITHUB_ENV",
     "GITHUB_PATH",
     "GITHUB_STATE",
     "GITHUB_STEP_SUMMARY",
 ];
+
+/// A newly available channel can turn a no-op into a runner side effect. Separate those
+/// capabilities without treating the per-step destination paths as command inputs.
+pub(crate) fn channels() -> u8 {
+    FILE_COMMANDS.iter().enumerate().fold(0, |bits, (i, name)| {
+        if std::env::var_os(name).is_some_and(|v| !v.is_empty()) {
+            bits | (1 << i)
+        } else {
+            bits
+        }
+    })
+}
+
 const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024;
 const WROTE: &str = "it wrote a GitHub Actions file command";
 

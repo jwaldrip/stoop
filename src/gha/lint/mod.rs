@@ -1426,6 +1426,14 @@ fn inspect_script(
             if flag == "--allow-network" {
                 flags.push((flag, None));
                 index += 1;
+            } else if flag == "--enable-ci-env" {
+                index += 1;
+            } else if flag == "--env"
+                && words
+                    .get(index + 1)
+                    .is_some_and(|v| environment_name(&v.text))
+            {
+                index += 2;
             } else if [
                 "--probe",
                 "--ignore",

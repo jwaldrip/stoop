@@ -222,6 +222,14 @@ fn env(v: Option<&Value>) -> Result<Map<String, Value>, String> {
                 return Err("STOOP_ENV_COUNT_ALL must be a static 0 or 1".into());
             }
             out.insert(k.clone(), v.clone());
+        } else if k == "STOOP_ENABLE_CI_ENV" || k == "STOOP_ENV" {
+            // Both whole-family and single-name opt-ins change the proof a step needs.
+            match v {
+                Value::String(value) if !value.contains("${{") => {}
+                Value::Null | Value::Bool(_) | Value::Number(_) => {}
+                _ => return Err(format!("{k} must be a static scalar")),
+            }
+            out.insert(k.clone(), v.clone());
         } else if !k.starts_with("STOOP_") {
             out.insert(k.clone(), static_value(v)?);
         }
@@ -591,7 +599,7 @@ fn shell(s: &str) -> Result<(Option<u64>, Vec<String>), String> {
             "--probe" | "--root" | "--allow-id-token" | "--no-record" | "--env-mention-ignore" => {
                 return Err(format!("{opt} is not plannable"))
             }
-            "--sync-write" | "--quiet" | "--allow-network" => i += 1,
+            "--sync-write" | "--quiet" | "--allow-network" | "--enable-ci-env" => i += 1,
             "--ignore" | "--ignore-env" | "--env" | "--max-age" | "--sync" | "--store"
             | "--key" => {
                 if i + 2 >= words.len() || words[i + 1].contains(['\'', '"', '$', '`', '\\']) {
@@ -1149,7 +1157,9 @@ fn build(
         {
             return Err("no traced steps".into());
         }
-        let key = json!({"schema": 1, "provider":"github", "workflow":w.name, "job":job, "matrix":leg, "runs_on":spec.runs_on, "container": static_value(j.get("container").unwrap_or(&Value::Null))?, "services": static_value(j.get("services").unwrap_or(&Value::Null))?, "env": all_env, "defaults":defaults, "workflow_cache_mode":static_value(w.root.get("cache-mode").unwrap_or(&Value::Null))?, "cache_mode":static_value(j.get("cache-mode").unwrap_or(&Value::Null))?, "steps":keyed_steps});
+        // A v1 planner assumes CI metadata was considered, and does not inspect a step's
+        // environment policy fingerprint. Keep v2 job records out of its namespace.
+        let key = json!({"schema": 2, "provider":"github", "workflow":w.name, "job":job, "matrix":leg, "runs_on":spec.runs_on, "container": static_value(j.get("container").unwrap_or(&Value::Null))?, "services": static_value(j.get("services").unwrap_or(&Value::Null))?, "env": all_env, "defaults":defaults, "workflow_cache_mode":static_value(w.root.get("cache-mode").unwrap_or(&Value::Null))?, "cache_mode":static_value(j.get("cache-mode").unwrap_or(&Value::Null))?, "steps":keyed_steps});
         let bytes = serde_json::to_vec(&key).map_err(|e| e.to_string())?;
         spec.key = Some(format!("job-{}", &blake3::hash(&bytes).to_hex()[..32]));
         Ok(())
@@ -1536,6 +1546,68 @@ mod tests {
         }
         let legacy = fixture("    env: {STOOP_ENV_SCAN_ALL: '1'}\n", RUN);
         assert_eq!(base_key, key(&legacy));
+    }
+
+    #[test]
+    fn ci_environment_switch_is_keyed_at_every_scope_and_in_shell() {
+        let base = fixture("", RUN);
+        let base_key = key(&base);
+        // The published 0.14.4 planner's key for this exact fixture.
+        assert_ne!(base_key, "job-240fea5004d42f27b230ea4f32d1f4a4");
+        let forced = fixture("    env: {STOOP_ENV: GITHUB_SHA}\n", RUN);
+        assert_ne!(base_key, key(&forced));
+        let workflow = base.replace("on: push\n", "on: push\nenv: {STOOP_ENABLE_CI_ENV: '1'}\n");
+        let job = fixture("    env: {STOOP_ENABLE_CI_ENV: '1'}\n", RUN);
+        let step = fixture(
+            "",
+            "      - run: cargo test\n        env: {STOOP_ENABLE_CI_ENV: '1'}\n",
+        );
+        let shell = fixture(
+            "",
+            "      - shell: stoop sh --enable-ci-env {0}\n        run: cargo test\n",
+        );
+        for changed in [&workflow, &job, &step, &shell] {
+            assert!(spec(changed).blocked.is_none(), "{changed}");
+            assert_ne!(base_key, key(changed), "{changed}");
+        }
+        for changed in [&workflow, &job, &step] {
+            assert_ne!(
+                key(changed),
+                key(&changed.replace("'1'", "'0'")),
+                "{changed}"
+            );
+            assert_ne!(
+                key(changed),
+                key(&changed.replace("'1'", "'true'")),
+                "{changed}"
+            );
+        }
+        let overridden = workflow.replace(
+            "    runs-on: ubuntu-latest\n",
+            "    runs-on: ubuntu-latest\n    env: {STOOP_ENABLE_CI_ENV: '0'}\n",
+        );
+        assert_ne!(key(&overridden), key(&workflow));
+    }
+
+    #[test]
+    fn dynamic_ci_environment_switch_blocks_planning_at_every_scope() {
+        let value = "'${{ vars.MODE }}'";
+        let workflow = fixture("", RUN).replace(
+            "on: push\n",
+            &format!("on: push\nenv: {{STOOP_ENABLE_CI_ENV: {value}}}\n"),
+        );
+        let job = fixture(&format!("    env: {{STOOP_ENABLE_CI_ENV: {value}}}\n"), RUN);
+        let step = fixture(
+            "",
+            &format!("      - run: cargo test\n        env: {{STOOP_ENABLE_CI_ENV: {value}}}\n"),
+        );
+        let shell = fixture(
+            "",
+            "      - shell: stoop sh ${{ vars.MODE }} {0}\n        run: cargo test\n",
+        );
+        for text in [&workflow, &job, &step, &shell] {
+            assert!(spec(text).blocked.is_some(), "{text}");
+        }
     }
 
     #[test]

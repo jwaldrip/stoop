@@ -121,7 +121,7 @@ fn a_file_mentioned_name_counts_even_when_curated_or_learned() {
     fs::write(w.repo().join("in.txt"), "NSC_VM_ID\n").unwrap();
     let run = |i, marker, full| {
         let id = opaque(i);
-        let mut env = vec![("NSC_VM_ID", id.as_str())];
+        let mut env = vec![("NSC_VM_ID", id.as_str()), ("STOOP_ENABLE_CI_ENV", "1")];
         if marker {
             env.push(("NAMESPACE_GITHUB_RUNTIME", "1"));
         }
@@ -180,7 +180,13 @@ fn a_curated_ci_commit_sha_does_not_defeat_a_skip() {
 fn the_recorder_stores_names_found_irrelevant() {
     let w = Ws::new("stored");
     w.run(&[("CI_COMMIT_SHA", "1111111")]);
-    assert!(w.stored_ignored().contains(&"CI_COMMIT_SHA".to_string()));
+    assert!(!w.stored_ignored().contains(&"CI_COMMIT_SHA".to_string()));
+
+    let enabled = Ws::new("stored-enabled");
+    enabled.run(&[("CI_COMMIT_SHA", "1111111"), ("STOOP_ENABLE_CI_ENV", "1")]);
+    assert!(enabled
+        .stored_ignored()
+        .contains(&"CI_COMMIT_SHA".to_string()));
 }
 
 #[test]
@@ -192,12 +198,28 @@ fn a_behavioural_flag_still_forces_a_rerun() {
 }
 
 #[test]
+fn a_ci_name_the_command_mentions_is_omitted_by_default() {
+    let w = Ws::new("mention-default");
+    let script = "cat in.txt >/dev/null; echo $CI_COMMIT_SHA >/dev/null";
+    let run = |sha: &str| {
+        w.stoop(
+            &[("CI_COMMIT_SHA", sha)],
+            &["run", "--root", ".", "--key", "v", "--", "sh", "-c", script],
+        )
+        .1
+    };
+    assert!(run("first").contains("stoop: recorded "));
+    let second = run("second");
+    assert!(skipped(&second), "{second}");
+}
+
+#[test]
 fn a_name_the_command_text_mentions_still_counts() {
     let w = Ws::new("mention");
     let script = "cat in.txt > /dev/null; echo $CI_COMMIT_SHA > /dev/null";
     let run = |sha: &str| {
         w.stoop(
-            &[("CI_COMMIT_SHA", sha)],
+            &[("CI_COMMIT_SHA", sha), ("STOOP_ENABLE_CI_ENV", "1")],
             &["run", "--root", ".", "--key", "v", "--", "sh", "-c", script],
         )
         .1
@@ -238,9 +260,9 @@ fn env_forces_a_curated_name_to_count() {
 fn explain_names_why_a_ci_variable_counts() {
     let w = Ws::new("explain");
     fs::write(w.repo().join("in.txt"), "CI_COMMIT_SHA\n").unwrap();
-    w.run(&[("CI_COMMIT_SHA", "1111111")]);
+    w.run(&[("CI_COMMIT_SHA", "1111111"), ("STOOP_ENABLE_CI_ENV", "1")]);
     let (_, stderr) = w.stoop(
-        &[("CI_COMMIT_SHA", "2222222")],
+        &[("CI_COMMIT_SHA", "2222222"), ("STOOP_ENABLE_CI_ENV", "1")],
         &[
             "explain", "--root", ".", "--key", "v", "--", "sh", "-c", SCRIPT,
         ],
@@ -314,7 +336,11 @@ fn learning_a_marker_gated_unnamed_name_does_not_invalidate_a_skip() {
 fn restore_mode_does_not_let_runner_learning_invalidate_a_skip() {
     let w = Ws::new("runner-learning-restore");
     for i in 0..6 {
-        let stderr = w.run(&[("STOOP_ENV_COUNT_ALL", "1"), ("NSC_VM_ID", &opaque(i))]);
+        let stderr = w.run(&[
+            ("STOOP_ENABLE_CI_ENV", "1"),
+            ("STOOP_ENV_COUNT_ALL", "1"),
+            ("NSC_VM_ID", &opaque(i)),
+        ]);
         if i == 0 {
             assert!(stderr.contains("stoop: recorded "), "{stderr}");
         } else {
@@ -412,7 +438,7 @@ fn forget_volatile_resets_what_was_learned() {
 #[test]
 fn ls_still_lists_a_proof_with_irrelevant_environment_names() {
     let w = Ws::new("ls");
-    w.run(&[("CI_COMMIT_SHA", "1111111")]);
+    w.run(&[("CI_COMMIT_SHA", "1111111"), ("STOOP_ENABLE_CI_ENV", "1")]);
     let out = support::stoop()
         .args(["ls", "--root", "."])
         .current_dir(w.repo())

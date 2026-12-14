@@ -5,9 +5,11 @@
 <h2 id="counted">How a name counts</h2>
 <p>Stoop checks the command line and scans files that command read. It does not search the Git index for variable names. On the overlay, a listing or a stat alone can make a file an input, but its text contributes no names. If a variable appears later, stoop checks the same set of reads and only attributes a mention to bytes matching the recorded fingerprint.</p>
 <p>A byte match is a mention. It does not prove the command executed a particular branch of a script.</p>
-<p>A name counts when the command or a qualifying file names it, <code>--env NAME</code> forces it, or it is on the always-count list.</p>
-<p>Runner names include <code>CI_*</code>, <code>GITHUB_*</code>, <code>ACTIONS_*</code>, <code>RUNNER_*</code>, <code>NSC_*</code>, <code>NAMESPACE_*</code> and <code>HOSTNAME</code>. Ordinary runs look for these names in the command and the repository inputs it read. Runner names and <code>STOOP_</code> controls need a mention or <code>--env</code> even when other names count by default. Stoop still applies its own options.</p>
-<p>When <code>GITHUB_EVENT_PATH</code> counts, stoop also checks the payload's content. GitHub can write different events to the same path outside the checkout. A file merely listed by a command cannot add that dependency.</p>
+<p>Ordinary names count when the command or a qualifying file names them, <code>--env NAME</code> forces them, or they are on the always-count list.</p>
+<p>By default, stoop omits CI metadata, including bare <code>CI</code>, and <code>STOOP_*</code> controls even when a command or read file names them. This covers representative metadata from GitHub, GitLab, Buildkite, CircleCI, Jenkins and other popular providers; generic names can depend on a provider marker. The omission also applies to environment dumps and <code>STOOP_ENV_COUNT_ALL=1</code>.</p>
+<p>Use <code>--env NAME</code> or <code>STOOP_ENV</code> to count a specific dependency. For example, use <code>--env GITHUB_SHA</code> if a command writes that value into output, or <code>--env GITHUB_EVENT_PATH</code> if it consumes the event payload. When <code>GITHUB_EVENT_PATH</code> counts, stoop also checks the payload's content, even if GitHub writes different events to the same path outside the checkout.</p>
+<p>Alternatively, <code>--enable-ci-env</code> or <code>STOOP_ENABLE_CI_ENV=1</code> restores ordinary relevance for both CI metadata and <code>STOOP_*</code> controls. It does not force every value to count. The switch defaults to false for <code>run</code>, <code>sh</code> and <code>explain</code>; changing the policy may require a fresh proof.</p>
+<p>The command still receives its environment. Shell expansion before stoop starts can change arguments, directly tracked files remain inputs, and hooks still receive <code>STOOP_CHANGED*</code> and <code>STOOP_UNITS</code> as data. A new GitHub Actions output channel can enable a write, so stoop checks which channels are available without tracking their per-step paths as environment values.</p>
 <p>Always-count names include executable and home paths, locale, shell startup settings, compiler flags, package-manager configuration, runtime settings, proxies and certificate paths. Examples include <code>PATH</code>, <code>HOME</code>, <code>LANG</code>, <code>NODE_OPTIONS</code>, <code>PYTHONPATH</code>, <code>PIP_*</code> and <code>CARGO_*</code>. They also include <code>npm_config_*</code> in any letter case and <code>HTTP_PROXY</code>. The <a href="how-it-works.html#env">full list</a> names every family.</p>
 <p>If an applicable scan cannot finish, stoop counts the affected name conservatively. An outside file cannot make an ordinary runner-name scan incomplete.</p>
 
@@ -23,7 +25,7 @@
 <p>When a counted value changes, the miss names it as <code>env `APP_MODE` changed</code>. An added or removed value is labeled <code>(added)</code> or <code>(removed)</code>. A newly counted name that is unset is labeled <code>(newly counted, unset)</code>.</p>
 
 <h2 id="restore">Restore the earlier default</h2>
-<p>Set <code>STOOP_ENV_COUNT_ALL=1</code> to count unnamed non-runner names as before. Runner names still need a qualifying mention or <code>--env</code>, so the switch does not count every runner variable. <code>STOOP_ENV_SCAN_ALL</code> is accepted but has no effect.</p>
+<p>Set <code>STOOP_ENV_COUNT_ALL=1</code> to count unnamed ordinary names as before. It does not bypass the default omission of CI metadata or <code>STOOP_*</code> controls. <code>STOOP_ENV_SCAN_ALL</code> is accepted but has no effect.</p>
 
 <h2 id="example">Example</h2>
 <p>This command names <code>APP_MODE</code>, so changing its value prevents a skip:</p>
