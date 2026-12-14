@@ -172,7 +172,12 @@ fn a_missing_log_runs_the_command_and_the_next_run_skips_and_replays_it() {
     let skip = position(&text, "stoop: skip log:");
     let notice = position(&text, "stoop: replaying the log recorded");
     let warning = position(&text, "warning: slow test");
-    assert!(skip < notice && notice < warning, "{text}");
+    let savings = position(&text, "stoop: saved ");
+    assert!(
+        skip < notice && notice < warning && warning < savings,
+        "{text}"
+    );
+    assert_eq!(text.matches("stoop: saved ").count(), 1);
     assert_eq!(stdout(&skipped), "tests passed: 3\ndone\n", "{text}");
     assert!(!stdout(&skipped).contains("warning"), "{text}");
     assert!(
@@ -205,6 +210,7 @@ fn explain_says_a_log_would_be_replayed_and_prints_none() {
     let explained = work.explain(PRINTS);
     let text = stderr(&explained);
     assert!(text.contains("would replay a log of "), "{text}");
+    assert!(!text.contains("stoop: saved "), "{text}");
     assert!(text.contains("  log: "), "{text}");
     assert_eq!(stdout(&explained), "", "{text}");
     assert!(!text.contains("warning: slow test"), "{text}");

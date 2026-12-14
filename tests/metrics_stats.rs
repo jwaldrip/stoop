@@ -238,6 +238,7 @@ mod traced {
             "cat input >/dev/null; sleep 1",
         ]);
         assert_skip(&caller);
+        assert!(!text(&caller).contains("stoop: saved "));
         let after_caller = w.stats();
         assert_eq!(window(&after_caller)["checks"], 3);
         assert_eq!(window(&after_caller)["skipped"], 2);
@@ -256,7 +257,9 @@ mod traced {
             .unwrap()
             .remove("duration_ms");
         fs::write(path, serde_json::to_vec(&file).unwrap()).unwrap();
-        assert_skip(&w.cli(&args));
+        let skipped = w.cli(&args);
+        assert_skip(&skipped);
+        assert!(text(&skipped).contains("stoop: savings unknown for old"));
         let stats = w.stats();
         assert_eq!(window(&stats)["checks"], 2);
         assert_eq!(window(&stats)["skipped"], 1);
