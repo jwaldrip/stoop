@@ -299,7 +299,7 @@ async function capture(operation) {
 
 const sharedOptions = (api, over = {}) => ({
   api, env, token: 'tok', name: 'n', store: path.join(root, 'store'), base: path.join(root, 'base'), scope: 's', file: 'stoop',
-  prefix: 'stoop-1-Linux-X64-s.', restoredKey: undefined,
+  prefix: 'stoop-1-Linux-X64-s.', restoredKey: undefined, now: () => now,
   run: async (args) => `stoop: merged 2 new proofs under 1 commands; refused 0 (${args[0]})`,
   verify: async () => true, ...over,
 });
