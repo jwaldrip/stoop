@@ -62,7 +62,12 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
     ]);
     let path = ".github/workflows/check.yml";
     let script = "test -s input\nprintf 'checked\\n'\n";
-    fs::write(root.join(path), "name: Check\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Check input\n        run: |\n          test -s input\n          printf 'checked\\n'\n").unwrap();
+    let runner = if cfg!(target_arch = "aarch64") {
+        "ubuntu-24.04-arm"
+    } else {
+        "ubuntu-24.04"
+    };
+    fs::write(root.join(path), format!("name: Check\non: push\njobs:\n  test:\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Check input\n        run: |\n          test -s input\n          printf 'checked\\n'\n")).unwrap();
     fs::write(root.join("input"), "first").unwrap();
     fs::write(dir.0.join("script"), script).unwrap();
     fs::write(dir.0.join("event"), "{}").unwrap();
@@ -111,6 +116,8 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
     let old = commit();
     let record = stoop()
         .env("GITHUB_JOB", "test")
+        .env("GITHUB_RUN_ID", "10")
+        .env("GITHUB_RUN_ATTEMPT", "1")
         .env("GITHUB_SHA", &old)
         .arg("sh")
         .arg(dir.0.join("script"))
@@ -159,7 +166,7 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         r#"#!/bin/sh
 case "$6" in
   */actions/jobs/20/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log;;
-  */actions/runs/10/attempts/1/jobs\?*) name=jobs;;
+  */actions/runs/10/attempts/[12]/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
   */actions/workflows/5) name=workflow;;
   */actions/runs/99) name=current;;
@@ -185,7 +192,16 @@ exec cat "$HOME/$name"
             connection.read_exact(&mut data).unwrap();
             let request: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!(request["op"], "pass-find");
-            let response = br#"{"status":"hit"}"#;
+            assert_eq!(request["source"]["run_id"], 10);
+            assert_eq!(
+                request["source"]["arch"],
+                if cfg!(target_arch = "aarch64") {
+                    "ARM64"
+                } else {
+                    "X64"
+                }
+            );
+            let response = br#"{"status":"miss"}"#;
             connection
                 .write_all(&(response.len() as u32).to_be_bytes())
                 .unwrap();
@@ -220,7 +236,30 @@ exec cat "$HOME/$name"
         proved["jobs"][0]["legs"][0]["log"],
         "https://github.com/example/project/actions/runs/10/job/20"
     );
+    // The planner consults the courier for a missing local proof. A
+    // successful job alone cannot leave a skip in its absence.
+    let saved = dir.0.join("saved-store");
+    fs::rename(&store, &saved).unwrap();
+    assert_eq!(plan(&next, false)["skip"], ",");
+    if store.exists() {
+        fs::remove_dir_all(&store).unwrap();
+    }
+    fs::rename(&saved, &store).unwrap();
     assert_eq!(plan(&next, true)["skip"], ",");
+    // The same checkout, log and digest on a different attempt do not
+    // constitute a recording by that attempt.
+    for file in ["run", "runs", "jobs"] {
+        let file = dir.0.join(file);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"run_attempt\":1"));
+        fs::write(file, text.replace("\"run_attempt\":1", "\"run_attempt\":2")).unwrap();
+    }
+    assert_eq!(plan(&next, false)["skip"], ",");
+    for file in ["run", "runs", "jobs"] {
+        let file = dir.0.join(file);
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(file, text.replace("\"run_attempt\":2", "\"run_attempt\":1")).unwrap();
+    }
     fs::remove_file(&log).unwrap();
     assert_eq!(plan(&next, false)["skip"], ",");
     fs::write(&log, recorded).unwrap();

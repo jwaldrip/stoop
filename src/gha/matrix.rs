@@ -23,6 +23,55 @@ fn literal(value: &Value) -> bool {
     }
 }
 
+// Actions evaluates JSON numbers as binary64. Integers outside this range
+// change value there. Floating-point source spellings have already been parsed
+// before we see them, so their exact round trip cannot be established here.
+fn validate_identity(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Number(n) => {
+            const MAX: u64 = 9_007_199_254_740_991;
+            let safe = n
+                .as_i64()
+                .map(|v| v.unsigned_abs() <= MAX)
+                .or_else(|| n.as_u64().map(|v| v <= MAX))
+                .unwrap_or(false);
+            if !safe {
+                return Err("matrix contains an unsafe or ambiguous JSON number".into());
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                validate_identity(value)?;
+            }
+        }
+        Value::Object(object) => {
+            let mut names = std::collections::BTreeMap::new();
+            for (name, value) in object {
+                register_name(&mut names, name)?;
+                validate_identity(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn register_name<'a>(
+    names: &mut std::collections::BTreeMap<String, &'a str>,
+    name: &'a str,
+) -> Result<(), String> {
+    if !name.is_ascii() {
+        return Err("matrix object contains a non-ASCII field name".into());
+    }
+    let folded = name.to_ascii_lowercase();
+    if let Some(previous) = names.insert(folded, name) {
+        if previous != name {
+            return Err("matrix contains case-ambiguous field names".into());
+        }
+    }
+    Ok(())
+}
+
 fn entries<'a>(
     value: Option<&'a Value>,
     label: &str,
@@ -65,8 +114,27 @@ pub(crate) fn expand(matrix: &Value) -> Result<Vec<Value>, String> {
     if !literal(matrix) {
         return Err("matrix contains an unresolved expression".into());
     }
+    validate_identity(matrix)?;
+    for name in object.keys() {
+        if (name.eq_ignore_ascii_case("include") && name != "include")
+            || (name.eq_ignore_ascii_case("exclude") && name != "exclude")
+        {
+            return Err("matrix contains an ambiguous reserved key".into());
+        }
+    }
     let includes = entries(object.get("include"), "include")?;
     let excludes = entries(object.get("exclude"), "exclude")?;
+    // GitHub expressions treat property names case-insensitively. Compare
+    // axis names with every include/exclude field as well as with each other.
+    let mut names = std::collections::BTreeMap::new();
+    for name in object.keys().filter(|k| *k != "include" && *k != "exclude") {
+        register_name(&mut names, name)?;
+    }
+    for entry in includes.iter().chain(&excludes) {
+        for name in entry.keys() {
+            register_name(&mut names, name)?;
+        }
+    }
     let axes: Vec<_> = object
         .iter()
         .filter(|(k, _)| *k != "include" && *k != "exclude")
@@ -138,8 +206,7 @@ pub(crate) fn expand(matrix: &Value) -> Result<Vec<Value>, String> {
     if legs.is_empty() {
         return Err("matrix produces no jobs".into());
     }
-    let mut result: Vec<Value> = legs.into_iter().map(Value::Object).collect();
-    result.sort_by_key(Value::to_string);
+    let result: Vec<Value> = legs.into_iter().map(Value::Object).collect();
     let mut full = BTreeSet::new();
     let mut ids = BTreeSet::new();
     for leg in &result {
@@ -157,6 +224,7 @@ pub(crate) fn expand(matrix: &Value) -> Result<Vec<Value>, String> {
 
 /// Canonical Action input corresponding to this leg's runtime matrix value.
 pub(crate) fn dimension(leg: &Value) -> Result<String, String> {
+    validate_identity(leg)?;
     let object = leg
         .as_object()
         .filter(|o| !o.is_empty())
@@ -285,6 +353,7 @@ fn resolve<'a>(expr: &str, leg: &'a Value) -> Result<&'a Value, String> {
 
 /// Interpolate literal strings and direct scalar matrix references only.
 pub(crate) fn render(text: &str, leg: &Value) -> Result<String, String> {
+    validate_identity(leg)?;
     if !leg.is_object() || !literal(leg) {
         return Err("invalid matrix leg".into());
     }
@@ -337,10 +406,13 @@ mod tests {
             .collect();
         let mut reverse = legs.clone();
         reverse.reverse();
-        let a = expand(&json!({"include":legs})).unwrap();
-        let b = expand(&json!({"include":reverse})).unwrap();
-        assert_eq!(a, b);
+        let a = expand(&json!({"include":legs.clone()})).unwrap();
+        let b = expand(&json!({"include":reverse.clone()})).unwrap();
+        assert_eq!(a, legs);
+        assert_eq!(b, reverse);
         let dims: BTreeSet<_> = a.iter().map(|v| dimension(v).unwrap()).collect();
+        let reverse_dims: BTreeSet<_> = b.iter().map(|v| dimension(v).unwrap()).collect();
+        assert_eq!(dims, reverse_dims);
         assert_eq!(dims.len(), 5);
         assert!(dims.contains("\"test-1\""));
     }
@@ -349,7 +421,23 @@ mod tests {
     fn supports_mixed_values_and_scalar_paths() {
         let matrix = json!({"item":[{"nested":{"name":"ok"}}, false, 7]});
         let legs = expand(&matrix).unwrap();
-        assert_eq!(legs.len(), 3);
+        assert_eq!(
+            legs,
+            vec![
+                json!({"item":{"nested":{"name":"ok"}}}),
+                json!({"item":false}),
+                json!({"item":7}),
+            ]
+        );
+        let reversed = expand(&json!({"item":[7, false, {"nested":{"name":"ok"}}]})).unwrap();
+        assert_eq!(reversed, legs.iter().cloned().rev().collect::<Vec<_>>());
+        let dimensions = |items: &[Value]| {
+            items
+                .iter()
+                .map(|v| dimension(v).unwrap())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(dimensions(&legs), dimensions(&reversed));
         assert_eq!(
             render(
                 "${{ matrix.item.nested.name }}:${{ matrix['item']['nested'][\"name\"] }}",
@@ -369,6 +457,35 @@ mod tests {
     }
 
     #[test]
+    fn rejects_unsafe_identity_numbers_and_ambiguous_field_names() {
+        for number in [
+            json!(9_007_199_254_740_992u64),
+            json!(-9_007_199_254_740_992i64),
+            json!(0.1),
+            json!(1.0),
+        ] {
+            let matrix = json!({"leg":[{"nested":[number.clone()]}]});
+            assert!(expand(&matrix).is_err());
+            assert!(dimension(&json!({"leg":{"nested":number}})).is_err());
+        }
+        assert!(
+            expand(&json!({"n":[9_007_199_254_740_991u64, -9_007_199_254_740_991i64]})).is_ok()
+        );
+        for matrix in [
+            json!({"Name":[1], "name":[2]}),
+            json!({"os":["linux"], "include":[{"OS":"mac"}]}),
+            json!({"os":["linux"], "exclude":[{"OS":"linux"}]}),
+            json!({"Include":[1]}),
+            json!({"leg":[{"Id":1, "id":2}]}),
+            json!({"leg":[{"naïve":1}]}),
+        ] {
+            assert!(expand(&matrix).is_err(), "accepted {matrix}");
+        }
+        assert!(dimension(&json!({"leg":{"x":1,"X":2}})).is_err());
+        assert!(expand(&json!({"item":["café"]})).is_ok());
+    }
+
+    #[test]
     fn rejects_ambiguous_and_duplicate_matrices() {
         for bad in [
             json!({}),
@@ -382,6 +499,12 @@ mod tests {
         ] {
             assert!(expand(&bad).is_err(), "accepted {bad}");
         }
+        assert_eq!(
+            expand(&json!({"n":(0..256).collect::<Vec<_>>()}))
+                .unwrap()
+                .len(),
+            256
+        );
         assert!(expand(&json!({"n":(0..257).collect::<Vec<_>>()})).is_err());
         let leg = json!({"a":null,"b":{"x":1},"c":"bad\nvalue"});
         for text in [

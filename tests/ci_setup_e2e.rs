@@ -80,7 +80,13 @@ fn previews_then_writes_and_is_byte_idempotent() {
 #[test]
 fn static_matrix_preserves_strategy_and_transports_identity() {
     let f = Fixture::new("name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    env: {SHARD_PART: '${{ matrix.shard }}'}\n    strategy:\n      fail-fast: false\n      matrix:\n        shard: [1, 2]\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - run: cargo test --test ${{ matrix.shard }}\n");
-    let result = f.run(&["--write", "--identity-env", "SHARD_PART"]);
+    let result = f.run(&[
+        "--write",
+        "--identity-env",
+        "SHARD_PART",
+        "--optional-matrix",
+        "test",
+    ]);
     assert!(result.status.success(), "{}", output(&result));
     let text = read(&f.workflow());
     assert!(text.contains("fail-fast: false"));
@@ -172,6 +178,109 @@ fn dynamic_leg_inventory_is_stable_across_order_and_run_metadata() {
 }
 
 #[test]
+fn static_matrix_is_not_pruned_without_explicit_permission() {
+    let source = "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        shard: [1, 2]\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - uses: jwaldrip/stoop@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v0.1.0\n        with:\n          scope: checks\n      - run: cargo test\n        shell: stoop sh {0}\n";
+    let f = Fixture::new(source);
+    let result = f.run(&["--write"]);
+    assert!(result.status.success(), "{}", output(&result));
+    let text = read(&f.workflow());
+    assert!(text.contains("shard: [1, 2]"));
+    assert!(!text.contains("stoop-plan:"));
+    assert!(text.contains("matrix: ${{ toJSON(matrix) }}"));
+    assert!(text.contains(&format!("jwaldrip/stoop@{PIN}")));
+    assert!(!text.contains("# v0.1.0"));
+    assert!(f.run(&["--check"]).status.success());
+}
+
+#[test]
+fn matrix_fallback_keeps_original_axis_order_and_survives_rerun() {
+    let source = "name: CI\non: push\njobs:\n  test:\n    name: test ${{ matrix.z }} ${{ matrix.a }}\n    runs-on: ubuntu-latest\n    strategy:\n      matrix:\n        z: [one, two]\n        a: [three, four]\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - run: cargo test -- ${{ matrix.z }} ${{ matrix.a }}\n";
+    let f = Fixture::new(source);
+    let result = f.run(&["--write", "--optional-matrix", "test"]);
+    assert!(result.status.success(), "{}", output(&result));
+    let first = read(&f.workflow());
+    assert!(first.contains(r#"{"z":["one","two"],"a":["three","four"]}"#));
+    assert!(first.contains("needs.stoop-plan.result == ''success''"));
+    assert!(first.contains("needs.stoop-plan.result != 'success'"));
+    let check = f.run(&["--check"]);
+    assert!(check.status.success(), "{}", output(&check));
+    assert_eq!(first, read(&f.workflow()));
+}
+
+#[cfg(unix)]
+#[test]
+fn default_pin_uses_installed_release_from_github_not_existing_pin() {
+    use std::os::unix::fs::PermissionsExt;
+    let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let source = SIMPLE.replace("      - run: cargo test", &format!("      - uses: jwaldrip/stoop@{old} # v0.1.0\n        with:\n          scope: checks\n      - run: cargo test\n        shell: stoop sh {{0}}"));
+    let f = Fixture::new(&source);
+    let bin = f.0.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let gh = bin.join("gh");
+    fs::write(&gh, format!("#!/bin/sh\n[ \"$1\" = api ] && [ \"$2\" = --hostname ] && [ \"$3\" = github.com ] || exit 3\nprintf '%s' '{{\"object\":{{\"type\":\"commit\",\"sha\":\"{PIN}\"}}}}'\n")).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .current_dir(&f.0)
+        .env("PATH", path)
+        .args(["ci", "setup", "--write"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", output(&result));
+    let text = read(&f.workflow());
+    assert!(!text.contains(old));
+    assert_eq!(text.matches(&format!("jwaldrip/stoop@{PIN}")).count(), 2);
+    assert!(text.contains(&format!("# v{}", env!("CARGO_PKG_VERSION"))));
+    assert!(!text.contains("# v0.1.0"));
+}
+
+#[test]
+fn generated_planner_pin_refresh_rejects_extra_inputs() {
+    let f = Fixture::new(SIMPLE);
+    let written = f.run(&["--write"]);
+    assert!(written.status.success(), "{}", output(&written));
+    let original = read(&f.workflow());
+    let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let refreshed = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .current_dir(&f.0)
+        .args(["ci", "setup", "--write", "--action-ref", other])
+        .output()
+        .unwrap();
+    assert!(refreshed.status.success(), "{}", output(&refreshed));
+    let now = read(&f.workflow());
+    assert_eq!(now.matches(&format!("jwaldrip/stoop@{other}")).count(), 2);
+    assert!(!now.contains(PIN));
+    let drifted = original.replacen(
+        "          scope: stoop-plan\n",
+        "          scope: stoop-plan\n          extra: value\n",
+        1,
+    );
+    fs::write(f.workflow(), &drifted).unwrap();
+    let result = f.run(&["--write"]);
+    assert!(!result.status.success(), "{}", output(&result));
+    assert_eq!(read(&f.workflow()), drifted);
+}
+
+#[test]
+fn matrix_selection_requires_a_unique_job_in_selected_workflows() {
+    let f = Fixture::new(SIMPLE);
+    fs::write(f.0.join(".github/workflows/other.yml"), SIMPLE).unwrap();
+    let ambiguous = f.run(&["--optional-matrix", "test"]);
+    assert!(!ambiguous.status.success());
+    assert!(output(&ambiguous).contains("ambiguous"));
+    let missing = f.run(&["--optional-matrix", "unknown"]);
+    assert!(!missing.status.success());
+    assert!(output(&missing).contains("not found"));
+    fs::write(f.0.join("legs.json"), r#"{"include":[{"shard":1}]}"#).unwrap();
+    let supplied = f.run(&["--matrix", "test=legs.json"]);
+    assert!(!supplied.status.success());
+    assert!(output(&supplied).contains("ambiguous"));
+}
+
+#[test]
 fn duplicate_keys_and_aliases_are_refused_without_writing() {
     for source in [
         "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    runs-on: windows-latest\n    steps: []\n",
@@ -192,7 +301,7 @@ fn existing_stoop_action_gets_dynamic_matrix_identity_without_gating() {
     let result = f.run(&["--write"]);
     assert!(result.status.success(), "{}", output(&result));
     let text = read(&f.workflow());
-    assert!(text.contains("matrix: ${{ toJSON(matrix.leg.id) }}"));
+    assert!(text.contains("matrix: ${{ toJSON(matrix) }}"));
     assert!(text.contains("needs: [scope]"));
     assert!(!text.contains("stoop-plan:"));
     let check = f.run(&["--check"]);

@@ -78,8 +78,7 @@ fn needs(job: &Value, id: &str) -> bool {
 }
 
 fn gate(job: &Value, plan: &str, id: &str) -> bool {
-    let expected =
-        format!("${{{{ !cancelled() && !contains(needs.{plan}.outputs.skip, ',{id},') }}}}");
+    let expected = format!("${{{{ !cancelled() && (needs.{plan}.result != 'success' || !contains(needs.{plan}.outputs.skip, ',{id},')) }}}}");
     job["needs"] == json!([plan]) && job["if"] == expected
 }
 
@@ -92,7 +91,9 @@ fn universe(job: &Value, plan: &str, id: &str) -> Result<Option<Value>, String> 
     if value.is_object() {
         return Ok(Some(value.clone()));
     }
-    let prefix = format!("${{{{ fromJSON(needs.{plan}.outputs.matrix-{id} || '");
+    let prefix = format!(
+        "${{{{ fromJSON(needs.{plan}.result == 'success' && needs.{plan}.outputs.matrix-{id} || '"
+    );
     let literal = value
         .as_str()
         .and_then(|s| s.strip_prefix(&prefix))
@@ -100,7 +101,7 @@ fn universe(job: &Value, plan: &str, id: &str) -> Result<Option<Value>, String> 
         .ok_or("dynamic matrix needs --matrix JOB=FILE")?;
     let parsed: Value =
         serde_json::from_str(&literal.replace("''", "'")).map_err(|_| "invalid matrix fallback")?;
-    if !parsed.is_object() || parsed.to_string().replace('\'', "''") != literal {
+    if !parsed.is_object() || literal.replace("''", "'").replace('\'', "''") != literal {
         return Err("ambiguous matrix fallback".into());
     }
     Ok(Some(parsed))
@@ -209,6 +210,27 @@ fn literal_run(body: &str) -> Option<(crate::run::Opts, Vec<std::ffi::OsString>)
     Some((opts, args))
 }
 
+// GitHub changes to the working directory before invoking a shell. A path
+// through a symlink cannot be fingerprinted from its lexical spelling.
+fn checkout_cwd(path: &str) -> Result<String, String> {
+    use std::path::{Component, Path, PathBuf};
+    let cwd = cwd_key(path)?;
+    let mut prefix = PathBuf::new();
+    for c in Path::new(path).components() {
+        match c {
+            Component::CurDir => continue,
+            Component::Normal(component) => prefix.push(component),
+            _ => return Err("non-local working directory".into()),
+        }
+        let metadata =
+            std::fs::symlink_metadata(&prefix).map_err(|_| "working directory unavailable")?;
+        if !metadata.is_dir() || metadata.is_symlink() {
+            return Err("working directory is not a physical directory".into());
+        }
+    }
+    Ok(cwd)
+}
+
 fn leg_model(
     w: &Workflow,
     id: &str,
@@ -295,7 +317,16 @@ fn leg_model(
             .map(|s| scalar(s, &value))
             .transpose()?
             .unwrap_or_default();
-        let cwd = cwd_key(&wd)?;
+        let cwd = checkout_cwd(&wd)?;
+        if !ordinary && !shell.is_empty() {
+            let words: Vec<_> = shell.split_ascii_whitespace().collect();
+            if words.last() != Some(&"{0}")
+                || !words.windows(2).any(|pair| pair == ["stoop", "sh"])
+                || words.iter().filter(|&&w| w == "{0}").count() != 1
+            {
+                return Err("shell arguments cannot be resolved before launch".into());
+            }
+        }
         let mut step_names = names.clone();
         if let Some((opts, _)) = &invocation {
             step_names.extend(opts.identity_env.iter().map(String::as_str));
@@ -307,6 +338,11 @@ fn leg_model(
             }
         }
         let vars = env([&w.root, job, step], &value)?;
+        if step_names.iter().any(|name| !vars.contains_key(*name)) {
+            unresolved =
+                Some("identity value is not declared in the workflow environment".to_owned());
+            continue;
+        }
         let selected = step_names
             .into_iter()
             .map(|s| (s.to_owned(), vars.get(s).cloned()))
@@ -345,6 +381,16 @@ fn leg_model(
     }
     // The universe, dependency gate and presentation labels aren't execution
     // identity. Adding a sibling must not rename existing work.
+    let execution: Vec<_> = steps
+        .iter()
+        .map(|step| {
+            step.as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(k, _)| *k != "name")
+                .collect::<BTreeMap<_, _>>()
+        })
+        .collect();
     let contract = (
         &w.root["env"],
         &w.root["defaults"],
@@ -352,7 +398,7 @@ fn leg_model(
         &job["defaults"],
         &runner,
         &commands,
-        steps,
+        &execution,
         &dimension,
     );
     let mut hash = blake3::Hasher::new();
@@ -508,6 +554,26 @@ fn eligible(
         return Err("runner cannot be validated before allocation".into());
     }
     let steps = job["steps"].as_array().ok_or("no steps")?;
+    if std::iter::once(job).chain(steps).any(|s| {
+        s.get("timeout-minutes")
+            .is_some_and(|v| v.as_u64().is_none())
+    }) {
+        return Err("timeout depends on a runtime expression".into());
+    }
+    if job
+        .get("strategy")
+        .and_then(Value::as_object)
+        .is_some_and(|m| {
+            m.iter().any(|(k, v)| match k.as_str() {
+                "matrix" => false,
+                "fail-fast" => !v.is_boolean(),
+                "max-parallel" => v.as_u64().is_none(),
+                _ => true,
+            })
+        })
+    {
+        return Err("dynamic matrix strategy controls".into());
+    }
     let installed = action(steps).is_some();
     let (mut checkout, mut stoop, mut runs) = (false, false, 0);
     for step in steps {
@@ -532,6 +598,14 @@ fn eligible(
                 return Err("action after the command".into());
             }
             let (kind, pin) = uses.split_once('@').ok_or("unversioned action")?;
+            if step.get("env").is_some()
+                || pin.len() != 40
+                || !pin.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(
+                    "setup must use immutable action pins without environment overrides".into(),
+                );
+            }
             let inputs = step
                 .get("with")
                 .map(|v| v.as_object().ok_or("invalid action inputs"))
@@ -550,9 +624,6 @@ fn eligible(
                     checkout = true;
                 }
                 "jwaldrip/stoop" if checkout && !stoop => {
-                    if pin.len() != 40 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return Err("Stoop action must be pinned".into());
-                    }
                     if inputs.is_none_or(|m| {
                         !m.contains_key("scope")
                             || m.keys().any(|k| {
@@ -624,6 +695,7 @@ pub(crate) fn inventory_with(
     identity_env: &[String],
     supplied: &BTreeMap<String, Value>,
     scope: Option<&str>,
+    optional_matrices: &BTreeSet<String>,
 ) -> Result<Vec<Entry>, String> {
     if !valid_id(plan) {
         return Err("invalid plan job id".into());
@@ -644,6 +716,18 @@ pub(crate) fn inventory_with(
             continue;
         }
         let gated = gate(job, plan, id);
+        if !gated
+            && (needs(job, plan)
+                || job["if"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(&format!("needs.{plan}.outputs.")))
+                || job
+                    .pointer("/strategy/matrix")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains(&format!("needs.{plan}.outputs.matrix-"))))
+        {
+            return Err(format!("{id}: existing planner gate drifted"));
+        }
         let mut entry = Entry {
             id: id.clone(),
             gated,
@@ -680,6 +764,23 @@ pub(crate) fn inventory_with(
                 let leg = leg_model(w, id, job, value, identity_env, dynamic, scope)?;
                 entry.legs.push(leg);
             }
+            if let Some(matrix) = &entry.matrix {
+                if !gated && !dynamic && !optional_matrices.contains(id) {
+                    return Err("matrix contexts retained; only use --optional-matrix for non-required legs".into());
+                }
+                if !dynamic
+                    && job.get("name").is_none()
+                    && matrix.as_object().is_some_and(|axes| {
+                        axes.len() != 1
+                            || axes.contains_key("include")
+                            || axes.contains_key("exclude")
+                    })
+                {
+                    return Err(
+                        "multi-axis and include matrices need explicit unique job names".into(),
+                    );
+                }
+            }
             eligible(w, id, job, plan, gated, &entry.legs)
         })();
         if let Err(reason) = result {
@@ -714,4 +815,99 @@ pub(crate) fn inventory_with(
         return Err("unknown matrix job".into());
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inventory(text: &str) -> Result<Vec<Entry>, String> {
+        let w = crate::gha::workflow::parse(".github/workflows/test.yml", text).unwrap();
+        inventory_with(
+            &w,
+            "stoop-plan",
+            &[],
+            &BTreeMap::new(),
+            None,
+            &BTreeSet::from(["unit".to_owned()]),
+        )
+    }
+
+    const TEST: &str = "on: push\njobs:\n  unit:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Run\n        run: cargo test\n";
+
+    #[test]
+    fn a_name_is_not_work_and_runner_only_settings_are_not_known_at_setup() {
+        let a = inventory(TEST).unwrap();
+        let b = inventory(&TEST.replace("name: Run", "name: Verify")).unwrap();
+        assert!(a[0].reason.is_none() && b[0].reason.is_none());
+        assert_eq!(a[0].legs[0].commands, b[0].legs[0].commands);
+        assert_eq!(a[0].legs[0].key, b[0].legs[0].key);
+        let c = inventory(&TEST.replace("cargo test", "cargo clippy")).unwrap();
+        assert_ne!(a[0].legs[0].key, c[0].legs[0].key);
+        for variant in [
+            TEST.replace("11bd71901bbe5b1630ceea73d27597364c9af683", "v4"),
+            TEST.replace(
+                "      - name: Run",
+                "        env: {EXTRA: changed}\n      - name: Run",
+            ),
+            TEST.replace(
+                "    steps:",
+                "    timeout-minutes: ${{ strategy.job-total }}\n    steps:",
+            ),
+            TEST.replace(
+                "        run: cargo test",
+                "        timeout-minutes: ${{ strategy.job-index }}\n        run: cargo test",
+            ),
+            TEST.replace(
+                "        run: cargo test",
+                "        shell: stoop sh {0} one\n        run: cargo test",
+            ),
+        ] {
+            assert!(
+                inventory(&variant).unwrap()[0].reason.is_some(),
+                "{variant}"
+            );
+        }
+        let w = crate::gha::workflow::parse(".github/workflows/test.yml", TEST).unwrap();
+        let missing = inventory_with(
+            &w,
+            "plan",
+            &["JAVA_HOME".to_owned()],
+            &BTreeMap::new(),
+            None,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(missing[0].legs[0].unresolved.is_some());
+        assert!(missing[0].legs[0].commands.is_empty());
+    }
+
+    #[test]
+    fn a_removed_condition_or_changed_dependency_is_drift() {
+        for managed in [
+            "    needs: [stoop-plan]\n    if: success()",
+            "    if: ${{ !contains(needs.stoop-plan.outputs.skip, ',unit,') }}",
+        ] {
+            assert!(
+                inventory(&TEST.replace("    steps:", &format!("{managed}\n    steps:")))
+                    .unwrap_err()
+                    .contains("drift")
+            );
+        }
+    }
+
+    #[test]
+    fn ordinary_cli_keys_are_only_derived_for_literal_words() {
+        let (_, argv) =
+            literal_run("stoop run --probe 'git ls-files' -- env FOO='two words' cargo test")
+                .unwrap();
+        assert_eq!(argv, ["env", "FOO=two words", "cargo", "test"]);
+        for script in [
+            "stoop run -- cat *.rs",
+            "stoop run -- cat \"$GITHUB_WORKSPACE/input\"",
+            "stoop run -- cat x; echo untracked",
+        ] {
+            assert!(literal_run(script).is_none());
+        }
+    }
 }

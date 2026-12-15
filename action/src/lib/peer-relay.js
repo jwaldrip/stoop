@@ -310,7 +310,7 @@ async function verifyIncomingProofKeys(into, expectedKey) {
 /**
  * Peer pass courier handling `pass-find` and `pass-publish` over the detached relay socket.
  * Fixed setup paths, binary, and stdin-provided credentials are bound at creation time; socket
- * requests supply only `op`, `key`, and `proof`.
+ * requests supply only the operation, key, proof, continuation, and an optional recorded source.
  */
 export function createPeerCourier(options) {
   const {
@@ -577,6 +577,16 @@ export function createPeerCourier(options) {
     if (request.more !== undefined && typeof request.more !== 'boolean') {
       return failure('refused', 'invalid more flag');
     }
+    const source = request.source;
+    if (source !== undefined && (
+      !isPlainObject(source)
+      || Object.keys(source).length !== 2
+      || !Object.hasOwn(source, 'run_id') || !Object.hasOwn(source, 'arch')
+      || !Number.isSafeInteger(source.run_id) || source.run_id <= 0
+      || !['X64', 'ARM64'].includes(source.arch)
+    )) {
+      return failure('refused', 'invalid recorded source');
+    }
     const token = tokens.githubToken;
     if (!token) return failure('forbidden', 'missing artifact listing token');
     if (listingDeniedMessage) return failure('forbidden', listingDeniedMessage);
@@ -586,7 +596,7 @@ export function createPeerCourier(options) {
 
     const started = now();
     const left = () => Math.max(1, limits.lookupMs - (now() - started));
-    const kh = keyHash(request.key);
+    const kh = `${keyHash(request.key)}:${source ? `${source.run_id}:${source.arch}` : 'any'}`;
     const scope = commandScope(request.key);
     // The caller's deadline and per-request budgets bound a scan, not an
     // arbitrary number of signatures or pages in the repository.
@@ -679,7 +689,9 @@ export function createPeerCourier(options) {
           cursor.visitedPages.add(pageKey);
           listCalls += 1;
 
-          const slotName = passArtifactName(peer.version, env, request.key, cursor.slot);
+          const slotName = passArtifactName(
+            peer.version, source ? {...env, RUNNER_ARCH: source.arch} : env, request.key, cursor.slot,
+          );
           const listController = new AbortController();
           const onParentAbort = () => listController.abort();
           signal?.addEventListener('abort', onParentAbort, {once: true});
@@ -759,7 +771,7 @@ export function createPeerCourier(options) {
             seenIds,
             now: now(),
             maxBytes: limits.artifactBytes,
-          });
+          }).filter((artifact) => !source || artifact.workflow_run.id === source.run_id);
           cursor.index = 0;
           cursor.updatedAt = now();
         }
@@ -1000,7 +1012,7 @@ export function createPeerCourier(options) {
     if (hasForbiddenField(request)) return failure('refused', 'unexpected request field');
     if (!validCliKey(request.key)) return failure('refused', 'invalid key');
     if (request.op === 'pass-find') return handleFind(request, signal, retain);
-    if (request.op === 'pass-publish') return handlePublish(request, signal, retain);
+    if (request.op === 'pass-publish' && request.source === undefined) return handlePublish(request, signal, retain);
     return failure('refused', 'unknown peer operation');
   };
 }

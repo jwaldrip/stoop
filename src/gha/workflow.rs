@@ -2747,6 +2747,7 @@ mod tests {
             scope: None,
             shell_identity: None,
             command_identity: None,
+            actions_source: None,
             provenance: Some(crate::trace::Provenance::overlay()),
             env: BTreeMap::new(),
             inputs: vec![],

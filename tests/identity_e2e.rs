@@ -225,6 +225,38 @@ fn shell_script_keys_include_dimensions_arguments_and_body() {
 }
 
 #[test]
+fn malformed_identity_never_bypasses_output_validation() {
+    let c = Case::new("invalid-restore");
+    let script = c.0.join("script.sh");
+    std::fs::write(&script, "touch ran\n").unwrap();
+    let env = [("STOOP_MATRIX", "not-json")];
+    let run = c.run(
+        &["run", "--restore", "../outside", "--", "touch", "ran"],
+        &env,
+    );
+    assert_eq!(run.status.code(), Some(2), "{}", stderr(&run));
+    assert!(!c.0.join("root/ran").exists());
+    let shell = c.run(
+        &[
+            "sh",
+            "--restore",
+            "../outside",
+            "--",
+            script.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert_eq!(shell.status.code(), Some(2), "{}", stderr(&shell));
+    assert!(!c.0.join("root/ran").exists());
+    let explain = c.run(
+        &["explain", "--restore", "../outside", "--", "touch", "ran"],
+        &env,
+    );
+    assert_eq!(explain.status.code(), Some(2), "{}", stderr(&explain));
+    assert!(!c.0.join("root/ran").exists());
+}
+
+#[test]
 fn malformed_shell_identity_executes_without_a_pass() {
     let c = Case::new("shell-invalid");
     let script = c.0.join("script.sh");

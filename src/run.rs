@@ -87,6 +87,8 @@ pub struct Opts {
     pub(crate) identity_env: Vec<String>,
     /// Resolved, non-secret partition for ordinary command keys.
     pub(crate) identity: Option<String>,
+    /// Malformed identity disables proof use, but not command option validation.
+    pub(crate) identity_error: Option<String>,
     pub root: Option<PathBuf>,
     pub store: Option<PathBuf>,
     /// Repository-relative output roots to capture on a successful traced run.
@@ -2318,7 +2320,7 @@ pub fn hook_refusal(o: &Opts) -> Option<String> {
             }
             Some(error)
         }
-        Ok(prepared) if prepared.hook.is_none() && !o.literal => {
+        Ok(prepared) if prepared.hook.is_none() && !o.literal && o.identity_error.is_none() => {
             let store = store_for(o, &cwd, &root);
             let scope = shared_scope(&root, &store);
             let (warnings, recovered, _) = recover_hooks(
@@ -2494,7 +2496,7 @@ fn drop_failed_proofs_locked(store: &Store, key: &str) -> Result<usize, String> 
 }
 
 fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
-    o.no_record |= env_switch("STOOP_NO_RECORD", true);
+    o.no_record |= env_switch("STOOP_NO_RECORD", true) || o.identity_error.is_some();
     let off = env_switch("STOOP_OFF", true) && !explain;
     let record = !o.no_record;
     let shadow = env_switch("STOOP_SHADOW", true);
@@ -2776,7 +2778,11 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     let rel_cwd = cwd_key(&root, &cwd);
     let mut store_path = store_for(&o, &cwd, &root);
     #[cfg(unix)]
-    if !explain && !env_switch("STOOP_OFF", true) && o.pass_env.is_empty() {
+    if !explain
+        && !env_switch("STOOP_OFF", true)
+        && o.pass_env.is_empty()
+        && o.identity_error.is_none()
+    {
         if let Some(client) = crate::pass::Client::configured() {
             let scope = shared_scope(&root, &store_path);
             let preflight_key = if o.shell_key {
@@ -2963,6 +2969,33 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     let intact = hook.is_some();
     if let Some(h) = &hook {
         o.argv.clone_from(&h.argv);
+    }
+    if let Some(error) = &o.identity_error {
+        if let Some(error) = &restore_usage_error {
+            eprintln!("stoop: {}", safe(error));
+            return Outcome {
+                status: 2,
+                key: initial_key,
+                measure: Default::default(),
+                report: Report::default(),
+                how: How::Untraced,
+            };
+        }
+        eprintln!("stoop: {error}; no proof can be used");
+        if !literal {
+            clear_hook_env(hook.is_some(), !intact);
+        }
+        return Outcome {
+            status: if explain {
+                1
+            } else {
+                plain(&o.argv, &o.pass_env)
+            },
+            key: initial_key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Untraced,
+        };
     }
     if hook.is_some() && o.identity.is_some() {
         eprintln!("stoop: dimensioned hook identity is unsupported; no proof can be used");
@@ -6384,6 +6417,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 scope: scope.clone(),
                 shell_identity: o.shell_identity.clone(),
                 command_identity: o.identity.clone(),
+                actions_source: o
+                    .shell_identity
+                    .as_ref()
+                    .and_then(|_| crate::proof::current_actions_source()),
                 provenance: Some(recorded_provenance(o, &trace)),
                 env,
                 env_relevance: Some(relevance),
@@ -10323,6 +10360,7 @@ mod lookup_seen_tests {
             scope: None,
             shell_identity: None,
             command_identity: None,
+            actions_source: None,
             provenance: Some(trace::Provenance::overlay()),
             env,
             collapsed_protected_read: false,

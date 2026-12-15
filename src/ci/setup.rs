@@ -17,6 +17,7 @@ struct Options {
     repository: Option<String>,
     identity_env: Vec<String>,
     matrices: std::collections::BTreeMap<String, serde_json::Value>,
+    optional_matrices: std::collections::BTreeSet<String>,
     write: bool,
     check: bool,
     json: bool,
@@ -42,6 +43,12 @@ fn options(args: &[OsString]) -> Result<Options, String> {
         match s {
             "--workflow" => o.workflows.push(value()?),
             "--matrix" => model::add_matrix(&mut o.matrices, &value()?)?,
+            "--optional-matrix" => {
+                let id = value()?;
+                if !model::valid_id(&id) || !o.optional_matrices.insert(id) {
+                    return Err("invalid or duplicate optional matrix job".into());
+                }
+            }
             "--plan-job" => o.plan_job = Some(value()?),
             "--plan-runner" => o.runner = Some(value()?),
             "--action-ref" => o.action_ref = Some(value()?),
@@ -85,7 +92,7 @@ fn resolve_pin() -> Result<String, String> {
         env!("CARGO_PKG_VERSION")
     );
     let result = Command::new("gh")
-        .args(["api", &tag])
+        .args(["api", "--hostname", "github.com", &tag])
         .output()
         .map_err(|_| {
             "could not run gh to resolve the installed Stoop release; provide --action-ref"
@@ -302,60 +309,102 @@ fn run(args: &[OsString]) -> Result<i32, String> {
     let plan = opts.plan_job.as_deref().unwrap_or("stoop-plan");
     let runner = opts.runner.as_deref().unwrap_or("ubuntu-latest");
     let mut resolved = opts.action_ref.clone();
-    let mut pending = Vec::new();
+    let version = if opts.action_ref.is_none() {
+        Some(format!("v{}", env!("CARGO_PKG_VERSION")))
+    } else {
+        None
+    };
+    let mut selected = Vec::new();
+    let mut owners = std::collections::BTreeMap::<String, usize>::new();
     for path in paths {
         let rel = path
             .strip_prefix(&root)
             .map_err(|_| "workflow path escapes repository")?
             .to_str()
             .ok_or("workflow path is not UTF-8")?
-            .to_owned();
+            .replace('\\', "/");
         let before = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
         edit::validate_yaml(&before).map_err(|e| format!("{rel}: {e}"))?;
         let workflow = parse(&rel, &before).map_err(|e| format!("{rel}: {e}"))?;
+        for id in workflow.root["jobs"]
+            .as_object()
+            .ok_or("jobs must be a mapping")?
+            .keys()
+        {
+            if id != plan {
+                *owners.entry(id.clone()).or_default() += 1;
+            }
+        }
+        selected.push((path, rel, before, workflow));
+    }
+    for id in opts.matrices.keys().chain(opts.optional_matrices.iter()) {
+        match owners.get(id).copied().unwrap_or(0) {
+            1 => {}
+            0 => {
+                return Err(format!(
+                    "matrix job {id} was not found in selected workflows"
+                ))
+            }
+            _ => {
+                return Err(format!(
+                    "matrix job {id} is ambiguous across selected workflows"
+                ))
+            }
+        }
+    }
+    let mut pending = Vec::new();
+    let mut matrices = opts.matrices;
+    for (path, rel, before, workflow) in selected {
+        let jobs = workflow.root["jobs"]
+            .as_object()
+            .ok_or("jobs must be a mapping")?;
+        let supplied: std::collections::BTreeMap<_, _> = jobs
+            .keys()
+            .filter_map(|id| matrices.remove(id).map(|value| (id.clone(), value)))
+            .collect();
+        let optional: std::collections::BTreeSet<_> = opts
+            .optional_matrices
+            .iter()
+            .filter(|id| jobs.contains_key(*id))
+            .cloned()
+            .collect();
         let entries = model::inventory_with(
             &workflow,
             plan,
             &opts.identity_env,
-            &opts.matrices,
+            &supplied,
             scope.as_deref(),
+            &optional,
         )
         .map_err(|e| format!("{rel}: {e}"))?;
         let needs_edit = entries.iter().any(|e| e.reason.is_none())
-            || edit::existing_pin(&workflow.root).is_some();
+            || edit::needs_identity(&workflow.root, &entries, &opts.identity_env);
         let (after, rendered_entries) = if needs_edit {
-            let existing = workflow
-                .root
-                .get("jobs")
-                .and_then(|jobs| jobs.get(plan))
-                .and_then(|job| edit::existing_pin(&serde_json::json!({"jobs": {"planner": job}})))
-                .or_else(|| edit::existing_pin(&workflow.root));
             let pin = if let Some(pin) = &resolved {
                 pin.clone()
-            } else if let Some(pin) = existing {
-                pin
             } else {
                 let pin = resolve_pin()?;
                 resolved = Some(pin.clone());
                 pin
             };
-            let result = edit::render(
-                &rel,
-                &before,
-                &entries,
+            let config = edit::Config {
                 plan,
                 runner,
-                &pin,
-                &opts.identity_env,
-            )
-            .map_err(|e| format!("{rel}: {e}"))?;
+                pin: &pin,
+                version: version.as_deref(),
+                identity_env: &opts.identity_env,
+                supplied: &supplied,
+            };
+            let result = edit::render(&rel, &before, &entries, &config)
+                .map_err(|e| format!("{rel}: {e}"))?;
             let parsed = parse(&rel, &result).map_err(|e| format!("{rel}: {e}"))?;
             let after_entries = model::inventory_with(
                 &parsed,
                 plan,
                 &opts.identity_env,
-                &opts.matrices,
+                &supplied,
                 scope.as_deref(),
+                &optional,
             )
             .map_err(|e| format!("{rel}: edited workflow is invalid: {e}"))?;
             for original in entries.iter().filter(|entry| entry.reason.is_none()) {
@@ -373,16 +422,8 @@ fn run(args: &[OsString]) -> Result<i32, String> {
                     }
                 }
             }
-            let again = edit::render(
-                &rel,
-                &result,
-                &after_entries,
-                plan,
-                runner,
-                &pin,
-                &opts.identity_env,
-            )
-            .map_err(|e| format!("{rel}: edited workflow is not idempotent: {e}"))?;
+            let again = edit::render(&rel, &result, &after_entries, &config)
+                .map_err(|e| format!("{rel}: edited workflow is not idempotent: {e}"))?;
             if result != again {
                 return Err(format!("{rel}: editor is not byte-idempotent"));
             }

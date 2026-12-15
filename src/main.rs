@@ -108,6 +108,9 @@ USAGE
   stoop badge --svg FILE [--store DIR]          write a local 30-day badge
   stoop forget [--volatile] <key>               drop a proof or learned names
   stoop ci setup [--write|--check]              preview or apply GitHub Actions job gates
+    --workflow PATH [--repository OWNER/REPO]   inspect a workflow and its Actions keys
+    --matrix JOB=FILE                           inspect a supplied matrix without running its producer
+    --optional-matrix JOB                       allow pruning only when no leg is required
   stoop plan --ci [--what-if] [--format github] select checks before runner allocation
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
@@ -857,18 +860,7 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
             if c == "run" || c == "explain" {
                 match stepkey::runtime_identity(&o.identity_env) {
                     Ok(identity) => o.identity = identity,
-                    Err(error) => {
-                        eprintln!("stoop: {error}; no proof can be used");
-                        if c == "explain" {
-                            return 1;
-                        }
-                        if o.argv.is_empty() {
-                            eprintln!("stoop: no command given");
-                            return 2;
-                        }
-                        set_panic_intent(PanicIntent::Run);
-                        return run::plain(&o.argv, &o.pass_env);
-                    }
+                    Err(error) => o.identity_error = Some(error),
                 }
             }
             if c == "run" {
@@ -1977,34 +1969,29 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
     let matrix = match stepkey::runtime_identity(&o.identity_env) {
         Ok(matrix) => matrix,
         Err(error) => {
-            eprintln!("stoop: {error}; running without a proof");
-            let mut argv: Vec<OsString> = vec![sys::bash()];
-            argv.extend(
-                ["--noprofile", "--norc", "-eo", "pipefail", "--"]
-                    .into_iter()
-                    .map(OsString::from),
-            );
-            argv.push(script.to_os_string());
-            argv.extend(rest.iter().cloned());
-            set_panic_intent(PanicIntent::Run);
-            return run::plain(&argv, &o.pass_env);
+            o.identity_error = Some(error);
+            None
         }
     };
     let shell_cwd = pathutil::cwd_key(&root, &cwd);
     let body_hash = blake3::hash(&body);
-    o.key = Some(stepkey::sh_key_from_hash(
-        &body_hash,
-        &shell_cwd,
-        rest,
-        matrix.as_deref(),
-    ));
-    o.shell_identity = Some(stepkey::ShellIdentity::new(
-        &body_hash,
-        shell_cwd,
-        rest,
-        matrix.clone(),
-    ));
-    o.shell_key = true;
+    if o.identity_error.is_none() {
+        o.key = Some(stepkey::sh_key_from_hash(
+            &body_hash,
+            &shell_cwd,
+            rest,
+            matrix.as_deref(),
+        ));
+        o.shell_identity = Some(stepkey::ShellIdentity::new(
+            &body_hash,
+            shell_cwd,
+            rest,
+            matrix.clone(),
+        ));
+        o.shell_key = true;
+    } else {
+        o.key = None;
+    }
     o.transient.push(script.to_string_lossy().into_owned());
     o.transient
         .push(pathutil::to_key(&root, std::path::Path::new(script)));
@@ -2018,6 +2005,10 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
     argv.push(script.to_os_string());
     argv.extend(rest.iter().cloned());
     o.argv = argv;
+    if o.identity_error.is_some() {
+        set_panic_intent(PanicIntent::Run);
+        return run_and_record(std::mem::take(o), false, started);
+    }
     #[cfg(unix)]
     if !script_unchanged(script, &body) {
         eprintln!("stoop: shell script changed before launch; running without a proof");

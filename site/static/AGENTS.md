@@ -91,7 +91,7 @@ A job that can write the Actions cache uses the record role, whatever its ref or
 
 The action's setup and post need host network access, but the wrapped commands do not need network for stoop's integration. A sandbox must retain `STOOP_*`, `RUNNER_TEMP`, `GITHUB_*` and the installed binary on `PATH`. For matrix jobs, pass `matrix: ${{ toJSON(matrix) }}` to the action. If the matrix holds run-specific data, use a stable leg ID that includes the variant and shard. For other splits use `--identity-env NAME`. Setup can preview keys for a supplied matrix with `--matrix JOB=FILE`. Give `--repository OWNER/REPO` if the checkout has no GitHub origin.
 
-Only `stoop plan --ci` can use the Action's peer relay for job planning. It requires a verified job log and current matching proofs before any omission. Do not use experimental planning for required checks.
+Only `stoop plan --ci` can use the Action's peer relay for job planning. It requires a verified job log and current matching proofs before any omission. Keep every matrix context unless none of the legs are required. In that case, `stoop ci setup --optional-matrix JOB` can filter the matrix. Do not use experimental planning for required checks.
 
 In a private repository the Action shares each successful command across refs, with its logs and output bundles (at most 8 MiB, kept one day by default). Reading needs `permissions: actions: read`. A public repository shares only with `relay: on`, because the payload holds plaintext command lines, paths and logs. `relay: off` turns it off. A racing Linux namespace command can exit early on a verified pass before it prints or writes. Windows runners do not share. See https://stoop.build/docs/ci.html#relay.
 

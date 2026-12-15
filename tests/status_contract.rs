@@ -35,6 +35,26 @@ fn with_status(dir: &Path, extra: &[&str], script: &str) -> Command {
     cmd
 }
 
+fn with_retained_status(dir: &Path, extra: &[&str], script: &str) -> (Command, File) {
+    let file = File::create(dir.join("status")).unwrap();
+    let fd = file.as_raw_fd();
+    let mut cmd = support::stoop();
+    clear_env(&mut cmd);
+    cmd.current_dir(dir)
+        .args(["run", "--status-fd", "3"])
+        .args(extra)
+        .args(["--", "sh", "-c", script, "stoop-test"]);
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(fd, 3) < 0 || libc::fcntl(3, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    (cmd, file)
+}
+
 fn records(dir: &Path) -> Vec<serde_json::Value> {
     fs::read_to_string(dir.join("status"))
         .unwrap()
@@ -79,6 +99,61 @@ fn an_accessible_status_file_can_be_erased_after_launch() {
     assert!(!out.status.success());
     assert!(dir.join("ran").exists());
     assert!(fs::read(dir.join("status")).unwrap().is_empty());
+}
+
+#[test]
+fn malformed_identity_still_rejects_unusable_status_descriptor() {
+    let dir = temp_dir("status-invalid-identity-fd");
+    let mut cmd = support::stoop();
+    clear_env(&mut cmd);
+    let out = cmd
+        .current_dir(&dir)
+        .env("STOOP_MATRIX", "not-json")
+        .args(["run", "--status-fd", "1", "--", "sh", "-c", "touch ran"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert!(!dir.join("ran").exists());
+}
+
+#[test]
+fn malformed_identity_reports_one_untraced_launch() {
+    let dir = temp_dir("status-invalid-identity-frame");
+    let (mut cmd, _status) = with_retained_status(&dir, &[], "printf x >> ran");
+    let out = cmd
+        .env("STOOP_MATRIX", "not-json")
+        .env("STOOP_PASS_MODE", "on")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("pass store unavailable"));
+    assert_eq!(fs::read(dir.join("ran")).unwrap(), b"x");
+    let lines = records(&dir);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["event"], "launched");
+    assert_eq!(lines[1]["event"], "result");
+    assert_eq!(lines[1]["decision"], "ran");
+    assert_eq!(lines[1]["how"], "untraced");
+    assert_eq!(lines[1]["started"], true);
+    assert_eq!(lines[1]["exit"], 0);
+}
+
+#[test]
+fn malformed_identity_does_not_bypass_restore_validation() {
+    let dir = temp_dir("status-invalid-identity-restore");
+    let (mut cmd, _status) = with_retained_status(&dir, &["--restore", "../outside"], "touch ran");
+    let out = cmd.env("STOOP_MATRIX", "not-json").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!dir.join("ran").exists());
+    let lines = records(&dir);
+    assert!(lines.iter().all(|line| line["event"] != "launched"));
+    assert_eq!(lines.last().unwrap()["decision"], "error");
+    assert_eq!(lines.last().unwrap()["started"], false);
 }
 
 #[test]

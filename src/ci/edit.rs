@@ -1,7 +1,7 @@
 use crate::ci::model::Entry;
 use crate::gha::workflow::{parse, parse_marked};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use yaml_rust2::parser::{Event, EventReceiver, Parser};
 
 #[derive(Default)]
@@ -83,22 +83,150 @@ fn pinned_action(s: &str) -> bool {
     })
 }
 
-pub(crate) fn existing_pin(root: &Value) -> Option<String> {
-    root.get("jobs")?
-        .as_object()?
-        .values()
-        .filter_map(|j| j.get("steps")?.as_array())
-        .flatten()
-        .filter_map(|s| s.get("uses")?.as_str())
-        .find(|s| pinned_action(s))
-        .and_then(|s| s.split_once('@').map(|(_, pin)| pin.to_owned()))
+pub(crate) fn needs_identity(root: &Value, entries: &[Entry], identity_env: &[String]) -> bool {
+    entries.iter().any(|entry| {
+        let job = &root["jobs"][&entry.id];
+        let matrix = job.get("strategy").and_then(|v| v.get("matrix")).is_some();
+        job.get("steps")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| {
+                steps.iter().any(|step| {
+                    step.get("uses")
+                        .and_then(Value::as_str)
+                        .is_some_and(|uses| uses.starts_with("jwaldrip/stoop@"))
+                        && ((matrix && step.get("with").and_then(|w| w.get("matrix")).is_none())
+                            || (!identity_env.is_empty()
+                                && step
+                                    .get("with")
+                                    .and_then(|w| w.get("identity-env"))
+                                    .is_none()))
+                })
+            })
+    })
+}
+
+fn short_leg_identity(matrix: &Value) -> bool {
+    let Ok(legs) = crate::gha::matrix::expand(matrix) else {
+        return false;
+    };
+    let mut ids = HashSet::new();
+    !legs.is_empty()
+        && legs.iter().all(|leg| {
+            let Some(obj) = leg.as_object() else {
+                return false;
+            };
+            if obj.len() != 1 {
+                return false;
+            }
+            let Some(id) = obj
+                .get("leg")
+                .and_then(|v| v.get("id"))
+                .and_then(Value::as_str)
+            else {
+                return false;
+            };
+            !id.is_empty() && !id.contains("${{") && ids.insert(id.to_owned())
+        })
+}
+
+fn ordered_json(yaml: &yaml_rust2::Yaml) -> Result<String, String> {
+    use yaml_rust2::Yaml;
+    Ok(match yaml {
+        Yaml::Null => "null".into(),
+        Yaml::Boolean(b) => b.to_string(),
+        Yaml::Integer(n) => n.to_string(),
+        Yaml::Real(s) => {
+            serde_json::to_string(&s.parse::<f64>().map_err(|_| "invalid matrix number")?)
+                .map_err(|e| e.to_string())?
+        }
+        Yaml::String(s) => serde_json::to_string(s).map_err(|e| e.to_string())?,
+        Yaml::Array(a) => format!(
+            "[{}]",
+            a.iter()
+                .map(ordered_json)
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",")
+        ),
+        Yaml::Hash(h) => {
+            let mut fields = Vec::new();
+            for (k, v) in h {
+                let Yaml::String(k) = k else {
+                    return Err("matrix contains non-string key".into());
+                };
+                fields.push(format!(
+                    "{}:{}",
+                    serde_json::to_string(k).map_err(|e| e.to_string())?,
+                    ordered_json(v)?
+                ));
+            }
+            format!("{{{}}}", fields.join(","))
+        }
+        _ => return Err("unsupported matrix value".into()),
+    })
+}
+
+fn original_matrix(text: &str, id: &str) -> Result<String, String> {
+    let docs = yaml_rust2::YamlLoader::load_from_str(text).map_err(|e| e.to_string())?;
+    let doc = docs.first().ok_or("missing YAML document")?;
+    let value = &doc["jobs"][id]["strategy"]["matrix"];
+    ordered_json(value)
+}
+
+fn action_line(
+    original: &str,
+    old: &str,
+    pin: &str,
+    version: Option<&str>,
+    nl: &str,
+) -> Result<String, String> {
+    let content = original.trim_end_matches(['\r', '\n']);
+    let (prefix, value) = content.split_once(':').ok_or("unsupported action line")?;
+    let value = value.trim_start();
+    let quote = value.chars().next().filter(|c| *c == '\'' || *c == '"');
+    let value = if quote.is_some() { &value[1..] } else { value };
+    let rest = value.strip_prefix(old).ok_or("unsupported action scalar")?;
+    let rest = if let Some(q) = quote {
+        rest.strip_prefix(q).ok_or("unsupported action quoting")?
+    } else {
+        rest
+    };
+    if !rest.trim().is_empty() && !rest.trim_start().starts_with('#') {
+        return Err("unsupported action scalar".into());
+    }
+    let original_comment = rest.trim_start().strip_prefix('#').map(str::trim);
+    let matches_version = version.is_none_or(|v| {
+        original_comment.is_some_and(|c| c == v || c.starts_with(&format!("{v};")))
+    });
+    if matches_version && old == format!("jwaldrip/stoop@{pin}") {
+        return Ok(original.to_owned());
+    }
+    let comment = original_comment.and_then(|s| {
+        if s.strip_prefix('v')
+            .and_then(|v| v.chars().next())
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            s.split_once(';')
+                .map(|(_, tail)| tail.trim())
+                .filter(|tail| !tail.is_empty())
+        } else {
+            Some(s)
+        }
+    });
+    let suffix = match (version, comment) {
+        (Some(v), Some(c)) => format!(" # {v}; {c}"),
+        (Some(v), None) => format!(" # {v}"),
+        (None, Some(c)) => format!(" # {c}"),
+        (None, None) => String::new(),
+    };
+    let q = quote.map(|c| c.to_string()).unwrap_or_default();
+    Ok(format!("{prefix}: {q}jwaldrip/stoop@{pin}{q}{suffix}{nl}"))
 }
 
 fn safe_id(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        && s.as_bytes()[0].is_ascii_alphabetic()
+        && (s.as_bytes()[0].is_ascii_alphabetic() || s.as_bytes()[0] == b'_')
 }
 
 fn quote_yaml(s: &str) -> String {
@@ -146,15 +274,33 @@ fn exact_key(line: &str, key: &str) -> bool {
         .is_some_and(|s| s.starts_with(':'))
 }
 
-fn plan_block(plan: &str, runner: &str, pin: &str, matrix_ids: &[String], nl: &str) -> String {
+fn plan_block(
+    plan: &str,
+    runner: &str,
+    pin: &str,
+    version: Option<&str>,
+    matrix_ids: &[String],
+    nl: &str,
+) -> String {
     let mut s = format!("  {plan}:{nl}    runs-on: {runner}{nl}    permissions:{nl}      contents: read{nl}      actions: read{nl}    outputs:{nl}      skip: ${{{{ steps.plan.outputs.skip }}}}{nl}");
     for id in matrix_ids {
         s.push_str(&format!(
             "      matrix-{id}: ${{{{ steps.plan.outputs.matrix-{id} }}}}{nl}"
         ));
     }
-    s.push_str(&format!("    steps:{nl}      - uses: {CHECKOUT}{nl}        with:{nl}          persist-credentials: false{nl}          fetch-depth: 0{nl}      - uses: jwaldrip/stoop@{pin}{nl}        with:{nl}          scope: stoop-plan{nl}      - id: plan{nl}        shell: bash{nl}        run: stoop plan --ci --format github{nl}        env:{nl}          GH_TOKEN: ${{{{ github.token }}}}{nl}"));
+    let comment = version.map(|v| format!(" # {v}")).unwrap_or_default();
+    s.push_str(&format!("    steps:{nl}      - uses: {CHECKOUT}{nl}        with:{nl}          persist-credentials: false{nl}          fetch-depth: 0{nl}      - uses: jwaldrip/stoop@{pin}{comment}{nl}        with:{nl}          scope: stoop-plan{nl}      - id: plan{nl}        shell: bash{nl}        run: stoop plan --ci --format github{nl}        env:{nl}          GH_TOKEN: ${{{{ github.token }}}}{nl}"));
     s
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Config<'a> {
+    pub plan: &'a str,
+    pub runner: &'a str,
+    pub pin: &'a str,
+    pub version: Option<&'a str>,
+    pub identity_env: &'a [String],
+    pub supplied: &'a BTreeMap<String, Value>,
 }
 
 /// Produce only line-local insertions and an explicitly bounded matrix replacement.
@@ -162,11 +308,16 @@ pub(crate) fn render(
     path: &str,
     text: &str,
     entries: &[Entry],
-    plan: &str,
-    runner: &str,
-    pin: &str,
-    identity_env: &[String],
+    config: &Config<'_>,
 ) -> Result<String, String> {
+    let Config {
+        plan,
+        runner,
+        pin,
+        version,
+        identity_env,
+        supplied,
+    } = *config;
     if !safe_id(plan) || !safe_id(runner) || !pinned_action(&format!("jwaldrip/stoop@{pin}")) {
         return Err("invalid planner job, runner, or action pin".into());
     }
@@ -189,16 +340,42 @@ pub(crate) fn render(
         .filter(|e| e.reason.is_none() && e.matrix.is_some())
         .map(|e| e.id.clone())
         .collect();
-    let expected_plan = plan_block(plan, runner, pin, &matrix_ids, nl);
+    let expected_plan = plan_block(plan, runner, pin, version, &matrix_ids, nl);
     let mut changes: Vec<(usize, usize, String)> = Vec::new();
-    if jobs.contains_key(plan) {
+    if let Some(existing) = jobs.get(plan) {
         let at = line_of(&marks, &["jobs", plan])?;
-        let count = expected_plan.lines().count();
-        if lines.get(at..at + count).map(|v| v.concat()).as_deref() != Some(expected_plan.as_str())
+        let uses = existing
+            .get("steps")
+            .and_then(Value::as_array)
+            .and_then(|s| s.get(1))
+            .and_then(|s| s.get("uses"))
+            .and_then(Value::as_str)
+            .filter(|s| pinned_action(s))
+            .ok_or_else(|| format!("planner job {plan} has an invalid Stoop action"))?;
+        let old_pin = uses
+            .strip_prefix("jwaldrip/stoop@")
+            .ok_or("invalid planner pin")?;
+        let uses_at = line_of(&marks, &["jobs", plan, "steps", "1", "uses"])?;
+        let trimmed = lines[uses_at].trim();
+        let comment = trimmed
+            .strip_prefix(&format!("- uses: {uses}"))
+            .and_then(|s| s.strip_prefix(" # "));
+        let expected_old = plan_block(plan, runner, old_pin, comment, &matrix_ids, nl);
+        let count = expected_old.lines().count();
+        let end = block_end(&lines, at)?;
+        if lines.get(at..at + count).map(|v| v.concat()).as_deref() != Some(expected_old.as_str())
+            || end < at + count
+            || lines[at + count..end]
+                .iter()
+                .any(|s| !s.trim().is_empty() && !s.trim_start().starts_with('#'))
         {
             return Err(format!(
                 "planner job {plan} exists but does not match generated configuration"
             ));
+        }
+        let replacement = action_line(&lines[uses_at], uses, pin, version, nl)?;
+        if replacement != lines[uses_at] {
+            changes.push((uses_at, uses_at + 1, replacement));
         }
     } else if entries.iter().any(|e| e.reason.is_none()) {
         let at = line_of(&marks, &["jobs"])?;
@@ -237,17 +414,8 @@ pub(crate) fn render(
             let mut inputs = Vec::new();
             let with = action.get("with").and_then(Value::as_object);
             if matrix_present && with.and_then(|w| w.get("matrix")).is_none() {
-                let job_name = job.get("name").and_then(Value::as_str).unwrap_or("");
-                let scope = with
-                    .and_then(|w| w.get("scope"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let dynamic = job["strategy"]["matrix"].is_string();
-                let expr = if dynamic
-                    && ((job_name.contains("matrix.leg.name") && scope.contains("matrix.leg"))
-                        || job_name.contains("matrix.leg.id")
-                        || scope.contains("matrix.leg.id"))
-                {
+                let dynamic = job["strategy"]["matrix"].is_string() && !entry.gated;
+                let expr = if dynamic && supplied.get(&entry.id).is_some_and(short_leg_identity) {
                     "${{ toJSON(matrix.leg.id) }}"
                 } else {
                     "${{ toJSON(matrix) }}"
@@ -263,6 +431,14 @@ pub(crate) fn render(
                         serde_json::to_string(&identity_env.join("\n"))
                             .map_err(|e| e.to_string())?
                     )),
+                }
+            }
+            if !inputs.is_empty() || entry.reason.is_none() {
+                let idx = i.to_string();
+                let at = line_of(&marks, &["jobs", &entry.id, "steps", &idx, "uses"])?;
+                let replacement = action_line(&lines[at], uses, pin, version, nl)?;
+                if replacement != lines[at] {
+                    changes.push((at, at + 1, replacement));
                 }
             }
             if !inputs.is_empty() {
@@ -299,7 +475,7 @@ pub(crate) fn render(
         {
             return Err(format!("{}: job is not a block mapping", entry.id));
         }
-        let gate = format!("    needs: [{plan}]{nl}    if: ${{{{ !cancelled() && !contains(needs.{plan}.outputs.skip, ',{},') }}}}{nl}", entry.id);
+        let gate = format!("    needs: [{plan}]{nl}    if: ${{{{ !cancelled() && (needs.{plan}.result != 'success' || !contains(needs.{plan}.outputs.skip, ',{},')) }}}}{nl}", entry.id);
         if entry.gated {
             if lines.get(at + 1..at + 3).map(|s| s.concat()).as_deref() != Some(gate.as_str()) {
                 return Err(format!("{}: existing planner gate drifted", entry.id));
@@ -313,16 +489,14 @@ pub(crate) fn render(
             }
             changes.push((at + 1, at + 1, gate));
         }
-        if let Some(matrix) = &entry.matrix {
+        if entry.matrix.is_some() && !entry.gated {
             let idx = line_of(&marks, &["jobs", &entry.id, "strategy", "matrix"])?;
             if !exact_key(&lines[idx], "matrix") {
                 return Err(format!("{}: matrix source is ambiguous", entry.id));
             }
-            let original = serde_json::to_string(matrix)
-                .map_err(|e| e.to_string())?
-                .replace('\'', "''");
+            let original = original_matrix(text, &entry.id)?.replace('\'', "''");
             let expression = format!(
-                "${{{{ fromJSON(needs.{plan}.outputs.matrix-{} || '{original}') }}}}",
+                "${{{{ fromJSON(needs.{plan}.result == 'success' && needs.{plan}.outputs.matrix-{} || '{original}') }}}}",
                 entry.id
             );
             let replacement = format!(
@@ -330,19 +504,14 @@ pub(crate) fn render(
                 " ".repeat(indent(&lines[idx])?),
                 quote_yaml(&expression)
             );
-            if lines[idx] != replacement {
-                if entry.gated {
-                    return Err(format!("{}: matrix transport drifted", entry.id));
-                }
-                let end = block_end(&lines, idx)?;
-                if lines[idx..end].iter().any(|s| s.contains('#')) {
-                    return Err(format!(
-                        "{}: matrix has comments which cannot be preserved safely",
-                        entry.id
-                    ));
-                }
-                changes.push((idx, end, replacement));
+            let end = block_end(&lines, idx)?;
+            if lines[idx..end].iter().any(|s| s.contains('#')) {
+                return Err(format!(
+                    "{}: matrix has comments which cannot be preserved safely",
+                    entry.id
+                ));
             }
+            changes.push((idx, end, replacement));
         }
         let run = steps
             .iter()
@@ -362,8 +531,9 @@ pub(crate) fn render(
             return Err(format!("{}: unsupported step layout", entry.id));
         }
         if action_index.is_none() {
+            let comment = version.map(|v| format!(" # {v}")).unwrap_or_default();
             let mut setup = format!(
-                "      - uses: jwaldrip/stoop@{pin}{nl}        with:{nl}          scope: {}{nl}",
+                "      - uses: jwaldrip/stoop@{pin}{comment}{nl}        with:{nl}          scope: {}{nl}",
                 entry.id
             );
             if matrix_present {

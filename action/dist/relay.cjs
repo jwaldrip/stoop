@@ -114093,6 +114093,10 @@ ${describe(error2)}`;
     if (request2.more !== void 0 && typeof request2.more !== "boolean") {
       return failure("refused", "invalid more flag");
     }
+    const source = request2.source;
+    if (source !== void 0 && (!isPlainObject3(source) || Object.keys(source).length !== 2 || !Object.hasOwn(source, "run_id") || !Object.hasOwn(source, "arch") || !Number.isSafeInteger(source.run_id) || source.run_id <= 0 || !["X64", "ARM64"].includes(source.arch))) {
+      return failure("refused", "invalid recorded source");
+    }
     const token = tokens.githubToken;
     if (!token) return failure("forbidden", "missing artifact listing token");
     if (listingDeniedMessage) return failure("forbidden", listingDeniedMessage);
@@ -114101,7 +114105,7 @@ ${describe(error2)}`;
     }
     const started = now();
     const left = () => Math.max(1, limits.lookupMs - (now() - started));
-    const kh = keyHash(request2.key);
+    const kh = `${keyHash(request2.key)}:${source ? `${source.run_id}:${source.arch}` : "any"}`;
     const scope = commandScope(request2.key);
     const maxSlots = limits.maxSlots ?? Infinity;
     const maxPages = limits.maxPages ?? Infinity;
@@ -114171,7 +114175,12 @@ ${describe(error2)}`;
           if (cursor.visitedPages.has(pageKey)) break;
           cursor.visitedPages.add(pageKey);
           listCalls += 1;
-          const slotName = passArtifactName(peer.version, env, request2.key, cursor.slot);
+          const slotName = passArtifactName(
+            peer.version,
+            source ? { ...env, RUNNER_ARCH: source.arch } : env,
+            request2.key,
+            cursor.slot
+          );
           const listController = new AbortController();
           const onParentAbort = () => listController.abort();
           signal?.addEventListener("abort", onParentAbort, { once: true });
@@ -114250,7 +114259,7 @@ ${describe(error2)}`;
             seenIds,
             now: now(),
             maxBytes: limits.artifactBytes
-          });
+          }).filter((artifact) => !source || artifact.workflow_run.id === source.run_id);
           cursor.index = 0;
           cursor.updatedAt = now();
         }
@@ -114484,7 +114493,7 @@ ${describe(error2)}`;
     if (hasForbiddenField(request2)) return failure("refused", "unexpected request field");
     if (!validCliKey(request2.key)) return failure("refused", "invalid key");
     if (request2.op === "pass-find") return handleFind(request2, signal, retain);
-    if (request2.op === "pass-publish") return handlePublish(request2, signal, retain);
+    if (request2.op === "pass-publish" && request2.source === void 0) return handlePublish(request2, signal, retain);
     return failure("refused", "unknown peer operation");
   };
 }

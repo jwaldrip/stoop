@@ -258,51 +258,59 @@ impl Sources<'_> {
         if Instant::now() >= self.deadline {
             return Err("budget exhausted".into());
         }
-        let job = self
-            .history
-            .iter()
-            .find(|j| j.name == leg.name)
-            .ok_or("no matching job")?;
-        if !job.success {
-            return Err("latest job or run did not pass".into());
-        }
-        if leg
-            .steps
-            .iter()
-            .any(|name| job.steps.iter().filter(|n| *n == name).count() != 1)
-        {
-            return Err("primary step missing or ambiguous".into());
-        }
-        if !*self
-            .workflow_matches
-            .entry(job.sha.clone())
-            .or_insert_with(|| same_workflow(&self.workflow.path, self.ctx.tree.commit(), &job.sha))
-        {
-            return Err("workflow changed or source unavailable".into());
-        }
         let keys = &leg.commands;
-        let log = history::job_log(self.repo, job.job_id, self.deadline)
-            .ok_or("original log unavailable")?;
-        let steps = receipts(job, id, keys, &log).ok_or("no exact recorded step receipts")?;
-        drop(log);
+        let mut selected = None;
+        for job in self.history.iter().filter(|j| j.name == leg.name) {
+            if !job.success {
+                return Err("latest job or run did not pass".into());
+            }
+            if leg
+                .steps
+                .iter()
+                .any(|name| job.steps.iter().filter(|n| *n == name).count() != 1)
+            {
+                return Err("primary step missing or ambiguous".into());
+            }
+            if !*self
+                .workflow_matches
+                .entry(job.sha.clone())
+                .or_insert_with(|| {
+                    same_workflow(&self.workflow.path, self.ctx.tree.commit(), &job.sha)
+                })
+            {
+                return Err("workflow changed or source unavailable".into());
+            }
+            let log = history::job_log(self.repo, job.job_id, self.deadline)
+                .ok_or("original log unavailable")?;
+            if let Some(steps) = receipts(job, id, keys, &log) {
+                selected = Some((job, steps));
+                break;
+            }
+            // A runner can have reused a pass without making a new one.
+            // Search for its recording, but never step over failed work or
+            // accept a partial/mismatched receipt set.
+            if log.contains(PREFIX) || !log.contains("stoop: skip") {
+                return Err("no exact recorded step receipts".into());
+            }
+        }
+        let (job, steps) = selected.ok_or("no matching recording")?;
+        let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
+        let arch = if leg.runner.ends_with("-arm") {
+            "ARM64"
+        } else {
+            "X64"
+        };
         let mut created = u64::MAX;
         for (i, step) in steps.iter().enumerate() {
             let key = &step.key;
             if self.ctx.proofs.is_refused(key).unwrap_or(true) {
                 return Err("command pass refused".into());
             }
-            let mut more = false;
+            let mut more = Some(false);
             loop {
                 if Instant::now() >= self.deadline {
                     return Err("budget exhausted".into());
                 }
-                let batch = self
-                    .relay
-                    .find_pass(key, more, self.deadline)
-                    .map_err(|_| "proof relay unavailable")?;
-                let Batch::Imported { more: next } = batch else {
-                    return Err("command proof unavailable".into());
-                };
                 let stored = self
                     .ctx
                     .proofs
@@ -310,7 +318,8 @@ impl Sources<'_> {
                     .map_err(|_| "unreadable proof")?;
                 if let Some(p) = stored.iter().find(|p| p.digest() == step.proof) {
                     let identity = p.shell_identity.as_ref().ok_or("no shell identity")?;
-                    if p.scope.as_deref() != Some(&self.scope)
+                    if p.actions_source.as_ref() != Some(&producer)
+                        || p.scope.as_deref() != Some(&self.scope)
                         || p.cwd.as_ref() != Some(&leg.directories[i])
                         || identity.matrix != leg.identities[i]
                         || !identity.matches(key, &leg.directories[i], Some(&self.scope), &p.argv)
@@ -323,10 +332,17 @@ impl Sources<'_> {
                     created = created.min(p.created);
                     break;
                 }
-                if !next {
-                    return Err("recorded proof unavailable".into());
+                let continuation = more.take().ok_or("recorded proof unavailable")?;
+                let batch = self
+                    .relay
+                    .find_recorded_pass(key, continuation, self.deadline, job.run_id, arch)
+                    .map_err(|_| "proof relay unavailable")?;
+                if matches!(
+                    batch,
+                    Batch::Imported { more: true } | Batch::Miss { more: true }
+                ) {
+                    more = Some(true);
                 }
-                more = true;
             }
         }
         let spec = JobSpec {
@@ -467,7 +483,14 @@ fn execute(o: &Options) -> Result<Plan, String> {
     let root = std::env::current_dir().map_err(|_| "working directory unavailable")?;
     let dir = run::env_str("STOOP_STORE").map(PathBuf::from);
     let scope = dir.as_deref().and_then(|d| run::shared_scope(&root, d));
-    let entries = model::inventory_with(&workflow, &o.plan, &[], &o.matrices, scope.as_deref())?;
+    let entries = model::inventory_with(
+        &workflow,
+        &o.plan,
+        &[],
+        &o.matrices,
+        scope.as_deref(),
+        &Default::default(),
+    )?;
     let run_all = |reason: &str| Ok(select(&entries, o.what_if, |_, _| Err(reason.to_owned())));
     if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"]
         .iter()
@@ -584,19 +607,27 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
             return 2;
         }
     };
-    match execute(&o).and_then(|plan| publish(&o, &plan)) {
-        Ok(()) => 0,
+    let plan = match execute(&o) {
+        Ok(plan) => plan,
         Err(message) => {
             eprintln!(
                 "stoop plan --ci: {}; running every job",
                 run::safe(&message)
             );
-            // No matrix outputs: consumers retain their complete fallback.
-            if o.format == "github" && append("GITHUB_OUTPUT", "skip=,\n").is_ok() {
+            return if o.format == "github" && append("GITHUB_OUTPUT", "skip=,\n").is_ok() {
                 0
             } else {
                 1
-            }
+            };
+        }
+    };
+    // A failed write may have emitted only part of a matrix. Consumers
+    // ignore *all* outputs when the producer didn't finish successfully.
+    match publish(&o, &plan) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("stoop plan --ci: {}", run::safe(&message));
+            1
         }
     }
 }
@@ -627,19 +658,26 @@ jobs:
         let plan = "stoop-plan";
         let w = workflow::parse(".github/workflows/ci.yml", text).unwrap();
         let declared = ["SHARD".to_owned()];
-        let before = model::inventory_with(&w, plan, &declared, &BTreeMap::new(), None).unwrap();
+        let optional = BTreeSet::from(["test".to_owned()]);
+        let before =
+            model::inventory_with(&w, plan, &declared, &BTreeMap::new(), None, &optional).unwrap();
         let rendered = super::super::edit::render(
             &w.path,
             text,
             &before,
-            plan,
-            "ubuntu-latest",
-            &"a".repeat(40),
-            &declared,
+            &super::super::edit::Config {
+                plan,
+                runner: "ubuntu-latest",
+                pin: &"a".repeat(40),
+                version: None,
+                identity_env: &declared,
+                supplied: &BTreeMap::new(),
+            },
         )
         .unwrap();
         let w = workflow::parse(&w.path, &rendered).unwrap();
-        let entries = model::inventory_with(&w, plan, &[], &BTreeMap::new(), None).unwrap();
+        let entries =
+            model::inventory_with(&w, plan, &[], &BTreeMap::new(), None, &BTreeSet::new()).unwrap();
         assert!(wired(&w, &entries, plan));
         assert_eq!(entries[0].legs.len(), 5);
         assert_eq!(
