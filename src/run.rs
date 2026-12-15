@@ -341,8 +341,11 @@ pub(crate) fn shared_scope(root: &Path, store: &Path) -> Option<String> {
     if store == root.join(".stoop") {
         return None;
     }
-    let remote = root
-        .join(".git")
+    Some(scope_for_origin(root, origin(root).as_deref()))
+}
+
+pub(crate) fn origin(root: &Path) -> Option<String> {
+    root.join(".git")
         .exists()
         .then(|| {
             Command::new("git")
@@ -359,11 +362,14 @@ pub(crate) fn shared_scope(root: &Path, store: &Path) -> Option<String> {
                 .map(|url| url.trim().to_string())
                 .filter(|url| !url.is_empty())
         })
-        .flatten();
+        .flatten()
+}
+
+pub(crate) fn scope_for_origin(root: &Path, remote: Option<&str>) -> String {
     let mut h = blake3::Hasher::new();
     if let Some(remote) = remote {
         h.update(b"remote\0");
-        let path = Path::new(&remote);
+        let path = Path::new(remote);
         if !remote.contains(':') {
             let path = if path.is_absolute() {
                 path.to_path_buf()
@@ -379,7 +385,7 @@ pub(crate) fn shared_scope(root: &Path, store: &Path) -> Option<String> {
         h.update(b"root\0");
         h.update(root.as_os_str().as_encoded_bytes());
     }
-    Some(h.finalize().to_hex().to_string())
+    h.finalize().to_hex().to_string()
 }
 
 /// The words a hook record can hold: a record stores text, so only an argv of UTF-8 words is

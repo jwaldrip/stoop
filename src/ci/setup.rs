@@ -14,6 +14,7 @@ struct Options {
     plan_job: Option<String>,
     runner: Option<String>,
     action_ref: Option<String>,
+    repository: Option<String>,
     identity_env: Vec<String>,
     matrices: std::collections::BTreeMap<String, serde_json::Value>,
     write: bool,
@@ -44,6 +45,7 @@ fn options(args: &[OsString]) -> Result<Options, String> {
             "--plan-job" => o.plan_job = Some(value()?),
             "--plan-runner" => o.runner = Some(value()?),
             "--action-ref" => o.action_ref = Some(value()?),
+            "--repository" => o.repository = Some(value()?),
             "--identity-env" => {
                 let name = value()?;
                 if name.is_empty()
@@ -159,6 +161,7 @@ fn workflow_paths(root: &Path, explicit: &[String]) -> Result<Vec<PathBuf>, Stri
 #[derive(Serialize)]
 struct Report {
     workflow: String,
+    repository: Option<String>,
     jobs: Vec<model::Entry>,
     changed: bool,
     diff: String,
@@ -254,10 +257,48 @@ fn atomic_write(path: &Path, before: &str, after: &str) -> Result<(), String> {
     Err(format!("cannot create temporary workflow: {last_error}"))
 }
 
+// actions/checkout uses the GitHub HTTPS URL without the .git suffix,
+// even when the local developer uses SSH. Never copy a raw remote into a report.
+fn github_repository(root: &Path, supplied: Option<String>) -> Result<Option<String>, String> {
+    fn valid(s: &str) -> bool {
+        s.split('/').count() == 2
+            && s.split('/').all(|part| {
+                !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            })
+    }
+    if let Some(repo) = supplied {
+        if !valid(&repo) {
+            return Err("expected --repository OWNER/REPO".into());
+        }
+        return Ok(Some(repo));
+    }
+    let Some(origin) = crate::run::origin(root) else {
+        return Ok(None);
+    };
+    let repo = [
+        "https://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|start| origin.strip_prefix(start))
+    .map(|s| s.strip_suffix(".git").unwrap_or(s));
+    Ok(repo.filter(|s| valid(s)).map(str::to_owned))
+}
+
 fn run(args: &[OsString]) -> Result<i32, String> {
     let opts = options(args)?;
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
     let paths = workflow_paths(&root, &opts.workflows)?;
+    let repository = github_repository(&root, opts.repository)?;
+    let scope = repository.as_ref().map(|name| {
+        crate::run::scope_for_origin(&root, Some(&format!("https://github.com/{name}")))
+    });
     let plan = opts.plan_job.as_deref().unwrap_or("stoop-plan");
     let runner = opts.runner.as_deref().unwrap_or("ubuntu-latest");
     let mut resolved = opts.action_ref.clone();
@@ -272,8 +313,14 @@ fn run(args: &[OsString]) -> Result<i32, String> {
         let before = fs::read_to_string(&path).map_err(|e| format!("{rel}: {e}"))?;
         edit::validate_yaml(&before).map_err(|e| format!("{rel}: {e}"))?;
         let workflow = parse(&rel, &before).map_err(|e| format!("{rel}: {e}"))?;
-        let entries = model::inventory_with(&workflow, plan, &opts.identity_env, &opts.matrices)
-            .map_err(|e| format!("{rel}: {e}"))?;
+        let entries = model::inventory_with(
+            &workflow,
+            plan,
+            &opts.identity_env,
+            &opts.matrices,
+            scope.as_deref(),
+        )
+        .map_err(|e| format!("{rel}: {e}"))?;
         let needs_edit = entries.iter().any(|e| e.reason.is_none())
             || edit::existing_pin(&workflow.root).is_some();
         let (after, rendered_entries) = if needs_edit {
@@ -303,9 +350,14 @@ fn run(args: &[OsString]) -> Result<i32, String> {
             )
             .map_err(|e| format!("{rel}: {e}"))?;
             let parsed = parse(&rel, &result).map_err(|e| format!("{rel}: {e}"))?;
-            let after_entries =
-                model::inventory_with(&parsed, plan, &opts.identity_env, &opts.matrices)
-                    .map_err(|e| format!("{rel}: edited workflow is invalid: {e}"))?;
+            let after_entries = model::inventory_with(
+                &parsed,
+                plan,
+                &opts.identity_env,
+                &opts.matrices,
+                scope.as_deref(),
+            )
+            .map_err(|e| format!("{rel}: edited workflow is invalid: {e}"))?;
             for original in entries.iter().filter(|entry| entry.reason.is_none()) {
                 match after_entries.iter().find(|entry| entry.id == original.id) {
                     Some(entry) if entry.reason.is_none() && entry.gated => {}
@@ -340,6 +392,7 @@ fn run(args: &[OsString]) -> Result<i32, String> {
         };
         let report = Report {
             workflow: rel.clone(),
+            repository: repository.clone(),
             jobs: rendered_entries,
             changed: before != after,
             diff: diff(&before, &after, &rel),
@@ -380,6 +433,11 @@ fn run(args: &[OsString]) -> Result<i32, String> {
                     "unchanged"
                 }
             );
+            if let Some(repo) = &p.report.repository {
+                println!("  Actions checkout: {repo}");
+            } else {
+                println!("  Base keys only. Use --repository OWNER/REPO for Actions lookup keys.");
+            }
             for job in &p.report.jobs {
                 if let Some(reason) = &job.reason {
                     println!("  {}: unsupported: {}", job.id, reason);
@@ -404,7 +462,7 @@ fn run(args: &[OsString]) -> Result<i32, String> {
 
 pub(crate) fn cmd(args: &[OsString]) -> i32 {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("stoop ci setup [--workflow PATH]... [--write|--check] [--format text|json] [--matrix JOB=FILE]... [--identity-env NAME]... [--plan-job ID] [--plan-runner LABEL] [--action-ref SHA]\nPreview changes and stable command keys by default. --check exits 1 for drift. Review the diff before committing; job planning is experimental.");
+        println!("stoop ci setup [--workflow PATH]... [--write|--check] [--format text|json] [--repository OWNER/REPO] [--matrix JOB=FILE]... [--identity-env NAME]... [--plan-job ID] [--plan-runner LABEL] [--action-ref SHA]\nPreview changes and stable command keys by default. --check exits 1 for drift. Review the diff before committing; job planning is experimental.");
         return 0;
     }
     match run(args) {

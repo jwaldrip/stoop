@@ -87,7 +87,15 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         c
     };
     let setup = stoop()
-        .args(["ci", "setup", "--write", "--action-ref", &"a".repeat(40)])
+        .args([
+            "ci",
+            "setup",
+            "--write",
+            "--format",
+            "json",
+            "--action-ref",
+            &"a".repeat(40),
+        ])
         .output()
         .unwrap();
     assert!(
@@ -114,6 +122,12 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         .find(|s| s.starts_with("stoop: ci-pass-v1 "))
         .unwrap_or_else(|| panic!("{stderr}"));
     assert_eq!(record.stdout, b"checked\n");
+    let inventory: Value = serde_json::from_slice(&setup.stdout).unwrap();
+    assert_eq!(inventory[0]["repository"], "example/project");
+    assert_eq!(
+        inventory[0]["jobs"][0]["legs"][0]["commands"][0],
+        receipt.split_ascii_whitespace().nth(4).unwrap()
+    );
     let log = dir.0.join("log");
     let recorded =
         format!("2026-01-01T00:00:00.000Z checked\n2026-01-01T00:00:00.001Z {receipt}\n");

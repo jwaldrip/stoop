@@ -17,7 +17,7 @@ use crate::{
         spec::{JobSpec, StepSpec, Unverified},
     },
     proof::{self, Store},
-    run, stepkey,
+    run,
 };
 use serde_json::{json, Value};
 use std::{
@@ -280,14 +280,10 @@ impl Sources<'_> {
         {
             return Err("workflow changed or source unavailable".into());
         }
-        let keys: Vec<_> = leg
-            .commands
-            .iter()
-            .map(|k| stepkey::scoped(k, Some(&self.scope)))
-            .collect();
+        let keys = &leg.commands;
         let log = history::job_log(self.repo, job.job_id, self.deadline)
             .ok_or("original log unavailable")?;
-        let steps = receipts(job, id, &keys, &log).ok_or("no exact recorded step receipts")?;
+        let steps = receipts(job, id, keys, &log).ok_or("no exact recorded step receipts")?;
         drop(log);
         let mut created = u64::MAX;
         for (i, step) in steps.iter().enumerate() {
@@ -343,11 +339,11 @@ impl Sources<'_> {
             needs: Vec::new(),
             if_text: None,
             steps: keys
-                .into_iter()
+                .iter()
                 .enumerate()
                 .map(|(i, key)| StepSpec::Traced {
                     index: i + 1,
-                    key,
+                    key: key.clone(),
                     max_age: None,
                     ignore: Vec::new(),
                 })
@@ -468,7 +464,10 @@ fn execute(o: &Options) -> Result<Plan, String> {
     let text = fs::read_to_string(path).map_err(|_| "cannot read workflow")?;
     super::edit::validate_yaml(&text)?;
     let workflow = workflow::parse(path, &text)?;
-    let entries = model::inventory_with(&workflow, &o.plan, &[], &o.matrices)?;
+    let root = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+    let dir = run::env_str("STOOP_STORE").map(PathBuf::from);
+    let scope = dir.as_deref().and_then(|d| run::shared_scope(&root, d));
+    let entries = model::inventory_with(&workflow, &o.plan, &[], &o.matrices, scope.as_deref())?;
     let run_all = |reason: &str| Ok(select(&entries, o.what_if, |_, _| Err(reason.to_owned())));
     if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"]
         .iter()
@@ -488,7 +487,6 @@ fn execute(o: &Options) -> Result<Plan, String> {
     let Some(relay) = Client::peer() else {
         return run_all("peer relay unavailable");
     };
-    let root = std::env::current_dir().map_err(|_| "working directory unavailable")?;
     let mut tree = GitTree::load(&root, "HEAD").map_err(|_| "committed checkout unavailable")?;
     let sha = tree.commit();
     if run::env_str("GITHUB_SHA").as_deref() != Some(sha)
@@ -503,8 +501,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
     if !committed.status.success() || committed.stdout != text.as_bytes() {
         return run_all("uncommitted workflow");
     }
-    let dir = PathBuf::from(run::env_str("STOOP_STORE").ok_or("missing Action proof store")?);
-    let scope = run::shared_scope(&root, &dir).ok_or("missing repository scope")?;
+    let dir = dir.ok_or("missing Action proof store")?;
+    let scope = scope.ok_or("missing repository scope")?;
     let current = run::env_str("GITHUB_RUN_ID")
         .and_then(|v| v.parse().ok())
         .ok_or("invalid run id")?;
@@ -606,6 +604,7 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stepkey;
     use std::collections::BTreeSet;
 
     fn inventory() -> Vec<Entry> {
@@ -628,7 +627,7 @@ jobs:
         let plan = "stoop-plan";
         let w = workflow::parse(".github/workflows/ci.yml", text).unwrap();
         let declared = ["SHARD".to_owned()];
-        let before = model::inventory_with(&w, plan, &declared, &BTreeMap::new()).unwrap();
+        let before = model::inventory_with(&w, plan, &declared, &BTreeMap::new(), None).unwrap();
         let rendered = super::super::edit::render(
             &w.path,
             text,
@@ -640,7 +639,7 @@ jobs:
         )
         .unwrap();
         let w = workflow::parse(&w.path, &rendered).unwrap();
-        let entries = model::inventory_with(&w, plan, &[], &BTreeMap::new()).unwrap();
+        let entries = model::inventory_with(&w, plan, &[], &BTreeMap::new(), None).unwrap();
         assert!(wired(&w, &entries, plan));
         assert_eq!(entries[0].legs.len(), 5);
         assert_eq!(

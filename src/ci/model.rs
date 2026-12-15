@@ -15,6 +15,7 @@ pub(crate) struct Entry {
     pub legs: Vec<Leg>,
     pub reason: Option<String>,
     pub gated: bool,
+    #[serde(skip)]
     pub matrix: Option<Value>,
 }
 
@@ -120,7 +121,9 @@ fn env(layers: [&Value; 3], leg: &Value) -> Result<BTreeMap<String, String>, Str
             continue;
         };
         for (name, value) in map.as_object().ok_or("dynamic environment")? {
-            if name == "STOOP_REPORT" && matches!(value.as_str(), Some("end" | "off")) {
+            if (name == "STOOP_REPORT" && matches!(value.as_str(), Some("end" | "off")))
+                || (name == "STOOP_RELAY" && matches!(value.as_str(), Some("on" | "off")))
+            {
                 continue;
             }
             if !valid_id(name) || name.to_ascii_uppercase().starts_with("STOOP_") {
@@ -213,6 +216,7 @@ fn leg_model(
     value: Value,
     declared: &[String],
     dynamic: bool,
+    scope: Option<&str>,
 ) -> Result<Leg, String> {
     let steps = job["steps"].as_array().ok_or("no steps")?;
     let installed = action(steps);
@@ -310,11 +314,15 @@ fn leg_model(
         let identity = stepkey::identity_matrix(dimension.as_deref(), &selected)?;
         let key = if let Some((_, args)) = invocation {
             stepkey::partition_key(
-                &crate::run::default_key(&args, &cwd, None),
+                &crate::run::default_key(&args, &cwd, scope),
                 identity.as_deref(),
             )
         } else {
-            stepkey::sh_key(body.as_bytes(), &cwd, &[], identity.as_deref())
+            let key = stepkey::sh_key(body.as_bytes(), &cwd, &[], identity.as_deref());
+            match scope {
+                Some(scope) => stepkey::scoped(&key, Some(scope)),
+                None => key,
+            }
         };
         if !seen.insert(key.clone()) {
             return Err("duplicate command identity within job".into());
@@ -615,6 +623,7 @@ pub(crate) fn inventory_with(
     plan: &str,
     identity_env: &[String],
     supplied: &BTreeMap<String, Value>,
+    scope: Option<&str>,
 ) -> Result<Vec<Entry>, String> {
     if !valid_id(plan) {
         return Err("invalid plan job id".into());
@@ -668,7 +677,7 @@ pub(crate) fn inventory_with(
                 }
             };
             for value in values {
-                let leg = leg_model(w, id, job, value, identity_env, dynamic)?;
+                let leg = leg_model(w, id, job, value, identity_env, dynamic, scope)?;
                 entry.legs.push(leg);
             }
             eligible(w, id, job, plan, gated, &entry.legs)
