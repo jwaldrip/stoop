@@ -57,7 +57,7 @@ jobs:
         run: install -d -m 0700 "$RUNNER_TEMP/stoop"
       - name: Set up stoop
         id: stoop_setup
-        uses: jwaldrip/stoop@57c967f8d01aafbc00a318a14f9bc898a2f67bfc # v0.16.0
+        uses: jwaldrip/stoop@bbf806b8bcfe24736a34e1ea7a673efdaff237c0 # v0.16.1
         with:
           scope: linux-lint
       - run: stoop run -- cargo fmt --check
