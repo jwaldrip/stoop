@@ -3,7 +3,7 @@
 <p>A command can use a variable to select a configuration, find an executable, or change a test. A proof made with one value should not skip the command after a relevant value changes.</p>
 
 <h2 id="counted">How a name counts</h2>
-<p>Stoop checks the command line and scans files that command read. It does not search the Git index for variable names. On the overlay, a listing or a stat alone can make a file an input, but its text contributes no names. If a variable appears later, stoop checks the same set of reads and only attributes a mention to bytes matching the recorded fingerprint.</p>
+<p>Stoop checks the command line and scans files that command read. It does not search the Git index for variable names. A listing or a stat can count a file's presence without making its text a source of environment names. If a variable appears later, stoop checks the same set of reads and only attributes a mention to bytes matching the recorded fingerprint.</p>
 <p>A byte match is a mention. It does not prove the command executed a particular branch of a script.</p>
 <p>Ordinary names count when the command or a qualifying file names them, <code>--env NAME</code> forces them, or they are on the always-count list.</p>
 <p>By default, stoop omits CI metadata, including bare <code>CI</code>, and <code>STOOP_*</code> controls even when a command or read file names them. This covers representative metadata from GitHub, GitLab, Buildkite, CircleCI, Jenkins and other popular providers; generic names can depend on a provider marker. The omission also applies to environment dumps and <code>STOOP_ENV_COUNT_ALL=1</code>.</p>

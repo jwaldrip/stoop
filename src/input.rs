@@ -3,6 +3,7 @@
 //! An input is a path plus an id describing its state:
 //! - `f:<hash>`  regular file with no execute bit (hash of every byte)
 //! - `x:<hash>`  regular file with an execute bit set (the same hash; the bit is part of the identity)
+//! - `fp`/`xp`   nonempty regular file matching the current Git index, without/with execute permission
 //! - `a`         absent, including paths projected to absence by Git
 //! - `n`         witnessed missing protected input, compared against disk, not Git
 //! - `pf:`/`px:` protected regular input, optionally keyed with the proof salt
@@ -72,8 +73,21 @@ pub(crate) fn protected_digest<'a>(path: &str, hash: &'a str) -> std::borrow::Co
     h.finalize().to_hex().to_string().into()
 }
 
+pub(crate) fn presence_id(exec: bool) -> &'static str {
+    if exec {
+        "xp"
+    } else {
+        "fp"
+    }
+}
+
+pub(crate) fn is_presence(id: &str) -> bool {
+    matches!(id, "fp" | "xp")
+}
+
 pub(crate) fn known_id(id: &str) -> bool {
     matches!(id, "a" | "d" | "u")
+        || is_presence(id)
         || protected_id(id)
         || ["f:", "x:", "dl:", "l:"]
             .iter()
@@ -229,6 +243,33 @@ pub(crate) fn tracked_listing_applies(root: &Path, dir: &Path) -> bool {
             .all(|ancestor| !ancestor.join(".git").exists())
 }
 
+/// A stage-zero regular file. Keep the SHA-1 hex inline instead of allocating
+/// a second path and digest string for every tracked entry.
+pub(crate) struct IndexFile {
+    oid: [u8; 40],
+    exec: bool,
+}
+
+impl IndexFile {
+    fn parse(header: &[u8]) -> Option<Self> {
+        let mut fields = header.split(|b| *b == b' ');
+        let exec = match fields.next()? {
+            b"100644" => false,
+            b"100755" => true,
+            _ => return None,
+        };
+        let oid = fields.next()?.try_into().ok()?;
+        (fields.next()? == b"0" && fields.next().is_none()).then_some(Self { oid, exec })
+    }
+
+    pub(crate) fn matches(&self, id: &str, oid: Option<&str>) -> bool {
+        let prefix = if self.exec { "x:" } else { "f:" };
+        id.starts_with(prefix)
+            && oid.and_then(|s| s.strip_prefix("sha1:")).map(str::as_bytes)
+                == Some(self.oid.as_slice())
+    }
+}
+
 /// The git-tracked names of a checkout, from one reading of its index. A listed directory is
 /// identified by its tracked names (see `listing_id`), and every decision whether a path counts as
 /// tracked comes from this reading too.
@@ -237,8 +278,9 @@ pub(crate) struct TrackedNames {
     root: PathBuf,
     /// Each directory, with the names the index tracks directly under it.
     dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>,
-    /// Every tracked path, relative to the root.
-    files: std::collections::BTreeSet<Vec<u8>>,
+    /// Every tracked path. A conflict, unsupported object format or non-file
+    /// still counts as tracked, but cannot qualify for presence comparison.
+    files: std::collections::BTreeMap<Vec<u8>, Option<IndexFile>>,
     /// Whether the volume folds names (APFS and NTFS by default). A tracked path can then be reached
     /// under another spelling, so an exact miss is decided by file identity.
     folds: bool,
@@ -280,14 +322,17 @@ impl TrackedNames {
         .map_err(|reason| format!("cannot list the Git index: {reason}"))?;
         let mut dirs: std::collections::BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>> =
             std::collections::BTreeMap::new();
-        let mut files = std::collections::BTreeSet::new();
+        let mut files = std::collections::BTreeMap::new();
         for record in listing.split(|byte| *byte == 0) {
             // Each record is `<mode> <object> <stage>`, a tab, then the path.
             let Some(tab) = record.iter().position(|byte| *byte == b'\t') else {
                 continue;
             };
             let path = &record[tab + 1..];
-            files.insert(path.to_vec());
+            files
+                .entry(path.to_vec())
+                .and_modify(|entry| *entry = None)
+                .or_insert_with(|| IndexFile::parse(&record[..tab]));
             let mut parent: Vec<u8> = Vec::new();
             for component in path.split(|byte| *byte == b'/') {
                 dirs.entry(parent.clone())
@@ -318,6 +363,11 @@ impl TrackedNames {
         })
     }
 
+    /// The index blob for an exact, unconflicted regular path.
+    pub(crate) fn index_file(&self, rel: &str) -> Option<&IndexFile> {
+        self.files.get(rel.as_bytes())?.as_ref()
+    }
+
     /// The names directly under `rel` (empty for the root), in byte order.
     pub(crate) fn names(&self, rel: &str) -> impl Iterator<Item = &Vec<u8>> {
         self.dirs.get(rel.as_bytes()).into_iter().flatten()
@@ -325,7 +375,7 @@ impl TrackedNames {
 
     /// Whether the index tracks the file at `rel`, which sits at `abs` on disk.
     pub(crate) fn tracks_file(&self, rel: &str, abs: &Path) -> bool {
-        self.files.contains(rel.as_bytes()) || (self.folds && self.folded_file(rel, abs))
+        self.files.contains_key(rel.as_bytes()) || (self.folds && self.folded_file(rel, abs))
     }
 
     /// Whether the index tracks a file beneath the directory `rel`, which sits at `abs` on disk.
@@ -345,7 +395,7 @@ impl TrackedNames {
         self.file_ids
             .get_or_init(|| {
                 self.files
-                    .iter()
+                    .keys()
                     .filter_map(|file| identity(&self.root.join(bytes_path(file))))
                     .collect()
             })
@@ -375,7 +425,7 @@ impl TrackedNames {
         self.lowered_files
             .get_or_init(|| {
                 self.files
-                    .iter()
+                    .keys()
                     .map(|file| String::from_utf8_lossy(file).to_lowercase())
                     .collect()
             })
@@ -502,6 +552,63 @@ fn absent_adjust(
     } else {
         Some("a".to_owned())
     }
+}
+
+/// Recheck a metadata-only tracked file against the current index, not a historic byte hash.
+pub(crate) fn presence_now(
+    root: &Path,
+    rel: &str,
+    path: &Path,
+    names: &std::sync::OnceLock<Result<TrackedNames, String>>,
+) -> Option<String> {
+    if rel.is_empty()
+        || crate::capture_guard::protected_input(rel)
+        || Path::new(rel).components().any(|part| {
+            !matches!(part, std::path::Component::Normal(_))
+                || crate::pathutil::is_git_name(part.as_os_str())
+        })
+        || !tracked_listing_applies(root, path)
+    {
+        return None;
+    }
+    let mut prefix = root.to_path_buf();
+    for component in Path::new(rel).components() {
+        prefix.push(component);
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return if prefix == path {
+                    identify(path, true, false)
+                } else {
+                    None
+                };
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Some("a".into());
+            }
+            Err(_) => return None,
+        }
+    }
+    let names = names
+        .get_or_init(|| TrackedNames::read(root))
+        .as_ref()
+        .ok()?;
+    let Some(index) = names.index_file(rel) else {
+        return (!names.tracks_file(rel, path)).then(|| "a".into());
+    };
+    let (identified, post) = identify_post(path, true, false, true, false);
+    let (id, oid) = identified?;
+    if matches!(post, Post::File { stat, .. } if stat.size > 0)
+        && index.matches(&id, oid.as_deref())
+    {
+        return Some(presence_id(index.exec).to_owned());
+    }
+    Some(id)
 }
 
 /// The identity a listed directory has now. A directory inside this checkout's own repository is
@@ -797,6 +904,12 @@ pub fn verify_with(
                 None
             } else {
                 identify(&path, true, false).and_then(|raw| protected_identity(&inp.path, &raw))
+            }
+        } else if is_presence(&inp.id) {
+            if inp.oid.is_some() || inp.oid_basis.is_some() {
+                None
+            } else {
+                presence_now(root, &inp.path, &path, &names)
             }
         } else if listed {
             listed_id_now(root, &path, inside, ignore, &names)
@@ -1355,6 +1468,18 @@ mod post_hash_tests {
 #[cfg(test)]
 mod tracked_names_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn presence_rejects_protected_and_escaped_paths() {
+        let root = std::env::temp_dir().join(format!("stoop-presence-{}", std::process::id()));
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let names = std::sync::OnceLock::new();
+        assert!(presence_now(&root, ".env", &root.join(".env"), &names).is_none());
+        assert!(presence_now(&root, "../outside", &root.join("../outside"), &names).is_none());
+        assert!(!known_id("fk") && !known_id("xk"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn unreadable_index_refuses_to_verify_a_tracked_listing() {

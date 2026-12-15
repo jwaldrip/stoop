@@ -8157,6 +8157,9 @@ struct RecordedStat {
     size: u64,
     mtime_ns: i128,
     content: bool,
+    // A presence id has no digest. Keep the observed bytes' hash only until
+    // stale_stat has checked the previous content witness.
+    presence_hash: Option<String>,
 }
 
 fn seconds(mtime_ns: i128) -> i64 {
@@ -8179,7 +8182,10 @@ fn stale_stat<'a>(
         let index = inputs
             .binary_search_by(|input| input.path.cmp(&stat.key))
             .ok()?;
-        let hash = file_hash(&inputs[index].id)?;
+        let hash = stat
+            .presence_hash
+            .as_deref()
+            .or_else(|| file_hash(&inputs[index].id))?;
         (old.content
             && old.size == stat.size
             && old.mtime_s == seconds(stat.mtime_ns)
@@ -8214,7 +8220,11 @@ mod stale_stat_tests {
             size,
             mtime_ns,
             content,
+            presence_hash: None,
         };
+        let mut presence = stat(4, 1_999_999_999, false);
+        presence.presence_hash = Some("new".into());
+        assert_eq!(stale_stat(&[presence], &[input("fp")], &old), Some("src"));
         let cases = [
             (stat(4, 1_999_999_999, false), "f:new", true, true),
             (stat(4, 2_000_000_000, false), "f:new", true, false),
@@ -8875,6 +8885,14 @@ fn build_inputs_with(
             }
         }
     }
+    // A read under any spelling makes the physical key content-sensitive, regardless of candidate order.
+    let content_keys: HashSet<&str> = cands
+        .iter()
+        .filter(|(_, _, _, _, _, content)| *content)
+        .flat_map(|(_, key, _, _, physical, _)| {
+            std::iter::once(key.as_str()).chain(physical.as_deref())
+        })
+        .collect();
     let ids = par_map(&cands, |(path, key, inside, listed, physical_key, _)| {
         let basis = physical_key
             .as_ref()
@@ -8889,7 +8907,25 @@ fn build_inputs_with(
             .listings
             .get(path)
             .is_some_and(|listing| listing.names.is_some());
-        let (id, post) = identify_post(path, *inside, *listed, with_oid, need_names);
+        // The raw index comparison does not need a planner OID basis. Even
+        // when the shortcut is unavailable, Git can prove these bytes clean.
+        let index_file = names
+            .as_ref()
+            .filter(|_| *inside && names_tree_path && !protected && !trace.oid_attrs_changed)
+            .and_then(|names| names.index_file(key))
+            .filter(|_| !content_keys.contains(key.as_str()))
+            .filter(|_| crate::input::tracked_listing_applies(root, path));
+        let (id, post) = identify_post(
+            path,
+            *inside,
+            *listed,
+            with_oid || index_file.is_some(),
+            need_names,
+        );
+        let clean = index_file.is_some_and(|index| {
+            id.as_ref()
+                .is_some_and(|(id, oid)| index.matches(id, oid.as_deref()))
+        });
         // A listed directory inside this checkout's own repository has the tracked-name identity. An
         // absent or non-directory input keeps the identity `identify_post` read.
         let id = match (*listed, tracked.get(path)) {
@@ -8911,9 +8947,9 @@ fn build_inputs_with(
             let oid_basis = (id.starts_with("f:") || id.starts_with("x:"))
                 .then(|| basis.cloned())
                 .flatten();
-            (id, oid, oid_basis)
+            (id, oid.filter(|_| with_oid), oid_basis)
         });
-        (id, post)
+        (id, post, clean)
     });
     let mut out: Vec<Input> = Vec::with_capacity(cands.len());
     let mut stats: BTreeMap<&str, RecordedStat> = BTreeMap::new();
@@ -8921,8 +8957,11 @@ fn build_inputs_with(
     let debug = std::env::var_os("STOOP_DEBUG").is_some();
     let mut skipped = Vec::new();
     let mut changed: Option<&str> = None;
-    for ((path, key, inside, listed, physical_key, content), (id, post)) in cands.iter().zip(ids) {
+    for ((path, key, inside, listed, physical_key, content), (id, post, clean)) in
+        cands.iter().zip(ids)
+    {
         let comparison = compare_candidate(trace, path, *listed, &post);
+        let verified_observation = matches!(comparison, Ok(None));
         let witnessed_absence = matches!(post, trace::identity::Post::Absent)
             && matches!(comparison, Ok(None))
             && trace
@@ -8939,27 +8978,31 @@ fn build_inputs_with(
                 }
             }
         }
-        if let Some((mut id, oid, oid_basis)) = id {
+        if let Some((mut id, mut oid, mut oid_basis)) = id {
             if witnessed_absence
                 && physical_key.is_some()
                 && crate::capture_guard::protected_input(key)
             {
                 id = "n".to_owned();
             }
-            if let (true, trace::identity::Post::File { stat, .. }) = (*inside, &post) {
-                if let Some(existing) = stats.get_mut(key.as_str()) {
-                    existing.content |= *content;
-                } else {
-                    stats.insert(
-                        key.as_str(),
-                        RecordedStat {
-                            key: key.clone(),
-                            size: stat.size,
-                            mtime_ns: stat.mtime_ns,
-                            content: *content,
-                        },
-                    );
+            if let (true, trace::identity::Post::File { stat, hash }) = (*inside, post) {
+                let presence =
+                    clean && verified_observation && trace.seen.is_some() && stat.size > 0;
+                if presence {
+                    id = crate::input::presence_id(id.starts_with("x:")).to_owned();
+                    oid = None;
+                    oid_basis = None;
                 }
+                stats
+                    .entry(key.as_str())
+                    .and_modify(|entry| entry.content |= *content)
+                    .or_insert_with(|| RecordedStat {
+                        key: key.clone(),
+                        size: stat.size,
+                        mtime_ns: stat.mtime_ns,
+                        content: *content,
+                        presence_hash: presence.then_some(hash),
+                    });
             }
             if seen.insert(key.clone()) {
                 out.push(Input {

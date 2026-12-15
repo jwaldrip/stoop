@@ -233,6 +233,131 @@ fn touch_ahead(path: &Path) {
     assert!(status.success());
 }
 
+fn commit_inputs(case: &Case, paths: &[&str]) {
+    let root = case.root();
+    support::git(&root, &[&["add", "--"][..], paths].concat());
+    support::git(
+        &root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "update inputs",
+        ],
+    );
+}
+
+#[test]
+fn a_stat_is_not_a_read_but_a_new_glob_member_counts() {
+    let case = Case::new("metadata-and-glob");
+    let root = case.root();
+    support::git(&root, &["init", "-q"]);
+    case.file("CLAUDE.md", b"one");
+    case.file("src/a.rs", b"first");
+    commit_inputs(&case, &["CLAUDE.md", "src/a.rs"]);
+    let key = "metadata-and-glob";
+    let check = || {
+        run(
+            &case,
+            key,
+            "test -f CLAUDE.md && cat src/*.rs",
+            &[("STOOP_NO_OUTPUTS", Path::new("1"))],
+        )
+    };
+    let first = check();
+    assert_recorded(&first, &case, key);
+    let stored = proof(&case, key);
+    assert_entry_id(&stored, "inputs", "CLAUDE.md", "fp");
+    assert_file_entry(&stored, "inputs", "src/a.rs", b"first");
+
+    case.file("CLAUDE.md", b"new instructions");
+    commit_inputs(&case, &["CLAUDE.md"]);
+    let repeat = check();
+    assert!(repeat.status.success(), "{}", stderr(&repeat));
+    assert!(
+        stderr(&repeat).contains("stoop: skip "),
+        "{}",
+        stderr(&repeat)
+    );
+
+    case.file("src/a.rs", b"changed");
+    commit_inputs(&case, &["src/a.rs"]);
+    let edited = check();
+    assert_recorded(&edited, &case, key);
+    assert_eq!(edited.stdout, b"changed");
+
+    case.file("src/b.rs", b"second");
+    let untracked = check();
+    assert!(untracked.status.success(), "{}", stderr(&untracked));
+    assert!(
+        stderr(&untracked).contains("stoop: skip "),
+        "{}",
+        stderr(&untracked)
+    );
+    commit_inputs(&case, &["src/b.rs"]);
+    let added = check();
+    assert_recorded(&added, &case, key);
+    assert_eq!(added.stdout, b"changedsecond");
+
+    fs::remove_file(root.join("CLAUDE.md")).unwrap();
+    commit_inputs(&case, &["CLAUDE.md"]);
+    let removed = check();
+    assert_eq!(removed.status.code(), Some(1), "{}", stderr(&removed));
+    assert!(!stderr(&removed).contains("stoop: skip "));
+}
+
+#[test]
+fn an_empty_read_and_a_dirty_git_diff_cannot_reuse_a_clean_pass() {
+    let case = Case::new("metadata-guard");
+    let root = case.root();
+    support::git(&root, &["init", "-q"]);
+    case.file("input", b"");
+    commit_inputs(&case, &["input"]);
+    let check = |key, script| run(&case, key, script, &[("STOOP_NO_OUTPUTS", Path::new("1"))]);
+    let empty = check("empty", "cat input");
+    assert_recorded(&empty, &case, "empty");
+    assert_file_entry(&proof(&case, "empty"), "inputs", "input", b"");
+    case.file("input", b"nonempty");
+    commit_inputs(&case, &["input"]);
+    let filled = check("empty", "cat input");
+    assert_recorded(&filled, &case, "empty");
+    assert_eq!(filled.stdout, b"nonempty");
+
+    let diff = "git --no-optional-locks diff --exit-code -- input";
+    let clean = check("diff", diff);
+    assert_recorded(&clean, &case, "diff");
+    case.file("input", b"modified by an earlier step");
+    let dirty = check("diff", diff);
+    assert_eq!(dirty.status.code(), Some(1), "{}", stderr(&dirty));
+    assert!(String::from_utf8_lossy(&dirty.stdout).contains("+modified by an earlier step"));
+}
+
+#[test]
+fn copying_or_mapping_a_tracked_file_still_consumes_its_bytes() {
+    let case = Case::new("metadata-read");
+    support::git(&case.root(), &["init", "-q"]);
+    let commands = [
+        ("copy", "cp --reflink=never input copy && cat copy"),
+        (
+            "mmap",
+            r#"python3 -c 'import mmap,sys; f=open("input"); sys.stdout.buffer.write(mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ)[:])'"#,
+        ),
+    ];
+    for bytes in [&b"original"[..], b"updated content"] {
+        case.file("input", bytes);
+        commit_inputs(&case, &["input"]);
+        for (key, script) in commands {
+            let out = run(&case, key, script, &[("STOOP_NO_OUTPUTS", Path::new("1"))]);
+            assert_recorded(&out, &case, key);
+            assert_eq!(out.stdout, bytes);
+            assert_file_entry(&proof(&case, key), "inputs", "input", bytes);
+        }
+    }
+}
+
 #[test]
 fn inherited_stdout_in_checkout_runs_twice_without_a_proof() {
     let case = Case::new("inherited-stdout");

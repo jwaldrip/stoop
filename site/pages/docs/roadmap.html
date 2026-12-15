@@ -1,6 +1,6 @@
 <!--meta {"title": "Roadmap", "description": "Where stoop is going and what has shipped, from executable hashing to recent releases.", "lede": "Where it's going, and what has shipped.", "image": "08-eyas", "alt": "A young peregrine at the edge of its cliff nest, wings half open."}-->
 <h2 id="direction">The direction</h2>
-<p>Today stoop skips when every input is byte-equal to last time. The goal is to skip when the <em>effective</em> input is equal, loosening the rule only where it can be shown not to hide a change. Each step below either lets stoop skip more safely or makes it run more when it should.</p>
+<p>Stoop compares the bytes a command reads and the names it discovers. The next changes aim to distinguish edits that affect a result from changes to how a file is stored.</p>
 
 <h2 id="items">Planned</h2>
 <dl class="plain">
@@ -18,7 +18,12 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.16.1</h2>
+<h2 id="shipped">Released in 0.17.0</h2>
+<ul>
+  <li>A committed edit to a file a command only checked for existence can reuse the pass. Reading the file still counts its bytes. Adding a tracked file to a directory the command listed still makes it run. See <a href="how-it-works.html#trace">the example</a> and <a href="blind-spots.html#metadata">the limits</a>.</li>
+</ul>
+
+<h2 id="release-0-16-1">Released in 0.16.1</h2>
 <ul>
   <li>Changing CI runners no longer invalidates a check just because <code>HOSTNAME</code> changed. Local commands keep their usual behavior. Use <a href="environment.html"><code>--env HOSTNAME</code></a> when a result depends on the runner name.</li>
 </ul>
