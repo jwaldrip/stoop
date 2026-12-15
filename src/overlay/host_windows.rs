@@ -1336,6 +1336,14 @@ impl Host for WindowsHost {
         read_reparse(&entry.handle)
     }
 
+    fn note_read_access(&self, node: Node) {
+        if let Some(entry) = self.table.lock().unwrap().entries.get(&node) {
+            for alias in &entry.aliases {
+                self.recorder.note_read_access(&alias.path);
+            }
+        }
+    }
+
     fn read(&self, node: Node, offset: u64, buf: &mut [u8]) -> io::Result<(usize, bool)> {
         let table = self.table.lock().unwrap();
         let entry = table.get(node)?;

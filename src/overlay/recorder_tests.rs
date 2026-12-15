@@ -1128,6 +1128,26 @@ fn metadata_only_tracked_file_compares_current_index_not_old_bytes() {
 
 #[cfg(unix)]
 #[test]
+fn data_access_without_a_read_keeps_the_file_but_not_its_environment_mentions() {
+    let fixture = git_checkout(&[("d/a", b"BUILD_OPTIONS")], &["d/a"]);
+    let host = fixture.host();
+    let node = walk(&host, "d/a");
+    host.open(node, libc::O_RDONLY as u32).unwrap();
+    host.release(node);
+    let trace = host.finish();
+    let touch = trace.touched[&fixture.0.join("d/a")];
+    assert!(touch.read_access);
+    assert!(!touch.content);
+    let recorded =
+        crate::run::assemble(&fixture.0, &fixture.0, &trace, &Ignore::new(&[], None, &[])).unwrap();
+    assert!(recorded
+        .inputs
+        .iter()
+        .any(|i| i.path == "d/a" && i.id.starts_with("f:")));
+}
+
+#[cfg(unix)]
+#[test]
 fn metadata_presence_rejects_mode_changes_and_lost_index_entry() {
     use std::os::unix::fs::PermissionsExt;
     let fixture = git_checkout(&[("d/a", b"content")], &["d/a"]);

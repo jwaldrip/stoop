@@ -628,6 +628,9 @@ impl Files {
         if truncate {
             manager.emit(resolved.export, &resolved.canonical, 0x18);
         }
+        if attr.kind == Kind::File && access & 1 != 0 {
+            host.note_read_access(node);
+        }
         self.opened.insert(
             id,
             Open {

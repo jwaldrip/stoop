@@ -267,6 +267,11 @@ impl Host for VirtualHost {
             _ => Err(io::Error::from_raw_os_error(libc::EINVAL)),
         }
     }
+    fn note_read_access(&self, n: Node) {
+        if let Ok(real) = self.host_node(n) {
+            self.inner.note_read_access(real);
+        }
+    }
     fn read(&self, n: Node, off: u64, buf: &mut [u8]) -> io::Result<(usize, bool)> {
         match self.object(n)? {
             Object::Host(real) => self.inner.read(real, off, buf),

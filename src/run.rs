@@ -8885,10 +8885,17 @@ fn build_inputs_with(
             }
         }
     }
-    // A read under any spelling makes the physical key content-sensitive, regardless of candidate order.
+    // A read under any spelling wins. A data-capable open can also hide
+    // an EOF read, but it must not supply environment names on its own.
     let content_keys: HashSet<&str> = cands
         .iter()
-        .filter(|(_, _, _, _, _, content)| *content)
+        .filter(|(path, _, _, _, _, content)| {
+            *content
+                || trace
+                    .touched
+                    .get(path)
+                    .is_some_and(|touch| touch.read_access)
+        })
         .flat_map(|(_, key, _, _, physical, _)| {
             std::iter::once(key.as_str()).chain(physical.as_deref())
         })
@@ -9565,10 +9572,8 @@ mod tests {
         trace.touched.insert(
             root.join("file.txt"),
             trace::Touch {
-                readlinked: false,
                 read: true,
-                listed: false,
-                content: false,
+                ..Default::default()
             },
         );
         let mut phys = Physical::new(&root, &root);
@@ -9669,10 +9674,8 @@ mod tests {
         trace.touched.insert(
             root.join("sub/file.txt"),
             trace::Touch {
-                readlinked: false,
                 read: true,
-                listed: false,
-                content: false,
+                ..Default::default()
             },
         );
         let mut phys = Physical::new(&root, &root);

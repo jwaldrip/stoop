@@ -63,7 +63,13 @@ impl State {
                     Some((n, Ok(a))) => {
                         out.u32(0);
                         post(out, Some(n), Some(&a));
-                        out.u32(requested & access_rights(&a));
+                        let granted = requested & access_rights(&a);
+                        // NFSv3 sends ACCESS rather than OPEN. ACCESS3_READ
+                        // can precede a read the client answers from i_size.
+                        if a.kind == crate::overlay::Kind::File && granted & 1 != 0 {
+                            self.host.note_read_access(n);
+                        }
+                        out.u32(granted);
                     }
                     Some((_, Err(e))) => {
                         out.u32(status(&e));

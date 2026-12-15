@@ -336,6 +336,33 @@ fn an_empty_read_and_a_dirty_git_diff_cannot_reuse_a_clean_pass() {
 }
 
 #[test]
+fn a_read_past_eof_notices_when_a_nonempty_file_grows() {
+    let case = Case::new("read-beyond-eof");
+    let root = case.root();
+    support::git(&root, &["init", "-q"]);
+    case.file("input", b"a");
+    commit_inputs(&case, &["input"]);
+    let key = "past-eof";
+    let check = || {
+        run(
+            &case,
+            key,
+            r#"python3 -c 'import os,sys; f=os.open("input",os.O_RDONLY); sys.stdout.buffer.write(os.pread(f,1,8))'"#,
+            &[("STOOP_NO_OUTPUTS", Path::new("1"))],
+        )
+    };
+    let first = check();
+    assert_recorded(&first, &case, key);
+    assert!(first.stdout.is_empty());
+    assert_file_entry(&proof(&case, key), "inputs", "input", b"a");
+    case.file("input", b"abcdefghX");
+    commit_inputs(&case, &["input"]);
+    let grown = check();
+    assert_recorded(&grown, &case, key);
+    assert_eq!(grown.stdout, b"X");
+}
+
+#[test]
 fn copying_or_mapping_a_tracked_file_still_consumes_its_bytes() {
     let case = Case::new("metadata-read");
     support::git(&case.root(), &["init", "-q"]);
