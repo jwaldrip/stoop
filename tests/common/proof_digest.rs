@@ -110,6 +110,8 @@ struct ModelStoredProof {
     provenance: Option<ModelProvenance>,
     view: Option<String>,
     shell_identity: Option<ModelShellIdentity>,
+    command_identity: Option<String>,
+    actions_source: Option<String>,
     restore: Option<ModelRestore>,
 }
 
@@ -155,6 +157,17 @@ pub(crate) fn model_proof_digest(value: &Value) -> String {
         bytes.extend_from_slice(b",{\"shell_identity\":");
         serde_json::to_writer(&mut bytes, identity).unwrap();
         bytes.extend_from_slice(b"}]");
+    }
+    for (field, value) in [
+        ("command_identity", proof.command_identity),
+        ("actions_source", proof.actions_source),
+    ] {
+        if let Some(value) = value {
+            assert_eq!(bytes.pop(), Some(b']'));
+            bytes.push(b',');
+            serde_json::to_writer(&mut bytes, &BTreeMap::from([(field, value)])).unwrap();
+            bytes.push(b']');
+        }
     }
     if let Some(restore) = &proof.restore {
         assert_eq!(bytes.pop(), Some(b']'));
