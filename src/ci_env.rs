@@ -5,26 +5,42 @@
 
 use std::collections::BTreeSet;
 
-/// Provider markers needed in addition to the existing volatile-variable groups.
-const EXTRA_MARKERS: &[&str] = &[
+/// Each of these names identifies a CI environment on its own.
+const RUNNER_MARKERS: &[&str] = &[
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "CODEBUILD_BUILD_ID",
+    "BITBUCKET_BUILD_NUMBER",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "VERCEL",
+    "NETLIFY",
+    "CF_PAGES",
+    "BUILDKITE",
+    "TRAVIS",
+    "TF_BUILD",
+    "DRONE",
+    "WOODPECKER",
+    "SEMAPHORE",
+    "APPVEYOR",
+    "BITRISE_IO",
     "CLOUD_BUILD",
     "GOOGLE_CLOUD_BUILD",
     "CM_BUILD_ID",
-    "NETLIFY",
     "HUDSON_URL",
     "HUDSON_HOME",
-    "BUILD_ID",
-    "PROJECT_ID",
-    "PROJECT_NUMBER",
-    "LOCATION",
 ];
+
+const CLOUD_BUILD_MARKERS: &[&str] = &["BUILD_ID", "PROJECT_ID", "PROJECT_NUMBER", "LOCATION"];
 
 /// Capture marker names, not their values, once for a proof decision.
 pub(crate) fn markers() -> BTreeSet<String> {
     let mut markers = crate::volatile::markers_set();
     markers.extend(
-        EXTRA_MARKERS
+        RUNNER_MARKERS
             .iter()
+            .chain(CLOUD_BUILD_MARKERS)
             .filter(|name| std::env::var_os(name).is_some())
             .map(|name| (*name).to_owned()),
     );
@@ -46,8 +62,8 @@ pub(crate) fn runner_metadata(name: &str) -> bool {
 }
 
 pub(crate) fn is_ci(name: &str, markers: &BTreeSet<String>) -> bool {
-    if name == "CI"
-        || runner_metadata(name)
+    if runner_metadata(name)
+        || RUNNER_MARKERS.contains(&name)
         || [
             "GITLAB_",
             "CIRCLE_",
@@ -86,28 +102,7 @@ pub(crate) fn is_ci(name: &str, markers: &BTreeSet<String>) -> bool {
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
-        || [
-            "CIRCLECI",
-            "CIRRUS_CI",
-            "VERCEL",
-            "NETLIFY",
-            "CF_PAGES",
-            "BUILDKITE",
-            "TRAVIS",
-            "TF_BUILD",
-            "DRONE",
-            "WOODPECKER",
-            "SEMAPHORE",
-            "APPVEYOR",
-            "BITRISE_IO",
-            "CLOUD_BUILD",
-            "GOOGLE_CLOUD_BUILD",
-            "CM_BUILD_ID",
-            "GO_REVISION",
-            "GO_FROM_REVISION",
-            "GO_TO_REVISION",
-        ]
-        .contains(&name)
+        || matches!(name, "GO_REVISION" | "GO_FROM_REVISION" | "GO_TO_REVISION")
     {
         return true;
     }
@@ -121,7 +116,15 @@ pub(crate) fn is_ci(name: &str, markers: &BTreeSet<String>) -> bool {
     // An isolated BUILD_ID or PROJECT_ID is ordinary application configuration.
     let cloud_build = has("CLOUD_BUILD")
         || has("GOOGLE_CLOUD_BUILD")
-        || (has("BUILD_ID") && has("PROJECT_ID") && has("PROJECT_NUMBER") && has("LOCATION"));
+        || CLOUD_BUILD_MARKERS.iter().all(|marker| has(marker));
+
+    if name == "HOSTNAME" {
+        return jenkins
+            || teamcity
+            || cloud_build
+            || has("NAMESPACE_GITHUB_RUNTIME")
+            || RUNNER_MARKERS.iter().any(|marker| has(marker));
+    }
 
     ((jenkins || teamcity) && ["BUILD_ID", "BUILD_NUMBER", "BUILD_URL"].contains(&name))
         || (jenkins
@@ -326,9 +329,31 @@ mod tests {
         ] {
             assert!(is_ci(name, &builtins), "{name}");
         }
+        assert!(is_ci("HOSTNAME", &builtins));
         builtins.remove("LOCATION");
+        assert!(!is_ci("HOSTNAME", &builtins));
         assert!(!is_ci("BUILD_ID", &builtins));
         assert!(!is_ci("COMMIT_SHA", &builtins));
+    }
+
+    #[test]
+    fn hostname_is_runner_metadata_only_in_ci() {
+        for provider in [
+            "CI",
+            "GITHUB_ACTIONS",
+            "NAMESPACE_GITHUB_RUNTIME",
+            "GITLAB_CI",
+            "JENKINS_URL",
+            "TEAMCITY_VERSION",
+            "TF_BUILD",
+            "CODEBUILD_BUILD_ID",
+            "BUILDKITE",
+        ] {
+            assert!(is_ci("HOSTNAME", &marker(provider)), "{provider}");
+            assert!(!is_ci("APP_HOSTNAME", &marker(provider)), "{provider}");
+        }
+        assert!(!is_ci("HOSTNAME", &BTreeSet::new()));
+        assert!(!is_ci("HOSTNAME", &marker("STY")));
     }
 
     #[test]
@@ -342,7 +367,6 @@ mod tests {
             "AWS_REGION",
             "PATH",
             "STOOP_CACHE_DIR",
-            "HOSTNAME",
             "INVOCATION_ID",
             "JOURNAL_STREAM",
         ] {
