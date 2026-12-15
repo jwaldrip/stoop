@@ -411,15 +411,33 @@ jobs:
           scope: outputs-e2e-record
       - name: Evict the bundle through the cache API, then run again
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           log="$RUNNER_TEMP/e2e.log"
-          trap 'cat "$log" >&2 || true' ERR
+          trap 'echo "Eviction check failed at line $LINENO: $BASH_COMMAND" >&2; if test -s "$log"; then cat "$log" >&2; fi' ERR
           test "$STOOP_STORE_STATE" = restored
-          key="stoop-outputs-v2-$CONTENT"
-          count() { gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF" --jq .total_count; }
-          test "$(count)" = 1
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF" > /dev/null
-          test "$(count)" = 0
+          # Wait only for the cache listing to reflect the deletion. Never
+          # retry a failed API request, a delete, or the command under test.
+          evict() {
+            local kind=$1 key="stoop-outputs-v2-$2" endpoint count delay
+            endpoint="repos/$GITHUB_REPOSITORY/actions/caches?key=$key&ref=$GITHUB_REF"
+            count=$(gh api "$endpoint" --jq .total_count)
+            echo "$kind entries before eviction: $count"
+            test "$count" = 1
+            gh api -X DELETE "$endpoint" > /dev/null
+            for delay in 0 1 2 4 8; do
+              if (( delay )); then sleep "$delay"; fi
+              count=$(gh api "$endpoint" --jq .total_count)
+              echo "$kind entries after eviction: $count"
+              case "$count" in
+                0) return 0 ;;
+                1) continue ;;
+                *) return 1 ;;
+              esac
+            done
+            echo "$kind cache entry is still listed after deletion" >&2
+            return 1
+          }
+          evict bundle "$CONTENT"
           # Both misses must check the original proof. Recording the first rerun
           # can replace its log digest when stdout and stderr arrive in reverse order.
           export STOOP_NO_RECORD=1
@@ -434,11 +452,8 @@ jobs:
           test "$(cat out/a)" = "run $E2E_NONCE"
           echo 'With the bundle evicted the proof did not skip: the command ran'
           # Leave the exact outputs in place. Only the log should be missing.
-          logkey="stoop-outputs-v2-$LOG_CONTENT"
-          logcount() { gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$logkey&ref=$GITHUB_REF" --jq .total_count; }
-          test "$(logcount)" = 1
-          gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/caches?key=$logkey&ref=$GITHUB_REF" > /dev/null
-          test "$(logcount)" = 0
+          : > "$log"
+          evict log "$LOG_CONTENT"
           rm -rf .e2e-marker "$STOOP_OUTPUTS_STORE"
           test "$(cat out/a)" = "run $E2E_NONCE"
           test "$(cat out/sub/b)" = 'second file'
