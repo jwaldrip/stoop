@@ -29,8 +29,16 @@ jobs:
               '["ubuntu-latest","macos-latest","windows-latest"]'
             ) }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write # The deploy WIF trust requires main and the deployment workflow identity.
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # Windows has no published stoop binary; its checks run without the action.
+      - uses: jwaldrip/stoop@fa95fd8daf56ee4ce8a46ba8b9eb71eb43e8dfa3 # v0.17.1
+        if: runner.os != 'Windows'
+        with:
+          scope: action-${{ runner.os }}
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
@@ -43,13 +51,32 @@ jobs:
           else
             brew list --versions zstd >/dev/null 2>&1 || brew install zstd
           fi
+      # npm ci installs dependencies and the bundle comparison needs fresh output.
       - name: Build, and check that the committed bundles match
+        if: runner.os != 'Windows'
+        shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: |
+          (cd action && npm ci && npm run build)
+          git diff --exit-code action/dist prune/dist
+          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist)"
+      # Windows has no released stoop binary.
+      - name: Build and check bundles (Windows)
+        if: runner.os == 'Windows'
         shell: bash
         run: |
           (cd action && npm ci && npm run build)
           git diff --exit-code action/dist prune/dist
           test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist)"
       - name: Test
+        if: runner.os != 'Windows'
+        working-directory: action
+        shell: stoop sh {0}
+        run: npm test
+      # Windows has no released stoop binary.
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
         working-directory: action
         run: npm test
 
@@ -62,6 +89,7 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      # This binary is the branch under test for the action cache refusal fixtures.
       - name: Build stoop
         run: cargo build --release --locked
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
