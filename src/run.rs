@@ -391,7 +391,11 @@ fn recordable_argv(words: &[std::ffi::OsString]) -> Option<Vec<String>> {
         .collect()
 }
 
-fn default_key(argv: &[std::ffi::OsString], rel_cwd: &str, scope: Option<&str>) -> String {
+pub(crate) fn default_key(
+    argv: &[std::ffi::OsString],
+    rel_cwd: &str,
+    scope: Option<&str>,
+) -> String {
     let mut h = blake3::Hasher::new();
     for a in argv {
         h.update(a.as_encoded_bytes());

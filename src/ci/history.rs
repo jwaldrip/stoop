@@ -84,6 +84,13 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
                 "GET",
                 endpoint,
             ])
+            // gh refuses ANSI-bearing responses even on a pipe. Job logs
+            // stay in memory; none of their contents go to a terminal.
+            .args(
+                endpoint
+                    .ends_with("/logs")
+                    .then_some("--allow-escape-sequences"),
+            )
             .current_dir("/")
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_PAGER", "cat")

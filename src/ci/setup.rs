@@ -386,6 +386,9 @@ fn run(args: &[OsString]) -> Result<i32, String> {
                 }
                 for leg in &job.legs {
                     println!("  {}: {} ({})", job.id, leg.name, leg.key);
+                    if let Some(reason) = &leg.unresolved {
+                        println!("    unresolved: {reason}");
+                    }
                     for command in &leg.commands {
                         println!("    command: {command}");
                     }

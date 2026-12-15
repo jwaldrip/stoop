@@ -23,6 +23,8 @@ pub(crate) struct Entry {
 pub(crate) struct Leg {
     pub key: String,
     pub commands: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved: Option<String>,
     pub name: String,
     pub dimension: Option<String>,
     #[serde(skip)]
@@ -118,6 +120,9 @@ fn env(layers: [&Value; 3], leg: &Value) -> Result<BTreeMap<String, String>, Str
             continue;
         };
         for (name, value) in map.as_object().ok_or("dynamic environment")? {
+            if name == "STOOP_REPORT" && matches!(value.as_str(), Some("end" | "off")) {
+                continue;
+            }
             if !valid_id(name) || name.to_ascii_uppercase().starts_with("STOOP_") {
                 return Err("unsupported environment override".into());
             }
@@ -157,6 +162,48 @@ fn default<'a>(w: &'a Workflow, job: &'a Value, step: &'a Value, name: &str) -> 
     step.get(name)
         .or_else(|| job["defaults"]["run"].get(name))
         .or_else(|| w.root["defaults"]["run"].get(name))
+}
+
+// Decode only literal shell words. Globs, substitutions, redirections and
+// environment expansion need a real runner; never execute a user script here.
+fn literal_run(body: &str) -> Option<(crate::run::Opts, Vec<std::ffi::OsString>)> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for c in body.strip_prefix("stoop run ")?.chars() {
+        match (quote, c) {
+            (None, ' ' | '\t') => {
+                if started {
+                    words.push(std::ffi::OsString::from(std::mem::take(&mut word)));
+                    started = false;
+                }
+                continue;
+            }
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), _) if q == c => quote = None,
+            (Some('\''), _) => word.push(c),
+            (_, '$' | '`' | '\\' | '\n' | '\r' | '\0') => return None,
+            (
+                None,
+                '*' | '?' | '[' | ']' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '~' | '#' | '{'
+                | '}',
+            ) => return None,
+            _ => word.push(c),
+        }
+        started = true;
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(word.into());
+    }
+    let (opts, args) = crate::parse(&words).ok()?;
+    if args.is_empty() || opts.root.is_some() || opts.store.is_some() || opts.key.is_some() {
+        return None;
+    }
+    Some((opts, args))
 }
 
 fn leg_model(
@@ -202,8 +249,14 @@ fn leg_model(
         );
     }
     let name = display_name(id, job, &value)?;
-    let runner = scalar(&job["runs-on"], &value)?;
+    let runner =
+        if job["runs-on"] == "${{ matrix.leg.runner }}" && value["leg"]["runner"].is_array() {
+            value["leg"]["runner"].to_string()
+        } else {
+            scalar(&job["runs-on"], &value)?
+        };
     let mut commands = Vec::new();
+    let mut unresolved = None;
     let mut primary = Vec::new();
     let mut identities = Vec::new();
     let mut directories = Vec::new();
@@ -216,16 +269,33 @@ fn leg_model(
             .map(|s| scalar(s, &value))
             .transpose()?
             .unwrap_or_default();
-        if installed.is_some() && !shell.split_ascii_whitespace().any(|s| s == "stoop") {
+        let body = body.as_str().ok_or("invalid run step")?;
+        let ordinary = installed.is_some() && !shell.split_ascii_whitespace().any(|s| s == "stoop");
+        if ordinary && body != "${{ matrix.leg.run }}" && !body.starts_with("stoop run ") {
             continue;
         }
-        let body = matrix::render(body.as_str().ok_or("invalid run step")?, &value)?;
+        let body = matrix::render(body, &value)?;
+        let invocation = if ordinary {
+            if !body.starts_with("stoop run ") {
+                continue;
+            }
+            let Some(parsed) = literal_run(&body) else {
+                unresolved = Some("command arguments must be expanded on the runner".to_owned());
+                continue;
+            };
+            Some(parsed)
+        } else {
+            None
+        };
         let wd = default(w, job, step, "working-directory")
             .map(|s| scalar(s, &value))
             .transpose()?
             .unwrap_or_default();
         let cwd = cwd_key(&wd)?;
         let mut step_names = names.clone();
+        if let Some((opts, _)) = &invocation {
+            step_names.extend(opts.identity_env.iter().map(String::as_str));
+        }
         let mut opts = shell.split_ascii_whitespace();
         while let Some(option) = opts.next() {
             if option == "--identity-env" {
@@ -238,7 +308,14 @@ fn leg_model(
             .map(|s| (s.to_owned(), vars.get(s).cloned()))
             .collect();
         let identity = stepkey::identity_matrix(dimension.as_deref(), &selected)?;
-        let key = stepkey::sh_key(body.as_bytes(), &cwd, &[], identity.as_deref());
+        let key = if let Some((_, args)) = invocation {
+            stepkey::partition_key(
+                &crate::run::default_key(&args, &cwd, None),
+                identity.as_deref(),
+            )
+        } else {
+            stepkey::sh_key(body.as_bytes(), &cwd, &[], identity.as_deref())
+        };
         if !seen.insert(key.clone()) {
             return Err("duplicate command identity within job".into());
         }
@@ -255,8 +332,8 @@ fn leg_model(
         identities.push(identity);
         directories.push(cwd);
     }
-    if commands.is_empty() {
-        return Err("no Stoop shell command".into());
+    if commands.is_empty() && unresolved.is_none() {
+        return Err("no Stoop command".into());
     }
     // The universe, dependency gate and presentation labels aren't execution
     // identity. Adding a sibling must not rename existing work.
@@ -277,6 +354,7 @@ fn leg_model(
     Ok(Leg {
         key,
         commands,
+        unresolved,
         name,
         dimension,
         value,
@@ -348,6 +426,9 @@ fn eligible(
     gated: bool,
     legs: &[Leg],
 ) -> Result<(), String> {
+    if legs.iter().any(|l| l.unresolved.is_some()) {
+        return Err("one or more commands require runtime expansion".into());
+    }
     if !gated && (job.get("if").is_some() || job.get("needs").is_some()) {
         return Err("existing condition or dependencies".into());
     }

@@ -178,7 +178,7 @@ fn same_workflow(path: &str, current: &str, earlier: &str) -> bool {
         .args([
             "--no-replace-objects",
             "rev-parse",
-            "--end-of-options",
+            "--revs-only",
             &format!("{current}:{path}"),
             &format!("{earlier}:{path}"),
         ])

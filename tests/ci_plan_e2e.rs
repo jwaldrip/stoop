@@ -144,7 +144,7 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         &gh,
         r#"#!/bin/sh
 case "$6" in
-  */actions/jobs/20/logs) name=log;;
+  */actions/jobs/20/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log;;
   */actions/runs/10/attempts/1/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
   */actions/workflows/5) name=workflow;;
