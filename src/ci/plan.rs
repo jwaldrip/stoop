@@ -1,0 +1,770 @@
+//! Actions receipts name candidate command proofs. A log is neither a pass
+//! nor a substitute for checking the command's actual inputs at this commit.
+use super::{
+    history::{self, PastJob},
+    model::{self, Entry, Leg},
+};
+use crate::{
+    gha::{
+        context::GhCtx,
+        workflow::{self, Workflow},
+    },
+    gittree::GitTree,
+    job::{JobRecord, JobStore, RecordStatus, StepHow, StepRecord},
+    outputs_relay::{Batch, Client},
+    plan::{
+        eval::{self, PlanCtx, Prefilter},
+        spec::{JobSpec, StepSpec, Unverified},
+    },
+    proof::{self, Store},
+    run,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--what-if] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. --what-if keeps every job.";
+const PREFIX: &str = "stoop: ci-pass-v1 ";
+const MAX_OUTPUT: usize = 450 * 1024;
+
+fn hex(s: &str, n: usize) -> bool {
+    s.len() == n
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Never print the invocation, identity variables, matrix or proof body.
+pub(crate) fn receipt(outcome: &run::Outcome) {
+    let run::How::Recorded { proof } = &outcome.how else {
+        return;
+    };
+    let (Some(job), Some(sha)) = (run::env_str("GITHUB_JOB"), run::env_str("GITHUB_SHA")) else {
+        return;
+    };
+    if model::valid_id(&job)
+        && hex(&sha, 40)
+        && outcome.key.strip_prefix("sh-").is_some_and(|s| hex(s, 20))
+        && proof.strip_prefix("p-").is_some_and(|s| hex(s, 32))
+    {
+        eprintln!("{PREFIX}{job} {sha} {} {proof}", outcome.key);
+    }
+}
+
+/// Constructed only after native job success, an identical workflow blob,
+/// successful named steps, a verified log and matching proof fingerprints.
+pub(crate) struct VerifiedJob(JobRecord);
+impl VerifiedJob {
+    pub(crate) fn record(&self) -> &JobRecord {
+        &self.0
+    }
+}
+
+fn receipts(job: &PastJob, id: &str, keys: &[String], log: &str) -> Option<Vec<StepRecord>> {
+    let mut steps = Vec::new();
+    for line in log.lines() {
+        let Some((stamp, text)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some(receipt) = text.strip_prefix(PREFIX) else {
+            continue;
+        };
+        if !stamp.ends_with('Z') || !stamp.contains('T') {
+            return None;
+        }
+        let mut parts = receipt.split_ascii_whitespace();
+        if parts.next()? != id
+            || parts.next()? != job.sha
+            || keys.get(steps.len())? != parts.next()?
+        {
+            return None;
+        }
+        let digest = parts.next()?;
+        if !digest.strip_prefix("p-").is_some_and(|s| hex(s, 32)) || parts.next().is_some() {
+            return None;
+        }
+        steps.push(StepRecord {
+            key: keys[steps.len()].clone(),
+            proof: digest.to_owned(),
+            how: StepHow::Ran,
+        });
+    }
+    (!steps.is_empty() && steps.len() == keys.len()).then_some(steps)
+}
+
+#[derive(Default)]
+struct Options {
+    workflow: Option<String>,
+    plan: String,
+    matrices: BTreeMap<String, Value>,
+    what_if: bool,
+    format: String,
+    output: Option<PathBuf>,
+    max_age: u64,
+}
+
+fn options(args: &[OsString]) -> Result<Options, String> {
+    let mut opts = Options {
+        plan: run::env_str("GITHUB_JOB").unwrap_or_else(|| "stoop-plan".into()),
+        format: if std::env::var_os("GITHUB_OUTPUT").is_some() {
+            "github"
+        } else {
+            "text"
+        }
+        .into(),
+        max_age: run::DEFAULT_MAX_AGE,
+        ..Default::default()
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut next = || {
+            args.next()
+                .and_then(|s| s.to_str())
+                .ok_or("expected a UTF-8 option value")
+        };
+        match arg.to_str() {
+            Some("--workflow") => opts.workflow = Some(next()?.into()),
+            Some("--plan-job") => opts.plan = next()?.into(),
+            Some("--what-if") => opts.what_if = true,
+            Some("--format") => opts.format = next()?.into(),
+            Some("--output") => opts.output = Some(next()?.into()),
+            Some("--max-age") => opts.max_age = run::parse_age(next()?)?,
+            Some("--matrix") => {
+                model::add_matrix(&mut opts.matrices, next()?)?;
+            }
+            _ => return Err(HELP.into()),
+        }
+    }
+    if let Some(age) = run::env_str("STOOP_MAX_AGE") {
+        opts.max_age = opts.max_age.min(run::parse_age(&age)?);
+    }
+    if !matches!(opts.format.as_str(), "text" | "json" | "github")
+        || !model::valid_id(&opts.plan)
+        || !(1..=run::DEFAULT_MAX_AGE).contains(&opts.max_age)
+    {
+        return Err(HELP.into());
+    }
+    Ok(opts)
+}
+
+fn workflow_path(repo: &str) -> Option<String> {
+    let reference = run::env_str("GITHUB_WORKFLOW_REF")?;
+    let (path, _) = reference
+        .strip_prefix(repo)?
+        .strip_prefix('/')?
+        .split_once('@')?;
+    Some(path.to_owned())
+}
+
+fn valid_path(path: &str) -> bool {
+    path.strip_prefix(".github/workflows/").is_some_and(|s| {
+        (s.ends_with(".yml") || s.ends_with(".yaml"))
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+    })
+}
+
+fn same_workflow(path: &str, current: &str, earlier: &str) -> bool {
+    if !hex(current, 40) || !hex(earlier, 40) || !valid_path(path) {
+        return false;
+    }
+    let Ok(output) = Command::new("git")
+        .args([
+            "--no-replace-objects",
+            "rev-parse",
+            "--revs-only",
+            &format!("{current}:{path}"),
+            &format!("{earlier}:{path}"),
+        ])
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+    else {
+        return false;
+    };
+    let Ok(s) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+    let mut ids = s.lines();
+    let first = ids.next();
+    output.status.success()
+        && first.is_some_and(|s| hex(s, 40))
+        && first == ids.next()
+        && ids.next().is_none()
+}
+
+fn wired(w: &Workflow, entries: &[Entry], plan: &str) -> bool {
+    let job = &w.root["jobs"][plan];
+    if job["outputs"]["skip"] != "${{ steps.plan.outputs.skip }}" {
+        return false;
+    }
+    let Some(steps) = job["steps"].as_array() else {
+        return false;
+    };
+    let Some(last) = steps.last() else {
+        return false;
+    };
+    if last["id"] != "plan"
+        || last["run"] != "stoop plan --ci --format github"
+        || last["shell"] != "bash"
+        || last.get("if").is_some()
+        || last.get("continue-on-error").is_some()
+    {
+        return false;
+    }
+    if steps.iter().filter(|s| s["id"] == "plan").count() != 1 {
+        return false;
+    }
+    for entry in entries {
+        let other = &w.root["jobs"][&entry.id];
+        if entry.gated && entry.matrix.is_some() {
+            let output = format!("matrix-{}", entry.id);
+            if job["outputs"][&output] != format!("${{{{ steps.plan.outputs.{output} }}}}")
+                || !other["strategy"]["matrix"].is_string()
+            {
+                return false;
+            }
+        }
+        if !entry.gated
+            && (other["needs"] == plan
+                || other["needs"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v == plan)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+struct Sources<'a> {
+    repo: &'a str,
+    workflow: &'a Workflow,
+    history: Vec<PastJob>,
+    relay: Client,
+    scope: String,
+    deadline: Instant,
+    workflow_matches: BTreeMap<String, bool>,
+    ctx: PlanCtx<'a>,
+}
+
+impl Sources<'_> {
+    fn check(&mut self, id: &str, leg: &Leg) -> Result<String, String> {
+        if Instant::now() >= self.deadline {
+            return Err("budget exhausted".into());
+        }
+        let keys = &leg.commands;
+        let mut selected = None;
+        for job in self.history.iter().filter(|j| j.name == leg.name) {
+            if !job.success {
+                return Err("latest job or run did not pass".into());
+            }
+            if leg
+                .steps
+                .iter()
+                .any(|name| job.steps.iter().filter(|n| *n == name).count() != 1)
+            {
+                return Err("primary step missing or ambiguous".into());
+            }
+            if !*self
+                .workflow_matches
+                .entry(job.sha.clone())
+                .or_insert_with(|| {
+                    same_workflow(&self.workflow.path, self.ctx.tree.commit(), &job.sha)
+                })
+            {
+                return Err("workflow changed or source unavailable".into());
+            }
+            let log = history::job_log(self.repo, job.job_id, self.deadline)
+                .ok_or("original log unavailable")?;
+            if let Some(steps) = receipts(job, id, keys, &log) {
+                selected = Some((job, steps));
+                break;
+            }
+            // A runner can have reused a pass without making a new one.
+            // Search for its recording, but never step over failed work or
+            // accept a partial/mismatched receipt set.
+            if log.contains(PREFIX) || !log.contains("stoop: skip") {
+                return Err("no exact recorded step receipts".into());
+            }
+        }
+        let (job, steps) = selected.ok_or("no matching recording")?;
+        let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
+        let arch = if leg.runner.ends_with("-arm") {
+            "ARM64"
+        } else {
+            "X64"
+        };
+        let mut created = u64::MAX;
+        for (i, step) in steps.iter().enumerate() {
+            let key = &step.key;
+            if self.ctx.proofs.is_refused(key).unwrap_or(true) {
+                return Err("command pass refused".into());
+            }
+            let mut more = Some(false);
+            loop {
+                if Instant::now() >= self.deadline {
+                    return Err("budget exhausted".into());
+                }
+                let stored = self
+                    .ctx
+                    .proofs
+                    .load_checked(key)
+                    .map_err(|_| "unreadable proof")?;
+                if let Some(p) = stored.iter().find(|p| p.digest() == step.proof) {
+                    let identity = p.shell_identity.as_ref().ok_or("no shell identity")?;
+                    if p.actions_source.as_ref() != Some(&producer)
+                        || p.scope.as_deref() != Some(&self.scope)
+                        || p.cwd.as_ref() != Some(&leg.directories[i])
+                        || identity.matrix != leg.identities[i]
+                        || !identity.matches(key, &leg.directories[i], Some(&self.scope), &p.argv)
+                        || p.command_identity.is_some()
+                        || p.view.is_none()
+                        || self.ctx.proofs.is_refused(key).unwrap_or(true)
+                    {
+                        return Err("command proof identity mismatch".into());
+                    }
+                    created = created.min(p.created);
+                    break;
+                }
+                let continuation = more.take().ok_or("recorded proof unavailable")?;
+                let batch = self
+                    .relay
+                    .find_recorded_pass(key, continuation, self.deadline, job.run_id, arch)
+                    .map_err(|_| "proof relay unavailable")?;
+                if matches!(
+                    batch,
+                    Batch::Imported { more: true } | Batch::Miss { more: true }
+                ) {
+                    more = Some(true);
+                }
+            }
+        }
+        let spec = JobSpec {
+            workflow: self.workflow.name.clone(),
+            path: self.workflow.path.clone(),
+            job: id.to_owned(),
+            leg: leg.dimension.clone(),
+            key: Some(leg.key.clone()),
+            runs_on: json!(leg.runner),
+            needs: Vec::new(),
+            if_text: None,
+            steps: keys
+                .iter()
+                .enumerate()
+                .map(|(i, key)| StepSpec::Traced {
+                    index: i + 1,
+                    key: key.clone(),
+                    max_age: None,
+                    ignore: Vec::new(),
+                })
+                .collect(),
+            blocked: None,
+            actions: Vec::new(),
+            images: Vec::new(),
+        };
+        let source = VerifiedJob(JobRecord {
+            created,
+            started: 0,
+            status: Some(RecordStatus::Passed),
+            failed: None,
+            actions: BTreeMap::new(),
+            commit: Some(job.sha.clone()),
+            host: BTreeMap::new(),
+            event_path: self.ctx.event_path.clone(),
+            run: Some(format!("{}/{}", job.run_id, job.attempt)),
+            steps,
+            attest: None,
+            workflow_ref: None,
+            job_workflow_ref: None,
+        });
+        let verdict = eval::with_job_log(&spec, &mut self.ctx, &source);
+        if !verdict.skip {
+            return Err(serde_json::to_value(verdict.code)
+                .unwrap_or_default()
+                .as_str()
+                .unwrap_or("proof refused")
+                .to_owned());
+        }
+        if Instant::now() >= self.deadline {
+            return Err("budget exhausted".into());
+        }
+        Ok(job.url.clone())
+    }
+}
+
+struct Plan {
+    report: Value,
+    outputs: String,
+    summary: String,
+}
+
+// Keep the original literal universe unless at least one leg has a positive
+// decision. GitHub evaluates the job condition before evaluating its matrix.
+fn select(
+    entries: &[Entry],
+    what_if: bool,
+    mut check: impl FnMut(&str, &Leg) -> Result<String, String>,
+) -> Plan {
+    let mut jobs = Vec::new();
+    let mut skip = String::from(",");
+    let mut outputs = String::new();
+    let mut summary = String::from("### Stoop job plan\n\n");
+    for job in entries {
+        let mut run = Vec::new();
+        let mut rows = Vec::new();
+        for leg in &job.legs {
+            let result = match &job.reason {
+                Some(reason) => Err(reason.clone()),
+                None if !job.gated && !what_if => Err("not gated".into()),
+                None => check(&job.id, leg),
+            };
+            let omit = result.is_ok() && !what_if && job.gated;
+            if !omit {
+                run.push(&leg.value);
+            }
+            let action = if omit { "skip" } else { "run" };
+            let reason = result.as_ref().err().map_or("proved", String::as_str);
+            let source = result.as_ref().ok();
+            if let Some(url) = source {
+                let verb = if omit { "skip" } else { "would skip" };
+                summary.push_str(&format!(
+                    "* `{}` `{}`: {verb}, [original job log]({url})\n",
+                    job.id, leg.key
+                ));
+            } else {
+                summary.push_str(&format!(
+                    "* `{}` `{}`: run ({})\n",
+                    job.id,
+                    leg.key,
+                    crate::plan::output::escape(reason)
+                ));
+            }
+            rows.push(json!({"name":leg.name,"key":leg.key,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}));
+        }
+        if job.gated && job.reason.is_none() && !job.legs.is_empty() && !what_if {
+            if run.is_empty() {
+                skip.push_str(&job.id);
+                skip.push(',');
+            } else if job.matrix.is_some() && run.len() < job.legs.len() {
+                outputs.push_str(&format!("matrix-{}={}\n", job.id, json!({"include":run})));
+            }
+        }
+        if job.legs.is_empty() {
+            summary.push_str(&format!("* `{}`: run (not statically plannable)\n", job.id));
+        }
+        jobs.push(json!({"id":job.id,"gated":job.gated,"reason":job.reason,"legs":rows}));
+    }
+    outputs.push_str(&format!("skip={skip}\n"));
+    Plan {
+        report: json!({"schema":"stoop.ci.plan/1", "what_if":what_if, "skip":skip, "jobs":jobs}),
+        outputs,
+        summary,
+    }
+}
+
+fn execute(o: &Options) -> Result<Plan, String> {
+    let repo = run::env_str("GITHUB_REPOSITORY").unwrap_or_default();
+    let running = workflow_path(&repo);
+    let path = o
+        .workflow
+        .as_ref()
+        .or(running.as_ref())
+        .filter(|s| valid_path(s))
+        .ok_or("a .github/workflows path is required")?;
+    let text = fs::read_to_string(path).map_err(|_| "cannot read workflow")?;
+    super::edit::validate_yaml(&text)?;
+    let workflow = workflow::parse(path, &text)?;
+    let root = std::env::current_dir().map_err(|_| "working directory unavailable")?;
+    let dir = run::env_str("STOOP_STORE").map(PathBuf::from);
+    let scope = dir.as_deref().and_then(|d| run::shared_scope(&root, d));
+    let entries = model::inventory_with(
+        &workflow,
+        &o.plan,
+        &[],
+        &o.matrices,
+        scope.as_deref(),
+        &Default::default(),
+    )?;
+    let run_all = |reason: &str| Ok(select(&entries, o.what_if, |_, _| Err(reason.to_owned())));
+    if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"]
+        .iter()
+        .any(|k| run::env_switch(k, true))
+        || run::env_str("GITHUB_EVENT_NAME").as_deref() == Some("schedule")
+    {
+        return run_all("full run");
+    }
+    if !run::env_switch("GITHUB_ACTIONS", true)
+        || running.as_ref() != Some(path)
+        || run::env_str("GITHUB_JOB").as_deref() != Some(&o.plan)
+        || run::env_str("GITHUB_SERVER_URL").as_deref() != Some("https://github.com")
+        || (!o.what_if && !wired(&workflow, &entries, &o.plan))
+    {
+        return run_all("not the running planner workflow");
+    }
+    let Some(relay) = Client::peer() else {
+        return run_all("peer relay unavailable");
+    };
+    let mut tree = GitTree::load(&root, "HEAD").map_err(|_| "committed checkout unavailable")?;
+    let sha = tree.commit();
+    if run::env_str("GITHUB_SHA").as_deref() != Some(sha)
+        || run::env_str("GITHUB_WORKFLOW_SHA").as_deref() != Some(sha)
+    {
+        return run_all("checkout differs from workflow revision");
+    }
+    let committed = Command::new("git")
+        .args(["--no-replace-objects", "show", &format!("{sha}:{path}")])
+        .output()
+        .map_err(|_| "cannot read committed workflow")?;
+    if !committed.status.success() || committed.stdout != text.as_bytes() {
+        return run_all("uncommitted workflow");
+    }
+    let dir = dir.ok_or("missing Action proof store")?;
+    let scope = scope.ok_or("missing repository scope")?;
+    let current = run::env_str("GITHUB_RUN_ID")
+        .and_then(|v| v.parse().ok())
+        .ok_or("invalid run id")?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let history = match history::recent(&repo, path, current, o.max_age) {
+        Ok(history) => history,
+        Err(reason) => return run_all(&reason),
+    };
+    let gh = GhCtx::from_env()?;
+    let proofs = Store::new(dir.clone());
+    let jobs = JobStore::new(dir);
+    let ctx = PlanCtx {
+        tree: &mut tree,
+        proofs: &proofs,
+        jobs: &jobs,
+        check: &Unverified,
+        now: proof::now(),
+        max_age: o.max_age,
+        github_vars: gh.verified_vars(&o.plan),
+        salt: run::env_salt(),
+        event_path: run::env_str("GITHUB_EVENT_PATH"),
+        event: gh.event_id(),
+        explain: false,
+        prefilter: Prefilter::On,
+    };
+    let mut sources = Sources {
+        repo: &repo,
+        workflow: &workflow,
+        history,
+        relay,
+        scope,
+        deadline,
+        workflow_matches: BTreeMap::new(),
+        ctx,
+    };
+    Ok(select(&entries, o.what_if, |id, leg| {
+        sources.check(id, leg)
+    }))
+}
+
+fn append(name: &str, text: &str) -> Result<(), String> {
+    let dest = std::env::var_os(name).ok_or_else(|| format!("missing {name}"))?;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dest)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|_| format!("cannot write {name}"))
+}
+
+fn publish(o: &Options, plan: &Plan) -> Result<(), String> {
+    if let Some(path) = &o.output {
+        let bytes = serde_json::to_vec_pretty(&plan.report).map_err(|_| "cannot serialize plan")?;
+        fs::write(path, bytes).map_err(|_| "cannot write plan")?;
+    }
+    match o.format.as_str() {
+        "json" => println!("{}", plan.report),
+        "github" => {
+            if plan.outputs.len() > MAX_OUTPUT || plan.summary.len() > 1024 * 1024 {
+                return Err("plan exceeds GitHub output budget".into());
+            }
+            append("GITHUB_STEP_SUMMARY", &plan.summary)?;
+            append("GITHUB_OUTPUT", &plan.outputs)?;
+        }
+        _ => print!("{}", plan.summary),
+    }
+    Ok(())
+}
+
+pub(crate) fn cmd(args: &[OsString]) -> i32 {
+    if args.iter().any(|s| s == "--help" || s == "-h") {
+        println!("{HELP}");
+        return 0;
+    }
+    let o = match options(args) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("stoop plan --ci: {}", run::safe(&e));
+            return 2;
+        }
+    };
+    let plan = match execute(&o) {
+        Ok(plan) => plan,
+        Err(message) => {
+            eprintln!(
+                "stoop plan --ci: {}; running every job",
+                run::safe(&message)
+            );
+            return if o.format == "github" && append("GITHUB_OUTPUT", "skip=,\n").is_ok() {
+                0
+            } else {
+                1
+            };
+        }
+    };
+    // A failed write may have emitted only part of a matrix. Consumers
+    // ignore *all* outputs when the producer didn't finish successfully.
+    match publish(&o, &plan) {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("stoop plan --ci: {}", run::safe(&message));
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stepkey;
+    use std::collections::BTreeSet;
+
+    fn inventory() -> Vec<Entry> {
+        let text = r#"name: CI
+on: push
+jobs:
+  test:
+    name: Part ${{ matrix.n }}
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        n: [1, 2, 3, 4, 5]
+    env:
+      SHARD: ${{ matrix.n }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check
+        run: cargo test
+"#;
+        let plan = "stoop-plan";
+        let w = workflow::parse(".github/workflows/ci.yml", text).unwrap();
+        let declared = ["SHARD".to_owned()];
+        let optional = BTreeSet::from(["test".to_owned()]);
+        let before =
+            model::inventory_with(&w, plan, &declared, &BTreeMap::new(), None, &optional).unwrap();
+        let rendered = super::super::edit::render(
+            &w.path,
+            text,
+            &before,
+            &super::super::edit::Config {
+                plan,
+                runner: "ubuntu-latest",
+                pin: &"a".repeat(40),
+                version: None,
+                identity_env: &declared,
+                supplied: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let w = workflow::parse(&w.path, &rendered).unwrap();
+        let entries =
+            model::inventory_with(&w, plan, &[], &BTreeMap::new(), None, &BTreeSet::new()).unwrap();
+        assert!(wired(&w, &entries, plan));
+        assert_eq!(entries[0].legs.len(), 5);
+        assert_eq!(
+            entries[0]
+                .legs
+                .iter()
+                .map(|l| &l.commands[0])
+                .collect::<BTreeSet<_>>()
+                .len(),
+            5
+        );
+        for (i, leg) in entries[0].legs.iter().enumerate() {
+            let n = (i + 1).to_string();
+            let id = stepkey::identity_matrix(
+                Some(&format!("{{\"n\":{n}}}")),
+                &BTreeMap::from([("SHARD".to_owned(), Some(n))]),
+            )
+            .unwrap();
+            assert_eq!(
+                leg.commands[0],
+                stepkey::sh_key(b"cargo test", "", &[], id.as_deref())
+            );
+            assert_eq!(leg.commands, before[0].legs[i].commands);
+        }
+        entries
+    }
+
+    #[test]
+    fn a_partial_plan_preserves_only_unproven_legs_and_links_each_proof() {
+        let entries = inventory();
+        let url = "https://github.com/example/project/actions/runs/10/job/20";
+        let partial = select(&entries, false, |_, leg| {
+            if leg.value["n"] == 2 || leg.value["n"] == 4 {
+                Err("original log unavailable".into())
+            } else {
+                Ok(url.into())
+            }
+        });
+        assert_eq!(
+            partial.outputs,
+            "matrix-test={\"include\":[{\"n\":2},{\"n\":4}]}\nskip=,\n"
+        );
+        assert_eq!(partial.summary.matches(url).count(), 3);
+        assert_eq!(partial.report["jobs"][0]["legs"][1]["decision"], "run");
+        assert_eq!(partial.report["jobs"][0]["legs"][0]["log"], url);
+        let all = select(&entries, false, |_, _| Ok(url.into()));
+        assert_eq!(all.outputs, "skip=,test,\n");
+        let shadow = select(&entries, true, |_, _| Ok(url.into()));
+        assert_eq!(shadow.outputs, "skip=,\n");
+        assert_eq!(shadow.report["jobs"][0]["legs"][0]["would_skip"], true);
+        let none = select(&entries, false, |_, _| Err("inputs changed".into()));
+        assert_eq!(none.outputs, "skip=,\n");
+        assert!(!none.summary.contains(url));
+    }
+
+    #[test]
+    fn receipt_set_binds_each_command_in_order_to_the_prior_checkout() {
+        let job = PastJob {
+            run_id: 10,
+            attempt: 1,
+            job_id: 20,
+            sha: "a".repeat(40),
+            name: "Check".into(),
+            url: String::new(),
+            success: true,
+            steps: vec!["test".into()],
+        };
+        let keys = vec!["sh-one".into(), "sh-two".into()];
+        let receipt = |key: &str| {
+            format!(
+                "2026-01-01T00:00:00.000Z {PREFIX}test {} {key} p-{}\n",
+                job.sha,
+                "b".repeat(32)
+            )
+        };
+        let log = receipt("sh-one") + &receipt("sh-two");
+        assert!(receipts(&job, "test", &keys, &log).is_some());
+        for bad in [
+            String::new(),
+            receipt("sh-one"),
+            receipt("sh-two") + &receipt("sh-one"),
+            log.replace("sh-two", "sh-one"),
+            log.replace(&job.sha, &"c".repeat(40)),
+            log.clone() + &log,
+        ] {
+            assert!(receipts(&job, "test", &keys, &bad).is_none());
+        }
+        assert!(receipts(&job, "lint", &keys, &log).is_none());
+    }
+}

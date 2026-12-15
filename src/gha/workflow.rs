@@ -569,7 +569,7 @@ fn string<'a>(v: Option<&'a Value>, label: &str) -> Result<Option<&'a str>, Stri
     })
     .transpose()
 }
-fn cwd_key(s: &str) -> Result<String, String> {
+pub(crate) fn cwd_key(s: &str) -> Result<String, String> {
     let mut parts = Vec::new();
     for c in Path::new(s).components() {
         match c {
@@ -2746,6 +2746,8 @@ mod tests {
             cwd: Some(String::new()),
             scope: None,
             shell_identity: None,
+            command_identity: None,
+            actions_source: None,
             provenance: Some(crate::trace::Provenance::overlay()),
             env: BTreeMap::new(),
             inputs: vec![],

@@ -22,6 +22,8 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 | `stoop ls` | List recorded proofs and stores. The newest proof's recorded run time appears as `took D`, or `took ?` when unknown. |
 | `stoop stats [--json] [--store DIR]` | Show local checks, skips, savings and overhead for 1, 7 and 30 UTC days and all retained days. |
 | `stoop forget KEY` | Drop the key's local proofs and clear its refusal state. |
+| `stoop ci setup` | Preview workflow changes and job and command keys. Review before `--write`. `--check` reports drift. |
+| `stoop plan --ci --what-if` | Inspect Actions runner decisions without omitting work. Experimental. |
 | `stoop plan [options]` | Show which jobs of a GitHub Actions workflow would skip, and why. Experimental. |
 | `stoop pull` | Fetch the published proofs from the git remote once. |
 | `stoop prune` | Delete published proofs older than `--max-age`. Needs write access to the remote. |
@@ -87,7 +89,9 @@ After checkout, add `uses: jwaldrip/stoop@v0.15.0` once. Wrap each selected comm
 
 A job that can write the Actions cache uses the record role, whatever its ref or event; a job that cannot (a read-only cache mode) uses the check role, which uses proofs and runs misses without recording. `mode: shadow` runs even on a match; `mode: off` runs plainly. Give jobs `id-token: write` so the action can attest the stores they save; a check job never uses a store without a verified attestation. Any job in the repository with that permission can attest a store, and a verified store can be up to seven days old. GitHub scopes each cache to the ref that saved it, so the cache alone does not share proofs between pull requests or into the merge queue; the relay below shares passes regardless of duration. See https://stoop.build/docs/ci.html#github-actions for the full trust limits and examples.
 
-The action's setup and post need host network access, but the wrapped commands do not need network for stoop's integration. A sandbox must retain `STOOP_*`, `RUNNER_TEMP`, `GITHUB_*` and the installed binary on `PATH`. Use separate `STOOP_MATRIX` values for matrix legs with separate stores. The action is not compatible with experimental job planning.
+The action's setup and post need host network access, but the wrapped commands do not need network for stoop's integration. A sandbox must retain `STOOP_*`, `RUNNER_TEMP`, `GITHUB_*` and the installed binary on `PATH`. For matrix jobs, pass `matrix: ${{ toJSON(matrix) }}` to the action. If the matrix holds run-specific data, use a stable leg ID that includes the variant and shard. For other splits use `--identity-env NAME`. Setup can preview keys for a supplied matrix with `--matrix JOB=FILE`. Give `--repository OWNER/REPO` if the checkout has no GitHub origin.
+
+Only `stoop plan --ci` can use the Action's peer relay for job planning. It requires a verified job log and current matching proofs before any omission. Keep every matrix context unless none of the legs are required. In that case, `stoop ci setup --optional-matrix JOB` can filter the matrix. Do not use experimental planning for required checks.
 
 In a private repository the Action shares each successful command across refs, with its logs and output bundles (at most 8 MiB, kept one day by default). Reading needs `permissions: actions: read`. A public repository shares only with `relay: on`, because the payload holds plaintext command lines, paths and logs. `relay: off` turns it off. A racing Linux namespace command can exit early on a verified pass before it prints or writes. Windows runners do not share. See https://stoop.build/docs/ci.html#relay.
 

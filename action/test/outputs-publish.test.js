@@ -155,23 +155,30 @@ test('a list that cannot be read publishes nothing and does not throw', async ()
   assert.deepEqual((await printed(() => publishBundles(empty.options))).lines, [], 'nothing to publish is not news');
 });
 
-test('a cache that does not answer ends the publishing, and a late failure from it is not an unhandled rejection', async () => {
+test('a cache that does not answer ends the publishing, and a late failure from it is not an unhandled rejection', async (t) => {
   const unhandled = [];
   const record = (error) => unhandled.push(error);
   process.on('unhandledRejection', record);
   try {
+    const saving = Promise.withResolvers();
+    const cache = Promise.withResolvers();
     const f = await fixture([line(hex('a'), 1, 1), line(hex('b'), 1, 2)].join('\n'), {
       limits: {saveMs: 30},
-      save: () => new Promise((_, reject) => setTimeout(() => reject(new Error('late')), 300)),
+      save: () => { saving.resolve(); return cache.promise; },
     });
-    const started = Date.now();
-    const {result, lines} = await printed(() => publishBundles(f.options));
-    assert.ok(Date.now() - started < 250, 'it waited for the cache instead of for its own deadline');
+    // Exercise the save timer, not the time to create and read a directory on the host.
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const publishing = printed(() => publishBundles(f.options));
+    await saving.promise;
+    t.mock.timers.tick(30);
+    const {result, lines} = await publishing;
+    t.mock.timers.reset();
     assert.equal(result.failed, 1);
     assert.equal(result.saved, 0);
     assert.ok(!f.calls.includes('resolve bbbb'), 'no further bundle after a timeout');
     assert.ok(lines.some((text) => text.includes('no more bundles are saved by this job')), lines.join('\n'));
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    cache.reject(new Error('late'));
+    await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(unhandled, []);
 
     const lookup = await fixture(line(hex('a'), 1, 1), {limits: {probeMs: 20}, resolve: () => new Promise(() => {})});

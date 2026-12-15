@@ -1,0 +1,746 @@
+//! Read-only GitHub Actions history. A truncated or inconsistent listing is an error, never an
+//! empty history. Workflow runs are ordered by creation time; at most five pages are examined,
+//! and at most eight eligible source runs are retained. Each run's jobs must fit in three pages.
+//! Older runs end the search only after that order has been checked. API bodies and diagnostic
+//! output are never displayed.
+
+use serde_json::Value;
+use std::collections::HashSet;
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone)]
+pub(crate) struct PastJob {
+    pub run_id: u64,
+    pub attempt: u64,
+    pub job_id: u64,
+    pub sha: String,
+    pub name: String,
+    pub url: String,
+    pub success: bool,
+    pub steps: Vec<String>,
+}
+
+const MAX_BODY: usize = 4 * 1024 * 1024;
+const PER_PAGE: usize = 100;
+const MAX_RUN_PAGES: usize = 5;
+const MAX_JOB_PAGES: usize = 3;
+const MAX_SOURCE_RUNS: usize = 8;
+const DEADLINE: Duration = Duration::from_secs(45);
+
+struct GhChild(Child);
+impl Drop for GhChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+fn valid_repo(repo: &str) -> bool {
+    let parts: Vec<_> = repo.split('/').collect();
+    parts.len() == 2
+        && parts.iter().all(|s| {
+            !s.is_empty()
+                && *s != "."
+                && *s != ".."
+                && s.len() <= 100
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+        })
+}
+
+fn valid_workflow(path: &str) -> bool {
+    path.strip_prefix(".github/workflows/").is_some_and(|name| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && name.len() <= 255
+            && (name.ends_with(".yml") || name.ends_with(".yaml"))
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+    })
+}
+
+// Limit both wall time and response bytes. gh handles authentication and the HTTPS redirect for
+// job logs. The hostname is pinned, no shell or checkout executable is invoked, and no stderr or
+// response content is copied into errors. The reader drains concurrently so a full pipe cannot
+// prevent the deadline from killing the child.
+fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or("GitHub request timed out")?;
+    let mut child = GhChild(
+        Command::new("gh")
+            .args([
+                "api",
+                "--hostname",
+                "github.com",
+                "--method",
+                "GET",
+                endpoint,
+            ])
+            // gh refuses ANSI-bearing responses even on a pipe. Job logs
+            // stay in memory; none of their contents go to a terminal.
+            .args(
+                endpoint
+                    .ends_with("/logs")
+                    .then_some("--allow-escape-sequences"),
+            )
+            .current_dir("/")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_PAGER", "cat")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "GitHub request failed".to_string())?,
+    );
+    let mut stdout = child.0.stdout.take().ok_or("GitHub request failed")?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = (&mut stdout)
+            .take((MAX_BODY + 1) as u64)
+            .read_to_end(&mut bytes);
+        let _ = tx.send(result.map(|_| bytes));
+    });
+    let output = rx.recv_timeout(remaining.min(Duration::from_secs(15)));
+    if output.is_err() {
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        return Err("GitHub request timed out".into());
+    }
+    let bytes = output.unwrap().map_err(|_| "GitHub request failed")?;
+    if bytes.len() > MAX_BODY {
+        let _ = child.0.kill();
+        let _ = child.0.wait();
+        return Err("GitHub response exceeds limit".into());
+    }
+    // The pipe may close before the process exits, so continue enforcing the same deadline.
+    loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) if status.success() && bytes.len() <= MAX_BODY => return Ok(bytes),
+            Ok(Some(_)) | Err(_) => return Err("GitHub request failed".into()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.0.kill();
+                let _ = child.0.wait();
+                return Err("GitHub request timed out".into());
+            }
+        }
+    }
+}
+
+fn json(endpoint: &str, deadline: Instant) -> Result<Value, String> {
+    serde_json::from_slice(&get(endpoint, deadline)?).map_err(|_| "Invalid GitHub response".into())
+}
+
+fn num(v: &Value, key: &str) -> Result<u64, String> {
+    v.get(key)
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .ok_or_else(|| "Incomplete GitHub response".into())
+}
+fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control))
+        .ok_or_else(|| "Incomplete GitHub response".into())
+}
+fn repository_id(v: &Value, key: &str) -> Result<u64, String> {
+    num(v.get(key).ok_or("Incomplete GitHub response")?, "id")
+}
+fn sha(v: &Value) -> Result<String, String> {
+    let s = text(v, "head_sha")?;
+    if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid GitHub response".into());
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
+// GitHub returns UTC timestamps. Reject alternate or malformed forms rather than guessing.
+fn timestamp(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let n = |a: usize, z: usize| -> Option<i64> {
+        let digits = &b[a..z];
+        if !digits.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(digits).ok()?.parse().ok()
+    };
+    let (y, m, d, h, min, sec) = (
+        n(0, 4)?,
+        n(5, 7)?,
+        n(8, 10)?,
+        n(11, 13)?,
+        n(14, 16)?,
+        n(17, 19)?,
+    );
+    if y < 1970 || !(1..=12).contains(&m) || h > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if d < 1 || d > days[(m - 1) as usize] {
+        return None;
+    }
+    let yy = y - i64::from(m <= 2);
+    let era = yy / 400;
+    let yoe = yy - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let days_since_epoch = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+    u64::try_from(days_since_epoch * 86400 + h * 3600 + min * 60 + sec).ok()
+}
+
+pub(crate) fn recent(
+    repo: &str,
+    workflow: &str,
+    current_run: u64,
+    max_age: u64,
+) -> Result<Vec<PastJob>, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Invalid system clock")?
+        .as_secs();
+    let deadline = Instant::now() + DEADLINE;
+    recent_with(repo, workflow, current_run, max_age, now, |endpoint| {
+        json(endpoint, deadline)
+    })
+}
+
+fn recent_with<F>(
+    repo: &str,
+    workflow: &str,
+    current_run: u64,
+    max_age: u64,
+    now: u64,
+    mut fetch: F,
+) -> Result<Vec<PastJob>, String>
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    if !valid_repo(repo) || !valid_workflow(workflow) || current_run == 0 {
+        return Err("Invalid GitHub history request".into());
+    }
+    let base = format!("/repos/{repo}");
+    let r = fetch(&base)?;
+    let repo_id = num(&r, "id")?;
+    if !text(&r, "full_name")?.eq_ignore_ascii_case(repo) {
+        return Err("GitHub repository mismatch".into());
+    }
+    let current = fetch(&format!("{base}/actions/runs/{current_run}"))?;
+    let workflow_id = num(&current, "workflow_id")?;
+    if num(&current, "id")? != current_run
+        || repository_id(&current, "repository")? != repo_id
+        || text(&current, "path")? != workflow
+    {
+        return Err("GitHub workflow mismatch".into());
+    }
+    let wf = fetch(&format!("{base}/actions/workflows/{workflow_id}"))?;
+    if num(&wf, "id")? != workflow_id || text(&wf, "path")? != workflow {
+        return Err("GitHub workflow mismatch".into());
+    }
+    let cutoff = now.saturating_sub(max_age);
+    let mut out = Vec::new();
+    let mut seen_runs = HashSet::new();
+    let mut previous_time = u64::MAX;
+    let mut source_runs = 0usize;
+    let mut finished = false;
+    'pages: for page in 1..=MAX_RUN_PAGES {
+        let listing = fetch(&format!("{base}/actions/workflows/{workflow_id}/runs?status=completed&per_page={PER_PAGE}&page={page}"))?;
+        let total = listing
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .ok_or("Incomplete GitHub response")?;
+        let runs = listing
+            .get("workflow_runs")
+            .and_then(Value::as_array)
+            .ok_or("Incomplete GitHub response")?;
+        if runs.len() > PER_PAGE {
+            return Err("Invalid GitHub response".into());
+        }
+        let mut older = false;
+        for run in runs {
+            let created = timestamp(text(run, "created_at")?).ok_or("Invalid GitHub timestamp")?;
+            if created > previous_time {
+                return Err("Unordered GitHub history".into());
+            }
+            previous_time = created;
+            let id = num(run, "id")?;
+            if !seen_runs.insert(id) {
+                return Err("Duplicate GitHub run".into());
+            }
+            if created > now {
+                return Err("Future GitHub run".into());
+            }
+            if created < cutoff {
+                older = true;
+                continue;
+            }
+            if id == current_run {
+                continue;
+            }
+            // Unknown events cannot establish a reusable checkout. Pull requests are intentionally
+            // excluded because their API head SHA is not necessarily the merge checkout SHA.
+            if !matches!(text(run, "event")?, "push" | "merge_group") {
+                continue;
+            }
+            if num(run, "workflow_id")? != workflow_id
+                || text(run, "path")? != workflow
+                || repository_id(run, "repository")? != repo_id
+                || repository_id(run, "head_repository")? != repo_id
+                || text(run, "status")? != "completed"
+            {
+                return Err("Inconsistent GitHub run".into());
+            }
+            let attempt = num(run, "run_attempt")?;
+            let commit = sha(run)?;
+            let conclusion = text(run, "conclusion")?;
+            let run_success = conclusion == "success";
+            let mut ids = HashSet::new();
+            let mut names = HashSet::new();
+            let mut fetched = 0usize;
+            let mut expected = None;
+            for job_page in 1..=MAX_JOB_PAGES {
+                let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={PER_PAGE}&page={job_page}"))?;
+                let total = listing
+                    .get("total_count")
+                    .and_then(Value::as_u64)
+                    .ok_or("Incomplete GitHub response")? as usize;
+                if total > MAX_JOB_PAGES * PER_PAGE || expected.is_some_and(|n| n != total) {
+                    return Err("Incomplete GitHub jobs".into());
+                }
+                expected = Some(total);
+                let jobs = listing
+                    .get("jobs")
+                    .and_then(Value::as_array)
+                    .ok_or("Incomplete GitHub response")?;
+                if jobs.len() > PER_PAGE || fetched + jobs.len() > total {
+                    return Err("Invalid GitHub jobs".into());
+                }
+                for job in jobs {
+                    let job_id = num(job, "id")?;
+                    if !ids.insert(job_id)
+                        || num(job, "run_id")? != id
+                        || num(job, "run_attempt")? != attempt
+                    {
+                        return Err("Inconsistent GitHub job".into());
+                    }
+                    let name = text(job, "name")?.to_owned();
+                    if !names.insert(name.clone()) {
+                        return Err("Ambiguous GitHub job names".into());
+                    }
+                    let status = text(job, "status")?;
+                    let job_conclusion =
+                        job.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                    // A skipped job is not evidence of either execution or failure.
+                    if status == "completed" && job_conclusion == "skipped" {
+                        continue;
+                    }
+                    let steps = job
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .ok_or("Incomplete GitHub steps")?;
+                    let mut step_names = Vec::new();
+                    let mut step_numbers = HashSet::new();
+                    let mut steps_success = true;
+                    for step in steps {
+                        if !step_numbers.insert(num(step, "number")?) {
+                            return Err("Invalid GitHub steps".into());
+                        }
+                        let step_name = text(step, "name")?;
+                        let step_status = text(step, "status")?;
+                        let step_conclusion =
+                            step.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                        if step_status != "completed"
+                            || !matches!(step_conclusion, "success" | "skipped")
+                        {
+                            steps_success = false;
+                        }
+                        if step_status == "completed" && step_conclusion == "success" {
+                            step_names.push(step_name.to_owned());
+                        }
+                    }
+                    let success = run_success
+                        && status == "completed"
+                        && job_conclusion == "success"
+                        && steps_success
+                        && !step_names.is_empty();
+                    out.push(PastJob {
+                        run_id: id,
+                        attempt,
+                        job_id,
+                        sha: commit.clone(),
+                        name,
+                        url: format!("https://github.com/{repo}/actions/runs/{id}/job/{job_id}"),
+                        success,
+                        steps: step_names,
+                    });
+                }
+                fetched += jobs.len();
+                if fetched == total {
+                    break;
+                }
+                if jobs.is_empty() {
+                    return Err("Incomplete GitHub jobs".into());
+                }
+            }
+            if fetched != expected.unwrap_or(0) {
+                return Err("Incomplete GitHub jobs".into());
+            }
+            // A rerun may have started while its jobs were paged. Do not use an older attempt.
+            let final_run = fetch(&format!("{base}/actions/runs/{id}"))?;
+            if num(&final_run, "id")? != id
+                || num(&final_run, "run_attempt")? != attempt
+                || num(&final_run, "workflow_id")? != workflow_id
+                || text(&final_run, "path")? != workflow
+                || repository_id(&final_run, "repository")? != repo_id
+                || repository_id(&final_run, "head_repository")? != repo_id
+                || text(&final_run, "status")? != "completed"
+                || text(&final_run, "conclusion")? != conclusion
+                || sha(&final_run)? != commit
+            {
+                return Err("GitHub run changed during lookup".into());
+            }
+            source_runs += 1;
+            if source_runs == MAX_SOURCE_RUNS {
+                finished = true;
+                break 'pages;
+            }
+        }
+        if older {
+            finished = true;
+            break;
+        }
+        if runs.len() < PER_PAGE {
+            if total > ((page - 1) * PER_PAGE + runs.len()) as u64 {
+                return Err("Incomplete GitHub runs".into());
+            }
+            finished = true;
+            break;
+        }
+    }
+    if !finished {
+        return Err("GitHub history exceeds page limit".into());
+    }
+    Ok(out)
+}
+
+fn is_log(bytes: &[u8]) -> bool {
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    if s.contains('\0') {
+        return false;
+    }
+    // An Actions job log is timestamped text, not an API error page, JSON object or empty 200.
+    s.lines().any(|line| {
+        let Some((stamp, rest)) = line.split_once(' ') else {
+            return false;
+        };
+        let Some((date, fraction)) = stamp.split_once('.') else {
+            return false;
+        };
+        let Some(frac) = fraction.strip_suffix('Z') else {
+            return false;
+        };
+        !frac.is_empty()
+            && frac.bytes().all(|b| b.is_ascii_digit())
+            && timestamp(&format!("{date}Z")).is_some()
+            && !rest.trim().is_empty()
+    })
+}
+
+pub(crate) fn job_log(repo: &str, job_id: u64, deadline: Instant) -> Option<String> {
+    job_log_with(repo, job_id, |endpoint| get(endpoint, deadline))
+}
+
+fn job_log_with<F>(repo: &str, job_id: u64, fetch: F) -> Option<String>
+where
+    F: FnOnce(&str) -> Result<Vec<u8>, String>,
+{
+    if !valid_repo(repo) || job_id == 0 {
+        return None;
+    }
+    let bytes = fetch(&format!("/repos/{repo}/actions/jobs/{job_id}/logs")).ok()?;
+    if !is_log(&bytes) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    const REPO: &str = "example/project";
+    const WORKFLOW: &str = ".github/workflows/ci.yml";
+    const NOW: u64 = 1_704_153_600;
+
+    fn fixtures() -> HashMap<String, Value> {
+        let base = format!("/repos/{REPO}");
+        let run = json!({
+            "id": 10, "workflow_id": 5, "path": WORKFLOW,
+            "created_at": "2024-01-01T00:00:00Z", "event": "push",
+            "repository": {"id": 1}, "head_repository": {"id": 1},
+            "status": "completed", "conclusion": "success", "run_attempt": 2,
+            "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        });
+        HashMap::from([
+            (base.clone(), json!({"id": 1, "full_name": REPO})),
+            (
+                format!("{base}/actions/runs/99"),
+                json!({
+                    "id": 99, "workflow_id": 5, "path": WORKFLOW, "repository": {"id": 1}
+                }),
+            ),
+            (
+                format!("{base}/actions/workflows/5"),
+                json!({"id": 5, "path": WORKFLOW}),
+            ),
+            (
+                format!("{base}/actions/workflows/5/runs?status=completed&per_page=100&page=1"),
+                json!({"total_count": 1, "workflow_runs": [run.clone()]}),
+            ),
+            (format!("{base}/actions/runs/10"), run),
+            (
+                format!("{base}/actions/runs/10/attempts/2/jobs?per_page=100&page=1"),
+                json!({
+                    "total_count": 1, "jobs": [{
+                        "id": 20, "run_id": 10, "run_attempt": 2, "name": "test (linux)",
+                        "status": "completed", "conclusion": "success",
+                        "steps": [{"number": 1, "name": "test", "status": "completed", "conclusion": "success"}]
+                    }]
+                }),
+            ),
+        ])
+    }
+
+    fn run(f: &HashMap<String, Value>, age: u64) -> Result<Vec<PastJob>, String> {
+        recent_with(REPO, WORKFLOW, 99, age, NOW, |path| {
+            f.get(path)
+                .cloned()
+                .ok_or_else(|| "fixture missing".to_owned())
+        })
+    }
+
+    fn run_list(f: &mut HashMap<String, Value>) -> &mut Value {
+        f.get_mut(&format!(
+            "/repos/{REPO}/actions/workflows/5/runs?status=completed&per_page=100&page=1"
+        ))
+        .unwrap()
+    }
+
+    fn jobs(f: &mut HashMap<String, Value>) -> &mut Value {
+        f.get_mut(&format!(
+            "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=1"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn successful_exact_attempt_is_returned() {
+        let result = run(&fixtures(), 100_000).unwrap();
+        assert_eq!(result.len(), 1);
+        let job = &result[0];
+        assert!(job.success);
+        assert_eq!((job.run_id, job.attempt, job.job_id), (10, 2, 20));
+        assert_eq!(job.name, "test (linux)");
+        assert_eq!(job.sha, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(job.steps, ["test"]);
+        assert_eq!(
+            job.url,
+            "https://github.com/example/project/actions/runs/10/job/20"
+        );
+    }
+
+    #[test]
+    fn repository_workflow_attempt_and_checkout_must_match() {
+        let mut f = fixtures();
+        f.get_mut(&format!("/repos/{REPO}")).unwrap()["full_name"] = json!("other/project");
+        assert!(run(&f, 100_000).is_err());
+
+        let mut f = fixtures();
+        f.get_mut(&format!("/repos/{REPO}/actions/runs/99"))
+            .unwrap()["path"] = json!(".github/workflows/other.yml");
+        assert!(run(&f, 100_000).is_err());
+
+        let mut f = fixtures();
+        jobs(&mut f)["jobs"][0]["run_attempt"] = json!(1);
+        assert!(run(&f, 100_000).is_err());
+
+        let mut f = fixtures();
+        run_list(&mut f)["workflow_runs"][0]["head_repository"]["id"] = json!(2);
+        assert!(run(&f, 100_000).is_err());
+
+        let mut f = fixtures();
+        run_list(&mut f)["workflow_runs"][0]["event"] = json!("pull_request");
+        assert!(run(&f, 100_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn incomplete_stale_future_and_rerun_evidence_fails_wide() {
+        assert!(run(&fixtures(), 10).unwrap().is_empty());
+
+        let mut f = fixtures();
+        run_list(&mut f)["workflow_runs"][0]["created_at"] = json!("2024-01-03T00:00:00Z");
+        assert!(run(&f, 200_000).is_err());
+
+        let mut f = fixtures();
+        jobs(&mut f)["total_count"] = json!(2);
+        assert!(run(&f, 100_000).is_err());
+
+        let mut f = fixtures();
+        run_list(&mut f)["total_count"] = json!(2);
+        assert!(run(&f, 100_000).is_err());
+
+        let mut f = fixtures();
+        f.get_mut(&format!("/repos/{REPO}/actions/runs/10"))
+            .unwrap()["run_attempt"] = json!(3);
+        assert!(run(&f, 100_000).is_err());
+    }
+
+    #[test]
+    fn unsuccessful_run_job_and_steps_never_prove_success() {
+        let mut f = fixtures();
+        jobs(&mut f)["jobs"][0]["conclusion"] = json!("failure");
+        assert!(!run(&f, 100_000).unwrap()[0].success);
+
+        let mut f = fixtures();
+        jobs(&mut f)["jobs"][0]["steps"][0]["conclusion"] = json!(null);
+        assert!(!run(&f, 100_000).unwrap()[0].success);
+
+        let mut f = fixtures();
+        jobs(&mut f)["jobs"][0]["steps"] = json!([]);
+        assert!(!run(&f, 100_000).unwrap()[0].success);
+
+        let mut f = fixtures();
+        run_list(&mut f)["workflow_runs"][0]["conclusion"] = json!("failure");
+        f.get_mut(&format!("/repos/{REPO}/actions/runs/10"))
+            .unwrap()["conclusion"] = json!("failure");
+        assert!(!run(&f, 100_000).unwrap()[0].success);
+    }
+
+    #[test]
+    fn logs_must_be_fetched_and_have_timestamped_content() {
+        assert!(job_log_with(REPO, 20, |_| Err("404".into())).is_none());
+        assert!(job_log_with(REPO, 20, |_| Ok(vec![])).is_none());
+        assert!(job_log_with(REPO, 20, |_| Ok(b"<html>not found</html>".to_vec())).is_none());
+        assert!(job_log_with(REPO, 20, |_| Ok(br#"{"message":"Not Found"}"#.to_vec())).is_none());
+        assert!(job_log_with(REPO, 20, |_| Ok(b"not a real log".to_vec())).is_none());
+        assert_eq!(
+            job_log_with(REPO, 20, |path| {
+                assert_eq!(path, "/repos/example/project/actions/jobs/20/logs");
+                Ok(b"2024-01-01T00:00:00.0000000Z step started\n".to_vec())
+            })
+            .as_deref(),
+            Some("2024-01-01T00:00:00.0000000Z step started\n")
+        );
+        assert!(job_log_with("example/project/else", 20, |_| panic!(
+            "invalid repo must not fetch"
+        ))
+        .is_none());
+        assert!(job_log_with(REPO, 0, |_| panic!("invalid id must not fetch")).is_none());
+    }
+
+    #[test]
+    fn skipped_jobs_are_omitted_and_optional_skipped_steps_are_allowed() {
+        let mut f = fixtures();
+        jobs(&mut f)["jobs"][0]["conclusion"] = json!("skipped");
+        jobs(&mut f)["jobs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("steps");
+        assert!(run(&f, 100_000).unwrap().is_empty());
+
+        let mut f = fixtures();
+        jobs(&mut f)["jobs"][0]["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "number": 2, "name": "optional", "status": "completed", "conclusion": "skipped"
+            }));
+        let result = run(&f, 100_000).unwrap();
+        assert!(result[0].success);
+        assert_eq!(result[0].steps, ["test"]);
+    }
+
+    #[test]
+    fn busy_history_returns_bounded_recent_prefix_with_failures() {
+        let mut f = fixtures();
+        let mut runs = Vec::new();
+        for id in 10..110 {
+            let mut item = f[&format!("/repos/{REPO}/actions/runs/10")].clone();
+            item["id"] = json!(id);
+            if id == 11 {
+                item["conclusion"] = json!("failure");
+            }
+            runs.push(item.clone());
+            if id < 18 {
+                f.insert(format!("/repos/{REPO}/actions/runs/{id}"), item);
+                let mut job = f
+                    [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=1")]
+                    .clone();
+                job["jobs"][0]["run_id"] = json!(id);
+                job["jobs"][0]["id"] = json!(id + 100);
+                f.insert(
+                    format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=100&page=1"),
+                    job,
+                );
+            }
+        }
+        run_list(&mut f)["total_count"] = json!(900);
+        run_list(&mut f)["workflow_runs"] = json!(runs);
+        let result = run(&f, 100_000).unwrap();
+        assert_eq!(result.len(), 8);
+        assert!(result[0].success);
+        assert!(!result[1].success);
+    }
+
+    #[test]
+    fn rejects_duplicate_or_missing_jobs_and_names() {
+        let mut f = fixtures();
+        let first = jobs(&mut f)["jobs"][0].clone();
+        jobs(&mut f)["jobs"].as_array_mut().unwrap().push(first);
+        jobs(&mut f)["total_count"] = json!(2);
+        assert!(run(&f, 100_000).is_err());
+
+        let mut f = fixtures();
+        jobs(&mut f)["jobs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("steps");
+        assert!(run(&f, 100_000).is_err());
+    }
+}

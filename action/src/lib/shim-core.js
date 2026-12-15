@@ -5,7 +5,7 @@ import {spawnSync as spawnBatchSync} from 'cross-spawn';
 import {safe} from './log.js';
 
 const values = new Set(['--key', '--root', '--store', '--restore', '--outputs-store', '--grace', '--env',
-  '--ignore', '--ignore-env', '--env-mention-ignore', '--max-age', '--observer', '--probe', '--sync', '--status-fd']);
+  '--ignore', '--ignore-env', '--env-mention-ignore', '--identity-env', '--max-age', '--observer', '--probe', '--sync', '--status-fd']);
 const noRun = new Set(['summary', 'prune', 'pull', 'push', 'forget', 'status', 'ls', 'plan',
   'mcp', 'report', 'help', 'version', '-h', '--help', '-V', '--version']);
 
@@ -91,6 +91,14 @@ export function runShim(argv, env = process.env) {
     return 1;
   }
   if (first === 'store') return ['verify', 'attest'].includes(argv[1]) ? 1 : 0;
+  if (first === 'ci') {
+    console.error('stoop: cannot run ci: stoop is not installed');
+    return 1;
+  }
+  if (first === 'plan' && argv.includes('--ci')) {
+    console.error('stoop: cannot plan CI: stoop is not installed; running all work');
+    return 0;
+  }
   if (noRun.has(first)) return 0;
   const shell = first === 'sh';
   let i = first === 'run' || shell ? 1 : 0;

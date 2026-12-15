@@ -39,9 +39,17 @@ enum PeerRequest<'a> {
         key: &'a str,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         more: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<RecordedSource<'a>>,
     },
     #[serde(rename = "pass-publish")]
     Publish { key: &'a str, proof: &'a str },
+}
+
+#[derive(Serialize)]
+struct RecordedSource<'a> {
+    run_id: u64,
+    arch: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -119,9 +127,37 @@ impl Client {
         end: Instant,
     ) -> Result<Batch, String> {
         loop {
-            match self.request(&PeerRequest::Find { key, more }, end)? {
+            match self.request(
+                &PeerRequest::Find {
+                    key,
+                    more,
+                    source: None,
+                },
+                end,
+            )? {
                 // The provider can spend a batch on expired or refused artifacts.
                 // Advance without repeating the local file scan for an empty batch.
+                Batch::Miss { more: true } if Instant::now() < end => more = true,
+                batch => return Ok(batch),
+            }
+        }
+    }
+
+    /// Imports candidates from one recorded workflow run and runner architecture.
+    pub(crate) fn find_recorded_pass(
+        &self,
+        key: &str,
+        mut more: bool,
+        end: Instant,
+        run_id: u64,
+        arch: &str,
+    ) -> Result<Batch, String> {
+        if run_id == 0 || run_id > 9_007_199_254_740_991 || !matches!(arch, "X64" | "ARM64") {
+            return Err("invalid recorded source".into());
+        }
+        loop {
+            let source = Some(RecordedSource { run_id, arch });
+            match self.request(&PeerRequest::Find { key, more, source }, end)? {
                 Batch::Miss { more: true } if Instant::now() < end => more = true,
                 batch => return Ok(batch),
             }
@@ -347,6 +383,32 @@ mod tests {
         ));
         worker.join().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recorded_find_serializes_only_the_selected_source() {
+        let request = PeerRequest::Find {
+            key: "test",
+            more: true,
+            source: Some(RecordedSource {
+                run_id: 42,
+                arch: "ARM64",
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({"op": "pass-find", "key": "test", "more": true,
+                "source": {"run_id": 42, "arch": "ARM64"}})
+        );
+        let ordinary = PeerRequest::Find {
+            key: "test",
+            more: false,
+            source: None,
+        };
+        assert_eq!(
+            serde_json::to_value(ordinary).unwrap(),
+            serde_json::json!({"op": "pass-find", "key": "test"})
+        );
     }
 
     #[test]

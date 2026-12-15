@@ -4,6 +4,7 @@ compile_error!("fault-injection is not available in release builds");
 mod attest;
 #[cfg_attr(not(unix), allow(dead_code))]
 mod capture_guard;
+mod ci;
 mod ci_env;
 mod env_relevance;
 mod envopts;
@@ -106,6 +107,11 @@ USAGE
   stoop report [--dry-run] [--quiet]             report job totals when enabled
   stoop badge --svg FILE [--store DIR]          write a local 30-day badge
   stoop forget [--volatile] <key>               drop a proof or learned names
+  stoop ci setup [--write|--check]              preview or apply GitHub Actions job gates
+    --workflow PATH [--repository OWNER/REPO]   inspect a workflow and its Actions keys
+    --matrix JOB=FILE                           inspect a supplied matrix without running its producer
+    --optional-matrix JOB                       allow pruning only when no leg is required
+  stoop plan --ci [--what-if] [--format github] select checks before runner allocation
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
@@ -142,6 +148,7 @@ OPTIONS
   --outputs        prune the local outputs store instead of remote proofs
   --grace DUR      spare recently modified outputs (default 1h; 0 = no grace)
   --env NAME        count this one variable even if unmentioned, including CI or STOOP_ names
+  --identity-env NAME  partition proofs by this environment variable (repeatable)
   --enable-ci-env   include CI and STOOP_ variables under normal relevance rules
   --ignore-env NAME exempt a variable (unless also named by --env)
   --env-mention-ignore PATTERN  do not scan matching input files for variable names or dumps
@@ -193,6 +200,7 @@ ENVIRONMENT
                     outputs store; a missing or failing relay runs the command
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
   STOOP_KEY, STOOP_ROOT, STOOP_MAX_AGE  defaults for --key, --root, --max-age (a flag wins)
+  STOOP_IDENTITY_ENV  identity environment names, one per line; values are not stored
   STOOP_ENV, STOOP_IGNORE_ENV, STOOP_ENV_MENTION_IGNORE, STOOP_IGNORE, STOOP_PROBE  add to --env,
                     --ignore-env, --env-mention-ignore, --ignore, --probe; one value per line,
                     flags first
@@ -510,8 +518,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         Some(
             c @ ("run" | "explain" | "sh" | "ls" | "forget" | "pull" | "prune" | "plan" | "mcp"
-            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "doctor" | "relay"
-            | "outputs"),
+            | "summary" | "store" | "stats" | "report" | "badge" | "gha" | "ci" | "doctor"
+            | "relay" | "outputs"),
         ) => {
             let c = c.to_string();
             args.remove(0);
@@ -564,6 +572,13 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     }
     if cmd == "gha" {
         return gha::lint::command(&args);
+    }
+    if cmd == "ci" {
+        return ci::cmd(&args);
+    }
+    #[cfg(unix)]
+    if cmd == "plan" && args.first().is_some_and(|arg| arg == "--ci") {
+        return ci::plan::cmd(&args[1..]);
     }
     if cmd == "prune" && prune_flag_requested(&args, "--shims") {
         eprintln!("stoop: prune --shims has been removed");
@@ -842,6 +857,12 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         }
         c => {
             o.argv = rest;
+            if c == "run" || c == "explain" {
+                match stepkey::runtime_identity(&o.identity_env) {
+                    Ok(identity) => o.identity = identity,
+                    Err(error) => o.identity_error = Some(error),
+                }
+            }
             if c == "run" {
                 set_panic_intent(PanicIntent::Run);
             }
@@ -969,6 +990,8 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
     let store = run::store_for(&o, &cwd, &root);
     let argv = o.argv.clone();
     let quiet = o.quiet;
+    #[cfg(unix)]
+    let shell = o.shell_key;
     let outcome = if enable_hooks {
         run::run_observed(o)
     } else {
@@ -976,6 +999,10 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
     };
     #[cfg(feature = "fault-injection")]
     inject_after();
+    #[cfg(unix)]
+    if shell && !quiet && outcome.status == 0 && run::env_switch("GITHUB_ACTIONS", true) {
+        ci::plan::receipt(&outcome);
+    }
     let contribution = metrics::settle(&outcome, started, quiet);
     ledger::append(&outcome, &argv, &root, &cwd, contribution.as_ref());
     metrics::note(&store, contribution);
@@ -1882,6 +1909,7 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--no-outputs" => o.no_outputs = true,
             "--grace" => o.grace = Some(run::parse_age(&val("--grace")?)?),
             "--env" => o.env.push(val("--env")?),
+            "--identity-env" => o.identity_env.push(val("--identity-env")?),
             "--enable-ci-env" => o.enable_ci_env = true,
             "--ignore" => o.ignore.push(val("--ignore")?),
             "--no-record" => o.no_record = true,
@@ -1938,29 +1966,32 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
     };
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = run::root_for(o, &cwd);
-    let matrix = match stepkey::canonical_matrix(&std::env::var("STOOP_MATRIX").unwrap_or_default())
-    {
+    let matrix = match stepkey::runtime_identity(&o.identity_env) {
         Ok(matrix) => matrix,
         Err(error) => {
-            eprintln!("stoop: invalid STOOP_MATRIX: {error}");
+            o.identity_error = Some(error);
             None
         }
     };
     let shell_cwd = pathutil::cwd_key(&root, &cwd);
     let body_hash = blake3::hash(&body);
-    o.key = Some(stepkey::sh_key_from_hash(
-        &body_hash,
-        &shell_cwd,
-        rest,
-        matrix.as_deref(),
-    ));
-    o.shell_identity = Some(stepkey::ShellIdentity::new(
-        &body_hash,
-        shell_cwd,
-        rest,
-        matrix.clone(),
-    ));
-    o.shell_key = true;
+    if o.identity_error.is_none() {
+        o.key = Some(stepkey::sh_key_from_hash(
+            &body_hash,
+            &shell_cwd,
+            rest,
+            matrix.as_deref(),
+        ));
+        o.shell_identity = Some(stepkey::ShellIdentity::new(
+            &body_hash,
+            shell_cwd,
+            rest,
+            matrix.clone(),
+        ));
+        o.shell_key = true;
+    } else {
+        o.key = None;
+    }
     o.transient.push(script.to_string_lossy().into_owned());
     o.transient
         .push(pathutil::to_key(&root, std::path::Path::new(script)));
@@ -1974,6 +2005,10 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
     argv.push(script.to_os_string());
     argv.extend(rest.iter().cloned());
     o.argv = argv;
+    if o.identity_error.is_some() {
+        set_panic_intent(PanicIntent::Run);
+        return run_and_record(std::mem::take(o), false, started);
+    }
     #[cfg(unix)]
     if !script_unchanged(script, &body) {
         eprintln!("stoop: shell script changed before launch; running without a proof");

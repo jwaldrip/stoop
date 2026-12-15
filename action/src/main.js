@@ -267,6 +267,48 @@ async function shareProofs({options, env, installed, keys, store, base, role, pa
   return {on: true, merged: fetched.merged, name, baseline, publish: mayPublish(env, payload), legacy: legacyMinSeconds};
 }
 
+// Preserve numeric lexemes, including integers beyond JavaScript's exact number range.
+function matrixIdentity(raw) {
+  const value = JSON.parse(raw);
+  if (value === null || (typeof value === 'string' && !value.trim()) ||
+      (Array.isArray(value) && value.length === 0) ||
+      (typeof value === 'object' && !Array.isArray(value) && Object.keys(value).length === 0)) {
+    throw new Error('empty matrix identity');
+  }
+  const pending = [value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === 'number' && !Number.isFinite(item)) throw new Error('invalid matrix number');
+    if (item && typeof item === 'object') pending.push(...Object.values(item));
+  }
+  let compact = '';
+  let quoted = false;
+  let escaped = false;
+  for (const char of raw) {
+    if (quoted) {
+      compact += char;
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') {
+      quoted = true;
+      compact += char;
+    } else if (!/[\x20\t\r\n]/.test(char)) {
+      compact += char;
+    }
+  }
+  return compact;
+}
+
+function identityNames(raw) {
+  const names = raw.split('\n').map((name) => name.trim()).filter(Boolean);
+  if (!names.length || names.some((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ||
+      /^(?:CI$|CI_|GITHUB_|ACTIONS_|RUNNER_|NSC_|NAMESPACE_|STOOP_)/i.test(name))) {
+    throw new Error('invalid identity names');
+  }
+  return [...new Set(names)].sort().join('\n');
+}
+
 /** Exports the store, the switches, and the store state for the later steps of this job. */
 function exportEnvironment(coreApi, env, state) {
   const set = (name, value) => {
@@ -285,6 +327,8 @@ function exportEnvironment(coreApi, env, state) {
   if (state.outputs) set('STOOP_OUTPUTS_STORE', state.outputs.store);
   if (state.relay) set('STOOP_OUTPUTS_RELAY', state.relay.socket);
   if (state.peerRelay) set('STOOP_PEER_RELAY', '1');
+  if (state.matrix !== undefined) set('STOOP_MATRIX', state.matrix);
+  if (state.identityEnv !== undefined) set('STOOP_IDENTITY_ENV', state.identityEnv);
   set('STOOP_STORE_STATE', state.storeState);
 }
 
@@ -304,6 +348,17 @@ export async function setup(options) {
   const scope = options.inputScope ?? '';
   const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
+  let matrix, identityEnv;
+  try {
+    if (options.inputMatrix !== undefined && options.inputMatrix !== '') matrix = matrixIdentity(options.inputMatrix);
+    if (options.inputIdentityEnv !== undefined && options.inputIdentityEnv !== '') identityEnv = identityNames(options.inputIdentityEnv);
+  } catch {
+    // Invalid identities must never reuse an unpartitioned proof, even if an old value was present.
+    warn(coreApi, 'invalid matrix or identity-env input; stoop is off for this job');
+    resolved.mode = 'off';
+    matrix = undefined;
+    identityEnv = undefined;
+  }
   const lookupTimeout = options.inputLookupTimeout || '300';
   if (options.inputDtrace && options.inputDtrace !== 'off') {
     coreApi.notice('stoop: the dtrace input is ignored');
@@ -314,6 +369,7 @@ export async function setup(options) {
   }
   const role = resolveRole(env);
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
+    matrix, identityEnv,
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
   // No prior step's files may be exposed through STOOP_STORE, even if no restore is attempted.
   await clearStore(store);
@@ -408,6 +464,8 @@ if (typeof require !== 'undefined' && require.main === module) {
   runMain({env: process.env, coreApi: core, cacheApi: cacheBackend(), actionDir: path.resolve(__dirname, '..'), outputsRelay: true, outputsPublish: true,
     inputMode: core.getInput('mode'), inputScope: core.getInput('scope'),
     inputLookupTimeout: core.getInput('lookup-timeout'), inputDtrace: core.getInput('dtrace'),
+    inputMatrix: core.getInput('matrix', {trimWhitespace: false}),
+    inputIdentityEnv: core.getInput('identity-env', {trimWhitespace: false}),
     binary: core.getInput('binary'),
     inputRelay: core.getInput('relay'), inputToken: core.getInput('github-token'),
     inputRetention: core.getInput('relay-retention-days')});

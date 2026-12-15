@@ -34,6 +34,13 @@ pub struct Proof {
     /// Verifiable identity of a shell step, without its transient script path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shell_identity: Option<crate::stepkey::ShellIdentity>,
+    /// Hashed explicit dimensions or canonical matrix for an ordinary command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) command_identity: Option<String>,
+    /// Receipt provenance only. Never enters the invocation key or runtime
+    /// comparison, so the same work remains reusable in a different run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) actions_source: Option<String>,
     /// The operating system, architecture and tracer that made the observation.
     #[serde(default)]
     pub provenance: Option<Provenance>,
@@ -285,6 +292,19 @@ impl Proof {
             serde_json::to_writer(&mut bytes, identity).expect("shell identity serializes");
             bytes.extend_from_slice(b"}]");
         }
+        if let Some(identity) = &self.command_identity {
+            let closing = bytes.pop();
+            debug_assert_eq!(closing, Some(b']'));
+            bytes.extend_from_slice(b",{\"command_identity\":");
+            serde_json::to_writer(&mut bytes, identity).expect("command identity serializes");
+            bytes.extend_from_slice(b"}]");
+        }
+        if let Some(source) = &self.actions_source {
+            bytes.pop();
+            bytes.extend_from_slice(b",{\"actions_source\":");
+            serde_json::to_writer(&mut bytes, source).expect("Actions receipt serializes");
+            bytes.extend_from_slice(b"}]");
+        }
         if let Some(restore) = restore {
             bytes.pop();
             bytes.push(b',');
@@ -294,6 +314,26 @@ impl Proof {
         format!("p-{}", &blake3::hash(&bytes).to_hex()[..32])
     }
 }
+pub(crate) fn actions_source(repo: &str, run: u64, attempt: u64, job: &str, sha: &str) -> String {
+    let bytes = serde_json::to_vec(&("stoop-actions-v1", repo, run, attempt, job, sha))
+        .expect("Actions producer fields serialize");
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+pub(crate) fn current_actions_source() -> Option<String> {
+    use crate::run::env_str;
+    if !crate::run::env_switch("GITHUB_ACTIONS", true) {
+        return None;
+    }
+    Some(actions_source(
+        &env_str("GITHUB_REPOSITORY")?,
+        env_str("GITHUB_RUN_ID")?.parse().ok()?,
+        env_str("GITHUB_RUN_ATTEMPT")?.parse().ok()?,
+        &env_str("GITHUB_JOB")?,
+        &env_str("GITHUB_SHA")?,
+    ))
+}
+
 /// Hash the canonical list, including directory listing mode.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn pathset_id(paths: &[crate::pass::PathEntry]) -> String {
@@ -820,6 +860,7 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
     a.cwd == b.cwd
         && a.scope == b.scope
         && a.shell_identity == b.shell_identity
+        && a.command_identity == b.command_identity
         && a.provenance == b.provenance
         && a.inputs == b.inputs
         && a.outputs == b.outputs
@@ -1484,6 +1525,7 @@ impl Store {
         let mut proofs = self.load_checked(key)?;
         let duplicate = proofs.iter().any(|old| {
             same_proof(old, &candidate)
+                && old.actions_source == candidate.actions_source
                 && (candidate.shell_identity.is_some() || old.argv == candidate.argv)
                 && old.log.as_ref().map(|l| &l.object) == candidate.log.as_ref().map(|l| &l.object)
         });
@@ -1738,6 +1780,8 @@ mod tests {
             cwd: Some(String::new()),
             scope: None,
             shell_identity: None,
+            command_identity: None,
+            actions_source: None,
             provenance: Some(Provenance::overlay()),
             env: BTreeMap::new(),
             collapsed_protected_read: false,

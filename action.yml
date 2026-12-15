@@ -8,6 +8,14 @@ inputs:
   scope:
     description: Store family shared by jobs that should reuse the same proofs
     required: true
+  matrix:
+    description: JSON identity for this matrix leg, such as toJSON(matrix.leg.id) or toJSON(matrix)
+    required: false
+    default: ''
+  identity-env:
+    description: Newline-separated environment variable names to include in command identities
+    required: false
+    default: ''
   lookup-timeout:
     description: Maximum proof lookup time in seconds, from 1 to 300
     required: false

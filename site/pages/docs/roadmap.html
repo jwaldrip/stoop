@@ -18,7 +18,13 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.15.0</h2>
+<h2 id="shipped">Released in 0.16.0</h2>
+<ul>
+  <li>Give each test shard its own command key. Pass the matrix to the Action or use <code>--identity-env</code> for a stable variable that distinguishes the work.</li>
+  <li><a href="ci.html#ci-setup">Preview a workflow rewrite</a> with <code>stoop ci setup</code>. The experimental Actions planner can omit individual checks and matrix legs before GitHub assigns a runner. It links each omission to the original job log.</li>
+</ul>
+
+<h2 id="release-0-15-0">Released in 0.15.0</h2>
 <ul>
   <li>CI metadata and Stoop controls no longer count as command inputs by default. If a command uses one, name it with <code>--env GITHUB_SHA</code>, for example. To restore <a href="environment.html">automatic tracking</a> for both groups, use <code>--enable-ci-env</code> or set <code>STOOP_ENABLE_CI_ENV=1</code>.</li>
   <li>The planner needs a fresh job record after upgrading. Older planners cannot reuse jobs recorded under the new default.</li>

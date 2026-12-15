@@ -25,6 +25,7 @@ pub(crate) const VARIABLES: &[(&str, &str)] = &[
     ("STOOP_KEY", "--key"),
     ("STOOP_ROOT", "--root"),
     ("STOOP_ENV", "--env"),
+    ("STOOP_IDENTITY_ENV", "--identity-env"),
     ("STOOP_IGNORE_ENV", "--ignore-env"),
     ("STOOP_ENV_MENTION_IGNORE", "--env-mention-ignore"),
     ("STOOP_IGNORE", "--ignore"),

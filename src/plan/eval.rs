@@ -660,7 +660,7 @@ fn run(spec: &JobSpec, ctx: &mut PlanCtx<'_>, record: &JobRecord, shortcut: bool
     let mut counts = Evidence::new(record);
     let mut notes = Vec::new();
     let before = ctx.tree.blob_reads();
-    let mut result = evaluate(spec, ctx, record, shortcut, &mut counts, &mut notes);
+    let mut result = evaluate(spec, ctx, record, shortcut, &mut counts, &mut notes, false);
     counts.blob_reads = ctx.tree.blob_reads() - before;
     if result.skip {
         counts.record_digest = spec
@@ -709,6 +709,28 @@ fn explain_counts(record: &JobRecord, outcome: &Outcome) {
     }
 }
 
+/// The Actions path has already fetched the successful job log and matched
+/// its receipts. Keep the normal proof, input and output checks. Historical
+/// journal planning still refuses commands that would need log replay.
+#[cfg(unix)]
+pub(crate) fn with_job_log(
+    spec: &JobSpec,
+    ctx: &mut PlanCtx<'_>,
+    log: &crate::ci::plan::VerifiedJob,
+) -> Decision {
+    let record = log.record();
+    let mut evidence = Evidence::new(record);
+    evaluate(
+        spec,
+        ctx,
+        record,
+        true,
+        &mut evidence,
+        &mut Vec::new(),
+        true,
+    )
+}
+
 fn evaluate(
     spec: &JobSpec,
     ctx: &mut PlanCtx<'_>,
@@ -716,6 +738,7 @@ fn evaluate(
     shortcut: bool,
     evidence: &mut Evidence,
     notes: &mut Vec<String>,
+    verified_job_log: bool,
 ) -> Decision {
     if record
         .event_path
@@ -1072,13 +1095,17 @@ fn evaluate(
         }
         // A skipped step replays its log; a planned job skip starts no step, so it cannot. A command
         // that printed nothing has no log object and replays nothing.
-        if proof.log.as_ref().is_some_and(|log| log.object.is_some()) {
+        if !verified_job_log && proof.log.as_ref().is_some_and(|log| log.object.is_some()) {
             stop!(decision(
                 Code::Unplannable,
                 format!("step {index}: {}", crate::log::LOG_UNPLANNABLE)
             ));
         }
-        if let Some(reason) = proof.unplannable.first() {
+        if let Some(reason) = proof
+            .unplannable
+            .iter()
+            .find(|reason| !verified_job_log || reason.as_str() != crate::log::LOG_UNPLANNABLE)
+        {
             stop!(decision(
                 Code::Unplannable,
                 format!("step {index}: {reason}")
@@ -1529,6 +1556,8 @@ mod tests {
             cwd: Some(String::new()),
             scope: None,
             shell_identity: None,
+            command_identity: None,
+            actions_source: None,
             provenance: Some(crate::trace::Provenance {
                 os: "linux".into(),
                 arch: "x86_64".into(),

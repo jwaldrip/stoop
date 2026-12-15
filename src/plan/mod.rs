@@ -799,6 +799,8 @@ mod tests {
             cwd: Some(String::new()),
             scope: None,
             shell_identity: None,
+            command_identity: None,
+            actions_source: None,
             provenance: Some(crate::trace::Provenance {
                 os: "linux".into(),
                 arch: "x86_64".into(),

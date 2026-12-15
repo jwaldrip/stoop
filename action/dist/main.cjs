@@ -115092,6 +115092,42 @@ async function shareProofs({ options, env, installed, keys, store, base, role, p
   }
   return { on: true, merged: fetched.merged, name, baseline, publish: mayPublish(env, payload), legacy: legacyMinSeconds };
 }
+function matrixIdentity(raw) {
+  const value = JSON.parse(raw);
+  if (value === null || typeof value === "string" && !value.trim() || Array.isArray(value) && value.length === 0 || typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0) {
+    throw new Error("empty matrix identity");
+  }
+  const pending = [value];
+  while (pending.length) {
+    const item = pending.pop();
+    if (typeof item === "number" && !Number.isFinite(item)) throw new Error("invalid matrix number");
+    if (item && typeof item === "object") pending.push(...Object.values(item));
+  }
+  let compact = "";
+  let quoted = false;
+  let escaped = false;
+  for (const char of raw) {
+    if (quoted) {
+      compact += char;
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') {
+      quoted = true;
+      compact += char;
+    } else if (!/[\x20\t\r\n]/.test(char)) {
+      compact += char;
+    }
+  }
+  return compact;
+}
+function identityNames(raw) {
+  const names = raw.split("\n").map((name) => name.trim()).filter(Boolean);
+  if (!names.length || names.some((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || /^(?:CI$|CI_|GITHUB_|ACTIONS_|RUNNER_|NSC_|NAMESPACE_|STOOP_)/i.test(name))) {
+    throw new Error("invalid identity names");
+  }
+  return [...new Set(names)].sort().join("\n");
+}
 function exportEnvironment(coreApi, env, state3) {
   const set = (name, value) => {
     env[name] = value;
@@ -115109,6 +115145,8 @@ function exportEnvironment(coreApi, env, state3) {
   if (state3.outputs) set("STOOP_OUTPUTS_STORE", state3.outputs.store);
   if (state3.relay) set("STOOP_OUTPUTS_RELAY", state3.relay.socket);
   if (state3.peerRelay) set("STOOP_PEER_RELAY", "1");
+  if (state3.matrix !== void 0) set("STOOP_MATRIX", state3.matrix);
+  if (state3.identityEnv !== void 0) set("STOOP_IDENTITY_ENV", state3.identityEnv);
   set("STOOP_STORE_STATE", state3.storeState);
 }
 async function setup(options) {
@@ -115119,6 +115157,16 @@ async function setup(options) {
   const scope = options.inputScope ?? "";
   const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
+  let matrix, identityEnv;
+  try {
+    if (options.inputMatrix !== void 0 && options.inputMatrix !== "") matrix = matrixIdentity(options.inputMatrix);
+    if (options.inputIdentityEnv !== void 0 && options.inputIdentityEnv !== "") identityEnv = identityNames(options.inputIdentityEnv);
+  } catch {
+    warn(coreApi, "invalid matrix or identity-env input; stoop is off for this job");
+    resolved.mode = "off";
+    matrix = void 0;
+    identityEnv = void 0;
+  }
   const lookupTimeout = options.inputLookupTimeout || "300";
   if (options.inputDtrace && options.inputDtrace !== "off") {
     coreApi.notice("stoop: the dtrace input is ignored");
@@ -115136,6 +115184,8 @@ async function setup(options) {
     store,
     storeState: "none",
     fingerprint: "",
+    matrix,
+    identityEnv,
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : "300"
   };
   await clearStore(store);
@@ -115260,6 +115310,8 @@ if (typeof require !== "undefined" && require.main === module) {
     inputScope: getInput("scope"),
     inputLookupTimeout: getInput("lookup-timeout"),
     inputDtrace: getInput("dtrace"),
+    inputMatrix: getInput("matrix", { trimWhitespace: false }),
+    inputIdentityEnv: getInput("identity-env", { trimWhitespace: false }),
     binary: getInput("binary"),
     inputRelay: getInput("relay"),
     inputToken: getInput("github-token"),

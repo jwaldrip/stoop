@@ -421,6 +421,46 @@ test('same-run active sibling job finds upload; duplicate proof with newly seede
   assert.equal(mirror.calls.download.length, 1);
 });
 
+test('recorded source selects exact run and architecture with separate continuations', async () => {
+  const key = 'recorded-source:test';
+  const mirror = fakeMirror();
+  const safeName = key.replace(/[^A-Za-z0-9._-]/g, '_');
+  const files = (digest) => ({
+    [`proofs/${safeName}.json`]: JSON.stringify({v: 1, key, proofs: [{digest}]}),
+    'attest-v1.json': JSON.stringify({scope: commandScope(key)}),
+  });
+  const makeArtifact = (id, runId, arch, repo = 42) => ({
+    id, name: passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: arch}, key),
+    size_in_bytes: 500, expired: false, created_at: `2026-12-12T10:0${id % 10}:00Z`,
+    expires_at: '2999-01-01T00:00:00Z',
+    workflow_run: {id: runId, repository_id: 42, head_repository_id: repo},
+  });
+  mirror.seed(makeArtifact(201, 401, 'X64'), files(DIGEST_A));
+  mirror.seed(makeArtifact(202, 402, 'X64'), files(DIGEST_B));
+  mirror.seed(makeArtifact(203, 403, 'ARM64'), files(`p-${'c'.repeat(32)}`));
+  mirror.seed(makeArtifact(204, 403, 'ARM64', 999), files(`p-${'d'.repeat(32)}`));
+  const ws = await makeWorkspace('recorded-source', {STUB_VERIFY_REQUIRE_ATTEST: '1', STUB_MERGE_FROM_PAYLOAD: '1'});
+  const dispatch = createRelayDispatcher({
+    cacheApi: noopCache, shareApi: mirror, env: ws.env, base: ws.base, work: ws.work,
+    incoming: ws.incoming, workspace: ws.workspace, seed: seedDirectory(ws.base),
+    peer: {enabled: true, bin: launcher, store: ws.store, outputsStore: ws.outputsStore, version: '0.14.0', role: 'check', retentionDays: 1, canPublish: false, canAttest: false},
+    tokens: {githubToken: 'gh'}, run: stubRunner(ws.env).run,
+  });
+
+  assert.deepEqual(await dispatch({op: 'pass-find', key, source: {run_id: 401, arch: 'X64'}}), {status: 'hit', more: true});
+  assert.deepEqual(await dispatch({op: 'pass-find', key, more: true, source: {run_id: 402, arch: 'X64'}}), {status: 'hit', more: true});
+  assert.deepEqual(await dispatch({op: 'pass-find', key, more: true, source: {run_id: 403, arch: 'ARM64'}}), {status: 'hit', more: true});
+  assert.deepEqual(mirror.calls.download.map(({id}) => id), [201, 202, 203]);
+  assert.equal(mirror.calls.list[2].name, passArtifactName('0.14.0', {...ws.env, RUNNER_ARCH: 'ARM64'}, key));
+
+  for (const source of [null, {}, {run_id: '401', arch: 'X64'}, {run_id: 0, arch: 'X64'},
+    {run_id: 401, arch: 'x64'}, {run_id: 401, arch: 'X64', extra: true}]) {
+    const result = await dispatch({op: 'pass-find', key, source});
+    assert.equal(result.kind, 'refused');
+  }
+  assert.equal((await dispatch({op: 'pass-publish', key, proof: DIGEST_A, source: {run_id: 401, arch: 'X64'}})).kind, 'refused');
+});
+
 test('scans past more than 3 recent nonmatches and supports paging across >3 valid candidates', async () => {
   const key = 'pkg/sub.test_1';
   const name = passArtifactName('0.14.0', {RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64'}, key);

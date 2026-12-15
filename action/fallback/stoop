@@ -74,7 +74,20 @@ case "$command" in
       *) exit 0 ;;
     esac
     ;;
-  summary | prune | pull | push | forget | status | ls | plan | mcp | report | help | version | -h | --help | -V | --version)
+  ci)
+    echo 'stoop: cannot run ci: stoop is not installed' >&2
+    exit 1
+    ;;
+  plan)
+    for arg do
+      if [ "$arg" = --ci ]; then
+        echo 'stoop: cannot plan CI: stoop is not installed; running all work' >&2
+        exit 0
+      fi
+    done
+    exit 0
+    ;;
+  summary | prune | pull | push | forget | status | ls | mcp | report | help | version | -h | --help | -V | --version)
     exit 0
     ;;
 esac
@@ -85,7 +98,7 @@ while [ "$#" -gt 0 ]; do
       shift
       break
       ;;
-    --key | --root | --store | --restore | --outputs-store | --grace | --env | --ignore | --ignore-env | --env-mention-ignore | --max-age | --observer | --probe | --sync | --status-fd)
+    --key | --root | --store | --restore | --outputs-store | --grace | --env | --ignore | --ignore-env | --env-mention-ignore | --identity-env | --max-age | --observer | --probe | --sync | --status-fd)
       shift
       [ "$#" -gt 0 ] && shift
       ;;
