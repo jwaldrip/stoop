@@ -18,7 +18,12 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.16.0</h2>
+<h2 id="shipped">Released in 0.16.1</h2>
+<ul>
+  <li>Changing CI runners no longer invalidates a check just because <code>HOSTNAME</code> changed. Local commands keep their usual behavior. Use <a href="environment.html"><code>--env HOSTNAME</code></a> when a result depends on the runner name.</li>
+</ul>
+
+<h2 id="release-0-16-0">Released in 0.16.0</h2>
 <ul>
   <li>Give each test shard its own command key. Pass the matrix to the Action or use <code>--identity-env</code> for a stable variable that distinguishes the work.</li>
   <li><a href="ci.html#ci-setup">Preview a workflow rewrite</a> with <code>stoop ci setup</code>. The experimental Actions planner can omit individual checks and matrix legs before GitHub assigns a runner. It links each omission to the original job log.</li>

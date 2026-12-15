@@ -520,6 +520,51 @@ fn enabling_ci_relevance_also_counts_mentioned_stoop_controls() {
 }
 
 #[test]
+fn a_runner_hostname_change_skips_but_a_workflow_edit_runs() {
+    let w = Ws::new("ci-runner-hostname");
+    fs::create_dir_all(w.root.join(".github/workflows")).unwrap();
+    let path = ".github/workflows/ci.yml";
+    w.write(path, "name: checks\n# HOSTNAME\n");
+    let script = "cat .github/workflows/ci.yml";
+    let first = [("GITHUB_ACTIONS", "true"), ("HOSTNAME", "runner-a")];
+    let next = [("GITHUB_ACTIONS", "true"), ("HOSTNAME", "runner-b")];
+    w.record(&[], &first, script);
+    let repeat = w.stoop("run", &[], &next, script);
+    assert!(repeat.status.success() && text(&repeat).contains("stoop: skip "));
+    assert_eq!(repeat.stdout, b"name: checks\n# HOSTNAME\n");
+
+    w.write(path, "name: updated checks\n# HOSTNAME\n");
+    let changed = w.stoop("run", &[], &next, script);
+    let log = text(&changed);
+    assert!(changed.status.success(), "{log}");
+    assert!(
+        log.contains("input .github/workflows/ci.yml changed"),
+        "{log}"
+    );
+    assert!(!log.contains("env `HOSTNAME` changed"), "{log}");
+    assert_eq!(changed.stdout, b"name: updated checks\n# HOSTNAME\n");
+}
+
+#[test]
+fn a_command_can_require_its_runner_hostname() {
+    let w = Ws::new("ci-hostname-opt-in");
+    let first = [("CI", "true"), ("HOSTNAME", "runner-a")];
+    let next = [("CI", "true"), ("HOSTNAME", "runner-b")];
+    let script = "printf '%s\\n' \"$HOSTNAME\"; cat in.txt";
+    for flags in [
+        ["--key", "forced", "--env", "HOSTNAME"].as_slice(),
+        &["--key", "enabled", "--enable-ci-env"],
+    ] {
+        w.record(flags, &first, script);
+        assert!(w.would_skip(flags, &first, script));
+        let changed = w.stoop("run", flags, &next, script);
+        assert!(changed.status.success());
+        assert!(text(&changed).contains("env `HOSTNAME` changed"));
+        assert_eq!(changed.stdout, b"runner-b\none");
+    }
+}
+
+#[test]
 fn generic_build_number_is_ordinary_without_a_provider_marker() {
     let w = Ws::new("generic-build-number");
     let script = "printf '%s' \"$BUILD_NUMBER\" >/dev/null; cat in.txt >/dev/null";
@@ -601,11 +646,13 @@ fn a_full_environment_dump_does_not_record_ci_or_stoop_names_by_default() {
     let initial = [
         ("CI", "true"),
         ("GITHUB_SHA", "first"),
+        ("HOSTNAME", "runner-a"),
         ("STOOP_FUTURE_CONTROL", "first"),
     ];
     let changed = [
         ("CI", "other"),
         ("GITHUB_SHA", "second"),
+        ("HOSTNAME", "runner-b"),
         ("STOOP_FUTURE_CONTROL", "second"),
     ];
     w.record(&["--key", "dump"], &initial, script);
