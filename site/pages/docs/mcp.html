@@ -1,4 +1,24 @@
-<!--meta {"title": "MCP server", "description": "Serve stoop to AI agents over the Model Context Protocol: decisions, recorded proofs, and runs only if you allow them.", "lede": "Connect stoop to Claude Code, VS Code with GitHub Copilot, Cursor or the Copilot CLI. An agent can ask what would run and why, read the recorded proofs and drop one. Running a command is opt-in."}-->
+<!--meta {"title": "MCP server", "description": "Install the Stoop plugin for Claude Code, Codex or omp, or connect another client over stdio.", "lede": "Ask which checks would run and why. The plugin brings four skills and a local MCP server to the repository you open."}-->
+<h2 id="plugin">Install the agent plugin</h2>
+<p><a href="getting-started.html#install">Install Stoop</a> 0.17.1 or later on Linux or macOS. The plugin uses the <code>stoop</code> on your client's <code>PATH</code>. It does not download a binary. Check <code>stoop --version</code> in the environment that launches the agent, then use the commands for your client.</p>
+<h3 id="claude-code">Claude Code</h3>
+<pre><code>claude plugin marketplace add jwaldrip/stoop
+claude plugin install stoop@stoop</code></pre>
+<h3 id="codex">Codex</h3>
+<pre><code>codex plugin marketplace add jwaldrip/stoop
+codex plugin add stoop@stoop</code></pre>
+<h3 id="omp">omp</h3>
+<pre><code>omp plugin marketplace add jwaldrip/stoop
+omp plugin install stoop@stoop</code></pre>
+<p>Start a new session in a Git checkout. Ask "Would <code>cargo test --locked</code> run here, and why?" Substitute a check from your project. Even with no proofs, <code>explain</code> can tell you it would run. An empty local store says nothing about a CI runner's store.</p>
+<ul>
+  <li><code>stoop-explain</code> checks the command and working directory against local proofs. It does not launch the check.</li>
+  <li><code>stoop-run</code> uses the agent's shell to run a check you requested and distinguishes fresh output from replayed logs.</li>
+  <li><code>stoop-ci</code> previews workflow changes, checks matrix keys and inspects jobs at a committed revision.</li>
+  <li><code>stoop-setup</code> helps diagnose a missing binary, the wrong directory or a failed connection.</li>
+</ul>
+<p>The <a href="https://github.com/jwaldrip/stoop/tree/main/plugins/stoop">plugin</a> starts <code>stoop mcp</code> without <code>--allow-run</code>. It includes <code>forget</code>, which deletes local proof state. Use either the plugin or a manual server entry to avoid duplicate tools. If Claude Code reports missing <code>ttlMs</code> or <code>cacheScope</code> when listing tools, update the CLI and restart the client.</p>
+
 <h2 id="connect">Connect a client</h2>
 <p>Run <code>stoop mcp --print-config</code> in the project. It prints the entry for each client's file. Claude Code, VS Code and Cursor take the first entry, and every file uses a top-level <code>mcpServers</code> object:</p>
 <pre><code>{"mcpServers": {"stoop": {"command": "stoop", "args": ["mcp"]}}}</code></pre>
@@ -79,6 +99,7 @@
 </table>
 
 <h2 id="protocol">Protocol versions and errors</h2>
+<p>In <code>2026-07-28</code> responses, Stoop sets <code>ttlMs: 0</code> and <code>cacheScope: "private"</code> on discovery, lists and resource reads. These responses depend on the session and local proofs, which can change at any time.</p>
 <p>The server speaks the newest revision of the Model Context Protocol, <code>2026-07-28</code>, where every request carries its protocol version and capabilities in <code>_meta</code>, and results carry a <code>resultType</code>. It also answers the legacy <code>2025-11-25</code> and <code>2025-06-18</code> revisions after an <code>initialize</code> handshake. A client that sends <code>initialize</code> with a version it does not know is answered with the latest legacy version. Probes with <code>server/discover</code> work with or without <code>_meta</code>.</p>
 <p>A request for a version the server does not support gets error <code>-32022</code> with the list it does support. Unknown methods get <code>-32601</code>. Malformed parameters get <code>-32602</code>, and so do a <code>params</code> value that is not an object, an unknown tool, and an argument name a tool does not take. Malformed JSON gets <code>-32700</code>. The protocol no longer defines JSON-RPC batches, so an array gets <code>-32600</code>. A missing argument, or a value that is the wrong type or out of range, is a tool error, which the model can correct.</p>
 

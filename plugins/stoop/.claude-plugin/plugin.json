@@ -1,0 +1,13 @@
+{
+  "name": "stoop",
+  "version": "0.17.1",
+  "description": "Explain reruns, reuse passing checks and set up Stoop in CI. Requires the stoop CLI on PATH.",
+  "author": {
+    "name": "Jason Waldrip",
+    "url": "https://github.com/jwaldrip"
+  },
+  "homepage": "https://stoop.build/docs/mcp.html",
+  "repository": "https://github.com/jwaldrip/stoop",
+  "license": "MIT",
+  "keywords": ["stoop", "testing", "ci", "mcp"]
+}

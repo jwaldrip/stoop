@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 MODERN = "2026-07-28"
 EXPECTED_TOOLS = ["explain", "list_proofs", "plan", "forget", "guide"]
@@ -31,9 +32,9 @@ def meta():
 
 
 class Session:
-    def __init__(self, binary, cwd, args=()):
+    def __init__(self, binary, cwd, args=("mcp",)):
         self.proc = subprocess.Popen(
-            [binary, "mcp", *args],
+            [binary, *args],
             cwd=cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -108,14 +109,18 @@ def tool_names(result):
     return [tool["name"] for tool in result["tools"]]
 
 
-def modern_checks(binary, cwd):
-    s = Session(binary, cwd)
+def modern_checks(binary, cwd, args):
+    s = Session(binary, cwd, args)
     discover = s.call(1, "server/discover", {"_meta": meta()})
     check(discover["result"]["resultType"] == "complete", f"discover: {discover}")
     check(MODERN in discover["result"]["supportedVersions"], f"discover versions: {discover}")
 
     listed = s.call(2, "tools/list", {"_meta": meta()})
     check(tool_names(listed["result"]) == EXPECTED_TOOLS, f"tools/list: {listed}")
+    for reply in (discover, listed):
+        result = reply["result"]
+        check(type(result.get("ttlMs")) is int and result["ttlMs"] >= 0, f"invalid ttlMs: {result}")
+        check(result.get("cacheScope") in ("private", "public"), f"invalid cacheScope: {result}")
 
     bad_params = s.call(3, "tools/list", "hello")
     check(bad_params["error"]["code"] == -32602, f"non-object params: {bad_params}")
@@ -203,13 +208,49 @@ def silence_checks(binary, cwd):
     check(s.proc.wait(timeout=READ_TIMEOUT) == 0, "exit after a closed input")
 
 
+def plugin_args(binary):
+    """Follow both catalogs and launch the test binary with the installed plugin's arguments."""
+    root = Path(__file__).resolve().parents[1]
+
+    def load(path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def entry(catalog):
+        check(catalog["name"] == "stoop", "cannot install stoop@stoop")
+        [plugin] = [item for item in catalog["plugins"] if item["name"] == "stoop"]
+        return plugin
+
+    marketplace = load(root / ".claude-plugin/marketplace.json")
+    claude = entry(marketplace)
+    codex = entry(load(root / ".agents/plugins/marketplace.json"))
+    package = root / claude["source"]
+    check(package == root / codex["source"]["path"], "clients install different packages")
+    manifest = load(package / ".claude-plugin/plugin.json")
+    overlay = load(package / ".codex-plugin/plugin.json")
+    check(manifest["name"] == overlay["name"] == "stoop", "plugin name differs from catalog")
+    check(manifest["version"] == overlay["version"] == marketplace["metadata"]["version"]
+          == claude["version"], "plugin versions disagree")
+    skills = package / overlay["skills"]
+    check(skills == package / "skills", "clients load different skills")
+    for name in ("stoop-setup", "stoop-explain", "stoop-run", "stoop-ci"):
+        check((skills / name / "SKILL.md").is_file(), f"plugin missing {name}")
+
+    config = package / overlay["mcpServers"]
+    check(config == package / ".mcp.json", "clients start different servers")
+    registration = load(config)
+    printed = subprocess.check_output([binary, "mcp", "--print-config"], text=True)
+    default, _ = json.JSONDecoder().raw_decode(printed[printed.index("{"):])
+    check(registration == default, "plugin differs from the default stoop mcp registration")
+    return registration["mcpServers"]["stoop"]["args"]
+
+
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
         return 2
     binary = os.path.abspath(sys.argv[1])
     workdir = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp(prefix="stoop-mcp-client-")
-    modern_checks(binary, workdir)
+    modern_checks(binary, workdir, plugin_args(binary))
     legacy_checks(binary, workdir)
     unknown_version_checks(binary, workdir)
     silence_checks(binary, workdir)

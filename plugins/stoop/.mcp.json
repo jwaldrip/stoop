@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "stoop": {
+      "command": "stoop",
+      "args": ["mcp"]
+    }
+  }
+}

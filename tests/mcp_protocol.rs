@@ -21,6 +21,16 @@ fn tool_names(list: &Value) -> Vec<String> {
         .collect()
 }
 
+fn assert_private_immediate_stale(value: &Value) {
+    assert_eq!(value["ttlMs"], 0, "{value}");
+    assert_eq!(value["cacheScope"], "private", "{value}");
+}
+
+fn assert_no_cache_fields(value: &Value) {
+    assert!(value.get("ttlMs").is_none(), "{value}");
+    assert!(value.get("cacheScope").is_none(), "{value}");
+}
+
 #[test]
 fn initialize_echoes_a_supported_legacy_version() {
     let dir = temp_dir("proto-init-echo");
@@ -41,6 +51,7 @@ fn initialize_echoes_a_supported_legacy_version() {
         res.get("resultType").is_none(),
         "legacy results carry no resultType"
     );
+    assert_no_cache_fields(res);
     let (code, lines) = m.finish();
     assert_eq!(code, Some(0));
     assert_protocol_only(&lines);
@@ -81,6 +92,7 @@ fn initialize_then_initialized_then_tools_list_needs_no_meta() {
         ["explain", "list_proofs", "plan", "forget", "guide"]
     );
     assert!(result(&list).get("resultType").is_none());
+    assert_no_cache_fields(result(&list));
     m.finish();
 }
 
@@ -91,6 +103,7 @@ fn server_discover_answers_a_modern_probe_with_versions_and_identity() {
     let r = m.call(json!("discover-1"), "server/discover", modern(json!({})));
     let res = result(&r);
     assert_eq!(res["resultType"], "complete");
+    assert_private_immediate_stale(res);
     let versions: Vec<&str> = res["supportedVersions"]
         .as_array()
         .unwrap()
@@ -114,6 +127,7 @@ fn server_discover_without_meta_still_answers_for_probes() {
     let mut m = Mcp::spawn(&[], &dir);
     let r = m.call(json!(1), "server/discover", json!({}));
     assert!(result(&r)["supportedVersions"].is_array());
+    assert_no_cache_fields(result(&r));
     m.finish();
 }
 
@@ -125,6 +139,7 @@ fn modern_requests_are_answered_statelessly_with_result_type_and_server_meta() {
     let list = m.call(json!(1), "tools/list", modern(json!({})));
     let res = result(&list);
     assert_eq!(res["resultType"], "complete");
+    assert_private_immediate_stale(res);
     assert_eq!(
         tool_names(res),
         ["explain", "list_proofs", "plan", "forget", "guide"]
@@ -135,6 +150,13 @@ fn modern_requests_are_answered_statelessly_with_result_type_and_server_meta() {
     );
     let ping = m.call(json!(2), "ping", modern(json!({})));
     assert_eq!(result(&ping)["resultType"], "complete");
+    assert_no_cache_fields(result(&ping));
+    let guide = m.call(
+        json!(3),
+        "tools/call",
+        modern(tool_call("guide", json!({}))),
+    );
+    assert_no_cache_fields(result(&guide));
     m.finish();
 }
 
@@ -409,6 +431,8 @@ fn unknown_resource_uri_uses_the_legacy_code_in_a_legacy_session_and_invalid_par
         modern(json!({"uri": "stoop://nope"})),
     );
     assert_eq!(error_code(&modern_read), -32602, "{modern_read}");
+    assert_no_cache_fields(&modern_read);
+    assert_no_cache_fields(&modern_read["error"]);
     m.finish();
 }
 
@@ -417,6 +441,7 @@ fn resources_list_and_read_serve_the_guide_the_docs_index_and_the_proofs() {
     let dir = temp_dir("proto-resources");
     let mut m = Mcp::spawn(&[], &dir);
     let list = m.call(json!(1), "resources/list", modern(json!({})));
+    assert_private_immediate_stale(result(&list));
     let uris: Vec<&str> = result(&list)["resources"]
         .as_array()
         .unwrap()
@@ -431,6 +456,7 @@ fn resources_list_and_read_serve_the_guide_the_docs_index_and_the_proofs() {
         "resources/read",
         modern(json!({"uri": "stoop://guide"})),
     );
+    assert_private_immediate_stale(result(&guide));
     let text = result(&guide)["contents"][0]["text"].as_str().unwrap();
     assert!(text.starts_with('#'), "{}", &text[..text.len().min(80)]);
     assert_eq!(result(&guide)["contents"][0]["mimeType"], "text/markdown");
@@ -460,6 +486,7 @@ fn prompts_list_and_get_return_the_two_guided_prompts() {
     let dir = temp_dir("proto-prompts");
     let mut m = Mcp::spawn(&[], &dir);
     let list = m.call(json!(1), "prompts/list", modern(json!({})));
+    assert_private_immediate_stale(result(&list));
     let names: Vec<&str> = result(&list)["prompts"]
         .as_array()
         .unwrap()
@@ -472,6 +499,7 @@ fn prompts_list_and_get_return_the_two_guided_prompts() {
         "prompts/get",
         modern(json!({"name": "wire-stoop-into-ci"})),
     );
+    assert_no_cache_fields(result(&ci));
     assert_eq!(result(&ci)["messages"][0]["role"], "user");
     assert!(result(&ci)["messages"][0]["content"]["text"]
         .as_str()
@@ -495,6 +523,31 @@ fn prompts_list_and_get_return_the_two_guided_prompts() {
     );
     assert_eq!(error_code(&bad_arg), -32602);
     m.finish();
+}
+
+#[test]
+fn legacy_cacheable_methods_keep_their_existing_shape() {
+    let dir = temp_dir("proto-legacy-cache");
+    for version in ["2025-06-18", "2025-11-25"] {
+        let mut m = Mcp::spawn(&[], &dir);
+        let init = m.call(
+            json!(0),
+            "initialize",
+            json!({"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+        );
+        assert_no_cache_fields(result(&init));
+        for (offset, method, params) in [
+            (1, "server/discover", json!({})),
+            (2, "tools/list", json!({})),
+            (3, "resources/list", json!({})),
+            (4, "resources/read", json!({"uri": "stoop://guide"})),
+            (5, "prompts/list", json!({})),
+        ] {
+            let response = m.call(json!(offset), method, params);
+            assert_no_cache_fields(result(&response));
+        }
+        m.finish();
+    }
 }
 
 #[test]
