@@ -20,6 +20,16 @@ Up to 8 proofs are kept per key, so steps that leave no output in the repository
 
 Failed recording runs normally retain prior proofs. A failed forced run with a matching proof drops the key's local proofs; `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated. The action sets the switch for record-role jobs using the binary in on or shadow mode.
 
+## Workflow setup and shard identity
+
+`stoop ci setup` previews a diff and lists job and command keys. `--write` applies the edit. `--check` exits 1 if setup would change the file and 2 for invalid input. Restrict it with `--workflow .github/workflows/ci.yml`, select an existing release commit with `--action-ref SHA`, or let `gh` resolve the installed release. Use `--format json` for the inventory. `--plan-job` and `--plan-runner` select the planner job ID and runner. The default planner needs read access to contents and Actions.
+
+The Action accepts `matrix: ${{ toJSON(matrix) }}` and `identity-env:` (one name per line). For a dynamic matrix containing changing metadata, use a stable unique dimension like `matrix: ${{ toJSON(matrix.leg.id) }}`. Pass `--matrix JOB=FILE` to inspect a supplied universe, for example `{"include":[{"leg":{"id":"test-1-of-5"}}]}`. Setup never executes a matrix producer. It only rewrites the scheduling of simple, independent checks with a literal universe. Review exclusions and the shell change before committing. Do not use automatic job skips on required checks.
+
+`stoop run`, `stoop explain` and `stoop sh` accept repeated `--identity-env NAME` and the newline list `STOOP_IDENTITY_ENV`. Values enter the key as a digest, with missing and empty distinct. Use stable, non-secret names. `STOOP_MATRIX` is JSON. These dimensions partition even an explicit key and leave input validation in place. The printed command key is the base fingerprint, before a shared store applies the checkout's repository scope.
+
+`stoop plan --ci --format github` emits `skip` and a filtered `matrix-JOB` only for a partial selection. Without the latter, the generated expression restores the original matrix. `--what-if` keeps all work. The planner reads a bounded history of completed push and merge-queue runs of this workflow in the same repository. It needs a successful run and job, successful named check steps, the same committed workflow, accessible log receipts and the matching relay proofs. It checks the command and recorded inputs against the current checkout. It does not run probes or restore outputs. As with journal planning, runner tools, outside inputs and time are assumptions. A missing log, expired pass, unknown checkout, unavailable relay or uncertain decision keeps the work. Public repositories must opt in to peer sharing. The summary links verified logs instead of replaying them on a runner that never starts.
+
 ## Experimental job planning
 
 `stoop plan` can evaluate recorded job proofs before other runners start. **Do not enable plan-skips in workflow gates yet.** At recording, stoop compares each downloaded action tree with the runner's copy and follows nested composite refs. At planning, it resolves refs and downloads the trees again; a moved ref, changed content, or failed verification makes the job run. `STOOP_STRICT_ACTIONS=1` also makes floating remote refs unplannable.
@@ -48,7 +58,7 @@ Set `STOOP_ALLOW_USES` in workflow or job environment to a comma- or newline-sep
 
 The default maximum age is seven days; `stoop plan --max-age` can set a shorter, positive ceiling. A trusted full run should re-prove jobs regularly. The planner does not restore outputs or run probes. A step whose proof kept outputs, by default or with `--restore`, is unplannable.
 
-A step with a non-empty recorded log is also unplannable: `step N: its log is replayed on a skip, which a planned job skip cannot do`. With default capture, eligible planned proofs therefore come from runs with `--no-outputs` or steps that print nothing. As a possible alternative, the plan job could write each skipped job's recording run link to `$GITHUB_STEP_SUMMARY`; this is not implemented, and plan-skips remain off by default.
+Journal planning without `--ci` refuses steps with a non-empty recorded log. The Actions planner above instead requires a verified link to the original job log. Commands skipped on a runner still replay their logs.
 
 JSON output has schema `stoop.plan/1`: top-level `workflow`, `path`, `rev`, `plan_job`, `full`, `skip` and `jobs`. Each job has `id`, `gated`, `decision`, `code`, `detail` and `legs`. Each leg includes its key, decision, record, checked counts, assumed input counts and the first mismatch when available. In GitHub format, `skip` is a comma-delimited output such as `,test,`; the full JSON is also emitted when it fits the output limit.
 

@@ -34,6 +34,9 @@ pub struct Proof {
     /// Verifiable identity of a shell step, without its transient script path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) shell_identity: Option<crate::stepkey::ShellIdentity>,
+    /// Hashed explicit dimensions or canonical matrix for an ordinary command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) command_identity: Option<String>,
     /// The operating system, architecture and tracer that made the observation.
     #[serde(default)]
     pub provenance: Option<Provenance>,
@@ -283,6 +286,13 @@ impl Proof {
             debug_assert_eq!(closing, Some(b']'));
             bytes.extend_from_slice(b",{\"shell_identity\":");
             serde_json::to_writer(&mut bytes, identity).expect("shell identity serializes");
+            bytes.extend_from_slice(b"}]");
+        }
+        if let Some(identity) = &self.command_identity {
+            let closing = bytes.pop();
+            debug_assert_eq!(closing, Some(b']'));
+            bytes.extend_from_slice(b",{\"command_identity\":");
+            serde_json::to_writer(&mut bytes, identity).expect("command identity serializes");
             bytes.extend_from_slice(b"}]");
         }
         if let Some(restore) = restore {
@@ -820,6 +830,7 @@ fn same_proof(a: &Proof, b: &Proof) -> bool {
     a.cwd == b.cwd
         && a.scope == b.scope
         && a.shell_identity == b.shell_identity
+        && a.command_identity == b.command_identity
         && a.provenance == b.provenance
         && a.inputs == b.inputs
         && a.outputs == b.outputs
@@ -1738,6 +1749,7 @@ mod tests {
             cwd: Some(String::new()),
             scope: None,
             shell_identity: None,
+            command_identity: None,
             provenance: Some(Provenance::overlay()),
             env: BTreeMap::new(),
             collapsed_protected_read: false,

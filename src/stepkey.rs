@@ -49,9 +49,10 @@ impl ShellIdentity {
     fn key_with_argv(&self, scope: Option<&str>, argv: Option<&[String]>) -> Option<String> {
         let hash = blake3::Hash::from_hex(&self.body_hash).ok()?;
         if hash.to_hex().as_str() != self.body_hash
-            || self.matrix.as_deref().is_some_and(|matrix| {
-                canonical_matrix(matrix).ok().flatten().as_deref() != Some(matrix)
-            })
+            || self
+                .matrix
+                .as_deref()
+                .is_some_and(|matrix| !valid_identity_matrix(matrix))
         {
             return None;
         }
@@ -149,6 +150,125 @@ pub fn scoped(key: &str, scope: Option<&str>) -> String {
     format!("sh-{}", &h.finalize().to_hex()[..20])
 }
 
+/// Combine the canonical matrix with explicitly declared dimensions without storing their values.
+pub(crate) fn identity_matrix(
+    matrix: Option<&str>,
+    vars: &std::collections::BTreeMap<String, Option<String>>,
+) -> Result<Option<String>, String> {
+    if let Some(matrix) = matrix {
+        if canonical_matrix(matrix)?.as_deref() != Some(matrix) {
+            return Err("matrix identity is not canonical".into());
+        }
+    }
+    if vars.is_empty() {
+        return Ok(matrix.map(str::to_owned));
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"stoop-identity-env-v1\0");
+    fn field(hash: &mut blake3::Hasher, value: &[u8]) {
+        hash.update(&(value.len() as u64).to_le_bytes());
+        hash.update(value);
+    }
+    match matrix {
+        Some(matrix) => {
+            hash.update(&[1]);
+            field(&mut hash, matrix.as_bytes());
+        }
+        None => {
+            hash.update(&[0]);
+        }
+    }
+    for (name, value) in vars {
+        validate_identity_name(name)?;
+        field(&mut hash, name.as_bytes());
+        match value {
+            Some(value) => {
+                hash.update(&[1]);
+                field(&mut hash, value.as_bytes());
+            }
+            None => {
+                hash.update(&[0]);
+            }
+        }
+    }
+    Ok(Some(format!(
+        "stoop-identity-v1:{}",
+        hash.finalize().to_hex()
+    )))
+}
+
+fn valid_identity_matrix(value: &str) -> bool {
+    if let Some(hash) = value.strip_prefix("stoop-identity-v1:") {
+        return hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    }
+    canonical_matrix(value).ok().flatten().as_deref() == Some(value)
+}
+
+pub(crate) fn validate_identity_name(name: &str) -> Result<(), String> {
+    let mut bytes = name.bytes();
+    if !bytes
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        || !bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err("invalid identity environment name".into());
+    }
+    let upper = name.to_ascii_uppercase();
+    if upper.starts_with("STOOP_")
+        || crate::ci_env::is_ci(&upper, &std::collections::BTreeSet::new())
+    {
+        return Err("volatile control cannot be an identity environment name".into());
+    }
+    Ok(())
+}
+
+/// Resolve only declared values. The returned identity never contains raw environment data.
+pub(crate) fn runtime_identity(names: &[String]) -> Result<Option<String>, String> {
+    let matrix = match std::env::var("STOOP_MATRIX") {
+        Ok(value) => canonical_matrix(&value)?,
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => return Err("STOOP_MATRIX is not valid UTF-8".into()),
+    };
+    let mut vars = std::collections::BTreeMap::new();
+    let declarations = match std::env::var("STOOP_IDENTITY_ENV") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(_) => return Err("STOOP_IDENTITY_ENV is not valid UTF-8".into()),
+    };
+    for name in names.iter().map(String::as_str).chain(
+        declarations
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .filter(|line| !line.is_empty()),
+    ) {
+        validate_identity_name(name)?;
+        let value = match std::env::var(name) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => return Err("identity environment value is not valid UTF-8".into()),
+        };
+        vars.insert(name.to_owned(), value);
+    }
+    identity_matrix(matrix.as_deref(), &vars)
+}
+
+/// Partition an already-derived ordinary command key without allowing a named key to erase it.
+pub(crate) fn partition_key(key: &str, identity: Option<&str>) -> String {
+    let Some(identity) = identity else {
+        return key.to_owned();
+    };
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"stoop-command-identity-v1\0");
+    for field in [key, identity] {
+        hash.update(&(field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
+    }
+    format!("cmd-{}", &hash.finalize().to_hex()[..20])
+}
+
 pub fn canonical_matrix(raw: &str) -> Result<Option<String>, String> {
     if raw.trim().is_empty() {
         return Ok(None);
@@ -164,6 +284,77 @@ pub fn canonical_matrix(raw: &str) -> Result<Option<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn explicit_dimensions_are_stable_private_and_presence_separated() {
+        use std::collections::BTreeMap;
+        let empty = BTreeMap::new();
+        let matrix = Some(r#"{"shard":1}"#);
+        assert_eq!(identity_matrix(matrix, &empty).unwrap().as_deref(), matrix);
+        let mut vars = BTreeMap::new();
+        vars.insert("SHARD".to_string(), Some("private-value".to_string()));
+        vars.insert("OPTION".to_string(), None);
+        let first = identity_matrix(matrix, &vars).unwrap().unwrap();
+        assert!(!first.contains("private-value"));
+        let identity = ShellIdentity::new(
+            &blake3::hash(b"script"),
+            ".".into(),
+            &[],
+            Some(first.clone()),
+        );
+        assert!(identity.key(None).is_some());
+        let mut reverse = BTreeMap::new();
+        reverse.insert("OPTION".to_string(), None);
+        reverse.insert("SHARD".to_string(), Some("private-value".to_string()));
+        assert_eq!(
+            Some(first.clone()),
+            identity_matrix(matrix, &reverse).unwrap()
+        );
+        reverse.insert("OPTION".into(), Some(String::new()));
+        assert_ne!(
+            Some(first.clone()),
+            identity_matrix(matrix, &reverse).unwrap()
+        );
+        reverse.insert("OPTION".into(), None);
+        reverse.insert("SHARD".into(), Some("another".into()));
+        assert_ne!(
+            Some(first.clone()),
+            identity_matrix(matrix, &reverse).unwrap()
+        );
+        assert_ne!(
+            Some(first.clone()),
+            identity_matrix(Some(r#"{"shard":2}"#), &vars).unwrap()
+        );
+        assert_ne!(
+            Some(first.clone()),
+            canonical_matrix(&serde_json::to_string(&first).unwrap()).unwrap()
+        );
+        assert!(identity_matrix(Some("{bad"), &vars).is_err());
+        for name in [
+            "",
+            "1TEST",
+            "NOT-VALID",
+            "CI",
+            "github_run_id",
+            "RUNNER_TEMP",
+            "STOOP_FULL",
+        ] {
+            assert!(validate_identity_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn identity_partitions_the_whole_existing_key() {
+        let first = partition_key("named", Some(r#"{"shard":1}"#));
+        let second = partition_key("named", Some(r#"{"shard":2}"#));
+        assert_ne!(first, second);
+        assert_ne!(first, partition_key("other", Some(r#"{"shard":1}"#)));
+        assert_eq!(partition_key("named", None), "named");
+        assert_ne!(
+            sh_key(b"script", "src", &[], Some(r#"{"shard":1}"#)),
+            sh_key(b"changed", "src", &[], Some(r#"{"shard":1}"#))
+        );
+    }
+
     #[test]
     fn matches_cwd_and_argument_derivation() {
         let body = b"echo hello\n";

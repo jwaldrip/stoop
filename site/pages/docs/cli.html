@@ -13,6 +13,8 @@
     <tr><td><code>stoop forget [--store DIR] &lt;key&gt;</code></td><td>Drop the key's local proofs and clear its refusal state.</td></tr>
     <tr><td><code>stoop forget --volatile [--store DIR] &lt;key&gt;</code></td><td>Forget the local volatility history for a key. Relevance decides which environment names count. See <a href="blind-spots.html#volatile">environment relevance</a>.</td></tr>
     <tr><td><code>stoop pull [--sync git[:remote]]</code></td><td>Fetch every published proof from the remote once. Use it at the start of a job.</td></tr>
+    <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
+    <tr><td><code>stoop plan --ci</code></td><td>Check prior Actions jobs against command proofs. <code>--what-if</code> keeps every job. Experimental, on Unix only.</td></tr>
     <tr><td><code>stoop plan [options]</code></td><td>Evaluate experimental GitHub Actions job skips. See <a href="ci.html#experimental-planning">the planner contract</a>.</td></tr>
     <tr><td><code>stoop mcp [--allow-run] [--root DIR]</code></td><td>Serve the MCP tools to an agent. See <a href="mcp.html">the MCP reference</a>.</td></tr>
     <tr><td><code>stoop prune [--sync git[:remote]] [--max-age DUR]</code></td><td>Delete published proofs older than <code>--max-age</code> (default 7d). Needs write access.</td></tr>
@@ -111,6 +113,8 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
   <dd>For <code>stoop prune --outputs</code>, keep manifests and objects modified within this duration. Accepts seconds or a suffix such as <code>30m</code>, <code>1h</code>, or <code>1d</code>. Default <code>1h</code>; <code>0</code> disables the grace period. A retained manifest keeps its referenced objects too.</dd>
   <dt id="opt-env">--env NAME</dt>
   <dd>Force this variable to count even when no command or input file names it, including CI metadata and <code>STOOP_*</code> controls. Repeatable; takes precedence over <code>--ignore-env</code>. For example, use <code>--env GITHUB_EVENT_PATH</code> when the command consumes the event payload; stoop also checks its contents.</dd>
+  <dt id="opt-identity-env">--identity-env NAME</dt>
+  <dd>Give a recurring variant of a command its own key, for example <code>--identity-env TEST_SHARD_ARGS</code>. Repeat for more dimensions. The order of names does not matter. An unset value differs from an empty one. Ordinary file and environment checks still apply. Keep run numbers, branches, secrets and other changing metadata out of the identity.</dd>
   <dt id="opt-enable-ci-env">--enable-ci-env</dt>
   <dd>Restore ordinary environment relevance for CI metadata and <code>STOOP_*</code> controls, which are omitted by default even when named. This does not force all their values to count. Available to <code>run</code>, <code>sh</code>, and <code>explain</code>; defaults to false. A policy change may require a fresh proof.</dd>
   <dt id="opt-ignore-env">--ignore-env NAME</dt>
@@ -161,6 +165,8 @@ options = [{ names = ["--files", "-f"], values = "many" }]</code></pre>
     <tr><td><code>STOOP_ROOT</code></td><td><code>--root</code></td><td>A directory.</td></tr>
     <tr><td><code>STOOP_MAX_AGE</code></td><td><code>--max-age</code></td><td>A duration such as <code>90s</code>, <code>12h</code>, <code>7d</code>; <code>0</code> never expires.</td></tr>
     <tr><td><code>STOOP_ENV</code></td><td><code>--env</code></td><td>Variable names, one per line.</td></tr>
+    <tr><td><code>STOOP_IDENTITY_ENV</code></td><td><code>--identity-env</code></td><td>One stable variable name per line. Adds to the flags.</td></tr>
+    <tr><td><code>STOOP_MATRIX</code></td><td>Action input <code>matrix</code></td><td>JSON identifying a leg. Applies to <code>sh</code>, <code>run</code> and <code>explain</code>, even with a named key.</td></tr>
     <tr><td><code>STOOP_ENABLE_CI_ENV</code></td><td><code>--enable-ci-env</code></td><td>A switch, false by default.</td></tr>
     <tr><td><code>STOOP_IGNORE_ENV</code></td><td><code>--ignore-env</code></td><td>Variable names, one per line.</td></tr>
     <tr><td><code>STOOP_ENV_MENTION_IGNORE</code></td><td><code>--env-mention-ignore</code></td><td>Path patterns, one per line.</td></tr>

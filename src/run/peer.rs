@@ -53,6 +53,9 @@ pub(super) fn shell_unchanged(cx: &RunCx<'_>) -> bool {
 /// An explicit key is a label, not permission to reuse a different command.
 /// For shell steps the runner's temporary script filename differs on each run.
 pub(super) fn invocation(o: &Opts, key: &str, p: &Proof) -> bool {
+    if p.command_identity != o.identity {
+        return false;
+    }
     if o.key.is_some() && !o.shell_key {
         return p.shell_identity.is_none()
             && p.argv.len() == o.argv.len()
