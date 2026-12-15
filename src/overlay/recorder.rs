@@ -136,6 +136,14 @@ impl Recorder {
         trace.reads_full_environment |= reads_environment;
     }
 
+    /// The preceding lookup recorded the path. A data-capable open adds
+    /// uncertainty about EOF, not evidence of a content read.
+    pub(crate) fn note_read_access(&self, path: &Path) {
+        if let Some(touch) = self.trace.lock().unwrap().touched.get_mut(path) {
+            touch.read_access = true;
+        }
+    }
+
     /// Whether the run tracks this name. An ignored or git name binds nothing.
     pub(crate) fn tracks(&self, path: &Path) -> bool {
         self.proof_key(path).is_some()

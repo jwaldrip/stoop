@@ -350,7 +350,10 @@ fn only_commands_that_read_the_file_inherit_its_environment_mentions() {
     assert!(!w.would_skip(&enabled, &changed, read));
     assert!(!w.would_skip(&["--enable-ci-env", "--env", "GITHUB_SHA"], &changed, stat));
     w.write("notes", "different size");
-    assert!(!w.would_skip(&enabled, &initial, stat));
+    assert!(!w.would_skip(&enabled, &initial, stat), "dirty worktree");
+    support::git(&w.root, &["add", "notes"]);
+    assert!(w.would_skip(&enabled, &initial, stat), "only metadata");
+    assert!(!w.would_skip(&enabled, &initial, read), "consumed bytes");
     fs::remove_file(event).unwrap();
 }
 

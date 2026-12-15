@@ -4,7 +4,11 @@ The details that do not fit the README. The [field guide](https://stoop.build/do
 
 ## What counts as an input
 
-A tracked file counts by content when the command opens it or gets its attributes through a stat or an attribute-bearing listing. A names-only directory listing counts the tracked names in that directory, except at the repository root, whose listing never counts. Outside Git, and inside a nested repository or submodule, every file and name counts.
+A command that reads a tracked file depends on its bytes and execute bit. If the overlay sees only a lookup, a stat or a listing with attributes, a clean, nonempty regular file can count by presence instead. For example, after `test -f README.md && cat src/main.rs`, a committed edit to `README.md` can skip. Editing `src/main.rs` or removing `README.md` makes the command run.
+
+Presence requires the same tracked path, file type and execute bit. The file must stay nonempty and match its own checkout's Git index. A kernel can answer a read past EOF without contacting the overlay. A data-capable open or NFS read permission check therefore keeps the file's fingerprint, even without a visible read. That check alone does not supply environment names. An unstaged edit can change the result of `git diff`. Both cases need a stricter check. Ambiguous paths and files whose raw bytes cannot be matched to the index keep their content checks. If a result depends on size or modification time, add a `--probe` for that value. Older proofs keep their original checks until replaced.
+
+A directory listing counts tracked names after ignore rules, except at the repository root. Adding `src/b.rs` to Git changes a listing used by `cat src/*.rs`. Stoop sees the listing, not the glob, so adding a tracked `src/notes.txt` can trigger the same run. Outside Git, and inside a nested repository or submodule, every file and name counts.
 
 Ordinary untracked paths outside `.git` and the ignore rules can be held as absent from Git at their topmost untracked prefix. Adding that prefix or a path below it makes a matching proof run again. Protected regular inputs such as `.env.test` count by fingerprint even when Git ignores them. A failed lookup must still be absent on disk. The relay can share the relative name and fingerprint or witnessed absence. Set `STOOP_ENV_SALT` to key fingerprints and prevent readers without the salt from testing guesses. The Git-only planner leaves these comparisons to the runner.
 
@@ -141,7 +145,7 @@ On a miss, stoop removes the placeholder and its owning option before running th
 
 ## Inputs and blind spots
 
-Stoop scans the command's own inputs for environment names. On the overlay, files the command only listed or inspected for metadata stay in the proof but do not contribute names. Adding a variable later uses the same set of reads. A name found only in a new version of an input is a file change, not evidence of a previous environment dependency. CI metadata, including `CI` and provider variables, and `STOOP_*` controls are omitted by default, even when named in commands or read files.
+Stoop scans the command's own inputs for environment names. On the overlay, listing a file or inspecting its metadata does not supply environment names. Adding a variable later uses the same set of reads. A name found only in a new version of an input is a file change, not evidence of a previous environment dependency. CI metadata, including `CI` and provider variables, and `STOOP_*` controls are omitted by default, even when named in commands or read files.
 
 `HOSTNAME` counts as CI metadata when `CI` or a recognized runner marker is present. Outside CI, it follows ordinary relevance rules. Use `--env HOSTNAME` if the command depends on the runner name.
 

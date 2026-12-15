@@ -210,6 +210,41 @@ impl VirtualTree<'_> {
         }
         Ok(match state {
             State::Absent => Answer::plain("a".into()),
+            State::File(identity) if crate::input::is_presence(expected) => {
+                let (oid, exec, projected) = match identity {
+                    Identity::Object(oid, exec) => (oid, exec, None),
+                    Identity::Recorded(id) => {
+                        // A prior step's output is clean only if it matches the target tree.
+                        let Some(Entry::Blob { oid, exec }) = self.tree.entry(p) else {
+                            return Ok(Answer::plain(id));
+                        };
+                        (oid.clone(), *exec, Some(id))
+                    }
+                };
+                if let Some(reason) = self
+                    .tree
+                    .conversion(p)
+                    .map_err(|e| format!("git: {}", e.0))?
+                {
+                    return Err(format!("conversion: checkout converts {p} ({reason})"));
+                }
+                if let Some(id) = projected {
+                    let underlying = self
+                        .tree
+                        .file_id(&oid, exec)
+                        .map_err(|e| format!("git: {}", e.0))?;
+                    if id != underlying {
+                        return Ok(Answer::plain(id));
+                    }
+                }
+                // An empty file can report EOF without a read reaching the observer.
+                // Compare Git's empty blob id without fetching the file.
+                if oid == crate::input::blob_oid(b"", oid.len() == 64) {
+                    Answer::plain(crate::input::file_id(exec, &blake3::hash(b"").to_hex()))
+                } else {
+                    Answer::plain(crate::input::presence_id(exec).into())
+                }
+            }
             State::File(Identity::Recorded(id)) | State::Link(Identity::Recorded(id)) => {
                 Answer::plain(id)
             }
@@ -917,7 +952,10 @@ fn evaluate(
                     || input.id.starts_with("dl:")
                     || input.id.starts_with("l:")
                     || input.id.starts_with("f:")
-                    || input.id.starts_with("x:"))
+                    || input.id.starts_with("x:")
+                    || crate::input::is_presence(&input.id))
+                || (crate::input::is_presence(&input.id)
+                    && (input.oid.is_some() || input.oid_basis.is_some()))
             {
                 stop!(decision(
                     Code::Unplannable,
@@ -1597,6 +1635,85 @@ mod tests {
         p.allow_network = Some(true);
         p.view = Some("f".repeat(64));
         p
+    }
+
+    #[test]
+    fn presence_plan_accepts_same_mode_tree_edits() {
+        let mut f = Fixture::new();
+        f.install(vec![overlay_proof(vec![input("dir/a", "fp")])]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+        fs::write(f.root.join("dir/a"), b"new contents").unwrap();
+        commit_paths(&mut f, &["dir/a"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::Proved);
+
+        fs::write(f.root.join("dir/a"), b"").unwrap();
+        commit_paths(&mut f, &["dir/a"]);
+        assert_eq!(f.decide(BTreeMap::new()).code, Code::InputChanged);
+
+        // A legacy output-prior kind does not constitute an input proof.
+        let mut other = Fixture::new();
+        other.install(vec![overlay_proof(vec![input("dir/a", "fk")])]);
+        assert_eq!(other.decide(BTreeMap::new()).code, Code::Unplannable);
+    }
+
+    #[test]
+    fn presence_comparison_checks_tree_content_and_projected_writes() {
+        let mut f = Fixture::new();
+        let expected = input("dir/a", "fp");
+        let mut tree = VirtualTree {
+            tree: &mut f.tree,
+            overlay: BTreeMap::new(),
+            erased: BTreeSet::new(),
+            ignore: None,
+        };
+        for (projected, matches) in [
+            (Some(file_id(b"tracked")), true),
+            (Some(file_id(b"changed")), false),
+            (None, false),
+        ] {
+            tree.overlay.insert("dir/a".into(), projected);
+            assert_eq!(tree.compare(&expected, false).unwrap().id == "fp", matches);
+        }
+        fs::write(f.root.join("dir/a"), b"").unwrap();
+        commit_paths(&mut f, &["dir/a"]);
+        let mut tree = VirtualTree {
+            tree: &mut f.tree,
+            overlay: BTreeMap::from([("dir/a".into(), Some(file_id(b"")))]),
+            erased: BTreeSet::new(),
+            ignore: None,
+        };
+        assert_eq!(tree.compare(&expected, false).unwrap().id, file_id(b""));
+    }
+
+    #[test]
+    fn presence_comparison_requires_same_mode_and_safe_conversion() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut f = Fixture::new();
+        fs::set_permissions(f.root.join("dir/a"), fs::Permissions::from_mode(0o755)).unwrap();
+        commit_paths(&mut f, &["dir/a"]);
+        let expected = input("dir/a", "xp");
+        let mut tree = VirtualTree {
+            tree: &mut f.tree,
+            overlay: BTreeMap::new(),
+            erased: BTreeSet::new(),
+            ignore: None,
+        };
+        assert_eq!(tree.compare(&expected, false).unwrap().id, "xp");
+        assert_ne!(tree.compare(&input("dir/a", "fp"), false).unwrap().id, "fp");
+        tree.overlay
+            .insert("dir/a".into(), Some(file_id(b"tracked")));
+        assert_ne!(tree.compare(&expected, false).unwrap().id, "xp");
+
+        fs::write(f.root.join(".gitattributes"), "dir/a eol=crlf\n").unwrap();
+        commit_paths(&mut f, &[".gitattributes"]);
+        let mut tree = VirtualTree {
+            tree: &mut f.tree,
+            overlay: BTreeMap::new(),
+            erased: BTreeSet::new(),
+            ignore: None,
+        };
+        assert!(tree.compare(&expected, false).is_err());
     }
 
     #[test]

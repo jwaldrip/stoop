@@ -23,6 +23,9 @@ pub(crate) const MAX_FIND_CANDIDATES: usize = 256;
 pub(crate) struct PathEntry {
     pub path: String,
     pub listed: bool,
+    // Omit false to preserve the canonical bytes of pre-presence pathsets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub presence: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1599,6 +1602,7 @@ mod tests {
             let sample = PathEntry {
                 path: format!("src/{:06}/{tail}", 0),
                 listed: false,
+                presence: false,
             };
             let unit = serde_json::to_vec(&sample).unwrap().len() + 1;
             let count = (target - 1) / unit;
@@ -1606,6 +1610,7 @@ mod tests {
                 .map(|n| PathEntry {
                     path: format!("src/{n:06}/{tail}"),
                     listed: false,
+                    presence: false,
                 })
                 .collect();
             let remaining = target - (1 + count * unit);

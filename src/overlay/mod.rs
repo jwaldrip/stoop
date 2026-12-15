@@ -155,6 +155,9 @@ pub trait Host: Send + Sync {
     fn getattr(&self, node: Node) -> io::Result<Attr>;
     fn setattr(&self, node: Node, set: &SetAttr) -> io::Result<Attr>;
     fn readlink(&self, node: Node) -> io::Result<OsString>;
+    /// The client obtained permission to read file data. A buffered client
+    /// may answer an out-of-range read from attributes without calling read.
+    fn note_read_access(&self, _node: Node) {}
     /// Reads up to `buf.len()` bytes at `offset`; the bool is true at end of file.
     fn read(&self, node: Node, offset: u64, buf: &mut [u8]) -> io::Result<(usize, bool)>;
     /// Synchronous and write-through: the bytes are visible to every later host read when this

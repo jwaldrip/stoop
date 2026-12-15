@@ -1175,6 +1175,14 @@ impl Host for UnixHost {
         read_link_at(&alias.parent, &alias.name)
     }
 
+    fn note_read_access(&self, node: Node) {
+        if let Some(entry) = self.table.lock().unwrap().entries.get(&node) {
+            for alias in &entry.aliases {
+                self.recorder.note_read_access(&alias.path);
+            }
+        }
+    }
+
     fn set_no_opens(&self, on: bool) {
         self.owner_override.store(on, Ordering::Relaxed);
     }
@@ -1273,6 +1281,11 @@ impl Host for UnixHost {
             }
         }
         entry.opens += 1;
+        if access != libc::O_WRONLY {
+            for alias in &entry.aliases {
+                self.recorder.note_read_access(&alias.path);
+            }
+        }
         Ok(())
     }
 

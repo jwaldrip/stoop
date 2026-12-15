@@ -204,7 +204,10 @@ impl Proof {
     pub(crate) fn shared_index(&self) -> Option<(crate::pass::Pathset, String)> {
         let mut paths = BTreeMap::new();
         for input in self.inputs.iter().chain(self.priors.iter().flatten()) {
-            if !crate::input::known_id(&input.id) {
+            if !crate::input::known_id(&input.id)
+                || (crate::input::is_presence(&input.id)
+                    && (input.oid.is_some() || input.oid_basis.is_some()))
+            {
                 return None;
             }
             let key = (input.path.clone(), input.id.starts_with("dl:"));
@@ -216,10 +219,11 @@ impl Proof {
             }
         }
         let entries = paths
-            .keys()
-            .map(|(path, listed)| crate::pass::PathEntry {
+            .iter()
+            .map(|((path, listed), id)| crate::pass::PathEntry {
                 path: path.clone(),
                 listed: *listed,
+                presence: crate::input::is_presence(id),
             })
             .collect::<Vec<_>>();
         let ids = paths
@@ -359,6 +363,7 @@ pub(crate) fn pathset_content(root: &Path, set: &crate::pass::Pathset) -> Option
         return None;
     }
     let mut identities = Vec::with_capacity(set.paths.len());
+    let names = std::sync::OnceLock::new();
     for item in &set.paths {
         let path = crate::pathutil::from_key(root, &item.path);
         if path
@@ -367,7 +372,18 @@ pub(crate) fn pathset_content(root: &Path, set: &crate::pass::Pathset) -> Option
         {
             return None;
         }
-        let id = crate::input::identify(&path, path.starts_with(root), item.listed)?;
+        if item.presence
+            && (item.listed
+                || !path.starts_with(root)
+                || crate::capture_guard::protected_input(&item.path))
+        {
+            return None;
+        }
+        let id = if item.presence {
+            crate::input::presence_now(root, &item.path, &path, &names)?
+        } else {
+            crate::input::identify(&path, path.starts_with(root), item.listed)?
+        };
         let id = if crate::capture_guard::protected_input(&item.path) {
             crate::input::protected_identity(&item.path, &id)?
         } else {
@@ -2302,6 +2318,78 @@ mod tests {
 
         fs::remove_dir_all(root).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn presence_pathset_replays_only_clean_tracked_nonempty_files() {
+        use std::process::Command;
+
+        let root =
+            std::env::temp_dir().join(format!("stoop-presence-pathset-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(root.join("a"), b"first").unwrap();
+        git(&["add", "--", "a"]);
+
+        let original = proof(crate::input::presence_id(false));
+        let (set, content) = original.shared_index().unwrap();
+        assert!(set.paths[0].presence);
+        assert_eq!(pathset_content(&root, &set), Some(content.clone()));
+
+        fs::write(root.join("a"), b"second").unwrap();
+        assert_ne!(pathset_content(&root, &set), Some(content.clone()));
+        git(&["add", "--", "a"]);
+        assert_eq!(pathset_content(&root, &set), Some(content.clone()));
+
+        fs::write(root.join("a"), b"").unwrap();
+        git(&["add", "--", "a"]);
+        assert_ne!(pathset_content(&root, &set), Some(content.clone()));
+        fs::write(root.join("a"), b"third").unwrap();
+        git(&["add", "--", "a"]);
+        git(&["rm", "--cached", "-q", "--", "a"]);
+        assert_ne!(pathset_content(&root, &set), Some(content.clone()));
+        fs::remove_file(root.join("a")).unwrap();
+        assert_ne!(pathset_content(&root, &set), Some(content));
+
+        let mut invalid = set;
+        invalid.paths[0].listed = true;
+        invalid.id = pathset_id(&invalid.paths);
+        assert!(pathset_content(&root, &invalid).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn old_pathsets_keep_their_canonical_serialization() {
+        let old = br#"[{"path":"src/a","listed":false}]"#;
+        let entries: Vec<crate::pass::PathEntry> = serde_json::from_slice(old).unwrap();
+        assert!(!entries[0].presence);
+        assert_eq!(serde_json::to_vec(&entries).unwrap(), old);
+        assert_eq!(
+            pathset_id(&entries),
+            format!("ps-{}", blake3::hash(old).to_hex())
+        );
+
+        let mut presence = entries;
+        presence[0].presence = true;
+        assert_ne!(
+            pathset_id(&presence),
+            format!("ps-{}", blake3::hash(old).to_hex())
+        );
+    }
+
     #[test]
     fn legacy_runtime_evidence_misses_and_a_fresh_proof_is_stored() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(

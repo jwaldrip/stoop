@@ -53,8 +53,8 @@ pub(crate) struct EnvRelevance {
     /// Runtime hooks actually injected into the command that made this proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_runtime_hooks: Option<BTreeSet<String>>,
-    /// Regular inputs the observer saw only through metadata. Keep their file identities,
-    /// but never use their text as evidence, including on a later checkout.
+    /// Metadata alone cannot supply environment names, even for an older proof
+    /// that stored a content hash or a file that needs a stricter check.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub metadata_only: BTreeSet<String>,
 }

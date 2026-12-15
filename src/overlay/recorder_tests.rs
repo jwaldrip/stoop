@@ -1087,6 +1087,159 @@ fn git_checkout(files: &[(&str, &[u8])], tracked: &[&str]) -> Fixture {
     fixture
 }
 
+#[cfg(unix)]
+#[test]
+fn metadata_only_tracked_file_compares_current_index_not_old_bytes() {
+    let fixture = git_checkout(&[("d/a", b"first")], &["d/a"]);
+    let recorded = record_with(&fixture, |host| {
+        let node = walk(host, "d/a");
+        host.getattr(node).unwrap();
+    })
+    .unwrap();
+    let input = recorded
+        .inputs
+        .iter()
+        .find(|input| input.path == "d/a")
+        .unwrap();
+    assert_eq!(input.id, "fp");
+    assert!(input.oid.is_none() && input.oid_basis.is_none());
+    std::fs::write(fixture.0.join("d/a"), b"second").unwrap();
+    assert!(
+        !crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty(),
+        "dirty must miss"
+    );
+    git_ok(&fixture.0, &["add", "--", "d/a"]);
+    assert!(
+        crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty(),
+        "staged bytes must hit"
+    );
+    std::fs::write(fixture.0.join("d/a"), b"").unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/a"]);
+    assert!(
+        !crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty(),
+        "empty must miss"
+    );
+    std::fs::remove_file(fixture.0.join("d/a")).unwrap();
+    assert!(
+        !crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty(),
+        "removed must miss"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn data_access_without_a_read_keeps_the_file_but_not_its_environment_mentions() {
+    let fixture = git_checkout(&[("d/a", b"BUILD_OPTIONS")], &["d/a"]);
+    let host = fixture.host();
+    let node = walk(&host, "d/a");
+    host.open(node, libc::O_RDONLY as u32).unwrap();
+    host.release(node);
+    let trace = host.finish();
+    let touch = trace.touched[&fixture.0.join("d/a")];
+    assert!(touch.read_access);
+    assert!(!touch.content);
+    let recorded =
+        crate::run::assemble(&fixture.0, &fixture.0, &trace, &Ignore::new(&[], None, &[])).unwrap();
+    assert!(recorded
+        .inputs
+        .iter()
+        .any(|i| i.path == "d/a" && i.id.starts_with("f:")));
+}
+
+#[cfg(unix)]
+#[test]
+fn metadata_presence_rejects_mode_changes_and_lost_index_entry() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = git_checkout(&[("d/a", b"content")], &["d/a"]);
+    let path = fixture.0.join("d/a");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git_ok(&fixture.0, &["add", "--", "d/a"]);
+    let recorded = record_with(&fixture, |host| {
+        host.getattr(walk(host, "d/a")).unwrap();
+    })
+    .unwrap();
+    assert_eq!(
+        recorded
+            .inputs
+            .iter()
+            .find(|input| input.path == "d/a")
+            .unwrap()
+            .id,
+        "xp"
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(!crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    git_ok(&fixture.0, &["rm", "--cached", "--", "d/a"]);
+    assert!(!crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn metadata_candidates_preserve_dirty_empty_untracked_and_protected_guards() {
+    let fixture = git_checkout(
+        &[
+            ("d/clean", b"clean"),
+            ("d/dirty", b"original"),
+            ("d/empty", b""),
+            ("d/.env", b"secret"),
+            ("d/untracked", b"local"),
+        ],
+        &["d/clean", "d/dirty", "d/empty"],
+    );
+    git_ok(&fixture.0, &["add", "-f", "--", "d/.env"]);
+    std::fs::write(fixture.0.join("d/dirty"), b"modified").unwrap();
+    let recorded = record_with(&fixture, |host| {
+        for path in ["d/clean", "d/dirty", "d/empty", "d/.env", "d/untracked"] {
+            host.getattr(walk(host, path)).unwrap();
+        }
+    })
+    .unwrap();
+    let id = |path: &str| {
+        recorded
+            .inputs
+            .iter()
+            .find(|input| input.path == path)
+            .unwrap()
+            .id
+            .as_str()
+    };
+    assert_eq!(id("d/clean"), "fp");
+    assert!(id("d/dirty").starts_with("f:"));
+    assert!(id("d/empty").starts_with("f:"));
+    assert!(id("d/.env").starts_with("pf:"));
+    assert_eq!(id("d/untracked"), "a");
+}
+
+#[cfg(unix)]
+#[test]
+fn content_read_through_link_overrides_metadata_in_either_key_order() {
+    for alias in ["a", "z"] {
+        let fixture = git_checkout(&[("m/file", b"content")], &["m/file"]);
+        std::os::unix::fs::symlink("m", fixture.0.join(alias)).unwrap();
+        git_ok(&fixture.0, &["add", "--", alias]);
+        let recorder = Recorder::new(fixture.0.clone());
+        let direct = fixture.0.join("m/file");
+        let linked = fixture.0.join(alias).join("file");
+        let stat = identity::file_stat(&std::fs::metadata(&direct).unwrap());
+        recorder.touch(&direct, Seen::File(stat, ReadHash::NotNeeded), false);
+        recorder.touch(&linked, Seen::File(stat, ReadHash::NotNeeded), true);
+        let trace = recorder.finish();
+        let recorded =
+            crate::run::assemble(&fixture.0, &fixture.0, &trace, &Ignore::new(&[], None, &[]))
+                .unwrap();
+        let input = recorded
+            .inputs
+            .iter()
+            .find(|input| input.path == "m/file")
+            .unwrap();
+        assert!(input.id.starts_with("f:"), "alias {alias}: {}", input.id);
+        std::fs::write(&direct, b"changed").unwrap();
+        git_ok(&fixture.0, &["add", "--", "m/file"]);
+        assert!(!crate::input::verify(&fixture.0, &recorded.inputs, true).is_empty());
+    }
+}
+
 /// Records what `act` does, through the host and the assembly a real run uses.
 #[cfg(unix)]
 fn record_with(
