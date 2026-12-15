@@ -18,7 +18,12 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.17.0</h2>
+<h2 id="shipped">Released in 0.17.1</h2>
+<ul>
+  <li><a href="mcp.html#plugin">Install the Stoop plugin</a> in Claude Code, Codex or omp to explain reruns, run checks and set up CI. This release fixes an MCP response that kept Claude Code from listing Stoop's tools.</li>
+</ul>
+
+<h2 id="release-0-17-0">Released in 0.17.0</h2>
 <ul>
   <li>A committed edit to a file a command only checked for existence can reuse the pass. Reading the file still counts its bytes. Adding a tracked file to a directory the command listed still makes it run. See <a href="how-it-works.html#trace">the example</a> and <a href="blind-spots.html#metadata">the limits</a>.</li>
 </ul>

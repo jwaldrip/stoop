@@ -27,7 +27,7 @@ const LEGACY: [&str; 2] = ["2025-11-25", "2025-06-18"];
 const VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPABILITIES_KEY: &str = "io.modelcontextprotocol/clientCapabilities";
 const SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
-const INSTRUCTIONS: &str = "stoop skips a command whose recorded inputs have not changed. Read the guide first (the guide tool or stoop://guide). Use explain before run: it reports what would run and never executes anything.";
+const INSTRUCTIONS: &str = "Use explain with the exact argv and project-relative cwd to predict a skip without launching the command. Use guide with a topic for help and list_proofs only when you need an inventory. Forget a local proof only on request.";
 const METHODS: [&str; 9] = [
     "initialize",
     "server/discover",
@@ -242,7 +242,7 @@ impl<W: Write> Server<W> {
             Ok(era) => era,
             Err(error) => return Ok(Some(fail(id, error))),
         };
-        let body = match method {
+        let mut body = match method {
             "ping" => Ok(json!({})),
             "server/discover" => Ok(discover()),
             "tools/list" => Ok(json!({"tools": tools::list(self.cfg.allow_run)})),
@@ -253,6 +253,23 @@ impl<W: Write> Server<W> {
             "prompts/get" => content::get_prompt(params),
             _ => unreachable!("every method in METHODS is handled above"),
         };
+        // MCP 2026-07-28 requires cache hints on these results. Tool availability
+        // depends on the session and another process can change proofs at any time.
+        if era == Era::Modern
+            && matches!(
+                method,
+                "server/discover"
+                    | "tools/list"
+                    | "resources/list"
+                    | "resources/read"
+                    | "prompts/list"
+            )
+        {
+            if let Ok(Value::Object(map)) = &mut body {
+                map.insert("ttlMs".into(), json!(0));
+                map.insert("cacheScope".into(), json!("private"));
+            }
+        }
         Ok(Some(respond(id, era, body)))
     }
 

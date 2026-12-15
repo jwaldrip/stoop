@@ -1,0 +1,19 @@
+{
+  "name": "stoop",
+  "owner": {
+    "name": "Jason Waldrip",
+    "url": "https://github.com/jwaldrip"
+  },
+  "description": "Stoop tools and skills for working with local checks and GitHub Actions.",
+  "metadata": {
+    "version": "0.17.1"
+  },
+  "plugins": [
+    {
+      "name": "stoop",
+      "source": "./plugins/stoop",
+      "version": "0.17.1",
+      "description": "Explain reruns, reuse passing checks and set up Stoop in CI. Requires the stoop CLI on PATH."
+    }
+  ]
+}

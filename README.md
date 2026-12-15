@@ -175,13 +175,27 @@ Those tools also offer task graphs and, in Bazel's case, remote execution. stoop
 
 ## Let an agent use it
 
-`stoop mcp` serves stoop to an MCP client such as Claude Code, Cursor or VS Code. An agent can ask what would run and why (`explain`), read the recorded proofs, drop one, and read the agent guide. It runs a command only if you start the server with `--allow-run`.
+Ask "Would `cargo test --locked` run here, and why?" The [Stoop plugin](plugins/stoop) checks local proofs without launching the test. Its four skills cover setup, explaining reruns, running checks and configuring GitHub Actions.
+
+[Install Stoop](#try-it) 0.17.1 or later on Linux or macOS. Make sure `stoop --version` works on the agent's `PATH`, then pick your client:
 
 ```sh
-stoop mcp --print-config    # the config to paste into your client
+# Claude Code
+claude plugin marketplace add jwaldrip/stoop
+claude plugin install stoop@stoop
+
+# Codex
+codex plugin marketplace add jwaldrip/stoop
+codex plugin add stoop@stoop
+
+# omp
+omp plugin marketplace add jwaldrip/stoop
+omp plugin install stoop@stoop
 ```
 
-The [MCP reference](https://stoop.build/docs/mcp.html) covers the tools, the scope, and what the server never does. The guide agents read first is at [stoop.build/AGENTS.md](https://stoop.build/AGENTS.md).
+Start a new session inside a Git repository. The plugin registers `stoop mcp` for you. Its `forget` tool can drop a local proof, but the server can't run commands. The `stoop-run` skill uses the agent's normal shell permissions.
+
+For a standalone MCP connection, including Cursor and VS Code, use `stoop mcp --print-config` instead. See the [plugin and MCP reference](https://stoop.build/docs/mcp.html) and [agent guide](https://stoop.build/AGENTS.md).
 
 ## Platforms
 
