@@ -16,6 +16,7 @@ import {resolveRole} from '../src/lib/role.js';
 import {fingerprint} from '../src/lib/store.js';
 import {runBinary} from '../src/lib/install.js';
 import {bundleDirectory, bundleKey} from '../src/lib/outputs-relay.js';
+import {runShim} from '../src/lib/shim-core.js';
 
 const execFile = promisify(execFileCallback);
 const actionDir = fileURLToPath(new URL('..', import.meta.url));
@@ -159,6 +160,77 @@ test('Windows shim preserves failure status and honors the no-record switch', {s
   }
 });
 
+
+test('setup exports explicit matrix and identity names without rounding or leaking values', async () => {
+  const ctx = await context({STOOP_MATRIX: '"old"', STOOP_IDENTITY_ENV: 'OLD'});
+  ctx.inputMatrix = ' { "leg" : { "id" : "4/5" }, "large" : 9007199254740993 } ';
+  ctx.inputIdentityEnv = ' ZETA\nALPHA\nZETA\n';
+  const lines = await capture(() => setup(ctx));
+  assert.equal(ctx.coreApi.vars.STOOP_MATRIX, '{"leg":{"id":"4/5"},"large":9007199254740993}');
+  assert.equal(ctx.env.STOOP_MATRIX, ctx.coreApi.vars.STOOP_MATRIX);
+  assert.equal(ctx.coreApi.vars.STOOP_IDENTITY_ENV, 'ALPHA\nZETA');
+  assert.equal(ctx.env.STOOP_IDENTITY_ENV, 'ALPHA\nZETA');
+  assert.ok(!lines.join('\n').includes('9007199254740993'));
+
+  const shard = await context();
+  shard.inputMatrix = '"shard 1 of 5"';
+  await setup(shard);
+  assert.equal(shard.coreApi.vars.STOOP_MATRIX, '"shard 1 of 5"');
+});
+
+test('setup leaves existing identity environment alone when inputs are absent', async () => {
+  const ctx = await context({STOOP_MATRIX: '{"existing":1}', STOOP_IDENTITY_ENV: 'EXISTING'});
+  ctx.inputMatrix = '';
+  ctx.inputIdentityEnv = '';
+  await setup(ctx);
+  assert.equal(ctx.env.STOOP_MATRIX, '{"existing":1}');
+  assert.equal(ctx.env.STOOP_IDENTITY_ENV, 'EXISTING');
+  assert.equal(ctx.coreApi.vars.STOOP_MATRIX, undefined);
+  assert.equal(ctx.coreApi.vars.STOOP_IDENTITY_ENV, undefined);
+});
+
+test('invalid or empty explicit identities force plain execution without logging input', async () => {
+  for (const [field, input] of [
+    ['inputMatrix', '{"private":'], ['inputMatrix', 'null'], ['inputMatrix', '{}'],
+    ['inputMatrix', '[]'], ['inputMatrix', '""'], ['inputMatrix', '"  "'], ['inputMatrix', '1e400'], ['inputMatrix', '   '],
+    ['inputIdentityEnv', '  \n '],
+    ['inputIdentityEnv', 'BAD-NAME'], ['inputIdentityEnv', 'GITHUB_JOB'],
+    ['inputIdentityEnv', 'ACTIONS_RUNTIME_URL'], ['inputIdentityEnv', 'CI_RUN_ID'],
+    ['inputIdentityEnv', 'stoop_matrix'], ['inputIdentityEnv', 'CI'],
+  ]) {
+    const ctx = await context({STOOP_MATRIX: '"existing"', STOOP_IDENTITY_ENV: 'EXISTING'});
+    ctx[field] = input;
+    const lines = await capture(() => setup(ctx));
+    assert.equal(ctx.coreApi.vars.STOOP_OFF, '1');
+    assert.equal(ctx.coreApi.vars.STOOP_MATRIX, undefined);
+    assert.equal(ctx.coreApi.vars.STOOP_IDENTITY_ENV, undefined);
+    assert.equal(ctx.env.STOOP_MATRIX, '"existing"');
+    assert.ok(ctx.coreApi.warnings.some((warning) => warning.includes('identity')));
+    assert.ok(![...lines, ...ctx.coreApi.warnings].join('\n').includes(input.trim() || '\0'));
+  }
+});
+
+test('both shims consume identity-env values and leave CI planning to run all work', {skip: process.platform === 'win32'}, async () => {
+  const ctx = await context();
+  const fallback = path.join(actionDir, 'fallback', 'stoop');
+  const marker = path.join(ctx.env.RUNNER_TEMP, 'shim-command');
+  const code = `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran')`;
+  assert.equal(runShim(['run', '--identity-env', 'SHARD', '--', process.execPath, '-e', code], ctx.env), 0);
+  assert.equal(await readFile(marker, 'utf8'), 'ran');
+  await rm(marker);
+  await execFile(fallback, ['run', '--identity-env', 'SHARD', '--', process.execPath, '-e', code], {env: ctx.env});
+  assert.equal(await readFile(marker, 'utf8'), 'ran');
+  await rm(marker);
+  assert.equal(runShim(['run', '--', process.execPath, '-e', code], ctx.env), 0);
+  assert.equal(await readFile(marker, 'utf8'), 'ran');
+  await rm(marker);
+  await execFile(fallback, ['run', '--', process.execPath, '-e', code], {env: ctx.env});
+  assert.equal(await readFile(marker, 'utf8'), 'ran');
+  assert.equal(runShim(['plan', '--ci'], ctx.env), 0);
+  const plan = await execFile(fallback, ['plan', '--ci'], {env: ctx.env});
+  assert.equal(plan.stdout, '');
+  assert.match(plan.stderr, /running all work/);
+});
 
 test('exports the required environment for each mode and role', async () => {
   for (const mode of ['on', 'shadow', 'off']) {
