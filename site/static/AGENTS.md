@@ -140,7 +140,9 @@ Read https://stoop.build/docs/blind-spots.html before you tell someone that a sk
 
 ## The MCP server
 
-`stoop mcp` serves the tools to an MCP client. Add it with the config that `stoop mcp --print-config` prints. For a stdio client it is:
+Claude Code, Codex and omp can install `stoop@stoop` from the `jwaldrip/stoop` marketplace. See https://stoop.build/docs/mcp.html#plugin for the commands. The plugin starts `stoop mcp` from the client's `PATH` and adds skills for setup, explaining reruns, running checks and configuring CI. Use `explain` with the original argument list and working directory to answer a skip question without running the check.
+
+For a standalone connection instead, use the config that `stoop mcp --print-config` prints. For a stdio client it is:
 
 ```json
 {"mcpServers": {"stoop": {"command": "stoop", "args": ["mcp"]}}}

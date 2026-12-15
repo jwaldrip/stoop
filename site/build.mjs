@@ -96,7 +96,7 @@ const SUMMARY = {
   environment: "How environment names count and how to declare them.",
   ci: "CI recipes and proof sharing.",
   cli: "Every command, option, environment variable and exit code.",
-  mcp: "Connect stoop to Claude Code, Cursor or VS Code over MCP, and why running commands is opt-in.",
+  mcp: "Install the Stoop plugin for Claude Code, Codex or omp, or connect Cursor and VS Code over MCP.",
   stoopignore: "Paths whose reads do not count, and outputs that need not stay in place.",
   "blind-spots": "What the overlay cannot see, and ways to cover each gap.",
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
