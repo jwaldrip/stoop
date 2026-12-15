@@ -1,7 +1,6 @@
 package totals
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"sync/atomic"
@@ -27,22 +26,22 @@ func TestClampingKeepsNetBeforeClamping(t *testing.T) {
 	}
 }
 
-func TestCacheOnlyConsumesLimitOnMiss(t *testing.T) {
+func TestSuccessDoesNotDelayNextRead(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	s := New(memory.New(), func() time.Time { return now }, nil)
+	db := &readTrackedStore{Store: memory.New()}
+	s := New(db, func() time.Time { return now }, nil)
 	calls := 0
-	allow := func() bool { calls++; return calls == 1 }
-	first, err := s.Totals(context.Background(), true, allow)
-	if err != nil {
-		t.Fatal(err)
+	allow := func() bool { calls++; return true }
+	for range 2 {
+		if _, err := s.Totals(context.Background(), true, allow); err != nil {
+			t.Fatal(err)
+		}
 	}
-	second, err := s.Totals(context.Background(), true, allow)
-	if err != nil || string(first) != string(second) || calls != 1 {
-		t.Fatal("cache miss before expiry")
+	if calls != 2 || db.launches.Load() != 2 {
+		t.Fatalf("permits=%d counts=%d", calls, db.launches.Load())
 	}
-	now = now.Add(11 * time.Minute)
-	if _, err = s.Totals(context.Background(), true, allow); !errors.Is(err, ErrRate) {
-		t.Fatalf("expired result=%v", err)
+	if _, err := s.Totals(context.Background(), true, func() bool { return false }); !errors.Is(err, ErrRate) {
+		t.Fatalf("rate-limited read=%v", err)
 	}
 }
 
@@ -90,7 +89,7 @@ func (s *readTrackedStore) Aggregate(ctx context.Context, f store.Filter) (store
 	return s.Store.Aggregate(ctx, f)
 }
 
-func TestDisabledReadsServeOnlyFreshCache(t *testing.T) {
+func TestDisabledReadsNeverReachBackend(t *testing.T) {
 	var clock atomic.Int64
 	clock.Store(time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC).Unix())
 	db := &readTrackedStore{Store: memory.New()}
@@ -109,35 +108,24 @@ func TestDisabledReadsServeOnlyFreshCache(t *testing.T) {
 		t.Fatal("disabled cold reads reached the backend or limiter")
 	}
 
-	total, err := s.Totals(ctx, true, allow)
-	if err != nil {
+	if _, err := s.Totals(ctx, true, allow); err != nil {
 		t.Fatal(err)
 	}
-	badge, err := s.Badge(ctx, "badge", true, allow)
-	if err != nil {
+	if _, err := s.Badge(ctx, "badge", true, allow); err != nil {
 		t.Fatal(err)
 	}
 	launches, aggregates, allowed := db.launches.Load(), db.aggregates.Load(), permits.Load()
 	if launches == 0 || aggregates == 0 || allowed != 2 {
-		t.Fatalf("enabled reads did not populate caches: launches=%d aggregates=%d permits=%d", launches, aggregates, allowed)
+		t.Fatalf("enabled reads did not count: launches=%d aggregates=%d permits=%d", launches, aggregates, allowed)
 	}
-	cachedTotal, err := s.Totals(ctx, false, allow)
-	if err != nil || !bytes.Equal(cachedTotal, total) {
-		t.Fatalf("warm totals: %v", err)
-	}
-	cachedBadge, err := s.Badge(ctx, "badge", false, allow)
-	if err != nil || !bytes.Equal(cachedBadge.JSON, badge.JSON) || !bytes.Equal(cachedBadge.SVG, badge.SVG) {
-		t.Fatalf("warm badge: %v", err)
-	}
-	clock.Add(int64(cacheLife.Seconds()))
 	if _, err := s.Totals(ctx, false, allow); !errors.Is(err, ErrDisabled) {
-		t.Fatalf("expired totals: %v", err)
+		t.Fatalf("disabled totals: %v", err)
 	}
 	if _, err := s.Badge(ctx, "badge", false, allow); !errors.Is(err, ErrDisabled) {
-		t.Fatalf("expired badge: %v", err)
+		t.Fatalf("disabled badge: %v", err)
 	}
 	if db.launches.Load() != launches || db.aggregates.Load() != aggregates || permits.Load() != allowed {
-		t.Fatal("disabled warm or expired reads reached the backend or limiter")
+		t.Fatal("disabled reads reached the backend or limiter")
 	}
 }
 

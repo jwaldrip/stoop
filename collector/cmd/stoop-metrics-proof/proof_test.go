@@ -48,6 +48,7 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 	output := &bytes.Buffer{}
 	var claims atomic.Int64
 	var claimComplete atomic.Bool
+	var firstTotals, firstClaim string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !readsAccepted && claimComplete.Load() && strings.HasPrefix(r.URL.Path, "/b/") {
 			t.Error("proof requested claimed badge while reads were disabled")
@@ -93,6 +94,67 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 			w.Header().Set("Cache-Control", "public, max-age=600")
 		}
 		data := capture.Body.Bytes()
+		if r.Method == http.MethodGet && r.Header.Get("Cookie") == "" && capture.Code == http.StatusOK {
+			if (mutate == "visitor-totals" && r.URL.Path == "/v1/totals") ||
+				(claimComplete.Load() && mutate == "visitor-json" && strings.HasSuffix(r.URL.Path, ".json")) ||
+				(claimComplete.Load() && mutate == "visitor-svg" && strings.HasSuffix(r.URL.Path, ".svg")) {
+				w.Header().Set("Cache-Control", "public, max-age=600")
+			}
+			if claimComplete.Load() && mutate == "visitor-wrong-image" && strings.HasSuffix(r.URL.Path, ".svg") {
+				data = []byte("<svg/>")
+			}
+		}
+		if capture.Code == http.StatusOK && r.URL.Path == "/v1/totals" {
+			switch mutate {
+			case "totals-cache":
+				w.Header().Set("Cache-Control", "public, max-age=600")
+			case "totals-stale", "totals-unchanged":
+				var doc totals.Response
+				if err := json.Unmarshal(data, &doc); err != nil {
+					t.Error(err)
+				}
+				if mutate == "totals-stale" {
+					doc.AsOf = time.Now().Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+				} else if firstTotals == "" {
+					firstTotals = doc.AsOf
+				} else {
+					doc.AsOf = firstTotals
+				}
+				data, _ = json.Marshal(doc)
+			}
+		}
+		if capture.Code == http.StatusOK && strings.HasPrefix(r.URL.Path, "/b/") {
+			switch mutate {
+			case "badge-svg-cache":
+				if strings.HasSuffix(r.URL.Path, ".svg") {
+					w.Header().Set("Cache-Control", "public, max-age=3600")
+				}
+			case "badge-json-cache":
+				if strings.HasSuffix(r.URL.Path, ".json") {
+					w.Header().Set("Cache-Control", "public, max-age=600")
+				}
+			case "badge-stale", "badge-unchanged":
+				if strings.HasSuffix(r.URL.Path, ".json") {
+					var doc badgeDocument
+					if err := json.Unmarshal(data, &doc); err != nil {
+						t.Error(err)
+					}
+					if mutate == "badge-stale" {
+						stale := time.Now().Add(-2 * time.Minute).UTC()
+						doc.AsOf = stale.Format(time.RFC3339)
+						doc.Last30.To = stale.Format("2006-01-02")
+						doc.Last30.From = stale.AddDate(0, 0, -29).Format("2006-01-02")
+					} else if claimComplete.Load() {
+						if firstClaim == "" {
+							firstClaim = doc.AsOf
+						} else {
+							doc.AsOf = firstClaim
+						}
+					}
+					data, _ = json.Marshal(doc)
+				}
+			}
+		}
 		if r.URL.Path == "/v1/totals" {
 			switch mutate {
 			case "totals-status":
@@ -312,12 +374,30 @@ func TestForeignReportTokensRewriteClaimsAndKeepTheSignature(t *testing.T) {
 	}
 }
 
-func TestDisabledTotalsUsesFreshHostingCacheKey(t *testing.T) {
+func TestRejectsStaleVisitorResponsesEvenWhenOriginIsFresh(t *testing.T) {
+	for mutation, message := range map[string]string{
+		"visitor-totals":      "totals: invalid headers",
+		"visitor-json":        "claimed badge: invalid headers",
+		"visitor-svg":         "claimed badge SVG: invalid headers",
+		"visitor-wrong-image": "claimed badge SVG: unexpected content",
+	} {
+		t.Run(mutation, func(t *testing.T) {
+			t.Parallel()
+			server, out := proofServer(t, false, true, true, mutation)
+			defer server.Close()
+			if err := runProof(t, server, out, false, true, true, true); err == nil || !strings.Contains(err.Error(), message) {
+				t.Fatalf("expected %q, got %v", message, err)
+			}
+		})
+	}
+}
+
+func TestDisabledOriginChecksUseFreshHostingCacheKeys(t *testing.T) {
 	server, out := proofServer(t, false, false, false, "")
 	defer server.Close()
 	seen := map[string]bool{}
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/totals" {
+		if r.Method == http.MethodGet {
 			cookie, err := r.Cookie("__session")
 			if err != nil || !validBadgeID(cookie.Value) || seen[cookie.Value] {
 				// Simulate a cached canonical response or a reused cache key.
@@ -346,8 +426,13 @@ func TestDisabledTotalsUsesFreshHostingCacheKey(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(seen) != 2 {
-		t.Fatalf("got %d fresh cache keys, want 2", len(seen))
+	if len(seen) < 2 {
+		t.Fatalf("got %d fresh cache keys", len(seen))
+	}
+	for nonce := range seen {
+		if strings.Contains(out.String(), nonce) {
+			t.Fatal("cache key leaked into proof output")
+		}
 	}
 }
 
@@ -364,12 +449,19 @@ func TestProofRejectsBrokenDisabledReads(t *testing.T) {
 }
 
 func TestProofRejectsBrokenTotals(t *testing.T) {
-	for _, mutation := range []string{"totals-status", "totals-cors", "totals-json"} {
+	for _, mutation := range []string{"totals-status", "totals-cors", "totals-json", "totals-cache", "totals-stale", "totals-unchanged"} {
 		t.Run(mutation, func(t *testing.T) {
 			server, out := proofServer(t, false, true, false, mutation)
 			defer server.Close()
-			if err := runProof(t, server, out, false, true, false, false); err == nil {
+			err := runProof(t, server, out, false, true, false, false)
+			if err == nil {
 				t.Fatal("invalid totals accepted")
+			}
+			if mutation == "totals-unchanged" && !strings.Contains(err.Error(), "totals: timestamp did not advance") {
+				t.Fatalf("wrong failure: %v", err)
+			}
+			if mutation == "totals-stale" && !strings.Contains(err.Error(), "totals: stale response timestamp") {
+				t.Fatalf("wrong failure: %v", err)
 			}
 		})
 	}
@@ -574,20 +666,40 @@ func TestOriginAndTokenEndpointValidation(t *testing.T) {
 	}
 }
 
-func TestBadgeAgeAccountsForBothCaches(t *testing.T) {
+func TestFreshTimestampRequestBounds(t *testing.T) {
+	start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	end := start.Add(5 * time.Second)
 	for _, tc := range []struct {
-		age   time.Duration
+		value time.Time
 		valid bool
-	}{{18 * time.Minute, true}, {23 * time.Minute, false}} {
-		asof := time.Now().UTC().Add(-tc.age)
-		doc := badgeDocument{V: 1, AsOf: asof.Format(time.RFC3339), Last30: totals.Window{From: asof.AddDate(0, 0, -29).Format("2006-01-02"), To: asof.Format("2006-01-02")}}
-		body, err := json.Marshal(doc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = new(badgeDocument).decodeChecked(body, true)
+	}{
+		{start.Add(-time.Minute), true},
+		{end.Add(time.Minute), true},
+		{start.Add(-time.Minute - time.Second), false},
+		{end.Add(time.Minute + time.Second), false},
+	} {
+		_, err := checkedFreshTime(tc.value.Format(time.RFC3339), start, end)
 		if (err == nil) != tc.valid {
-			t.Fatalf("age=%s err=%v", tc.age, err)
+			t.Fatalf("timestamp=%s err=%v", tc.value, err)
 		}
+	}
+}
+
+func TestProofRejectsStaleOrCachedBadges(t *testing.T) {
+	for _, mutation := range []string{"badge-svg-cache", "badge-json-cache", "badge-stale", "badge-unchanged"} {
+		t.Run(mutation, func(t *testing.T) {
+			server, out := proofServer(t, false, true, true, mutation)
+			defer server.Close()
+			err := runProof(t, server, out, false, true, true, mutation == "badge-unchanged")
+			if err == nil {
+				t.Fatal("invalid badge response accepted")
+			}
+			if mutation == "badge-unchanged" && !strings.Contains(err.Error(), "claimed badge: timestamp did not advance") {
+				t.Fatalf("wrong failure: %v", err)
+			}
+			if mutation == "badge-stale" && !strings.Contains(err.Error(), "empty badge JSON: stale response timestamp") {
+				t.Fatalf("wrong failure: %v", err)
+			}
+		})
 	}
 }

@@ -52,17 +52,16 @@ func TestBadgeSnapshotRefreshAndRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unknown, err := s.Badge(ctx, "unknown", false, allow)
+	unknown, err := s.Badge(ctx, "unknown", true, allow)
 	if err != nil || !bytes.Equal(empty.JSON, unknown.JSON) || !bytes.Equal(empty.SVG, unknown.SVG) {
 		t.Fatalf("empty and unknown differ: %v", err)
 	}
-	if backend.calls.Load() != 4 || permits != 1 {
+	if backend.calls.Load() != 12 || permits != 3 {
 		t.Fatalf("calls=%d permits=%d", backend.calls.Load(), permits)
 	}
 
-	now = now.Add(cacheLife)
 	if _, err := s.Badge(ctx, "known", false, allow); !errors.Is(err, ErrDisabled) {
-		t.Fatalf("disabled stale: %v", err)
+		t.Fatalf("disabled: %v", err)
 	}
 	if _, err := s.Badge(ctx, "unknown", true, func() bool { return false }); !errors.Is(err, ErrRate) {
 		t.Fatalf("rate limit: %v", err)
@@ -73,7 +72,7 @@ func TestBadgeSnapshotRefreshAndRevocation(t *testing.T) {
 			t.Fatalf("%s: %v", id, err)
 		}
 	}
-	if backend.calls.Load() != 5 || permits != 2 {
+	if backend.calls.Load() != 13 || permits != 4 {
 		t.Fatalf("failure throttle calls=%d permits=%d", backend.calls.Load(), permits)
 	}
 	if _, err := s.Badge(ctx, "known", false, allow); !errors.Is(err, ErrDisabled) {
@@ -82,7 +81,7 @@ func TestBadgeSnapshotRefreshAndRevocation(t *testing.T) {
 	now = now.Add(time.Minute)
 	backend.fail.Store(false)
 	refreshed, err := s.Badge(ctx, "known", true, allow)
-	if err != nil || bytes.Equal(refreshed.JSON, known.JSON) || backend.calls.Load() != 9 || permits != 3 {
+	if err != nil || bytes.Equal(refreshed.JSON, known.JSON) || backend.calls.Load() != 17 || permits != 5 {
 		t.Fatalf("refresh calls=%d permits=%d err=%v", backend.calls.Load(), permits, err)
 	}
 
@@ -95,7 +94,7 @@ func TestBadgeSnapshotRefreshAndRevocation(t *testing.T) {
 	if err != nil || !bytes.Equal(removed.JSON, other.JSON) || !bytes.Equal(removed.SVG, other.SVG) {
 		t.Fatalf("revoked handle disclosed: %v", err)
 	}
-	if backend.calls.Load() != 11 {
+	if backend.calls.Load() != 21 {
 		t.Fatalf("revoked handle reached store: calls=%d", backend.calls.Load())
 	}
 }

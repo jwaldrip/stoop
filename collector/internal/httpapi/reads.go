@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/jwaldrip/stoop/collector/internal/logx"
 	"github.com/jwaldrip/stoop/collector/internal/totals"
@@ -49,12 +48,12 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
+	// Keep ServeHTTP's no-store policy for totals, badge JSON and badge images alike.
 	if h.Reads == nil {
-		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 2500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(r.Context(), totals.MaxWait)
 	defer cancel()
 	var body []byte
 	var err error
@@ -80,18 +79,15 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		h.Logs.Inc(logx.Unavailable)
-		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
 	if ext == "svg" {
 		h.Logs.Inc(logx.Rendered)
 		w.Header().Set("Content-Type", "image/svg+xml")
-		w.Header().Set("Cache-Control", "public, max-age=3600")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
 	} else {
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "public, max-age=600")
 	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)

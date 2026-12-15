@@ -157,8 +157,10 @@ func Run(t *testing.T, s store.Store) {
 			{ID: "first-ci-2", PKey: "first", Source: store.CI, Day: "2020-10-09", Established: true},
 			{ID: "first-dev", PKey: "first", Source: store.Developer, Day: "2020-10-04", Established: true},
 			{ID: "first-unestablished", PKey: "first", Source: store.CI, Day: "2020-10-03"},
+			{ID: "late-unestablished", PKey: "late", Source: store.CI, Day: "2020-10-29"},
 		} {
 			j.Seq = int64(i + 1)
+			j.Counters = schema.Counters{Checks: 1, Skipped: 1}
 			j.ExpireAt = time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
 			if err := tx.PutJob(j); err != nil {
 				return err
@@ -174,9 +176,9 @@ func Run(t *testing.T, s store.Store) {
 		from, to, want string
 		found          bool
 	}{
-		{store.CI, "2020-10-01", "2020-10-31", "2020-10-05", true},
+		{store.CI, "2020-10-01", "2020-10-31", "2020-10-03", true},
 		{store.CI, "2020-10-06", "2020-10-31", "2020-10-09", true},
-		{store.CI, "2020-10-10", "2020-10-31", "", false},
+		{store.CI, "2020-10-10", "2020-10-24", "", false},
 		{store.Developer, "2019-01-01", "2020-10-31", "2020-10-04", true},
 	} {
 		got, found, err := s.FirstDay(ctx, tc.source, tc.from, tc.to)
@@ -186,6 +188,45 @@ func Run(t *testing.T, s store.Store) {
 	}
 	if _, _, err := s.FirstDay(ctx, store.CI, "bad", "2020-10-31"); !errors.Is(err, store.ErrBadDoc) {
 		t.Fatalf("bad range=%v", err)
+	}
+
+	dates := make([]string, 30)
+	start := time.Date(2020, 10, 1, 0, 0, 0, 0, time.UTC)
+	for i := range dates {
+		dates[i] = start.AddDate(0, 0, i).Format("2006-01-02")
+	}
+	for _, tc := range []struct {
+		filter store.Filter
+		want   int64
+	}{
+		{store.Filter{Source: store.CI, Days: dates}, 4},
+		{store.Filter{Source: store.Developer, Days: dates}, 1},
+		{store.Filter{PKey: "first", Source: store.CI, Days: dates}, 3},
+		{store.Filter{PKey: "other", Source: store.CI, Days: dates}, 0},
+	} {
+		count, err := s.Count(ctx, tc.filter)
+		if err != nil || count != tc.want {
+			t.Fatalf("count for %+v = %d, %v; want %d", tc.filter, count, err, tc.want)
+		}
+		aggregate, err := s.Aggregate(ctx, tc.filter)
+		if err != nil || aggregate.Jobs != tc.want || aggregate.JobsSkipping != tc.want || aggregate.Counters.Checks != tc.want {
+			t.Fatalf("aggregate for %+v = %+v, %v; want %d skipping jobs and checks", tc.filter, aggregate, err, tc.want)
+		}
+	}
+
+	if err := s.Update(ctx, func(tx store.Tx) error {
+		if err := tx.PutProject(store.Project{ID: "new-ci", LastDay: "2026-12-02", ExpireAt: now.AddDate(0, 0, 35)}); err != nil {
+			return err
+		}
+		if err := tx.PutProject(store.Project{ID: "old-ci", LastDay: "2026-11-01", ExpireAt: now.AddDate(0, 0, 35)}); err != nil {
+			return err
+		}
+		return tx.PutProject(store.Project{ID: "developer-only", DevLastDay: "2026-12-02", ExpireAt: now.AddDate(0, 0, 35)})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ProjectsSince(ctx, "2026-12-01"); err != nil || n != 1 {
+		t.Fatalf("first-day projects=%d err=%v", n, err)
 	}
 	runFoldContract(t, s)
 }

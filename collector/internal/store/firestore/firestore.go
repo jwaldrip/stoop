@@ -13,6 +13,11 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/store"
 )
 
+const (
+	daysCollection        = "days-v2"
+	checkpointsCollection = "checkpoints-v2"
+)
+
 type Store struct {
 	client *firestore.Client
 	gate   chan struct{}
@@ -26,6 +31,7 @@ func New(client *firestore.Client) *Store {
 func NewForEmulator(client *firestore.Client) *Store {
 	return &Store{client: client, gate: make(chan struct{}, 1)}
 }
+
 func class(err error) error {
 	if err == nil {
 		return nil
@@ -41,6 +47,7 @@ func class(err error) error {
 	}
 	return store.ErrUnavailable
 }
+
 func fields(m map[string]interface{}, names ...string) bool {
 	if len(m) != len(names) {
 		return false
@@ -52,14 +59,17 @@ func fields(m map[string]interface{}, names ...string) bool {
 	}
 	return true
 }
+
 func stringField(m map[string]interface{}, name string) (string, bool) {
 	v, ok := m[name].(string)
 	return v, ok
 }
+
 func intField(m map[string]interface{}, name string) (int64, bool) {
 	v, ok := m[name].(int64)
 	return v, ok
 }
+
 func timeField(m map[string]interface{}, name string) (time.Time, bool) {
 	v, ok := m[name].(time.Time)
 	return v, ok
@@ -70,6 +80,7 @@ var counterNames = []string{"checks", "skipped", "skipped_unknown", "saved_ms", 
 func counterMap(c schema.Counters) map[string]interface{} {
 	return map[string]interface{}{"checks": c.Checks, "skipped": c.Skipped, "skipped_unknown": c.SkippedUnknown, "saved_ms": c.SavedMS, "overhead_ms": c.OverheadMS, "largest_saved_ms": c.LargestSavedMS, "longest_unchanged_s": c.LongestUnchangedS, "inputs_checked": c.InputsChecked}
 }
+
 func counters(m map[string]interface{}) (schema.Counters, error) {
 	var c schema.Counters
 	values := []*int64{&c.Checks, &c.Skipped, &c.SkippedUnknown, &c.SavedMS, &c.OverheadMS, &c.LargestSavedMS, &c.LongestUnchangedS, &c.InputsChecked}
@@ -82,6 +93,7 @@ func counters(m map[string]interface{}) (schema.Counters, error) {
 	}
 	return c, nil
 }
+
 func jobMap(j store.Job) map[string]interface{} {
 	m := counterMap(j.Counters)
 	m["pkey"] = j.PKey
@@ -93,9 +105,11 @@ func jobMap(j store.Job) map[string]interface{} {
 	m["expire_at"] = j.ExpireAt
 	return m
 }
+
 func projectMap(p store.Project) map[string]interface{} {
 	return map[string]interface{}{"last_day": p.LastDay, "prev_day": p.PrevDay, "dev_last_day": p.DevLastDay, "dev_prev_day": p.DevPrevDay, "expire_at": p.ExpireAt}
 }
+
 func readJob(id string, m map[string]interface{}) (store.Job, error) {
 	names := append([]string{"pkey", "source", "day", "established", "seq", "accepted_at", "expire_at"}, counterNames...)
 	if !fields(m, names...) {
@@ -131,6 +145,7 @@ func readJob(id string, m map[string]interface{}) (store.Job, error) {
 	j.Counters, err = counters(m)
 	return j, err
 }
+
 func readProject(id string, m map[string]interface{}) (store.Project, error) {
 	if !fields(m, "last_day", "prev_day", "dev_last_day", "dev_prev_day", "expire_at") {
 		return store.Project{}, store.ErrBadDoc
@@ -175,6 +190,7 @@ func (t *tx) Job(id string) (store.Job, bool, error) {
 	j, err := readJob(id, snap.Data())
 	return j, err == nil, err
 }
+
 func (t *tx) Project(id string) (store.Project, bool, error) {
 	if t.wrote {
 		return store.Project{}, false, store.ErrReadAfterWrite
@@ -189,14 +205,17 @@ func (t *tx) Project(id string) (store.Project, bool, error) {
 	p, err := readProject(id, snap.Data())
 	return p, err == nil, err
 }
+
 func (t *tx) PutJob(j store.Job) error {
 	t.wrote = true
 	return t.transaction.Set(t.parent.client.Collection("jobs").Doc(j.ID), jobMap(j))
 }
+
 func (t *tx) PutProject(p store.Project) error {
 	t.wrote = true
 	return t.transaction.Set(t.parent.client.Collection("projects").Doc(p.ID), projectMap(p))
 }
+
 func (t *tx) Launch() (string, string, error) {
 	if t.wrote {
 		return "", "", store.ErrReadAfterWrite
@@ -222,15 +241,17 @@ func (t *tx) Launch() (string, string, error) {
 	}
 	return ci, dev, nil
 }
+
 func (t *tx) PutLaunch(ci, developer string) error {
 	t.wrote = true
 	return t.transaction.Set(t.parent.client.Collection("meta").Doc("launch"), map[string]interface{}{"first_day": ci, "developer_first_day": developer})
 }
+
 func (t *tx) Checkpoint() (store.Checkpoint, bool, error) {
 	if t.wrote {
 		return store.Checkpoint{}, false, store.ErrReadAfterWrite
 	}
-	snap, err := t.transaction.Get(t.parent.client.Collection("checkpoints").Doc("totals"))
+	snap, err := t.transaction.Get(t.parent.client.Collection(checkpointsCollection).Doc("totals"))
 	if status.Code(err) == codes.NotFound {
 		return store.Checkpoint{}, false, nil
 	}
@@ -240,11 +261,12 @@ func (t *tx) Checkpoint() (store.Checkpoint, bool, error) {
 	cp, err := readCheckpoint(snap.Data())
 	return cp, err == nil, err
 }
+
 func (t *tx) Day(date string) (store.Day, bool, error) {
 	if t.wrote {
 		return store.Day{}, false, store.ErrReadAfterWrite
 	}
-	snap, err := t.transaction.Get(t.parent.client.Collection("days").Doc(date))
+	snap, err := t.transaction.Get(t.parent.client.Collection(daysCollection).Doc(date))
 	if status.Code(err) == codes.NotFound {
 		return store.Day{}, false, nil
 	}
@@ -254,22 +276,26 @@ func (t *tx) Day(date string) (store.Day, bool, error) {
 	d, err := readDay(date, snap.Data())
 	return d, err == nil, err
 }
+
 func (t *tx) HasDay(from, to string) (bool, error) {
 	if t.wrote {
 		return false, store.ErrReadAfterWrite
 	}
-	q := t.parent.client.Collection("days").OrderBy(firestore.DocumentID, firestore.Asc).StartAt(from).EndAt(to).Limit(1)
+	q := t.parent.client.Collection(daysCollection).OrderBy(firestore.DocumentID, firestore.Asc).StartAt(from).EndAt(to).Limit(1)
 	docs, err := t.transaction.Documents(q).GetAll()
 	return len(docs) > 0, err
 }
+
 func (t *tx) PutDay(d store.Day) error {
 	t.wrote = true
-	return t.transaction.Create(t.parent.client.Collection("days").Doc(d.Date), dayMap(d))
+	return t.transaction.Create(t.parent.client.Collection(daysCollection).Doc(d.Date), dayMap(d))
 }
+
 func (t *tx) PutCheckpoint(cp store.Checkpoint) error {
 	t.wrote = true
-	return t.transaction.Set(t.parent.client.Collection("checkpoints").Doc("totals"), checkpointMap(cp))
+	return t.transaction.Set(t.parent.client.Collection(checkpointsCollection).Doc("totals"), checkpointMap(cp))
 }
+
 func (s *Store) Update(ctx context.Context, fn func(store.Tx) error) error {
 	if s.gate != nil {
 		// The emulator can deadlock while upgrading concurrent transaction locks.
@@ -284,34 +310,40 @@ func (s *Store) Update(ctx context.Context, fn func(store.Tx) error) error {
 }
 
 func (s *Store) query(f store.Filter) (firestore.Query, error) {
-	if len(f.Days) == 0 || len(f.Days) > 30 || (f.PKey == "" && !f.Established) || (f.Source != store.CI && f.Source != store.Developer) {
+	if len(f.Days) == 0 || len(f.Days) > 30 || (f.Source != store.CI && f.Source != store.Developer) {
 		return firestore.Query{}, store.ErrBadDoc
 	}
 	q := s.client.Collection("jobs").Where("source", "==", string(f.Source)).Where("day", "in", f.Days)
 	if f.PKey != "" {
 		q = q.Where("pkey", "==", f.PKey)
-	}
-	if f.Established {
-		q = q.Where("established", "==", true)
+	} else {
+		q = q.Where("established", "in", []bool{true, false})
 	}
 	return q, nil
 }
+
 func (s *Store) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
 	if (source != store.CI && source != store.Developer) || !store.ValidDate(from) || !store.ValidDate(to) || from > to {
 		return "", false, store.ErrBadDoc
 	}
-	q := s.client.Collection("jobs").Where("established", "==", true).Where("source", "==", string(source)).
-		Where("day", ">=", from).Where("day", "<=", to).OrderBy("day", firestore.Asc).Limit(1).Select("day")
-	docs, err := q.Documents(ctx).GetAll()
-	if err != nil {
-		return "", false, class(err)
+	first := ""
+	for _, established := range []bool{true, false} {
+		q := s.client.Collection("jobs").Where("established", "==", established).Where("source", "==", string(source)).
+			Where("day", ">=", from).Where("day", "<=", to).OrderBy("day", firestore.Asc).Limit(1).Select("day")
+		docs, err := q.Documents(ctx).GetAll()
+		if err != nil {
+			return "", false, class(err)
+		}
+		if len(docs) > 0 {
+			day, _ := docs[0].Data()["day"].(string)
+			if first == "" || day < first {
+				first = day
+			}
+		}
 	}
-	if len(docs) == 0 {
-		return "", false, nil
-	}
-	day, _ := docs[0].Data()["day"].(string)
-	return day, true, nil
+	return first, first != "", nil
 }
+
 func aggIn(ctx context.Context, q firestore.Query, names []string, tx *firestore.Transaction) (map[string]interface{}, error) {
 	a := q.NewAggregationQuery().WithCount("jobs")
 	for _, n := range names {
@@ -326,10 +358,12 @@ func aggIn(ctx context.Context, q firestore.Query, names []string, tx *firestore
 	}
 	return r.Data(), nil
 }
+
 func agg(ctx context.Context, q firestore.Query, names []string) (map[string]interface{}, error) {
 	m, err := aggIn(ctx, q, names, nil)
 	return m, class(err)
 }
+
 func (s *Store) Count(ctx context.Context, f store.Filter) (int64, error) {
 	if len(f.Days) > 30 {
 		return 0, store.ErrBadDoc
@@ -361,6 +395,7 @@ func (s *Store) Count(ctx context.Context, f store.Filter) (int64, error) {
 	}
 	return n, nil
 }
+
 func maximum(ctx context.Context, tx *firestore.Transaction, q firestore.Query, name string) (int64, error) {
 	docs, err := tx.Documents(q.OrderBy(name, firestore.Desc).Limit(1)).GetAll()
 	if err != nil {
@@ -375,6 +410,7 @@ func maximum(ctx context.Context, tx *firestore.Transaction, q firestore.Query, 
 	}
 	return v, nil
 }
+
 func addCount(a, b int64) (int64, error) {
 	const max = int64(^uint64(0) >> 1)
 	if a < 0 || b < 0 || a > max-b {
@@ -416,6 +452,19 @@ func (s *Store) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error
 	}
 	return result, nil
 }
+
+func countSkipping(ctx context.Context, tx *firestore.Transaction, q firestore.Query) (int64, error) {
+	m, err := aggIn(ctx, q.Where("skipped", ">", int64(0)), nil, tx)
+	if err != nil {
+		return 0, err
+	}
+	n, ok := intField(m, "jobs")
+	if !ok {
+		return 0, store.ErrBadDoc
+	}
+	return n, nil
+}
+
 func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f store.Filter) (store.Agg, error) {
 	q, err := s.query(f)
 	if err != nil {
@@ -429,17 +478,32 @@ func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f
 	if err != nil {
 		return store.Agg{}, err
 	}
-	skipping, err := aggIn(ctx, q.Where("skipped", ">", int64(0)), nil, tx)
-	if err != nil {
-		return store.Agg{}, err
-	}
 	var out store.Agg
 	var ok bool
 	if out.Jobs, ok = intField(first, "jobs"); !ok {
 		return out, store.ErrBadDoc
 	}
-	if out.JobsSkipping, ok = intField(skipping, "jobs"); !ok {
-		return out, store.ErrBadDoc
+	// Only the skipping count has a fourth filter. At 15 days, expanding both
+	// booleans would yield 120 filters. Keep the sums and maxima on the full chunk.
+	if f.PKey == "" && len(f.Days) > 12 {
+		for _, days := range [][]string{f.Days[:12], f.Days[12:]} {
+			part := f
+			part.Days = days
+			subquery, err := s.query(part)
+			if err != nil {
+				return store.Agg{}, err
+			}
+			n, err := countSkipping(ctx, tx, subquery)
+			if err != nil {
+				return store.Agg{}, err
+			}
+			out.JobsSkipping, err = addCount(out.JobsSkipping, n)
+			if err != nil {
+				return store.Agg{}, err
+			}
+		}
+	} else if out.JobsSkipping, err = countSkipping(ctx, tx, q); err != nil {
+		return store.Agg{}, err
 	}
 	values := []struct {
 		target *int64
@@ -459,6 +523,7 @@ func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f
 	}
 	return out, nil
 }
+
 func (s *Store) HasProject(ctx context.Context, id string) (bool, error) {
 	snap, err := s.client.Collection("projects").Doc(id).Get(ctx)
 	if status.Code(err) == codes.NotFound {
@@ -469,8 +534,9 @@ func (s *Store) HasProject(ctx context.Context, id string) (bool, error) {
 	}
 	return snap.Exists(), nil
 }
+
 func (s *Store) ProjectsSince(ctx context.Context, from string) (int64, error) {
-	q := s.client.Collection("projects").Where("prev_day", ">=", from)
+	q := s.client.Collection("projects").Where("last_day", ">=", from)
 	m, err := agg(ctx, q, nil)
 	if err != nil {
 		return 0, err
@@ -481,6 +547,7 @@ func (s *Store) ProjectsSince(ctx context.Context, from string) (int64, error) {
 	}
 	return n, nil
 }
+
 func dayMap(d store.Day) map[string]interface{} {
 	m := counterMap(d.CI.Counters)
 	m["jobs"] = d.CI.Jobs
@@ -488,6 +555,7 @@ func dayMap(d store.Day) map[string]interface{} {
 	m["developer"] = counterMap(d.Dev)
 	return m
 }
+
 func decodeDay(id string, m map[string]interface{}) (store.Day, error) {
 	d := store.Day{Date: id}
 	var ok bool
@@ -509,6 +577,7 @@ func decodeDay(id string, m map[string]interface{}) (store.Day, error) {
 	d.Dev, err = counters(dev)
 	return d, err
 }
+
 func readDay(id string, m map[string]interface{}) (store.Day, error) {
 	names := append([]string{"jobs", "jobs_skipping", "developer"}, counterNames...)
 	if !store.ValidDate(id) || !fields(m, names...) {
@@ -516,19 +585,21 @@ func readDay(id string, m map[string]interface{}) (store.Day, error) {
 	}
 	return decodeDay(id, m)
 }
+
 func checkpointMap(cp store.Checkpoint) map[string]interface{} {
 	m := dayMap(store.Day{CI: cp.CI, Dev: cp.Dev})
-	m["v"], m["through"], m["folded"] = int64(1), cp.Through, cp.Folded
+	m["v"], m["through"], m["folded"] = int64(2), cp.Through, cp.Folded
 	m["unverified"], m["unverified_through"] = cp.Unverified, cp.UnverifiedThrough
 	return m
 }
+
 func readCheckpoint(m map[string]interface{}) (store.Checkpoint, error) {
 	names := append([]string{"v", "through", "folded", "unverified", "unverified_through", "jobs", "jobs_skipping", "developer"}, counterNames...)
 	if !fields(m, names...) {
 		return store.Checkpoint{}, store.ErrBadDoc
 	}
 	version, ok := intField(m, "v")
-	if !ok || version != 1 {
+	if !ok || version != 2 {
 		return store.Checkpoint{}, store.ErrBadDoc
 	}
 	through, ok := stringField(m, "through")
@@ -557,8 +628,9 @@ func readCheckpoint(m map[string]interface{}) (store.Checkpoint, error) {
 	}
 	return cp, nil
 }
+
 func (s *Store) Checkpoint(ctx context.Context) (store.Checkpoint, bool, error) {
-	snap, err := s.client.Collection("checkpoints").Doc("totals").Get(ctx)
+	snap, err := s.client.Collection(checkpointsCollection).Doc("totals").Get(ctx)
 	if status.Code(err) == codes.NotFound {
 		return store.Checkpoint{}, false, nil
 	}
@@ -568,11 +640,12 @@ func (s *Store) Checkpoint(ctx context.Context) (store.Checkpoint, bool, error) 
 	cp, err := readCheckpoint(snap.Data())
 	return cp, err == nil, err
 }
+
 func (s *Store) Days(ctx context.Context, from, to string) ([]store.Day, error) {
 	if !store.ValidRange(from, to) {
 		return nil, store.ErrBadDoc
 	}
-	q := s.client.Collection("days").OrderBy(firestore.DocumentID, firestore.Asc).StartAt(from).EndAt(to).Limit(30)
+	q := s.client.Collection(daysCollection).OrderBy(firestore.DocumentID, firestore.Asc).StartAt(from).EndAt(to).Limit(30)
 	docs, err := q.Documents(ctx).GetAll()
 	if err != nil {
 		return nil, class(err)
@@ -587,6 +660,7 @@ func (s *Store) Days(ctx context.Context, from, to string) ([]store.Day, error) 
 	}
 	return out, nil
 }
+
 func (s *Store) Launch(ctx context.Context) (string, string, error) {
 	snap, err := s.client.Collection("meta").Doc("launch").Get(ctx)
 	if status.Code(err) == codes.NotFound {
@@ -609,6 +683,7 @@ func (s *Store) Launch(ctx context.Context) (string, string, error) {
 	}
 	return a, b, nil
 }
+
 func (s *Store) MarkLaunch(ctx context.Context, source store.Source, day string) error {
 	ref := s.client.Collection("meta").Doc("launch")
 	return class(s.client.RunTransaction(ctx, func(_ context.Context, t *firestore.Transaction) error {
@@ -637,6 +712,7 @@ func (s *Store) MarkLaunch(ctx context.Context, source store.Source, day string)
 		return nil
 	}))
 }
+
 func (s *Store) deleteSnapshots(ctx context.Context, docs []*firestore.DocumentSnapshot) error {
 	batch := s.client.Batch()
 	for _, doc := range docs {

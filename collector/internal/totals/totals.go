@@ -18,8 +18,10 @@ var (
 )
 
 const (
-	maxSafe   int64 = 9_007_199_254_740_991
-	cacheLife       = 10 * time.Minute
+	maxSafe      int64 = 9_007_199_254_740_991
+	countTimeout       = 2500 * time.Millisecond
+	retryAfter         = time.Minute
+	MaxWait            = 2 * countTimeout
 )
 
 var (
@@ -150,20 +152,19 @@ func await[T any](ctx context.Context, f *flight[T]) (T, error) {
 	}
 }
 
+type fresh[T any] struct {
+	running, next *flight[T]
+	retryAt       time.Time
+}
+
 type Service struct {
-	store             store.Store
-	now               func() time.Time
-	mu                sync.Mutex
-	totals            []byte
-	totalsUntil       time.Time
-	nextTotalsAttempt time.Time
-	handles           []string
-	badges            badgeSnapshot
-	badgesUntil       time.Time
-	nextBadgeAttempt  time.Time
-	totalFlight       *flight[[]byte]
-	badgeFlight       *flight[badgeSnapshot]
-	gate              chan struct{}
+	store   store.Store
+	now     func() time.Time
+	mu      sync.Mutex
+	handles []string
+	totals  fresh[[]byte]
+	badges  fresh[badgeSnapshot]
+	gate    chan struct{}
 }
 
 func New(s store.Store, now func() time.Time, handles []string) *Service {
@@ -208,61 +209,94 @@ func (s *Service) withGate(ctx context.Context, fn func() error) (err error) {
 	return fn()
 }
 
-func (s *Service) Totals(ctx context.Context, readsAccepted bool, allow func() bool) ([]byte, error) {
-	s.mu.Lock()
-	now := s.now().UTC()
-	if now.Before(s.totalsUntil) && s.totals != nil {
-		value := s.totals
-		s.mu.Unlock()
-		return value, nil
-	}
+// join never joins a running count: it may have read before this caller arrived.
+// A single pending wave is shared until it starts.
+func join[T any](ctx context.Context, s *Service, state *fresh[T], readsAccepted bool, allow func() bool, count func(context.Context, time.Time) (T, error)) (T, error) {
+	var zero T
 	if !readsAccepted {
-		s.mu.Unlock()
-		return nil, ErrDisabled
+		return zero, ErrDisabled
 	}
-	if f := s.totalFlight; f != nil {
+	s.mu.Lock()
+	if f := state.next; f != nil {
 		s.mu.Unlock()
 		return await(ctx, f)
 	}
-	if now.Before(s.nextTotalsAttempt) {
+	if state.running == nil && s.now().UTC().Before(state.retryAt) {
 		s.mu.Unlock()
-		return nil, store.ErrUnavailable
+		return zero, store.ErrUnavailable
 	}
 	if !allow() {
 		s.mu.Unlock()
-		return nil, ErrRate
+		return zero, ErrRate
 	}
-	f := &flight[[]byte]{done: make(chan struct{})}
-	s.totalFlight = f
+	f := &flight[T]{done: make(chan struct{})}
+	if state.running == nil {
+		state.running = f
+		go drive(s, state, f, count)
+	} else {
+		state.next = f
+	}
 	s.mu.Unlock()
-	go s.refreshTotals(f)
 	return await(ctx, f)
 }
 
-func (s *Service) refreshTotals(f *flight[[]byte]) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+func drive[T any](s *Service, state *fresh[T], f *flight[T], count func(context.Context, time.Time) (T, error)) {
+	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
 	defer cancel()
-	now := s.now().UTC()
+	value, err := func() (value T, err error) {
+		defer func() {
+			if recover() != nil {
+				err = store.ErrUnavailable
+			}
+		}()
+		return count(ctx, s.now().UTC())
+	}()
+
+	s.mu.Lock()
+	f.value, f.err = value, err
+	close(f.done)
+	if err != nil {
+		state.retryAt = s.now().UTC().Add(retryAfter)
+	}
+	state.running, state.next = state.next, nil
+	if next := state.running; next != nil {
+		if err != nil {
+			next.err = store.ErrUnavailable
+			close(next.done)
+			state.running = nil
+		} else {
+			go drive(s, state, next, count)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *Service) Totals(ctx context.Context, readsAccepted bool, allow func() bool) ([]byte, error) {
+	return join(ctx, s, &s.totals, readsAccepted, allow, s.countTotals)
+}
+
+func (s *Service) countTotals(ctx context.Context, now time.Time) ([]byte, error) {
+	var payload []byte
 	err := s.withGate(ctx, func() error {
 		result, err := s.computeTotals(ctx, now)
 		if err != nil {
 			return err
 		}
-		f.value, err = json.Marshal(result)
+		// ProjectsSince uses the latest reporting day. If midnight fell between
+		// the jobs and project queries, count both in the new UTC window.
+		if fresh := s.now().UTC(); date(fresh) > result.Last30.To {
+			result, err = s.computeTotals(ctx, fresh)
+			if err != nil {
+				return err
+			}
+		}
+		payload, err = json.Marshal(result)
 		if err != nil {
 			return store.ErrBadDoc
 		}
 		return nil
 	})
-	s.mu.Lock()
-	f.err = err
-	s.nextTotalsAttempt = s.now().UTC().Add(time.Minute)
-	if err == nil {
-		s.totals, s.totalsUntil = f.value, s.now().UTC().Add(cacheLife)
-	}
-	s.totalFlight = nil
-	close(f.done)
-	s.mu.Unlock()
+	return payload, err
 }
 
 func (snapshot badgeSnapshot) badge(id string) Badge {
@@ -273,75 +307,30 @@ func (snapshot badgeSnapshot) badge(id string) Badge {
 }
 
 func (s *Service) Badge(ctx context.Context, id string, readsAccepted bool, allow func() bool) (Badge, error) {
-	s.mu.Lock()
-	now := s.now().UTC()
-	if now.Before(s.badgesUntil) {
-		value := s.badges.badge(id)
-		s.mu.Unlock()
-		return value, nil
-	}
-	if !readsAccepted {
-		s.mu.Unlock()
-		return Badge{}, ErrDisabled
-	}
-	f := s.badgeFlight
-	if f == nil {
-		if now.Before(s.nextBadgeAttempt) {
-			s.mu.Unlock()
-			return Badge{}, store.ErrUnavailable
-		}
-		if !allow() {
-			s.mu.Unlock()
-			return Badge{}, ErrRate
-		}
-		f = &flight[badgeSnapshot]{done: make(chan struct{})}
-		s.badgeFlight = f
-		go s.refreshBadge(f, now)
-	}
-	s.mu.Unlock()
-	snapshot, err := await(ctx, f)
+	snapshot, err := join(ctx, s, &s.badges, readsAccepted, allow, s.countBadges)
 	if err != nil {
 		return Badge{}, err
 	}
 	return snapshot.badge(id), nil
 }
 
-func (s *Service) refreshBadge(f *flight[badgeSnapshot], now time.Time) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
+func (s *Service) countBadges(ctx context.Context, now time.Time) (badgeSnapshot, error) {
 	var snapshot badgeSnapshot
-	err := func() (err error) {
-		defer func() {
-			if recover() != nil {
-				err = store.ErrUnavailable
-			}
-		}()
-		var ci, dev accumulator
-		snapshot.empty, err = renderBadge(ci.window(date(midnight(now).AddDate(0, 0, -29)), date(midnight(now)), nil, &dev), now)
-		if err != nil {
-			return err
-		}
-		snapshot.badges = make(map[string]Badge, len(s.handles))
-		for _, handle := range s.handles {
-			value, err := s.computeBadge(ctx, handle, now)
-			if err != nil {
-				return err
-			}
-			snapshot.badges[handle] = value
-		}
-		return nil
-	}()
-	s.mu.Lock()
-	f.err = err
-	if err == nil {
-		f.value = snapshot
-		s.badges, s.badgesUntil = snapshot, now.Add(cacheLife)
-	} else {
-		s.nextBadgeAttempt = s.now().UTC().Add(time.Minute)
+	var ci, dev accumulator
+	var err error
+	snapshot.empty, err = renderBadge(ci.window(date(midnight(now).AddDate(0, 0, -29)), date(midnight(now)), nil, &dev), now)
+	if err != nil {
+		return badgeSnapshot{}, err
 	}
-	s.badgeFlight = nil
-	close(f.done)
-	s.mu.Unlock()
+	snapshot.badges = make(map[string]Badge, len(s.handles))
+	for _, handle := range s.handles {
+		value, err := s.computeBadge(ctx, handle, now)
+		if err != nil {
+			return badgeSnapshot{}, err
+		}
+		snapshot.badges[handle] = value
+	}
+	return snapshot, nil
 }
 
 func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (Badge, error) {
@@ -507,7 +496,7 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 				if err != nil {
 					return Response{}, err
 				}
-				value, err := s.store.Aggregate(ctx, store.Filter{Established: true, Source: source, Days: selected})
+				value, err := s.store.Aggregate(ctx, store.Filter{Source: source, Days: selected})
 				if err != nil {
 					return Response{}, err
 				}
@@ -533,13 +522,13 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 			}
 			d := store.Day{Date: next}
 			if ciLaunch != "" && next >= ciLaunch {
-				d.CI, err = s.store.Aggregate(ctx, store.Filter{Established: true, Source: store.CI, Days: []string{next}})
+				d.CI, err = s.store.Aggregate(ctx, store.Filter{Source: store.CI, Days: []string{next}})
 				if err != nil {
 					return Response{}, err
 				}
 			}
 			if devLaunch != "" && next >= devLaunch {
-				value, err := s.store.Aggregate(ctx, store.Filter{Established: true, Source: store.Developer, Days: []string{next}})
+				value, err := s.store.Aggregate(ctx, store.Filter{Source: store.Developer, Days: []string{next}})
 				if err != nil {
 					return Response{}, err
 				}
@@ -601,7 +590,7 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 					if err != nil {
 						return Response{}, err
 					}
-					value, err := s.store.Aggregate(ctx, store.Filter{Established: true, Source: part.source, Days: rangeDays})
+					value, err := s.store.Aggregate(ctx, store.Filter{Source: part.source, Days: rangeDays})
 					if err != nil {
 						return Response{}, err
 					}
@@ -616,7 +605,7 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 				if err != nil {
 					return Response{}, err
 				}
-				value, err := s.store.Aggregate(ctx, store.Filter{Established: true, Source: part.source, Days: rangeDays})
+				value, err := s.store.Aggregate(ctx, store.Filter{Source: part.source, Days: rangeDays})
 				if err != nil {
 					return Response{}, err
 				}

@@ -48,10 +48,9 @@ type Project struct {
 }
 
 type Filter struct {
-	PKey        string
-	Established bool
-	Source      Source
-	Days        []string
+	PKey   string // Empty selects all accepted jobs of Source.
+	Source Source
+	Days   []string
 }
 type Agg struct {
 	Jobs         int64
