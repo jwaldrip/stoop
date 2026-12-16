@@ -37,8 +37,10 @@ def environment():
 
 
 def args(binary, root, mode, helper):
+    # This fixture tests proof reuse, not output capture. Replayed logs contain the
+    # execution marker, and captured output stores are bound to their original path.
     return [str(binary), "run", "--root", str(root), "--store", str(root / ".stoop"),
-            "--key", "reuse-" + mode, "--observer", mode, "--", str(helper)]
+            "--no-outputs", "--key", "reuse-" + mode, "--observer", mode, "--", str(helper)]
 
 
 def read_proof(root, mode):
