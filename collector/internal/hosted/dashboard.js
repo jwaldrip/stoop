@@ -633,7 +633,7 @@
             el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
             part ? el("span", { class: "share", text: ` ${part}` }) : null,
             el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
-            g.projected ? el("span", { class: "sub shadowed", title: `Shadow estimate, ${exact(g.projected)}: not added to the time avoided.`, text: `shadow ${dur(g.projected)}` }) : null,
+            g.projected ? el("span", { class: "sub shadowed", title: `Shadow estimate, ${exact(g.projected)}: not added to the time avoided.` }, "shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
             g.unknown ? el("span", { class: "sub", text: `+ ${count(g.unknown)} untimed` }) : null));
       })));
     const rest = groups.length - shown.length;

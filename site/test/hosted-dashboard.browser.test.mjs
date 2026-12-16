@@ -316,18 +316,35 @@ async function press(cdp, selector) {
   await settle(cdp);
 }
 // Elements that leave the viewport sideways, outside the boxes that scroll on purpose: data tables,
-// and the section strip, which scrolls sideways on narrow screens.
+// and the section strip, which scrolls sideways on narrow screens. Each is the outermost element
+// that leaves, with its width and text, so a failure names what to fix.
 const overflow = (cdp) => run(cdp, () => {
   const vw = document.documentElement.clientWidth;
+  const leaves = (el) => {
+    const r = el.getBoundingClientRect();
+    return (r.width > 0 || r.height > 0) && (r.right > vw + 0.5 || r.left < -0.5);
+  };
   const out = [];
   for (const el of document.querySelectorAll("body *")) {
-    if (el.closest(".scroll, svg, .skip, thead, script, style, noscript, #section-links")) continue;
+    if (el.closest(".scroll, svg, .skip, thead, script, style, noscript, #section-links") || !leaves(el)) continue;
+    if (el.parentElement !== document.body && leaves(el.parentElement)) continue;
     const r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) continue;
-    if (r.right > vw + 0.5 || r.left < -0.5) out.push(`${el.tagName.toLowerCase()}#${el.id}.${String(el.className).split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)}`);
+    out.push(`${el.tagName.toLowerCase()}#${el.id}.${String(el.className).split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)} (${Math.round(r.width)} wide) "${el.textContent.trim().slice(0, 30)}"`);
   }
   return { vw, page: document.documentElement.scrollWidth, out: out.slice(0, 8) };
 });
+// The faces a Linux runner falls back to are wider than the ones the page names. These swap in
+// faces wider still, on any machine that has them, through the page's own custom properties.
+async function wideFaces(cdp) {
+  await run(cdp, () => {
+    const root = document.documentElement.style;
+    root.setProperty("--text", 'Verdana, "DejaVu Sans", sans-serif');
+    root.setProperty("--mono", '"Courier New", "DejaVu Sans Mono", monospace');
+    root.setProperty("--display", 'Verdana, "DejaVu Serif", serif');
+  });
+  await settle(cdp);
+  await settle(cdp);
+}
 async function clean(cdp, problems, logged, requests, allowed = []) {
   assert.deepEqual(problems, [], "the page threw");
   assert.deepEqual(await run(cdp, () => window.__violations), [], "the page broke its own policy");
@@ -870,12 +887,16 @@ test("a data island outside the record shape shows nothing but the refusal", asy
   assert.equal(await run(cdp, () => document.getElementById("main").textContent), "This report's data did not match the expected format, so nothing is shown.");
 });
 
-for (const [name, view, dark] of [["desktop", DESKTOP, false], ["desktop-dark", DESKTOP, true], ["mobile", MOBILE, false], ["mobile-dark", MOBILE, true], ["small", SMALL, false]]) {
+for (const [name, view, dark, wide] of [
+  ["desktop", DESKTOP, false], ["desktop-dark", DESKTOP, true], ["mobile", MOBILE, false], ["mobile-dark", MOBILE, true], ["small", SMALL, false],
+  ["small-wide-faces", SMALL, false, true], ["mobile-wide-faces", MOBILE, true, true],
+]) {
   test(`the ${name} layout keeps everything inside the screen and readable`, async () => {
     const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, view, { dark });
+    if (wide) await wideFaces(cdp);
     await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[100])}"] .toggle`);
     const o = await overflow(cdp);
-    assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}`);
+    assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ") || "nothing outside the boxes that scroll on purpose"}`);
     assert.deepEqual(o.out, [], "elements leave the screen");
     const m = await run(cdp, () => {
       const px = (el) => parseFloat(getComputedStyle(el).fontSize);
