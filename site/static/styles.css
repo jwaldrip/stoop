@@ -449,11 +449,15 @@ html:has(body.home) { scroll-padding-top: calc(60px + 1rem); }
 .home .view > .live-state { grid-column: 1 / -1; }
 .home .rate { font: 700 clamp(5.5rem, 14vw, 12rem)/0.86 var(--display); letter-spacing: -0.04em; color: var(--cere); font-variation-settings: "opsz" 96; margin: 0; }
 .home .rate .pct { font-size: 0.42em; font-weight: 500; letter-spacing: 0; margin-left: 0.04em; }
+/* A long share, such as a large negative one, shrinks to its column instead of running into the ledger. */
+.home .lead { container-type: inline-size; }
+.home .lead .rate { font-size: min(clamp(5.5rem, 14vw, 12rem), 100cqi / var(--fit, 2.6)); }
 .home .rate-of { font-size: 1.2rem; color: #e8edf1; margin: 1.3rem 0 1.8rem; max-width: 26em; }
 .home .split { display: flex; height: 44px; border-radius: 2px; overflow: hidden; background: #2b3641; }
 .home .split .s { background: var(--cere); }
 .home .split .r { background: #5a6878; }
 .home .split-key { display: flex; justify-content: space-between; gap: 1rem; margin: 0.6rem 0 0; font: 500 0.9rem var(--mono); color: #a9b8c6; }
+.home .lead .counts { margin: 1.4rem 0 0; font-size: 0.95rem; color: #a9b8c6; max-width: 34em; }
 .home .ledger { margin: 0; border-top: 1px solid #2a3540; }
 .home .ledger > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.2rem 1.5rem; padding: 1rem 0; border-bottom: 1px solid #2a3540; }
 .home .ledger dt { color: #e8edf1; }
