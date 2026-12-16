@@ -1,5 +1,6 @@
 //! A local CI report. This path never submits job metrics.
 mod github;
+mod savings;
 
 use serde_json::Value;
 use std::ffi::OsString;
@@ -206,10 +207,11 @@ fn render(out: &mut impl Write, data: &Value, json: bool) -> io::Result<()> {
 }
 
 fn generate(opts: Options) -> Result<(), String> {
-    let data = match opts.source {
+    let mut data = match opts.source {
         Source::Actions { repo, run, compare } => github::collect(&repo, run, compare)?,
         Source::File(path) => load(&path)?,
     };
+    savings::normalize(&mut data)?;
     if let Some(path) = opts.output {
         let mut open = OpenOptions::new();
         open.write(true).create_new(true);

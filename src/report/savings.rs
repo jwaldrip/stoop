@@ -1,0 +1,497 @@
+//! Reconcile planner receipts with the actual jobs in a single attempt.
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn valid_key(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+}
+
+pub(super) fn commands(value: Option<&Value>, would_skip: bool) -> Result<Value, String> {
+    let Some(value) = value else {
+        return Ok(Value::Null);
+    };
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    if !would_skip {
+        return Err("planner commands require would_skip".into());
+    }
+    let list = value.as_array().ok_or("invalid planner commands")?;
+    if list.len() > 256 {
+        return Err("too many planner commands".into());
+    }
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for item in list {
+        let k = item
+            .get("key")
+            .and_then(Value::as_str)
+            .filter(|k| valid_key(k))
+            .ok_or("invalid planner command key")?;
+        if !seen.insert(k)
+            || item
+                .get("ms")
+                .is_none_or(|ms| !ms.is_null() && ms.as_u64().is_none())
+        {
+            return Err("invalid planner command timing".into());
+        }
+        out.push(json!({"key":k,"ms":item["ms"]}));
+    }
+    Ok(Value::Array(out))
+}
+/// Normalize an old or freshly collected report and recompute every savings figure.
+pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
+    let repo = data["repo"]
+        .as_str()
+        .ok_or("missing repository")?
+        .to_owned();
+    let runs = data["runs"].as_array_mut().ok_or("missing runs")?;
+    for run in runs {
+        let obj = run.as_object_mut().ok_or("invalid run")?;
+        obj.entry("observed").or_insert(Value::Null);
+        obj.entry("pending").or_insert(json!(0));
+        obj.entry("github_pr").or_insert(Value::Null);
+        obj.entry("ref").or_insert(Value::Null);
+        obj.entry("workflow_id").or_insert(Value::Null);
+        let plan = obj
+            .get_mut("plan")
+            .and_then(Value::as_object_mut)
+            .ok_or("invalid plan")?;
+        plan.entry("jobs").or_insert(json!([]));
+        let entries = plan
+            .get_mut("entries")
+            .and_then(Value::as_array_mut)
+            .ok_or("invalid planner entries")?;
+        for entry in entries {
+            let entry = entry.as_object_mut().ok_or("invalid planner entry")?;
+            let would_skip = entry
+                .get("would_skip")
+                .and_then(Value::as_bool)
+                .ok_or("invalid planner entry")?;
+            let checked = commands(entry.get("commands"), would_skip)?;
+            entry.insert("commands".into(), checked);
+        }
+        assign_reporter(run, &repo);
+        let result = reconcile(run, &repo);
+        run["savings"] = result;
+    }
+    Ok(())
+}
+
+// A saved JSON flag is not evidence that a pending job is this reporting
+// process. Re-establish that identity only in the exact live Actions attempt.
+fn assign_reporter(run: &mut Value, repo: &str) {
+    let same = std::env::var("GITHUB_RUN_ID")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        == run["id"].as_u64()
+        && std::env::var("GITHUB_RUN_ATTEMPT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            == run["attempt"].as_u64()
+        && std::env::var("GITHUB_REPOSITORY")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case(repo));
+    let family = same.then(|| std::env::var("GITHUB_JOB").ok()).flatten();
+    if let Some(jobs) = run["jobs"].as_array_mut() {
+        for job in jobs.iter_mut() {
+            if let Some(obj) = job.as_object_mut() {
+                obj.remove("reporter");
+            }
+        }
+        if let Some(family) = family {
+            let found: Vec<_> = jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| {
+                    j["coverage"] == "pending" && (j["family"] == family || j["name"] == family)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if found.len() == 1 {
+                jobs[found[0]]["reporter"] = json!(true);
+            }
+        }
+    }
+}
+fn started(job: &Value) -> bool {
+    job["coverage"] == "pending" || job["conclusion"].as_str().is_some_and(|s| s != "skipped")
+}
+fn job_has_key(job: &Value, keys: &BTreeSet<&str>) -> bool {
+    job["commands"].as_array().is_some_and(|commands| {
+        commands.iter().any(|c| {
+            c["key"].as_str().is_some_and(|k| keys.contains(k))
+                && matches!(c["decision"].as_str(), Some("run" | "skip" | "early"))
+        })
+    })
+}
+fn reconcile(run: &Value, repo: &str) -> Value {
+    let mut planner_ms = 0u64;
+    let mut post = 0u64;
+    let mut projected = 0u64;
+    let mut overlap = 0u64;
+    let mut unknown = 0u64;
+    let mut unverified = 0u64;
+    let mut conflicts = 0u64;
+    let jobs = run["jobs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let mut job_ids = BTreeMap::new();
+    for job in jobs {
+        if let Some(id) = job["id"].as_u64() {
+            *job_ids.entry(id).or_insert(0usize) += 1;
+        }
+    }
+    for job in jobs {
+        let Some(id) = job["id"].as_u64() else {
+            unverified += 1;
+            continue;
+        };
+        if job_ids.get(&id) != Some(&1) {
+            continue;
+        }
+        if job["coverage"] == "pending" {
+            continue;
+        }
+        if let Some(t) = job.get("totals").filter(|x| x.is_object()) {
+            match t["saved_ms"].as_u64() {
+                Some(ms) => post = post.saturating_add(ms),
+                None if t["skipped"].as_u64().is_some_and(|n| n > 0)
+                    || job["commands"].as_array().is_some_and(|commands| {
+                        commands.iter().any(|c| c["decision"] == "skip")
+                    }) =>
+                {
+                    unknown += 1
+                }
+                None => {}
+            }
+        } else if job["coverage"] == "unavailable" || job["coverage"] == "partial" {
+            // A missing totals record is not a measured zero.
+            unknown += 1;
+        }
+    }
+    let plan = &run["plan"];
+    let state = plan["state"].as_str().unwrap_or("unknown");
+    let receipts = plan["jobs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let trusted = !receipts.is_empty()
+        && receipts.iter().all(|id| {
+            id.as_u64().is_some_and(|id| {
+                job_ids.get(&id) == Some(&1)
+                    && jobs.iter().any(|j| {
+                        j["id"] == id
+                            && j["conclusion"] == "success"
+                            && j["coverage"] != "pending"
+                            && j["coverage"] != "unavailable"
+                    })
+            })
+        });
+    let mut groups: BTreeMap<(String, String, String), Vec<&Value>> = BTreeMap::new();
+    for entry in plan["entries"].as_array().into_iter().flatten() {
+        if let (Some(job), Some(name), Some(key)) = (
+            entry["job"].as_str(),
+            entry["name"].as_str(),
+            entry["key"].as_str(),
+        ) {
+            if valid_key(job) && valid_key(key) && !name.is_empty() {
+                groups
+                    .entry((job.into(), name.into(), key.into()))
+                    .or_default()
+                    .push(entry);
+            } else {
+                conflicts += 1;
+            }
+        } else {
+            conflicts += 1;
+        }
+    }
+    let mut owners: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut names: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut leg_keys: BTreeMap<&str, usize> = BTreeMap::new();
+    for ((_, name, leg_key), copies) in &groups {
+        *names.entry(name).or_default() += 1;
+        *leg_keys.entry(leg_key).or_default() += 1;
+        if let Some(cmds) = copies[0]["commands"].as_array() {
+            for c in cmds {
+                if let Some(k) = c["key"].as_str() {
+                    *owners.entry(k).or_default() += 1;
+                }
+            }
+        }
+    }
+    for ((family, name, leg_key), copies) in &groups {
+        let first = copies[0];
+        if copies.iter().skip(1).any(|e| {
+            e["decision"] != first["decision"]
+                || e["would_skip"] != first["would_skip"]
+                || e["commands"] != first["commands"]
+                || e["log"] != first["log"]
+        }) {
+            conflicts += 1;
+            continue;
+        }
+        if !trusted || !matches!(state, "active" | "shadow") {
+            conflicts += 1;
+            continue;
+        }
+        if names.get(name.as_str()).copied().unwrap_or(0) > 1
+            || leg_keys.get(leg_key.as_str()).copied().unwrap_or(0) > 1
+        {
+            unverified += 1;
+            continue;
+        }
+        if first["would_skip"] != true {
+            continue;
+        }
+        if state == "active" && first["decision"] != "skip" {
+            continue;
+        }
+        if state == "shadow" && first["decision"] != "run" {
+            conflicts += 1;
+            continue;
+        }
+        // A later attempt can contain only failed jobs. Its missing jobs may have
+        // run in an earlier attempt, so absence is not proof of a fresh omission.
+        if state == "active" && run["attempt"].as_u64() != Some(1) {
+            unverified += 1;
+            continue;
+        }
+        let link = first["log"]
+            .as_str()
+            .filter(|s| super::github::valid_log(repo, s));
+        if link.is_none() {
+            unverified += 1;
+            continue;
+        }
+        // A rerun cannot book a pass from the same run: the receipt might be inherited
+        // from an earlier attempt rather than an omission made in this attempt.
+        let current = run["id"].as_u64().unwrap_or(0);
+        if link
+            .and_then(|s| s.split("/actions/runs/").nth(1))
+            .and_then(|s| s.split('/').next())
+            .and_then(|s| s.parse::<u64>().ok())
+            == Some(current)
+        {
+            unverified += 1;
+            continue;
+        }
+        let commands = first["commands"].as_array();
+        if commands.is_some_and(Vec::is_empty) {
+            unverified += 1;
+            continue;
+        }
+        let keys: BTreeSet<&str> = commands
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["key"].as_str())
+            .collect();
+        if keys.iter().any(|k| owners.get(k).copied().unwrap_or(0) > 1) {
+            unverified += 1;
+            continue;
+        }
+        let named: Vec<_> = jobs.iter().filter(|j| j["name"] == *name).collect();
+        if state == "active" {
+            if jobs.iter().any(|j| {
+                started(j)
+                    && (j["name"] == *name || j["key"] == first["key"] || job_has_key(j, &keys))
+            }) {
+                conflicts += 1;
+                continue;
+            }
+            if named.len() > 1
+                || jobs.iter().any(|j| {
+                    started(j)
+                        && (j["family"] == *family || j["family"].is_null())
+                        && (j["coverage"] == "pending" || j["coverage"] == "unavailable")
+                        && j["reporter"] != true
+                })
+            {
+                unverified += 1;
+                continue;
+            }
+            if let Some(commands) = commands {
+                for c in commands {
+                    if let Some(ms) = c["ms"].as_u64() {
+                        planner_ms = planner_ms.saturating_add(ms);
+                    } else {
+                        unknown += 1;
+                    }
+                }
+            } else {
+                unknown += 1;
+            }
+        } else {
+            let matched: Vec<_> = if named.len() == 1 {
+                named
+            } else if named.is_empty() {
+                jobs.iter()
+                    .filter(|j| started(j) && job_has_key(j, &keys))
+                    .collect()
+            } else {
+                vec![]
+            };
+            if matched.len() != 1 || matched[0]["coverage"] != "complete" {
+                unverified += 1;
+                continue;
+            }
+            let Some(commands) = commands else {
+                unknown += 1;
+                continue;
+            };
+            let actual = matched[0]["commands"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if commands.iter().any(|c| {
+                actual.iter().filter(|a| a["key"] == c["key"]).count() != 1
+                    || !actual.iter().any(|a| {
+                        a["key"] == c["key"]
+                            && matches!(a["decision"].as_str(), Some("run" | "skip"))
+                    })
+            }) {
+                unverified += 1;
+                continue;
+            }
+            for c in commands {
+                let a = actual.iter().find(|a| a["key"] == c["key"]).unwrap();
+                if a["decision"] == "skip" {
+                    overlap += 1;
+                } else if let Some(ms) = c["ms"].as_u64() {
+                    projected = projected.saturating_add(ms);
+                } else {
+                    unknown += 1;
+                }
+            }
+        }
+    }
+    json!({"realized_ms":planner_ms.saturating_add(post),"planner_ms":planner_ms,"post_launch_ms":post,"projected_ms":projected,"overlap_commands":overlap,"unknown":unknown,"unverified":unverified,"conflicts":conflicts})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn leg() -> Value {
+        json!({"job":"test","name":"Test A","key":"job-a","decision":"skip","would_skip":true,
+            "commands":[{"key":"cmd-a","ms":20},{"key":"cmd-b","ms":30}],
+            "log":"https://github.com/example/project/actions/runs/1/job/10"})
+    }
+    fn report() -> Value {
+        json!({"schema":"stoop.ci.report/1","repo":"example/project","runs":[{
+            "id":2,"attempt":1,"plan":{"state":"active","jobs":[10],"entries":[leg()]},
+            "jobs":[{"id":10,"name":"Plan","family":"plan","conclusion":"success","coverage":"untracked","commands":[],"totals":null}],
+            "warnings":[], "savings":{"realized_ms":99999}
+        }]})
+    }
+    fn calc(data: &mut Value) -> Value {
+        normalize(data).unwrap();
+        data["runs"][0]["savings"].clone()
+    }
+    #[test]
+    fn active_omissions_and_duplicate_receipts() {
+        let mut r = report();
+        assert_eq!(calc(&mut r)["realized_ms"], 50);
+        r["runs"][0]["plan"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(leg());
+        assert_eq!(calc(&mut r)["planner_ms"], 50);
+        r["runs"][0]["plan"]["entries"][1]["commands"][0]["ms"] = json!(21);
+        let s = calc(&mut r);
+        assert_eq!(s["planner_ms"], 0);
+        assert_eq!(s["conflicts"], 1);
+    }
+    #[test]
+    fn execution_conflicts_across_family_and_keeps_actual_savings() {
+        let mut r = report();
+        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":11,"name":"Different","family":"another","conclusion":"success","coverage":"complete","commands":[{"key":"cmd-a","decision":"run"}],"totals":{"saved_ms":7}}));
+        let s = calc(&mut r);
+        assert_eq!(s["planner_ms"], 0);
+        assert_eq!(s["post_launch_ms"], 7);
+        assert_eq!(s["conflicts"], 1);
+    }
+    #[test]
+    fn shadow_omits_replayed_skips_and_partial_matches() {
+        let mut r = report();
+        r["runs"][0]["plan"]["state"] = json!("shadow");
+        r["runs"][0]["plan"]["entries"][0]["decision"] = json!("run");
+        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":11,"name":"Test A","family":"test","conclusion":"success","coverage":"complete","commands":[{"key":"cmd-a","decision":"skip"},{"key":"cmd-b","decision":"run"}],"totals":{"saved_ms":11}}));
+        let s = calc(&mut r);
+        assert_eq!(s["realized_ms"], 11);
+        assert_eq!(s["projected_ms"], 30);
+        assert_eq!(s["overlap_commands"], 1);
+        r["runs"][0]["jobs"][1]["coverage"] = json!("partial");
+        let s = calc(&mut r);
+        assert_eq!(s["projected_ms"], 0);
+        assert_eq!(s["unverified"], 1);
+    }
+    #[test]
+    fn missing_links_clocks_and_failed_planner_never_add() {
+        let mut r = report();
+        r["runs"][0]["plan"]["entries"][0]["commands"] = Value::Null;
+        let s = calc(&mut r);
+        assert_eq!(s["unknown"], 1);
+        assert_eq!(s["planner_ms"], 0);
+        r["runs"][0]["plan"]["entries"][0]["log"] = json!("https://example.invalid/");
+        assert_eq!(calc(&mut r)["unverified"], 1);
+        r["runs"][0]["plan"]["entries"][0] = leg();
+        r["runs"][0]["jobs"][0]["conclusion"] = json!("failure");
+        let s = calc(&mut r);
+        assert_eq!(s["conflicts"], 1);
+        assert_eq!(s["realized_ms"], 0);
+    }
+    #[test]
+    fn missing_job_totals_are_not_a_measured_zero() {
+        let mut r = report();
+        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id": 11, "name": "Other", "family": "other", "conclusion": "success",
+            "coverage": "partial", "commands": [{"key": "other", "decision": "skip"}],
+            "totals": null
+        }));
+        let s = calc(&mut r);
+        assert_eq!(s["unknown"], 1);
+        assert_eq!(s["post_launch_ms"], 0);
+    }
+    #[test]
+    fn pending_reporter_exclusion_is_narrow_and_rerun_is_not_rebooked() {
+        let mut r = report();
+        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":12,"name":"Report","family":null,"conclusion":"in_progress","coverage":"pending","commands":[],"reporter":true}));
+        assert_eq!(
+            reconcile(&r["runs"][0], "example/project")["planner_ms"],
+            50
+        );
+        assert_eq!(calc(&mut r)["unverified"], 1); // A stored flag alone is not trusted.
+        r["runs"][0]["jobs"][1]["reporter"] = json!(true);
+        r["runs"][0]["plan"]["entries"][0]["log"] =
+            json!("https://github.com/example/project/actions/runs/2/job/9");
+        assert_eq!(reconcile(&r["runs"][0], "example/project")["unverified"], 1);
+        r["runs"][0]["attempt"] = json!(2);
+        r["runs"][0]["plan"]["entries"][0]["log"] =
+            json!("https://github.com/example/project/actions/runs/1/job/9");
+        let s = calc(&mut r);
+        assert_eq!(s["planner_ms"], 0);
+        assert_eq!(s["unverified"], 1);
+    }
+    #[test]
+    fn collisions_and_invalid_command_shapes_are_rejected() {
+        let mut r = report();
+        let mut other = leg();
+        other["name"] = json!("Other");
+        other["key"] = json!("job-b");
+        r["runs"][0]["plan"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        let s = calc(&mut r);
+        assert_eq!(s["planner_ms"], 0);
+        assert_eq!(s["unverified"], 2);
+        for value in [
+            json!({}),
+            json!([{"key":"x","ms":-1}]),
+            json!([{"key":"x","ms":1.2}]),
+            json!([{"key":"x","ms":1},{"key":"x","ms":2}]),
+        ] {
+            assert!(commands(Some(&value), true).is_err());
+        }
+        assert!(commands(Some(&json!([{"key":"x","ms":1}])), false).is_err());
+    }
+}

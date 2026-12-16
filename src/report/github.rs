@@ -269,6 +269,35 @@ fn utc(s: &str) -> Option<u64> {
     let day = era * 146097 + yo * 365 + yo / 4 - yo / 100 + (153 * mp + 2) / 5 + d - 1 - 719468;
     u64::try_from(day * 86400 + h * 3600 + mi * 60 + se).ok()
 }
+fn observed_now() -> Option<String> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    let days = i64::try_from(seconds / 86400).ok()? + 719468;
+    let era = days / 146097;
+    let doe = days - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let day_seconds = seconds % 86400;
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        day_seconds / 3600,
+        day_seconds / 60 % 60,
+        day_seconds % 60
+    ))
+}
+fn pending(job: &Value) -> bool {
+    match field(job, "status") {
+        Some(status) => status != "completed",
+        None => field(job, "conclusion").is_none(),
+    }
+}
 fn stamp(v: &Value, name: &str) -> Option<String> {
     field(v, name)
         .filter(|s| utc(s).is_some())
@@ -347,7 +376,7 @@ fn without_ansi(s: &str) -> String {
     }
     result
 }
-fn valid_log(repo: &str, s: &str) -> bool {
+pub(super) fn valid_log(repo: &str, s: &str) -> bool {
     let prefix = format!("https://github.com/{repo}/actions/runs/");
     let Some(tail) = s.strip_prefix(&prefix) else {
         return false;
@@ -371,13 +400,14 @@ fn plan_entry(v: &Value, repo: &str) -> Option<Value> {
         return None;
     }
     let would_skip = v.get("would_skip")?.as_bool()?;
+    let commands = super::savings::commands(v.get("commands"), would_skip).ok()?;
     let why = reason(field(v, "reason")?);
     let log = v
         .get("log")
         .and_then(Value::as_str)
         .filter(|s| valid_log(repo, s));
     Some(
-        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log}),
+        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands}),
     )
 }
 
@@ -867,7 +897,11 @@ fn build_job(
     wf: Option<&WorkflowJobs>,
 ) -> (Value, Evidence) {
     let name = field(job, "name").unwrap_or("unknown");
-    let status = field(job, "conclusion").unwrap_or("unknown");
+    let status = if pending(job) {
+        field(job, "status").unwrap_or("pending")
+    } else {
+        field(job, "conclusion").unwrap_or("unknown")
+    };
     let available = evidence.is_some();
     let mut e = evidence.unwrap_or_default();
     let mut warnings = Vec::<&str>::new();
@@ -898,7 +932,7 @@ fn build_job(
     let needs = selected.map(|(_, (_, needs))| needs);
     let start = stamp(job, "started_at");
     let end = stamp(job, "completed_at");
-    let seconds = if status == "skipped" {
+    let seconds = if pending(job) || status == "skipped" {
         None
     } else {
         start
@@ -908,7 +942,9 @@ fn build_job(
             .and_then(|(a, b)| b.checked_sub(a))
     };
     let data = e.totals.as_ref().and_then(totals);
-    let coverage = if status == "skipped" {
+    let coverage = if pending(job) {
+        "pending"
+    } else if status == "skipped" {
         "not-run"
     } else if !available {
         warnings.push("Job log unavailable");
@@ -992,6 +1028,15 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
         .filter(|s| valid_sha(s))
         .ok_or("Invalid run commit")?
         .to_ascii_lowercase();
+    let github_pr = meta
+        .get("pull_requests")
+        .and_then(Value::as_array)
+        .and_then(|prs| {
+            let numbers: Option<BTreeSet<u64>> = prs.iter().map(|pr| id(pr, "number")).collect();
+            numbers
+                .filter(|numbers| numbers.len() == 1)
+                .and_then(|numbers| numbers.into_iter().next())
+        });
     let jobs = jobs_with(run.0, attempt, &base, get_json)?;
     let next = AtomicUsize::new(0);
     let evidence = Mutex::new(
@@ -1006,7 +1051,7 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
                 if i >= jobs.len() {
                     break;
                 }
-                if field(&jobs[i], "conclusion") == Some("skipped") {
+                if pending(&jobs[i]) || field(&jobs[i], "conclusion") == Some("skipped") {
                     continue;
                 }
                 let endpoint = format!("{base}/actions/jobs/{}/logs", id(&jobs[i], "id").unwrap());
@@ -1031,6 +1076,8 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
     });
     let mut rendered = Vec::new();
     let mut decisions = Vec::new();
+    let mut planner_jobs = Vec::new();
+    let mut plan_malformed = false;
     let mut modes = BTreeSet::new();
     let mut warnings = Vec::new();
     let mut incomplete = wf.is_none();
@@ -1043,18 +1090,56 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
         warnings.push("Checkout is observed in Stoop-tracked jobs only");
     }
     for (j, log) in jobs.iter().zip(evidence) {
-        if log.is_none() && field(j, "conclusion") != Some("skipped") {
+        if log.is_none() && !pending(j) && field(j, "conclusion") != Some("skipped") {
             incomplete = true;
         }
         let (row, e) = build_job(j, log, checkout.as_deref(), wf.as_ref().map(|x| &x.0));
         if e.malformed {
             incomplete = true;
+            if !e.modes.is_empty() {
+                plan_malformed = true;
+            }
+        }
+        if !e.modes.is_empty() {
+            if let Some(job_id) = id(j, "id") {
+                planner_jobs.push(job_id);
+            }
         }
         decisions.extend(e.plan);
         modes.extend(e.modes);
         rendered.push(row);
     }
-    let state = if modes.len() > 1 {
+    let pending_count = rendered
+        .iter()
+        .filter(|j| j["coverage"] == "pending")
+        .count();
+    let same_run = std::env::var("GITHUB_RUN_ID")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        == Some(run.0)
+        && std::env::var("GITHUB_RUN_ATTEMPT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            == Some(attempt)
+        && std::env::var("GITHUB_REPOSITORY")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case(repo));
+    if same_run {
+        if let Ok(family) = std::env::var("GITHUB_JOB") {
+            let matches: Vec<_> = rendered
+                .iter()
+                .enumerate()
+                .filter(|(_, j)| {
+                    j["coverage"] == "pending" && (j["family"] == family || j["name"] == family)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if matches.len() == 1 {
+                rendered[matches[0]]["reporter"] = json!(true);
+            }
+        }
+    }
+    let state = if plan_malformed || modes.len() > 1 {
         warnings.push("Conflicting planner modes");
         "unknown"
     } else if modes.contains(&true) {
@@ -1080,7 +1165,7 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
         }
     }
     Ok(
-        json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":stamp(&meta,"updated_at"),"jobs":rendered,"plan":{"state":state,"entries":decisions,"warnings":[]},"warnings":warnings}),
+        json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"workflow_id":id(&meta,"workflow_id"),"github_pr":github_pr,"ref":field(&meta,"head_branch"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").or_else(|| field(&meta,"status")).unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":if field(&meta,"status")==Some("completed") || field(&meta,"conclusion").is_some() {stamp(&meta,"updated_at")} else {None}, "observed":observed_now(),"pending":pending_count,"jobs":rendered,"plan":{"state":state,"jobs":planner_jobs,"entries":decisions,"warnings":[]},"warnings":warnings}),
     )
 }
 

@@ -29,13 +29,14 @@ fn fixture() -> Scratch {
 for arg do endpoint="$arg"; done
 case "$endpoint" in
   /repos/example/project/actions/runs/101|/repos/example/project/actions/runs/101/attempts/1)
-    printf '%s' '{"id":101,"run_attempt":1,"repository":{"full_name":"example/project"},"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/check.yml","name":"Checks","event":"pull_request","conclusion":"success","run_started_at":"2024-01-01T00:00:00Z","updated_at":"2024-01-01T00:01:00Z"}' ;;
+    printf '%s' '{"id":101,"run_attempt":1,"repository":{"full_name":"example/project"},"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/check.yml","name":"Checks","event":"pull_request","status":"in_progress","conclusion":null,"workflow_id":8,"head_branch":"feature","pull_requests":[{"number":12}],"run_started_at":"2024-01-01T00:00:00Z","updated_at":"2024-01-01T00:01:00Z"}' ;;
   /repos/example/project/actions/runs/102|/repos/example/project/actions/runs/102/attempts/1)
     printf '%s' '{"id":102,"run_attempt":1,"repository":{"full_name":"example/project"},"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/check.yml","name":"Checks","event":"merge_group","conclusion":"success","run_started_at":"2024-01-01T00:00:00Z","updated_at":"2024-01-01T00:01:00Z"}' ;;
   '/repos/example/project/actions/runs/101/attempts/1/jobs?per_page=100&page=1')
-    printf '%s' '{"total_count":2,"jobs":[{"id":201,"run_id":101,"run_attempt":1,"name":"Build","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:02Z"},{"id":202,"run_id":101,"run_attempt":1,"name":"Unknown","conclusion":"success"}]}' ;;
+    printf '%s' '{"total_count":3,"jobs":[{"id":201,"run_id":101,"run_attempt":1,"name":"Build","status":"completed","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:02Z"},{"id":202,"run_id":101,"run_attempt":1,"name":"Unknown","status":"completed","conclusion":"success"},{"id":204,"run_id":101,"run_attempt":1,"name":"Report","status":"in_progress","conclusion":null}]}' ;;
   '/repos/example/project/actions/runs/102/attempts/1/jobs?per_page=100&page=1')
     printf '%s' '{"total_count":1,"jobs":[{"id":203,"run_id":102,"run_attempt":1,"name":"Build","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:03Z"}]}' ;;
+  /repos/example/project/actions/jobs/204/logs) touch "$PROBE"; exit 1 ;;
   /repos/example/project/actions/jobs/201/logs)
     cat <<'EOF'
 2024-01-01T00:00:00.0000000Z /usr/bin/git log -1 --format=%H
@@ -55,7 +56,7 @@ EOF
 EOF
     ;;
   '/repos/example/project/contents/.github/workflows/check.yml?ref=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
-    printf 'name: Checks\non: push\njobs:\n  build:\n    name: Build\n    runs-on: ubuntu-latest\n    steps: []\n  other:\n    needs: build\n    runs-on: ubuntu-latest\n    steps: []\n' ;;
+    printf 'name: Checks\non: push\njobs:\n  build:\n    name: Build\n    runs-on: ubuntu-latest\n    steps: []\n  report:\n    name: Report\n    runs-on: ubuntu-latest\n    steps: []\n  other:\n    needs: build\n    runs-on: ubuntu-latest\n    steps: []\n' ;;
   *) exit 1 ;;
 esac
 "##).unwrap();
@@ -82,6 +83,11 @@ fn collect_two_attempts_with_log_gaps_and_planner_states() {
         ])
         .arg(&output)
         .env("PATH", format!("{}:/usr/bin:/bin", d.0.display()))
+        .env("PROBE", d.0.join("pending-was-fetched"))
+        .env("GITHUB_RUN_ID", "101")
+        .env("GITHUB_RUN_ATTEMPT", "1")
+        .env("GITHUB_REPOSITORY", "example/project")
+        .env("GITHUB_JOB", "report")
         .output()
         .unwrap();
     assert!(
@@ -96,6 +102,14 @@ fn collect_two_attempts_with_log_gaps_and_planner_states() {
     assert_eq!(report["runs"][0]["jobs"][0]["family"], "build");
     assert_eq!(report["runs"][0]["jobs"][0]["commands"][0]["ms"], 42);
     assert_eq!(report["runs"][0]["jobs"][1]["coverage"], "unavailable");
+    assert_eq!(report["runs"][0]["jobs"][2]["coverage"], "pending");
+    assert_eq!(report["runs"][0]["jobs"][2]["reporter"], true);
+    assert_eq!(report["runs"][0]["pending"], 1);
+    assert_eq!(report["runs"][0]["conclusion"], "in_progress");
+    assert_eq!(report["runs"][0]["github_pr"], 12);
+    assert_eq!(report["runs"][0]["ref"], "feature");
+    assert_eq!(report["runs"][0]["workflow_id"], 8);
+    assert!(!d.0.join("pending-was-fetched").exists());
     assert!(report["runs"][1]["jobs"][0]["commands"][0]["ms"].is_null());
     assert_eq!(report["runs"][1]["jobs"][0]["commands"][0]["lookup_ms"], 8);
     assert_eq!(report["runs"][1]["jobs"][0]["commands"][0]["prior_ms"], 42);
