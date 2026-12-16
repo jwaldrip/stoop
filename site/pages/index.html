@@ -30,7 +30,7 @@
   <div class="hero">
     <div class="pitch">
       <h1>Run only what <em>matters.</em></h1>
-      <p class="lede"><strong>stoop</strong> wraps a command and observes the tracked files it uses. The next time, if its proof still matches, it skips the command. Otherwise it runs and records again when it can.</p>
+      <p class="lede"><strong>stoop</strong> records which tracked files a command reads. The next time you run it, Stoop checks whether a previous pass still holds. If it does, Stoop skips the command.</p>
       <div class="install" data-tabs>
         <div role="tablist" aria-label="Install">
           <button role="tab" id="i1" aria-controls="ip1" aria-selected="true">Linux and macOS</button>
@@ -95,7 +95,7 @@ proof 1 (0s ago):
 <section class="bench" id="numbers">
   <div>
     <h2>The same command, twice.</h2>
-    <p>The transcript above reads a tracked file through the overlay. The <a href="https://github.com/jwaldrip/stoop/blob/main/docs/overlay-measurements.md">overlay measurements</a> show the measured workloads.</p>
+    <p>Here <code>cat</code> reads one tracked file through the overlay. See <a href="https://github.com/jwaldrip/stoop/blob/main/docs/overlay-measurements.md">how the overlay performs on other workloads</a>.</p>
   </div>
   <div class="runs">
     <div class="measure"><p class="t">Run</p><p>The first command reads the file and records a proof.</p></div>
@@ -109,8 +109,7 @@ proof 1 (0s ago):
   <div class="over">
     <h2>Run the checks that changed.</h2>
     <div>
-      <p>A CI run can repeat checks whose inputs haven't changed. stoop records what each command reads and checks those inputs before running it again.</p>
-      <p>When a proof matches, the command skips. When it doesn't, the command runs.</p>
+      <p>Edit a file that only the linter reads. Stoop reruns the lint command. The test command can reuse its pass if its own inputs and outputs still match.</p>
     </div>
   </div>
 </section>
@@ -156,7 +155,7 @@ proof 1 (0s ago):
       </div>
       <div class="panel" role="tabpanel" id="q3" aria-labelledby="b3">
         <h3 class="vh">Compare</h3>
-        <p>Next time it hashes the same paths. If inputs and environment match and outputs are in place or eligible for restore, the command is skipped. <code>stoop explain</code> says what would happen without running anything, and exits 1 when it would run.</p>
+        <p>Stoop skips when inputs and environment match and outputs are in place or restorable. <code>stoop explain</code> checks local proofs without launching the command. It can run configured probes and exits 1 when the command would run.</p>
         <div class="term" data-title="overlay on Linux, exit 1" role="img" aria-label="After an edit to sample.txt, stoop explain names the changed file and says the command would run.">
           <div class="cmd">printf "changed\n" &gt; sample.txt</div>
           <div class="cmd">stoop explain --key demo -- cat sample.txt</div>
@@ -171,7 +170,7 @@ proof 1 (0s ago):
       <div class="panel" role="tabpanel" id="q4" aria-labelledby="b4">
         <h3 class="vh">When unsure, run</h3>
         <p>A missing or expired proof makes the command run. If the overlay cannot start before launch, Linux x86-64 and arm64 try a tracer. If no observer starts, the command runs once without a proof. An uncertain launch or teardown is never retried and can return 1.</p>
-        <p>The overlay does not track network traffic. The tracer declines network or local-service connections unless allowed or covered by a probe. Use a probe when a result depends on external state.</p>
+        <p>The overlay doesn't track network traffic. If the tracer sees a network or local service connection, it won't record a proof unless you allow it or supply a probe. Use a probe to check external state.</p>
         <p><a href="docs/blind-spots.html">Blind spots and how to cover them</a></p>
       </div>
     </div>
@@ -191,17 +190,18 @@ proof 1 (0s ago):
     <div class="board" data-live="totals"{{collector}}><noscript><p>These totals are read with JavaScript.</p></noscript></div>
 
     <div class="facts">
-      <h3>How a number gets here.</h3>
-      <div class="fact"><h4>Reported at job end</h4><p>On github.com Actions, stoop reports counts by default at the end of the job. <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> stops reporting when set on the job and its reporter. Developer machines do not report by default.</p></div>
-      <div class="fact"><h4>Signed by GitHub</h4><p>The collector takes reports with a GitHub Actions OIDC token from repositories unless their repository or owner is denied. The token identifies the job, not the truth of its counts. Each job's own GitHub log and summary still show those counts.</p></div>
-      <div class="fact"><h4>No raw token kept</h4><p>The collector keeps hashed repository and job identifiers under expiry policies, never the token or its claims. A report one workflow sends for another job names that job's check-run ID, hashed the same way.</p></div>
-      <div class="fact"><h4>What is on</h4><p>Authenticated GitHub Actions reports, badge claims, totals and badge reads are on. Developer reports and deletion are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
+      <h3>How reporting works.</h3>
+      <div class="fact"><h4>Reporting controls</h4><p>On GitHub.com, Actions jobs report counts at the end by default. <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> stops reporting when set on the job and its reporter. Developer machines don't report by default.</p></div>
+      <div class="fact"><h4>Who can report</h4><p>The collector accepts a GitHub Actions OIDC token unless it denies the repository or owner. You can check each job's counts in its GitHub log and summary.</p></div>
+      <div class="fact"><h4>What Stoop keeps</h4><p>Stoop keeps hashes of repository and job IDs until they expire. It hashes the source job's check-run ID the same way when another workflow sends the report. It discards the token and its claims.</p></div>
+      <div class="fact"><h4>Available today</h4><p>Actions jobs can submit counts and claim badges. Anyone can read the totals or a linked badge. Developer reports and deletion are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
     </div>
 
     <div class="badges">
       <div>
-        <h3>A badge for a README.</h3>
-        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied. Anyone with the image link can see that figure, even for a private repository. The link grants no access to run history.</p>
+        <h3>README badges.</h3>
+        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied.</p>
+        <p>Anyone with the image link can see that figure, even for a private repository. The link grants no access to run history.</p>
       </div>
       <figure>
         <ul class="samples">
@@ -209,7 +209,7 @@ proof 1 (0s ago):
           <li><img src="images/badges/sample-ci-none.svg" width="140" height="20" alt="Sample badge: stoop, no reports yet"></li>
           <li><img src="images/badges/sample-local-saving.svg" width="158" height="20" alt="Sample badge: stoop local, 42m saved, 30d"></li>
         </ul>
-        <figcaption>Samples: the collector's badge code drew these from made-up values. They are not any project's numbers.</figcaption>
+        <figcaption>The badge renderer uses sample data here, not any project's numbers.</figcaption>
       </figure>
     </div>
   </div>
