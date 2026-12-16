@@ -85,6 +85,11 @@ done
         fs::write(self.state(), serde_json::to_vec(&state).unwrap()).unwrap();
         fs::set_permissions(self.state(), fs::Permissions::from_mode(0o600)).unwrap();
     }
+    fn timing(&self, value: &Value) {
+        let path = self.temp.join("stoop/metrics-job-v1-timing.json");
+        fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     fn cli(&self, server: &Capture, args: &[&str]) -> Output {
         self.command(&server.url)
             .env("STOOP_REPORT", "end")
@@ -270,6 +275,128 @@ fn end_sends_once_with_exact_body_and_no_private_data() {
     success(&second);
     assert!(stderr(&second).contains("nothing to send"));
     assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn timed_report_wire_is_optional_and_rejects_incomplete_history() {
+    let timing =
+        json!({"v":1,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300});
+    let cases = [
+        (Some(timing.clone()), Some(300)),
+        (None, None),
+        (
+            Some(
+                json!({"v":1,"report":"0123456789abcdef0123456789abcdef","checks":1,"baseline_ms":300}),
+            ),
+            None,
+        ),
+        (
+            Some(
+                json!({"v":1,"report":"1123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300}),
+            ),
+            None,
+        ),
+        (
+            Some(
+                json!({"v":1,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":1209600001_u64}),
+            ),
+            None,
+        ),
+        (
+            Some(
+                json!({"v":1,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":199}),
+            ),
+            None,
+        ),
+        (
+            Some(
+                json!({"v":1,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300,"extra":true}),
+            ),
+            None,
+        ),
+    ];
+    for (timing, expected) in cases {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        if let Some(value) = timing {
+            fixture.timing(&value);
+        }
+        let dry = fixture.cli(&server, &["report", "--dry-run"]);
+        success(&dry);
+        let sent = fixture.cli(&server, &["report"]);
+        success(&sent);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let wire = body(&requests[0]);
+        let decoded: Value = serde_json::from_str(wire).unwrap();
+        assert_eq!(decoded.get("baseline_ms").and_then(Value::as_u64), expected);
+        assert_eq!(
+            decoded.as_object().unwrap().len(),
+            if expected.is_some() { 14 } else { 13 }
+        );
+        assert!(stderr(&dry).contains(wire));
+        if expected.is_some() {
+            assert!(wire.ends_with(",\"baseline_ms\":300}"));
+        }
+    }
+}
+
+#[test]
+fn corrupt_timing_and_unknown_skips_do_not_break_legacy_reporting() {
+    for corrupt_file in [true, false] {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        if corrupt_file {
+            let path = fixture.temp.join("stoop/metrics-job-v1-timing.json");
+            fs::write(&path, b"{broken").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        } else {
+            fixture.timing(&json!({"v":1,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300}));
+            let mut state: Value =
+                serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+            state["counters"]["skipped_unknown"] = json!(1);
+            state["counters"]["saved_ms"] = json!(0);
+            state["counters"]["largest_saved_ms"] = json!(0);
+            fs::write(fixture.state(), serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        let output = fixture.cli(&server, &["report"]);
+        success(&output);
+        let requests = server.requests();
+        let decoded: Value = serde_json::from_str(body(&requests[0])).unwrap();
+        assert_eq!(decoded["checks"], 2);
+        assert!(decoded.get("baseline_ms").is_none());
+    }
+}
+
+#[test]
+fn custom_endpoint_and_fallback_keep_legacy_wire() {
+    let server = Capture::new(503);
+    let fixture = Fixture::new();
+    fixture.seed();
+    fixture.timing(
+        &json!({"v":1,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300}),
+    );
+    let dry = fixture
+        .command("https://custom.example/v1/reports")
+        .env("STOOP_REPORT", "end")
+        .args(["report", "--dry-run"])
+        .output()
+        .unwrap();
+    success(&dry);
+    assert!(!stderr(&dry).contains("baseline_ms"));
+    let sent = fixture.cli(&server, &["report"]);
+    success(&sent);
+    let stdout = String::from_utf8_lossy(&sent.stdout);
+    let line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("stoop: metrics-v1 "))
+        .unwrap();
+    let legacy: Value = serde_json::from_str(line).unwrap();
+    assert_eq!(legacy.as_object().unwrap().len(), 13);
+    assert!(legacy.get("baseline_ms").is_none());
+    assert!(body(&server.requests()[0]).contains("\"baseline_ms\":300"));
 }
 
 #[test]
@@ -617,6 +744,50 @@ mod traced {
         assert!(stderr(&output).contains("OIDC token request failed: timed out after 2s"));
         assert_eq!(fixture.oidc.requests().len(), 1);
         assert!(server.requests().is_empty());
+    }
+
+    #[test]
+    fn complete_timing_tracks_real_run_and_known_skip_then_excludes_unknown() {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        let run = || {
+            let output = fixture.cli(
+                &server,
+                &["run", "--no-outputs", "--key", "timed", "--", "true"],
+            );
+            success(&output);
+        };
+        run();
+        let first: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+        let timing_path = fixture.temp.join("stoop/metrics-job-v1-timing.json");
+        let first_timing: Value = serde_json::from_slice(&fs::read(&timing_path).unwrap()).unwrap();
+        assert_eq!(first_timing["checks"], first["counters"]["checks"]);
+
+        let proof_path = fixture.root.join("work/.stoop/proofs/timed.json");
+        let mut proof: Value = serde_json::from_slice(&fs::read(&proof_path).unwrap()).unwrap();
+        proof["proofs"][0]["duration_ms"] = json!(180_000);
+        fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        run();
+        let known: Value = serde_json::from_slice(&fs::read(&timing_path).unwrap()).unwrap();
+        assert_eq!(
+            known["baseline_ms"].as_u64().unwrap(),
+            first_timing["baseline_ms"].as_u64().unwrap() + 180_000
+        );
+        let dry = fixture.cli(&server, &["report", "--dry-run"]);
+        assert!(stderr(&dry).contains(&format!("\"baseline_ms\":{}", known["baseline_ms"])));
+
+        proof["proofs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("duration_ms");
+        fs::write(&proof_path, serde_json::to_vec(&proof).unwrap()).unwrap();
+        run();
+        let unknown: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+        assert_eq!(unknown["counters"]["skipped_unknown"], 1);
+        let stale: Value = serde_json::from_slice(&fs::read(&timing_path).unwrap()).unwrap();
+        assert_eq!(stale, known);
+        let dry = fixture.cli(&server, &["report", "--dry-run"]);
+        assert!(!stderr(&dry).contains("baseline_ms"));
     }
 
     #[test]

@@ -146,13 +146,23 @@
 </ol>
 <p>After publication, the job summary links to <code>reports.stoop.build/OWNER/REPO</code> and the specific run attempt. For owners named <code>auth</code>, <code>v1</code> or <code>github</code>, the path starts with <code>/github/</code>.</p>
 <p>Open a run to inspect its savings. Publishing the same attempt again replaces it. A new attempt counts separately. The cost and carbon charts use the prices, power and grid intensity you enter.</p>
-<h3 id="metrics-privacy">Metrics privacy</h3>
-<p>On github.com Actions, stoop reports job counts at the end of the job by default. Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on the job and its reporter to stop reporting. Setting or clearing <code>DO_NOT_TRACK</code> re-records proofs. The collector accepts repositories unless their repository or owner is denied. See <a href="privacy.html#reports">who reports</a>.</p>
-<p>The collector keys a repository's records by its numeric repository ID, so a renamed or transferred repository keeps its counters, and a repository that later takes its old name starts with none.</p>
-<p>Badge claims use the collector's <code>PUBLIC_ORIGIN</code> as the token audience; the hosted collector's is <code>https://metrics.stoop.build</code>. Denied repositories and owners cannot claim badges. Deletion uses the required <code>DELETE_AUDIENCE</code>, a distinct HTTPS URL configured on the collector, and is off on the hosted collector. Tokens can be reused while accepted, including up to 60 seconds after expiration, so treat them as credentials.</p>
-<p>Since-launch totals report whether their history is complete. After a long interruption, old reports may have expired before they could be counted. The response marks those days as unverified and reports pending days still being recovered. The last 30 days remain separate.</p>
+<h3 id="metrics-privacy">Control job metrics</h3>
+<p>On github.com, the Action reports counts at the end of each job by default. See <a href="privacy.html#reports">what each job sends</a>.</p>
+<dl class="facts">
+  <dt>Opt out</dt>
+  <dd>Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on both the job and its reporter. Setting or clearing <code>DO_NOT_TRACK</code> makes Stoop record proofs again.</dd>
+  <dt>Rename or transfer a repository</dt>
+  <dd>Counters follow GitHub's numeric repository ID. A different repository that takes the old name starts with no counters.</dd>
+  <dt>Claim a badge</dt>
+  <dd>Use the collector's <code>PUBLIC_ORIGIN</code> as the token audience. For the hosted collector, use <code>https://metrics.stoop.build</code>. The collector rejects reports and claims from denied repositories and owners.</dd>
+  <dt>Delete records</dt>
+  <dd>Deletion is off on the hosted collector. A collector that enables it needs a separate HTTPS token audience in <code>DELETE_AUDIENCE</code>.</dd>
+</dl>
+<div class="note warn"><p>Keep tokens private. Anyone holding one can reuse it while the collector accepts it, including up to 60 seconds after expiry.</p></div>
+<p>Since-launch totals flag days still being recovered and days that expired before the collector could count them. The last 30 days have their own total.</p>
 <h3 id="report-action">Report jobs without an OIDC token</h3>
-<p>Jobs without <code>id-token: write</code> print their unsent counts as a metrics line. Add the following as <code>.github/workflows/stoop-report.yml</code>, replacing the workflow names and runner label with those used by your repository. Pin the action to a published release commit as shown below. GitHub runs this workflow from the default branch, not from pull request code. See <a href="privacy.html#reporter">reporter privacy</a>.</p>
+<p>Jobs without <code>id-token: write</code> print their unsent counts as a metrics line. A <a href="privacy.html#reporter">reporter workflow</a> on the default branch can forward that line without running pull request code.</p>
+<p>Save this example as <code>.github/workflows/stoop-report.yml</code>. Replace the workflow names and runner label with yours. For an immutable version, pin the Action to a published release commit.</p>
 <pre><code>name: stoop report
 
 # Sends the stoop counts of this repository's CI jobs to https://metrics.stoop.build after each CI run.

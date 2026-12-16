@@ -172,6 +172,9 @@ esac
 	if report.Checks != 2 || report.Skipped != 1 || report.SavedMS <= 0 {
 		t.Fatalf("counters=%+v", report.Counters)
 	}
+	if report.BaselineMS == nil || *report.BaselineMS <= report.SavedMS {
+		t.Fatal("the baseline must include the original run as well as the skip")
+	}
 	project, err := identity.RepositoryIDProject("1296269")
 	if err != nil {
 		t.Fatal(err)
@@ -188,7 +191,8 @@ esac
 		if err != nil {
 			return err
 		}
-		found = ok && job.PKey == want && job.Counters == report.Counters
+		found = ok && job.PKey == want && job.Counters == report.Counters &&
+			job.Timed != nil && *job.Timed == (store.Timed{Jobs: 1, Checks: 2, SavedMS: report.SavedMS, OverheadMS: report.OverheadMS, BaselineMS: *report.BaselineMS})
 		return nil
 	})
 	if err != nil || !found {

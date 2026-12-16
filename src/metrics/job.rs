@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const DATA: &[u8] = b"metrics-job-v1.json\0";
+const TIMING: &[u8] = b"metrics-job-v1-timing.json\0";
+pub(crate) const MAX_BASELINE_MS: u64 = 1_209_600_000;
 const LOCK: &[u8] = b"metrics-job-v1.lock\0";
 const SEND_LOCK: &[u8] = b"metrics-job-v1-send.lock\0";
 const OFF: &[u8] = b"metrics-job-v1.off\0";
@@ -33,6 +35,15 @@ pub(crate) struct State {
     pub failures: u64,
     pub last_attempt: u64,
     pub counters: Counters,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Timing {
+    v: u8,
+    report: String,
+    checks: u64,
+    baseline_ms: u64,
 }
 
 impl State {
@@ -74,7 +85,7 @@ impl State {
             && self.acked <= self.seq
     }
 
-    pub fn body(&self) -> Option<String> {
+    pub fn body(&self, baseline_ms: Option<u64>) -> Option<String> {
         let c = &self.counters;
         if self.project.len() != 64
             || self.seq == 0
@@ -102,6 +113,8 @@ impl State {
             project: &'a str,
             #[serde(flatten)]
             counters: &'a Counters,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            baseline_ms: Option<u64>,
         }
         let body = serde_json::to_string(&Body {
             v: 1,
@@ -110,6 +123,9 @@ impl State {
             seq: self.seq,
             project: &self.project,
             counters: c,
+            baseline_ms: baseline_ms.filter(|&baseline| {
+                c.skipped_unknown == 0 && c.saved_ms <= baseline && baseline <= MAX_BASELINE_MS
+            }),
         })
         .ok()?;
         (body.len() <= 1024).then_some(body)
@@ -389,9 +405,51 @@ impl Directory {
         Ok(Some(state))
     }
 
+    pub fn baseline(&self, state: &State) -> Option<u64> {
+        let file = match self.open_file(TIMING, libc::O_RDONLY) {
+            Ok(Some(file)) => file,
+            Ok(None)
+                if state.counters.checks == 0
+                    && state.counters.skipped_unknown == 0
+                    && state.counters.saved_ms == 0 =>
+            {
+                return Some(0)
+            }
+            _ => return None,
+        };
+        let mut bytes = Vec::new();
+        (&file).take(65_537).read_to_end(&mut bytes).ok()?;
+        if bytes.len() > 65_536 || self.matches(TIMING, &file).is_err() {
+            return None;
+        }
+        let timing: Timing = serde_json::from_slice(&bytes).ok()?;
+        (timing.v == 1
+            && timing.report == state.report
+            && timing.checks == state.counters.checks
+            && timing.baseline_ms <= MAX_BASELINE_MS
+            && state.counters.skipped_unknown == 0
+            && state.counters.saved_ms <= timing.baseline_ms)
+            .then_some(timing.baseline_ms)
+    }
+
+    pub fn write_timing(&self, state: &State, baseline_ms: u64) -> Result<()> {
+        let timing = Timing {
+            v: 1,
+            report: state.report.clone(),
+            checks: state.counters.checks,
+            baseline_ms,
+        };
+        let bytes = serde_json::to_vec(&timing).map_err(|_| "cannot encode metrics timing")?;
+        self.write_file(TIMING, &bytes)
+    }
+
     pub fn write(&self, state: &State) -> Result<()> {
-        self.ensure()?;
         let bytes = serde_json::to_vec(state).map_err(|_| "cannot encode metrics state")?;
+        self.write_file(DATA, &bytes)
+    }
+
+    fn write_file(&self, name: &[u8], bytes: &[u8]) -> Result<()> {
+        self.ensure()?;
         let temp = CString::new(format!(
             "metrics-job-{}-{}.tmp",
             std::process::id(),
@@ -414,12 +472,12 @@ impl Directory {
         let mut file = unsafe { File::from_raw_fd(fd) };
         let result = (|| {
             private_file(&file, false)?;
-            file.write_all(&bytes)
+            file.write_all(bytes)
                 .map_err(|_| "cannot write metrics state")?;
             file.sync_all().map_err(|_| "cannot sync metrics state")?;
             self.matches(temp.as_bytes_with_nul(), &file)?;
-            if let Some(existing) = self.open_file(DATA, libc::O_RDONLY)? {
-                self.matches(DATA, &existing)?;
+            if let Some(existing) = self.open_file(name, libc::O_RDONLY)? {
+                self.matches(name, &existing)?;
             }
             // SAFETY: both names are NUL-terminated and relative to the pinned directory.
             if unsafe {
@@ -427,7 +485,7 @@ impl Directory {
                     self.directory.as_raw_fd(),
                     temp.as_ptr(),
                     self.directory.as_raw_fd(),
-                    DATA.as_ptr().cast(),
+                    name.as_ptr().cast(),
                 )
             } != 0
             {

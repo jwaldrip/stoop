@@ -4,6 +4,7 @@
 (() => {
   const DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
   const COUNTERS = ["checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"];
+  const TIMED = ["jobs", "checks", "saved_ms", "overhead_ms", "baseline_ms"];
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const THIN = "\u2009";
   const MINUS = "\u2212";
@@ -43,11 +44,21 @@
   };
   const counters = (m) => isObject(m) && COUNTERS.every((k) => whole(m[k])) && Number.isSafeInteger(m.net_saved_ms)
     && m.skipped <= m.checks && m.skipped_unknown <= m.skipped;
+  // Timings cover only the jobs that timed every check. An older collector sends none; a group
+  // that is sent must fit inside its period, and with no jobs it holds nothing.
+  const timing = (w) => {
+    const t = w.timed;
+    if (t === undefined) return true;
+    return isObject(t) && TIMED.every((k) => whole(t[k])) && Number.isSafeInteger(t.net_saved_ms)
+      && t.net_saved_ms === t.saved_ms - t.overhead_ms && t.saved_ms <= t.baseline_ms
+      && t.jobs <= w.jobs && t.checks <= w.checks && t.saved_ms <= w.saved_ms && t.overhead_ms <= w.overhead_ms
+      && (t.jobs > 0 ? t.jobs <= t.checks : t.checks === 0 && t.saved_ms === 0 && t.overhead_ms === 0 && t.baseline_ms === 0);
+  };
   // Each period also carries developer counters. Developer machines do not report, so those are
   // checked as part of the shape and never shown.
   const period = (w, projects) => isObject(w) && counters(w) && counters(w.developer)
     && isDay(w.from) && isDay(w.to) && w.from <= w.to
-    && whole(w.jobs) && whole(w.jobs_skipping) && w.jobs_skipping <= w.jobs && (!projects || whole(w.projects));
+    && whole(w.jobs) && whole(w.jobs_skipping) && w.jobs_skipping <= w.jobs && (!projects || whole(w.projects)) && timing(w);
   const stamped = (b) => isObject(b) && b.v === 1 && typeof b.as_of === "string" && Number.isFinite(Date.parse(b.as_of));
   const totalsShape = (b) => stamped(b) && period(b.last_30_days, true) && period(b.since_launch, false)
     && typeof b.since_launch.complete === "boolean" && isDay(b.since_launch.complete_from)
@@ -72,11 +83,22 @@
   }
   const signed = (ms) => (ms < 0 ? MINUS + duration(-ms) : duration(ms));
   const many = (n, word) => `${count.format(n)} ${word}${n === 1 ? "" : "s"}`;
-  // The share of checks skipped, in tenths of a percent, rounded down.
-  const rate = (w) => {
-    const tenths = w.checks ? Math.floor((1000 * w.skipped) / w.checks) : 0;
-    return `${Math.floor(tenths / 10)}.${tenths % 10}`;
+  // Net time saved as a share of the estimated command time, summed over the timed jobs, in tenths
+  // of a percent. It rounds toward negative infinity, so a saving is never overstated, and BigInt
+  // keeps 1000 times a large sum exact.
+  const share = (t) => {
+    const net = 1000n * BigInt(t.net_saved_ms);
+    const baseline = BigInt(t.baseline_ms);
+    return net / baseline - (net % baseline < 0n ? 1n : 0n);
   };
+  // Grouped like the other counts, from the BigInt's own digits, so no size loses precision.
+  const tenths = (x) => {
+    const size = x < 0n ? -x : x;
+    return `${x < 0n ? MINUS : ""}${String(size / 10n).replace(/\B(?=(\d{3})+$)/g, ",")}.${size % 10n}`;
+  };
+  // A headline's width in em, from the widest digit, the narrower marks and the percent sign. The
+  // style shrinks a long one to fit its column.
+  const fit = (text) => [...text].reduce((em, c) => em + (c >= "0" && c <= "9" ? 0.62 : c === MINUS ? 0.43 : 0.24), 0.5).toFixed(2);
   const date = (text) => {
     const [, y, m, d] = DAY.exec(text);
     return `${Number(d)} ${MONTHS[Number(m) - 1]} ${y}`;
@@ -108,30 +130,49 @@
 
   const LABEL = { last_30_days: "Last 30 days", since_launch: "Since launch" };
 
-  // One period: the share skipped, the split, then the ledger of what it saved.
+  // The share of command time saved, and the bar that splits the estimate into time saved and
+  // time spent. Both need jobs that timed every check and some command time to divide by. Without
+  // them the lead says why, and the share of checks skipped never stands in for it.
+  function timeShare(w) {
+    const t = w.timed;
+    const untimed = (why) => [el("p", { class: "live-state untimed" }, `No command-time baseline is available for this period${why}.`)];
+    if (t === undefined) return untimed("");
+    const timed = `${count.format(t.jobs)} of ${many(w.jobs, "job")}`;
+    if (t.jobs === 0) return untimed(`: ${timed} had complete timings`);
+    if (t.baseline_ms === 0) return untimed(`: the ${timed} with complete timings recorded no command time`);
+    const x = share(t);
+    const kept = x > 0n ? x : 0n;
+    const net = t.net_saved_ms;
+    const number = tenths(x);
+    const of = ["of estimated command time saved, after overhead.", net < 0 ? "Overhead exceeded the time skips saved." : null, `Based on ${timed} with complete timings.`];
+    return [
+      el("p", { class: "rate", style: `--fit:${fit(number)}` }, number, el("span", { class: "pct" }, "%")),
+      el("p", { class: "rate-of" }, of.filter(Boolean).join(" ")),
+      el("div", { class: "split", "aria-hidden": "true" },
+        el("span", { class: "s", style: `width:${Number(kept) / 10}%` }), el("span", { class: "r", style: `width:${Number(1000n - kept) / 10}%` })),
+      el("p", { class: "split-key" },
+        el("span", null, net < 0 ? `${duration(-net)} extra` : `${duration(net)} saved`), el("span", null, `${duration(t.baseline_ms - net)} spent`)),
+    ];
+  }
+
+  // One period: the share of command time saved, the counts of checks, then the ledger of what it
+  // saved across every job.
   function view(name, w) {
     if (quiet(w)) {
       return el("div", { class: "view", "data-period": name },
         state(name === "last_30_days" ? `No jobs counted in the last 30 days, ${span(w)}.` : `No jobs counted since launch, ${span(w)}.`));
     }
     const ran = w.checks - w.skipped;
-    const share = w.checks ? (100 * w.skipped) / w.checks : 0;
     const row = (label, value, why) => el("div", null, el("dt", null, label), el("dd", null, value), why ? el("p", { class: "why" }, why) : null);
     const ledger = el("dl", { class: "ledger" },
-      row("Net time saved", signed(w.net_saved_ms), saved(w)),
+      row("Net time saved (all jobs)", signed(w.net_saved_ms), saved(w)),
       name === "last_30_days" ? row("Repositories", count.format(w.projects), "That reported during these days, including their first day.") : null,
       row("Inputs checked", count.format(w.inputs_checked), "A skip compares its recorded inputs before the command runs."),
       row("Largest single skip", duration(w.largest_saved_ms), "The most time one skipped command saved."),
       row("Longest unchanged", duration(w.longest_unchanged_s * 1000), "The age of the oldest proof a skip used."));
-    const parts = [
-      el("div", { class: "lead" },
-        el("p", { class: "rate" }, rate(w), el("span", { class: "pct" }, "%")),
-        el("p", { class: "rate-of" }, `of ${count.format(w.checks)} checks skipped: ${count.format(w.skipped)} skips in ${many(w.jobs, "job")}, ${span(w)}.`),
-        el("div", { class: "split", "aria-hidden": "true" }, el("span", { class: "s", style: `width:${share}%` }), el("span", { class: "r", style: `width:${100 - share}%` })),
-        el("p", { class: "split-key" }, el("span", null, `${count.format(w.skipped)} skipped`), el("span", null, `${count.format(ran)} ran`))),
-      ledger,
-    ];
-    return el("div", { class: "view", "data-period": name }, ...parts);
+    const lead = el("div", { class: "lead" }, ...timeShare(w),
+      el("p", { class: "counts" }, `${many(w.checks, "check")} in ${many(w.jobs, "job")}: ${count.format(w.skipped)} skipped and ${count.format(ran)} ran, ${span(w)}.`));
+    return el("div", { class: "view", "data-period": name }, lead, ledger);
   }
 
   // Since-launch totals can miss days that expired before they were counted. Say so, and from
