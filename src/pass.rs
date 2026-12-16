@@ -89,6 +89,8 @@ pub(crate) struct Envelope {
     pub proof_hash: String,
     pub created: u64,
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repair_logless: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1562,6 +1564,7 @@ mod tests {
             proof_hash: hashes[0].clone(),
             created: 1,
             duration_ms: None,
+            repair_logless: false,
         };
         let error = client
             .publish(envelope, hashes, Some(deadline))
@@ -1638,6 +1641,7 @@ mod tests {
             proof_hash: hashes[0].clone(),
             created: 1,
             duration_ms: None,
+            repair_logless: false,
         };
         assert_eq!(
             client.publish(envelope, hashes, None).unwrap(),

@@ -1805,6 +1805,7 @@ mod tests {
             proof_hash: "1".repeat(64),
             created: 1,
             duration_ms: None,
+            repair_logless: false,
         }
     }
 

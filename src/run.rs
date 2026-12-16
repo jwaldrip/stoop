@@ -190,6 +190,7 @@ pub fn id_token_value(name: &str) -> Option<OsString> {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn pass_token_value() -> Option<OsString> {
     match PASS_TOKEN_ENV.get() {
         Some(value) => value.clone(),
@@ -4284,6 +4285,7 @@ fn restore_matches(o: &Opts, restore: &crate::outputs::Restore) -> bool {
 fn log_candidate(
     cx: &RunCx<'_>,
     proof: &Proof,
+    shared: bool,
     deadline: Option<Instant>,
 ) -> Result<crate::log::Body, crate::outputs::LogError> {
     let Some(output_store) = cx.o.resolved_outputs.as_ref() else {
@@ -4303,24 +4305,34 @@ fn log_candidate(
         explicit: output_store.explicit,
         implicit_proof: false,
     };
-    match crate::outputs::read_log(&spec, log) {
-        Err(error) if error.is_missing() && !cx.explain => {
-            match crate::outputs_relay::Client::configured() {
-                Some(relay) => {
-                    crate::outputs::fetch_log(&spec, log, &relay, deadline)?;
-                    crate::outputs::read_log(&spec, log)
+    let mut result = crate::outputs::read_log(&spec, log);
+    if result.as_ref().is_err_and(|error| error.is_missing()) && !cx.explain {
+        if shared {
+            result = match crate::pass::Client::configured() {
+                Some(client) => {
+                    crate::outputs::transfer_shared_log(&spec, log, &client, false, deadline)
+                        .and_then(|_| crate::outputs::read_log(&spec, log))
                 }
-                None => Err(error),
+                None => Err(crate::outputs::LogError::Unavailable(
+                    "pass store unavailable".into(),
+                )),
+            };
+        }
+        if result.is_err() && !matches!(result.as_ref(), Err(crate::outputs::LogError::Expired)) {
+            if let Some(relay) = crate::outputs_relay::Client::configured() {
+                result = crate::outputs::fetch_log(&spec, log, &relay, deadline)
+                    .and_then(|_| crate::outputs::read_log(&spec, log));
             }
         }
-        other => other,
     }
+    result
 }
 
 #[cfg(not(unix))]
 fn log_candidate(
     _: &RunCx<'_>,
     _: &Proof,
+    _: bool,
     _: Option<Instant>,
 ) -> Result<crate::log::Body, crate::outputs::LogError> {
     Err(crate::outputs::LogError::Unavailable(
@@ -4614,44 +4626,16 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                 }
             }
         }
+        let needs_recheck = result.pending_log.is_some() || result.pending_restore.is_some();
         // The log is read before any restore plan is built, so no plan, and none of its locks, is
         // held while the relay is asked for it. A proof whose log cannot be read is not a hit.
         if let Some(proof) = result.pending_log.take() {
-            let log = log_candidate(cx, &proof, deadline);
-            #[cfg(unix)]
-            let log = match log {
-                Err(error)
-                    if error.is_missing()
-                        && !cx.explain
-                        && result.shared_origins.contains_key(&proof.digest()) =>
-                {
-                    (|| {
-                        let client = crate::pass::Client::configured().ok_or_else(|| {
-                            crate::outputs::LogError::Unavailable("pass store unavailable".into())
-                        })?;
-                        let output_store = cx.o.resolved_outputs.as_ref().ok_or_else(|| {
-                            crate::outputs::LogError::Unavailable(
-                                "outputs store unavailable".into(),
-                            )
-                        })?;
-                        let reference = proof.log.as_ref().ok_or_else(|| {
-                            crate::outputs::LogError::Missing("the proof records no log".into())
-                        })?;
-                        let spec = crate::outputs::LogStore {
-                            root: cx.root,
-                            proof_store: cx.store.path(),
-                            outputs: &output_store.read_path,
-                            explicit: output_store.explicit,
-                            implicit_proof: false,
-                        };
-                        crate::outputs::transfer_shared_log(
-                            &spec, reference, &client, false, deadline,
-                        )?;
-                        crate::outputs::read_log(&spec, reference)
-                    })()
-                }
-                other => other,
-            };
+            let log = log_candidate(
+                cx,
+                &proof,
+                result.shared_origins.contains_key(&proof.digest()),
+                deadline,
+            );
             match log {
                 Ok(body) => {
                     if cx.explain && !cx.o.quiet {
@@ -4704,49 +4688,6 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                             }
                             other => crate::outputs::RestoreError::Invalid(other.to_string()),
                         })?;
-                        let (pathset, content) = proof.shared_index().ok_or_else(|| {
-                            crate::outputs::RestoreError::Invalid("unshareable pathset".into())
-                        })?;
-                        let signature = proof.signature(key);
-                        let expected_hash = &result.shared_origins[&proof.digest()].proof_hash;
-                        let found = client
-                            .find(
-                                key,
-                                vec![crate::pass::Probe {
-                                    pathset: pathset.id,
-                                    content,
-                                }],
-                                deadline,
-                            )
-                            .map_err(|error| {
-                                crate::outputs::RestoreError::Invalid(error.to_string())
-                            })?;
-                        let mut live = false;
-                        for pass in found {
-                            if pass.signature != signature {
-                                continue;
-                            }
-                            if let Some(origin) = pass.contested_by {
-                                vetoed.insert(signature.clone(), origin.clone());
-                                result
-                                    .contested_signatures
-                                    .insert(signature.clone(), origin);
-                            } else if pass.proof_hash == *expected_hash {
-                                live = true;
-                            }
-                        }
-                        if vetoed.contains_key(&signature) {
-                            return Err(crate::outputs::RestoreError::Invalid(
-                                "pass contested during output transfer".into(),
-                            ));
-                        }
-                        if !live {
-                            return Err(crate::outputs::RestoreError::Invalid(
-                                "shared pass expired during output transfer".into(),
-                            ));
-                        }
-                        revalidate_after_wait(cx, &proof, true, true, deadline, None)
-                            .map_err(crate::outputs::RestoreError::Invalid)?;
                         restore_candidate(cx, key, &proof, deadline)
                     })()
                 }
@@ -4778,6 +4719,78 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                 }
             }
         }
+        #[cfg(unix)]
+        if needs_recheck {
+            if let Some(index) = result.lookup.hit_idx {
+                let proof = &result.lookup.proofs[index];
+                // Do not hold the restore-store lock across a service call or probe.
+                let restoring = result.lookup.restore.take().is_some();
+                let source = result.shared_origins.get(&proof.digest());
+                let verified = (|| -> Result<(), String> {
+                    if let Some(client) = crate::pass::Client::configured() {
+                        if let Some((pathset, content)) = proof.shared_index() {
+                            let signature = proof.signature(key);
+                            let found = client
+                                .find(
+                                    key,
+                                    vec![crate::pass::Probe {
+                                        pathset: pathset.id,
+                                        content,
+                                    }],
+                                    deadline,
+                                )
+                                .map_err(|error| error.to_string())?;
+                            let mut live = false;
+                            for pass in found {
+                                if pass.signature != signature {
+                                    continue;
+                                }
+                                if let Some(origin) = pass.contested_by {
+                                    vetoed.insert(signature.clone(), origin.clone());
+                                    result
+                                        .contested_signatures
+                                        .insert(signature.clone(), origin);
+                                } else if source
+                                    .is_some_and(|source| source.proof_hash == pass.proof_hash)
+                                {
+                                    live = true;
+                                }
+                            }
+                            if vetoed.contains_key(&signature) {
+                                return Err("pass contested during output transfer".into());
+                            }
+                            if source.is_some() && !live {
+                                return Err("shared pass expired during output transfer".into());
+                            }
+                        } else if source.is_some() {
+                            return Err("unshareable pathset".into());
+                        }
+                    } else if source.is_some() {
+                        return Err("pass store unavailable".into());
+                    }
+                    revalidate_after_wait(cx, proof, source.is_some(), restoring, deadline, None)
+                })();
+                if let Err(reason) = verified {
+                    if deadline.is_some_and(|end| Instant::now() >= end) {
+                        return None;
+                    }
+                    rejected.insert(replay_id(proof), reason);
+                    continue;
+                }
+                if restoring {
+                    match restore_candidate(cx, key, proof, deadline) {
+                        Ok(plan) => result.lookup.restore = Some(plan),
+                        Err(crate::outputs::RestoreError::Expired) => return None,
+                        Err(error) => {
+                            rejected.insert(replay_id(proof), error.to_string());
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = needs_recheck;
         if let Some(bytes) = result.remote_import {
             let selected = result
                 .lookup
@@ -5034,6 +5047,7 @@ fn publish_shared(
                 proof_hash: hash,
                 created: proof.created,
                 duration_ms: proof.duration_ms,
+                repair_logless: proof.log.is_some(),
             },
             required_blobs,
             deadline,
