@@ -42,12 +42,12 @@ test("built action examples use the Cargo release tag", () => {
   assert.ok(version, "Cargo.toml has a version");
   const check = (html, page) => {
     const refs = [...html.matchAll(/jwaldrip\/stoop@([^\s<"'&]*)/g)];
-    for (const [, ref] of refs) assert.equal(ref, `v${version}`, `${page} has the current release tag`);
+    for (const [, ref] of refs) assert.ok(ref === "v0" || ref === `v${version}`, `${page} has the current release tag or v0`);
     return refs.length;
   };
   const count = pagesOnly().reduce((sum, page) => sum + check(read(htmlFileFor(page.canonical)), page.canonical), 0);
   assert.ok(count > 0, "the site contains action examples");
-  assert.throws(() => check("jwaldrip/stoop@main", "broken copy"), /current release tag/);
+  assert.throws(() => check("jwaldrip/stoop@main", "broken copy"), /current release tag or v0/);
 });
 
 test("environment guide is indexed, linked from CI, and names both exclusion reasons", () => {
@@ -198,11 +198,10 @@ test("job scripts preserve check results when sharing fails and flush failed che
 test("the verbatim agent guide recommends the same published Action as the README", () => {
   const guide = read("AGENTS.md");
   assert.equal(guide, readFileSync(join(SITE, "static", "AGENTS.md"), "utf8"));
-  // Both pins move after publication. The Cargo version can be ahead during a release.
-  const pin = /jwaldrip\/stoop@v\d+\.\d+\.\d+/g;
+  const pin = /jwaldrip\/stoop@v0\b/g;
   const readme = readFileSync(join(SITE, "..", "README.md"), "utf8");
   const expected = readme.match(pin);
-  assert.ok(expected, "README names a published release");
+  assert.ok(expected, "README names the moving major tag");
   assert.deepEqual(guide.match(pin), expected);
 });
 
