@@ -25,6 +25,7 @@ concurrency:
 permissions:
   contents: read
 env:
+  STOOP_REPORT: "off"
   # Every job's bytes carry this, so only a bundle saved by this run can satisfy a later job. Its name
   # must not look like a secret's: the guard refuses a file that holds the value of a secret-named variable.
   E2E_NONCE: ${{ github.run_id }}-${{ github.run_attempt }}

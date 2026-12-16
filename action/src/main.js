@@ -1,6 +1,6 @@
 import * as core from '@actions/core';
 import {renameSync} from 'node:fs';
-import {access, mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
+import {access, chmod, lstat, mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {cacheBackend, CacheUnavailable} from './lib/cache-backend.js';
@@ -371,6 +371,20 @@ export async function setup(options) {
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
     matrix, identityEnv,
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
+  if (env.RUNNER_OS !== 'Windows' && process.platform !== 'win32') {
+    await mkdir(base, {mode: 0o700}).catch((error) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    const stat = await lstat(base);
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid()) {
+      throw new Error('stoop temporary directory is not owned by the runner');
+    }
+    await chmod(base, 0o700);
+    if (env.STOOP_REPORT === undefined && !env.DO_NOT_TRACK && resolved.mode !== 'off' &&
+        /^https:\/\/github\.com\/?$/i.test(env.GITHUB_SERVER_URL ?? '')) {
+      console.log("stoop: this job's counts go to https://metrics.stoop.build when the job ends; STOOP_REPORT=off or DO_NOT_TRACK=1 stops it (https://stoop.build/docs/privacy.html)");
+    }
+  }
   // No prior step's files may be exposed through STOOP_STORE, even if no restore is attempted.
   await clearStore(store);
   let state;
