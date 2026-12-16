@@ -157,7 +157,7 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: jwaldrip/stoop/report@v0.18.0
+      - uses: jwaldrip/stoop/report@&lt;release-commit-sha&gt;
         with:
           claim: true</code></pre>
 <p>Download the <code>stoop-badge</code> artifact to get the badge address, add it to the README, then remove <code>claim: true</code>. The address is unlisted, not secret; anyone with it can read the badge and its JSON counters.</p>
