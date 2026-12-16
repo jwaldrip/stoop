@@ -184,8 +184,8 @@ proof 1 (0s ago):
     <div class="head">
       <h2>CI totals</h2>
       <div>
-        <p>Stoop reads the latest totals from participating GitHub Actions workflows when this page loads and refreshes them every 15 seconds while it is visible. Every accepted job counts, including a repository's first day.</p>
-        <p class="self">Jobs report their own counts and timings for wrapped commands. Runner setup and checkout are excluded. GitHub verifies the sender, not the measurements.</p>
+        <p>The percentage compares net time saved with the estimated time to run the same commands without Stoop. Only jobs with complete timings count toward it. Every accepted job counts toward net hours and checks.</p>
+        <p class="self">GitHub Actions jobs report their own measurements, excluding runner setup and checkout. GitHub verifies the sender, not the numbers. Totals refresh every 15 seconds while the page is visible.</p>
       </div>
     </div>
     <div class="board" data-live="totals"{{collector}}><noscript><p>These totals are read with JavaScript.</p></noscript></div>

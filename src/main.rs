@@ -827,7 +827,8 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 };
                 metrics::note(
                     &metrics::stats::store_path(&o),
-                    metrics::measure::Measure::Overhead.contribution(metrics::elapsed_ms(started)),
+                    metrics::measure::Measure::Overhead
+                        .timed_contribution(metrics::elapsed_ms(started)),
                 );
                 result
             }
@@ -908,7 +909,9 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                     if !no_metrics {
                         metrics::note(
                             &store,
-                            outcome.measure.contribution(metrics::elapsed_ms(started)),
+                            outcome
+                                .measure
+                                .timed_contribution(metrics::elapsed_ms(started)),
                         );
                     }
                     outcome.status
@@ -1038,7 +1041,13 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
         ci::plan::receipt(&outcome);
     }
     let contribution = metrics::settle(&outcome, started, quiet);
-    ledger::append(&outcome, &argv, &root, &cwd, contribution.as_ref());
+    ledger::append(
+        &outcome,
+        &argv,
+        &root,
+        &cwd,
+        contribution.as_ref().map(|c| &c.counters),
+    );
     if always {
         metrics::note_job(contribution);
     } else {
@@ -2257,7 +2266,13 @@ fn shell_publishing(
     #[cfg(feature = "fault-injection")]
     inject_after();
     let contribution = metrics::settle(&outcome, started, quiet);
-    ledger::append(&outcome, &argv, root, &cwd, contribution.as_ref());
+    ledger::append(
+        &outcome,
+        &argv,
+        root,
+        &cwd,
+        contribution.as_ref().map(|c| &c.counters),
+    );
     let finished = (|| -> Result<(), String> {
         let _lock = state.lock()?;
         if state.blocked()? {
