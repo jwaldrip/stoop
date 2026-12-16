@@ -364,23 +364,24 @@ elif args[1] not in ("init", "apply"):
     sys.exit(9)
 ''')
 
-    def assert_boolean_var_files(self, calls, value, count):
+    def assert_boolean_var_files(self, calls, value, count, *, reports=False):
         recorded = [json.loads(line) for line in calls.read_text().splitlines()]
         self.assertEqual(len(recorded), count)
         for call in recorded:
-            self.assertEqual([arg for arg in call["args"] if "passes_provisioned" in arg], [])
+            self.assertFalse(any("_provisioned=" in arg for arg in call["args"]))
             self.assertEqual(len(call["files"]), 1, call["args"])
             [(path, text)] = call["files"].items()
             self.assertTrue(Path(path).is_absolute(), path)
             values = json.loads(text)
-            self.assertEqual(set(values), {"passes_provisioned"})
+            self.assertEqual(set(values), {"passes_provisioned", "reports_provisioned"})
             self.assertIs(values["passes_provisioned"], value == "true")
-            self.assertEqual(call["reports_repositories"], "")
+            self.assertIs(values["reports_provisioned"], reports)
+            self.assertEqual(call["reports_repositories"], "1,2" if reports else "")
 
-    def test_runtime_apply_plans_take_boolean_passes_var_file(self):
+    def test_runtime_apply_plans_take_boolean_provisioning_var_file(self):
         calls = self.directory / "terraform-calls"
         self.record_terraform_plans()
-        passvars = self.directory / "stoop-runtime-passes.tfvars.json"
+        provisioning = self.directory / "stoop-runtime-provisioning.tfvars.json"
         variables = {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
                      "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
                      "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=5, update=0, replace=0, delete=0, no-op=0"}
@@ -390,7 +391,7 @@ elif args[1] not in ("init", "apply"):
                 result = self.run_step("Apply runtime plan", **(variables | {"STOOP_PASSES_PROVISIONED": value}))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assert_boolean_var_files(calls, value, count=2)
-                self.assertFalse(passvars.exists())
+                self.assertFalse(provisioning.exists())
         for value in ("True", "1", "yes", "", "true "):
             with self.subTest(value=value):
                 calls.unlink(missing_ok=True)
@@ -398,7 +399,7 @@ elif args[1] not in ("init", "apply"):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("Invalid passes provisioning switch.", result.stderr)
                 self.assertFalse(calls.exists())
-                self.assertFalse(passvars.exists())
+                self.assertFalse(provisioning.exists())
 
     def test_runtime_rejects_invalid_reports_provisioning(self):
         variables = {"RUNNER_TEMP": str(self.directory)}
@@ -448,9 +449,9 @@ elif args[1] not in ("init", "apply"):
         result = self.run_step("Apply runtime plan", **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("1,2", result.stdout + result.stderr)
-        self.assertEqual([json.loads(line)["reports_repositories"] for line in calls.read_text().splitlines()], ["1,2", "1,2"])
+        self.assert_boolean_var_files(calls, "false", count=2, reports=True)
 
-    def test_readonly_runtime_preview_takes_boolean_passes_var_file(self):
+    def test_readonly_runtime_preview_takes_boolean_provisioning_var_file(self):
         repo = self.directory / "repo"
         for name in ("collector/scripts/plan-readonly.sh", "collector/scripts/validate-ci-context.sh",
                      "collector/terraform/check-plan.py", "collector/terraform/plan-report.py",
@@ -477,18 +478,23 @@ esac
                           "TF_VAR_reports_repositories": "1,2",
                           "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary")}
 
-        def preview(value):
+        def preview(value, reports="false"):
             calls.unlink(missing_ok=True)
             return subprocess.run(["bash", "collector/scripts/plan-readonly.sh", "runtime"], cwd=repo,
-                                  env=env | {"STOOP_PASSES_PROVISIONED": value},
+                                  env=env | {"STOOP_PASSES_PROVISIONED": value, "TF_VAR_reports_provisioned": reports},
                                   capture_output=True, text=True, timeout=20, check=False)
 
         for value in ("true", "false"):
-            with self.subTest(value=value):
-                result = preview(value)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_boolean_var_files(calls, value, count=1)
-                self.assertEqual(list(temp.iterdir()), [])
+            for reports in ("true", "false"):
+                with self.subTest(value=value, reports=reports):
+                    result = preview(value, reports)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assert_boolean_var_files(calls, value, count=1, reports=reports == "true")
+                    self.assertEqual(list(temp.iterdir()), [])
+        invalid = preview("false", "False")
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("Invalid reports provisioning switch.", invalid.stderr)
+        self.assertFalse(calls.exists())
         for value in ("True", "1", "yes"):
             with self.subTest(value=value):
                 result = preview(value)
