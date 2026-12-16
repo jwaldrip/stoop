@@ -33,6 +33,34 @@ test('respects quota and skips cross-repository runs', () => fixture(async ({env
   assert.equal(calls, 1);
 }));
 
+test('refreshes a rejected OIDC token once', () => fixture(async ({env, coreApi, calls}) => {
+  let posts = 0;
+  const fetcher = async (url) => {
+    url = String(url);
+    if (url.includes('/attempts/')) return Response.json({jobs: [{id: 1, status: 'completed', conclusion: 'success', steps: [{name: 'stoop'}], check_run_url: 'https://api.github.com/check-runs/5'}]});
+    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    return new Response(null, {status: ++posts === 1 ? 401 : 204});
+  };
+  const result = await report({env, coreApi, fetcher, sleep: async () => {}});
+  assert.equal(result.reported, 1);
+  assert.equal(calls.filter(([kind, audience]) => kind === 'token' && audience.endsWith('/v1/reports')).length, 2);
+}));
+
+test('stops after five consecutive report refusals', () => fixture(async ({env, coreApi}) => {
+  let posts = 0;
+  const jobs = Array.from({length: 7}, (_, i) => ({id: i + 1, status: 'completed', conclusion: 'success', steps: [{name: 'stoop'}], check_run_url: `https://api.github.com/check-runs/${i + 1}`}));
+  const fetcher = async (url) => {
+    url = String(url);
+    if (url.includes('/attempts/')) return Response.json({jobs});
+    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    posts++;
+    return new Response(null, {status: 403});
+  };
+  const result = await report({env, coreApi, fetcher, sleep: async () => {}});
+  assert.equal(posts, 5);
+  assert.equal(result.refused, 5);
+}));
+
 test('gives up after three retries on rate limiting', () => fixture(async ({env, coreApi}) => {
   let posts = 0;
   const delays = [];
