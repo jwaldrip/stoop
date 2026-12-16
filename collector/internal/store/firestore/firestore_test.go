@@ -24,8 +24,9 @@ func TestStoredFieldsMatchSchema(t *testing.T) {
 	}
 	var spec struct {
 		Stored []struct {
-			Collection string   `json:"collection"`
-			Fields     []string `json:"fields"`
+			Collection     string   `json:"collection"`
+			Fields         []string `json:"fields"`
+			OptionalFields []string `json:"optional_fields"`
 		} `json:"stored"`
 	}
 	if err := json.Unmarshal(b, &spec); err != nil {
@@ -46,6 +47,19 @@ func TestStoredFieldsMatchSchema(t *testing.T) {
 		sort.Strings(want)
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s fields %v != %v", entry.Collection, got, want)
+		}
+		if len(entry.OptionalFields) > 0 {
+			putTimed(m, store.Timed{Jobs: 1})
+			got = got[:0]
+			for key := range m {
+				got = append(got, key)
+			}
+			want = append(want, entry.OptionalFields...)
+			sort.Strings(got)
+			sort.Strings(want)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%s timed fields %v != %v", entry.Collection, got, want)
+			}
 		}
 	}
 }
@@ -90,6 +104,7 @@ func TestIndexesCoverQueryShapes(t *testing.T) {
 		requireIndex(asc("day"), asc(base), asc("source"), asc("checks"), asc("saved_ms"), asc("skipped"), asc("skipped_unknown"))
 		requireIndex(asc("day"), asc(base), asc("source"), asc("inputs_checked"), asc("overhead_ms"))
 	}
+	requireIndex(asc("day"), asc("established"), asc("source"), asc("timed_baseline_ms"), asc("timed_checks"), asc("timed_jobs"), asc("timed_overhead_ms"), asc("timed_saved_ms"))
 }
 
 func TestEmulatorContract(t *testing.T) {
@@ -156,6 +171,10 @@ func TestEmulatorContract(t *testing.T) {
 	for i := range days {
 		days[i] = now.AddDate(0, 0, i-29).Format("2006-01-02")
 	}
+	globalLegacy, err := db.Aggregate(ctx, store.Filter{Source: store.CI, Days: days})
+	if err != nil || globalLegacy.Timed != (store.Timed{}) {
+		t.Fatalf("legacy global timing=%+v err=%v", globalLegacy.Timed, err)
+	}
 	filter := store.Filter{PKey: "proof", Source: store.CI, Days: days}
 	aggregate, err := db.Aggregate(ctx, filter)
 	if err != nil || aggregate.Jobs != 1 || aggregate.Counters.Checks != 1 {
@@ -198,6 +217,88 @@ func TestEmulatorContract(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("raw %s fields %v != %v", entry.Collection, got, want)
 		}
+	}
+}
+
+func TestEmulatorTimedAggregate(t *testing.T) {
+	host := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if host == "" {
+		if os.Getenv("STORE_REQUIRE_EMULATOR") == "1" {
+			t.Fatal("emulator required")
+		}
+		t.Skip("emulator not configured")
+	}
+	address, _, err := net.SplitHostPort(host)
+	if err != nil || net.ParseIP(address) == nil || !net.ParseIP(address).IsLoopback() {
+		t.Fatal("emulator must use a loopback address")
+	}
+	ctx := context.Background()
+	client, err := firestore.NewClient(ctx, fmt.Sprintf("stoop-timed-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	db := NewForEmulator(client)
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	c := schema.Counters{Checks: 1, Skipped: 1, SavedMS: 10, LargestSavedMS: 10, OverheadMS: 30}
+	timing := store.Timed{Jobs: 1, Checks: 1, SavedMS: 10, OverheadMS: 30, BaselineMS: 20}
+	err = db.Update(ctx, func(tx store.Tx) error {
+		for _, j := range []store.Job{
+			{ID: "legacy", PKey: "p", Source: store.CI, Day: "2026-12-02", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: c},
+			{ID: "timed", PKey: "p", Source: store.CI, Day: "2026-12-02", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: c, Timed: &timing},
+		} {
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	filter := store.Filter{Source: store.CI, Days: []string{"2026-12-02"}}
+	got, err := db.Aggregate(ctx, filter)
+	if err != nil || got.Jobs != 2 || got.Counters.SavedMS != 20 || got.Timed != timing {
+		t.Fatalf("mixed aggregate=%+v err=%v", got, err)
+	}
+	filter.PKey = "p"
+	got, err = db.Aggregate(ctx, filter)
+	if err != nil || got.Timed != (store.Timed{}) || got.Jobs != 2 {
+		t.Fatalf("project aggregate=%+v err=%v", got, err)
+	}
+}
+
+func TestTimedStoredShapes(t *testing.T) {
+	c := schema.Counters{Checks: 2, Skipped: 1, SavedMS: 10, OverheadMS: 20}
+	timed := store.Timed{Jobs: 1, Checks: 2, SavedMS: 10, OverheadMS: 20, BaselineMS: 30}
+	j := store.Job{Source: store.CI, Counters: c, Timed: &timed}
+	d := store.Day{Date: "2026-12-01", CI: store.Agg{Jobs: 1, Counters: c, Timed: timed}}
+	cp := store.Checkpoint{Through: d.Date, CI: d.CI}
+	for name, tc := range map[string]struct {
+		m    map[string]interface{}
+		read func(map[string]interface{}) error
+	}{
+		"job":        {jobMap(j), func(m map[string]interface{}) error { _, err := readJob("j", m); return err }},
+		"day":        {dayMap(d), func(m map[string]interface{}) error { _, err := readDay(d.Date, m); return err }},
+		"checkpoint": {checkpointMap(cp), func(m map[string]interface{}) error { _, err := readCheckpoint(m); return err }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := tc.read(tc.m); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range timedNames {
+				v := tc.m[key]
+				delete(tc.m, key)
+				if err := tc.read(tc.m); err == nil {
+					t.Fatalf("accepted partial group without %s", key)
+				}
+				tc.m[key] = v
+			}
+			tc.m["timed_baseline_ms"] = int64(-1)
+			if err := tc.read(tc.m); err == nil {
+				t.Fatal("accepted negative baseline")
+			}
+		})
 	}
 }
 

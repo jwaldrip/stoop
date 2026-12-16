@@ -75,7 +75,7 @@ func TestRetainedExpiredJobsAreRecoveredAndDisclosed(t *testing.T) {
 		if i == 2 && (response.Since.PendingDays != 0 || response.Since.UnverifiedDays != 765) {
 			t.Fatalf("gap disclosure=%+v", response.Since)
 		}
-		if counted.queries > 51 || counted.transactions > 3 {
+		if counted.queries > 55 || counted.transactions > 3 {
 			t.Fatalf("queries=%d transactions=%d", counted.queries, counted.transactions)
 		}
 	}
