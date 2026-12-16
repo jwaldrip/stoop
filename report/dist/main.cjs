@@ -106403,8 +106403,8 @@ function validateBody(body2, repository) {
 }
 function extractBody(log2, repository) {
   const lines = log2.split(/\r?\n/).map((line) => line.replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s*/, ""));
-  const matches = lines.filter((line) => /^stoop: metrics-v1 \{[^\r\n]*\}$/.test(line));
-  if (matches.length !== 1) return null;
+  const matches = lines.filter((line) => line.startsWith("stoop: metrics-v1 "));
+  if (matches.length !== 1 || !/^stoop: metrics-v1 \{[^\r\n]*\}$/.test(matches[0])) return null;
   const body2 = matches[0].slice("stoop: metrics-v1 ".length);
   return validateBody(body2, repository) ? body2 : null;
 }

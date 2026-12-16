@@ -1371,20 +1371,24 @@ test('stoop children see runner credentials only where they need them', async ()
   await finish({...record, state: recorded});
   const seen = await seenBy(record);
   assert.deepEqual([...seen.keys()].sort(),
-    ['--version', 'prune --local', 'prune --outputs', 'store attest', 'store verify', 'summary']);
+    ['--version', 'prune --local', 'prune --outputs', 'report --quiet', 'store attest', 'store verify', 'summary']);
   for (const command of ['--version', 'store verify', 'summary', 'prune --local', 'prune --outputs']) {
     assert.deepEqual(seen.get(command), [], `${command} must not see runner credentials`);
   }
-  // The control: the log does report credentials, and attest is the one child that needs the OIDC pair.
-  assert.deepEqual(seen.get('store attest'), ['ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL']);
+  // Attestation and reporting need the OIDC pair, but never the runtime token.
+  for (const command of ['store attest', 'report --quiet']) {
+    assert.deepEqual(seen.get(command), ['ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL']);
+  }
 
   const check = withCachedStore(await context({...credentials, GITHUB_EVENT_NAME: 'pull_request', ACTIONS_CACHE_MODE: 'read'}));
   const checked = await setup(check);
   await finish({...check, state: checked});
   const checkSeen = await seenBy(check);
-  assert.deepEqual([...checkSeen.keys()].sort(), ['--version', 'store verify', 'summary']);
+  assert.deepEqual([...checkSeen.keys()].sort(), ['--version', 'report --quiet', 'store verify', 'summary']);
   for (const [command, names] of checkSeen) {
-    assert.deepEqual(names, [], `${command} on a check run must not see runner credentials`);
+    assert.deepEqual(names, command === 'report --quiet' ?
+      ['ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL'] : [],
+    `${command} has incorrect runner credentials`);
   }
 });
 

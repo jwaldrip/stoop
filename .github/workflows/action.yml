@@ -19,6 +19,8 @@ permissions:
   contents: read
 jobs:
   action:
+    env:
+      STOOP_REPORT: "off"
     name: Action (${{ matrix.os }})
     strategy:
       fail-fast: false
