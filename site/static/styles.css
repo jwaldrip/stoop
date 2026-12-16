@@ -203,49 +203,144 @@ p { margin: 0 0 1em; }
 .plate figure { margin: 0; height: 100%; }
 .plate figure img { width: 100%; height: 100%; min-height: 17rem; max-height: 24rem; object-fit: cover; }
 
-/* The page: a reading column held to a comfortable line, with tables and code
-   allowed the full column, and the page's own contents beside it when there is room. */
+/* The page: running prose held to a comfortable line; structures (tables, code, notes,
+   steps, facts and reference entries) and section rules take the full column, and the
+   page's own contents sit beside it when there is room. */
 .leaf { display: grid; grid-template-columns: minmax(0, 52rem); }
 .prose { padding: 2.75rem clamp(1.25rem, 4vw, 4rem) 5rem; min-width: 0; container-type: inline-size; }
 .prose > * { max-width: var(--measure); }
-.prose > :is(table, pre, .code, .next) { max-width: none; }
+.prose > :is(table, pre, .code, .next, h2, .note, ol.steps, dl:not(.plain)) { max-width: none; }
 .prose p, .prose li, .prose dd { line-height: 1.7; }
-.prose h2 { font-size: 2.2rem; margin-top: 3.2rem; font-variation-settings: "opsz" 48; }
-.prose h2:first-child { margin-top: 0; }
+.prose a { text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); }
+.prose a:hover { text-decoration-color: var(--cere); }
+
+/* Sections: each h2 below the top of the page opens on a rule across the column, so a
+   long reference reads as a run of sections and a link lands on a clear start. */
+.prose h2 { --lead: 1.6rem; font-size: 2.2rem; margin-top: 2.8rem; padding-top: var(--lead); border-top: 1px solid var(--line); font-variation-settings: "opsz" 48; }
+.prose h2:first-child { --lead: 0; margin-top: 0; border-top: 0; }
 .prose h3 { margin-top: 2.4rem; }
+.prose h2 + h3 { margin-top: 1.5rem; }
+.prose h4 { font: 600 1.05rem/1.35 var(--text); margin: 1.9rem 0 0.5rem; }
 .prose ul, .prose ol { padding-left: 1.3rem; }
 .prose li { margin-bottom: 0.5rem; }
-.prose table { width: 100%; border-collapse: collapse; margin: 1.4rem 0 2rem; font-size: 1rem; line-height: 1.55; }
-.prose th, .prose td { text-align: left; vertical-align: top; padding: 0.7rem 1.4rem 0.7rem 0; border-top: 1px solid var(--line); }
+.prose li::marker { color: var(--slate); }
+.prose li > :is(ul, ol) { margin-top: 0.5rem; }
+
+/* Landing: the heading or entry a link names carries the cere in the margin; the smaller
+   entries also get a wash behind their words. */
+.prose :is(h2, h3, h4, dt):target { position: relative; }
+.prose :is(h4, dt):target { background: linear-gradient(to right, color-mix(in srgb, var(--cere) 24%, transparent), color-mix(in srgb, var(--cere) 6%, transparent)); background-clip: content-box; }
+.prose :is(h2, h3, h4, dt):target::before { content: ""; position: absolute; left: -0.9rem; top: var(--lead, 0); bottom: var(--trail, 0); width: 4px; border-radius: 2px; background: var(--cere); }
+
+/* Reference entries (options, variables, messages): the term in mono on a ruled line,
+   its description set in under it, the way a manual page sets a flag. */
+.prose dl { margin: 1.6rem 0 2.2rem; }
+.prose dl:not(.facts, .plain) { padding-bottom: 1.1rem; border-bottom: 1px solid var(--line); }
+.prose dl:not(.facts, .plain) > dt { --lead: 0.95rem; margin: 1.3rem 0 0; padding-top: var(--lead); border-top: 1px solid var(--line); font: 500 0.95rem/1.5 var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.prose dl:not(.facts, .plain) > dt:first-child { margin-top: 0; }
+.prose dl:not(.facts, .plain) > dt + dt { --lead: 0; margin-top: 0.15rem; padding-top: 0; border-top: 0; }
+.prose dl:not(.facts, .plain) > dd { max-width: var(--measure); margin: 0.4rem 0 0 1.3rem; }
+.prose dl:not(.facts, .plain) > dd + dd { margin-top: 0.7rem; }
+.prose dl.plain dt { font: 700 1.35rem/1.25 var(--display); margin-top: 1.8rem; }
+.prose dl.plain dd { margin: 0.35rem 0 0; }
+
+/* Facts: short term and value pairs on a ruled card, the terms in a column of their own. */
+.prose dl.facts { display: grid; grid-template-columns: fit-content(13.5rem) minmax(0, 1fr); padding: 0.3rem 1.2rem; background: var(--sky-deep); border-radius: 4px; }
+.prose dl.facts > dt { --lead: 0.9rem; --trail: 0.6rem; grid-column: 1; margin: 0; padding: var(--lead) 1.5rem var(--trail) 0; border-top: 1px solid var(--line); font: 600 0.92rem/1.75 var(--text); color: var(--slate-deep); }
+.prose dl.facts > dd { grid-column: 2; margin: 0; padding: 0.75rem 0; border-top: 1px solid var(--line); line-height: 1.6; }
+.prose dl.facts > :is(dt, dd):nth-child(-n + 2) { border-top: 0; }
+
+/* Steps: numbered in the display face and joined by a thin line, so each command and its
+   output stay with the step they belong to. Code in a step reaches the column's edge. */
+.prose ol.steps { --step: 3.1rem; list-style: none; margin: 1.8rem 0 2.2rem; padding: 0; counter-reset: step; }
+.prose ol.steps > li { position: relative; counter-increment: step; max-width: calc(var(--measure) + var(--step)); margin: 0; padding: 0 0 1.6rem var(--step); }
+.prose ol.steps > li:last-child { padding-bottom: 0.2rem; }
+.prose ol.steps > li::before { content: counter(step); position: absolute; left: 0; top: -0.15rem; width: 2.2rem; text-align: center; font: italic 600 1.65rem/1.2 var(--display); font-variation-settings: "opsz" 36; color: var(--slate); }
+.prose ol.steps > li:not(:last-child)::after { content: ""; position: absolute; left: 1.1rem; top: 2.45rem; bottom: 0.55rem; width: 1px; background: var(--line); }
+.prose ol.steps > li > p { margin: 0.6rem 0 0; }
+.prose ol.steps > li > ul { margin: 0.6rem 0 0; }
+.prose ol.steps > li > :is(pre, .code) { width: calc(100cqi - var(--step)); max-width: none; }
+.prose ol.steps > li > pre { margin: 0.9rem 0 0.4rem; }
+.prose ol.steps > li > .code { margin: 1.75rem 0 0.4rem; }
+
+/* Notes: one caveat on a quiet slate rule; trust and safety limits (.warn) in the cere. */
+.prose .note { margin: 1.8rem 0; padding: 0.85rem 1.15rem 0.9rem; border-left: 3px solid var(--slate); border-radius: 0 4px 4px 0; background: var(--sky-deep); }
+.prose .note > :last-child { margin-bottom: 0; }
+.prose .note.warn { border-left-color: var(--cere); background: color-mix(in srgb, var(--cere) 13%, var(--sky)); }
+.prose :is(.note, dl.facts) :not(pre) > code { background: var(--sky); }
+.prose .note.warn :not(pre) > code { background: color-mix(in srgb, var(--cere) 22%, var(--sky)); }
+
+/* Tables: a ruled header, hairlines between rows, a closing rule. */
+.prose table { width: 100%; border-collapse: collapse; margin: 1.6rem 0 2.2rem; font-size: 1rem; line-height: 1.55; border-bottom: 1px solid var(--line); }
+.prose th, .prose td { text-align: left; vertical-align: top; padding: 0.75rem 1.4rem 0.75rem 0; border-top: 1px solid var(--line); }
 .prose th:last-child, .prose td:last-child { padding-right: 0; }
-.prose thead th { font-size: 0.875rem; color: var(--soft); font-weight: 500; border-top: 0; padding-bottom: 0.5rem; }
+.prose thead th { font: 600 0.85rem/1.4 var(--text); color: var(--slate-deep); border-top: 0; border-bottom: 2px solid var(--slate); padding-bottom: 0.55rem; }
+.prose thead + tbody > tr:first-child > * { border-top: 0; }
+.prose tbody th { font-weight: 600; }
 .prose td:first-child { min-width: 9rem; }
-.prose dl dt { font-family: var(--mono); font-size: 0.95rem; font-weight: 500; margin-top: 1.5rem; }
-.prose dl dd { margin: 0.3rem 0 0 0; }
-.prose dl.plain dt { font-family: var(--display); font-size: 1.35rem; font-weight: 700; margin-top: 1.8rem; }
+
+/* Code on the dark page keeps a visible edge. */
+:root[data-theme="dark"] .docs pre { box-shadow: inset 0 0 0 1px #1f2a33; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .docs pre { box-shadow: inset 0 0 0 1px #1f2a33; } }
 .note { border-left: 3px solid var(--cere); padding: 0.2rem 0 0.2rem 1.1rem; margin: 1.8rem 0; }
 .next { margin-top: 3.5rem; padding-top: 1rem; border-top: 1px solid var(--line); display: flex; justify-content: space-between; gap: 1rem; font-family: var(--display); font-style: italic; font-size: 1.25rem; }
 .next a { padding: 0.4rem 0; }
 .next-page { margin-left: auto; text-align: right; }
 .status { font-size: 0.875rem; line-height: 1.6; font-family: var(--mono); color: var(--soft); }
-.toc { display: none; }
-@media (min-width: 1200px) {
-  .leaf { grid-template-columns: minmax(0, 52rem) minmax(11rem, 15rem); gap: 0 1rem; }
-  .toc { display: block; position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; padding: 2.95rem 1.5rem 2rem 0; font-size: 0.95rem; }
+/* The page's contents. Narrow and middle widths fold it into a disclosure above the text;
+   wide screens hold it open beside the text. Each h2 entry carries its h3s, set in. */
+.toc { margin: 1.6rem clamp(1.25rem, 4vw, 4rem) 0; border: 1px solid var(--line); border-radius: 4px; background: var(--sky-deep); }
+.toc > summary { display: flex; align-items: center; gap: 0.6rem; padding: 0.75rem 1rem; list-style: none; cursor: pointer; font-weight: 600; color: var(--ink); }
+.toc > summary::-webkit-details-marker { display: none; }
+.toc > summary::after {
+  content: ""; width: 0.45rem; height: 0.45rem; margin-left: auto;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
+  transform: translateY(-0.15rem) rotate(45deg);
 }
-.toc-top { display: block; margin-bottom: 0.7rem; font-family: var(--display); font-weight: 700; font-size: 1.15rem; color: var(--ink); text-decoration: none; }
+.toc[open] > summary::after { transform: translateY(0.1rem) rotate(-135deg); }
+.toc nav { padding: 0.1rem 1rem 1rem; }
+.toc-top { display: none; margin-bottom: 0.7rem; font-family: var(--display); font-weight: 700; font-size: 1.15rem; color: var(--ink); text-decoration: none; }
 .toc ol { list-style: none; margin: 0; padding: 0; border-left: 1px solid var(--line); }
+.toc ol ol { margin: 0 0 0.25rem; border-left: 0; }
 .toc li a { display: block; margin-left: -1px; padding: 0.3rem 0 0.3rem 0.9rem; border-left: 2px solid transparent; color: var(--soft); text-decoration: none; line-height: 1.35; }
+.toc li li a { padding: 0.2rem 0 0.2rem 1.75rem; font-size: 0.88em; }
 .toc li a:hover { color: var(--ink); }
 .toc li a.active { color: var(--ink); border-left-color: var(--cere); }
-/* A two-column table read on a narrow column becomes a list of entries. */
+.toc li:has(li > a.active) > a { color: var(--ink); }
+.toc ~ .prose { padding-top: 2.2rem; }
+@media (min-width: 1200px) {
+  .leaf { grid-template-columns: minmax(0, 52rem) minmax(11rem, 15rem); gap: 0 1rem; }
+  .leaf > .prose { grid-column: 1; grid-row: 1; }
+  .toc { grid-column: 2; grid-row: 1; position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; margin: 0; padding: 2.95rem 1.5rem 2rem 0; border: 0; border-radius: 0; background: none; font-size: 0.95rem; }
+  .toc > summary { display: none; }
+  .toc nav { padding: 0; }
+  .toc-top { display: block; }
+  .toc li:not(:has(a.active)) > ol { display: none; }
+  .toc ~ .prose { padding-top: 2.75rem; }
+}
+/* A table read on a narrow column becomes a list of entries. A row of three or more cells
+   names each later cell with its column heading. */
 @container (max-width: 34rem) {
   .prose table, .prose tbody, .prose tr, .prose td, .prose th { display: block; }
   .prose thead { display: none; }
   .prose tr { border-top: 1px solid var(--line); padding: 0.8rem 0; }
   .prose td, .prose th { border-top: 0; padding: 0; }
-  .prose td:first-child { min-width: 0; margin-bottom: 0.3rem; font-weight: 600; }
-  .prose td:first-child code { font-weight: 500; }
+  .prose thead + tbody > tr:first-child { border-top: 2px solid var(--slate); }
+  .prose tr > :first-child { min-width: 0; margin-bottom: 0.3rem; font-weight: 600; }
+  .prose tr > :first-child code { font-weight: 500; }
+  .prose tr:has(> :nth-child(3)) > :not(:first-child) { margin-top: 0.5rem; }
+  .prose tr:has(> :nth-child(3)) > [data-label]:not([data-label=""], :first-child)::before { content: attr(data-label); display: block; font: 600 0.8rem/1.4 var(--text); color: var(--slate-deep); }
+}
+@container (max-width: 30rem) {
+  .prose dl:not(.facts, .plain) > dd { margin-left: 0; }
+  .prose .note { padding: 0.75rem 0.6rem 0.8rem 0.85rem; }
+  .prose dl.facts { grid-template-columns: minmax(0, 1fr); padding: 0.25rem 0.9rem; }
+  .prose dl.facts > dt { --trail: 0; padding-bottom: 0; }
+  .prose dl.facts > dt:not(:first-child) { border-top: 1px solid var(--line); }
+  .prose dl.facts > dd { grid-column: 1; padding-top: 0.2rem; border-top: 0; }
+  .prose ol.steps { --step: 2.1rem; }
+  .prose ol.steps > li::before { width: 1.5rem; font-size: 1.35rem; }
+  .prose ol.steps > li:not(:last-child)::after { left: 0.75rem; top: 2.15rem; }
 }
 
 /* ---------- Narrow screens ---------- */
