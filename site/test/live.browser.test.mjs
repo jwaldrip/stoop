@@ -153,10 +153,10 @@ test("the section says which jobs count and that they are self-reported, and off
   assert.match(intro, /Every accepted job counts, including a repository's first day/);
   assert.match(intro, /Runner setup and checkout are excluded/);
   assert.match(intro, /GitHub verifies the sender, not the measurements/);
-  assert.match(await textOf(cdp, "#totals .facts"), /STOOP_REPORT=off or DO_NOT_TRACK=1 on a job, or on a step that runs stoop, stops stoop sending that job's report\./);
+  assert.match(await textOf(cdp, "#totals .facts"), /STOOP_REPORT=off or DO_NOT_TRACK=1 stops reporting when set on the job and its reporter\./);
   const badges = await textOf(cdp, "#totals .badges");
   assert.match(badges, /A badge shows one repository's net time saved over the last 30 UTC days, its first day included\./);
-  assert.match(badges, /Only an admitted repository's CI can claim the unlisted address\./);
+  assert.match(badges, /A repository's CI can claim its unlisted address unless the repository or owner is denied\./);
   assert.match(await textOf(cdp, "#totals .badges figcaption"), /not any project's numbers/);
   assert.equal(await cdp.evaluate(`document.querySelectorAll("main form, main input").length`), 0);
   assert.deepEqual(problems, []);
