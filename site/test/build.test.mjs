@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { ensureBuilt, SITE, SITE_DIR } from "./support/build.mjs";
 import { tokenFor } from "./support/token.mjs";
 import { REGISTRATION_URL } from "../lib/origin-trial.mjs";
+import { findAll, parseHtml, textOf } from "../lib/html.mjs";
 
 const read = (rel) => readFileSync(join(SITE_DIR, rel), "utf8");
 const index = () => JSON.parse(read("docs-index.json"));
@@ -121,6 +122,29 @@ test("the discovery text has no en or em dash, and the index carries the install
   const data = index();
   assert.equal(data.install.command, "curl -fsSL https://stoop.build/install.sh | sh");
   assert.deepEqual(Object.keys(data.recipes).sort(), ["buildkite", "circleci", "github", "gitlab"]);
+});
+
+test("each copyable recipe connects to the customer's service on the homepage, in the guide and through WebMCP", () => {
+  const recipes = index().recipes;
+  const auth = {
+    github: "id-token: write",
+    gitlab: "aud: $STOOP_PASS_URL",
+    circleci: "circleci run oidc get --aud",
+    buildkite: "buildkite-agent oidc request-token --audience",
+  };
+  for (const path of ["index.html", "docs/ci.html"]) {
+    const nodes = findAll(parseHtml(read(path)), (n) => n.tag === "pre" && n.attrs["data-recipe"]);
+    assert.equal(nodes.length, Object.keys(auth).length);
+    for (const [provider, token] of Object.entries(auth)) {
+      const block = nodes.find((n) => n.attrs["data-recipe"] === provider);
+      assert.ok(block, `${path} has a ${provider} example`);
+      const code = textOf(block);
+      assert.equal(code, recipes[provider].code);
+      assert.ok(code.includes(token));
+      assert.match(code, /stoop relay start --url [^\n]*STOOP_PASS_URL[\s\S]*cargo test[\s\S]*stoop relay flush/);
+      assert.doesNotMatch(code, /STOOP_SYNC|stoop pull/);
+    }
+  }
 });
 
 test("the verbatim agent guide recommends the same published Action as the README", () => {
