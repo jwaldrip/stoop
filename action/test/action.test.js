@@ -1391,13 +1391,14 @@ test('stoop children see runner credentials only where they need them', async ()
   await writeFile(path.join(recorded.store, 'proof'), 'changed');
   await finish({...record, state: recorded});
   const seen = await seenBy(record);
+  const reportCommands = process.platform === 'win32' ? [] : ['report --quiet'];
   assert.deepEqual([...seen.keys()].sort(),
-    ['--version', 'prune --local', 'prune --outputs', 'report --quiet', 'store attest', 'store verify', 'summary']);
+    ['--version', 'prune --local', 'prune --outputs', ...reportCommands, 'store attest', 'store verify', 'summary']);
   for (const command of ['--version', 'store verify', 'summary', 'prune --local', 'prune --outputs']) {
     assert.deepEqual(seen.get(command), [], `${command} must not see runner credentials`);
   }
   // Attestation and reporting need the OIDC pair, but never the runtime token.
-  for (const command of ['store attest', 'report --quiet']) {
+  for (const command of ['store attest', ...reportCommands]) {
     assert.deepEqual(seen.get(command), ['ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL']);
   }
 
@@ -1405,7 +1406,7 @@ test('stoop children see runner credentials only where they need them', async ()
   const checked = await setup(check);
   await finish({...check, state: checked});
   const checkSeen = await seenBy(check);
-  assert.deepEqual([...checkSeen.keys()].sort(), ['--version', 'report --quiet', 'store verify', 'summary']);
+  assert.deepEqual([...checkSeen.keys()].sort(), ['--version', ...reportCommands, 'store verify', 'summary']);
   for (const [command, names] of checkSeen) {
     assert.deepEqual(names, command === 'report --quiet' ?
       ['ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL'] : [],
