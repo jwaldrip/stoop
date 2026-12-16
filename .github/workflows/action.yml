@@ -435,12 +435,19 @@ jobs:
           path: target/release
       - run: |
           chmod +x target/release/stoop
-          nohup node -e "require('http').createServer((req,res)=>{req.resume();res.writeHead(204);res.end()}).listen(18991,'127.0.0.1')" >/dev/null 2>&1 &
+          nohup env -u RUNNER_TRACKING_ID node -e "require('http').createServer((req,res)=>{req.resume();res.writeHead(204);res.end()}).listen(18991,'127.0.0.1')" >"$RUNNER_TEMP/stoop-capture.log" 2>&1 &
+          for attempt in {1..20}; do
+            if curl --noproxy '*' -fsS http://127.0.0.1:18991/ >/dev/null; then break; fi
+            if [ "$attempt" = 20 ]; then cat "$RUNNER_TEMP/stoop-capture.log"; exit 1; fi
+            sleep 0.1
+          done
       - uses: ./
         with:
           binary: target/release/stoop
           scope: e1-report-send
-      - run: stoop run --key report-send -- true
+      - run: |
+          stoop run --key report-send -- true
+          curl --noproxy '*' -fsS http://127.0.0.1:18991/ >/dev/null
 
   e1_report_check:
     name: E1 report check
