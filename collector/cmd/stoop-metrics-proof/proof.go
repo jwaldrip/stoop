@@ -61,7 +61,7 @@ func parseOrigin(value string) (*url.URL, error) {
 	return u, nil
 }
 
-func (p runner) request(ctx context.Context, method, path, contentType, token string, body []byte) (int, http.Header, []byte, error) {
+func (p runner) request(ctx context.Context, method, path, contentType, token string, body []byte, extraHeaders ...http.Header) (int, http.Header, []byte, error) {
 	target := *p.origin
 	target.Path = path
 	req, err := http.NewRequestWithContext(ctx, method, target.String(), bytes.NewReader(body))
@@ -82,6 +82,13 @@ func (p runner) request(ctx context.Context, method, path, contentType, token st
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	for _, headers := range extraHeaders {
+		for name, values := range headers {
+			for _, value := range values {
+				req.Header.Add(name, value)
+			}
+		}
+	}
 	resp, err := p.client.Do(req)
 	if err != nil {
 		return 0, nil, nil, errors.New("request failed")
@@ -96,9 +103,8 @@ func (p runner) request(ctx context.Context, method, path, contentType, token st
 
 // foreignReportTokens rewrites the claims of a genuine report token so that it names a foreign
 // repository, branch or workflow, and keeps the original signature. The signature then covers
-// different claims, so the collector must refuse each token as unauthenticated. This proves that
-// asserted claims are never trusted on their own. The collector's own tests, with the production
-// policy values, prove that a validly signed token from a foreign identity is refused.
+// different claims, so the collector must refuse each token as unauthenticated. This checks that
+// asserted claims are never trusted without a valid signature; it does not test admission policy.
 func foreignReportTokens(parts []string) ([]struct{ label, token string }, error) {
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
@@ -227,6 +233,16 @@ func checkedFreshTime(value string, start, end time.Time) (time.Time, error) {
 	return asof, nil
 }
 
+// Badge snapshots can be cached at the collector for up to one minute, in
+// addition to the same one-minute clock skew allowed for totals.
+func checkedBadgeTime(value string, start, end time.Time) (time.Time, error) {
+	asof, err := time.Parse(time.RFC3339, value)
+	if err != nil || asof.Before(start.Add(-2*time.Minute)) || asof.After(end.Add(time.Minute)) {
+		return time.Time{}, errors.New("stale response timestamp")
+	}
+	return asof, nil
+}
+
 // Wait more than the timestamp precision, independent of clock alignment.
 func waitTimestampTick(ctx context.Context) error {
 	timer := time.NewTimer(1100 * time.Millisecond)
@@ -239,8 +255,8 @@ func waitTimestampTick(ctx context.Context) error {
 	}
 }
 
-func (p runner) check(ctx context.Context, label, method, path, contentType, token string, body []byte, want int, cache, media string) ([]byte, error) {
-	status, headers, response, err := p.request(ctx, method, path, contentType, token, body)
+func (p runner) check(ctx context.Context, label, method, path, contentType, token string, body []byte, want int, cache, media string, extraHeaders ...http.Header) ([]byte, error) {
+	status, headers, response, err := p.request(ctx, method, path, contentType, token, body, extraHeaders...)
 	if err != nil || status != want {
 		return nil, fmt.Errorf("%s: unexpected response", label)
 	}
@@ -289,7 +305,7 @@ func (p runner) run(ctx context.Context, claim bool) error {
 		if err = doc.decodeChecked(result, true); err != nil {
 			return err
 		}
-		if _, err = checkedFreshTime(doc.AsOf, start, end); err != nil {
+		if _, err = checkedBadgeTime(doc.AsOf, start, end); err != nil {
 			return fmt.Errorf("empty badge JSON: %w", err)
 		}
 	} else {
@@ -386,6 +402,10 @@ func (p runner) run(ctx context.Context, claim bool) error {
 				return err
 			}
 		}
+		if _, err = p.check(ctx, "unauthorized delegation", http.MethodPost, "/v1/reports", "application/json", token, invalidBody, http.StatusForbidden, "no-store", "", http.Header{"X-Stoop-Source-Check-Run-Id": []string{"1"}}); err != nil {
+			return err
+		}
+		fmt.Fprintln(p.out, "ok unauthorized delegation returns 403")
 		for _, x := range []struct {
 			label, media string
 			body         []byte
@@ -479,16 +499,12 @@ func (p runner) run(ctx context.Context, claim bool) error {
 	}
 	if p.badgeReadsAccepted {
 		var claimed badgeDocument
-		var first time.Time
 		var firstWindow totals.Window
 		var svg []byte
 		for i, reader := range []runner{p, visitor} {
 			if i > 0 {
 				svg, err = visitor.check(ctx, "claimed badge SVG", http.MethodGet, "/b/"+previous+".svg", "", "", nil, 200, "no-store", "image/svg+xml")
 				if err != nil {
-					return err
-				}
-				if err := waitTimestampTick(ctx); err != nil {
 					return err
 				}
 			}
@@ -501,16 +517,11 @@ func (p runner) run(ctx context.Context, claim bool) error {
 			if err := claimed.decodeChecked(data, false); err != nil {
 				return err
 			}
-			stamp, err := checkedFreshTime(claimed.AsOf, start, end)
-			if err != nil {
+			if _, err := checkedBadgeTime(claimed.AsOf, start, end); err != nil {
 				return fmt.Errorf("claimed badge: %w", err)
-			}
-			if i > 0 && !stamp.After(first) {
-				return errors.New("claimed badge: timestamp did not advance")
 			}
 			if i == 0 {
 				firstWindow = claimed.Last30
-				first = stamp
 			}
 		}
 		// Reports can arrive between reads. Compare exact SVG bytes only if

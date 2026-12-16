@@ -73,20 +73,20 @@ variable "claim_route_accepted" {
   default     = true
 }
 
-variable "report_extra_admissions" {
-  description = "Optional comma-separated repository ID and owner ID pairs admitted to report aggregate CI results."
+variable "report_denied" {
+  description = "Optional comma-separated denied repository and owner IDs, or none."
   type        = string
   sensitive   = true
   nullable    = false
   default     = ""
 
   validation {
-    condition = var.report_extra_admissions == "" ? true : (
-      length(split(",", var.report_extra_admissions)) <= 3 &&
-      alltrue([for pair in split(",", var.report_extra_admissions) : can(regex("^[1-9][0-9]{0,19}:[1-9][0-9]{0,19}$", pair))]) &&
-      length(distinct(concat(["1461965814"], [for pair in split(",", var.report_extra_admissions) : split(":", pair)[0]]))) == 1 + length(split(",", var.report_extra_admissions))
+    condition = var.report_denied == "" || var.report_denied == "none" ? true : (
+      length(split(",", var.report_denied)) <= 200 &&
+      alltrue([for entry in split(",", var.report_denied) : can(regex("^(repo|owner):[1-9][0-9]*$", entry))]) &&
+      length(distinct(split(",", var.report_denied))) == length(split(",", var.report_denied))
     )
-    error_message = "Extra admissions must contain at most three unique numeric repository ID and owner ID pairs."
+    error_message = "report_denied must be none or at most 200 unique repo:<id> or owner:<id> entries."
   }
 }
 

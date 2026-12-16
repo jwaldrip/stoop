@@ -37,9 +37,19 @@ func (s *blockedBadges) Aggregate(ctx context.Context, f store.Filter) (store.Ag
 
 func TestTotalsRemainAvailableAfterAbandonedBadgeRequests(t *testing.T) {
 	backend := &blockedBadges{Store: memory.New(), started: make(chan struct{}, 8), release: make(chan struct{})}
+	if err := backend.Update(context.Background(), func(tx store.Tx) error {
+		for _, ch := range []string{"a", "b", "c"} {
+			if err := tx.PutProject(store.Project{ID: strings.Repeat(ch, 26)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	h := fixture()
 	h.Ingest = ingest.New(backend, make([]byte, 32), nil)
-	h.Reads = totals.New(backend, nil, []string{strings.Repeat("a", 26), strings.Repeat("b", 26), strings.Repeat("c", 26)})
+	h.Reads = totals.New(backend, nil, nil)
 	h.ReadsAccepted = true
 	h.BadgeReadsAccepted = true
 	server := httptest.NewServer(h)

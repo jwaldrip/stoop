@@ -56,14 +56,13 @@ func firestoreReads(t *testing.T, contract func(*testing.T, store.Store)) {
 
 type readClock struct{ now time.Time }
 
-func (c readClock) Now() time.Time { return c.now }
+func (c *readClock) Now() time.Time { return c.now }
 
-// Use independent handlers, one store and a fixed clock. Neither advancing a cache
-// clock nor invalidating only the writer's local copy can make this pass.
+// Independent readers retain their badge cache until its one-minute expiry.
 func runFreshContract(t *testing.T, db store.Store) {
 	t.Helper()
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
-	clock := readClock{now}
+	clock := &readClock{now}
 	key := make([]byte, 32)
 	project, err := identity.RepositoryIDProject(testIdentity().RepositoryID)
 	if err != nil {
@@ -77,7 +76,7 @@ func runFreshContract(t *testing.T, db store.Store) {
 	writer.Ingest = ingest.New(db, key, clock)
 	reader := func() *Handler {
 		return &Handler{
-			Reads:         totals.New(db, clock.Now, []string{handle}),
+			Reads:         totals.New(db, clock.Now, nil),
 			ReadsAccepted: true, BadgeReadsAccepted: true,
 			Limits: limits.New(clock.Now), Logs: &logx.Counters{},
 		}
@@ -130,12 +129,20 @@ func runFreshContract(t *testing.T, db store.Store) {
 	}
 	empty := check(a, 0, 0, 0)
 	send(1)
+	if got := get(a, base+".svg"); got != empty {
+		t.Fatal("cached empty badge changed before expiry")
+	}
+	clock.now = clock.now.Add(time.Minute)
 	first := check(a, 1, 1, 175000)
 	if first == empty || check(b, 1, 1, 175000) != first {
 		t.Fatal("first report not reflected in both badges")
 	}
 	send(2)
 	send(1) // A stale delivery cannot replace the newer report.
+	if got := get(a, base+".svg"); got != first {
+		t.Fatal("cached badge changed before expiry")
+	}
+	clock.now = clock.now.Add(time.Minute)
 	second := check(a, 1, 2, 350000)
 	if second == first || check(b, 1, 2, 350000) != second {
 		t.Fatal("replacement not reflected in both badges")
@@ -178,7 +185,7 @@ func runReadContract(t *testing.T, db store.Store) {
 	if err = db.MarkLaunch(ctx, store.Developer, "2026-12-01"); err != nil {
 		t.Fatal(err)
 	}
-	h := &Handler{Reads: totals.New(db, func() time.Time { return now }, []string{a, b, empty}), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
+	h := &Handler{Reads: totals.New(db, func() time.Time { return now }, nil), Limits: limits.New(func() time.Time { return now }), Logs: &logx.Counters{}, ReadsAccepted: true, BadgeReadsAccepted: true}
 	get := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
@@ -251,6 +258,12 @@ type readSwitchStore struct {
 	store.Store
 	launches   atomic.Int64
 	aggregates atomic.Int64
+	lookups    atomic.Int64
+}
+
+func (s *readSwitchStore) HasProject(ctx context.Context, id string) (bool, error) {
+	s.lookups.Add(1)
+	return s.Store.HasProject(ctx, id)
 }
 
 func (s *readSwitchStore) Launch(ctx context.Context) (string, string, error) {
@@ -266,7 +279,7 @@ func (s *readSwitchStore) Aggregate(ctx context.Context, f store.Filter) (store.
 func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 	fixed := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	db := &readSwitchStore{Store: memory.New()}
-	reads := totals.New(db, func() time.Time { return fixed }, []string{strings.Repeat("a", 26)})
+	reads := totals.New(db, func() time.Time { return fixed }, nil)
 	limiter := limits.New(func() time.Time { return fixed })
 	enabled := httptest.NewServer(&Handler{Reads: reads, ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}})
 	defer enabled.Close()
@@ -313,7 +326,7 @@ func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 	}
 	assertError(request(disabled, http.MethodGet, "/b/invalid.svg"), http.StatusNotFound)
 	assertError(request(disabled, http.MethodPost, "/b/invalid.svg"), http.StatusNotFound)
-	if db.launches.Load() != 0 || db.aggregates.Load() != 0 {
+	if db.launches.Load() != 0 || db.aggregates.Load() != 0 || db.lookups.Load() != 0 {
 		t.Fatal("disabled cold reads reached backend")
 	}
 	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
@@ -322,19 +335,19 @@ func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 			t.Fatalf("enabled %s: status=%d cache=%q", path, got.status, got.header.Get("Cache-Control"))
 		}
 	}
-	launches, aggregates := db.launches.Load(), db.aggregates.Load()
-	if launches == 0 || aggregates == 0 {
-		t.Fatalf("reads did not reach backend: launches=%d aggregates=%d", launches, aggregates)
+	launches, aggregates, lookups := db.launches.Load(), db.aggregates.Load(), db.lookups.Load()
+	if launches == 0 || lookups != 1 || aggregates != 0 {
+		t.Fatalf("reads did not reach backend: launches=%d aggregates=%d lookups=%d", launches, aggregates, lookups)
 	}
 	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
 		assertError(request(disabled, http.MethodGet, path), http.StatusGone)
 	}
-	if db.launches.Load() != launches || db.aggregates.Load() != aggregates {
+	if db.launches.Load() != launches || db.aggregates.Load() != aggregates || db.lookups.Load() != lookups {
 		t.Fatal("disabled reads reached backend")
 	}
-	for kind, take := range []func() bool{limiter.Totals, limiter.Badge} {
-		// One enabled totals request and two enabled badge requests. Disabled reads spend nothing.
-		for i := range 299 - kind {
+	for _, take := range []func() bool{limiter.Totals, limiter.Badge} {
+		// One enabled totals request and one badge cache miss. Disabled reads and cache hits spend nothing.
+		for i := range 299 {
 			if !take() {
 				t.Fatalf("refresh token %d missing", i)
 			}
@@ -367,7 +380,7 @@ func TestPublicReadCORS(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &Handler{
-				Reads:              totals.New(memory.New(), func() time.Time { return now }, []string{strings.Repeat("a", 26)}),
+				Reads:              totals.New(memory.New(), func() time.Time { return now }, nil),
 				ReadsAccepted:      true,
 				BadgeReadsAccepted: true,
 				Limits:             limits.New(func() time.Time { return now }),
@@ -414,7 +427,7 @@ func TestBadgeRefreshQuotaDoesNotDrainTotals(t *testing.T) {
 			t.Fatal("badge quota exhausted early")
 		}
 	}
-	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }, []string{strings.Repeat("a", 26)}), ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
+	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }, nil), ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".json", nil))
 	if w.Code != http.StatusTooManyRequests {

@@ -131,9 +131,12 @@ func days(today time.Time, n int) []string {
 	return out
 }
 
-type badgeSnapshot struct {
-	badges map[string]Badge
-	empty  Badge
+type badgeEntry struct {
+	value   Badge
+	err     error
+	expires time.Time
+	order   uint64
+	running *flight[Badge]
 }
 
 type flight[T any] struct {
@@ -158,33 +161,25 @@ type fresh[T any] struct {
 }
 
 type Service struct {
-	store   store.Store
-	now     func() time.Time
-	mu      sync.Mutex
-	handles []string
-	totals  fresh[[]byte]
-	badges  fresh[badgeSnapshot]
-	gate    chan struct{}
+	store    store.Store
+	now      func() time.Time
+	mu       sync.Mutex
+	denied   map[string]struct{}
+	totals   fresh[[]byte]
+	badges   map[string]*badgeEntry
+	sequence uint64
+	gate     chan struct{}
 }
 
-func New(s store.Store, now func() time.Time, handles []string) *Service {
+func New(s store.Store, now func() time.Time, denied []string) *Service {
 	if now == nil {
 		now = time.Now
 	}
-	if len(handles) > 4 {
-		panic("too many badge handles")
+	set := make(map[string]struct{}, len(denied))
+	for _, handle := range denied {
+		set[handle] = struct{}{}
 	}
-	seen := make(map[string]struct{}, len(handles))
-	for _, handle := range handles {
-		if handle == "" {
-			panic("empty badge handle")
-		}
-		if _, exists := seen[handle]; exists {
-			panic("duplicate badge handle")
-		}
-		seen[handle] = struct{}{}
-	}
-	return &Service{store: s, now: now, handles: append([]string(nil), handles...), gate: make(chan struct{}, 4)}
+	return &Service{store: s, now: now, denied: set, badges: make(map[string]*badgeEntry), gate: make(chan struct{}, 4)}
 }
 
 func (s *Service) acquire(ctx context.Context) error {
@@ -299,38 +294,103 @@ func (s *Service) countTotals(ctx context.Context, now time.Time) ([]byte, error
 	return payload, err
 }
 
-func (snapshot badgeSnapshot) badge(id string) Badge {
-	if value, ok := snapshot.badges[id]; ok {
-		return value
-	}
-	return snapshot.empty
+const maxBadgeEntries = 4096
+
+func emptyBadge(now time.Time) (Badge, error) {
+	var ci, dev accumulator
+	today := midnight(now)
+	return renderBadge(ci.window(date(today.AddDate(0, 0, -29)), date(today), nil, &dev), now)
 }
 
 func (s *Service) Badge(ctx context.Context, id string, readsAccepted bool, allow func() bool) (Badge, error) {
-	snapshot, err := join(ctx, s, &s.badges, readsAccepted, allow, s.countBadges)
-	if err != nil {
+	if !readsAccepted {
+		return Badge{}, ErrDisabled
+	}
+	if err := ctx.Err(); err != nil {
 		return Badge{}, err
 	}
-	return snapshot.badge(id), nil
+	if _, denied := s.denied[id]; denied {
+		return emptyBadge(s.now().UTC())
+	}
+	s.mu.Lock()
+	now := s.now().UTC()
+	entry := s.badges[id]
+	if entry != nil {
+		if entry.running != nil {
+			f := entry.running
+			s.mu.Unlock()
+			return await(ctx, f)
+		}
+		if now.Before(entry.expires) {
+			value, err := entry.value, entry.err
+			s.mu.Unlock()
+			return value, err
+		}
+	}
+	if !allow() {
+		s.mu.Unlock()
+		return Badge{}, ErrRate
+	}
+	if entry == nil {
+		if len(s.badges) >= maxBadgeEntries {
+			var oldestID string
+			var oldest *badgeEntry
+			for key, candidate := range s.badges {
+				if candidate.running != nil {
+					continue
+				}
+				if !now.Before(candidate.expires) {
+					delete(s.badges, key)
+					continue
+				}
+				if oldest == nil || candidate.order < oldest.order {
+					oldestID, oldest = key, candidate
+				}
+			}
+			if len(s.badges) >= maxBadgeEntries {
+				if oldest == nil {
+					s.mu.Unlock()
+					return Badge{}, ErrRate
+				}
+				delete(s.badges, oldestID)
+			}
+		}
+		entry = &badgeEntry{}
+		s.badges[id] = entry
+	}
+	s.sequence++
+	entry.order = s.sequence
+	f := &flight[Badge]{done: make(chan struct{})}
+	entry.running = f
+	go s.driveBadge(id, entry, f)
+	s.mu.Unlock()
+	return await(ctx, f)
 }
 
-func (s *Service) countBadges(ctx context.Context, now time.Time) (badgeSnapshot, error) {
-	var snapshot badgeSnapshot
-	var ci, dev accumulator
-	var err error
-	snapshot.empty, err = renderBadge(ci.window(date(midnight(now).AddDate(0, 0, -29)), date(midnight(now)), nil, &dev), now)
-	if err != nil {
-		return badgeSnapshot{}, err
-	}
-	snapshot.badges = make(map[string]Badge, len(s.handles))
-	for _, handle := range s.handles {
-		value, err := s.computeBadge(ctx, handle, now)
+func (s *Service) driveBadge(id string, entry *badgeEntry, f *flight[Badge]) {
+	ctx, cancel := context.WithTimeout(context.Background(), countTimeout)
+	defer cancel()
+	now := s.now().UTC()
+	var value Badge
+	err := s.withGate(ctx, func() error {
+		exists, err := s.store.HasProject(ctx, id)
 		if err != nil {
-			return badgeSnapshot{}, err
+			return err
 		}
-		snapshot.badges[handle] = value
-	}
-	return snapshot, nil
+		if !exists {
+			value, err = emptyBadge(now)
+		} else {
+			value, err = s.computeBadge(ctx, id, now)
+		}
+		return err
+	})
+	s.mu.Lock()
+	entry.value, entry.err = value, err
+	entry.expires = s.now().UTC().Add(retryAfter)
+	entry.running = nil
+	f.value, f.err = value, err
+	close(f.done)
+	s.mu.Unlock()
 }
 
 func (s *Service) computeBadge(ctx context.Context, id string, now time.Time) (Badge, error) {

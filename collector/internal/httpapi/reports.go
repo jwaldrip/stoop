@@ -68,8 +68,13 @@ func ParseDenied(value string) (*ReportPolicy, error) {
 		if !ok {
 			return nil, errors.New("invalid report deny list")
 		}
-		if _, err := identity.RepositoryIDProject(id); err != nil {
+		if len(id) == 0 || id[0] < '1' || id[0] > '9' {
 			return nil, errors.New("invalid report deny list")
+		}
+		for _, digit := range id {
+			if digit < '0' || digit > '9' {
+				return nil, errors.New("invalid report deny list")
+			}
 		}
 		var set map[string]struct{}
 		switch kind {
@@ -113,11 +118,8 @@ func Delegates(subject oidc.Identity) bool {
 func (p *ReportPolicy) DeniedHandles(key []byte) ([]string, error) {
 	handles := make([]string, 0, len(p.deniedRepos))
 	for id := range p.deniedRepos {
-		project, err := identity.RepositoryIDProject(id)
-		if err != nil {
-			return nil, err
-		}
-		handle, err := identity.PKey(key, project)
+		sum := sha256.Sum256([]byte("stoop metrics repository v1\ngithub.com/" + id))
+		handle, err := identity.PKey(key, hex.EncodeToString(sum[:]))
 		if err != nil {
 			return nil, err
 		}
@@ -223,10 +225,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project, projectErr := identity.RepositoryIDProject(subject.RepositoryID)
-	bodyProject, nameErr := identity.RepositoryProject(subject.Repository)
 	_, ownerErr := identity.RepositoryIDProject(subject.OwnerID)
 	_, jobErr := identity.RepositoryIDProject(subject.CheckRunID)
-	if projectErr != nil || nameErr != nil || ownerErr != nil || jobErr != nil {
+	if projectErr != nil || ownerErr != nil || jobErr != nil {
 		h.Logs.Inc(logx.Unauthenticated)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -236,6 +237,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusGone)
 		return
 	}
+	bodyProject, _ := identity.RepositoryProject(subject.Repository)
 	sourceHeaders := r.Header.Values("X-Stoop-Source-Check-Run-Id")
 	jobCheckRunID := subject.CheckRunID
 	delegated := len(sourceHeaders) > 0

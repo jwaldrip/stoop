@@ -249,4 +249,4 @@ jobs:
     uses: ./.github/workflows/collector-deploy.yml
     secrets:
       METRICS_OWNER_PRINCIPAL_SHA256: ${{ secrets.METRICS_OWNER_PRINCIPAL_SHA256 }}
-      METRICS_REPORT_EXTRA_ADMISSIONS: ${{ secrets.METRICS_REPORT_EXTRA_ADMISSIONS }}
+      METRICS_REPORT_DENIED: ${{ secrets.METRICS_REPORT_DENIED }}

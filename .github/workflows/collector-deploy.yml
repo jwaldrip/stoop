@@ -8,7 +8,7 @@ on:
     secrets:
       METRICS_OWNER_PRINCIPAL_SHA256:
         required: true
-      METRICS_REPORT_EXTRA_ADMISSIONS:
+      METRICS_REPORT_DENIED:
         required: false
     outputs:
       deployed:
@@ -311,7 +311,7 @@ jobs:
         id: preview
         shell: bash
         env:
-          TF_VAR_report_extra_admissions: ${{ secrets.METRICS_REPORT_EXTRA_ADMISSIONS }}
+          TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
         # stoop: unwrapped -- reads remote state and cloud resources without a state lock
         run: collector/scripts/plan-readonly.sh runtime
 
@@ -480,7 +480,7 @@ jobs:
         env:
           IMAGE: ${{ steps.image.outputs.image }}
           PREVIEW_ACTIONS: ${{ needs.plan_runtime.outputs.actions }}
-          TF_VAR_report_extra_admissions: ${{ secrets.METRICS_REPORT_EXTRA_ADMISSIONS }}
+          TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
         # stoop: unwrapped -- applies the checked runtime plan to cloud resources
         run: |
           set -euo pipefail

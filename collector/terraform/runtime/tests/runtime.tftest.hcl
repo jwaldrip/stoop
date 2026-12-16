@@ -33,7 +33,7 @@ run "runtime_resources" {
   }
   assert {
     condition = toset([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env.name]) == toset([
-      "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "CLAIM_ROUTE_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_ADMISSIONS", "PKEY_SECRET"
+      "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "CLAIM_ROUTE_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_DENIED", "PKEY_SECRET"
     ]) && one(one(one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "PKEY_SECRET"]).value_source).secret_key_ref).secret == "stoop-metrics-pkey" && one(one(one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "PKEY_SECRET"]).value_source).secret_key_ref).version == "1"
     error_message = "Cloud Run must receive the exact configuration and secret version 1."
   }
@@ -42,8 +42,8 @@ run "runtime_resources" {
     error_message = "Reports, reads and claims default on while developer reports and delete default off."
   }
   assert {
-    condition     = var.badge_reads_accepted && output.badge_reads_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "BADGE_READS_ACCEPTED"]).value == "true" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_ADMISSIONS"]).value == "1461965814:43164" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_AUDIENCE"]).value == "https://metrics.stoop.build/v1/reports" && output.report_audience == "https://metrics.stoop.build/v1/reports"
-    error_message = "Badge reads default on and report authentication uses the reviewed audience and repository."
+    condition     = var.badge_reads_accepted && output.badge_reads_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "BADGE_READS_ACCEPTED"]).value == "true" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_DENIED"]).value == "none" && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_AUDIENCE"]).value == "https://metrics.stoop.build/v1/reports" && output.report_audience == "https://metrics.stoop.build/v1/reports"
+    error_message = "Badge reads default on, the deny list defaults to none, and the report audience is fixed."
   }
   assert {
     condition     = google_cloud_scheduler_job.totals_refresh.schedule == "*/15 * * * *" && google_cloud_scheduler_job.totals_refresh.time_zone == "Etc/UTC" && google_cloud_scheduler_job.totals_refresh.attempt_deadline == "30s" && length(google_cloud_scheduler_job.totals_refresh.retry_config) == 0 && one(google_cloud_scheduler_job.totals_refresh.http_target).http_method == "GET" && one(google_cloud_scheduler_job.totals_refresh.http_target).uri == "${google_cloud_run_v2_service.collector.uri}/v1/totals" && length(one(google_cloud_scheduler_job.totals_refresh.http_target).oidc_token) == 0 && length(one(google_cloud_scheduler_job.totals_refresh.http_target).oauth_token) == 0
@@ -99,32 +99,40 @@ run "auth_routes_on" {
   }
 }
 
-run "extra_admission" {
+run "denied_reports" {
   command = plan
   variables {
-    report_extra_admissions = "123:456"
-    claim_route_accepted    = false
+    report_denied        = "repo:123,owner:456"
+    claim_route_accepted = false
   }
   assert {
-    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_ADMISSIONS"]).value == "1461965814:43164,123:456" && !output.claim_route_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "CLAIM_ROUTE_ACCEPTED"]).value == "false"
-    error_message = "Extra admissions and the claim disable switch must reach the runtime."
+    condition     = one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "REPORT_DENIED"]).value == "repo:123,owner:456" && !output.claim_route_accepted && one([for env in one(one(google_cloud_run_v2_service.collector.template).containers).env : env if env.name == "CLAIM_ROUTE_ACCEPTED"]).value == "false"
+    error_message = "The deny list and claim disable switch must reach the runtime."
   }
 }
 
-run "reject_duplicate_admission" {
+run "reject_duplicate_denied_entry" {
   command = plan
   variables {
-    report_extra_admissions = "123:456,123:789"
+    report_denied = "repo:123,repo:123"
   }
-  expect_failures = [var.report_extra_admissions]
+  expect_failures = [var.report_denied]
 }
 
-run "reject_invalid_admission" {
+run "reject_invalid_denied_entry" {
   command = plan
   variables {
-    report_extra_admissions = "*"
+    report_denied = "*"
   }
-  expect_failures = [var.report_extra_admissions]
+  expect_failures = [var.report_denied]
+}
+
+run "reject_excess_denied_entries" {
+  command = plan
+  variables {
+    report_denied = join(",", [for id in range(1, 202) : "repo:${id}"])
+  }
+  expect_failures = [var.report_denied]
 }
 
 run "reject_image_tag" {

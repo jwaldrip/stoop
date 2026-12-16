@@ -167,13 +167,12 @@ def check_run(after, change, project, switches, plan):
     require(isinstance(env, list) and all(isinstance(item, dict) and isinstance(item.get("name"), str)
                                           for item in env), "invalid Cloud Run environment")
     by_name = {item["name"]: item for item in env}
-    extra = variable(plan, "report_extra_admissions")
-    require(isinstance(extra, str) and extra == os.environ.get("TF_VAR_report_extra_admissions", ""),
-            "plan extra admissions do not match configured admissions")
-    pairs = ["1461965814:43164"] + (extra.split(",") if extra else [])
-    require(len(pairs) <= 4 and all(re.fullmatch(r"[1-9][0-9]{0,19}:[1-9][0-9]{0,19}", pair) for pair in pairs)
-            and len({pair.split(":")[0] for pair in pairs}) == len(pairs),
-            "invalid extra admissions")
+    denied = variable(plan, "report_denied")
+    require(isinstance(denied, str) and denied == os.environ.get("TF_VAR_report_denied", ""),
+            "plan deny list does not match configured deny list")
+    entries = denied.split(",") if denied not in ("", "none") else []
+    require(len(entries) <= 200 and all(re.fullmatch(r"(?:repo|owner):[1-9][0-9]*", entry) for entry in entries)
+            and len(set(entries)) == len(entries), "invalid report deny list")
     expected = {
         "GOOGLE_CLOUD_PROJECT": project,
         "FIRESTORE_DATABASE": "(default)",
@@ -186,7 +185,7 @@ def check_run(after, change, project, switches, plan):
         "PUBLIC_ORIGIN": "https://metrics.stoop.build",
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
         "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
-        "REPORT_ADMISSIONS": ",".join(pairs),
+        "REPORT_DENIED": denied or "none",
     }
     require(len(env) == len(by_name) and set(by_name) == set(expected) | {"PKEY_SECRET"},
             "Cloud Run environment names must match the contract exactly")

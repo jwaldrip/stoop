@@ -64,7 +64,7 @@ func TestClientReportsRealChecks(t *testing.T) {
 	binary := filepath.Join(root, "target/debug/stoop")
 	db := memory.New()
 	key := make([]byte, 32)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, key, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, DeveloperReportsAccepted: true, ReportPolicy: &httpapi.ReportPolicy{Admissions: []httpapi.Admission{{RepositoryID: "1296269", OwnerID: "42"}}}}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, key, nil), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: true, DeveloperReportsAccepted: true, ReportPolicy: &httpapi.ReportPolicy{}}
 	var mu sync.Mutex
 	var bodies [][]byte
 	var statuses []int
