@@ -159,7 +159,11 @@ func runReadContract(t *testing.T, db store.Store) {
 	unknown := strings.Repeat("d", 26)
 	jobs := []store.Job{
 		{ID: "badge", PKey: a, Source: store.CI, Day: "2026-12-02", Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 15_120_000, LargestSavedMS: 15_120_000}},
-		{ID: "fold", PKey: b, Source: store.CI, Day: "2026-11-27", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 2, Skipped: 1, SavedMS: 120_000, OverheadMS: 30_000, LargestSavedMS: 120_000, LongestUnchangedS: 5, InputsChecked: 3}},
+		{
+			ID: "fold", PKey: b, Source: store.CI, Day: "2026-11-27", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35),
+			Counters: schema.Counters{Checks: 2, Skipped: 1, SavedMS: 120_000, OverheadMS: 30_000, LargestSavedMS: 120_000, LongestUnchangedS: 5, InputsChecked: 3},
+			Timed:    &store.Timed{Jobs: 1, Checks: 2, SavedMS: 120_000, OverheadMS: 30_000, BaselineMS: 360_000},
+		},
 		{ID: "live", PKey: b, Source: store.CI, Day: "2026-12-01", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 60_000, OverheadMS: 20_000, LargestSavedMS: 60_000, LongestUnchangedS: 3, InputsChecked: 2}},
 		{ID: "dev", PKey: a, Source: store.Developer, Day: "2026-12-01", Established: true, Seq: 1, AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 3, Skipped: 2, SavedMS: 90_000, OverheadMS: 10_000, LargestSavedMS: 90_000, LongestUnchangedS: 17, InputsChecked: 7}},
 	}
@@ -213,6 +217,9 @@ func runReadContract(t *testing.T, db store.Store) {
 	if j1.Code != 200 || j1.Body.String() != j2.Body.String() {
 		t.Fatal("empty JSON differs")
 	}
+	if badge := get("/b/" + b + ".json"); badge.Code != 200 || strings.Contains(badge.Body.String(), `"timed"`) {
+		t.Fatalf("timed subset must stay out of badge JSON: %d %s", badge.Code, badge.Body)
+	}
 	if got := get("/b/invalid.svg"); got.Code != 404 {
 		t.Fatalf("invalid badge=%d", got.Code)
 	}
@@ -220,7 +227,11 @@ func runReadContract(t *testing.T, db store.Store) {
 	if totalsBody.Code != 200 {
 		t.Fatalf("totals status=%d", totalsBody.Code)
 	}
-	want := `{"v":1,"as_of":"2026-12-02T12:00:00Z","last_30_days":{"from":"2026-11-03","to":"2026-12-02","projects":2,"jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7}},"since_launch":{"from":"2026-11-27","to":"2026-12-02","jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7},"complete":true,"complete_from":"2026-11-27","unverified_days":0,"pending_days":0}}`
+	const counts = `"jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,` +
+		`"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7},` +
+		`"timed":{"jobs":1,"checks":2,"saved_ms":120000,"overhead_ms":30000,"net_saved_ms":90000,"baseline_ms":360000}`
+	want := `{"v":1,"as_of":"2026-12-02T12:00:00Z","last_30_days":{"from":"2026-11-03","to":"2026-12-02","projects":2,` + counts +
+		`},"since_launch":{"from":"2026-11-27","to":"2026-12-02",` + counts + `,"complete":true,"complete_from":"2026-11-27","unverified_days":0,"pending_days":0}}`
 	if totalsBody.Body.String() != want {
 		t.Fatalf("totals mismatch:\n%s", totalsBody.Body.String())
 	}

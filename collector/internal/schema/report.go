@@ -32,6 +32,7 @@ type Report struct {
 	Seq     int64  `json:"seq"`
 	Project string `json:"project"`
 	Counters
+	BaselineMS *int64 `json:"baseline_ms,omitempty"`
 }
 
 func lowerHex(s string, n int) bool {
@@ -56,7 +57,8 @@ func (r Report) Valid() bool {
 		c.SavedMS >= 0 && c.SavedMS <= 604_800_000 && c.OverheadMS >= 0 && c.OverheadMS <= 604_800_000 &&
 		c.LargestSavedMS >= 0 && c.LargestSavedMS <= 432_000_000 && c.LargestSavedMS <= c.SavedMS &&
 		c.LongestUnchangedS >= 0 && c.LongestUnchangedS <= 31_536_000 && c.InputsChecked >= 0 && c.InputsChecked <= 10_000_000_000 &&
-		(c.SavedMS == 0 || c.Skipped > c.SkippedUnknown)
+		(c.SavedMS == 0 || c.Skipped > c.SkippedUnknown) &&
+		(r.BaselineMS == nil || (r.Source == GitHubActions && *r.BaselineMS >= c.SavedMS && *r.BaselineMS <= 1_209_600_000 && c.SkippedUnknown == 0))
 }
 
 // Decode accepts only the compact, canonical encoding emitted by the client.

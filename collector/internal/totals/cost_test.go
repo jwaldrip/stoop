@@ -36,6 +36,9 @@ func (s *countedStore) Update(ctx context.Context, fn func(store.Tx) error) erro
 func (s *countedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
 	for n := len(f.Days); n > 0; n -= 15 {
 		s.queries += 5
+		if f.PKey == "" && f.Source == store.CI {
+			s.queries++ // timed CI sums share the same transaction and chunk
+		}
 		if f.PKey == "" && n > 12 {
 			s.queries++ // only the global count of jobs with skips needs a split
 		}
@@ -154,7 +157,7 @@ func TestRefreshCostDoesNotGrowWithHistory(t *testing.T) {
 				if result.Last30.Jobs != wantWindow || result.Last30.Checks != wantWindow || result.Last30.Developer.Checks != wantWindow || result.Since.Jobs != wantAll || result.Since.Developer.Checks != wantAll {
 					t.Fatalf("refresh=%d result=%+v", refresh, result)
 				}
-				if counted.queries > 51 || counted.transactions > 3 || counted.docs > 29 {
+				if counted.queries > 55 || counted.transactions > 3 || counted.docs > 29 {
 					t.Fatalf("queries=%d transactions=%d docs=%d", counted.queries, counted.transactions, counted.docs)
 				}
 			}
@@ -202,7 +205,7 @@ func TestLongGapSkipsExpiredHistory(t *testing.T) {
 	if result.Last30.Jobs != 30 || result.Since.Jobs != 35 || result.Since.Complete || result.Since.PendingDays != 0 {
 		t.Fatalf("result=%+v", result)
 	}
-	if counted.queries > 51 || counted.transactions > 3 {
+	if counted.queries > 55 || counted.transactions > 3 {
 		t.Fatalf("queries=%d transactions=%d", counted.queries, counted.transactions)
 	}
 }

@@ -229,6 +229,11 @@ func (s *Store) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error
 				out.JobsSkipping++
 			}
 			add(&out.Counters, j.Counters)
+			if f.Source == store.CI && f.PKey == "" && j.Timed != nil {
+				if err := store.AddTimed(&out.Timed, *j.Timed); err != nil {
+					return store.Agg{}, err
+				}
+			}
 		}
 	}
 	return out, nil
