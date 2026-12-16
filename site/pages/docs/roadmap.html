@@ -18,7 +18,12 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.19.0</h2>
+<h2 id="shipped">Released in 0.19.1</h2>
+<ul>
+  <li><a href="cli.html#ci-report">CI reports</a> identify the tested revision when a job checks out its protected checker first. Jobs the planner always runs no longer inflate the count of unverified savings.</li>
+</ul>
+
+<h2 id="release-0-19-0">Released in 0.19.0</h2>
 <ul>
   <li><a href="ci.html#dynamic-planning">Plan a generated matrix</a> from the complete job list. Verify omissions against the original checks. Use <code>--always</code> to time a mandatory command that can never skip.</li>
   <li><a href="cli.html#ci-report">Compare two CI runs</a> or attach an <a href="ci.html#ci-report-action">HTML report and JSON evidence</a> to a workflow. See how much command time each run avoided before and after jobs started.</li>
