@@ -112,10 +112,17 @@ jobs:
         with:
           binary: ${{ github.workspace }}/target/release/stoop
           retention-days: '1'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: stoop-ci-report-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ci-report-roundtrip
+      - name: Download the report by its upload receipt
+        # Listing the current job's artifacts can miss a just-finalized upload.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.report.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/ci-report.zip"
+          unzip -q "$RUNNER_TEMP/ci-report.zip" -d "$RUNNER_TEMP/ci-report-roundtrip"
       - name: Check downloaded report
         # Each attempt must verify its own upload, even when the source tree is unchanged.
         shell: stoop sh --always {0}
