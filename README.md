@@ -111,13 +111,13 @@ jobs:
         shell: stoop sh {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: jwaldrip/stoop@v0.19.0
+      - uses: jwaldrip/stoop@v0
         with:
           scope: test
       - run: cargo test
 ```
 
-For supply-chain hardening, you may pin the commit SHA behind the release tag instead.
+The `v0` tag moves to each verified v0 release. For stricter supply-chain control, pin the commit SHA behind a specific release tag instead.
 
 The action installs stoop and manages the job's cache. A job that can write the Actions cache uses the record role, whatever its ref or event: it restores the scoped store, skips a command whose proof still matches, records what it runs, and saves the store. A job that cannot write the cache, such as one with a read-only cache mode, uses the check role: it uses existing proofs and runs misses without recording. Grant the job `id-token: write` so the action can attest the store it saves. The action hashes the scoped store before attesting it, verifies any attestation it finds before using a restored store, and never lets a check job use a store without one. GitHub scopes each cache to the ref that saved it, so a pull request reads the default branch's cache and its own, not another pull request's. The cache alone does not carry proofs between pull requests or into the merge queue; [Proofs across refs](#proofs-across-refs) covers how commands share a pass.
 
