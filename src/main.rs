@@ -209,7 +209,7 @@ ENVIRONMENT
                     --enable-ci-env
                     (these options take effect for run, explain and sh only; sh ignores STOOP_KEY)
   STOOP_REPORT=on   send job totals after checks; end defers to `stoop report`
-                    reporting is off by default; off disables it for the job
+                    defaults to end on github.com Actions, otherwise off; off disables it
   STOOP_REPORT_URL  report endpoint, HTTPS or HTTP to loopback only
   DO_NOT_TRACK=1    disable reporting; setting or clearing it re-records proofs
 

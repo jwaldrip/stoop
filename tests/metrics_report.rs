@@ -288,12 +288,24 @@ fn missing_oidc_disables_reporting_without_network() {
         }
         let output = command.output().unwrap();
         success(&output);
-        assert_eq!(stderr(&output), "stoop: metrics: not sent: this job has no GitHub OIDC token; grant id-token: write to report (https://stoop.build/docs/privacy.html)\n");
+        assert!(
+            stderr(&output).contains("a stoop-report workflow can send its stoop: metrics-v1 line")
+        );
+        assert!(!stderr(&output).contains("grant id-token"));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if dry {
+            assert!(stdout.is_empty());
+        } else {
+            assert!(stdout.starts_with("stoop: metrics-v1 {"));
+            assert!(stdout.ends_with("}\n"));
+            assert_eq!(stdout.lines().count(), 1);
+        }
         assert!(server.requests().is_empty());
         assert!(fixture.oidc.requests().is_empty());
         let later = fixture.cli(&server, &["report"]);
         success(&later);
         assert!(stderr(&later).is_empty());
+        assert!(later.stdout.is_empty());
         assert!(fixture.oidc.requests().is_empty());
     }
 }
@@ -436,6 +448,39 @@ fn oidc_timeout_is_bounded_and_retried() {
 }
 
 #[test]
+fn default_github_reports_and_failed_end_emits_once() {
+    for status in [204, 400, 503] {
+        let server = Capture::new(status);
+        let fixture = Fixture::new();
+        fixture.seed();
+        let output = fixture
+            .command(&server.url)
+            .env("GITHUB_SERVER_URL", "https://GitHub.com/")
+            .args(["report", "--quiet"])
+            .output()
+            .unwrap();
+        success(&output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if status == 503 {
+            assert!(stdout.starts_with("stoop: metrics-v1 {"));
+            assert_eq!(stdout.lines().count(), 1);
+            assert_eq!(server.requests().len(), 2);
+        } else {
+            assert!(stdout.is_empty());
+            assert_eq!(server.requests().len(), 1);
+        }
+        let second = fixture
+            .command(&server.url)
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .args(["report", "--quiet"])
+            .output()
+            .unwrap();
+        assert!(second.stdout.is_empty());
+        assert!(!stderr(&second).contains("nothing to send"));
+    }
+}
+
+#[test]
 fn defaults_opt_out_and_non_actions_do_not_connect() {
     let server = Capture::new(204);
     let fixture = Fixture::new();
@@ -525,6 +570,8 @@ fn collector_refusal_sticks_and_invalid_transport_is_not_used() {
         .unwrap();
     success(&invalid);
     assert!(stderr(&invalid).contains("invalid reporting URL"));
+    let other = Fixture::new();
+    other.seed();
     let no_curl = other
         .command(&server.url)
         .env("PATH", "/nonexistent")
