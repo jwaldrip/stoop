@@ -41,7 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # Windows has no published stoop binary; its checks run without the action.
-      - uses: jwaldrip/stoop@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
+      - uses: jwaldrip/stoop@b45f9366e9235d38a8db709866016b871c5af3b4 # v0.19.1
         if: runner.os != 'Windows'
         with:
           scope: action-${{ runner.os }}
