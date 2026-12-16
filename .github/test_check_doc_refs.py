@@ -15,6 +15,17 @@ class DocumentationRefsTest(unittest.TestCase):
     def test_existing_release_passes(self):
         self.assertEqual(self.check_text("uses: jwaldrip/stoop@v0.5.1"), [])
 
+    def test_moving_major_tag_passes_for_both_actions(self):
+        self.assertEqual(self.check_text("uses: jwaldrip/stoop@v0\nuses: jwaldrip/stoop/report@v0"), [])
+
+    def test_root_sha_pin_matches_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "page.html"
+            sha = "a" * 40
+            path.write_text(f"uses: jwaldrip/stoop@{sha} # v0.5.1", encoding="utf-8")
+            self.assertEqual(check([path], lambda tag: True, lambda tag: sha), [])
+            self.assertTrue(check([path], lambda tag: True, lambda tag: "b" * 40))
+
     def test_sha_rejected(self):
         self.assertTrue(self.check_text("uses: jwaldrip/stoop@" + "a" * 40))
 

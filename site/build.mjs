@@ -308,7 +308,7 @@ const docsPages = DOCS.map(([slug]) => {
 const pages = [home, ...docsPages];
 for (const page of pages) {
   for (const [, ref] of page.html.matchAll(/jwaldrip\/stoop@([^\s<"'&]*)/g)) {
-    if (ref !== `v${VERSION}`) throw new Error(`${page.key}: action pinned to ${ref}, expected the release tag v${VERSION}`);
+    if (ref !== "v0" && ref !== `v${VERSION}`) throw new Error(`${page.key}: action pinned to ${ref}, expected v0 or the release tag v${VERSION}`);
   }
   page.url = `${SITE}/${page.path}`;
   page.title = page.meta.title;

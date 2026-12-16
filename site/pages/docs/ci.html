@@ -32,6 +32,7 @@
 <h2 id="hook-verification">Full verification for explicit hooks</h2>
 <p>For a command with a quoted <code>'{changed}'</code> placeholder, stoop removes the placeholder and its owning option before running the full command on a miss. Set <code>STOOP_FULL=1</code> to run a command even when a proof matches.</p>
 
+<p>The <code>v0</code> action tag moves to each verified v0 release. Pin a specific release commit SHA for stricter supply-chain control.</p>
 <h2 id="shared-passes">Shared pass service</h2>
 <p><a href="https://github.com/jwaldrip/stoop/blob/main/collector/OPERATIONS.md#shared-passes-setup">Deploy the service in your own project</a>. Firestore holds the index. Your bucket holds proofs, path lists, captured files and replay logs. Stoop hosts metrics only. The relay refuses <code>stoop.build</code> and its subdomains.</p>
 <p>Set <code>STOOP_PASS_URL</code> in your CI settings to the service's HTTPS origin, without a path or trailing slash. The examples use this variable both as the service address and the token audience. Configure <code>PASSES_PROVIDERS</code> on the service for providers other than GitHub. Add each allowed project to <code>PASSES_REPOSITORIES</code> with its quota. Use the IDs in the signed token, not display names.</p>
@@ -63,7 +64,7 @@
     <span class="k">runs-on</span>: ubuntu-24.04
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@v0.17.1
+      - <span class="k">uses</span>: jwaldrip/stoop@v0
         <span class="k">with</span>:
           <span class="k">scope</span>: test
       - <span class="k">id</span>: relay
@@ -111,7 +112,7 @@
       <span class="k">id-token</span>: write
     <span class="k">steps</span>:
       - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
+      - <span class="k">uses</span>: jwaldrip/stoop@v0
         <span class="k">with</span>:
           <span class="k">scope</span>: checks
           <span class="k">mode</span>: shadow
@@ -175,7 +176,7 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: jwaldrip/stoop/report@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
+      - uses: jwaldrip/stoop/report@v0
         with:
           claim: true</code></pre>
 <p>Download the <code>stoop-badge</code> artifact to get the badge address, add it to the README, then remove <code>claim: true</code>. The address is unlisted, not secret; anyone with it can read the badge and its JSON counters.</p>
