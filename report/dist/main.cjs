@@ -106385,6 +106385,7 @@ var import_node_path = __toESM(require("node:path"), 1);
 // src/lib/metrics-line.js
 var import_node_crypto4 = require("node:crypto");
 var fields = ["v", "source", "report", "seq", "project", "checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"];
+var timedFields = [...fields, "baseline_ms"];
 function projectFor(repository) {
   return (0, import_node_crypto4.createHash)("sha256").update(`stoop metrics project v1
 github.com/${repository.toLowerCase()}`).digest("hex");
@@ -106397,9 +106398,13 @@ function validateBody(body2, repository) {
   } catch {
     return false;
   }
-  if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).join(",") !== fields.join(",") || JSON.stringify(r) !== body2) return false;
+  if (!r || typeof r !== "object" || Array.isArray(r)) return false;
+  const timed = Object.hasOwn(r, "baseline_ms");
+  const expected = timed ? timedFields : fields;
+  const keys = Object.keys(r);
+  if (keys.length !== expected.length || keys.some((key, i) => key !== expected[i]) || JSON.stringify(r) !== body2) return false;
   const bounded = (key, min, max) => Number.isSafeInteger(r[key]) && r[key] >= min && r[key] <= max;
-  return r.v === 1 && ["github-actions", "developer"].includes(r.source) && /^[0-9a-f]{32}$/.test(r.report) && /^[0-9a-f]{64}$/.test(r.project) && (!repository || r.project === projectFor(repository)) && bounded("seq", 1, 1e6) && (r.source !== "developer" || r.seq === 1) && bounded("checks", 1, 1e6) && bounded("skipped", 0, r.checks) && bounded("skipped_unknown", 0, r.skipped) && bounded("saved_ms", 0, 6048e5) && bounded("overhead_ms", 0, 6048e5) && bounded("largest_saved_ms", 0, Math.min(432e6, r.saved_ms)) && bounded("longest_unchanged_s", 0, 31536e3) && bounded("inputs_checked", 0, 1e10) && (r.saved_ms === 0 || r.skipped > r.skipped_unknown);
+  return r.v === 1 && ["github-actions", "developer"].includes(r.source) && /^[0-9a-f]{32}$/.test(r.report) && /^[0-9a-f]{64}$/.test(r.project) && (!repository || r.project === projectFor(repository)) && bounded("seq", 1, 1e6) && (r.source !== "developer" || r.seq === 1) && bounded("checks", 1, 1e6) && bounded("skipped", 0, r.checks) && bounded("skipped_unknown", 0, r.skipped) && bounded("saved_ms", 0, 6048e5) && bounded("overhead_ms", 0, 6048e5) && bounded("largest_saved_ms", 0, Math.min(432e6, r.saved_ms)) && bounded("longest_unchanged_s", 0, 31536e3) && bounded("inputs_checked", 0, 1e10) && (r.saved_ms === 0 || r.skipped > r.skipped_unknown) && (!timed || r.source === "github-actions" && r.skipped_unknown === 0 && bounded("baseline_ms", r.saved_ms, 12096e5));
 }
 function extractBody(log2, repository) {
   const lines = log2.split(/\r?\n/).map((line) => line.replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s*/, ""));

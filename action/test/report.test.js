@@ -8,7 +8,8 @@ import {projectFor} from '../src/lib/metrics-line.js';
 
 const body = () => JSON.stringify({v: 1, source: 'github-actions', report: '0'.repeat(32), seq: 1, project: projectFor('owner/repo'), checks: 1, skipped: 0, skipped_unknown: 0, saved_ms: 0, overhead_ms: 0, largest_saved_ms: 0, longest_unchanged_s: 0, inputs_checked: 0});
 
-test('reports one job from the correct attempt with its check run id', async () => {
+test('forwards the timed job unchanged with the correct attempt and check run id', async () => {
+  const timed = JSON.stringify({...JSON.parse(body()), baseline_ms: 3278});
   const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-test-'));
   try {
     const eventFile = path.join(dir, 'event.json');
@@ -19,8 +20,9 @@ test('reports one job from the correct attempt with its check run id', async () 
     const fetcher = async (url, options) => {
       url = String(url); seen.push(url);
       if (url.includes('/attempts/3/jobs')) return Response.json({jobs: [{id: 22, status: 'completed', conclusion: 'success', steps: [{name: 'stoop run'}], check_run_url: 'https://api.github.com/repos/owner/repo/check-runs/42'}]});
-      if (url.includes('/jobs/22/logs')) return new Response(`stoop: metrics-v1 ${body()}\n`);
+      if (url.includes('/jobs/22/logs')) return new Response(`stoop: metrics-v1 ${timed}\n`);
       assert.equal(options.headers['X-Stoop-Source-Check-Run-Id'], '42');
+      assert.equal(options.body, timed);
       return new Response(null, {status: 204});
     };
     const result = await report({env: {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_REPOSITORY: 'owner/repo'}, coreApi, fetcher});
