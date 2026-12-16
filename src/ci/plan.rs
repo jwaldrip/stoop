@@ -400,8 +400,14 @@ struct Sources<'a> {
     ctx: PlanCtx<'a>,
 }
 
+struct Proven {
+    url: String,
+    // In command order. Missing duration is different from a measured zero.
+    durations: Vec<Option<u64>>,
+}
+
 impl Sources<'_> {
-    fn check(&mut self, id: &str, leg: &Leg) -> Result<String, String> {
+    fn check(&mut self, id: &str, leg: &Leg) -> Result<Proven, String> {
         if Instant::now() >= self.deadline {
             return Err("budget exhausted".into());
         }
@@ -469,6 +475,7 @@ impl Sources<'_> {
                 "X64"
             };
         let mut created = u64::MAX;
+        let mut durations = Vec::with_capacity(steps.len());
         for (i, step) in steps.iter().enumerate() {
             let key = &step.key;
             if self.ctx.proofs.is_refused(key).unwrap_or(true) {
@@ -498,6 +505,7 @@ impl Sources<'_> {
                         return Err("command proof identity mismatch".into());
                     }
                     created = created.min(p.created);
+                    durations.push(p.duration_ms);
                     break;
                 }
                 let continuation = more.take().ok_or("recorded proof unavailable")?;
@@ -566,7 +574,10 @@ impl Sources<'_> {
         if Instant::now() >= self.deadline {
             return Err("budget exhausted".into());
         }
-        Ok(job.url.clone())
+        Ok(Proven {
+            url: job.url.clone(),
+            durations,
+        })
     }
 }
 
@@ -582,13 +593,15 @@ struct Plan {
 fn select(
     entries: &[Entry],
     what_if: bool,
-    mut check: impl FnMut(&str, &Leg) -> Result<String, String>,
+    mut check: impl FnMut(&str, &Leg) -> Result<Proven, String>,
 ) -> Plan {
     let mut jobs = Vec::new();
     let mut logs = Vec::new();
     let mut skip = String::from(",");
     let mut outputs = String::new();
     let mut summary = String::from("### Stoop job plan\n\n");
+    let mut potential_ms = Some(0_u64);
+    let mut planned_commands = 0;
     for job in entries {
         let mut run = Vec::new();
         let mut rows = Vec::new();
@@ -604,13 +617,31 @@ fn select(
             }
             let action = if omit { "skip" } else { "run" };
             let reason = result.as_ref().err().map_or("proved", String::as_str);
-            let source = result.as_ref().ok();
-            if let Some(url) = source {
+            let source = result.as_ref().ok().map(|pass| pass.url.as_str());
+            let measurements = if let Ok(pass) = &result {
                 let verb = if omit { "skip" } else { "would skip" };
+                let total = pass
+                    .durations
+                    .iter()
+                    .try_fold(0_u64, |sum, ms| sum.checked_add((*ms)?));
+                planned_commands += leg.commands.len();
+                potential_ms = potential_ms.and_then(|sum| sum.checked_add(total?));
+                let recorded = total
+                    .map(|ms| format!(", recorded {}", crate::metrics::format::fmt_duration(ms)))
+                    .unwrap_or_default();
                 summary.push_str(&format!(
-                    "* `{}` `{}`: {verb}, [original job log]({url})\n",
-                    job.id, leg.key
+                    "* `{}` `{}`: {verb}, [original job log]({}){recorded}\n",
+                    job.id, leg.key, pass.url
                 ));
+                // The log is evidence for the final report, not an addition
+                // to the bounded matrix and required-check job outputs.
+                Some(
+                    leg.commands
+                        .iter()
+                        .zip(&pass.durations)
+                        .map(|(key, ms)| json!({"key":key,"ms":ms}))
+                        .collect::<Vec<_>>(),
+                )
             } else {
                 summary.push_str(&format!(
                     "* `{}` `{}`: run ({})\n",
@@ -618,9 +649,10 @@ fn select(
                     leg.key,
                     crate::plan::output::escape(reason)
                 ));
-            }
+                None
+            };
             rows.push(json!({"name":leg.name,"key":leg.key,"digest":leg.digest,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}));
-            logs.push(json!({"what_if":what_if,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}}));
+            logs.push(json!({"what_if":what_if,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements}}));
         }
         let mut emitted = None;
         if job.gated && !job.legs.is_empty() {
@@ -647,6 +679,19 @@ fn select(
         jobs.push(json!({"id":job.id,"gated":job.gated,"transport":job.transport,"transport_ready":job.gated && !what_if,"reason":job.reason,"universe_digest":universe,"emitted_digest":emitted,"legs":rows}));
     }
     outputs.push_str(&format!("skip={skip}\n"));
+    if planned_commands > 0 {
+        let label = if what_if {
+            "Shadow estimate"
+        } else {
+            "Planned savings"
+        };
+        let estimate = potential_ms
+            .map(crate::metrics::format::fmt_duration)
+            .unwrap_or_else(|| "unknown (missing recorded durations)".into());
+        summary.push_str(&format!(
+            "\n{label}: **{estimate}** across {planned_commands} commands. The final CI report checks which commands actually ran before counting savings.\n"
+        ));
+    }
     Plan {
         report: json!({"schema":"stoop.ci.plan/2", "what_if":what_if, "skip":skip, "jobs":jobs}),
         outputs,
@@ -971,6 +1016,50 @@ jobs:
         entries
     }
 
+    fn timed(url: &str, leg: &Leg) -> Proven {
+        Proven {
+            url: url.to_owned(),
+            durations: vec![Some(1_200); leg.commands.len()],
+        }
+    }
+
+    #[test]
+    fn planner_timing_is_provisional_and_only_comes_from_the_matched_pass() {
+        let mut entries = inventory();
+        entries[0].legs[0].commands.push("sh-second".into());
+        let url = "https://github.com/example/project/actions/runs/10/job/20";
+        let evidence = |_: &str, leg: &Leg| {
+            if leg.value["n"] == 1 {
+                Ok(Proven {
+                    url: url.into(),
+                    durations: vec![Some(0), None],
+                })
+            } else {
+                Err("budget exhausted".into())
+            }
+        };
+        let active = select(&entries, false, evidence);
+        let shadow = select(&entries, true, evidence);
+        for plan in [&active, &shadow] {
+            assert_eq!(
+                plan.log[0]["entry"]["commands"],
+                json!([
+                    {"key": entries[0].legs[0].commands[0], "ms":0},
+                    {"key":"sh-second","ms":null}
+                ])
+            );
+            assert!(plan.log[1]["entry"]["commands"].is_null());
+            assert!(plan
+                .summary
+                .contains("unknown (missing recorded durations)"));
+            assert!(!plan.summary.contains(", recorded "));
+            assert!(!plan.outputs.contains("\"ms\""));
+        }
+        assert_eq!(active.log[0]["entry"]["decision"], "skip");
+        assert_eq!(shadow.log[0]["entry"]["decision"], "run");
+        assert!(shadow.summary.contains("Shadow estimate"));
+    }
+
     #[test]
     fn a_partial_plan_preserves_only_unproven_legs_and_links_each_proof() {
         let entries = inventory();
@@ -979,7 +1068,7 @@ jobs:
             if leg.value["n"] == 2 || leg.value["n"] == 4 {
                 Err("original log unavailable".into())
             } else {
-                Ok(url.into())
+                Ok(timed(url, leg))
             }
         });
         assert_eq!(
@@ -987,11 +1076,15 @@ jobs:
             "matrix-test={\"include\":[{\"n\":2},{\"n\":4}]}\nskip=,\n"
         );
         assert_eq!(partial.summary.matches(url).count(), 3);
+        assert!(partial
+            .summary
+            .contains("Planned savings: **3s** across 3 commands"));
+        assert_eq!(partial.log[0]["entry"]["commands"][0]["ms"], 1200);
         assert_eq!(partial.report["jobs"][0]["legs"][1]["decision"], "run");
         assert_eq!(partial.report["jobs"][0]["legs"][0]["log"], url);
-        let all = select(&entries, false, |_, _| Ok(url.into()));
+        let all = select(&entries, false, |_, leg| Ok(timed(url, leg)));
         assert_eq!(all.outputs, "skip=,test,\n");
-        let shadow = select(&entries, true, |_, _| Ok(url.into()));
+        let shadow = select(&entries, true, |_, leg| Ok(timed(url, leg)));
         assert_eq!(shadow.outputs, "skip=,\n");
         assert_eq!(shadow.report["jobs"][0]["legs"][0]["would_skip"], true);
         let none = select(&entries, false, |_, _| Err("inputs changed".into()));
@@ -1060,7 +1153,7 @@ jobs:
             if leg.value["n"] == 3 {
                 Err("original log unavailable".into())
             } else {
-                Ok(url.into())
+                Ok(timed(url, leg))
             }
         });
         let matrix_line = partial
@@ -1089,12 +1182,12 @@ jobs:
         let matrix: Value = serde_json::from_str(matrix_line.split_once('=').unwrap().1).unwrap();
         assert_eq!(matrix["include"].as_array().unwrap().len(), 5);
         assert_eq!(fallback.report["skip"], ",");
-        let shadow = select(&entries, true, |_, _| Ok(url.into()));
+        let shadow = select(&entries, true, |_, leg| Ok(timed(url, leg)));
         assert_eq!(shadow.report["jobs"][0]["transport_ready"], false);
         assert_eq!(shadow.report["jobs"][0]["legs"][0]["would_skip"], true);
         assert_eq!(shadow.report["jobs"][0]["legs"][0]["decision"], "run");
         entries[0].legs[1].unresolved = None;
-        let all = select(&entries, false, |_, _| Ok(url.into()));
+        let all = select(&entries, false, |_, leg| Ok(timed(url, leg)));
         assert_eq!(all.report["skip"], ",test,");
         assert!(!all.outputs.contains("matrix-test="));
     }

@@ -549,6 +549,33 @@ exec cat "$HOME/$name"
         let report: Value =
             serde_json::from_str(out.lines().find_map(|l| l.strip_prefix("report=")).unwrap())
                 .unwrap();
+        // The eligibility receipt, not the scheduler's limited job output,
+        // carries the matched command clock for the later run report.
+        let receipts: Vec<Value> = String::from_utf8(process.stderr)
+            .unwrap()
+            .lines()
+            .filter_map(|s| s.strip_prefix("stoop: ci-plan-v1 "))
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(receipts.len(), universe.len());
+        for (receipt, row) in receipts
+            .iter()
+            .zip(report["jobs"][0]["legs"].as_array().unwrap())
+        {
+            assert!(row.get("commands").is_none());
+            let leg = &receipt["entry"];
+            assert_eq!(leg["key"], row["key"]);
+            assert_eq!(receipt["what_if"], what_if);
+            if row["would_skip"] == true {
+                assert!(leg["commands"][0]["ms"].is_u64(), "{leg}");
+                assert!(leg["commands"][0]["key"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("sh-"));
+            } else {
+                assert!(leg["commands"].is_null());
+            }
+        }
         let emitted = out
             .lines()
             .find_map(|l| l.strip_prefix("matrix-test="))
