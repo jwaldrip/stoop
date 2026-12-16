@@ -7,14 +7,34 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { findChrome, launchChrome, newTarget } from "./support/chrome.mjs";
-import { HOSTILE, REPO, TEMPLATE, comparisonReport, key, missingReport, renderReport, singleReport } from "./support/report.mjs";
+import { HOSTILE, HOSTILE_FAMILY, REPO, TEMPLATE, comparisonReport, key, missingReport, renderReport, savingsReport, singleReport, zeroReport } from "./support/report.mjs";
 
 const PAGE = "http://report.invalid/report.html";
 const DESKTOP = { width: 1440, height: 900, mobile: false };
 const LAPTOP = { width: 1100, height: 800, mobile: false };
 const MOBILE = { width: 390, height: 844, mobile: true };
-// The size a link preview is taken at: 600 by 315 CSS pixels.
+// The sizes a link preview is taken at: 600 by 315 CSS pixels, and a reader that draws the same
+// 600 by 315 device pixels at twice the density, which leaves a 300 by 157 CSS viewport.
 const PREVIEW = { width: 600, height: 315, mobile: false, scale: 2 };
+const PREVIEW_SMALL = { width: 300, height: 157, mobile: false, scale: 2 };
+// A report with one of its runs changed in place.
+const withRun = (report, i, change) => { change(report.runs[i]); return report; };
+// Every [data-metric] marker in the page, keyed metric:run, with the value, jobs and of it carries.
+const markers = (cdp) => run(cdp, () => Object.fromEntries([...document.querySelectorAll("[data-metric]")]
+  .filter((e) => e.dataset.metric !== "cost")
+  .map((e) => [`${e.dataset.metric}:${e.dataset.run ?? "-"}`, Object.fromEntries(["value", "jobs", "of"].filter((k) => k in e.dataset).map((k) => [k, e.dataset[k]]))])));
+// Every bar row of the time charts under a selector: its run, kind and value, its fill's share of the
+// chart's width, whether its track is dashed for a missing figure, and the value it prints.
+const chartRows = (cdp, selector) => run(cdp, (s) => [...document.querySelectorAll(`${s} g.tc-r`)].map((g) => {
+  const width = g.ownerSVGElement.getBoundingClientRect().width;
+  const fill = g.querySelector(".tc-f");
+  return {
+    run: g.dataset.run, kind: g.dataset.kind, value: g.dataset.value,
+    ratio: fill ? Math.round((fill.getBoundingClientRect().width / width) * 1000) / 1000 : 0,
+    dashed: g.querySelector(".tc-t").classList.contains("unk"),
+    text: g.querySelector(".tc-v").textContent,
+  };
+}), selector);
 
 let chrome;
 before(async () => { chrome = await launchChrome(findChrome()); });
@@ -141,28 +161,52 @@ test("a single run loads nothing, keeps hostile text as text and links only to t
   const external = await run(cdp, () => [...document.querySelectorAll("a")].filter((a) => a.target !== "_blank" && !a.getAttribute("href").startsWith("#")).length);
   assert.equal(external, 0, "links open apart from the report");
 
-  const answers = await run(cdp, () => [...document.querySelectorAll("#answers .ans")].map((a) => ({
-    q: a.querySelector("h3").textContent,
-    figures: [...a.querySelectorAll(".fig b")].map((b) => b.textContent),
-    states: [...a.querySelectorAll(".ev")].map((e) => e.dataset.state),
+  const tiles = await run(cdp, () => [...document.querySelectorAll("#score .tile")].map((t) => ({
+    q: t.querySelector("h3").textContent,
+    states: [...t.querySelectorAll(".trow .ev")].map((e) => e.dataset.state),
   })));
-  assert.deepEqual(answers.map((a) => a.q), ["Did proof reuse work?", "What actually ran?", "Did the planner avoid runner starts?", "Why did work rerun?"]);
-  assert.deepEqual(answers.map((a) => a.figures[0]), ["7", "14", "3", "10"]);
-  assert.deepEqual(answers.map((a) => a.states[0]), ["partial", "partial", "partial", "observed"], "coverage gaps and a planner conflict keep the evidence partial");
+  assert.deepEqual(tiles.map((t) => t.q), ["Did proof reuse work?", "What actually ran?", "Did the planner avoid runner starts?", "Why did work rerun?"]);
+  assert.deepEqual(tiles.map((t) => t.states[0]), ["partial", "partial", "partial", "observed"], "coverage gaps and a planner conflict keep the evidence partial");
+  // This file predates savings records, so time saved comes from job totals alone: ten of the
+  // thirteen finished jobs that use stoop carry saved_ms, 5,300 + 900 + 61,000 ms, and planner time
+  // and the shadow projection are not in it. Command time that ran is 812 + 45,000 + 30,000 +
+  // 28,000 + 61,000 + 400,000 ms, so the share skipped is 67,200 / (67,200 + 564,812). Runner time
+  // adds the 14 started jobs; the three that skipped every tracked command took 54 + 70 + 20 s.
+  assert.deepEqual(await markers(cdp), {
+    "saved-ms:0": { value: "67200", jobs: "10", of: "13" },
+    "planner-ms:0": { value: "not-in-report" },
+    "post-launch-ms:0": { value: "67200" },
+    "share:0": { value: "0.1063" },
+    "projected-ms:0": { value: "not-in-report" },
+    "skipped:0": { value: "7", of: "19" },
+    "runner-s:0": { value: "2947", jobs: "14", of: "14" },
+    "omitted:0": { value: "3" },
+    "all-skipped-jobs:0": { value: "3" },
+    "all-skipped-runner-s:0": { value: "144", jobs: "3", of: "3" },
+    "reran:0": { value: "10" },
+  });
+  const hero = await run(cdp, () => {
+    const n = document.querySelector('#score .hero-num[data-metric="saved-ms"]');
+    const d = n.querySelector(".big data");
+    return { state: n.querySelector(".ev").dataset.state, qual: n.querySelector(".big .qual")?.textContent, shown: d.querySelector('[aria-hidden="true"]').textContent, title: d.title, value: d.value, sr: d.querySelector(".sr").textContent, cov: n.querySelector(".cov").textContent, planner: n.querySelector('[data-metric="planner-ms"]').textContent };
+  });
+  assert.deepEqual(hero, { state: "partial", qual: "at least", shown: "1 m 07 s", title: "67,200 ms", value: "67200", sr: "1 m 07 s, 67,200 ms", cov: "From 10 of 13 finished jobs that use stoop; 3 carry no figure.", planner: "By the planner, legs never started: not in this report" });
   const text = await run(cdp, () => document.body.innerText);
   assert.doesNotMatch(text, /all clear|all good|no issues/i);
-  assert.doesNotMatch(text, /speed ?up|faster|saved you/i);
+  assert.doesNotMatch(text, /speed ?up|faster|saved you|net sav/i);
   assert.match(text, /Elapsed, run start to finish/);
   assert.match(text, /Runner time, the sum of 14 job durations/);
-  assert.match(text, /Not a measured saving for this run/);
-  assert.match(text, /1 more receipt says omitted, but a job with that name started/);
+  assert.match(text, /not wall-clock time, and it does not include runner start-up/);
+  assert.match(text, /This run was collected before stoop recorded planner time/);
   cdp.close();
 });
 
 test("a link preview's first screen shows the brand and nothing from the run, and the report scrolls on below it", async () => {
-  for (const make of [singleReport, comparisonReport, missingReport]) {
+  const sizes = [[PREVIEW, ["CI report", "What ran, what stoop skipped, and why.", "Scroll for the report"]], [PREVIEW_SMALL, ["CI report"]]];
+  for (const [make, [view, expected]] of [singleReport, comparisonReport, missingReport, zeroReport, savingsReport].flatMap((m) => sizes.map((s) => [m, s]))) {
     const report = make();
-    const { cdp, problems } = await open(renderReport(report).html, PREVIEW);
+    const { cdp, problems } = await open(renderReport(report).html, view);
+    const label = `${make.name} at ${view.width}x${view.height}`;
     const shot = await run(cdp, (secrets) => {
       const vh = innerHeight;
       const cover = document.getElementById("cover").getBoundingClientRect();
@@ -175,17 +219,23 @@ test("a link preview's first screen shows the brand and nothing from the run, an
         const shown = [...range.getClientRects()].some((r) => r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < innerWidth);
         if (shown && getComputedStyle(n.parentElement).visibility !== "hidden") seen.push({ text: n.textContent.trim(), inCover: Boolean(n.parentElement.closest("#cover")) });
       }
+      const title = document.querySelector(".cover-title");
+      const t = title.getBoundingClientRect();
       return {
         cover: [Math.round(cover.top), Math.round(cover.bottom)],
+        title: t.left >= 0 && t.top >= 0 && t.right <= innerWidth && t.bottom <= vh && title.scrollWidth <= title.clientWidth + 1,
+        wide: document.documentElement.scrollWidth,
         vh,
         seen,
         leaked: seen.filter((s) => secrets.some((x) => s.text.includes(x))).map((s) => s.text),
         tall: document.documentElement.scrollHeight,
       };
     }, [report.repo, ...report.runs.map((r) => String(r.id)), ...report.runs.flatMap((r) => r.jobs.map((j) => j.name))]);
-    assert.deepEqual(shot.cover, [0, PREVIEW.height], `${make.name}: the cover fills the first screen`);
-    assert.deepEqual(shot.seen.filter((s) => !s.inCover), [], `${make.name}: only the cover's text is on the first screen`);
-    assert.deepEqual(shot.seen.map((s) => s.text), ["CI report", "What ran, what stoop skipped, and why.", "Scroll for the report"]);
+    assert.deepEqual(shot.cover, [0, view.height], `${label}: the cover fills the first screen`);
+    assert.ok(shot.title, `${label}: the whole title is inside the first screen`);
+    assert.equal(shot.wide, view.width, `${label}: nothing scrolls sideways`);
+    assert.deepEqual(shot.seen.filter((s) => !s.inCover), [], `${label}: only the cover's text is on the first screen`);
+    assert.deepEqual(shot.seen.map((s) => s.text), expected);
     assert.deepEqual(shot.leaked, []);
     await run(cdp, () => window.scrollTo(0, innerHeight));
     await settle(cdp);
@@ -194,13 +244,196 @@ test("a link preview's first screen shows the brand and nothing from the run, an
       const repo = document.querySelector("h1.repo").getBoundingClientRect();
       return { bar: Math.round(bar.top), repoTop: Math.round(repo.top), repoText: document.querySelector("h1.repo").textContent };
     });
-    assert.equal(below.bar, 0, `${make.name}: past the cover, the bar sticks to the top`);
-    assert.ok(below.repoTop > 0 && below.repoTop < PREVIEW.height, `${make.name}: the report starts right below the cover`);
+    assert.equal(below.bar, 0, `${label}: past the cover, the bar sticks to the top`);
+    assert.ok(below.repoTop > 0 && below.repoTop < view.height * 1.5, `${label}: the report starts right below the cover`);
     assert.equal(below.repoText, report.repo);
-    assert.ok(shot.tall > PREVIEW.height * 4, `${make.name}: the whole report follows`);
+    assert.ok(shot.tall > view.height * 4, `${label}: the whole report follows`);
     assert.deepEqual(problems, []);
     cdp.close();
   }
+});
+
+test("the scorecard shows time saved for both runs, with coverage, on one shared scale", async () => {
+  const { cdp, problems } = await open(renderReport(comparisonReport()).html);
+  const m = await markers(cdp);
+  assert.deepEqual([m["saved-ms:0"], m["saved-ms:1"]], [{ value: "67200", jobs: "10", of: "13" }, { value: "157740", jobs: "12", of: "12" }]);
+  assert.deepEqual([m["skipped:0"].value, m["skipped:1"].value, m["skipped:1"].of], ["7", "13", "17"]);
+  assert.deepEqual([m["all-skipped-jobs:0"].value, m["all-skipped-jobs:1"].value], ["3", "7"]);
+  assert.equal(m["later:-"].value, "5");
+  const states = await run(cdp, () => [...document.querySelectorAll("#score .hero-num .ev")].map((e) => e.dataset.state));
+  assert.deepEqual(states, ["partial", "observed"]);
+  // Both runs' charts share one scale: 564,812 ms of commands ran in the PR run. Neither file
+  // carries planner time or a projection, so those rows read as missing rather than zero.
+  const bars = await chartRows(cdp, "#score .tc");
+  assert.deepEqual(bars.map((b) => `${b.run} ${b.kind} ${b.value}`), [
+    "0 ran 564812", "0 post 67200", "0 planner unknown", "0 projected unknown",
+    "1 ran 61740", "1 post 157740", "1 planner unknown", "1 projected unknown",
+  ]);
+  for (const b of bars.filter((x) => x.value !== "unknown")) assert.ok(Math.abs(b.ratio - Number(b.value) / 564812) < 0.006, `bar for ${b.value} ms is drawn to scale (${b.ratio})`);
+  assert.deepEqual(bars.filter((x) => x.value === "unknown").map((b) => [b.ratio, b.dashed, b.text]), Array(4).fill([0, true, "not in this report"]));
+  const shown = await run(cdp, () => [...document.querySelectorAll("#score .hero-num .big data")].map((d) => d.querySelector('[aria-hidden="true"]').textContent));
+  assert.deepEqual(shown, ["1 m 07 s", "2 m 38 s"]);
+  assert.deepEqual([m["planner-ms:0"].value, m["planner-ms:1"].value, m["projected-ms:0"].value, m["projected-ms:1"].value], Array(4).fill("not-in-report"));
+  const text = await run(cdp, () => document.body.innerText);
+  assert.match(text, /Both runs were collected before stoop recorded planner time/);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("a genuine zero reads as zero, and a missing figure reads as unknown", async () => {
+  const zero = await open(renderReport(zeroReport()).html);
+  const z = await run(zero.cdp, () => {
+    const n = document.querySelector('#score .hero-num[data-metric="saved-ms"]');
+    return { value: n.dataset.value, text: n.querySelector(".big").textContent, state: n.querySelector(".ev").dataset.state, qual: Boolean(n.querySelector(".qual")) };
+  });
+  assert.deepEqual(z, { value: "0", text: "0 s0 s, 0 ms", state: "not", qual: false });
+  assert.deepEqual(zero.problems, []);
+  zero.cdp.close();
+  const missing = await open(renderReport(missingReport()).html);
+  const x = await run(missing.cdp, () => {
+    const n = document.querySelector('#score .hero-num[data-metric="saved-ms"]');
+    return {
+      value: n.dataset.value, text: n.querySelector(".big").textContent, state: n.querySelector(".ev").dataset.state, cov: n.querySelector(".cov").textContent,
+      tracks: [...document.querySelectorAll("#score .tc .tc-t")].map((t) => t.classList.contains("unk")),
+      fills: document.querySelectorAll("#score .tc .tc-f").length,
+    };
+  });
+  assert.deepEqual(x, { value: "unknown", text: "Unknown", state: "none", cov: "From 0 of 3 finished jobs that use stoop; 3 carry no figure.", tracks: [true, true, true, true], fills: 0 });
+  assert.deepEqual(missing.problems, []);
+  missing.cdp.close();
+});
+
+test("the time-saved charts drill down to the jobs they count", async () => {
+  const { cdp, problems } = await open(renderReport(comparisonReport()).html);
+  const order = await run(cdp, () => [...document.querySelectorAll("#savings .ft-btn")].map((b) => b.dataset.family));
+  assert.deepEqual(order.slice(0, 3), ["test", "build", "lint"], "workflow jobs with the most estimated time saved come first");
+  const test = await run(cdp, () => [...document.querySelectorAll('#savings .ft-row[data-family="test"] .ft-saved g.fl')].map((g) => [g.dataset.run, g.dataset.kind, g.dataset.value, g.textContent]));
+  // test (4/6) carries no totals in the PR run, so that run's time saved is a floor and its ran time leaves it out.
+  assert.deepEqual(test, [["0", "saved", "61000", "\u2265 1 m 01 s"], ["0", "ran", "58000", "58 s"], ["1", "saved", "111900", "1 m 52 s"], ["1", "ran", "1800", "1.8 s"]]);
+  await press(cdp, '#savings .ft-btn[data-family="test"]');
+  assert.equal(await run(cdp, () => document.getElementById("sort").value), "saved");
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#rows tr.jobrow")].map((r) => r.dataset.job)), ["105", "106", "107", "108"], "its jobs, most time saved first, unknown last");
+  assert.equal(await run(cdp, () => document.querySelector('#savings .ft-btn[data-family="test"]').getAttribute("aria-pressed")), "true");
+  await click(cdp, '#fampanel .go:last-child');
+  await press(cdp, '#savings .gb-outcome button[data-run="1"][data-cat="all-skipped"]');
+  assert.equal(await run(cdp, () => document.querySelector('.runswitch button[aria-pressed="true"]').dataset.run), "1");
+  assert.deepEqual(await rowSet(cdp, "#rows tr.jobrow", ["job"]), ["202", "203", "205", "207", "208", "209", "212"]);
+  await press(cdp, '#savings .gb-cost button[data-run="0"]');
+  assert.equal(await run(cdp, () => document.querySelector('.runswitch button[aria-pressed="true"]').dataset.run), "0");
+  assert.deepEqual(await rowSet(cdp, "#rows tr.jobrow", ["job"]), ["102", "105", "115"]);
+  await click(cdp, '#score .gb-reasons button[data-run="1"][data-reason="changed-env"]');
+  assert.deepEqual(await rowSet(cdp, "#rows tr.cmdrow", ["job", "key"]), pairs([[206, 10]]));
+  const before = await run(cdp, () => document.querySelectorAll("#savings .ft-btn").length);
+  await click(cdp, "#famall");
+  const after = await run(cdp, () => document.querySelectorAll("#savings .ft-btn").length);
+  assert.deepEqual([before, after], [10, 13]);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("a savings record splits time saved, keeps the shadow projection apart and never adds them up", async () => {
+  const { cdp, problems } = await open(renderReport(savingsReport()).html);
+  const m = await markers(cdp);
+  const pick = (names) => Object.fromEntries(names.flatMap((n) => [0, 1].map((i) => [`${n}:${i}`, m[`${n}:${i}`]])));
+  assert.deepEqual(pick(["saved-ms", "planner-ms", "post-launch-ms", "projected-ms", "unknown", "unverified", "conflicts", "overlap"]), {
+    "saved-ms:0": { value: "119200" }, "saved-ms:1": { value: "157740" },
+    "planner-ms:0": { value: "52000" }, "planner-ms:1": { value: "0" },
+    "post-launch-ms:0": { value: "67200" }, "post-launch-ms:1": { value: "157740" },
+    "projected-ms:0": { value: "0" }, "projected-ms:1": { value: "61000" },
+    "unknown:0": { value: "1" }, "unknown:1": { value: "0" },
+    "unverified:0": { value: "2" }, "unverified:1": { value: "1" },
+    "conflicts:0": { value: "1" }, "conflicts:1": { value: "0" },
+    "overlap:0": undefined, "overlap:1": { value: "1" },
+  });
+  const would = await run(cdp, () => [...document.querySelectorAll("#score .would-n")].map((p) => p.textContent));
+  assert.deepEqual(would, [
+    "No planner ran in shadow mode, so nothing is projected.",
+    "1 command the planner would have skipped was skipped inside its job anyway, so it counts once, inside jobs. Never added to time saved.",
+  ]);
+  // "At least" only where a figure is unknown: the PR run has one unknown; its planner was active,
+  // so the unknown can touch its planner and inside-jobs figures but not a shadow projection.
+  const cols = await run(cdp, () => [...document.querySelectorAll("#score .hero-num")].map((n) => ({
+    big: n.querySelector(".big").textContent,
+    least: n.textContent.includes("at least"),
+    chart: [...n.querySelectorAll(".tc .tc-v")].map((t) => t.textContent),
+    would: n.querySelector(".would-v").textContent,
+    counts: n.querySelector(".cov").textContent,
+  })));
+  assert.deepEqual(cols, [
+    { big: "at least1 m 59 s1 m 59 s, 119,200 ms", least: true, chart: ["9 m 25 s", "\u2265 1 m 07 s", "\u2265 52 s", "0 s"], would: "0 s0 s, 0 ms", counts: "1 figure unknown, 2 planner legs unverified, 1 conflicting receipt." },
+    { big: "2 m 38 s2 m 38 s, 157,740 ms", least: false, chart: ["1 m 02 s", "2 m 38 s", "0 s", "1 m 01 s"], would: "1 m 01 s1 m 01 s, 61,000 ms", counts: "0 figures unknown, 1 planner leg unverified, 0 conflicting receipts." },
+  ]);
+  // Every bar of both runs on one scale: 564,812 ms of commands ran in the PR run.
+  const bars = await chartRows(cdp, "#score .tc");
+  for (const b of bars) assert.ok(Math.abs(b.ratio - (Number(b.value) > 0 ? Math.max(0.006, Number(b.value) / 564812) : 0)) < 0.006, `${b.run} ${b.kind} is drawn to scale (${b.ratio})`);
+  // Nothing anywhere shows saved plus would-save, a cross-run sum or a cross-run difference.
+  // Every text node and attribute in the page, chart titles included, apart from the embedded data.
+  const everything = await run(cdp, () => {
+    const out = [];
+    const away = (el) => Boolean(el.closest("#stoop-data, script, style"));
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) if (!away(n.parentElement)) out.push(n.textContent);
+    for (const el of document.body.querySelectorAll("*")) if (!away(el)) for (const a of el.attributes) out.push(a.value);
+    return out.join("\n");
+  });
+  // The sums: queue time saved plus its projection, and each run's time saved and inside-jobs time
+  // added across runs. The differences: time saved, inside-jobs time and command time, run to run.
+  // Each is looked for as a number, with thousands separators and as the report's compact duration.
+  const compact = (ms) => {
+    const tenths = Math.round(ms / 100);
+    if (tenths < 100) return `${(tenths / 10).toFixed(1)} s`;
+    const t = Math.round(ms / 1000);
+    return t < 60 ? `${t} s` : `${Math.floor(t / 60)} m ${String(t % 60).padStart(2, "0")} s`;
+  };
+  const shows = (s) => new RegExp(`(?<![\\d.,]|\\bm |\\bh )${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\d,])`).test(everything);
+  assert.ok(shows(compact(157740)) && shows("157,740") && shows(compact(52000)), "the search finds figures the page does show");
+  for (const ms of [157740 + 61000, 119200 + 157740, 67200 + 157740, 157740 - 119200, 157740 - 67200, 564812 - 61740]) {
+    for (const s of [String(ms), ms.toLocaleString("en-US"), compact(ms)]) assert.ok(!shows(s), `nothing shows ${s}`);
+  }
+  const text = await run(cdp, () => document.body.innerText);
+  assert.doesNotMatch(text, /\bfaster\b|\bslower\b|speed-?up of|\b\d+(\.\d+)?\s?[x\u00d7]\b|\bdifference of\b|[+\u2212]\s?\d/i);
+  assert.match(text, /Would-save is a projection and is never added to time saved/);
+  assert.doesNotMatch(text, /collected before stoop recorded planner time/);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("jobs still running get a banner, count as neither failed nor ran, and names in charts stay text", async () => {
+  const { cdp, problems } = await open(renderReport(savingsReport()).html);
+  const banner = await run(cdp, () => [...document.querySelectorAll("#score .pending")].map((p) => [p.dataset.run, p.dataset.value, p.textContent]));
+  assert.deepEqual(banner, [["1", "2", "Queue: 2 jobs were still running when this report was collected at 2026-11-02 09:44:40 UTC, including the job that wrote it. Nothing they did is counted yet."]]);
+  const m = await markers(cdp);
+  assert.deepEqual(m["runner-s:1"], { value: "1565", jobs: "12", of: "12" }, "runner time is from the 12 finished jobs");
+  assert.deepEqual(m["reran:1"], { value: "4" });
+  const ran = await run(cdp, () => {
+    const row = document.querySelector('#score .tile[data-tile="ran"] .trow[data-run="1"]');
+    return [row.querySelector(".ev").dataset.state, row.querySelector(".ts").textContent];
+  });
+  assert.equal(ran[0], "observed", "a job still running is no gap in runner time");
+  assert.match(ran[1], /runner time from 12 of 12 finished jobs; 2 jobs still running/);
+  const outcome = await run(cdp, () => [...document.querySelectorAll('#savings .gb-outcome button[data-cat="pending"]')].map((b) => [b.dataset.run, b.dataset.value]));
+  assert.deepEqual(outcome, [["0", "0"], ["1", "2"]]);
+  await click(cdp, '.runswitch button[data-run="1"]');
+  const counts = [];
+  for (const id of ["cat-pending", "failed", "no-skip", "gap"]) counts.push(await ledgerCount(cdp, id));
+  assert.deepEqual(counts, ["2", "0", "2", "0"], "two jobs still running, neither failed, neither among the jobs that ran, neither a coverage gap");
+  await click(cdp, '[data-filter="cat-pending"]');
+  assert.deepEqual(await rowSet(cdp, "#rows tr.jobrow", ["job"]), ["213", "214"]);
+  const concl = await run(cdp, () => [...document.querySelectorAll("#rows tr.jobrow .c-concl")].map((td) => [td.textContent, td.classList.contains("bad")]).sort());
+  assert.deepEqual(concl, [["in_progress", false], ["queued", false]]);
+  // A workflow job named like markup is shown as text in the chart and its row, and runs nothing.
+  const named = await run(cdp, (name) => {
+    const row = [...document.querySelectorAll("#savings .ft-row")].find((r) => r.dataset.family === name);
+    return {
+      label: row && row.querySelector(".ft-name b").textContent,
+      titles: row ? [...row.querySelectorAll("svg title")].map((t) => t.textContent) : [],
+      scripts: document.querySelectorAll("#savings script, #score script, svg script").length,
+      pwned: window.__pwned === undefined ? "no" : "yes",
+    };
+  }, HOSTILE_FAMILY);
+  assert.deepEqual(named, { label: HOSTILE_FAMILY, titles: [`${HOSTILE_FAMILY}, PR`, `${HOSTILE_FAMILY}, Queue`], scripts: 0, pwned: "no" });
+  assert.deepEqual(problems, []);
+  cdp.close();
 });
 
 test("every ledger count is exact and filters the explorer to exactly that set", async () => {
@@ -358,8 +591,8 @@ test("a comparison matches only scope and key pairs unique in both runs", async 
   assert.deepEqual(groups["only-b"], keys(20));
   assert.deepEqual(groups.ambiguous, keys(13), "a key that repeats within a run is not compared");
   assert.deepEqual(groups["no-scope"], keys(16, 16), "a command without a scope is not compared");
-  const between = await run(cdp, () => [...document.querySelectorAll("#answers .ans")].pop().querySelector(".fig b").textContent);
-  assert.equal(between, "5");
+  const between = await run(cdp, () => { const p = document.querySelector("#score .between"); return [p.dataset.value, p.querySelector("b").textContent]; });
+  assert.deepEqual(between, ["5", "5 commands"]);
   const text = await run(cdp, () => document.body.innerText);
   assert.match(text, /does not show which pass the Queue run used/);
   assert.deepEqual(problems, []);
@@ -371,14 +604,14 @@ test("missing evidence reads as unknown, never as zero or clear", async () => {
   assert.deepEqual(problems, []);
   const page = await run(cdp, () => ({
     notes: [...document.querySelectorAll("#problems li")].map((li) => li.textContent),
-    states: [...document.querySelectorAll("#answers .ev")].map((e) => e.dataset.state),
+    states: [...document.querySelectorAll("#score .tile .ev")].map((e) => e.dataset.state),
     planner: document.querySelector("#planner .planstate .word").textContent,
     timeline: document.querySelector("#timeline .empty")?.textContent ?? null,
     times: [...document.querySelectorAll("#rows tr.jobrow .c-time")].map((td) => td.textContent),
     jobs: [...document.querySelectorAll("#rows tr.jobrow")].map((r) => r.dataset.job).sort(),
     elapsed: [...document.querySelectorAll("#timeline .stat b")].map((b) => b.textContent),
   }));
-  for (const expected of [/timestamp that is not ISO UTC/, /no known coverage value/, /without a valid ID and name was left out/, /appears more than once/, /command time without a source/]) {
+  for (const expected of [/timestamp that is not ISO UTC/, /without a valid ID and name was left out/, /appears more than once/, /command time without a source/]) {
     assert.ok(page.notes.some((n) => expected.test(n)), `notes report ${expected}`);
   }
   assert.deepEqual(page.jobs, ["301", "302", "303"], "the invalid and duplicate records are left out");
@@ -397,6 +630,27 @@ test("a file that cannot be read says so and shows nothing else", async () => {
     [{}, { schema: "stoop.ci.report/1", repo: "../x", runs: [] }, /valid OWNER\/REPO/],
     [{}, { schema: "stoop.ci.report/1", repo: REPO, runs: [] }, /one or two runs/],
     [{}, { schema: "stoop.ci.report/1", repo: REPO, runs: [{ id: -1, attempt: 1 }] }, /no valid run ID/],
+    // A savings record, a coverage value or a planner leg's commands that stoop would not write.
+    ...[
+      (s) => ({ ...s, realized_ms: s.realized_ms + 1 }),
+      (s) => ({ ...s, planner_ms: -1, realized_ms: s.post_launch_ms - 1 }),
+      (s) => ({ ...s, projected_ms: 1.5 }),
+      (s) => ({ ...s, unknown: "1" }),
+      ({ conflicts, ...s }) => s,
+      () => [1],
+    ].map((edit) => [{}, withRun(savingsReport(), 0, (r) => { r.savings = edit(r.savings); }), /savings record stoop would not write/]),
+    [{}, withRun(savingsReport(), 0, (r) => { r.jobs[1].coverage = "bogus"; }), /Job 102 has a coverage value stoop does not write/],
+    [{}, withRun(savingsReport(), 1, (r) => { r.jobs[12].coverage = undefined; }), /Job 213 has a coverage value stoop does not write/],
+    ...[
+      (e) => ({ ...e, would_skip: false, decision: "run" }),
+      (e) => ({ ...e, commands: { key: key(21), ms: 1 } }),
+      (e) => ({ ...e, commands: Array.from({ length: 257 }, (_, n) => ({ key: key(1000 + n), ms: 1 })) }),
+      (e) => ({ ...e, commands: [{ key: "has space", ms: 1 }] }),
+      (e) => ({ ...e, commands: [{ key: key(21), ms: 1 }, { key: key(21), ms: 2 }] }),
+      (e) => ({ ...e, commands: [{ key: key(21), ms: 1.5 }] }),
+      (e) => ({ ...e, commands: [{ key: key(21), ms: -1 }] }),
+      (e) => ({ ...e, commands: [{ key: key(21) }] }),
+    ].map((edit) => [{}, withRun(savingsReport(), 0, (r) => { r.plan.entries[0] = edit(r.plan.entries[0]); }), /planner decision lists commands stoop would not write/]),
   ];
   for (const [options, data, message] of cases) {
     const { cdp, problems } = await open(renderReport(data, options).html);
@@ -416,6 +670,27 @@ test("a file that cannot be read says so and shows nothing else", async () => {
     cdp.close();
   }
 });
+
+// SVG chart text is laid out by hand, so measure it: in the time charts a row's label and value
+// must not meet and must stay inside the chart; in the workflow job charts a value must sit right
+// of its bar's track and inside the chart.
+function chartFit() {
+  const bad = [];
+  const box = (el) => el.getBoundingClientRect();
+  for (const g of document.querySelectorAll("svg.tc g.tc-r, svg.fc g.fl")) {
+    const svg = box(g.ownerSVGElement);
+    if (!svg.width) continue;
+    const texts = [...g.querySelectorAll("text")];
+    const value = texts.at(-1);
+    if (!value) continue;
+    const v = box(value);
+    const where = `${g.ownerSVGElement.getAttribute("class")} ${g.dataset.run}/${g.dataset.kind}: ${value.textContent}`;
+    if (v.right > svg.right + 0.5 || v.left < svg.left - 0.5) bad.push(`${where} leaves its chart`);
+    const before = g.classList.contains("tc-r") ? texts[0] : g.querySelector(".fl-t, .fl-f");
+    if (before && before !== value && box(before).right + 2 > v.left) bad.push(`${where} meets ${before.textContent || "its bar"}`);
+  }
+  return bad;
+}
 
 // No page-level sideways scroll, nothing past the viewport outside the map's own scroller, no
 // clipped text, and text contrast of at least 4.5:1 (3:1 for large text) against its background.
@@ -458,6 +733,7 @@ test("desktop, laptop and mobile layouts stay inside the viewport and legible, i
     [singleReport, DESKTOP, false], [singleReport, LAPTOP, false], [singleReport, MOBILE, false],
     [comparisonReport, DESKTOP, false], [comparisonReport, MOBILE, false], [missingReport, MOBILE, false],
     [singleReport, DESKTOP, true], [comparisonReport, MOBILE, true],
+    [savingsReport, DESKTOP, false], [savingsReport, LAPTOP, false], [savingsReport, MOBILE, true],
   ];
   for (const [make, view, dark] of views) {
     const { cdp, problems } = await open(renderReport(make()).html, view, { dark });
@@ -471,6 +747,7 @@ test("desktop, laptop and mobile layouts stay inside the viewport and legible, i
       assert.deepEqual(m.offenders, [], `${label}, ${stage}: elements past the viewport`);
       assert.deepEqual(m.clipped, [], `${label}, ${stage}: clipped text`);
       assert.deepEqual(m.contrast, [], `${label}, ${stage}: low contrast text`);
+      assert.deepEqual(await run(cdp, chartFit), [], `${label}, ${stage}: chart text collides or leaves its chart`);
     };
     await check("a job record open");
     await click(cdp, "#fampanel .go:last-child");

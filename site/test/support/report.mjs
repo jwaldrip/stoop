@@ -147,14 +147,17 @@ export function comparisonRun() {
     const end = Math.round(2000 + offset(j.completed) * 0.6);
     return { ...j, id, started: at(start), completed: at(end), seconds: end - start };
   };
-  const counted = (commands) => totals({
+  // saved_ms is given per job, as stoop's totals line reports it; it is not derived from prior_ms here.
+  const counted = (commands, saved = 0) => totals({
     commands: commands.length,
     skipped: commands.filter((c) => c.decision === "skip").length,
     ran: commands.filter((c) => c.decision === "run").length,
     exited_early: commands.filter((c) => c.decision === "early").length,
     command_ms: commands.reduce((a, c) => a + (c.ms ?? 0), 0),
+    saved_ms: saved,
   });
-  const set = (name, id, commands, over = {}) => ({ ...shift(byName.get(name), id), commands, totals: counted(commands), ...over });
+  const SAVED = { lint: 4100, typecheck: 640, build: 40800, "test (1/6)": 59000, "test (2/6)": 2900, "test (3/6)": 27000, "test (4/6)": 11500, cleanup: 300 };
+  const set = (name, id, commands, over = {}) => ({ ...shift(byName.get(name), id), commands, totals: counted(commands, SAVED[name] ?? 0), ...over });
   return {
     id: run, attempt: 2, event: "merge_group", workflow: "CI",
     sha: "b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f80", checkout: null,
@@ -168,7 +171,7 @@ export function comparisonRun() {
       set("test (2/6)", 206, [cmd(9, "skip"), cmd(10, "run", { reason: "changed-env", ms: 1800, source: "measured" })]),
       set("test (3/6)", 207, [cmd(11, "skip"), cmd(12, "skip")]),
       set("test (4/6)", 208, [cmd(13, "skip")], { coverage: "complete", version: "0.17.0" }),
-      { ...shift(byName.get("test (4/6)"), 209), name: "test (5/6)", commands: [cmd(13, "skip")], totals: counted([cmd(13, "skip")]), coverage: "complete", version: "0.17.0" },
+      { ...shift(byName.get("test (4/6)"), 209), name: "test (5/6)", commands: [cmd(13, "skip")], totals: counted([cmd(13, "skip")], 11500), coverage: "complete", version: "0.17.0" },
       set("e2e", 210, [cmd(14, "run", { reason: "forced", ms: 59000, source: "measured" })], { conclusion: "success", guards: {} }),
       { ...shift(byName.get("lint"), 211), name: "smoke", family: "smoke", needs: ["build"], commands: [cmd(20, "run", { reason: "no-candidate", ms: 640, source: "measured" })], totals: counted([cmd(20, "run", { ms: 640 })]) },
       set("cleanup", 212, [cmd(16, "skip")]),
@@ -186,7 +189,66 @@ export function comparisonRun() {
 }
 
 export const singleReport = () => ({ schema: "stoop.ci.report/1", repo: REPO, runs: [baselineRun()] });
+// Totals that report zero saved time: a genuine zero, which must read as zero rather than unknown.
+export function zeroReport() {
+  const run = baselineRun();
+  run.id = 9100000010;
+  run.plan = { state: "absent", warnings: [], entries: [] };
+  run.warnings = [];
+  run.jobs = run.jobs.filter((j) => [101, 103, 106, 107, 110].includes(j.id)).map((j) => ({
+    ...j,
+    totals: j.totals && { ...j.totals, saved_ms: 0, skipped: 0 },
+    commands: j.commands.map((c) => ({ ...c, decision: "run", reason: c.reason ?? "no-candidate" })),
+  }));
+  return { schema: "stoop.ci.report/1", repo: REPO, runs: [run] };
+}
 export const comparisonReport = () => ({ schema: "stoop.ci.report/1", repo: REPO, runs: [baselineRun(), comparisonRun()] });
+
+// A workflow job name that would close the chart if it were ever parsed as markup.
+export const HOSTILE_FAMILY = "</svg><script>window.__pwned=1</script>";
+
+// The same two runs as stoop now writes them: the planner's receipts carry the recorded time of
+// their commands, the plan lists the jobs whose logs carried receipts, the queue run was still
+// going when its own last job collected it, and each run has the savings record stoop computes.
+// The records follow stoop's rules for these jobs:
+// - PR run: planner 31,000 + 21,000 ms from leg-5; leg-6 and leg-r have no usable log (unverified);
+//   a job named build started (conflict); jobs add 5,300 + 900 + 61,000 ms; test (4/6) skipped
+//   with no saved_ms (unknown).
+// - Queue run: shadow leg-e matches e2e, which ran its command (61,000 ms projected); shadow leg-5
+//   matches test (5/6), which skipped its command itself (overlap); leg-6 matches no job (unverified).
+export function savingsReport() {
+  const a = baselineRun();
+  a.observed = at(1130);
+  a.pending = 0;
+  a.plan.jobs = [101];
+  const legs = {
+    "leg-5": [{ key: key(21), ms: 31000 }, { key: key(22), ms: 21000 }],
+    "leg-6": [{ key: key(23), ms: 9000 }],
+    "leg-b": [{ key: key(4), ms: 41000 }],
+    "leg-r": [{ key: key(24), ms: null }],
+  };
+  a.plan.entries = a.plan.entries.map((e) => ({ ...e, commands: legs[e.key] ?? null }));
+  a.savings = { realized_ms: 119200, planner_ms: 52000, post_launch_ms: 67200, projected_ms: 0, overlap_commands: 0, unknown: 1, unverified: 2, conflicts: 1 };
+
+  const b = comparisonRun();
+  b.conclusion = "in_progress";
+  b.completed = null;
+  b.observed = at(2680);
+  b.pending = 2;
+  b.jobs = b.jobs.map((j) => (j.name === "smoke" ? { ...j, family: HOSTILE_FAMILY } : j));
+  b.jobs.push(
+    { id: 213, name: "summary", family: "summary", needs: ["e2e", "test"], scope: null, version: null, conclusion: "in_progress", started: at(2660), completed: null, seconds: null, coverage: "pending", reporter: true, totals: null, commands: [], guards: {}, warnings: [] },
+    { id: 214, name: "deploy", family: "deploy", needs: ["summary"], scope: null, version: null, conclusion: "queued", started: null, completed: null, seconds: null, coverage: "pending", totals: null, commands: [], guards: {}, warnings: [] },
+  );
+  b.plan.jobs = [201];
+  b.plan.entries = [
+    { job: "test", name: "test (5/6)", key: "leg-5", decision: "run", would_skip: true, reason: "proved", log: jobUrl(9100000001, 9200000005), commands: [{ key: key(13), ms: 12000 }] },
+    { job: "test", name: "test (6/6)", key: "leg-6", decision: "run", would_skip: true, reason: "proved", log: jobUrl(9100000001, 9200000006), commands: [{ key: key(23), ms: 9000 }] },
+    { job: "e2e", name: "e2e", key: "leg-e", decision: "run", would_skip: true, reason: "proved", log: jobUrl(9100000001, 9200000010), commands: [{ key: key(14), ms: 61000 }] },
+  ];
+  b.savings = { realized_ms: 157740, planner_ms: 0, post_launch_ms: 157740, projected_ms: 61000, overlap_commands: 1, unknown: 0, unverified: 1, conflicts: 0 };
+  return { schema: "stoop.ci.report/1", repo: REPO, runs: [a, b] };
+}
 
 // A run where most evidence is missing or malformed.
 export function missingReport() {
@@ -198,7 +260,7 @@ export function missingReport() {
       jobs: [
         { id: 301, name: "build", family: "build", needs: [], scope: null, version: null, conclusion: "success", started: "2026-11-02T10:00:00Z", completed: null, seconds: null, coverage: "partial", totals: { commands: 4, skipped: 1, mode: "on" }, commands: [], guards: {}, warnings: [] },
         { id: 302, name: "test", family: "test", needs: null, scope: null, version: null, conclusion: "success", started: "yesterday", completed: null, seconds: null, coverage: "unavailable", totals: null, commands: [], guards: {}, warnings: [] },
-        { id: 303, name: "lint", family: "lint", needs: ["build"], scope: null, version: null, conclusion: "success", started: null, completed: null, seconds: null, coverage: "bogus", totals: null, commands: [{ key: key(40), decision: "run", reason: null, ms: 500, source: null, lookup_ms: null, prior_ms: null, replay: null, shared: null, guard: null }], guards: {}, warnings: [] },
+        { id: 303, name: "lint", family: "lint", needs: ["build"], scope: null, version: null, conclusion: "success", started: null, completed: null, seconds: null, coverage: "unavailable", totals: null, commands: [{ key: key(40), decision: "run", reason: null, ms: 500, source: null, lookup_ms: null, prior_ms: null, replay: null, shared: null, guard: null }], guards: {}, warnings: [] },
         { id: 0, name: "dropped", family: "x", needs: [], commands: [] },
         { id: 301, name: "duplicate", family: "build", needs: [], coverage: "complete", commands: [] },
       ],
