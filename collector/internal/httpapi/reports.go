@@ -179,7 +179,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path != "/v1/reports" {
-		if r.URL.Path == "/v1/totals" || strings.HasPrefix(r.URL.Path, "/b/") {
+		if r.URL.Path == "/v1/totals" || strings.HasPrefix(r.URL.Path, "/b/") || strings.HasPrefix(r.URL.Path, "/r/") {
 			h.read(w, r)
 			return
 		}
