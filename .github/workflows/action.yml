@@ -435,12 +435,52 @@ jobs:
           path: target/release
       - run: |
           chmod +x target/release/stoop
-          nohup env -u RUNNER_TRACKING_ID node -e "require('http').createServer((req,res)=>{req.resume();res.writeHead(204);res.end()}).listen(18991,'127.0.0.1')" >"$RUNNER_TEMP/stoop-capture.log" 2>&1 &
-          for attempt in {1..20}; do
-            if curl --noproxy '*' -fsS http://127.0.0.1:18991/ >/dev/null; then break; fi
-            if [ "$attempt" = 20 ]; then cat "$RUNNER_TEMP/stoop-capture.log"; exit 1; fi
-            sleep 0.1
-          done
+          node <<'NODE'
+          const { spawn } = require('node:child_process');
+          const fs = require('node:fs');
+          const logPath = `${process.env.RUNNER_TEMP}/stoop-capture.log`;
+          const log = fs.openSync(logPath, 'w');
+          const env = { ...process.env };
+          delete env.RUNNER_TRACKING_ID;
+          const code = `
+            const http = require('node:http');
+            http.createServer((req, res) => {
+              req.resume();
+              res.writeHead(204);
+              res.end();
+            }).listen(18991, '127.0.0.1', () => process.send('ready'));
+          `;
+          const server = spawn(process.execPath, ['-e', code], {
+            detached: true,
+            env,
+            stdio: ['ignore', 'ignore', log, 'ipc'],
+          });
+          fs.closeSync(log);
+          let ready = false;
+          server.once('message', (message) => {
+            if (message !== 'ready') {
+              console.error('Unexpected capture server readiness message');
+              process.exitCode = 1;
+              server.kill();
+              return;
+            }
+            ready = true;
+            server.disconnect();
+            server.unref();
+            console.log('Capture server listening');
+          });
+          server.once('error', (error) => {
+            console.error(error);
+            process.exitCode = 1;
+          });
+          server.once('exit', (code, signal) => {
+            if (!ready) {
+              console.error(`Capture server exited before listening: ${code ?? signal}`);
+              console.error(fs.readFileSync(logPath, 'utf8'));
+              process.exitCode = 1;
+            }
+          });
+          NODE
       - uses: ./
         with:
           binary: target/release/stoop
