@@ -40,6 +40,15 @@ type Metrics struct {
 	LongestUnchangedS int64 `json:"longest_unchanged_s"`
 	InputsChecked     int64 `json:"inputs_checked"`
 }
+type Timed struct {
+	Jobs       int64 `json:"jobs"`
+	Checks     int64 `json:"checks"`
+	SavedMS    int64 `json:"saved_ms"`
+	OverheadMS int64 `json:"overhead_ms"`
+	NetSavedMS int64 `json:"net_saved_ms"`
+	BaselineMS int64 `json:"baseline_ms"`
+}
+
 type Window struct {
 	From         string `json:"from"`
 	To           string `json:"to"`
@@ -48,6 +57,7 @@ type Window struct {
 	JobsSkipping int64  `json:"jobs_skipping"`
 	Metrics
 	Developer Metrics `json:"developer"`
+	Timed     *Timed  `json:"timed,omitempty"`
 }
 type SinceWindow struct {
 	Window
@@ -71,6 +81,7 @@ type Badge struct{ JSON, SVG []byte }
 
 type accumulator struct {
 	sums             [8]big.Int
+	timed            [5]big.Int
 	largest, longest int64
 }
 
@@ -84,6 +95,16 @@ func (a *accumulator) add(v store.Agg) error {
 		}
 		value.SetInt64(n)
 		a.sums[i].Add(&a.sums[i], &value)
+	}
+	if !store.ValidTimed(v.Timed, v) {
+		return store.ErrBadDoc
+	}
+	for i, n := range []int64{v.Timed.Jobs, v.Timed.Checks, v.Timed.SavedMS, v.Timed.OverheadMS, v.Timed.BaselineMS} {
+		value.SetInt64(n)
+		a.timed[i].Add(&a.timed[i], &value)
+		if a.timed[i].Cmp(maxBound) > 0 {
+			return store.ErrBadDoc
+		}
 	}
 	if c.LargestSavedMS < 0 || c.LongestUnchangedS < 0 {
 		return store.ErrBadDoc
@@ -115,6 +136,12 @@ func (a *accumulator) metrics() Metrics {
 
 func (a *accumulator) window(from, to string, projects *int64, dev *accumulator) Window {
 	return Window{From: from, To: to, Projects: projects, Jobs: clamp(&a.sums[0]), JobsSkipping: clamp(&a.sums[1]), Metrics: a.metrics(), Developer: dev.metrics()}
+}
+
+func (a *accumulator) timing() *Timed {
+	var net big.Int
+	net.Sub(&a.timed[2], &a.timed[3])
+	return &Timed{Jobs: clamp(&a.timed[0]), Checks: clamp(&a.timed[1]), SavedMS: clamp(&a.timed[2]), OverheadMS: clamp(&a.timed[3]), NetSavedMS: clamp(&net), BaselineMS: clamp(&a.timed[4])}
 }
 
 func date(t time.Time) string { return t.UTC().Format("2006-01-02") }
@@ -723,6 +750,9 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 			completeFrom = start
 		}
 	}
+	lastWindow := lastCI.window(from, to, &projects, &lastDev)
+	lastWindow.Timed = lastCI.timing()
 	since := SinceWindow{Window: allCI.window(start, to, nil, &allDev), Complete: cp.Unverified == 0 && pending == 0, CompleteFrom: completeFrom, UnverifiedDays: cp.Unverified, PendingDays: pending}
-	return Response{V: 1, AsOf: now.Format(time.RFC3339), Last30: lastCI.window(from, to, &projects, &lastDev), Since: since}, nil
+	since.Timed = allCI.timing()
+	return Response{V: 1, AsOf: now.Format(time.RFC3339), Last30: lastWindow, Since: since}, nil
 }

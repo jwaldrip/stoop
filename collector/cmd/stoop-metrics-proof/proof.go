@@ -182,7 +182,7 @@ func (doc *badgeDocument) decodeChecked(body []byte, empty bool) error {
 		return errors.New("invalid badge JSON")
 	}
 	encoded, err := json.Marshal(doc)
-	if err != nil || !bytes.Equal(encoded, body) || doc.V != 1 || doc.Last30.Projects != nil {
+	if err != nil || !bytes.Equal(encoded, body) || doc.V != 1 || doc.Last30.Projects != nil || doc.Last30.Timed != nil {
 		return errors.New("invalid badge shape")
 	}
 	asof, err := time.Parse(time.RFC3339, doc.AsOf)
@@ -219,6 +219,16 @@ func (p runner) readTotals(ctx context.Context) (time.Time, error) {
 	canonical, err := json.Marshal(doc)
 	if err != nil || !bytes.Equal(canonical, body) || doc.V != 1 {
 		return time.Time{}, errors.New("invalid totals shape")
+	}
+	for _, w := range []totals.Window{doc.Last30, doc.Since.Window} {
+		t := w.Timed
+		if t == nil || t.Jobs < 0 || t.Jobs > w.Jobs || t.Checks < t.Jobs || t.Checks > w.Checks ||
+			t.SavedMS < 0 || t.SavedMS > w.SavedMS || t.OverheadMS < 0 || t.OverheadMS > w.OverheadMS ||
+			t.SavedMS > 9_007_199_254_740_991 || t.OverheadMS > 9_007_199_254_740_991 ||
+			t.BaselineMS < t.SavedMS || t.BaselineMS > 9_007_199_254_740_991 || t.NetSavedMS != t.SavedMS-t.OverheadMS ||
+			(t.Jobs == 0 && *t != (totals.Timed{})) {
+			return time.Time{}, errors.New("invalid timed totals")
+		}
 	}
 	return checkedFreshTime(doc.AsOf, start, end)
 }
