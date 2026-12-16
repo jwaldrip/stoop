@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "max_bytes": 262144,
+  "unknown_fields": "reject",
+  "duplicate_fields": "reject",
+  "required": ["v", "mode", "run", "totals", "savings", "commands", "truncated"],
+  "fields": {
+    "v": {"kind":"integer", "min":1, "max":1},
+    "mode": {"kind":"enum", "values":["public","private"]},
+    "run": {"kind":"object", "fields": {
+      "id":{"kind":"integer","min":1,"max":9007199254740991},
+      "attempt":{"kind":"integer","min":1,"max":10000},
+      "workflow_id":{"kind":"integer","min":1,"max":9007199254740991},
+      "head_sha":{"kind":"hex","length":40},
+      "event":{"kind":"enum","values":["push","pull_request","pull_request_target","merge_group","schedule","workflow_dispatch","other"]},
+      "ref_kind":{"kind":"enum","values":["pull_request","merge_queue","branch","tag","other"]},
+      "pr_number":{"kind":"nullable_integer","min":1,"max":9007199254740991},
+      "started_at":{"kind":"integer","min":0,"max":9007199254740991},
+      "updated_at":{"kind":"integer","min":0,"max":9007199254740991},
+      "conclusion":{"kind":"enum","values":["success","failure","cancelled","timed_out","skipped","neutral","action_required","startup_failure","other"]}
+    }},
+    "totals":{"kind":"object","fields":{
+      "jobs":{"kind":"count","max":10000},"tracked":{"kind":"count"},"partial":{"kind":"count"},"unavailable":{"kind":"count"},"untracked":{"kind":"count"},"not_run":{"kind":"count"},"pending":{"kind":"count"},"commands":{"kind":"count"},"skipped":{"kind":"count"},"ran":{"kind":"count"},"exited_early":{"kind":"count"},"failed":{"kind":"count"},"command_ms":{"kind":"duration"},"lookup_ms":{"kind":"duration"},"runner_ms":{"kind":"duration"}
+    }},
+    "savings":{"kind":"object","fields":{
+      "realized_ms":{"kind":"duration"},"planner_ms":{"kind":"duration"},"post_launch_ms":{"kind":"duration"},"projected_ms":{"kind":"duration"},"overlap_commands":{"kind":"count"},"unknown":{"kind":"count"},"unverified":{"kind":"count"},"conflicts":{"kind":"count"}
+    }},
+    "commands":{"kind":"nullable_array","max_items":1024,"items":{"kind":"object","fields":{
+      "cmd":{"kind":"hex","length":32},"decision":{"kind":"enum","values":["run","skip","early","unknown"]},"ms":{"kind":"nullable_safe_integer"},"lookup_ms":{"kind":"nullable_safe_integer"},"prior_ms":{"kind":"nullable_safe_integer"}
+    }}},
+    "truncated":{"kind":"boolean"}
+  },
+  "bounds":{"count":{"min":0,"max":1000000},"duration":{"min":0,"max":4320000000000},"nullable_safe_integer":{"min":0,"max":9007199254740991}},
+  "rules":["all fields are required", "updated_at >= started_at", "tracked + partial + unavailable + untracked + not_run + pending = jobs", "skipped + ran + exited_early <= commands", "failed <= commands", "realized_ms = planner_ms + post_launch_ms", "post_launch_ms > 0 requires skipped + exited_early > 0", "truncated requires 1024 command entries"]
+}

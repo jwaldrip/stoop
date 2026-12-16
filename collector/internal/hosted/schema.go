@@ -1,0 +1,256 @@
+package hosted
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"reflect"
+	"regexp"
+)
+
+// RunRecord is the closed, sanitized hosted-run wire format.
+type RunRecord struct {
+	V         int64     `json:"v" firestore:"v"`
+	Mode      string    `json:"mode" firestore:"mode"`
+	Run       Run       `json:"run" firestore:"run"`
+	Totals    Totals    `json:"totals" firestore:"totals"`
+	Savings   Savings   `json:"savings" firestore:"savings"`
+	Commands  []Command `json:"commands" firestore:"commands"`
+	Truncated bool      `json:"truncated" firestore:"truncated"`
+}
+type Run struct {
+	ID         int64  `json:"id" firestore:"id"`
+	Attempt    int64  `json:"attempt" firestore:"attempt"`
+	WorkflowID int64  `json:"workflow_id" firestore:"workflow_id"`
+	HeadSHA    string `json:"head_sha" firestore:"head_sha"`
+	Event      string `json:"event" firestore:"event"`
+	RefKind    string `json:"ref_kind" firestore:"ref_kind"`
+	PRNumber   *int64 `json:"pr_number" firestore:"pr_number"`
+	StartedAt  int64  `json:"started_at" firestore:"started_at"`
+	UpdatedAt  int64  `json:"updated_at" firestore:"updated_at"`
+	Conclusion string `json:"conclusion" firestore:"conclusion"`
+}
+type Totals struct {
+	Jobs        int64 `json:"jobs" firestore:"jobs"`
+	Tracked     int64 `json:"tracked" firestore:"tracked"`
+	Partial     int64 `json:"partial" firestore:"partial"`
+	Unavailable int64 `json:"unavailable" firestore:"unavailable"`
+	Untracked   int64 `json:"untracked" firestore:"untracked"`
+	NotRun      int64 `json:"not_run" firestore:"not_run"`
+	Pending     int64 `json:"pending" firestore:"pending"`
+	Commands    int64 `json:"commands" firestore:"commands"`
+	Skipped     int64 `json:"skipped" firestore:"skipped"`
+	Ran         int64 `json:"ran" firestore:"ran"`
+	ExitedEarly int64 `json:"exited_early" firestore:"exited_early"`
+	Failed      int64 `json:"failed" firestore:"failed"`
+	CommandMS   int64 `json:"command_ms" firestore:"command_ms"`
+	LookupMS    int64 `json:"lookup_ms" firestore:"lookup_ms"`
+	RunnerMS    int64 `json:"runner_ms" firestore:"runner_ms"`
+}
+type Savings struct {
+	RealizedMS      int64 `json:"realized_ms" firestore:"realized_ms"`
+	PlannerMS       int64 `json:"planner_ms" firestore:"planner_ms"`
+	PostLaunchMS    int64 `json:"post_launch_ms" firestore:"post_launch_ms"`
+	ProjectedMS     int64 `json:"projected_ms" firestore:"projected_ms"`
+	OverlapCommands int64 `json:"overlap_commands" firestore:"overlap_commands"`
+	Unknown         int64 `json:"unknown" firestore:"unknown"`
+	Unverified      int64 `json:"unverified" firestore:"unverified"`
+	Conflicts       int64 `json:"conflicts" firestore:"conflicts"`
+}
+type Command struct {
+	Cmd      string `json:"cmd" firestore:"cmd"`
+	Decision string `json:"decision" firestore:"decision"`
+	MS       *int64 `json:"ms" firestore:"ms"`
+	LookupMS *int64 `json:"lookup_ms" firestore:"lookup_ms"`
+	PriorMS  *int64 `json:"prior_ms" firestore:"prior_ms"`
+}
+
+const (
+	maxSafeInteger  int64 = 9007199254740991
+	maxCount        int64 = 1000000
+	maxMilliseconds int64 = 4320000000000
+)
+
+var (
+	sha40    = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	digest32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// parseValue rejects duplicate object keys at every depth before decoding.
+func parseValue(d *json.Decoder) (interface{}, error) {
+	tok, err := d.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil
+	}
+	switch delim {
+	case '{':
+		out := map[string]interface{}{}
+		for d.More() {
+			t, err := d.Token()
+			if err != nil {
+				return nil, err
+			}
+			k, ok := t.(string)
+			if !ok {
+				return nil, fmt.Errorf("invalid object key")
+			}
+			if _, exists := out[k]; exists {
+				return nil, fmt.Errorf("duplicate field")
+			}
+			v, err := parseValue(d)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = v
+		}
+		_, err = d.Token()
+		return out, err
+	case '[':
+		out := []interface{}{}
+		for d.More() {
+			v, err := parseValue(d)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		_, err = d.Token()
+		return out, err
+	default:
+		return nil, fmt.Errorf("invalid JSON")
+	}
+}
+
+// requiredShape distinguishes absent fields and invalid nulls from zero values.
+func requiredShape(value interface{}, typ reflect.Type) error {
+	if typ.Kind() == reflect.Ptr {
+		if value == nil {
+			return nil
+		}
+		return requiredShape(value, typ.Elem())
+	}
+	if value == nil {
+		if typ.Kind() == reflect.Slice {
+			return nil
+		}
+		return fmt.Errorf("unexpected null")
+	}
+	switch typ.Kind() {
+	case reflect.Struct:
+		obj, ok := value.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("expected object")
+		}
+		if len(obj) != typ.NumField() {
+			return fmt.Errorf("missing or unknown field")
+		}
+		for i := range typ.NumField() {
+			field := typ.Field(i)
+			name := field.Tag.Get("json")
+			v, exists := obj[name]
+			if !exists {
+				return fmt.Errorf("missing field %s", name)
+			}
+			if err := requiredShape(v, field.Type); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		}
+	case reflect.Slice:
+		arr, ok := value.([]interface{})
+		if !ok {
+			return fmt.Errorf("expected array")
+		}
+		for _, item := range arr {
+			if err := requiredShape(item, typ.Elem()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func oneOf(value string, allowed ...string) bool {
+	for _, candidate := range allowed {
+		if value == candidate {
+			return true
+		}
+	}
+	return false
+}
+func bounded(value, max int64) bool { return value >= 0 && value <= max }
+
+// DecodeRun rejects unknown, missing and duplicate fields, unsanitized strings,
+// non-integral numbers, and inconsistent counters.
+func DecodeRun(raw []byte) (RunRecord, error) {
+	var rec RunRecord
+	if len(raw) > 256*1024 {
+		return rec, fmt.Errorf("body too large")
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	shape, err := parseValue(d)
+	if err != nil {
+		return rec, err
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return rec, fmt.Errorf("trailing JSON")
+	}
+	if err := requiredShape(shape, reflect.TypeOf(rec)); err != nil {
+		return rec, err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&rec); err != nil {
+		return RunRecord{}, err
+	}
+	r, t, s := rec.Run, rec.Totals, rec.Savings
+	if rec.V != 1 || !oneOf(rec.Mode, "public", "private") ||
+		r.ID < 1 || r.ID > maxSafeInteger || r.WorkflowID < 1 || r.WorkflowID > maxSafeInteger ||
+		r.Attempt < 1 || r.Attempt > 10000 || !sha40.MatchString(r.HeadSHA) ||
+		!oneOf(r.Event, "push", "pull_request", "pull_request_target", "merge_group", "schedule", "workflow_dispatch", "other") ||
+		!oneOf(r.RefKind, "pull_request", "merge_queue", "branch", "tag", "other") ||
+		!oneOf(r.Conclusion, "success", "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", "startup_failure", "other") ||
+		!bounded(r.StartedAt, maxSafeInteger) || !bounded(r.UpdatedAt, maxSafeInteger) || r.UpdatedAt < r.StartedAt ||
+		(r.PRNumber != nil && (*r.PRNumber < 1 || *r.PRNumber > maxSafeInteger)) {
+		return RunRecord{}, fmt.Errorf("invalid run")
+	}
+	counts := []int64{t.Tracked, t.Partial, t.Unavailable, t.Untracked, t.NotRun, t.Pending, t.Commands, t.Skipped, t.Ran, t.ExitedEarly, t.Failed, s.OverlapCommands, s.Unknown, s.Unverified, s.Conflicts}
+	if !bounded(t.Jobs, 10000) {
+		return RunRecord{}, fmt.Errorf("invalid jobs")
+	}
+	for _, count := range counts {
+		if !bounded(count, maxCount) {
+			return RunRecord{}, fmt.Errorf("invalid count")
+		}
+	}
+	for _, ms := range []int64{t.CommandMS, t.LookupMS, t.RunnerMS, s.RealizedMS, s.PlannerMS, s.PostLaunchMS, s.ProjectedMS} {
+		if !bounded(ms, maxMilliseconds) {
+			return RunRecord{}, fmt.Errorf("invalid duration")
+		}
+	}
+	if t.Tracked+t.Partial+t.Unavailable+t.Untracked+t.NotRun+t.Pending != t.Jobs ||
+		t.Skipped+t.Ran+t.ExitedEarly > t.Commands || t.Failed > t.Commands ||
+		s.RealizedMS != s.PlannerMS+s.PostLaunchMS ||
+		(s.PostLaunchMS > 0 && t.Skipped+t.ExitedEarly == 0) {
+		return RunRecord{}, fmt.Errorf("inconsistent totals")
+	}
+	if len(rec.Commands) > 1024 || (rec.Truncated && len(rec.Commands) != 1024) {
+		return RunRecord{}, fmt.Errorf("invalid command cap")
+	}
+	for _, c := range rec.Commands {
+		if !digest32.MatchString(c.Cmd) || !oneOf(c.Decision, "run", "skip", "early", "unknown") {
+			return RunRecord{}, fmt.Errorf("invalid command")
+		}
+		for _, p := range []*int64{c.MS, c.LookupMS, c.PriorMS} {
+			if p != nil && !bounded(*p, maxSafeInteger) {
+				return RunRecord{}, fmt.Errorf("invalid command duration")
+			}
+		}
+	}
+	return rec, nil
+}
