@@ -198,11 +198,10 @@ test("job scripts preserve check results when sharing fails and flush failed che
 test("the verbatim agent guide recommends the same published Action as the README", () => {
   const guide = read("AGENTS.md");
   assert.equal(guide, readFileSync(join(SITE, "static", "AGENTS.md"), "utf8"));
-  // Both pins move after publication. The Cargo version can be ahead during a release.
-  const pin = /jwaldrip\/stoop@v\d+\.\d+\.\d+/g;
+  const pin = /jwaldrip\/stoop@v0\b/g;
   const readme = readFileSync(join(SITE, "..", "README.md"), "utf8");
   const expected = readme.match(pin);
-  assert.ok(expected, "README names a published release");
+  assert.ok(expected, "README names the moving major tag");
   assert.deepEqual(guide.match(pin), expected);
 });
 
