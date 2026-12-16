@@ -51,19 +51,22 @@ func TestReverseCommitKeepsLatestMarkersAndEarliestLaunch(t *testing.T) {
 	}
 }
 
-type failLaunchStore struct{ store.Store }
-type failLaunchTx struct{ store.Tx }
+type (
+	failLaunchStore struct{ store.Store }
+	failLaunchTx    struct{ store.Tx }
+)
 
 func (failLaunchTx) PutLaunch(string, string) error { return errors.New("injected launch failure") }
 func (s failLaunchStore) Update(ctx context.Context, fn func(store.Tx) error) error {
 	return s.Store.Update(ctx, func(tx store.Tx) error { return fn(failLaunchTx{tx}) })
 }
+
 func TestLaunchFailureRollsBackJobAndProject(t *testing.T) {
 	db := memory.New()
 	clock := &fakeClock{time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)}
 	s := New(failLaunchStore{db}, make([]byte, 32), clock)
 	r := report(123, schema.GitHubActions)
-	if _, err := s.Accept(context.Background(), r, r.Project); err == nil {
+	if _, err := s.Accept(context.Background(), r, r.Project, "1"); err == nil {
 		t.Fatal("launch failure accepted")
 	}
 	err := db.Update(context.Background(), func(tx store.Tx) error {

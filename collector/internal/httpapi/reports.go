@@ -8,7 +8,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -42,114 +41,123 @@ type Handler struct {
 	ClaimRouteAccepted       bool
 	repoMu                   sync.Mutex
 	repoLimits               map[string]repoWindow
+	ownerLimits              map[string]repoWindow
 }
 
 type repoWindow struct {
 	start time.Time
 	count int
 }
-type Admission struct {
-	RepositoryID string
-	OwnerID      string
-}
-
 type ReportPolicy struct {
-	Admissions []Admission
+	deniedRepos  map[string]struct{}
+	deniedOwners map[string]struct{}
 }
 
-// ParseAdmissions requires one to four unique repository/owner pairs.
-func ParseAdmissions(value string) ([]Admission, error) {
-	pairs := strings.Split(value, ",")
-	if len(pairs) < 1 || len(pairs) > 4 {
-		return nil, errors.New("invalid report admissions")
+// ParseDenied accepts "none" or up to 200 unique repo and owner identifiers.
+func ParseDenied(value string) (*ReportPolicy, error) {
+	p := &ReportPolicy{deniedRepos: map[string]struct{}{}, deniedOwners: map[string]struct{}{}}
+	if value == "none" {
+		return p, nil
 	}
-	admissions := make([]Admission, 0, len(pairs))
-	seen := make(map[string]struct{}, len(pairs))
-	for _, pair := range pairs {
-		repo, owner, ok := strings.Cut(pair, ":")
+	entries := strings.Split(value, ",")
+	if len(entries) > 200 {
+		return nil, errors.New("invalid report deny list")
+	}
+	for _, entry := range entries {
+		kind, id, ok := strings.Cut(entry, ":")
 		if !ok {
-			return nil, errors.New("invalid report admissions")
+			return nil, errors.New("invalid report deny list")
 		}
-		if _, err := identity.RepositoryIDProject(repo); err != nil {
-			return nil, errors.New("invalid report admissions")
+		if len(id) == 0 || id[0] < '1' || id[0] > '9' {
+			return nil, errors.New("invalid report deny list")
 		}
-		if _, err := identity.RepositoryIDProject(owner); err != nil {
-			return nil, errors.New("invalid report admissions")
+		for _, digit := range id {
+			if digit < '0' || digit > '9' {
+				return nil, errors.New("invalid report deny list")
+			}
 		}
-		if _, ok := seen[repo]; ok {
-			return nil, errors.New("invalid report admissions")
+		var set map[string]struct{}
+		switch kind {
+		case "repo":
+			set = p.deniedRepos
+		case "owner":
+			set = p.deniedOwners
+		default:
+			return nil, errors.New("invalid report deny list")
 		}
-		seen[repo] = struct{}{}
-		admissions = append(admissions, Admission{RepositoryID: repo, OwnerID: owner})
+		if _, exists := set[id]; exists {
+			return nil, errors.New("invalid report deny list")
+		}
+		set[id] = struct{}{}
 	}
-	return admissions, nil
+	return p, nil
 }
 
-var pullMergeRef = regexp.MustCompile(`^refs/pull/[1-9][0-9]*/merge$`)
-
-func (p *ReportPolicy) allows(subject oidc.Identity) (bool, bool) {
-	if p == nil || len(p.Admissions) == 0 {
-		return false, false
+func (p *ReportPolicy) Admits(subject oidc.Identity) bool {
+	if p == nil {
+		return false
 	}
-	index := -1
-	for i, admission := range p.Admissions {
-		if admission.RepositoryID == subject.RepositoryID && admission.OwnerID == subject.OwnerID {
-			index = i
-			break
-		}
+	if _, denied := p.deniedRepos[subject.RepositoryID]; denied {
+		return false
 	}
-	if index < 0 {
-		return false, false
+	if _, denied := p.deniedOwners[subject.OwnerID]; denied {
+		return false
 	}
-	if _, err := identity.RepositoryProject(subject.Repository); err != nil {
-		return false, false
-	}
-	prefix := subject.Repository + "/.github/workflows/"
-	if index > 0 {
-		workflow := prefix + "stoop-report.yml@refs/heads/main"
-		return subject.EventName == "workflow_run" && subject.Ref == "refs/heads/main" &&
-			subject.WorkflowRef == workflow && (subject.JobWorkflowRef == "" || subject.JobWorkflowRef == workflow), true
-	}
-	validRef := (subject.EventName == "push" && subject.Ref == "refs/heads/main") ||
-		(subject.EventName == "pull_request" && pullMergeRef.MatchString(subject.Ref)) ||
-		(subject.EventName == "merge_group" && strings.HasPrefix(subject.Ref, "refs/heads/gh-readonly-queue/main/") && len(subject.Ref) > len("refs/heads/gh-readonly-queue/main/"))
-	if !validRef {
-		return false, false
-	}
-	ci := prefix + "ci.yml@" + subject.Ref
-	collector := prefix + "collector.yml@" + subject.Ref
-	proof := prefix + "collector-deploy.yml@refs/heads/main"
-	same := subject.JobWorkflowRef == "" || subject.JobWorkflowRef == subject.WorkflowRef
-	return (subject.WorkflowRef == ci && same) ||
-		(subject.WorkflowRef == collector && (same || (subject.EventName == "push" && subject.Ref == "refs/heads/main" && subject.JobWorkflowRef == proof))), false
+	_, err := identity.RepositoryProject(subject.Repository)
+	return err == nil
 }
 
-func (h *Handler) reportRepositoryLimit(id string) bool {
+func Delegates(subject oidc.Identity) bool {
+	const prefix = "refs/heads/"
+	return subject.EventName == "workflow_run" &&
+		strings.HasPrefix(subject.Ref, prefix) && len(subject.Ref) > len(prefix) &&
+		subject.WorkflowRef == subject.Repository+"/.github/workflows/stoop-report.yml@"+subject.Ref &&
+		(subject.JobWorkflowRef == "" || subject.JobWorkflowRef == subject.WorkflowRef)
+}
+
+func (p *ReportPolicy) DeniedHandles(key []byte) ([]string, error) {
+	handles := make([]string, 0, len(p.deniedRepos))
+	for id := range p.deniedRepos {
+		sum := sha256.Sum256([]byte("stoop metrics repository v1\ngithub.com/" + id))
+		handle, err := identity.PKey(key, hex.EncodeToString(sum[:]))
+		if err != nil {
+			return nil, err
+		}
+		handles = append(handles, handle)
+	}
+	return handles, nil
+}
+
+func (h *Handler) reportLimit(id string, owner bool) bool {
 	h.repoMu.Lock()
 	defer h.repoMu.Unlock()
 	now := time.Now()
-	if h.repoLimits == nil {
-		h.repoLimits = make(map[string]repoWindow)
+	limits, max := &h.repoLimits, 150
+	if owner {
+		limits, max = &h.ownerLimits, 200
 	}
-	window, ok := h.repoLimits[id]
-	if !ok && len(h.repoLimits) >= 10000 {
-		for key, value := range h.repoLimits {
+	if *limits == nil {
+		*limits = make(map[string]repoWindow)
+	}
+	window, ok := (*limits)[id]
+	if !ok && len(*limits) >= 10000 {
+		for key, value := range *limits {
 			if now.Sub(value.start) >= time.Minute {
-				delete(h.repoLimits, key)
+				delete(*limits, key)
 			}
 		}
-		if len(h.repoLimits) >= 10000 {
+		if len(*limits) >= 10000 {
 			return false
 		}
 	}
 	if !ok || now.Sub(window.start) >= time.Minute {
 		window = repoWindow{start: now}
 	}
-	if window.count >= 150 {
+	if window.count >= max {
 		return false
 	}
 	window.count++
-	h.repoLimits[id] = window
+	(*limits)[id] = window
 	return true
 }
 
@@ -217,23 +225,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	project, projectErr := identity.RepositoryIDProject(subject.RepositoryID)
-	bodyProject, nameErr := identity.RepositoryProject(subject.Repository)
 	_, ownerErr := identity.RepositoryIDProject(subject.OwnerID)
 	_, jobErr := identity.RepositoryIDProject(subject.CheckRunID)
-	if projectErr != nil || nameErr != nil || ownerErr != nil || jobErr != nil {
+	if projectErr != nil || ownerErr != nil || jobErr != nil {
 		h.Logs.Inc(logx.Unauthenticated)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	admitted, delegated := h.ReportPolicy.allows(subject)
-	if !admitted {
+	if !h.ReportPolicy.Admits(subject) {
 		h.Logs.Inc(logx.Refused)
 		w.WriteHeader(http.StatusGone)
 		return
 	}
+	bodyProject, _ := identity.RepositoryProject(subject.Repository)
 	sourceHeaders := r.Header.Values("X-Stoop-Source-Check-Run-Id")
 	jobCheckRunID := subject.CheckRunID
+	delegated := len(sourceHeaders) > 0
 	if delegated {
+		if !Delegates(subject) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		if len(sourceHeaders) != 1 {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -243,17 +255,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		jobCheckRunID = sourceHeaders[0]
-	} else if len(sourceHeaders) != 0 {
-		w.WriteHeader(http.StatusBadRequest)
-		return
 	}
-	if !h.reportRepositoryLimit(subject.RepositoryID) {
+	if !h.reportLimit(subject.RepositoryID, false) || !h.reportLimit(subject.OwnerID, true) || !h.Limits.Report() {
 		h.Logs.Inc(logx.Limited)
-		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
-	if !h.Limits.Report() {
-		h.Logs.Inc(logx.Limited)
+		w.Header().Set("Retry-After", "60")
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
@@ -308,10 +313,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	report.Report = hex.EncodeToString(jobID[:16])
 	ctx, cancel := context.WithTimeout(r.Context(), 1500*time.Millisecond)
 	defer cancel()
-	changed, err := h.Ingest.Accept(ctx, report, project)
+	changed, err := h.Ingest.Accept(ctx, report, project, subject.OwnerID)
 	switch {
 	case errors.Is(err, ingest.ErrCap):
 		h.Logs.Inc(logx.Limited)
+		w.Header().Set("Retry-After", "60")
 		w.WriteHeader(http.StatusTooManyRequests)
 	case err != nil:
 		h.Logs.Inc(logx.Unavailable)

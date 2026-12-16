@@ -44,11 +44,11 @@ func (proofVerifier) Verify(_ context.Context, token string) (oidc.Identity, err
 func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool, mutate string) (*httptest.Server, *bytes.Buffer) {
 	t.Helper()
 	db := memory.New()
-	h := &httpapi.Handler{Reads: totals.New(db, nil, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{Admissions: []httpapi.Admission{{RepositoryID: "123", OwnerID: "456"}}}, Store: db, Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: accepted, ReadsAccepted: readsAccepted, BadgeReadsAccepted: readsAccepted, AuthRoutesAccepted: authRoutesAccepted, ClaimRouteAccepted: authRoutesAccepted}
+	h := &httpapi.Handler{Reads: totals.New(db, nil, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{}, Store: db, Key: make([]byte, 32), Limits: limits.New(nil), Logs: &logx.Counters{}, ReportsAccepted: accepted, ReadsAccepted: readsAccepted, BadgeReadsAccepted: readsAccepted, AuthRoutesAccepted: authRoutesAccepted, ClaimRouteAccepted: authRoutesAccepted}
 	output := &bytes.Buffer{}
 	var claims atomic.Int64
 	var claimComplete atomic.Bool
-	var firstTotals, firstClaim string
+	var firstTotals string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !readsAccepted && claimComplete.Load() && strings.HasPrefix(r.URL.Path, "/b/") {
 			t.Error("proof requested claimed badge while reads were disabled")
@@ -63,6 +63,12 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 			if (mutate == "report-audience" && authorization == "Bearer "+wrongAudienceToken) ||
 				(mutate == "report-signature" && authorization == "Bearer "+strings.TrimSuffix(proofToken, "AA")+"BA") ||
 				(mutate == "report-foreign" && foreignClaims(authorization)) {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if mutate == "delegation" && r.Header.Get("X-Stoop-Source-Check-Run-Id") != "" {
 				w.Header().Set("Cache-Control", "no-store")
 				w.Header().Set("X-Content-Type-Options", "nosniff")
 				w.WriteHeader(http.StatusBadRequest)
@@ -133,24 +139,16 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 				if strings.HasSuffix(r.URL.Path, ".json") {
 					w.Header().Set("Cache-Control", "public, max-age=600")
 				}
-			case "badge-stale", "badge-unchanged":
-				if strings.HasSuffix(r.URL.Path, ".json") {
+			case "badge-stale", "visitor-stale":
+				if strings.HasSuffix(r.URL.Path, ".json") && (mutate == "badge-stale" || (claimComplete.Load() && r.Header.Get("Cookie") == "")) {
 					var doc badgeDocument
 					if err := json.Unmarshal(data, &doc); err != nil {
 						t.Error(err)
 					}
-					if mutate == "badge-stale" {
-						stale := time.Now().Add(-2 * time.Minute).UTC()
-						doc.AsOf = stale.Format(time.RFC3339)
-						doc.Last30.To = stale.Format("2006-01-02")
-						doc.Last30.From = stale.AddDate(0, 0, -29).Format("2006-01-02")
-					} else if claimComplete.Load() {
-						if firstClaim == "" {
-							firstClaim = doc.AsOf
-						} else {
-							doc.AsOf = firstClaim
-						}
-					}
+					stale := time.Now().Add(-3 * time.Minute).UTC()
+					doc.AsOf = stale.Format(time.RFC3339)
+					doc.Last30.To = stale.Format("2006-01-02")
+					doc.Last30.From = stale.AddDate(0, 0, -29).Format("2006-01-02")
 					data, _ = json.Marshal(doc)
 				}
 			}
@@ -251,10 +249,10 @@ func TestProofClaimEnabledDeleteDisabled(t *testing.T) {
 		t.Fatal(err)
 	}
 	report := schema.Report{V: 1, Source: schema.GitHubActions, Report: strings.Repeat("a", 32), Seq: 1, Project: project, Counters: schema.Counters{Checks: 2}}
-	if changed, err := ingest.New(db, key, nil).Accept(context.Background(), report, project); err != nil || !changed {
+	if changed, err := ingest.New(db, key, nil).Accept(context.Background(), report, project, "456"); err != nil || !changed {
 		t.Fatalf("seeding local counters: changed=%t err=%v", changed, err)
 	}
-	h := &httpapi.Handler{Reads: totals.New(db, nil, []string{handle}), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{Admissions: []httpapi.Admission{{RepositoryID: "123", OwnerID: "456"}}}, Store: db, Key: key, Limits: limits.New(nil), Logs: &logx.Counters{}, ClaimRouteAccepted: true, BadgeReadsAccepted: true}
+	h := &httpapi.Handler{Reads: totals.New(db, nil, nil), ClaimVerifier: proofVerifier{}, DeleteVerifier: proofVerifier{}, ReportPolicy: &httpapi.ReportPolicy{}, Store: db, Key: key, Limits: limits.New(nil), Logs: &logx.Counters{}, ClaimRouteAccepted: true, BadgeReadsAccepted: true}
 	server := httptest.NewServer(h)
 	defer server.Close()
 	base, err := parseOrigin(server.URL)
@@ -292,6 +290,9 @@ func TestSafeProofAgainstRealHandler(t *testing.T) {
 				if !strings.Contains(out.String(), "ok safe endpoint checks\n") {
 					t.Fatalf("missing safe checks: %q", out.String())
 				}
+				if strings.Contains(out.String(), "ok unauthorized delegation returns 403\n") != accepted {
+					t.Fatalf("reports=%t delegation check output=%q", accepted, out.String())
+				}
 				if !authRoutesAccepted {
 					if !strings.Contains(out.String(), "ok claim checks skipped: claim route disabled\n") || strings.Contains(out.String(), "ok claimed badge read skipped") {
 						t.Fatalf("disabled auth output=%q", out.String())
@@ -323,7 +324,7 @@ func TestProofRejectsBrokenResponses(t *testing.T) {
 }
 
 func TestProofRejectsReportVerificationBypasses(t *testing.T) {
-	for _, mutation := range []string{"report-audience", "report-signature", "report-foreign"} {
+	for _, mutation := range []string{"report-audience", "report-signature", "report-foreign", "delegation"} {
 		t.Run(mutation, func(t *testing.T) {
 			server, out := proofServer(t, true, false, false, mutation)
 			defer server.Close()
@@ -380,6 +381,7 @@ func TestRejectsStaleVisitorResponsesEvenWhenOriginIsFresh(t *testing.T) {
 		"visitor-json":        "claimed badge: invalid headers",
 		"visitor-svg":         "claimed badge SVG: invalid headers",
 		"visitor-wrong-image": "claimed badge SVG: unexpected content",
+		"visitor-stale":       "claimed badge: stale response timestamp",
 	} {
 		t.Run(mutation, func(t *testing.T) {
 			t.Parallel()
@@ -686,20 +688,36 @@ func TestFreshTimestampRequestBounds(t *testing.T) {
 }
 
 func TestProofRejectsStaleOrCachedBadges(t *testing.T) {
-	for _, mutation := range []string{"badge-svg-cache", "badge-json-cache", "badge-stale", "badge-unchanged"} {
+	for _, mutation := range []string{"badge-svg-cache", "badge-json-cache", "badge-stale"} {
 		t.Run(mutation, func(t *testing.T) {
 			server, out := proofServer(t, false, true, true, mutation)
 			defer server.Close()
-			err := runProof(t, server, out, false, true, true, mutation == "badge-unchanged")
+			err := runProof(t, server, out, false, true, true, false)
 			if err == nil {
 				t.Fatal("invalid badge response accepted")
-			}
-			if mutation == "badge-unchanged" && !strings.Contains(err.Error(), "claimed badge: timestamp did not advance") {
-				t.Fatalf("wrong failure: %v", err)
 			}
 			if mutation == "badge-stale" && !strings.Contains(err.Error(), "empty badge JSON: stale response timestamp") {
 				t.Fatalf("wrong failure: %v", err)
 			}
 		})
+	}
+}
+
+func TestBadgeTimestampCacheBounds(t *testing.T) {
+	start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	end := start.Add(5 * time.Second)
+	for _, tc := range []struct {
+		value time.Time
+		valid bool
+	}{
+		{start.Add(-2 * time.Minute), true},
+		{start.Add(-2*time.Minute - time.Second), false},
+		{end.Add(time.Minute), true},
+		{end.Add(time.Minute + time.Second), false},
+	} {
+		_, err := checkedBadgeTime(tc.value.Format(time.RFC3339), start, end)
+		if (err == nil) != tc.valid {
+			t.Fatalf("timestamp=%s err=%v", tc.value, err)
+		}
 	}
 }

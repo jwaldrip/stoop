@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,7 +49,43 @@ func testIdentity() oidc.Identity {
 }
 
 func testPolicy() *ReportPolicy {
-	return &ReportPolicy{Admissions: []Admission{{RepositoryID: "1296269", OwnerID: "42"}, {RepositoryID: "999", OwnerID: "42"}}}
+	policy, err := ParseDenied("none")
+	if err != nil {
+		panic(err)
+	}
+	return policy
+}
+
+func TestParseDenied(t *testing.T) {
+	entries := make([]string, 200)
+	for i := range entries {
+		entries[i] = "repo:" + strconv.Itoa(i+1)
+	}
+	for _, input := range []string{"none", "repo:1,owner:1", strings.Join(entries, ",")} {
+		if _, err := ParseDenied(input); err != nil {
+			t.Fatalf("valid deny list %q: %v", input, err)
+		}
+	}
+	for _, input := range []string{
+		"", "none,repo:1", "repo:0", "owner:01", "repo:+1",
+		"repo:1,repo:1", "owner:1,owner:1", "other:1", "repo:1,",
+		strings.Join(append(entries, "owner:1"), ","),
+	} {
+		if _, err := ParseDenied(input); err == nil {
+			t.Fatalf("accepted invalid deny list %q", input)
+		}
+	}
+	policy, err := ParseDenied("repo:1,owner:42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := make([]byte, 32)
+	project, _ := identity.RepositoryIDProject("1")
+	want, _ := identity.PKey(key, project)
+	handles, err := policy.DeniedHandles(key)
+	if err != nil || len(handles) != 1 || handles[0] != want {
+		t.Fatalf("denied handles=%v err=%v", handles, err)
+	}
 }
 
 func request(h *Handler, body []byte, contentType string) *httptest.ResponseRecorder {
@@ -221,9 +258,10 @@ func TestAuthenticatedReports(t *testing.T) {
 	if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 503 {
 		t.Fatalf("unavailable keys=%d", got)
 	}
+	h.ReportPolicy, _ = ParseDenied("repo:1234")
 	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: subject.Repository, RepositoryID: "1234", OwnerID: subject.OwnerID, CheckRunID: subject.CheckRunID}}
 	if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 410 {
-		t.Fatalf("unapproved repository=%d", got)
+		t.Fatalf("denied repository=%d", got)
 	}
 	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: subject.Repository, RepositoryID: subject.RepositoryID, OwnerID: subject.OwnerID}}
 	if got := call([]string{"Bearer aaa.bbb.ccc"}, valid); got != 401 {
@@ -284,39 +322,14 @@ func TestAuthenticatedReports(t *testing.T) {
 
 func TestAdmittedEventsAndDelegatedSourceDedup(t *testing.T) {
 	direct := testIdentity()
-	for _, tc := range []struct {
-		event, ref, file string
-	}{
-		{"push", "refs/heads/main", "collector.yml"},
-		{"pull_request", "refs/pull/23/merge", "ci.yml"},
-		{"merge_group", "refs/heads/gh-readonly-queue/main/pr-23", "ci.yml"},
-	} {
-		s := direct
-		s.EventName, s.Ref = tc.event, tc.ref
-		s.WorkflowRef = s.Repository + "/.github/workflows/" + tc.file + "@" + tc.ref
-		if ok, delegated := testPolicy().allows(s); !ok || delegated {
-			t.Fatalf("refused direct %s %s", tc.event, tc.ref)
-		}
-	}
-	for _, ref := range []string{"refs/pull/0/merge", "refs/pull/01/merge", "refs/pull/23/head", "refs/heads/gh-readonly-queue/main/"} {
-		s := direct
-		s.Ref, s.EventName = ref, "pull_request"
-		if strings.Contains(ref, "gh-readonly") {
-			s.EventName = "merge_group"
-		}
-		s.WorkflowRef = s.Repository + "/.github/workflows/ci.yml@" + ref
-		if ok, _ := testPolicy().allows(s); ok {
-			t.Fatalf("accepted invalid ref %s", ref)
-		}
-	}
-
 	db := &countingAuthStore{Store: memory.New()}
 	h := fixture()
 	h.Ingest = ingest.New(db, make([]byte, 32), nil)
 	delegated := direct
 	delegated.RepositoryID = "999"
 	delegated.EventName = "workflow_run"
-	delegated.WorkflowRef = "Example/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+	delegated.Ref = "refs/heads/master"
+	delegated.WorkflowRef = "Example/Repo/.github/workflows/stoop-report.yml@refs/heads/master"
 	call := func(s oidc.Identity, source string, headers []string) int {
 		h.ReportVerifier = reportVerifier{subject: s}
 		r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(sample(source)))
@@ -329,12 +342,12 @@ func TestAdmittedEventsAndDelegatedSourceDedup(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w.Code
 	}
-	for _, headers := range [][]string{nil, {""}, {"0"}, {"01"}, {"+1"}, {"1,2"}, {"123", "124"}, {strings.Repeat("9", 21)}} {
+	for _, headers := range [][]string{{""}, {"0"}, {"01"}, {"+1"}, {"1,2"}, {"123", "124"}, {strings.Repeat("9", 21)}} {
 		if got := call(delegated, schema.GitHubActions, headers); got != 400 {
 			t.Fatalf("bad delegated header status=%d", got)
 		}
 	}
-	if got := call(direct, schema.GitHubActions, []string{"123"}); got != 400 {
+	if got := call(direct, schema.GitHubActions, []string{"123"}); got != 403 {
 		t.Fatalf("direct source header status=%d", got)
 	}
 	if got := call(delegated, schema.Developer, []string{"12"}); got != 400 {
@@ -345,26 +358,21 @@ func TestAdmittedEventsAndDelegatedSourceDedup(t *testing.T) {
 	if got := call(bad, schema.GitHubActions, []string{"12"}); got != 401 {
 		t.Fatalf("bad caller check run status=%d", got)
 	}
-	bad = delegated
-	bad.OwnerID = "43"
-	if got := call(bad, schema.GitHubActions, []string{"12"}); got != 410 {
-		t.Fatalf("crossed owner status=%d", got)
-	}
 	for name, mutate := range map[string]func(*oidc.Identity){
 		"wrong event": func(s *oidc.Identity) { s.EventName = "push" },
 		"wrong ref":   func(s *oidc.Identity) { s.Ref = "refs/heads/other" },
 		"wrong repository in workflow": func(s *oidc.Identity) {
-			s.WorkflowRef = "Other/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+			s.WorkflowRef = "Other/Repo/.github/workflows/stoop-report.yml@refs/heads/master"
 		},
-		"wrong workflow": func(s *oidc.Identity) { s.WorkflowRef = "Example/Repo/.github/workflows/ci.yml@refs/heads/main" },
+		"wrong workflow": func(s *oidc.Identity) { s.WorkflowRef = "Example/Repo/.github/workflows/ci.yml@refs/heads/master" },
 		"reusable workflow": func(s *oidc.Identity) {
-			s.JobWorkflowRef = "Other/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+			s.JobWorkflowRef = "Other/Repo/.github/workflows/stoop-report.yml@refs/heads/master"
 		},
-		"crossed repo": func(s *oidc.Identity) { s.RepositoryID = "1296269" },
+		"empty branch": func(s *oidc.Identity) { s.Ref = "refs/heads/" },
 	} {
 		bad = delegated
 		mutate(&bad)
-		if got := call(bad, schema.GitHubActions, []string{"12"}); got != 410 {
+		if got := call(bad, schema.GitHubActions, []string{"12"}); got != 403 {
 			t.Fatalf("%s status=%d", name, got)
 		}
 	}
@@ -375,6 +383,10 @@ func TestAdmittedEventsAndDelegatedSourceDedup(t *testing.T) {
 		if got := call(delegated, schema.GitHubActions, []string{id}); got != 204 {
 			t.Fatalf("delegated report status=%d", got)
 		}
+	}
+	delegated.JobWorkflowRef = delegated.WorkflowRef
+	if got := call(delegated, schema.GitHubActions, []string{"13"}); got != 204 {
+		t.Fatalf("delegated matching reusable workflow status=%d", got)
 	}
 	if got := call(direct, schema.GitHubActions, nil); got != 204 {
 		t.Fatalf("direct report status=%d", got)
@@ -413,8 +425,8 @@ func TestRepositoryLimitDoesNotLimitOtherRepositories(t *testing.T) {
 		}
 	}
 	for range 400 {
-		if got := request(h, valid, "application/json").Code; got != 429 {
-			t.Fatalf("repository limit=%d", got)
+		if w := request(h, valid, "application/json"); w.Code != 429 || w.Header().Get("Retry-After") != "60" {
+			t.Fatalf("repository limit=%d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
 		}
 	}
 	other := testIdentity()
@@ -434,124 +446,133 @@ func TestRepositoryLimitDoesNotLimitOtherRepositories(t *testing.T) {
 }
 
 func TestReportPolicyRejectsBeforeQuotaAndStorage(t *testing.T) {
-	h := fixture()
-	db := &countingAuthStore{Store: memory.New()}
-	h.Ingest = ingest.New(db, make([]byte, 32), nil)
-	h.ReportPolicy = testPolicy()
-	good := testIdentity()
-	cases := []struct {
-		name string
-		edit func(*oidc.Identity)
+	for _, tc := range []struct {
+		name, deny string
 	}{
-		{"other repository", func(s *oidc.Identity) { s.RepositoryID = "1234" }},
-		{"other owner", func(s *oidc.Identity) { s.OwnerID = "43" }},
-		{"wrong event", func(s *oidc.Identity) { s.EventName = "pull_request" }},
-		{"wrong ref", func(s *oidc.Identity) { s.Ref = "refs/pull/1/merge" }},
-		{"other workflow", func(s *oidc.Identity) { s.WorkflowRef = "other" }},
-		{"collector with foreign reusable workflow", func(s *oidc.Identity) {
-			s.WorkflowRef = "Example/Repo/.github/workflows/collector.yml@refs/heads/main"
-			s.JobWorkflowRef = "foreign"
-		}},
-		{"other reusable workflow", func(s *oidc.Identity) { s.WorkflowRef = "collector"; s.JobWorkflowRef = "other" }},
-	}
-	for _, tc := range cases {
+		{"repository", "repo:1296269"},
+		{"owner", "owner:42"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			subject := good
-			tc.edit(&subject)
-			h.ReportVerifier = reportVerifier{subject: subject}
+			h := fixture()
+			db := &countingAuthStore{Store: memory.New()}
+			h.Ingest = ingest.New(db, make([]byte, 32), nil)
+			h.ReportPolicy, _ = ParseDenied(tc.deny)
 			for range 301 {
 				if got := request(h, sample(schema.GitHubActions), "application/json").Code; got != 410 {
-					t.Fatalf("unapproved identity status=%d", got)
+					t.Fatalf("denied identity status=%d", got)
 				}
+			}
+			if len(h.repoLimits) != 0 || len(h.ownerLimits) != 0 || db.calls != 0 {
+				t.Fatal("denied identity spent quota or reached storage")
 			}
 		})
 	}
-	if len(h.repoLimits) != 0 || db.calls != 0 {
-		t.Fatal("refused identities spent quota or reached storage")
-	}
-	for _, subject := range []oidc.Identity{
-		good,
-		{Repository: "Example/Repo", RepositoryID: "1296269", OwnerID: "42", CheckRunID: "124", WorkflowRef: "Example/Repo/.github/workflows/collector.yml@refs/heads/main", JobWorkflowRef: "Example/Repo/.github/workflows/collector-deploy.yml@refs/heads/main", Ref: "refs/heads/main", EventName: "push"},
+}
+
+func TestOpenDirectReports(t *testing.T) {
+	for name, edit := range map[string]func(*oidc.Identity){
+		"other repository and owner": func(s *oidc.Identity) { s.Repository = "Other/Project"; s.RepositoryID = "1234"; s.OwnerID = "77" },
+		"master branch": func(s *oidc.Identity) {
+			s.Ref = "refs/heads/master"
+			s.WorkflowRef = "Example/Repo/.github/workflows/build.yml@refs/heads/master"
+		},
+		"arbitrary event and workflow": func(s *oidc.Identity) {
+			s.EventName = "schedule"
+			s.WorkflowRef = "different"
+			s.JobWorkflowRef = "foreign"
+		},
 	} {
+		t.Run(name, func(t *testing.T) {
+			h := fixture()
+			subject := testIdentity()
+			edit(&subject)
+			h.ReportVerifier = reportVerifier{subject: subject}
+			var report schema.Report
+			if err := json.Unmarshal(sample(schema.GitHubActions), &report); err != nil {
+				t.Fatal(err)
+			}
+			report.Project, _ = identity.RepositoryProject(subject.Repository)
+			body, _ := json.Marshal(report)
+			if got := request(h, body, "application/json").Code; got != 204 {
+				t.Fatalf("direct report status=%d", got)
+			}
+		})
+	}
+}
+
+func TestDelegationForbiddenBeforeReadingBody(t *testing.T) {
+	for name, edit := range map[string]func(*oidc.Identity){
+		"wrong event":    func(s *oidc.Identity) { s.EventName = "push" },
+		"wrong workflow": func(s *oidc.Identity) { s.WorkflowRef = s.Repository + "/.github/workflows/other.yml@" + s.Ref },
+		"foreign reusable workflow": func(s *oidc.Identity) {
+			s.JobWorkflowRef = "Other/Repo/.github/workflows/stoop-report.yml@refs/heads/master"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := fixture()
+			db := &countingAuthStore{Store: memory.New()}
+			h.Ingest = ingest.New(db, make([]byte, 32), nil)
+			subject := testIdentity()
+			subject.EventName = "workflow_run"
+			subject.Ref = "refs/heads/master"
+			subject.WorkflowRef = subject.Repository + "/.github/workflows/stoop-report.yml@" + subject.Ref
+			edit(&subject)
+			h.ReportVerifier = reportVerifier{subject: subject}
+			body := &countingAuthBody{Reader: strings.NewReader("{invalid")}
+			r := httptest.NewRequest(http.MethodPost, "/v1/reports", body)
+			r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Stoop-Source-Check-Run-Id", "123")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != 403 || body.reads != 0 || db.calls != 0 || len(h.repoLimits) != 0 || len(h.ownerLimits) != 0 {
+				t.Fatalf("status=%d body reads=%d store calls=%d", w.Code, body.reads, db.calls)
+			}
+		})
+	}
+}
+
+func TestOwnerLimitDoesNotLimitOtherOwners(t *testing.T) {
+	h := fixture()
+	valid := sample(schema.GitHubActions)
+	first := testIdentity()
+	for i := range 200 {
+		subject := first
+		if i >= 150 {
+			subject.RepositoryID = "999"
+		}
 		h.ReportVerifier = reportVerifier{subject: subject}
-		if got := request(h, []byte("{}"), "application/json").Code; got != 400 {
-			t.Fatalf("approved identity status=%d", got)
+		if got := request(h, valid, "application/json").Code; got != 204 {
+			t.Fatalf("owner request %d: status=%d", i, got)
 		}
 	}
+	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: first.Repository, RepositoryID: "1000", OwnerID: first.OwnerID, CheckRunID: first.CheckRunID}}
+	if w := request(h, valid, "application/json"); w.Code != 429 || w.Header().Get("Retry-After") != "60" {
+		t.Fatalf("owner limit=%d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
+	}
+	h.ReportVerifier = reportVerifier{subject: oidc.Identity{Repository: first.Repository, RepositoryID: "1001", OwnerID: "43", CheckRunID: first.CheckRunID}}
+	if got := request(h, valid, "application/json").Code; got != 204 {
+		t.Fatalf("other owner status=%d", got)
+	}
 }
 
-// The first configured pair is Stoop's own admitted repository.
-func productionReportHandler() (*Handler, *countingAuthStore) {
+func TestGlobalReportLimitRetryAfter(t *testing.T) {
 	h := fixture()
-	db := &countingAuthStore{Store: memory.New()}
-	h.Ingest = ingest.New(db, make([]byte, 32), nil)
-	h.ReportPolicy = &ReportPolicy{Admissions: []Admission{{RepositoryID: "1461965814", OwnerID: "43164"}}}
-	return h, db
-}
-
-func TestProductionReportPolicyAcceptsOnlyStoopsOwnApprovedWorkflows(t *testing.T) {
-	ci := "Example/Repo/.github/workflows/ci.yml@refs/heads/main"
-	collector := "Example/Repo/.github/workflows/collector.yml@refs/heads/main"
-	proof := "Example/Repo/.github/workflows/collector-deploy.yml@refs/heads/main"
-	approved := oidc.Identity{Repository: "Example/Repo", RepositoryID: "1461965814", OwnerID: "43164", CheckRunID: "123", Ref: "refs/heads/main", EventName: "push"}
-	for name, edit := range map[string]func(*oidc.Identity){
-		"ci job without job_workflow_ref":     func(s *oidc.Identity) { s.WorkflowRef = ci },
-		"ci job whose job_workflow_ref is ci": func(s *oidc.Identity) { s.WorkflowRef = ci; s.JobWorkflowRef = ci },
-		"collector proof job":                 func(s *oidc.Identity) { s.WorkflowRef = collector; s.JobWorkflowRef = proof },
-	} {
-		t.Run("accepts "+name, func(t *testing.T) {
-			h, db := productionReportHandler()
-			subject := approved
-			edit(&subject)
-			h.ReportVerifier = reportVerifier{subject: subject}
-			if got := request(h, sample(schema.GitHubActions), "application/json").Code; got != 204 {
-				t.Fatalf("approved identity status=%d", got)
-			}
-			if db.calls == 0 {
-				t.Fatal("approved report did not reach storage")
-			}
-		})
+	valid := sample(schema.GitHubActions)
+	for i := range 300 {
+		subject := testIdentity()
+		subject.RepositoryID = strconv.Itoa(1000 + i/100)
+		subject.OwnerID = strconv.Itoa(2000 + i/100)
+		h.ReportVerifier = reportVerifier{subject: subject}
+		if got := request(h, valid, "application/json").Code; got != 204 {
+			t.Fatalf("global request %d: status=%d", i, got)
+		}
 	}
-	foreign := map[string]func(*oidc.Identity){
-		"another repository":                   func(s *oidc.Identity) { s.RepositoryID = "2"; s.Repository = "foreign/repo" },
-		"same name, other repository":          func(s *oidc.Identity) { s.RepositoryID = "1461965815" },
-		"other owner":                          func(s *oidc.Identity) { s.OwnerID = "1" },
-		"pull request mismatched workflow ref": func(s *oidc.Identity) { s.EventName = "pull_request"; s.Ref = "refs/pull/1/merge" },
-		"pull_request_target":                  func(s *oidc.Identity) { s.EventName = "pull_request_target" },
-		"workflow_run event":                   func(s *oidc.Identity) { s.EventName = "workflow_run" },
-		"schedule event":                       func(s *oidc.Identity) { s.EventName = "schedule" },
-		"feature branch":                       func(s *oidc.Identity) { s.Ref = "refs/heads/feature" },
-		"tag":                                  func(s *oidc.Identity) { s.Ref = "refs/tags/v1" },
-		"main in another namespace":            func(s *oidc.Identity) { s.Ref = "refs/heads/main/x" },
-		"other workflow file": func(s *oidc.Identity) {
-			s.WorkflowRef = "jwaldrip/stoop/.github/workflows/pytest-trial.yml@refs/heads/main"
-		},
-		"ci workflow on a branch": func(s *oidc.Identity) { s.WorkflowRef = "jwaldrip/stoop/.github/workflows/ci.yml@refs/heads/feature" },
-		"ci workflow in a fork":   func(s *oidc.Identity) { s.WorkflowRef = "someone/stoop/.github/workflows/ci.yml@refs/heads/main" },
-		"ci calling a reusable job": func(s *oidc.Identity) {
-			s.WorkflowRef = ci
-			s.JobWorkflowRef = "other/repo/.github/workflows/x.yml@refs/heads/main"
-		},
-		"collector with mismatched ref": func(s *oidc.Identity) { s.WorkflowRef = collector; s.Ref = "refs/heads/feature" },
-		"collector with other job ref":  func(s *oidc.Identity) { s.WorkflowRef = collector; s.JobWorkflowRef = ci },
-		"proof workflow alone":          func(s *oidc.Identity) { s.WorkflowRef = proof; s.JobWorkflowRef = proof },
-		"no workflow":                   func(s *oidc.Identity) { s.WorkflowRef = "" },
-	}
-	for name, edit := range foreign {
-		t.Run("refuses "+name, func(t *testing.T) {
-			h, db := productionReportHandler()
-			subject := approved
-			subject.WorkflowRef = ci
-			edit(&subject)
-			h.ReportVerifier = reportVerifier{subject: subject}
-			for range 100 {
-				if got := request(h, sample(schema.GitHubActions), "application/json").Code; got != 410 {
-					t.Fatalf("foreign identity status=%d", got)
-				}
-			}
-			if len(h.repoLimits) != 0 || db.calls != 0 {
-				t.Fatal("refused identity spent quota or reached storage")
-			}
-		})
+	subject := testIdentity()
+	subject.RepositoryID = "2000"
+	subject.OwnerID = "3000"
+	h.ReportVerifier = reportVerifier{subject: subject}
+	if w := request(h, valid, "application/json"); w.Code != 429 || w.Header().Get("Retry-After") != "60" {
+		t.Fatalf("global limit=%d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
 	}
 }

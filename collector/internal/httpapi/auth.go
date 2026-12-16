@@ -100,7 +100,7 @@ func (h *Handler) authenticated(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		if admitted, _ := h.ReportPolicy.allows(subject); !admitted {
+		if !h.ReportPolicy.Admits(subject) {
 			w.WriteHeader(http.StatusGone)
 			return
 		}

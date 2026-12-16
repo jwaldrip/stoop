@@ -71,7 +71,7 @@ def fixtures():
         "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete",
         "BADGE_READS_ACCEPTED": "false",
         "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports",
-        "REPORT_ADMISSIONS": "1461965814:43164",
+        "REPORT_DENIED": "none",
         "CLAIM_ROUTE_ACCEPTED": "false",
     }
     env = [{"name": name, "value": value} for name, value in env_values.items()]
@@ -108,7 +108,7 @@ def plan(root, *, existing=False, **overrides):
     if root == "runtime":
         variables.update({"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
                           "reads_accepted": {"value": False}, "badge_reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False},
-                          "claim_route_accepted": {"value": False}, "report_extra_admissions": {"value": ""}})
+                          "claim_route_accepted": {"value": False}, "report_denied": {"value": ""}})
     prior = {"values": {"root_module": {"resources": [{"mode": "managed"}]},
                         "outputs": {"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
                                     "auth_routes_accepted": {"value": False}}}} if existing else None
@@ -130,11 +130,11 @@ def set_path(obj, path, value):
     obj[path[-1]] = value
 
 
-def check(root, candidate, *, configured_extra=None):
-    extra = candidate.get("variables", {}).get("report_extra_admissions", {}).get("value", "")
-    env = os.environ | {"TF_VAR_report_extra_admissions": extra if isinstance(extra, str) else ""}
-    if configured_extra is not None:
-        env["TF_VAR_report_extra_admissions"] = configured_extra
+def check(root, candidate, *, configured_denied=None):
+    denied = candidate.get("variables", {}).get("report_denied", {}).get("value", "")
+    env = os.environ | {"TF_VAR_report_denied": denied if isinstance(denied, str) else ""}
+    if configured_denied is not None:
+        env["TF_VAR_report_denied"] = configured_denied
     return subprocess.run([sys.executable, str(GUARD), root, "-"], input=json.dumps(candidate),
                           text=True, capture_output=True, check=False, env=env)
 
@@ -188,7 +188,7 @@ class PlanGuardTest(unittest.TestCase):
         result = check("runtime", candidate)
         self.assertEqual(result.returncode, 0, result.stderr)
         for name, value in (("REPORT_AUDIENCE", "https://example.com/v1/reports"),
-                            ("REPORT_ADMISSIONS", "*"),
+                            ("REPORT_DENIED", "*"),
                             ("BADGE_READS_ACCEPTED", "true")):
             candidate = plan("runtime")
             env = resource(candidate, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"]
@@ -401,7 +401,7 @@ class PlanGuardTest(unittest.TestCase):
                       "badge_reads_accepted=false, auth_routes_accepted=false", result.stdout)
         self.assertIn("actions: create=0, update=1, replace=0, delete=0, no-op=4", result.stdout)
         values = {item["name"]: item.get("value") for item in env}
-        self.assertEqual(values["REPORT_ADMISSIONS"], "1461965814:43164")
+        self.assertEqual(values["REPORT_DENIED"], "none")
 
         def set_env(name, value):
             def edit(candidate, env):
@@ -420,10 +420,10 @@ class PlanGuardTest(unittest.TestCase):
         cases = {
             "developer reports on": switch("developer_reports_accepted", "DEVELOPER_REPORTS_ACCEPTED"),
             "auth routes on": switch("auth_routes_accepted", "AUTH_ROUTES_ACCEPTED"),
-            "extra repository without configured admission": set_env("REPORT_ADMISSIONS", "1461965814:43164,123:456"),
-            "other repository": set_env("REPORT_ADMISSIONS", "123:456"),
-            "every repository": set_env("REPORT_ADMISSIONS", "*"),
-            "other owner": set_env("REPORT_ADMISSIONS", "1461965814:1"),
+            "unconfigured denied repository": set_env("REPORT_DENIED", "repo:123"),
+            "unconfigured denied owner": set_env("REPORT_DENIED", "owner:456"),
+            "invalid deny list": set_env("REPORT_DENIED", "*"),
+            "empty runtime deny list": set_env("REPORT_DENIED", ""),
             "other report audience": set_env("REPORT_AUDIENCE", "https://example.com/v1/reports"),
             "variable and environment disagree": set_env("REPORTS_ACCEPTED", "false"),
             "extra environment value": lambda c, e: e.append({"name": "EXTRA_SWITCH", "value": "true"}),
@@ -435,10 +435,10 @@ class PlanGuardTest(unittest.TestCase):
                 edit(candidate, env)
                 self.assert_rejects("runtime", candidate)
 
-    def test_admissions_and_enabled_routes(self):
+    def test_denied_reports_and_enabled_routes(self):
         candidate, env = self.enabled_intake()
-        candidate["variables"]["report_extra_admissions"]["value"] = "123:456,789:321"
-        next(item for item in env if item["name"] == "REPORT_ADMISSIONS")["value"] = "1461965814:43164,123:456,789:321"
+        candidate["variables"]["report_denied"]["value"] = "repo:123,owner:456"
+        next(item for item in env if item["name"] == "REPORT_DENIED")["value"] = "repo:123,owner:456"
         for name, env_name in (("reads_accepted", "READS_ACCEPTED"),
                                ("badge_reads_accepted", "BADGE_READS_ACCEPTED"),
                                ("claim_route_accepted", "CLAIM_ROUTE_ACCEPTED")):
@@ -447,7 +447,7 @@ class PlanGuardTest(unittest.TestCase):
             if name in ("badge_reads_accepted", "claim_route_accepted"):
                 candidate["planned_values"]["outputs"][name]["value"] = True
         self.assert_accepts("runtime", candidate)
-        self.assertNotEqual(check("runtime", candidate, configured_extra="123:999").returncode, 0)
+        self.assertNotEqual(check("runtime", candidate, configured_denied="repo:999").returncode, 0)
         for name, env_name in (("reports_accepted", "REPORTS_ACCEPTED"),
                                ("reads_accepted", "READS_ACCEPTED"),
                                ("badge_reads_accepted", "BADGE_READS_ACCEPTED"),
@@ -465,16 +465,16 @@ class PlanGuardTest(unittest.TestCase):
             modified = copy.deepcopy(candidate)
             resource(modified, "google_cloud_run_v2_service")["change"]["actions"] = actions
             self.assert_rejects("runtime", modified)
-        for extra in ("*", "123:456,", " 123:456", "123:456,123:789", "1461965814:123",
-                      "0:1", "01:1", "123:0", "123:456,234:567,345:678,456:789",
-                      "123456789012345678901:1"):
-            with self.subTest(extra=extra):
+        for denied in ("*", "repo:123,", " repo:123", "repo:123,repo:123",
+                       "repo:0", "repo:01", "owner:0", "none,repo:1",
+                       ",".join(f"repo:{i}" for i in range(1, 202))):
+            with self.subTest(denied=denied):
                 modified = copy.deepcopy(candidate)
-                modified["variables"]["report_extra_admissions"]["value"] = extra
-                next(item for item in resource(modified, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"] if item["name"] == "REPORT_ADMISSIONS")["value"] = "1461965814:43164," + extra
+                modified["variables"]["report_denied"]["value"] = denied
+                next(item for item in resource(modified, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"] if item["name"] == "REPORT_DENIED")["value"] = denied
                 self.assert_rejects("runtime", modified)
         modified = copy.deepcopy(candidate)
-        next(item for item in resource(modified, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"] if item["name"] == "REPORT_ADMISSIONS")["value"] = "1461965814:43164,123:999"
+        next(item for item in resource(modified, "google_cloud_run_v2_service")["change"]["after"]["template"][0]["containers"][0]["env"] if item["name"] == "REPORT_DENIED")["value"] = "repo:999"
         self.assert_rejects("runtime", modified)
 
     def test_enabled_intake_is_refused_on_a_created_or_replaced_service(self):

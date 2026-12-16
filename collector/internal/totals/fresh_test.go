@@ -88,8 +88,8 @@ func TestFreshReadsObserveReplacementAcrossInstancesAndDeletion(t *testing.T) {
 	if err := db.MarkLaunch(ctx, store.CI, date(now)); err != nil {
 		t.Fatal(err)
 	}
-	a := New(db, func() time.Time { return now }, []string{"project"})
-	b := New(db, func() time.Time { return now }, []string{"project"})
+	a := New(db, func() time.Time { return now }, nil)
+	b := New(db, func() time.Time { return now }, nil)
 	if got := readFreshTotals(t, a); got.Last30.Jobs != 0 {
 		t.Fatalf("initial: %+v", got)
 	}
@@ -102,6 +102,7 @@ func TestFreshReadsObserveReplacementAcrossInstancesAndDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	putFreshJob(t, db, "job", "project", now, 2)
+	now = now.Add(time.Minute)
 	for _, service := range []*Service{a, b} {
 		got := readFreshTotals(t, service)
 		if got.Last30.Jobs != 1 || got.Since.Jobs != 1 || got.Last30.Metrics.Checks != 2 || got.Since.Metrics.Checks != 2 {
@@ -269,7 +270,7 @@ func TestBadgeCountStartsAfterReplacement(t *testing.T) {
 	db := memory.New()
 	putFreshJob(t, db, "job", "project", now, 1)
 	backend := &blockedBadgeAggregate{Store: db, started: make(chan struct{}), release: make(chan struct{})}
-	s := New(backend, func() time.Time { return now }, []string{"project"})
+	s := New(backend, func() time.Time { return now }, nil)
 	type result struct {
 		badge Badge
 		err   error
@@ -296,7 +297,7 @@ func TestBadgeCountStartsAfterReplacement(t *testing.T) {
 		}
 		checks[parsed.Last30.Metrics.Checks]++
 	}
-	if checks[1] != 1 || checks[2] != 1 || permits.Load() != 2 || backend.calls.Load() != 4 {
+	if checks[1] != 2 || checks[2] != 0 || permits.Load() != 1 || backend.calls.Load() != 2 {
 		t.Fatalf("checks=%v permits=%d calls=%d", checks, permits.Load(), backend.calls.Load())
 	}
 }

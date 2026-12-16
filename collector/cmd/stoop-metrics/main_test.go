@@ -16,7 +16,7 @@ func environment(t *testing.T) {
 			_ = os.Setenv("FIRESTORE_EMULATOR_HOST", emulator)
 		}
 	})
-	for k, v := range map[string]string{"PKEY_SECRET": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "GOOGLE_CLOUD_PROJECT": "local-test", "FIRESTORE_DATABASE": "(default)", "REPORTS_ACCEPTED": "true", "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "true", "BADGE_READS_ACCEPTED": "false", "AUTH_ROUTES_ACCEPTED": "false", "CLAIM_ROUTE_ACCEPTED": "true", "PUBLIC_ORIGIN": "https://metrics.stoop.build", "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete", "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports", "REPORT_ADMISSIONS": "1461965814:43164", "PORT": "8080"} {
+	for k, v := range map[string]string{"PKEY_SECRET": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "GOOGLE_CLOUD_PROJECT": "local-test", "FIRESTORE_DATABASE": "(default)", "REPORTS_ACCEPTED": "true", "DEVELOPER_REPORTS_ACCEPTED": "false", "READS_ACCEPTED": "true", "BADGE_READS_ACCEPTED": "false", "AUTH_ROUTES_ACCEPTED": "false", "CLAIM_ROUTE_ACCEPTED": "true", "PUBLIC_ORIGIN": "https://metrics.stoop.build", "DELETE_AUDIENCE": "https://metrics.stoop.build/v1/delete", "REPORT_AUDIENCE": "https://metrics.stoop.build/v1/reports", "REPORT_DENIED": "none", "PORT": "8080"} {
 		t.Setenv(k, v)
 	}
 }
@@ -102,20 +102,26 @@ func TestAuthRoutesSwitch(t *testing.T) {
 	})
 }
 
+func TestLongDeniedIdentifiers(t *testing.T) {
+	environment(t)
+	t.Setenv("REPORT_DENIED", "repo:123456789012345678901,owner:123456789012345678901")
+	if _, err := readConfig(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReportConfiguration(t *testing.T) {
 	environment(t)
 	for _, tc := range []struct{ key, value string }{
-		{"REPORT_ADMISSIONS", ""},
-		{"REPORT_ADMISSIONS", "*"},
-		{"REPORT_ADMISSIONS", "1:2,1:3"},
-		{"REPORT_ADMISSIONS", "1:0"},
-		{"REPORT_ADMISSIONS", "01:2"},
-		{"REPORT_ADMISSIONS", "1:02"},
-		{"REPORT_ADMISSIONS", "1:2, 3:4"},
-		{"REPORT_ADMISSIONS", "123456789012345678901:2"},
-		{"REPORT_ADMISSIONS", "1:123456789012345678901"},
-		{"REPORT_ADMISSIONS", "1:2:3"},
-		{"REPORT_ADMISSIONS", "1:2,3:4,5:6,7:8,9:10"},
+		{"REPORT_DENIED", ""},
+		{"REPORT_DENIED", "*"},
+		{"REPORT_DENIED", "repo:1,repo:1"},
+		{"REPORT_DENIED", "repo:0"},
+		{"REPORT_DENIED", "repo:01"},
+		{"REPORT_DENIED", "owner:02"},
+		{"REPORT_DENIED", "repo:1, owner:3"},
+		{"REPORT_DENIED", "repo:1:2"},
+		{"REPORT_DENIED", "other:1"},
 		{"CLAIM_ROUTE_ACCEPTED", ""},
 		{"CLAIM_ROUTE_ACCEPTED", "maybe"},
 		{"REPORT_AUDIENCE", ""},

@@ -76,8 +76,8 @@ resource "google_cloud_run_v2_service" "collector" {
         value = module.contract.report_audience
       }
       env {
-        name  = "REPORT_ADMISSIONS"
-        value = join(",", compact([module.contract.primary_report_admission, var.report_extra_admissions]))
+        name  = "REPORT_DENIED"
+        value = var.report_denied == "" ? "none" : var.report_denied
       }
       env {
         name = "PKEY_SECRET"
