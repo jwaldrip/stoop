@@ -1770,7 +1770,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     }
     for (const p of parts) {
       if (!p.none && p.realized === null) notes.push(`The ${nameOf(p)} recorded no time saved, so the total is at least the rest.`);
-      else if (p.least) notes.push(`The ${nameOf(p)} has figures stoop could not time, so its part, and the total, are at least what is shown.`);
+      else if (p.least) notes.push(`Some timings are missing from the ${nameOf(p)}. Its savings and the combined total are lower bounds.`);
       if (p.v.source === 'totals' && !p.none) notes.push(`The ${nameOf(p)} predates planner records: only its time saved inside jobs is counted.`);
       if (p.none) notes.push(`No finished job in the ${nameOf(p)} used stoop, so it adds nothing.`);
       if (p.run.sum.pending) notes.push(`${plural(p.run.sum.pending, 'job')} in the ${nameOf(p)} ${p.run.sum.pending === 1 ? 'was' : 'were'} still running when it was collected; nothing ${p.run.sum.pending === 1 ? 'it' : 'they'} did is counted.`);
@@ -1783,7 +1783,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     const starts = parts.filter((p) => p.run.started !== null);
     let span = null;
     if (parts.length === 2) {
-      const only = 'These are the only attempts in this file: runs in between, before or after are not in it, so this is two points, not a trend.';
+      const only = 'Only these two attempts count toward the total.';
       if (starts.length === 2) span = `${parts[1].run.role} started ${secs((parts[1].run.started - parts[0].run.started) / 1000)} after the ${parts[0].run.role.toLowerCase()}. ${only}`;
       else if (starts.length === 1) span = `The ${nameOf(parts[1])} has no recorded start, so it is listed last. ${only}`;
       else span = `Neither attempt has a recorded start, so they are listed in the file's order. ${only}`;

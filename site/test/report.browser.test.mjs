@@ -452,7 +452,7 @@ test("two runs add up once each, earliest first, each opening its own record", a
     ["across-projected", "61000", "Would save, from shadow decisions, never added: 1 m 01 s1 m 01 s, 61,000 ms"],
   ]);
   assert.deepEqual(a.notes, [
-    "The PR run has figures stoop could not time, so its part, and the total, are at least what is shown.",
+    "Some timings are missing from the PR run. Its savings and the combined total are lower bounds.",
     "2 jobs in the Queue run were still running when it was collected; nothing they did is counted.",
     "4 planner receipts could not be verified or conflicted, and are left out.",
   ]);
@@ -464,7 +464,7 @@ test("two runs add up once each, earliest first, each opening its own record", a
   // time in their own parts.
   assert.ok(Math.abs(a.rows[0].ratio - 119200 / 157740) < 0.01 && a.rows[1].ratio === 1, `bars to scale: ${a.rows.map((r) => r.ratio)}`);
   assert.deepEqual(a.rows.map((r) => r.parts), [["k-omitted 52000", "d-skip 67200"], ["d-skip 157740"]]);
-  assert.equal(a.span, "Comparison started 33 m 20 s after the baseline. These are the only attempts in this file: runs in between, before or after are not in it, so this is two points, not a trend.");
+  assert.equal(a.span, "Comparison started 33 m 20 s after the baseline. Only these two attempts count toward the total.");
   assert.equal(await run(cdp, () => document.querySelector('.bar nav a[href="#across"]').textContent), "Both runs");
   // Exploring a row shows that run below and marks it; the run switch moves the mark back.
   await press(cdp, '#across .runrow[data-run="1"] .go');
@@ -484,14 +484,14 @@ test("attempts keep the order they started in, a missing start goes last, one gi
   let page = await open(renderReport(withRun(savingsReport(), 0, (r) => { r.started = ISO(4000); })).html);
   let a = await acrossOf(page.cdp);
   assert.deepEqual(a.rows.map((r) => `${r.run} ${r.who.split(" \u00b7 ")[0]}`), ["1 Comparison", "0 Baseline"]);
-  assert.equal(a.span, "Baseline started 33 m 20 s after the comparison. These are the only attempts in this file: runs in between, before or after are not in it, so this is two points, not a trend.");
+  assert.equal(a.span, "Baseline started 33 m 20 s after the comparison. Only these two attempts count toward the total.");
   assert.deepEqual(page.problems, []);
   page.cdp.close();
   // A start that was not recorded goes last and is said to.
   page = await open(renderReport(withRun(savingsReport(), 0, (r) => { r.started = null; })).html);
   a = await acrossOf(page.cdp);
   assert.deepEqual(a.rows.map((r) => [r.run, r.when]), [["1", "2026-11-02 09:33:20 UTC"], ["0", "start not recorded"]]);
-  assert.equal(a.span, "The PR run has no recorded start, so it is listed last. These are the only attempts in this file: runs in between, before or after are not in it, so this is two points, not a trend.");
+  assert.equal(a.span, "The PR run has no recorded start, so it is listed last. Only these two attempts count toward the total.");
   assert.deepEqual(page.problems, []);
   page.cdp.close();
   // The same attempt given twice is counted once, from the record collected last.
