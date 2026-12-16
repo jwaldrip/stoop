@@ -1,0 +1,704 @@
+// The hosted reports dashboard (collector/internal/hosted/dashboard.*) in an isolated headless Chrome.
+// Pages come from the Go presenter itself when a Go toolchain that can build the collector is on
+// PATH, offline; otherwise from a mirror of its token assembly, and when Go is present the two are
+// compared. Each page is served from inside the browser with its own Content-Security-Policy, and
+// every other request is answered here or refused, so a load from the network fails the test.
+// Totals are compared exactly with sums computed here from the invented fixtures.
+//
+// STOOP_DASHBOARD_SHOTS=<directory outside the repository> also saves screenshots and the pages for
+// review. STOOP_DASHBOARD_REQUIRE_GO=1 fails instead of falling back to the mirror.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { findChrome, launchChrome, newTarget } from "./support/chrome.mjs";
+
+const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const HOSTED = join(ROOT, "collector", "internal", "hosted");
+const ORIGIN = "http://reports.invalid";
+const REPO = "example/widgets";
+const HISTORY = `${ORIGIN}/github/${REPO}`;
+const NEXT = "c2+older/=";
+const DESKTOP = { width: 1440, height: 900, mobile: false };
+const MOBILE = { width: 390, height: 844, mobile: true };
+const SMALL = { width: 320, height: 640, mobile: true };
+const HOSTILE = '</script><img src=x onerror="window.__pwned=1"><b>notify</b>';
+
+// ---------- the presenter, mirrored: the same token loop, escaping and policy as dashboard.go
+const file = (name) => readFileSync(join(HOSTED, name));
+const sha = (s) => `sha256-${createHash("sha256").update(s).digest("base64")}`;
+const escapeHTML = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&#34;", "'": "&#39;" })[c]);
+const embed = (json) => json.replace(/[<>&\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+function inlineLogo(svg) {
+  return svg
+    .replace(/<\?xml[^>]*>/, "")
+    .replace(/<title>[^<]*<\/title>/, "")
+    .replace(/ width="\d+" height="\d+"/, "")
+    .replace('role="img" aria-label="stoop"', 'aria-hidden="true" focusable="false"')
+    .replaceAll('<path fill="#15181c"', '<path class="ink"')
+    .trim();
+}
+function mirror(history) {
+  const css = file("dashboard.css").toString("utf8");
+  const js = file("dashboard.js").toString("utf8");
+  const tokens = {
+    STYLE: css,
+    SCRIPT: js,
+    LOGO: inlineLogo(file("dashboard-logo.svg").toString("utf8")),
+    FOG: file("dashboard-fog.webp").toString("base64"),
+    REPO: escapeHTML(history.repo),
+    MODE: history.mode === "public" ? "Public report" : "Private report",
+    MODEKEY: history.mode,
+    DATA: `<script type="application/json" id="stoop-data">${embed(JSON.stringify(history))}</script>`,
+  };
+  let template = file("dashboard.html").toString("utf8");
+  let html = "";
+  for (;;) {
+    const at = template.indexOf("__DASHBOARD_");
+    if (at === -1) break;
+    html += template.slice(0, at);
+    const rest = template.slice(at + "__DASHBOARD_".length);
+    const close = rest.indexOf("__");
+    const name = rest.slice(0, close);
+    if (!(name in tokens)) throw new Error(`unknown dashboard token ${name}`);
+    html += tokens[name];
+    template = rest.slice(close + 2);
+  }
+  const csp = `default-src 'none'; script-src '${sha(js)}'; style-src '${sha(css)}'; img-src data:; connect-src 'self'; form-action 'none'; ` +
+    "base-uri 'none'; object-src 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+  return { html: html + template, csp, by: "mirror" };
+}
+
+// Renders every fixture through dashboard.go, offline. Returns null when no Go toolchain here can
+// build the collector without downloading anything, and throws when Go builds but refuses a page.
+function goRender(fixtures) {
+  const dir = mkdtempSync(join(tmpdir(), "stoop-dashboard-"));
+  try {
+    for (const [name, history] of Object.entries(fixtures)) writeFileSync(join(dir, `${name}.input.json`), JSON.stringify(history));
+    const run = spawnSync("go", ["test", "./internal/hosted", "-run", "^TestDashboardRenderFixtures$", "-count=1"], {
+      cwd: join(ROOT, "collector"), encoding: "utf8",
+      env: { ...process.env, STOOP_DASHBOARD_FIXTURES: dir, GOTOOLCHAIN: "local", GOPROXY: "off", GOFLAGS: "-mod=readonly" },
+    });
+    const said = `${run.stdout ?? ""}${run.stderr ?? ""}`;
+    if (run.error || /GOTOOLCHAIN=local|GOPROXY=off|module lookup disabled|missing go\.sum entry|cannot find module/.test(said)) return null;
+    if (run.status !== 0) throw new Error(`the Go presenter refused a fixture:\n${said}`);
+    const out = {};
+    for (const name of Object.keys(fixtures)) {
+      out[name] = {
+        html: readFileSync(join(dir, `${name}.html`), "utf8"),
+        csp: JSON.parse(readFileSync(join(dir, `${name}.headers.json`), "utf8"))["content-security-policy"],
+        headers: JSON.parse(readFileSync(join(dir, `${name}.headers.json`), "utf8")),
+        by: "go",
+      };
+    }
+    return out;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ---------- invented fixtures: no real organisation, repository, run, commit or command
+const T0 = Date.UTC(2026, 10, 2) / 1000;
+function random(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+const commit = (n) => createHash("sha1").update(`invented commit ${n}`).digest("hex");
+const digest = (n) => createHash("sha256").update(`invented command ${n}`).digest("hex").slice(0, 32);
+function record(o) {
+  const totals = { tracked: 0, partial: 0, unavailable: 0, untracked: 0, not_run: 0, pending: 0, commands: 0, skipped: 0, ran: 0, exited_early: 0, failed: 0, command_ms: 0, lookup_ms: 0, runner_ms: 0, ...o.totals };
+  totals.jobs = totals.tracked + totals.partial + totals.unavailable + totals.untracked + totals.not_run + totals.pending;
+  const savings = { planner_ms: 0, post_launch_ms: 0, projected_ms: 0, overlap_commands: 0, unknown: 0, unverified: 0, conflicts: 0, ...o.savings };
+  savings.realized_ms = savings.planner_ms + savings.post_launch_ms;
+  return {
+    v: 1, mode: o.mode ?? "public",
+    run: {
+      id: o.id, attempt: o.attempt ?? 1, workflow_id: o.workflowId, head_sha: commit(o.id), event: o.event, ref_kind: o.ref,
+      pr_number: o.pr ?? null, started_at: o.start, updated_at: o.start + 540, conclusion: o.conclusion ?? "success",
+    },
+    totals, savings, commands: o.commands ?? null, truncated: o.truncated ?? false,
+    branch: o.branch ?? null, workflow: o.workflow ?? null,
+  };
+}
+const NAMES = { 101: "CI", 202: "Release", 303: "Nightly checks" };
+function commandList(n, offset = 0) {
+  const decisions = ["skip", "run", "skip", "early", "unknown", "skip"];
+  return Array.from({ length: n }, (_, i) => ({
+    cmd: digest(offset + i), decision: decisions[i % decisions.length],
+    ms: i % decisions.length === 1 ? 4000 + i * 37 : i % 7 === 0 ? 0 : null,
+    lookup_ms: i % 5 === 4 ? null : 40 + i,
+    prior_ms: decisions[i % decisions.length] === "skip" ? 9000 + i * 113 : null,
+  }));
+}
+function runs() {
+  const rnd = random(20261216);
+  const out = [];
+  for (let i = 0; i < 124; i += 1) {
+    const day = Math.floor((i * 59) / 124);
+    const start = T0 + day * 86400 + 3600 * (7 + Math.floor(rnd() * 12)) + Math.floor(rnd() * 3600);
+    const pick = rnd();
+    const ref = pick < 0.55 ? "pull_request" : pick < 0.75 ? "merge_queue" : pick < 0.95 ? "branch" : pick < 0.98 ? "tag" : "other";
+    const pr = 100 + Math.floor(rnd() * 60);
+    const wfPick = rnd();
+    const workflowId = wfPick < 0.7 ? 101 : wfPick < 0.85 ? 202 : 303;
+    const commands = 10 + Math.floor(rnd() * 50);
+    const skipped = Math.floor(commands * rnd() * 0.8);
+    const early = rnd() < 0.2 ? Math.min(commands - skipped, 1 + Math.floor(rnd() * 3)) : 0;
+    const ran = Math.max(0, commands - skipped - early - (rnd() < 0.1 ? 1 : 0));
+    const c = rnd();
+    const conclusion = c < 0.85 ? "success" : c < 0.93 ? "failure" : c < 0.97 ? "cancelled" : "timed_out";
+    const o = {
+      id: 7000000000 + i * 131, start, ref, workflowId,
+      event: { pull_request: "pull_request", merge_queue: "merge_group", branch: "push", tag: "push", other: "schedule" }[ref],
+      pr: ref === "pull_request" || ref === "merge_queue" ? pr : null,
+      branch: { pull_request: `feature/widget-${pr}`, merge_queue: `gh-readonly-queue/main/pr-${pr}-${commit(i)}`, branch: "main", tag: "v1.4.0", other: "main" }[ref],
+      workflow: i < 40 && workflowId === 303 ? null : NAMES[workflowId],
+      conclusion,
+      totals: {
+        tracked: 4 + Math.floor(rnd() * 9), partial: rnd() < 0.1 ? 1 : 0, unavailable: rnd() < 0.04 ? 1 : 0, untracked: rnd() < 0.3 ? 1 : 0,
+        not_run: rnd() < 0.2 ? 1 + Math.floor(rnd() * 2) : 0, pending: i === 123 ? 1 : 0,
+        commands, skipped, ran, exited_early: early, failed: conclusion === "failure" ? Math.min(ran, 1) : 0,
+        command_ms: ran * (5000 + Math.floor(rnd() * 60000)), lookup_ms: commands * (50 + Math.floor(rnd() * 400)), runner_ms: 0,
+      },
+      savings: {
+        post_launch_ms: skipped + early > 0 ? skipped * (20000 + Math.floor(rnd() * 160000)) : 0,
+        planner_ms: rnd() < 0.25 ? 60000 + Math.floor(rnd() * 420000) : 0,
+        projected_ms: rnd() < 0.15 ? 30000 + Math.floor(rnd() * 270000) : 0,
+        overlap_commands: rnd() < 0.1 ? 1 : 0,
+        unknown: rnd() < 0.1 ? 1 + Math.floor(rnd() * 3) : 0,
+        unverified: rnd() < 0.04 ? 1 : 0,
+        conflicts: rnd() < 0.02 ? 1 : 0,
+      },
+    };
+    o.totals.runner_ms = (o.totals.tracked + o.totals.partial + o.totals.unavailable + o.totals.untracked) * (480000 + Math.floor(rnd() * 1320000));
+    if (i === 120) Object.assign(o, { ref: "pull_request", event: "pull_request", pr: 777, branch: HOSTILE, workflowId: 404, workflow: `${HOSTILE} \u2028 & co` });
+    if (i === 115) Object.assign(o, { ref: "pull_request", event: "pull_request", pr: null });
+    if (i === 110) { Object.assign(o.totals, { skipped: 0, exited_early: 0, ran: commands }); Object.assign(o.savings, { post_launch_ms: 0, planner_ms: 0, unknown: 2 }); }
+    if (i === 105) { Object.assign(o.totals, { skipped: 0, exited_early: 0, ran: commands }); Object.assign(o.savings, { post_launch_ms: 0, planner_ms: 0, projected_ms: 0, unknown: 0, unverified: 0, conflicts: 0 }); }
+    if (i === 100) o.commands = commandList(12);
+    if (i === 95) o.commands = [];
+    if (i === 90) Object.assign(o, { ref: "branch", event: "push", pr: null, branch: null });
+    if (i === 85) Object.assign(o, { workflowId: 101, workflow: null });
+    out.push(record(o));
+  }
+  return out;
+}
+const ALL = runs();
+const newest = (a, b) => b.run.started_at - a.run.started_at || b.run.attempt - a.run.attempt;
+const SORTED = ALL.slice().sort(newest);
+const PAGE1 = SORTED.slice(0, 84);
+const PAGE2 = [...SORTED.slice(84), PAGE1[83]];
+const page = (rows, next, extra = {}) => ({ schema: "stoop.hosted.history/1", repo: REPO, mode: "public", rows, next, ...extra });
+const SINGLE = { ...ALL[100], commands: commandList(1024, 5000), truncated: true };
+// A later read of the first page: one run newer than any above, and the oldest of PAGE1 gone.
+const NEWER = record({
+  id: 7000999001, start: SORTED[0].run.started_at + 3600, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 5, commands: 10, skipped: 4, ran: 6, command_ms: 90000, lookup_ms: 700, runner_ms: 3000000 },
+  savings: { post_launch_ms: 240000 },
+});
+const FRESH = page([NEWER, ...PAGE1.slice(0, 83)], "c3-fresh");
+const PRIVATE = ALL.slice(118, 121).map((r) => ({ ...r, mode: "private", branch: r.branch === HOSTILE ? "feature/private" : r.branch, workflow: "CI" }));
+const FIXTURES = {
+  history: page(PAGE1, NEXT),
+  single: page([SINGLE], null),
+  private: page(PRIVATE, null, { mode: "private" }),
+  empty: page([], null),
+};
+const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
+const realized = (rows) => rows.reduce((a, r) => a + r.savings.realized_ms, 0);
+const unique = (rows) => [...new Map(rows.map((r) => [keyOf(r), r])).values()];
+
+// ---------- the browser
+const rendered = goRender(FIXTURES);
+if (!rendered && process.env.STOOP_DASHBOARD_REQUIRE_GO === "1") throw new Error("STOOP_DASHBOARD_REQUIRE_GO=1, but no Go toolchain here can build the collector offline");
+const pages = rendered ?? Object.fromEntries(Object.entries(FIXTURES).map(([name, h]) => [name, mirror(h)]));
+if (process.env.STOOP_DASHBOARD_SHOTS) {
+  for (const [name, p] of Object.entries(pages)) writeFileSync(join(process.env.STOOP_DASHBOARD_SHOTS, `${name}.html`), p.html);
+}
+let chrome;
+before(async () => { chrome = await launchChrome(findChrome()); });
+after(async () => { await chrome?.close(); });
+
+const run = (cdp, fn, ...args) => cdp.evaluate(`(${fn})(${args.map((a) => JSON.stringify(a)).join(", ")})`);
+const settle = (cdp) => cdp.evaluate("document.fonts.ready.then(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))");
+// Waits inside the page until fn returns true, for a fetch the page answers asynchronously.
+const until = (cdp, fn, ...args) => cdp.evaluate(`new Promise((resolve, reject) => { const t0 = performance.now(); const tick = () => { let ok = false; try { ok = (${fn})(${args.map((a) => JSON.stringify(a)).join(", ")}); } catch {} if (ok) resolve(true); else if (performance.now() - t0 > 10000) reject(new Error("condition not met")); else requestAnimationFrame(tick); }; tick(); })`);
+
+async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false, answer = () => null } = {}) {
+  const cdp = await newTarget(chrome);
+  await cdp.send("Page.enable");
+  await cdp.send("Runtime.enable");
+  await cdp.send("Log.enable");
+  const problems = cdp.trackProblems();
+  const logged = [];
+  cdp.listeners.push((message) => {
+    if (message.method === "Log.entryAdded" && ["error", "warning"].includes(message.params.entry.level)) logged.push(message.params.entry.text);
+    if (message.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(message.params.type)) logged.push(message.params.args.map((a) => a.value).join(" "));
+  });
+  await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: "window.__violations = []; document.addEventListener('securitypolicyviolation', (e) => window.__violations.push(`${e.violatedDirective} ${e.blockedURI}`));" });
+  const requests = await cdp.intercept("*", (request) => {
+    if (request.url === url && request.method === "GET") {
+      return { status: 200, headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": csp, "cache-control": "no-store" }, body: html };
+    }
+    return answer(request);
+  });
+  await cdp.send("Emulation.setDeviceMetricsOverride", { width: view.width, height: view.height, deviceScaleFactor: view.scale ?? 1, mobile: view.mobile });
+  await cdp.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }, { name: "prefers-reduced-motion", value: "reduce" }] });
+  const loaded = cdp.nextEvent("Page.loadEventFired");
+  await cdp.send("Page.navigate", { url });
+  await loaded;
+  await settle(cdp);
+  return { cdp, problems, logged, requests };
+}
+
+async function shot(cdp, name) {
+  const dir = process.env.STOOP_DASHBOARD_SHOTS;
+  if (!dir) return;
+  const size = await run(cdp, () => ({ width: document.documentElement.clientWidth, height: document.documentElement.scrollHeight }));
+  const { data } = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { x: 0, y: 0, width: size.width, height: size.height, scale: 1 } });
+  writeFileSync(join(dir, `${name}.png`), Buffer.from(data, "base64"));
+}
+
+// The page's own exact figure: the title of an element holds "N ms".
+const exactOf = (cdp, selector) => run(cdp, (s) => {
+  const el = document.querySelector(s);
+  return el ? Number(el.title.replace(/[^0-9]/g, "")) : null;
+}, selector);
+const keysShown = (cdp) => run(cdp, () => [...document.querySelectorAll("#rows tr.run")].map((r) => r.dataset.key));
+async function setField(cdp, selector, value) {
+  await run(cdp, (s, v) => {
+    const el = document.querySelector(s);
+    if (el.type === "checkbox") {
+      el.checked = v;
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+    } else {
+      el.value = v;
+      el.dispatchEvent(new Event(el.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+    }
+  }, selector, value);
+  await settle(cdp);
+}
+async function press(cdp, selector) {
+  const point = await run(cdp, (s) => {
+    const el = document.querySelector(s);
+    if (!el) throw new Error(`nothing matches ${s}`);
+    el.scrollIntoView({ block: "center", inline: "center" });
+    const r = el.getBoundingClientRect();
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    const top = document.elementFromPoint(x, y);
+    return { x, y, hit: top === el || el.contains(top) || top?.closest("g") === el };
+  }, selector);
+  assert.ok(point.hit, `${selector} is covered at its centre`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await cdp.send("Input.dispatchMouseEvent", { type, x: point.x, y: point.y, button: "left", clickCount: 1 });
+  }
+  await settle(cdp);
+}
+// Elements that leave the viewport sideways, outside the boxes that scroll on purpose.
+const overflow = (cdp) => run(cdp, () => {
+  const vw = document.documentElement.clientWidth;
+  const out = [];
+  for (const el of document.querySelectorAll("body *")) {
+    if (el.closest(".scroll, svg, .skip, thead, script, style, noscript")) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) continue;
+    if (r.right > vw + 0.5 || r.left < -0.5) out.push(`${el.tagName.toLowerCase()}#${el.id}.${String(el.className).split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)}`);
+  }
+  return { vw, page: document.documentElement.scrollWidth, out: out.slice(0, 8) };
+});
+async function clean(cdp, problems, logged, requests, allowed = []) {
+  assert.deepEqual(problems, [], "the page threw");
+  assert.deepEqual(await run(cdp, () => window.__violations), [], "the page broke its own policy");
+  assert.deepEqual(logged.filter((l) => /Content Security Policy|Refused|Trusted Type/i.test(l)), []);
+  const outside = requests.filter((r) => !allowed.some((a) => r.url.startsWith(a)) && r.url !== requests[0].url);
+  assert.deepEqual(outside.map((r) => r.url), [], "the page asked for something it should not");
+}
+
+test("the Go presenter and the mirror this test falls back on make the same page", { skip: pages.history.by !== "go" && "no Go toolchain here can build the collector offline" }, () => {
+  for (const [name, history] of Object.entries(FIXTURES)) {
+    const ours = mirror(history);
+    const theirs = pages[name];
+    const island = /<script type="application\/json" id="stoop-data">(.*?)<\/script>/s;
+    assert.equal(theirs.html.replace(island, "<ISLAND>"), ours.html.replace(island, "<ISLAND>"), `${name}: pages differ outside the data`);
+    assert.deepEqual(JSON.parse(theirs.html.match(island)[1]), history, `${name}: the data island differs`);
+    assert.equal(theirs.csp, ours.csp, `${name}: the policies differ`);
+    assert.equal(theirs.headers["cache-control"], "no-store");
+    assert.equal(theirs.headers["referrer-policy"], "no-referrer");
+  }
+});
+
+test("the history page draws its totals under its own policy, asking for nothing", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  await clean(cdp, problems, logged, requests);
+  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(PAGE1));
+  assert.deepEqual(await keysShown(cdp), PAGE1.map(keyOf));
+  assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), 84);
+  const days = new Set(PAGE1.map((r) => Math.floor(r.run.started_at / 86400))).size;
+  assert.equal(await run(cdp, () => document.querySelectorAll("#table-days tbody tr").length), days);
+  const scope = await run(cdp, () => document.getElementById("scope").textContent);
+  assert.match(scope, /^Across 84 run attempts started from .+ to .+ 2026 \(UTC\)\./);
+  const untimed = PAGE1.reduce((a, r) => a + r.savings.unknown, 0);
+  assert.ok(untimed > 0 && scope.includes(`Another ${untimed} skips or omissions had no recorded duration`), scope);
+  // Every outside link is GitHub's, for this repository, or the stoop site.
+  const hrefs = await run(cdp, () => [...document.querySelectorAll("a[href]")].map((a) => a.getAttribute("href")));
+  for (const href of hrefs) assert.ok(href.startsWith(`https://github.com/${REPO}/`) || href.startsWith("https://stoop.build/") || href === `https://github.com/${REPO}` || href.startsWith("#") || href.startsWith(`/github/${REPO}`), href);
+  // Labels arrive as text, never markup.
+  assert.equal(await run(cdp, () => window.__pwned), undefined);
+  assert.equal(await run(cdp, () => document.querySelectorAll("img").length), 1);
+  assert.ok(await run(cdp, (h) => [...document.querySelectorAll("#rows .lab")].some((e) => e.textContent.includes(h)), HOSTILE));
+  assert.equal(await run(cdp, () => document.getElementById("signout").hidden), true, "a public page offers no sign-out");
+  await shot(cdp, "history-desktop");
+});
+
+test("filters change the figure, the statement, the charts and the ledger together", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  const expect = async (rows, label) => {
+    assert.equal(await exactOf(cdp, "#saved"), realized(rows), `${label}: figure`);
+    assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(rows), `${label}: statement`);
+    assert.deepEqual((await keysShown(cdp)).sort(), rows.map(keyOf).sort(), `${label}: ledger`);
+    assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), rows.length, `${label}: chart`);
+  };
+  await setField(cdp, "#f-source", "pull_request");
+  const prs = PAGE1.filter((r) => r.run.ref_kind === "pull_request");
+  await expect(prs, "pull requests");
+  assert.match(await run(cdp, () => document.getElementById("scope").textContent), new RegExp(`^Across ${prs.length} of 84 loaded run attempts that match the filters`));
+  await setField(cdp, "#f-source", "merge_queue");
+  await expect(PAGE1.filter((r) => r.run.ref_kind === "merge_queue"), "merge queue");
+  await setField(cdp, "#f-source", "all");
+  await setField(cdp, "#f-workflow", "202");
+  await expect(PAGE1.filter((r) => r.run.workflow_id === 202), "workflow");
+  await setField(cdp, "#f-workflow", "all");
+  const pr = PAGE1.find((r) => r.run.pr_number !== null).run.pr_number;
+  await setField(cdp, "#f-query", `#${pr}`);
+  await expect(PAGE1.filter((r) => r.run.pr_number === pr), "one pull request");
+  await setField(cdp, "#f-query", "main");
+  await expect(PAGE1.filter((r) => r.branch !== null && r.branch.toLowerCase().includes("main")), "branch text");
+  await setField(cdp, "#f-query", PAGE1[5].run.head_sha.slice(0, 8));
+  await expect([PAGE1[5]], "commit prefix");
+  await setField(cdp, "#f-query", "");
+  await setField(cdp, "#f-gaps", true);
+  const gappy = PAGE1.filter((r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0);
+  await expect(gappy, "evidence gaps");
+  await press(cdp, "#f-clear");
+  await expect(PAGE1, "cleared");
+  await setField(cdp, "#f-query", "no-such-branch");
+  assert.equal(await run(cdp, () => document.getElementById("empty").hidden), false);
+  assert.equal(await exactOf(cdp, "#saved"), 0);
+  await clean(cdp, problems, logged, requests);
+});
+
+test("older pages load through data.json and each attempt counts once", async () => {
+  const asked = [];
+  const answer = (request) => {
+    asked.push(request);
+    if (request.url === `${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`) {
+      return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(page(PAGE2, null)) };
+    }
+    return null;
+  };
+  const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, DESKTOP, { answer });
+  await press(cdp, "#coverage button");
+  await until(cdp, () => document.querySelectorAll("#rows tr.run").length === 124);
+  const everything = unique([...PAGE1, ...PAGE2]);
+  assert.equal(everything.length, 124);
+  assert.equal(await exactOf(cdp, "#saved"), realized(everything));
+  assert.equal(await run(cdp, () => document.querySelector("#coverage button")), null, "no more pages to load");
+  assert.match(await run(cdp, () => document.getElementById("coverage").textContent), /124 run attempts loaded, newest first\. That is every attempt the report keeps/);
+  assert.equal(asked.length, 1);
+  assert.equal(asked[0].method, "GET");
+  // The older rows' missing workflow names fall back to the name the newer rows carry.
+  const nightly = await run(cdp, () => [...document.querySelectorAll("#f-workflow option")].map((o) => o.textContent));
+  assert.ok(nightly.includes("Nightly checks"), nightly.join(" | "));
+  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
+});
+
+test("an expired session or a bad page leaves the totals as they were", async () => {
+  for (const [reply, text] of [
+    [{ status: 401, headers: { "content-type": "text/plain" }, body: "Unauthorized" }, /Your session ended\. Sign in again/],
+    [{ status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(page([{ ...PAGE2[0], job_names: ["build"] }], null)) }, /did not match the expected format/],
+    [{ status: 503, headers: { "content-type": "text/plain" }, body: "unavailable" }, /server answered 503/],
+  ]) {
+    const { cdp, problems } = await open(pages.history, HISTORY, DESKTOP, { answer: (r) => (r.url.includes("/data.json") ? reply : null) });
+    await press(cdp, "#coverage button");
+    await until(cdp, (s) => new RegExp(s).test(document.getElementById("coverage").textContent), text.source);
+    assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+    assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 84);
+    if (reply.status === 401) {
+      assert.equal(await run(cdp, () => document.querySelector("#coverage a[href^='/auth/login']").getAttribute("href")), `/auth/login?return=${encodeURIComponent(`/github/${REPO}`)}`);
+    }
+    assert.deepEqual(problems, []);
+  }
+});
+
+test("a refused older-history cursor keeps the totals, then starts again from the newest runs without mixing reads", async () => {
+  const asked = [];
+  const answer = (request) => {
+    if (!request.url.startsWith(`${HISTORY}/data.json`)) return null;
+    asked.push(request.url);
+    if (request.url === `${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`) return { status: 400, headers: { "content-type": "text/plain" }, body: "Bad Request" };
+    if (request.url === `${HISTORY}/data.json`) return { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(FRESH) };
+    return null;
+  };
+  const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, DESKTOP, { answer });
+  const buttons = () => run(cdp, () => [...document.querySelectorAll("#coverage button")].map((b) => b.textContent));
+  await press(cdp, "#coverage button");
+  await until(cdp, () => /can no longer continue from where this page left off/.test(document.getElementById("coverage").textContent));
+  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1), "the totals stay as they were");
+  assert.deepEqual(await keysShown(cdp), PAGE1.map(keyOf));
+  assert.deepEqual(await buttons(), ["Reload from the newest runs"], "the stale cursor is not offered again");
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#more button")].map((b) => b.textContent)), ["Reload from the newest runs"]);
+  await run(cdp, () => window.scrollTo(0, 0));
+  await shot(cdp, "history-cursor-refused");
+  await press(cdp, "#coverage button");
+  await until(cdp, (k) => Boolean(document.querySelector(`#rows tr.run[data-key="${k}"]`)), keyOf(NEWER));
+  assert.deepEqual(await keysShown(cdp), FRESH.rows.map(keyOf), "only the new read is held");
+  assert.equal(await exactOf(cdp, "#saved"), realized(FRESH.rows));
+  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(FRESH.rows));
+  assert.equal(await run(cdp, () => document.querySelectorAll("#plot-runs .slot").length), FRESH.rows.length);
+  assert.deepEqual(await buttons(), ["Load older runs"], "the new read's own cursor takes over");
+  assert.deepEqual(asked, [`${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`, `${HISTORY}/data.json`]);
+  await clean(cdp, problems, logged, requests, [`${HISTORY}/data.json`]);
+});
+
+test("a failure that may pass keeps the cursor and tries the same one again", async () => {
+  const replies = [
+    null,
+    { status: 503, headers: { "content-type": "text/plain" }, body: "unavailable" },
+    { status: 200, headers: { "content-type": "application/json" }, body: JSON.stringify(page(PAGE2, null)) },
+  ];
+  const asked = [];
+  const answer = (request) => {
+    if (!request.url.startsWith(`${HISTORY}/data.json`)) return null;
+    asked.push(request.url);
+    return replies[asked.length - 1] ?? null;
+  };
+  const { cdp, problems } = await open(pages.history, HISTORY, DESKTOP, { answer });
+  const coverage = () => run(cdp, () => document.getElementById("coverage").textContent);
+  await press(cdp, "#coverage button");
+  await until(cdp, () => /could not be loaded\. Check the connection and try again\./.test(document.getElementById("coverage").textContent));
+  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+  assert.match(await coverage(), /Try again/);
+  await press(cdp, "#coverage button");
+  await until(cdp, () => /server answered 503\./.test(document.getElementById("coverage").textContent));
+  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+  await press(cdp, "#coverage button");
+  await until(cdp, () => document.querySelectorAll("#rows tr.run").length === 124);
+  assert.equal(await exactOf(cdp, "#saved"), realized(unique([...PAGE1, ...PAGE2])));
+  assert.deepEqual(asked, Array(3).fill(`${HISTORY}/data.json?before=${encodeURIComponent(NEXT)}`));
+  assert.doesNotMatch(await coverage(), /Try again|could not be loaded/);
+  assert.deepEqual(problems, []);
+});
+
+test("a run opens with its links, jobs, evidence and command timing", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  const r = ALL[100];
+  const key = keyOf(r);
+  await press(cdp, `#rows tr.run[data-key="${key}"] .toggle`);
+  const detail = await run(cdp, (k) => {
+    const row = document.querySelector(`#rows tr.run[data-key="${k}"]`);
+    const panel = row.nextElementSibling;
+    return {
+      expanded: row.querySelector(".toggle").getAttribute("aria-expanded"),
+      detail: panel.classList.contains("detail"),
+      links: [...panel.querySelectorAll(".links a")].map((a) => [a.textContent, a.getAttribute("href"), a.getAttribute("download")]),
+      facts: Object.fromEntries([...panel.querySelectorAll(".facts dl > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])),
+      commands: panel.querySelectorAll(".cmd-table tbody tr").length,
+      first: [...panel.querySelectorAll(".cmd-table tbody tr:first-child td")].map((td) => td.textContent),
+      focused: document.activeElement?.closest("tr")?.dataset.key,
+    };
+  }, key);
+  assert.equal(detail.expanded, "true");
+  assert.ok(detail.detail);
+  assert.equal(detail.focused, key, "focus stays on the row's control");
+  assert.deepEqual(detail.links.map(([, href]) => href), [
+    `https://github.com/${REPO}/actions/runs/${r.run.id}/attempts/1`,
+    `https://github.com/${REPO}/commit/${r.run.head_sha}`,
+    ...(r.run.pr_number !== null ? [`https://github.com/${REPO}/pull/${r.run.pr_number}`] : []),
+    `/github/${REPO}/runs/${r.run.id}/attempts/1`,
+    `/github/${REPO}/runs/${r.run.id}/attempts/1/data.json`,
+  ]);
+  assert.equal(detail.links.at(-1)[2], `example-widgets-run-${r.run.id}-attempt-1.json`);
+  assert.equal(detail.facts["Read in full"], String(r.totals.tracked));
+  assert.equal(detail.facts["Exited early"], String(r.totals.exited_early));
+  assert.equal(detail.facts["Without a recorded duration"], String(r.savings.unknown));
+  assert.equal(detail.commands, 12);
+  // The heaviest command comes first; a duration that was never recorded says so.
+  const heaviest = r.commands.slice().sort((a, b) => Math.max(b.ms ?? 0, b.prior_ms ?? 0) - Math.max(a.ms ?? 0, a.prior_ms ?? 0))[0];
+  assert.equal(detail.first[0], heaviest.cmd.slice(0, 12));
+  assert.ok(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.textContent.includes("not recorded"), key));
+  await shot(cdp, "history-run-open");
+  // Without command detail, or with an empty list, the panel says which.
+  await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[95])}"] .toggle`);
+  assert.match(await run(cdp, () => document.querySelector("tr.detail").textContent), /published command detail, and it listed no commands/);
+  await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[96])}"] .toggle`);
+  assert.match(await run(cdp, () => document.querySelector("tr.detail").textContent), /Command detail was not published/);
+  // Selecting a bar in the per-run chart opens that run in the ledger.
+  const target = keyOf(ALL[110]);
+  await press(cdp, `#plot-runs .slot[data-key="${target}"]`);
+  assert.equal(await run(cdp, () => document.querySelector("tr.run.open")?.dataset.key), target);
+  assert.equal(await run(cdp, (k) => document.querySelector(`#plot-runs .slot[data-key="${k}"]`).classList.contains("sel"), target), true);
+  await clean(cdp, problems, logged, requests);
+});
+
+test("zero, unknown and unavailable stay distinct in the ledger", async () => {
+  const { cdp } = await open(pages.history);
+  const cell = (r, c) => run(cdp, (k, col) => document.querySelector(`#rows tr.run[data-key="${k}"] .${col}`).textContent, keyOf(r), c);
+  assert.equal(await cell(ALL[110], "c-saved"), "Avoided 0 s+ 2 untimed");
+  assert.equal(await cell(ALL[105], "c-saved"), "Avoided 0 s");
+  assert.match(await cell(ALL[105], "c-gaps"), /No gaps|not fully read/);
+  assert.match(await cell(ALL[110], "c-gaps"), /2 untimed/);
+  assert.match(await cell(ALL[90], "c-source"), /Branch name not available/);
+  assert.match(await cell(ALL[115], "c-source"), /Pull request \(number not available\)/);
+  assert.match(await cell(ALL[85], "c-source"), /CI$/, "a missing name falls back to the workflow's known name");
+  // Unknown time is said to be left out, never counted as zero.
+  const why = await run(cdp, () => [...document.querySelectorAll(".tally > div")].find((d) => d.querySelector("dt").textContent === "Evidence gaps").querySelector(".why").textContent);
+  assert.match(why, /^\d+ skips or omissions without a recorded duration, .+ Their time is unknown or unverified, so it is left out of every total rather than counted as zero\.$/);
+  assert.match(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .gapnote`).title, keyOf(ALL[110])), /their time is unknown and not included/);
+  assert.match(await run(cdp, () => document.getElementById("method").textContent), /left out of every total rather than counted as zero/);
+});
+
+test("the worth scenario starts empty, keeps zero apart from missing, and stores nothing", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  const sums = () => run(cdp, () => Object.fromEntries([...document.querySelectorAll("#sums > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])));
+  let s = await sums();
+  assert.deepEqual(await run(cdp, () => ["s-price", "s-watts", "s-grid"].map((id) => document.getElementById(id).value)), ["", "", ""]);
+  assert.equal(s.Cost, "Not estimated: no price per runner-minute entered.");
+  assert.equal(s.Energy, "Not estimated: no power per runner entered.");
+  assert.equal(s.Carbon, "Not estimated: no power per runner entered.");
+  const ms = realized(PAGE1);
+  const h = ms / 3600000;
+  const hours = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 }).format(h);
+  assert.ok(s["Command time avoided"].startsWith(`${hours} h`), s["Command time avoided"]);
+  await setField(cdp, "#s-price", "0");
+  s = await sums();
+  assert.ok(s.Cost.startsWith("$0.00"), s.Cost);
+  await setField(cdp, "#s-price", "0.008");
+  s = await sums();
+  const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(h * 60 * 0.008);
+  assert.equal(s.Cost, `${usd}${hours} h × 60 min/h × $0.008 per runner-minute`);
+  await setField(cdp, "#s-watts", "0");
+  s = await sums();
+  assert.ok(s.Energy.startsWith("0 kWh"), s.Energy);
+  assert.equal(s.Carbon, "Not estimated: no grid intensity entered.");
+  await setField(cdp, "#s-grid", "400");
+  s = await sums();
+  assert.ok(s.Carbon.startsWith("0 g CO2e"), s.Carbon);
+  await setField(cdp, "#s-watts", "45");
+  s = await sums();
+  const kwh = (h * 45) / 1000;
+  const grams = kwh * 400;
+  const fmt = (v, d) => new Intl.NumberFormat("en-US", { maximumFractionDigits: d }).format(v);
+  assert.ok(s.Energy.startsWith(`${fmt(kwh, kwh < 1 ? 4 : 2)} kWh${hours} h × 45 W ÷ 1,000`), s.Energy);
+  assert.ok(s.Carbon.startsWith(grams >= 1000 ? `${fmt(grams / 1000, 2)} kg CO2e` : `${fmt(grams, 0)} g CO2e`), s.Carbon);
+  assert.ok("Shadow estimate" in s, "the shadow estimate is priced apart, when there is one");
+  await setField(cdp, "#s-price", "abc");
+  s = await sums();
+  assert.equal(s.Cost, "Not estimated: the price per runner-minute is not a number of 0 or more.");
+  assert.equal(await run(cdp, () => document.getElementById("s-price").getAttribute("aria-invalid")), "true");
+  assert.equal(await run(cdp, () => document.getElementById("s-price-e").hidden), false);
+  // Filters carry through to the scenario.
+  await setField(cdp, "#s-price", "1");
+  await setField(cdp, "#f-source", "merge_queue");
+  const queued = PAGE1.filter((r) => r.run.ref_kind === "merge_queue");
+  s = await sums();
+  const minutes = realized(queued) / 60000;
+  const queuedCost = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: minutes > 0 && minutes < 1 ? 4 : 2 }).format(minutes);
+  assert.ok(queued.length > 0 && s.Cost.startsWith(queuedCost), `${s.Cost} vs ${queuedCost}`);
+  assert.equal(await run(cdp, () => window.localStorage.length + window.sessionStorage.length), 0);
+  await clean(cdp, problems, logged, requests);
+  await shot(cdp, "history-worth");
+});
+
+test("a run page shows that attempt, opened, with its truncation noted", async () => {
+  const url = `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`;
+  const { cdp, problems, logged, requests } = await open(pages.single, url);
+  await clean(cdp, problems, logged, requests);
+  assert.equal(await exactOf(cdp, "#saved"), SINGLE.savings.realized_ms);
+  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "estimated command time avoided in this run attempt");
+  assert.equal(await run(cdp, () => document.getElementById("trend").hidden && document.getElementById("filters").hidden), true);
+  assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 1);
+  assert.equal(await run(cdp, () => document.querySelector("#rows tr.run .toggle").getAttribute("aria-expanded")), "true");
+  assert.equal(await run(cdp, () => document.querySelectorAll(".cmd-table tbody tr").length), 1024);
+  assert.match(await run(cdp, () => document.querySelector(".cmd-table").textContent), /Only the first 1,024 commands were published/);
+  assert.equal(await run(cdp, () => document.querySelector("#coverage a").getAttribute("href")), `/github/${REPO}`);
+  assert.equal(await run(cdp, () => [...document.querySelectorAll(".links a")].some((a) => a.textContent === "Page for this attempt")), false);
+  await shot(cdp, "run-page");
+});
+
+test("a private page signs out with its real origin and leaves nothing on screen", async () => {
+  const posts = [];
+  const answer = (request) => {
+    if (request.url === `${ORIGIN}/auth/logout`) {
+      posts.push(request);
+      return { status: 303, headers: { location: "/" }, body: "" };
+    }
+    return null;
+  };
+  const { cdp, problems, logged, requests } = await open(pages.private, HISTORY, DESKTOP, { answer });
+  assert.equal(await run(cdp, () => document.querySelector(".mode").textContent), "Private report");
+  assert.equal(await run(cdp, () => document.getElementById("signout").hidden), false);
+  await press(cdp, "#signout");
+  await until(cdp, () => /You are signed out/.test(document.getElementById("main").textContent));
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].method, "POST");
+  const origin = Object.entries(posts[0].headers).find(([k]) => k.toLowerCase() === "origin")?.[1];
+  assert.ok(origin === undefined || origin === ORIGIN, `sign-out carried Origin ${origin}`);
+  assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr").length), 0);
+  await clean(cdp, problems, logged, requests, [`${ORIGIN}/auth/logout`]);
+});
+
+test("an empty history says so and draws nothing else", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.empty);
+  await clean(cdp, problems, logged, requests);
+  assert.equal(await run(cdp, () => document.getElementById("scope").textContent), "No run attempts have been published for this repository in the last 90 days.");
+  assert.deepEqual(await run(cdp, () => ["figure", "filters", "statement", "trend", "worth", "ledger"].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true, true]);
+});
+
+test("a data island outside the record shape shows nothing but the refusal", async () => {
+  const broken = mirror(page([{ ...PAGE1[0], job_names: ["build"] }], null));
+  const { cdp, problems } = await open(broken);
+  assert.deepEqual(problems, []);
+  assert.equal(await run(cdp, () => document.getElementById("main").textContent), "This report's data did not match the expected format, so nothing is shown.");
+});
+
+for (const [name, view, dark] of [["desktop", DESKTOP, false], ["desktop-dark", DESKTOP, true], ["mobile", MOBILE, false], ["mobile-dark", MOBILE, true], ["small", SMALL, false]]) {
+  test(`the ${name} layout keeps everything inside the screen and readable`, async () => {
+    const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, view, { dark });
+    await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[100])}"] .toggle`);
+    const o = await overflow(cdp);
+    assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}`);
+    assert.deepEqual(o.out, [], "elements leave the screen");
+    const m = await run(cdp, () => {
+      const px = (el) => parseFloat(getComputedStyle(el).fontSize);
+      const small = [...document.querySelectorAll("main *, header *")].filter((el) => el.childElementCount === 0 && el.textContent.trim() && el.getClientRects().length && !el.closest("svg, .vh, thead, .skip")).map((el) => [px(el), el.className, el.textContent.slice(0, 20)]).filter(([size]) => size < 12);
+      const controls = [...document.querySelectorAll("button, select, input:not([type=checkbox])")].filter((el) => el.getClientRects().length && !el.closest("thead"));
+      const clipped = [...document.querySelectorAll("h1, .big, .amt, .res, .toggle, .lede, .scope, .why")].filter((el) => el.getClientRects().length && el.scrollWidth > el.clientWidth + 1).map((el) => el.className || el.tagName);
+      return {
+        body: px(document.body), small, clipped,
+        short: controls.map((el) => [el.id || el.className, Math.round(el.getBoundingClientRect().height)]).filter(([, hgt]) => hgt < 40),
+        grid: getComputedStyle(document.querySelector("#rows tr.run")).display,
+        charts: [...document.querySelectorAll(".chart")].map((c) => Math.round(c.getBoundingClientRect().top)),
+      };
+    });
+    assert.ok(m.body >= 16, `body text is ${m.body}px`);
+    assert.deepEqual(m.small, [], "text below 12px");
+    assert.deepEqual(m.clipped, [], "text cut off by its box");
+    if (view.mobile) {
+      assert.deepEqual(m.short, [], "controls shorter than 40px");
+      assert.equal(m.grid, "grid", "ledger rows set as statement lines");
+    } else {
+      assert.equal(m.charts[0], m.charts[1], "the two charts sit side by side");
+    }
+    await clean(cdp, problems, logged, requests);
+    await shot(cdp, `history-${name}`);
+  });
+}

@@ -7,6 +7,8 @@ on:
     paths:
       - "site/**"
       - "src/report/report.html"
+      - "collector/internal/hosted/dashboard*"
+      - "collector/internal/hosted/schema.go"
       - "assets/**"
       - "Cargo.toml"
       - ".github/workflows/pages.yml"
