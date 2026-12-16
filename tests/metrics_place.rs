@@ -72,6 +72,31 @@ fn other_ci_and_elevated_neither_write_nor_send() {
 }
 
 #[test]
+fn unset_reporting_is_silent_outside_github_com() {
+    let cases: &[&[(&str, &str)]] = &[
+        &[],
+        &[("CI", "true")],
+        &[("SUDO_UID", "1")],
+        &[("ACT", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_SERVER_URL", "https://github.com")],
+        &[("GITHUB_ACTIONS", "true"), ("GITHUB_SERVER_URL", "https://github.example")],
+        &[("GITHUB_ACTIONS", "true"), ("GITHUB_SERVER_URL", "https://example.ghe.com")],
+    ];
+    for values in cases {
+        let fixture = Fixture::new();
+        let mut command = fixture.command();
+        command.env_remove("STOOP_REPORT");
+        for (key, value) in *values {
+            command.env(key, value);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty(), "{values:?}");
+        assert!(output.stdout.is_empty(), "{values:?}");
+        assert!(!fixture.0.join("stoop").exists(), "{values:?}");
+    }
+}
+
+#[test]
 fn developer_and_unset_home_do_not_write() {
     let fixture = Fixture::new();
     let output = fixture.command().output().unwrap();

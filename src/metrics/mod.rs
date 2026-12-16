@@ -26,14 +26,23 @@ enum Mode {
     End,
 }
 
-const DEFAULT_MODE: Mode = Mode::Disabled;
+fn default_mode() -> Mode {
+    if place::place() == place::Place::GitHubActions
+        && std::env::var("GITHUB_SERVER_URL")
+            .is_ok_and(|url| url.trim_end_matches('/').eq_ignore_ascii_case("https://github.com"))
+    {
+        Mode::End
+    } else {
+        Mode::Disabled
+    }
+}
 
 fn mode(warn: bool) -> Mode {
     if crate::run::env_switch("DO_NOT_TRACK", true) {
         return Mode::Off;
     }
     let Some(value) = std::env::var_os("STOOP_REPORT") else {
-        return DEFAULT_MODE;
+        return default_mode();
     };
     let Some(value) = value.to_str() else {
         if warn {
@@ -157,7 +166,7 @@ pub(crate) fn note(store: &Path, contribution: Option<Counters>) {
             eprintln!("stoop: metrics: job state unavailable");
         }
         if result.is_ok() && mode == Mode::On {
-            transmit(false);
+            transmit(false, false);
         }
     }
     #[cfg(not(unix))]
@@ -180,7 +189,10 @@ pub(crate) fn report_command(args: &[OsString]) -> i32 {
         }
     }
     let mode = mode(true);
-    if mode == Mode::Disabled || !eligible(mode) {
+    if mode == Mode::Disabled {
+        return 0;
+    }
+    if !eligible(mode) {
         if !quiet {
             eprintln!("stoop: metrics: nothing to send for this job");
         }
@@ -195,7 +207,10 @@ pub(crate) fn report_command(args: &[OsString]) -> i32 {
         } else if dry {
             preview(quiet);
         } else {
-            transmit(true);
+            transmit(true, quiet);
+            if mode == Mode::End {
+                print_pending();
+            }
         }
     }
     #[cfg(not(unix))]
@@ -258,7 +273,7 @@ fn update(contribution: measure::Counters) -> Result<(), &'static str> {
 }
 
 #[cfg(unix)]
-const NO_TOKEN: &str = "stoop: metrics: not sent: this job has no GitHub OIDC token; grant id-token: write to report (https://stoop.build/docs/privacy.html)";
+const NO_TOKEN: &str = "stoop: metrics: not sent: this job has no GitHub OIDC token; a stoop-report workflow can send its stoop: metrics-v1 line (https://stoop.build/docs/privacy.html#reporter)";
 #[cfg(unix)]
 const HINT: &str =
     "STOOP_REPORT=off or DO_NOT_TRACK=1 stops this (https://stoop.build/docs/privacy.html)";
@@ -301,11 +316,11 @@ fn preview(quiet: bool) {
 }
 
 #[cfg(unix)]
-fn transmit(explicit: bool) {
+fn transmit(explicit: bool, quiet: bool) -> bool {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
     let Some((url, loopback)) = send::url() else {
         eprintln!("stoop: metrics: not sent: invalid reporting URL");
-        return;
+        return false;
     };
     let result = (|| {
         let directory = job::Directory::open(false)?.ok_or("no metrics")?;
@@ -339,11 +354,13 @@ fn transmit(explicit: bool) {
                     break;
                 };
                 let Some(credentials) = send::credentials() else {
-                    state.off = true;
-                    directory.mark_off()?;
-                    directory.write(&state)?;
+                    if !explicit || mode(false) != Mode::End {
+                        state.off = true;
+                        directory.mark_off()?;
+                        directory.write(&state)?;
+                        sent = true;
+                    }
                     eprintln!("{NO_TOKEN}");
-                    sent = true;
                     break;
                 };
                 let seq = state.seq;
@@ -401,7 +418,10 @@ fn transmit(explicit: bool) {
                 break;
             }
             if !matches!(response, send::Response::Http(200..=299)) {
-                if !explicit || retried || !response.retryable() {
+                if !explicit
+                    || retried
+                    || !(response.retryable() || response == send::Response::Http(503))
+                {
                     break;
                 }
                 retried = true;
@@ -409,9 +429,32 @@ fn transmit(explicit: bool) {
         }
         Ok::<bool, &'static str>(sent)
     })();
-    if explicit && !matches!(result, Ok(true)) {
+    if explicit && !quiet && !matches!(result, Ok(true)) {
         eprintln!("stoop: metrics: nothing to send for this job");
     }
+    matches!(result, Ok(true))
+}
+
+#[cfg(unix)]
+fn print_pending() {
+    let _ = (|| {
+        let directory = job::Directory::open(false)?.ok_or("no metrics")?;
+        let _send_lock = directory.send_lock()?;
+        let _lock = directory.lock()?;
+        if directory.is_off()? {
+            return Ok(());
+        }
+        let mut state = directory.read()?.ok_or("no metrics")?;
+        if state.off || state.seq <= state.acked {
+            return Ok(());
+        }
+        let body = state.body().ok_or("invalid metrics")?;
+        state.off = true;
+        directory.mark_off()?;
+        directory.write(&state)?;
+        println!("stoop: metrics-v1 {body}");
+        Ok::<(), &'static str>(())
+    })();
 }
 
 #[cfg(test)]
