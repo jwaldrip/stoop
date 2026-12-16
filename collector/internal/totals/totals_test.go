@@ -93,7 +93,12 @@ func TestDisabledReadsNeverReachBackend(t *testing.T) {
 	var clock atomic.Int64
 	clock.Store(time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC).Unix())
 	db := &readTrackedStore{Store: memory.New()}
-	s := New(db, func() time.Time { return time.Unix(clock.Load(), 0) }, []string{"badge"})
+	if err := db.Update(context.Background(), func(tx store.Tx) error {
+		return tx.PutProject(store.Project{ID: "badge"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := New(db, func() time.Time { return time.Unix(clock.Load(), 0) }, nil)
 	var permits atomic.Int64
 	allow := func() bool { permits.Add(1); return true }
 	ctx := context.Background()

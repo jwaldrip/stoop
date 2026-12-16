@@ -446,7 +446,7 @@ esac
     def test_plan_and_proof_contract(self):
         self.assertEqual(
             set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),
-            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_EXTRA_ADMISSIONS"},
+            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED"},
         )
         for action in re.findall(r"(?m)^      - uses: ([^\s#]+)", TEXT):
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
@@ -486,7 +486,7 @@ esac
         self.assertIn("          SERVICE_URI: ${{ needs.deploy.outputs.service_uri }}", proof_section)
         self.assertIn("          AUTH_ROUTES_ACCEPTED: ${{ needs.deploy.outputs.auth_routes_accepted }}", proof_section)
         self.assertIn("          CLAIM_ROUTE_ACCEPTED: ${{ needs.deploy.outputs.claim_route_accepted }}", proof_section)
-        self.assertEqual(TEXT.count("TF_VAR_report_extra_admissions: ${{ secrets.METRICS_REPORT_EXTRA_ADMISSIONS }}"), 2)
+        self.assertEqual(TEXT.count("TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}"), 2)
         proof = step_script("Exercise public endpoints")
         commands = [line.strip() for line in proof.splitlines() if line.strip().startswith("collector/scripts/live-proof.sh ")]
         self.assertEqual(commands, [

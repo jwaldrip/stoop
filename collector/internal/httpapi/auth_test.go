@@ -81,10 +81,17 @@ func TestClaimAdmissionAndSwitches(t *testing.T) {
 	if w := authRequest(h, "/v1/delete", "e30.e30.AA"); w.Code != 410 {
 		t.Fatalf("disabled delete status=%d", w.Code)
 	}
+	for _, deny := range []string{"repo:999", "owner:42"} {
+		h.ReportPolicy, _ = ParseDenied(deny)
+		if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != 410 {
+			t.Fatalf("denied claim %s status=%d", deny, w.Code)
+		}
+	}
+	h.ReportPolicy = testPolicy()
 	subject.OwnerID = "43"
 	h.ClaimVerifier = reportVerifier{subject: subject}
-	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != 410 {
-		t.Fatalf("crossed owner claim status=%d", w.Code)
+	if w := authRequest(h, "/v1/claim", "e30.e30.AA"); w.Code != 200 {
+		t.Fatalf("other owner claim status=%d", w.Code)
 	}
 	if db.calls != 0 || db.deletes != 0 {
 		t.Fatal("claim or disabled delete touched store")

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,13 +17,23 @@ import (
 
 type snapshotStore struct {
 	store.Store
-	calls atomic.Int64
-	fail  atomic.Bool
+	lookups       atomic.Int64
+	calls         atomic.Int64
+	fail          atomic.Bool
+	failAggregate atomic.Bool
+}
+
+func (s *snapshotStore) HasProject(ctx context.Context, id string) (bool, error) {
+	s.lookups.Add(1)
+	if s.fail.Load() {
+		return false, store.ErrUnavailable
+	}
+	return id == "known" || id == "empty", nil
 }
 
 func (s *snapshotStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg, error) {
 	s.calls.Add(1)
-	if s.fail.Load() {
+	if s.fail.Load() || s.failAggregate.Load() {
 		return store.Agg{}, store.ErrUnavailable
 	}
 	if f.PKey == "known" && f.Source == store.CI {
@@ -31,13 +42,13 @@ func (s *snapshotStore) Aggregate(ctx context.Context, f store.Filter) (store.Ag
 	return store.Agg{}, nil
 }
 
-func TestBadgeSnapshotRefreshAndRevocation(t *testing.T) {
+func TestBadgeCacheAndRevocation(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	backend := &snapshotStore{Store: memory.New()}
-	handles := []string{"known", "empty"}
-	s := New(backend, func() time.Time { return now }, handles)
-	handles[0] = "revoked-by-caller-mutation"
+	denied := []string{"denied"}
+	s := New(backend, func() time.Time { return now }, denied)
+	denied[0] = "known"
 	var permits int
 	allow := func() bool { permits++; return true }
 	known, err := s.Badge(ctx, "known", true, allow)
@@ -56,24 +67,31 @@ func TestBadgeSnapshotRefreshAndRevocation(t *testing.T) {
 	if err != nil || !bytes.Equal(empty.JSON, unknown.JSON) || !bytes.Equal(empty.SVG, unknown.SVG) {
 		t.Fatalf("empty and unknown differ: %v", err)
 	}
-	if backend.calls.Load() != 12 || permits != 3 {
-		t.Fatalf("calls=%d permits=%d", backend.calls.Load(), permits)
+	blocked, err := s.Badge(ctx, "denied", true, allow)
+	if err != nil || !bytes.Equal(empty.JSON, blocked.JSON) || !bytes.Equal(empty.SVG, blocked.SVG) {
+		t.Fatalf("denied differs: %v", err)
 	}
-
+	if _, err = s.Badge(ctx, "unknown", true, allow); err != nil {
+		t.Fatal(err)
+	}
+	if backend.lookups.Load() != 3 || backend.calls.Load() != 4 || permits != 3 {
+		t.Fatalf("lookups=%d aggregates=%d permits=%d", backend.lookups.Load(), backend.calls.Load(), permits)
+	}
 	if _, err := s.Badge(ctx, "known", false, allow); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("disabled: %v", err)
 	}
-	if _, err := s.Badge(ctx, "unknown", true, func() bool { return false }); !errors.Is(err, ErrRate) {
-		t.Fatalf("rate limit: %v", err)
+	if _, err := s.Badge(ctx, "new", true, func() bool { return false }); !errors.Is(err, ErrRate) {
+		t.Fatalf("rate: %v", err)
 	}
+	now = now.Add(time.Minute)
 	backend.fail.Store(true)
-	for _, id := range []string{"known", "empty", "unknown"} {
-		if _, err := s.Badge(ctx, id, true, allow); !errors.Is(err, store.ErrUnavailable) {
-			t.Fatalf("%s: %v", id, err)
+	for range 2 {
+		if _, err := s.Badge(ctx, "known", true, allow); !errors.Is(err, store.ErrUnavailable) {
+			t.Fatalf("failure: %v", err)
 		}
 	}
-	if backend.calls.Load() != 13 || permits != 4 {
-		t.Fatalf("failure throttle calls=%d permits=%d", backend.calls.Load(), permits)
+	if backend.lookups.Load() != 4 || permits != 4 {
+		t.Fatalf("backoff lookups=%d permits=%d", backend.lookups.Load(), permits)
 	}
 	if _, err := s.Badge(ctx, "known", false, allow); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("disabled backoff: %v", err)
@@ -81,33 +99,60 @@ func TestBadgeSnapshotRefreshAndRevocation(t *testing.T) {
 	now = now.Add(time.Minute)
 	backend.fail.Store(false)
 	refreshed, err := s.Badge(ctx, "known", true, allow)
-	if err != nil || bytes.Equal(refreshed.JSON, known.JSON) || backend.calls.Load() != 17 || permits != 5 {
-		t.Fatalf("refresh calls=%d permits=%d err=%v", backend.calls.Load(), permits, err)
+	if err != nil || bytes.Equal(refreshed.JSON, known.JSON) || backend.lookups.Load() != 5 || backend.calls.Load() != 6 {
+		t.Fatalf("refresh lookups=%d aggregates=%d err=%v", backend.lookups.Load(), backend.calls.Load(), err)
 	}
-
-	revoked := New(backend, func() time.Time { return now }, []string{"empty"})
-	removed, err := revoked.Badge(ctx, "known", true, allow)
-	if err != nil {
+	now = now.Add(time.Minute)
+	backend.failAggregate.Store(true)
+	for range 2 {
+		if _, err := s.Badge(ctx, "known", true, allow); !errors.Is(err, store.ErrUnavailable) {
+			t.Fatalf("aggregate failure: %v", err)
+		}
+	}
+	if backend.lookups.Load() != 6 || backend.calls.Load() != 7 {
+		t.Fatalf("aggregate backoff lookups=%d aggregates=%d", backend.lookups.Load(), backend.calls.Load())
+	}
+	backend.failAggregate.Store(false)
+	if _, err := s.Badge(ctx, "known", true, allow); !errors.Is(err, store.ErrUnavailable) {
+		t.Fatalf("failure was cached as a badge: %v", err)
+	}
+	if _, err := s.Badge(ctx, "another", true, allow); err != nil {
+		t.Fatalf("one handle's failure blocked another: %v", err)
+	}
+	now = now.Add(time.Minute)
+	if _, err := s.Badge(ctx, "known", true, allow); err != nil {
 		t.Fatal(err)
-	}
-	other, err := revoked.Badge(ctx, "empty", true, allow)
-	if err != nil || !bytes.Equal(removed.JSON, other.JSON) || !bytes.Equal(removed.SVG, other.SVG) {
-		t.Fatalf("revoked handle disclosed: %v", err)
-	}
-	if backend.calls.Load() != 21 {
-		t.Fatalf("revoked handle reached store: calls=%d", backend.calls.Load())
 	}
 }
 
-func TestBadgeSnapshotRejectsUnboundedHandles(t *testing.T) {
-	for _, handles := range [][]string{{"a", "b", "c", "d", "e"}, {"a", "a"}, {""}} {
-		func() {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("accepted %v", handles)
-				}
-			}()
-			New(memory.New(), nil, handles)
-		}()
+func TestBadgeCacheBoundedAndEvictsOldest(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	backend := &snapshotStore{Store: memory.New()}
+	s := New(backend, func() time.Time { return now }, nil)
+	allow := func() bool { return true }
+	for i := 0; i <= maxBadgeEntries; i++ {
+		if _, err := s.Badge(ctx, fmt.Sprint(i), true, allow); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.badges) != maxBadgeEntries {
+		t.Fatalf("cache size=%d", len(s.badges))
+	}
+	if _, ok := s.badges["0"]; ok {
+		t.Fatal("oldest entry retained")
+	}
+	if _, err := s.Badge(ctx, "0", true, allow); err != nil {
+		t.Fatal(err)
+	}
+	if backend.lookups.Load() != maxBadgeEntries+2 || backend.calls.Load() != 0 {
+		t.Fatalf("lookups=%d aggregates=%d", backend.lookups.Load(), backend.calls.Load())
+	}
+	now = now.Add(time.Minute)
+	if _, err := s.Badge(ctx, "after-expiry", true, allow); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.badges) != 1 {
+		t.Fatalf("expired entries retained: %d", len(s.badges))
 	}
 }

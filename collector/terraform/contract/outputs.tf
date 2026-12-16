@@ -82,10 +82,6 @@ output "report_audience" {
   value = "https://metrics.stoop.build/v1/reports"
 }
 
-output "primary_report_admission" {
-  value = "1461965814:43164"
-}
-
 output "registry_keep_count" {
   value = 10
 }
