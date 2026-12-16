@@ -18,7 +18,12 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.17.1</h2>
+<h2 id="shipped">Released in 0.18.0</h2>
+<ul>
+  <li>Stoop reports job counts and timings by default at the end of a GitHub Actions job. Jobs without an OIDC token can use the <a href="ci.html#report-action">reporter action</a> to send their counts. Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> to stop reporting. See <a href="privacy.html#reporter">what is sent</a>.</li>
+</ul>
+
+<h2 id="release-0-17-1">Released in 0.17.1</h2>
 <ul>
   <li><a href="mcp.html#plugin">Install the Stoop plugin</a> in Claude Code, Codex or omp to explain reruns, run checks and set up CI. This release fixes an MCP response that kept Claude Code from listing Stoop's tools.</li>
 </ul>
