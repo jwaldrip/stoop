@@ -139,8 +139,8 @@ fn load(path: &Path) -> Result<Value, String> {
     Ok(data)
 }
 
-// Even application/json script elements are terminated by an HTML closing tag.
-// Escape the opening angle bracket in keys and values during serialization.
+// Keep the embedded JSON inert even if a key or value contains HTML or an
+// entity reference. The report reads the original JSON through textContent.
 struct Embedded;
 impl serde_json::ser::Formatter for Embedded {
     fn write_string_fragment<W: Write + ?Sized>(

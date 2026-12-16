@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline' blob:; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow">
@@ -492,7 +492,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
 </main>
 <footer class="notes" id="notes"></footer>
 <div class="tip" id="tip" role="tooltip" hidden></div>
-<script id="stoop-data" type="application/json">__STOOP_DATA__</script>
+<div id="stoop-data" hidden>__STOOP_DATA__</div>
 <script>
 (() => {
   'use strict';
@@ -2204,6 +2204,18 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     renderExplorer();
     renderCompare();
     renderNotes(false);
+    // Embedded readers may intercept anchor navigation. Scroll only within
+    // this report and leave the standalone browser's history behavior intact.
+    if (window.self !== window.top) {
+      document.addEventListener('click', (event) => {
+        const href = event.target.closest('a[href^="#"]')?.getAttribute('href');
+        const target = href && $(href.slice(1));
+        if (target) {
+          event.preventDefault();
+          target.scrollIntoView({ block: 'start' });
+        }
+      }, true);
+    }
     let resizeFrame = 0;
     window.addEventListener('resize', () => { cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(() => { drawEdges(); hideTip(); }); });
     window.addEventListener('scroll', hideTip, { passive: true });

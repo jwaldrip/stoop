@@ -30,7 +30,7 @@ fn embedded_evidence_remains_json_and_cannot_close_the_script() {
         "schema":"stoop.ci.report/1", "repo":"org/project",
         "runs":[{"id":42, "attempt":1, "event":"push", "workflow":"CI", "sha":"a".repeat(40),
             "warnings":[], "plan":{"state":"unknown", "entries":[], "warnings":[]},
-            "jobs":[{"id":11,"name":"</ScRiPt><img src=x> & __STOOP_DATA__\u{2028}","commands":[]}]}]
+            "jobs":[{"id":11,"name":"</div></ScRiPt><img src=x> &amp; __STOOP_DATA__\u{2028}","commands":[]}]}]
     });
     fs::write(dir.0.join("data.json"), report.to_string()).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_stoop"));
@@ -53,14 +53,14 @@ fn embedded_evidence_remains_json_and_cannot_close_the_script() {
     );
     let text = fs::read_to_string(dir.0.join("report.html")).unwrap();
     assert!(!text.contains("</ScRiPt>"));
-    let script = text
+    let data = text
         .split_once("id=\"stoop-data\"")
         .unwrap()
         .1
         .split_once('>')
         .unwrap()
         .1;
-    let body = script.split_once("</script>").unwrap().0;
+    let body = data.split_once("</div>").unwrap().0;
     assert_eq!(serde_json::from_str::<Value>(body).unwrap(), report);
     fs::write(dir.0.join("report.html"), "user copy").unwrap();
     assert!(!cmd.output().unwrap().status.success());

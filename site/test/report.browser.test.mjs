@@ -78,13 +78,30 @@ test("the template carries each token once and writes no markup from data", () =
   const source = readFileSync(TEMPLATE, "utf8");
   assert.deepEqual(source.match(/__STOOP_[A-Z]*__/g).sort(), ["__STOOP_DATA__", "__STOOP_LOGO__", "__STOOP_MONO__", "__STOOP_PHOTO__", "__STOOP_SANS__"]);
   assert.equal(source.split("__STOOP_").length - 1, 5, "no other __STOOP_ text, which the CLI would read as a token");
-  assert.match(source, /<script id="stoop-data" type="application\/json">__STOOP_DATA__<\/script>/);
+  assert.match(source, /<div id="stoop-data" hidden>__STOOP_DATA__<\/div>/);
   assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function/);
   assert.doesNotMatch(source, /[\u2013\u2014]/, "no en or em dash");
   const addresses = new Set(source.match(/https?:\/\/[^\s"'`)<\\]+/g));
   for (const address of addresses) assert.ok(address.startsWith("https://github.com/") || address === "http://www.w3.org/2000/svg", address);
   const { used } = renderReport(singleReport());
   assert.deepEqual(used.sort(), ["DATA", "LOGO", "MONO", "PHOTO", "SANS"]);
+});
+
+test("a reader that loads embedded scripts as blobs preserves the report and its filters", async () => {
+  const { html } = renderReport(comparisonReport());
+  const wrapped = html.replace(/<script>([\s\S]*?)<\/script>/, (_, code) => `<script>
+    const tag = document.createElement('script');
+    tag.src = URL.createObjectURL(new Blob([${JSON.stringify(code)}], {type:'text/javascript'}));
+    document.body.append(tag);
+  </script>`);
+  assert.notEqual(wrapped, html);
+  const { cdp, problems } = await open(wrapped);
+  await press(cdp, '.runswitch button[data-run="1"]');
+  await click(cdp, '[data-filter="skip"]');
+  assert.deepEqual(await rowSet(cdp, "#rows tr.cmdrow", ["job", "key"]),
+    commandsOf(comparisonReport(), 1, (c) => c.decision === "skip"));
+  assert.deepEqual(problems, []);
+  cdp.close();
 });
 
 test("a single run loads nothing, keeps hostile text as text and links only to this repository's Actions", async () => {
