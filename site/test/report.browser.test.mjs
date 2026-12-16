@@ -673,7 +673,10 @@ test("a file that cannot be read says so and shows nothing else", async () => {
 
 // SVG chart text is laid out by hand, so measure it: in the time charts a row's label and value
 // must not meet and must stay inside the chart; in the workflow job charts a value must sit right
-// of its bar's track and inside the chart.
+// of its bar's track and inside the chart. How far a glyph inks past its advance depends on the
+// platform's rasterizer: a synthesized slant passed on macOS and left the chart on Linux. So chart
+// text must also be upright, the only faces the report embeds, and a value must end at least 1px
+// inside its chart, which macOS measures the same way Linux does.
 function chartFit() {
   const bad = [];
   const box = (el) => el.getBoundingClientRect();
@@ -686,6 +689,8 @@ function chartFit() {
     const v = box(value);
     const where = `${g.ownerSVGElement.getAttribute("class")} ${g.dataset.run}/${g.dataset.kind}: ${value.textContent}`;
     if (v.right > svg.right + 0.5 || v.left < svg.left - 0.5) bad.push(`${where} leaves its chart`);
+    if (svg.right - v.right < 1) bad.push(`${where} ends less than 1px inside its chart`);
+    for (const t of texts) if (getComputedStyle(t).fontStyle !== "normal") bad.push(`${where}: "${t.textContent}" is slanted, and the report embeds upright faces only`);
     const before = g.classList.contains("tc-r") ? texts[0] : g.querySelector(".fl-t, .fl-f");
     if (before && before !== value && box(before).right + 2 > v.left) bad.push(`${where} meets ${before.textContent || "its bar"}`);
   }

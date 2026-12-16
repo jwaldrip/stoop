@@ -177,7 +177,9 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .tc-sep { stroke: var(--rule); stroke-dasharray: 2 3; }
 .fc { display: block; flex: 1 1 auto; min-width: 0; overflow: visible; }
 .fc text { font: 400 11.5px var(--mono); fill: var(--ink); }
-.fc text.unk { fill: var(--soft); font-style: italic; }
+/* Chart text stays upright: only the upright faces are embedded, and a slanted face is synthesized,
+   with ink past its advance by an amount that depends on the platform's rasterizer. */
+.fc text.unk { fill: var(--soft); }
 .fl-t { fill: var(--pale); }
 .fl-saved .fl-f { fill: var(--skip); }
 .fl-ran .fl-f { fill: var(--ran); }
@@ -735,6 +737,9 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     if (attrs) for (const k of Object.keys(attrs)) if (attrs[k] !== null && attrs[k] !== undefined) el.setAttribute(k, String(attrs[k]));
     return add(el, kids);
   }
+  // Values at a chart's right edge end this many pixels inside it, so a glyph from a fallback font
+  // that inks past its advance still stays inside the chart.
+  const VALUE_INSET = 2;
   // Chart text goes in through textContent only, so a name such as </svg> stays text.
   function svt(tag, attrs, value) {
     const el = sv(tag, attrs);
@@ -1675,7 +1680,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       kids.push(sv('g', { class: `tc-r ${r.cls}`, 'data-kind': r.kind, 'data-run': i, 'data-value': known ? Math.round(r.value) : 'unknown' },
         svt('title', null, known ? `${r.label}: ${r.least ? 'at least ' : ''}${int(r.value)} ms` : `${r.label}: ${r.missing}`),
         svt('text', { class: 'tc-l', x: 0, y: y + 12 }, r.label),
-        svt('text', { class: 'tc-v', x: '100%', y: y + 12, 'text-anchor': 'end' }, shown),
+        svt('text', { class: 'tc-v', x: '100%', dx: -VALUE_INSET, y: y + 12, 'text-anchor': 'end' }, shown),
         sv('rect', { class: `tc-t${known ? '' : ' unk'}`, x: 0.5, y: y + 17.5, width: '99%', height: 9 }),
         width ? sv('rect', { class: 'tc-f', x: 0, y: y + 17, width: `${width.toFixed(2)}%`, height: 10 }) : null));
       y += 36;
@@ -1912,7 +1917,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
         kids.push(sv('g', { class: `fl fl-${kind}${i ? ' fl-b' : ''}`, 'data-run': i, 'data-kind': kind, 'data-value': v === null ? 'unknown' : v },
           f && f.stoopJobs ? sv('rect', { class: `fl-t${v === null ? ' unk' : ''}`, x: 0.5, y: y + 2.5, width: `${SPAN}%`, height: 7 }) : null,
           width ? sv('rect', { class: 'fl-f', x: 0, y: y + 2, width: `${width.toFixed(2)}%`, height: 8 }) : null,
-          shown ? svt('text', { class: `fl-v${v === null && f && f.stoopJobs ? ' unk' : ''}`, x: '100%', y: y + 10.5, 'text-anchor': 'end' }, shown) : null));
+          shown ? svt('text', { class: `fl-v${v === null && f && f.stoopJobs ? ' unk' : ''}`, x: '100%', dx: -VALUE_INSET, y: y + 10.5, 'text-anchor': 'end' }, shown) : null));
       });
       return h('span', { class: 'ft-l fl2', data: { run: i } }, two ? h('span', { class: 'ft-rn' }, shortRun(i)) : null,
         sv('svg', { class: 'fc', width: '100%', height: 26, 'aria-hidden': 'true', focusable: 'false' }, kids));
