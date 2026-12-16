@@ -129,8 +129,8 @@ variable "reports_github_client_id" {
   type        = string
   default     = ""
   validation {
-    condition     = var.reports_github_client_id == "" || can(regex("^[A-Za-z0-9_]+$", var.reports_github_client_id))
-    error_message = "The reports GitHub client ID must be empty or an alphanumeric identifier."
+    condition     = var.reports_github_client_id == "" || can(regex("^[A-Za-z0-9_][A-Za-z0-9_.-]*$", var.reports_github_client_id))
+    error_message = "The reports GitHub client ID must be empty or a valid client identifier."
   }
 }
 

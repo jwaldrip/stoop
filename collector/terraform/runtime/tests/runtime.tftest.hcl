@@ -205,7 +205,7 @@ run "hosted_reports_isolated" {
   variables {
     reports_provisioned      = true
     reports_github_app_id    = "123"
-    reports_github_client_id = "client123"
+    reports_github_client_id = "Iv1.example"
     reports_repositories     = "1,2"
   }
 

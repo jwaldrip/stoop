@@ -725,7 +725,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         values = {
             "reports_provisioned": True, "reports_publish_accepted": False,
             "reports_views_accepted": False, "reports_github_app_id": "123",
-            "reports_github_client_id": "client123", "reports_repositories": "1,2",
+            "reports_github_client_id": "Iv1.example", "reports_repositories": "1,2",
             "commit_sha": "a" * 40, "image": image,
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
@@ -734,7 +734,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "PUBLIC_ORIGIN": "https://reports.stoop.build",
             "PUBLISH_AUDIENCE": "https://reports.stoop.build/v1/runs",
             "PUBLISH_ACCEPTED": "false", "VIEWS_ACCEPTED": "false",
-            "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "client123", "REPORTS_REPOSITORIES": "1,2",
+            "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "Iv1.example", "REPORTS_REPOSITORIES": "1,2",
         }
         env = [{"name": name, "value": value} for name, value in env_values.items()]
         for name, secret in (("APP_KEY", "stoop-reports-app-key"),

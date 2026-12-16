@@ -3,12 +3,17 @@ set +x
 # Owner-operated setup. The CI workflows remain disabled until separately approved.
 set -euo pipefail
 
-if [[ $# != 4 || ! $1 =~ ^(print|apply|verify|passes-print|passes-apply|passes-verify)$ ]]; then
-  echo 'usage: owner-setup.sh {print|apply|verify|passes-print|passes-apply|passes-verify} PROJECT_ID PROJECT_NUMBER STATE_BUCKET' >&2
+if [[ $# != 4 || ! $1 =~ ^(print|apply|verify|passes-print|passes-apply|passes-verify|reports-print|reports-prepare|reports-apply|reports-verify)$ ]]; then
+  echo 'usage: owner-setup.sh {print|apply|verify|passes-print|passes-apply|passes-verify|reports-print|reports-prepare|reports-apply|reports-verify} PROJECT_ID PROJECT_NUMBER STATE_BUCKET' >&2
   exit 2
 fi
 mode=$1 project=$2 number=$3 bucket=$4
 passes_mode=false
+reports_mode=false
+if [[ $mode == reports-* ]]; then
+  reports_mode=true
+  mode=${mode#reports-}
+fi
 if [[ $mode == passes-* ]]; then
   passes_mode=true
   mode=${mode#passes-}
@@ -53,7 +58,7 @@ retry() {
 }
 notice() { printf '# %s\n' "$*"; }
 
-if [[ $mode == print && $passes_mode == false ]]; then
+if [[ $mode == print && $passes_mode == false && $reports_mode == false ]]; then
   notice 'REVIEW ONLY: operations below include conditional create branches.'
   notice 'After review, copy only this one invocation (without the leading comment) to perform the reviewed setup:'
   show "$script_dir/owner-setup.sh" apply "$project" "$number" "$bucket"
@@ -161,13 +166,219 @@ inspect_environments() {
 }
 
 check_cloud_trust() {
-  local phase=$1
+  local phase=$1 provisioned=${2-}
   if [[ $mode == print ]]; then
-    printf '# %q %q %q %q %q "$owner_sha256" --owner-report\n' "$trust" "$phase" "$project" "$number" "$bucket"
+    notice 'Read STOOP_REPORTS_PROVISIONED from repository variables, unless explicitly checking the completed reports configuration.'
+    printf '# TF_VAR_reports_provisioned=%s %q %q %q %q %q "$owner_sha256" --owner-report\n' "${provisioned:-\$reports_provisioned}" "$trust" "$phase" "$project" "$number" "$bucket"
   else
-    "$trust" "$phase" "$project" "$number" "$bucket" "$owner_sha256" --owner-report
+    if [[ -z $provisioned ]]; then
+      capture "$tmp/trust-variables.json" gh api "$api/actions/variables?per_page=100"
+      provisioned=$(jq -er '
+        . as $doc | select(.total_count == (.variables | length)) |
+        [.variables[] | select(.name == "STOOP_REPORTS_PROVISIONED") | .value] |
+        select(length <= 1 and all(.[]; . == "true" or . == "false")) |
+        if length == 0 then "false" else .[0] end
+      ' "$tmp/trust-variables.json") || { echo 'Invalid reports provisioning variable.' >&2; return 1; }
+    fi
+    TF_VAR_reports_provisioned=$provisioned "$trust" "$phase" "$project" "$number" "$bucket" "$owner_sha256" --owner-report
   fi
 }
+
+reports_account=stoop-metrics-reports-run@$project.iam.gserviceaccount.com
+reports_secrets=(stoop-reports-app-key stoop-reports-oauth-secret stoop-reports-session-key)
+
+reports_status() {
+  capture "$tmp/reports-variables.json" gh api "$api/actions/variables?per_page=100"
+  run jq -e '
+    .total_count == (.variables | length) and
+    all(.variables[]; (.name | type) == "string" and (.value | type) == "string") and
+    ([.variables[].name] | length == (unique | length)) and
+    all(.variables[] | select(.name == "STOOP_REPORTS_PROVISIONED"); .value == "true" or .value == "false")
+  ' "$tmp/reports-variables.json"
+  reports_provisioned=$(jq -r '[.variables[] | select(.name == "STOOP_REPORTS_PROVISIONED") | .value] | .[0] // "false"' "$tmp/reports-variables.json")
+}
+
+reports_no_runs() {
+  local status
+  for status in queued in_progress waiting pending requested; do
+    capture "$tmp/reports-runs.json" gh api "$api/actions/workflows/collector.yml/runs?per_page=100&status=$status"
+    run jq -e '.total_count == 0 and .workflow_runs == []' "$tmp/reports-runs.json"
+  done
+}
+
+reports_inventory() {
+  capture "$tmp/reports-accounts.json" gcloud iam service-accounts list --project="$project" --format=json
+  run jq -e 'type == "array" and all(.[]; (.email | type) == "string") and ([.[].email] | length == (unique | length))' "$tmp/reports-accounts.json"
+  reports_account_present=$(jq -r --arg e "$reports_account" 'any(.[]; .email == $e)' "$tmp/reports-accounts.json")
+  capture "$tmp/reports-secrets.json" gcloud secrets list --project="$project" --format=json
+  run jq -e 'type == "array" and all(.[]; (.name | type) == "string") and ([.[].name] | length == (unique | length))' "$tmp/reports-secrets.json"
+}
+
+reports_inspect_secrets() {
+  local purpose=$1 name present
+  for name in "${reports_secrets[@]}"; do
+    present=$(jq -r --arg p "$project" --arg n "$number" --arg s "$name" 'any(.[]; .name == ("projects/" + $p + "/secrets/" + $s) or .name == ("projects/" + $n + "/secrets/" + $s))' "$tmp/reports-secrets.json")
+    if [[ $present == false ]]; then
+      [[ $purpose == prepare ]] || { echo "Missing reports secret container: $name" >&2; return 1; }
+      continue
+    fi
+    capture "$tmp/$name.json" gcloud secrets describe "$name" --project="$project" --format=json
+    run jq -e '.replication.automatic != null and (.replication | keys) == ["automatic"]' "$tmp/$name.json"
+    capture "$tmp/$name-policy.json" gcloud secrets get-iam-policy "$name" --project="$project" --format=json
+    if [[ $reports_account_present == true ]]; then
+      run jq -e --arg m "serviceAccount:$reports_account" '
+        (.bindings // []) == [{"role":"roles/secretmanager.secretAccessor","members":[$m]}]
+      ' "$tmp/$name-policy.json" || {
+        echo "Partial or conflicting reports cloud state: inspect $name policy and the reports account, its keys and project/account IAM before resuming; no resources were changed." >&2
+        return 1
+      }
+    else
+      run jq -e 'type == "object" and ((has("bindings") | not) or .bindings == [])' "$tmp/$name-policy.json"
+    fi
+    capture "$tmp/$name-versions.json" gcloud secrets versions list "$name" --project="$project" --format=json
+    if [[ $purpose == prepare ]]; then
+      run jq -e 'type == "array" and length == 0' "$tmp/$name-versions.json"
+    else
+      run jq -e --arg p "$project" --arg n "$number" --arg s "$name" '
+        type == "array" and length == 1 and
+        (.[0].name == ("projects/" + $p + "/secrets/" + $s + "/versions/1") or
+         .[0].name == ("projects/" + $n + "/secrets/" + $s + "/versions/1")) and
+        .[0].state == "ENABLED"
+      ' "$tmp/$name-versions.json"
+    fi
+  done
+}
+
+reports_metadata() {
+  local expected_state=$1
+  jq -e --arg app "$STOOP_REPORTS_GITHUB_APP_ID" --arg client "$STOOP_REPORTS_GITHUB_CLIENT_ID" --arg state "$expected_state" '
+    [.variables[] | select(.name == "STOOP_REPORTS_GITHUB_APP_ID")] as $appvars |
+    [.variables[] | select(.name == "STOOP_REPORTS_GITHUB_CLIENT_ID")] as $clientvars |
+    all($appvars[]; .value == $app) and all($clientvars[]; .value == $client) and
+    ($state != "complete" or (($appvars | length) == 1 and ($clientvars | length) == 1))
+  ' "$tmp/reports-variables.json" >/dev/null || { echo 'Reports GitHub App metadata conflicts or is incomplete.' >&2; return 1; }
+}
+
+reports_verify() {
+  reports_status
+  [[ $reports_provisioned == true ]] || { echo 'Reports provisioning variable is not true.' >&2; return 1; }
+  reports_inventory
+  [[ $reports_account_present == true ]] || { echo 'Reports account is missing.' >&2; return 1; }
+  reports_inspect_secrets verify
+  check_cloud_trust gcp true
+  capture "$tmp/reports-actions-secrets.json" gh secret list --repo "$repo" --json name
+  run jq -e 'type == "array" and ([.[].name] | length == (unique | length)) and ([.[] | select(.name == "METRICS_REPORTS_REPOSITORIES")] | length) == 1' "$tmp/reports-actions-secrets.json"
+  run jq -e '[.variables[] | select(.name == "STOOP_REPORTS_GITHUB_APP_ID") | .value] as $a | [.variables[] | select(.name == "STOOP_REPORTS_GITHUB_CLIENT_ID") | .value] as $c | ($a | length) == 1 and ($c | length) == 1 and ($a[0] | test("^[1-9][0-9]*$")) and ($c[0] | test("^[A-Za-z0-9_][A-Za-z0-9_.-]*$"))' "$tmp/reports-variables.json"
+}
+
+if [[ $reports_mode == true ]]; then
+  if [[ $mode == print ]]; then
+    notice 'Review only. Keep collector-path merges held and confirm no collector run is active throughout setup.'
+    notice 'Run reports-prepare to create only missing empty automatic-replication containers.'
+    show "$script_dir/owner-setup.sh" reports-prepare "$project" "$number" "$bucket"
+    for name in "${reports_secrets[@]}"; do
+      show gcloud secrets create "$name" --project="$project" --replication-policy=automatic --quiet
+    done
+    notice 'After App enrollment, the owner adds exactly version 1 to each container separately.'
+    notice 'For reports-apply, provide public App and client IDs in STOOP_REPORTS_GITHUB_APP_ID and STOOP_REPORTS_GITHUB_CLIENT_ID; provide two distinct positive numeric repository IDs on stdin, public first.'
+    show "$script_dir/owner-setup.sh" reports-apply "$project" "$number" "$bucket"
+    notice 'The apply verifies owner and cloud trust, existing resources, metadata, and no active collector run before writes.'
+    notice 'It creates the reports identity if absent, then writes only these grants:'
+    show gcloud iam service-accounts create stoop-metrics-reports-run --project="$project" --display-name='Stoop reports runtime' --quiet
+    show gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$reports_account" --role=roles/datastore.user "--condition=expression=resource.name=='projects/$project/databases/reports',title=stoop-reports-database" --quiet
+    show gcloud iam service-accounts add-iam-policy-binding "$reports_account" --project="$project" --member="serviceAccount:$deploy_apply" --role=roles/iam.serviceAccountUser --condition=None --quiet
+    for name in "${reports_secrets[@]}"; do
+      show gcloud secrets add-iam-policy-binding "$name" --project="$project" --member="serviceAccount:$reports_account" --role=roles/secretmanager.secretAccessor --condition=None --quiet
+    done
+    notice 'Run the complete cloud trust check with reports provisioned true before any GitHub write.'
+    check_cloud_trust gcp true
+    notice 'Set STOOP_REPORTS_GITHUB_APP_ID and STOOP_REPORTS_GITHUB_CLIENT_ID, then send the pilot CSV through stdin to gh secret set METRICS_REPORTS_REPOSITORIES.'
+    echo '# gh variable set STOOP_REPORTS_GITHUB_APP_ID --repo jwaldrip/stoop --body "$STOOP_REPORTS_GITHUB_APP_ID"'
+    echo '# gh variable set STOOP_REPORTS_GITHUB_CLIENT_ID --repo jwaldrip/stoop --body "$STOOP_REPORTS_GITHUB_CLIENT_ID"'
+    echo '# printf %s "$pilot_ids" | gh secret set METRICS_REPORTS_REPOSITORIES --repo jwaldrip/stoop'
+    notice 'Set STOOP_REPORTS_PROVISIONED=true last; then run reports-verify. Activation remains separately controlled.'
+    show gh variable set STOOP_REPORTS_PROVISIONED --repo "$repo" --body true
+    show "$script_dir/owner-setup.sh" reports-verify "$project" "$number" "$bucket"
+    notice 'If the pilot secret already exists, inspect the interrupted state and set STOOP_REPORTS_RESUME_SECRET=confirmed only when its replacement is intended.'
+    notice 'Do not run these individual lines as a batch; use the reviewed owner-setup modes.'
+    notice 'Interrupted partial cloud setup requires an explicit owner inspection of the account, project IAM, account IAM, keys, and three secret policies; this script will stop rather than alter partial state.'
+    exit 0
+  fi
+
+  owner_identity
+  check_variables verify
+  check_owner_secret present
+  inspect_environments
+  for environment in production-bootstrap production; do
+    capture "$tmp/environment.json" gh api "$api/environments/$environment"
+    capture "$tmp/branches.json" gh api "$api/environments/$environment/deployment-branch-policies?per_page=100"
+    run python3 "$checker" environment "$tmp/environment.json" "$tmp/branches.json"
+  done
+  reports_status
+  if [[ $mode == verify ]]; then
+    reports_verify
+    exit 0
+  fi
+  [[ $reports_provisioned == false ]] || { echo 'Reports are already provisioned; use reports-verify.' >&2; exit 1; }
+  reports_no_runs
+  reports_inventory
+  if [[ $mode == prepare && $reports_account_present == true ]]; then
+    echo 'Reports identity already exists; inspect partial setup before proceeding.' >&2; exit 1
+  fi
+  if [[ $mode == apply ]]; then
+    [[ ${STOOP_REPORTS_GITHUB_APP_ID:-} =~ ^[1-9][0-9]*$ && ${STOOP_REPORTS_GITHUB_CLIENT_ID:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || {
+      echo 'Set valid public App and client IDs in the environment.' >&2; exit 1;
+    }
+    IFS= read -r pilot_ids || [[ -n ${pilot_ids:-} ]]
+    [[ $pilot_ids =~ ^([1-9][0-9]*),([1-9][0-9]*)$ && ${BASH_REMATCH[1]} != "${BASH_REMATCH[2]}" ]] || {
+      echo 'Expected exactly two distinct positive numeric repository IDs on stdin.' >&2; exit 1;
+    }
+    if IFS= read -r extra || [[ -n ${extra:-} ]]; then echo 'Unexpected additional stdin.' >&2; exit 1; fi
+    reports_metadata partial
+    capture "$tmp/reports-actions-secrets.json" gh secret list --repo "$repo" --json name
+    run jq -e 'type == "array" and all(.[]; (.name | type) == "string") and ([.[].name] | length == (unique | length))' "$tmp/reports-actions-secrets.json"
+    if jq -e 'any(.[]; .name == "METRICS_REPORTS_REPOSITORIES")' "$tmp/reports-actions-secrets.json" >/dev/null &&
+       [[ ${STOOP_REPORTS_RESUME_SECRET:-} != confirmed ]]; then
+      echo 'Reports repository secret already exists. Inspect the interrupted setup, then set STOOP_REPORTS_RESUME_SECRET=confirmed to replace it.' >&2
+      exit 1
+    fi
+  fi
+  reports_inspect_secrets "$mode"
+  if [[ $reports_account_present == false ]]; then
+    check_cloud_trust gcp false
+  else
+    check_cloud_trust gcp true || {
+      echo 'Partial reports cloud state requires owner inspection of account keys, project and account IAM, and each secret policy before resumption; no resources were changed.' >&2
+      exit 1
+    }
+  fi
+  if [[ $mode == prepare ]]; then
+    for name in "${reports_secrets[@]}"; do
+      if ! jq -e --arg p "$project" --arg n "$number" --arg s "$name" 'any(.[]; .name == ("projects/" + $p + "/secrets/" + $s) or .name == ("projects/" + $n + "/secrets/" + $s))' "$tmp/reports-secrets.json" >/dev/null; then
+        run gcloud secrets create "$name" --project="$project" --replication-policy=automatic --quiet
+      fi
+    done
+    reports_inventory
+    reports_inspect_secrets prepare
+    exit 0
+  fi
+  if [[ $reports_account_present == false ]]; then
+    run gcloud iam service-accounts create stoop-metrics-reports-run --project="$project" --display-name='Stoop reports runtime' --quiet
+    retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$reports_account" --role=roles/datastore.user "--condition=expression=resource.name=='projects/$project/databases/reports',title=stoop-reports-database" --quiet
+    retry gcloud iam service-accounts add-iam-policy-binding "$reports_account" --project="$project" --member="serviceAccount:$deploy_apply" --role=roles/iam.serviceAccountUser --condition=None --quiet
+    for name in "${reports_secrets[@]}"; do
+      retry gcloud secrets add-iam-policy-binding "$name" --project="$project" --member="serviceAccount:$reports_account" --role=roles/secretmanager.secretAccessor --condition=None --quiet
+    done
+  fi
+  check_cloud_trust gcp true
+  run gh variable set STOOP_REPORTS_GITHUB_APP_ID --repo "$repo" --body "$STOOP_REPORTS_GITHUB_APP_ID"
+  run gh variable set STOOP_REPORTS_GITHUB_CLIENT_ID --repo "$repo" --body "$STOOP_REPORTS_GITHUB_CLIENT_ID"
+  printf '%s' "$pilot_ids" | gh secret set METRICS_REPORTS_REPOSITORIES --repo "$repo"
+  unset pilot_ids
+  run gh variable set STOOP_REPORTS_PROVISIONED --repo "$repo" --body true
+  reports_verify
+  exit 0
+fi
 
 passes_account=stoop-metrics-passes-run@$project.iam.gserviceaccount.com
 passes_bucket=$project-passes

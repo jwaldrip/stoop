@@ -316,7 +316,7 @@ def check_hosted_reports_run(after, change, project, plan):
     app_id = variable(plan, "reports_github_app_id")
     client_id = variable(plan, "reports_github_client_id")
     require(isinstance(app_id, str) and re.fullmatch(r"[1-9][0-9]*", app_id)
-            and isinstance(client_id, str) and re.fullmatch(r"[A-Za-z0-9_]+", client_id),
+            and isinstance(client_id, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", client_id),
             "reports GitHub App identifiers must be configured")
     repositories = variable(plan, "reports_repositories")
     require(isinstance(repositories, str) and re.fullmatch(r"[1-9][0-9]*,[1-9][0-9]*", repositories)
