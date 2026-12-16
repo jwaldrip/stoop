@@ -366,16 +366,20 @@ test("a savings record splits time saved, keeps the shadow projection apart and 
   // Every bar of both runs on one scale: 564,812 ms of commands ran in the PR run.
   const bars = await chartRows(cdp, "#score .tc");
   for (const b of bars) assert.ok(Math.abs(b.ratio - (Number(b.value) > 0 ? Math.max(0.006, Number(b.value) / 564812) : 0)) < 0.006, `${b.run} ${b.kind} is drawn to scale (${b.ratio})`);
-  // Nothing anywhere shows saved plus would-save, a cross-run sum or a cross-run difference.
-  // Every text node and attribute in the page, chart titles included, apart from the embedded data.
-  const everything = await run(cdp, () => {
+  // Nothing anywhere shows saved plus would-save or a cross-run difference. The two runs are added
+  // up in one place only, the block that counts each attempt once; nothing outside it shows a
+  // cross-run sum. Every text node and attribute in the page, chart titles included, apart from the
+  // embedded data, and the same without that block.
+  const textOf = (withoutAcross) => run(cdp, (skip) => {
     const out = [];
-    const away = (el) => Boolean(el.closest("#stoop-data, script, style"));
+    const away = (el) => Boolean(el.closest(skip ? "#stoop-data, script, style, #across" : "#stoop-data, script, style"));
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) if (!away(n.parentElement)) out.push(n.textContent);
     for (const el of document.body.querySelectorAll("*")) if (!away(el)) for (const a of el.attributes) out.push(a.value);
     return out.join("\n");
-  });
+  }, withoutAcross);
+  const everything = await textOf(false);
+  const outside = await textOf(true);
   // The sums: queue time saved plus its projection, and each run's time saved and inside-jobs time
   // added across runs. The differences: time saved, inside-jobs time and command time, run to run.
   // Each is looked for as a number, with thousands separators and as the report's compact duration.
@@ -385,10 +389,16 @@ test("a savings record splits time saved, keeps the shadow projection apart and 
     const t = Math.round(ms / 1000);
     return t < 60 ? `${t} s` : `${Math.floor(t / 60)} m ${String(t % 60).padStart(2, "0")} s`;
   };
-  const shows = (s) => new RegExp(`(?<![\\d.,]|\\bm |\\bh )${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\d,])`).test(everything);
+  const shows = (s, hay = everything) => new RegExp(`(?<![\\d.,]|\\bm |\\bh )${s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\d,])`).test(hay);
   assert.ok(shows(compact(157740)) && shows("157,740") && shows(compact(52000)), "the search finds figures the page does show");
-  for (const ms of [157740 + 61000, 119200 + 157740, 67200 + 157740, 157740 - 119200, 157740 - 67200, 564812 - 61740]) {
+  for (const ms of [157740 + 61000, 157740 - 119200, 157740 - 67200, 564812 - 61740]) {
     for (const s of [String(ms), ms.toLocaleString("en-US"), compact(ms)]) assert.ok(!shows(s), `nothing shows ${s}`);
+  }
+  for (const ms of [119200 + 157740, 67200 + 157740]) {
+    for (const s of [String(ms), ms.toLocaleString("en-US"), compact(ms)]) {
+      assert.ok(shows(s), `the block adding both runs shows ${s}`);
+      assert.ok(!shows(s, outside), `nothing outside that block shows ${s}`);
+    }
   }
   const text = await run(cdp, () => document.body.innerText);
   assert.doesNotMatch(text, /\bfaster\b|\bslower\b|speed-?up of|\b\d+(\.\d+)?\s?[x\u00d7]\b|\bdifference of\b|[+\u2212]\s?\d/i);
@@ -396,6 +406,118 @@ test("a savings record splits time saved, keeps the shadow projection apart and 
   assert.doesNotMatch(text, /collected before stoop recorded planner time/);
   assert.deepEqual(problems, []);
   cdp.close();
+});
+
+// The block adding the run attempts up: its total and split, its notes, each attempt's row in the
+// order shown, and the sentence about how far apart they started.
+const acrossOf = (cdp) => run(cdp, () => {
+  const box = document.getElementById("across");
+  if (!box) return null;
+  const sum = box.querySelector(".across-sum");
+  return {
+    heading: box.querySelector("h3").textContent,
+    sum: { value: sum.dataset.value, attempts: sum.dataset.attempts, least: sum.dataset.least, big: sum.querySelector(".big").textContent },
+    split: [...box.querySelectorAll(".split li")].map((li) => [li.dataset.metric, li.dataset.value, li.textContent]),
+    notes: [...box.querySelectorAll(".across-notes li")].map((li) => li.textContent),
+    rows: [...box.querySelectorAll(".runrow")].map((r) => {
+      const a = r.querySelector(".rr-who a");
+      const bar = r.querySelector(".rr-bar .sb");
+      const inner = bar.querySelector(".sb-in");
+      return {
+        run: r.dataset.run, key: r.dataset.key, value: r.dataset.value, when: r.querySelector(".rr-when").textContent, who: r.querySelector(".rr-who").textContent,
+        href: a ? a.getAttribute("href") : null, target: a ? a.target : null, v: r.querySelector(".rr-v").textContent,
+        shown: r.classList.contains("shown") && !r.querySelector(".rr-shown").hidden,
+        ratio: inner ? Math.round((inner.getBoundingClientRect().width / bar.getBoundingClientRect().width) * 1000) / 1000 : 0,
+        parts: inner ? [...inner.children].map((i) => `${i.className} ${getComputedStyle(i).flexGrow}`) : [],
+        dashed: bar.classList.contains("unknown"),
+      };
+    }),
+    span: box.querySelector(".across-span")?.textContent ?? null,
+  };
+});
+const ISO = (s) => new Date(Date.parse("2026-11-02T09:00:00Z") + s * 1000).toISOString().replace(".000Z", "Z");
+const shownRuns = (cdp) => run(cdp, () => [...document.querySelectorAll("#across .runrow")].filter((r) => r.classList.contains("shown") && !r.querySelector(".rr-shown").hidden).map((r) => r.dataset.run));
+
+test("two runs add up once each, earliest first, each opening its own record", async () => {
+  const { cdp, problems, requests } = await open(renderReport(savingsReport()).html);
+  const a = await acrossOf(cdp);
+  assert.equal(a.heading, "Across both run attempts");
+  // 119,200 + 157,740 ms saved, a floor because the PR run has an untimed figure. The planner part is
+  // the PR run's 52,000 ms and the queue run's 0; inside jobs 67,200 + 157,740 ms. The projection is
+  // the queue run's 61,000 ms, shown apart and never added.
+  assert.deepEqual(a.sum, { value: "276940", attempts: "2", least: "yes", big: "at least4 m 37 s4 m 37 s, 276,940 ms" });
+  assert.deepEqual(a.split, [
+    ["across-planner", "52000", "By the planner, legs never started: at least 52 s52 s, 52,000 ms"],
+    ["across-post", "224940", "Inside jobs, commands skipped: at least 3 m 45 s3 m 45 s, 224,940 ms"],
+    ["across-projected", "61000", "Would save, from shadow decisions, never added: 1 m 01 s1 m 01 s, 61,000 ms"],
+  ]);
+  assert.deepEqual(a.notes, [
+    "The PR run has figures stoop could not time, so its part, and the total, are at least what is shown.",
+    "2 jobs in the Queue run were still running when it was collected; nothing they did is counted.",
+    "4 planner receipts could not be verified or conflicted, and are left out.",
+  ]);
+  assert.deepEqual(a.rows.map(({ ratio, parts, ...r }) => r), [
+    { run: "0", key: "9100000002/1", value: "119200", when: "2026-11-02 09:00:00 UTC", who: "Baseline \u00b7 PR \u00b7 run 9100000002, attempt 1", href: `https://github.com/${REPO}/actions/runs/9100000002/attempts/1`, target: "_blank", v: "at least 1 m 59 s1 m 59 s, 119,200 ms", shown: true, dashed: false },
+    { run: "1", key: "9100000003/2", value: "157740", when: "2026-11-02 09:33:20 UTC", who: "Comparison \u00b7 Queue \u00b7 run 9100000003, attempt 2", href: `https://github.com/${REPO}/actions/runs/9100000003/attempts/2`, target: "_blank", v: "2 m 38 s2 m 38 s, 157,740 ms", shown: false, dashed: false },
+  ]);
+  // One scale for both rows: the larger fills it, the smaller in proportion; planner and inside-jobs
+  // time in their own parts.
+  assert.ok(Math.abs(a.rows[0].ratio - 119200 / 157740) < 0.01 && a.rows[1].ratio === 1, `bars to scale: ${a.rows.map((r) => r.ratio)}`);
+  assert.deepEqual(a.rows.map((r) => r.parts), [["k-omitted 52000", "d-skip 67200"], ["d-skip 157740"]]);
+  assert.equal(a.span, "Comparison started 33 m 20 s after the baseline. These are the only attempts in this file: runs in between, before or after are not in it, so this is two points, not a trend.");
+  assert.equal(await run(cdp, () => document.querySelector('.bar nav a[href="#across"]').textContent), "Both runs");
+  // Exploring a row shows that run below and marks it; the run switch moves the mark back.
+  await press(cdp, '#across .runrow[data-run="1"] .go');
+  assert.equal(await run(cdp, () => document.querySelector('.runswitch button[aria-pressed="true"]').dataset.run), "1");
+  const placed = await run(cdp, () => document.getElementById("explorer-h").getBoundingClientRect().top - document.getElementById("bar").getBoundingClientRect().bottom);
+  assert.ok(placed >= 0 && placed < 160, `the explorer opens just below the bar (${placed})`);
+  assert.deepEqual(await shownRuns(cdp), ["1"]);
+  await click(cdp, '.runswitch button[data-run="0"]');
+  assert.deepEqual(await shownRuns(cdp), ["0"]);
+  assert.deepEqual(requests.map((r) => r.url), [PAGE], "the page asked for nothing but itself");
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("attempts keep the order they started in, a missing start goes last, one given twice counts once, and one run draws no series", async () => {
+  // The comparison started first: it leads, and each keeps its role.
+  let page = await open(renderReport(withRun(savingsReport(), 0, (r) => { r.started = ISO(4000); })).html);
+  let a = await acrossOf(page.cdp);
+  assert.deepEqual(a.rows.map((r) => `${r.run} ${r.who.split(" \u00b7 ")[0]}`), ["1 Comparison", "0 Baseline"]);
+  assert.equal(a.span, "Baseline started 33 m 20 s after the comparison. These are the only attempts in this file: runs in between, before or after are not in it, so this is two points, not a trend.");
+  assert.deepEqual(page.problems, []);
+  page.cdp.close();
+  // A start that was not recorded goes last and is said to.
+  page = await open(renderReport(withRun(savingsReport(), 0, (r) => { r.started = null; })).html);
+  a = await acrossOf(page.cdp);
+  assert.deepEqual(a.rows.map((r) => [r.run, r.when]), [["1", "2026-11-02 09:33:20 UTC"], ["0", "start not recorded"]]);
+  assert.equal(a.span, "The PR run has no recorded start, so it is listed last. These are the only attempts in this file: runs in between, before or after are not in it, so this is two points, not a trend.");
+  assert.deepEqual(page.problems, []);
+  page.cdp.close();
+  // The same attempt given twice is counted once, from the record collected last.
+  page = await open(renderReport(withRun(savingsReport(), 1, (r) => { r.id = 9100000002; r.attempt = 1; })).html);
+  a = await acrossOf(page.cdp);
+  assert.equal(a.heading, "The run attempt in this file");
+  assert.deepEqual(a.sum, { value: "157740", attempts: "1", least: "no", big: "2 m 38 s2 m 38 s, 157,740 ms" });
+  assert.deepEqual(a.rows.map((r) => [r.run, r.key, r.who]), [["1", "9100000002/1", "Baseline and comparison \u00b7 Queue \u00b7 run 9100000002, attempt 1"]]);
+  assert.equal(a.notes[0], "Both runs in this file are run 9100000002, attempt 1, so it is counted once, from the comparison record, collected last.");
+  assert.equal(a.span, null, "one attempt is no series");
+  assert.deepEqual(page.problems, []);
+  page.cdp.close();
+  // Files from before savings records: inside-jobs time only, so the planner part and the
+  // projection are not in them, and the PR run's missing figures make every sum a floor.
+  page = await open(renderReport(comparisonReport()).html);
+  a = await acrossOf(page.cdp);
+  assert.deepEqual(a.sum, { value: "224940", attempts: "2", least: "yes", big: "at least3 m 45 s3 m 45 s, 224,940 ms" });
+  assert.deepEqual(a.split.map(([metric, value]) => [metric, value]), [["across-planner", "not-in-report"], ["across-post", "224940"], ["across-projected", "not-in-report"]]);
+  assert.ok(a.notes.includes("The PR run predates planner records: only its time saved inside jobs is counted.") && a.notes.includes("The Queue run predates planner records: only its time saved inside jobs is counted."), a.notes.join(" | "));
+  assert.deepEqual(page.problems, []);
+  page.cdp.close();
+  // One run: nothing to add up and no series to draw.
+  page = await open(renderReport(singleReport()).html);
+  assert.deepEqual(await run(page.cdp, () => [document.getElementById("across"), document.querySelector('.bar nav a[href="#across"]'), document.querySelectorAll(".runrow").length]), [null, null, 0]);
+  assert.deepEqual(page.problems, []);
+  page.cdp.close();
 });
 
 test("jobs still running get a banner, count as neither failed nor ran, and names in charts stay text", async () => {
