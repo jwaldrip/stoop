@@ -33,6 +33,22 @@ test('respects quota and skips cross-repository runs', () => fixture(async ({env
   assert.equal(calls, 1);
 }));
 
+test('gives up after three retries on rate limiting', () => fixture(async ({env, coreApi}) => {
+  let posts = 0;
+  const delays = [];
+  const fetcher = async (url) => {
+    url = String(url);
+    if (url.includes('/attempts/')) return Response.json({jobs: [{id: 1, status: 'completed', conclusion: 'failure', steps: [{name: 'stoop'}], check_run_url: 'https://api.github.com/check-runs/5'}]});
+    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    posts++;
+    return new Response(null, {status: 429, headers: {'retry-after': '120'}});
+  };
+  const result = await report({env, coreApi, fetcher, sleep: async (ms) => delays.push(ms)});
+  assert.equal(posts, 4);
+  assert.deepEqual(delays, [60000, 60000, 60000]);
+  assert.equal(result.failed, 1);
+}));
+
 test('retries transient collector responses and masks the claim before uploading', () => fixture(async ({env, coreApi, calls}) => {
   coreApi.getInput = (key) => key === 'claim' ? 'true' : '';
   let posts = 0;

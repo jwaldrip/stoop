@@ -7,6 +7,12 @@ import {extractBody} from './lib/metrics-line.js';
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+function retryDelay(value) {
+  if (!value) return 1000;
+  const seconds = /^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1000);
+  return Number.isFinite(seconds) ? Math.max(0, Math.min(60, seconds)) * 1000 : 1000;
+}
+
 export function collectorOrigin(value) {
   const url = new URL(value);
   if (url.username || url.password || url.pathname !== '/' || url.search || url.hash ||
@@ -87,10 +93,10 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
             oidc ||= await coreApi.getIDToken(`${origin}/v1/reports`);
             const result = await request(`${origin}/v1/reports`, oidc, {method: 'POST', headers: {'content-type': 'application/json', 'X-Stoop-Source-Check-Run-Id': id}, body});
             if (result.status === 204) { sent = true; break; }
-            if (result.status === 401 && !refreshed) { refreshed = true; oidc = undefined; continue; }
+            if (result.status === 401 && !refreshed) { refreshed = true; oidc = undefined; attempt--; continue; }
             if ([400, 403, 410, 413, 415].includes(result.status)) { refused = true; break; }
             if (![429, 503].includes(result.status)) break;
-            if (attempt < 3) await sleep(Math.min(60, Number(result.headers.get('retry-after')) || 1) * 1000);
+            if (attempt < 3) await sleep(retryDelay(result.headers.get('retry-after')));
           } catch { if (attempt < 3) await sleep(1000); }
         }
         if (sent) { counts.reported++; consecutive = 0; }

@@ -106411,6 +106411,11 @@ function extractBody(log2, repository) {
 
 // src/report.js
 var pause = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
+function retryDelay(value) {
+  if (!value) return 1e3;
+  const seconds = /^\d+$/.test(value) ? Number(value) : Math.ceil((Date.parse(value) - Date.now()) / 1e3);
+  return Number.isFinite(seconds) ? Math.max(0, Math.min(60, seconds)) * 1e3 : 1e3;
+}
 function collectorOrigin(value) {
   const url2 = new URL(value);
   if (url2.username || url2.password || url2.pathname !== "/" || url2.search || url2.hash || url2.protocol !== "https:" && !(url2.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url2.hostname))) throw new Error("invalid collector origin");
@@ -106508,6 +106513,7 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
             if (result.status === 401 && !refreshed) {
               refreshed = true;
               oidc = void 0;
+              attempt--;
               continue;
             }
             if ([400, 403, 410, 413, 415].includes(result.status)) {
@@ -106515,7 +106521,7 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
               break;
             }
             if (![429, 503].includes(result.status)) break;
-            if (attempt < 3) await sleep(Math.min(60, Number(result.headers.get("retry-after")) || 1) * 1e3);
+            if (attempt < 3) await sleep(retryDelay(result.headers.get("retry-after")));
           } catch {
             if (attempt < 3) await sleep(1e3);
           }

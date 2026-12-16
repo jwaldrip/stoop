@@ -124,6 +124,27 @@ test.before(async () => {
 });
 test.after(async () => { await rm(root, {recursive: true, force: true}); });
 
+test('setup secures the job directory before installation', {skip: process.platform === 'win32'}, async () => {
+  for (const existing of [false, true]) {
+    const ctx = await context();
+    const base = path.join(ctx.env.RUNNER_TEMP, 'stoop');
+    if (existing) {
+      await mkdir(base, {mode: 0o755});
+      await chmod(base, 0o755);
+    }
+    await setup(ctx);
+    assert.equal((await lstat(base)).mode & 0o777, 0o700);
+  }
+});
+
+test('setup refuses a symlinked job directory', {skip: process.platform === 'win32'}, async () => {
+  const ctx = await context();
+  const target = path.join(ctx.env.RUNNER_TEMP, 'other');
+  await mkdir(target);
+  await symlink(target, path.join(ctx.env.RUNNER_TEMP, 'stoop'));
+  await assert.rejects(setup(ctx), /not owned by the runner/);
+});
+
 test('Windows cmd binaries handle spaces and shell metacharacters in paths', {skip: process.platform !== 'win32'}, async () => {
   const ctx = await context();
   const directory = path.join(ctx.env.RUNNER_TEMP, 'launcher with spaces & marks');
