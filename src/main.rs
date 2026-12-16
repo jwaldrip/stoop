@@ -15,7 +15,7 @@ mod gha;
 mod gitprobe;
 #[allow(dead_code)]
 mod gittree;
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 mod guard_diag;
 mod http;
 mod ignore;
@@ -44,6 +44,7 @@ mod plan;
 mod proof;
 #[cfg(unix)]
 mod relay;
+mod report;
 mod run;
 mod stepkey;
 mod summary;
@@ -105,18 +106,21 @@ USAGE
   stoop ls [--store DIR] [--outputs-store DIR]  list recorded proofs and stores
   stoop stats [--json] [--store DIR]             show local savings and overhead
   stoop report [--dry-run] [--quiet]             report job totals when enabled
+  stoop report ci --repo OWNER/REPO --run ID     build a local CI report (see report ci --help)
   stoop badge --svg FILE [--store DIR]          write a local 30-day badge
   stoop forget [--volatile] <key>               drop a proof or learned names
   stoop ci setup [--write|--check]              preview or apply GitHub Actions job gates
     --workflow PATH [--repository OWNER/REPO]   inspect a workflow and its Actions keys
     --matrix JOB=FILE                           inspect a supplied matrix without running its producer
     --optional-matrix JOB                       allow pruning only when no leg is required
+  stoop ci verify --needs FILE                 verify the plan and required job coverage
   stoop plan --ci [--what-if] [--format github] select checks before runner allocation
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
-  stoop relay start|flush|stop                  share passes within this job
+  stoop relay start --url ORIGIN                connect to your shared pass service
+  stoop relay flush|stop                        finish uploads or stop the relay
   stoop outputs list [--store DIR] [--outputs-store DIR]  list the output bundles a job can publish
   stoop outputs bundle DIGEST --into DIR         copy one verified output bundle into an empty directory
   stoop prune --outputs [--grace DUR]            remove unused local outputs
@@ -196,6 +200,10 @@ ENVIRONMENT
   STOOP_CAPTURE_ALLOW  paths whose outputs the secret guard does not check, one pattern per line
   STOOP_SECRET_ENV  extra variable names whose values must not be captured (comma- or space-separated)
   STOOP_OUTPUTS_STORE  default for --outputs-store
+  STOOP_PASS_MODE=on   check and publish through your pass relay
+  STOOP_PASS           Unix socket of the job's pass relay
+  STOOP_JOB_TEMP       private job directory when RUNNER_TEMP is not set
+  STOOP_PASS_TOKEN     job OIDC token for relay startup outside GitHub Actions
   STOOP_OUTPUTS_RELAY  socket of an outputs relay that supplies output bundles missing from the
                     outputs store; a missing or failing relay runs the command
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
@@ -227,13 +235,17 @@ GITHUB ACTIONS
   Ledger rows are trusted only as much as other steps in the same job.
 
 SHARING PROOFS
+  Use your pass service from GitHub Actions, GitLab CI, CircleCI or Buildkite.
+  See https://stoop.build/docs/ci.html#shared-passes for setup and trust limits.
+
+OPTIONAL GIT TRANSPORT
   --sync git[:REMOTE]  fetch proofs from the repository's git remote on a miss
                        (refs/stoop/<key>); no server to host. Or set STOOP_SYNC.
   --sync-write         publish proofs to it. Off by default: only trusted runs
                        (the default branch) should write. Or STOOP_SYNC_WRITE=1.
   stoop pull           fetch every published proof once, at the start of a job
   stoop prune          delete published proofs older than --max-age (needs write)
-  Without push access, cache the `.stoop/` directory with the CI's own cache.
+  Git sync does not transfer captured outputs or logs.
 
 BLIND SPOTS
   The overlay observes the repository, not network traffic, the clock, or
@@ -499,6 +511,11 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
         && std::env::var_os(RETIRED_RUNTIME_ENV).is_some()
     {
         eprintln!("stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used");
+    }
+    if let [cmd, subcommand, rest @ ..] = args.as_slice() {
+        if cmd == "report" && subcommand == "ci" {
+            return report::command(rest);
+        }
     }
     metrics::observe_opt_out(&args);
     let Some(first) = args.first() else {

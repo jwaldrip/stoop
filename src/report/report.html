@@ -1,0 +1,2218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<title>stoop CI report</title>
+<style>
+/* A stoop CI report. Palette from the bird: morning sky, slate back, barred breast, malar black,
+   and the cere yellow of the eye-ring, which marks things and never colors text. */
+@font-face { font-family: "IBM Plex Sans"; font-style: normal; font-weight: 100 700; font-display: block; src: url(data:font/woff2;base64,__STOOP_SANS__) format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-style: normal; font-weight: 400; font-display: block; src: url(data:font/woff2;base64,__STOOP_MONO__) format("woff2"); }
+
+:root {
+  color-scheme: light dark;
+  --sky: #eef2f5;
+  --sheet: #f8fafb;
+  --pale: #e3e9ee;
+  --haze: #c3d0dc;
+  --line: #cbd5de;
+  --rule: #93a5b6;
+  --ink: #15181c;
+  --soft: #4a5562;
+  --slate: #4b5868;
+  --deep: #26313d;
+  --link: #1f3a57;
+  --cere: #f0c419;
+  --focus: #7a5e00;
+  --night: #10161c;
+  --night-ink: #dde4ea;
+  --night-soft: #a3b3c2;
+  --skip: #5b81a3;
+  --ran: #26313d;
+  --would: #a96f45;
+  --fail: #9b3f22;
+  --none: #d4dce3;
+  --none-edge: #7d8d9c;
+  --text: "IBM Plex Sans", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
+  --gut: clamp(1rem, 3.6vw, 3.5rem);
+  --photo-grade: none;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --sky: #0d1216;
+    --sheet: #121a21;
+    --pale: #18222b;
+    --haze: #2a3743;
+    --line: #26323c;
+    --rule: #4a5b6b;
+    --ink: #e6ebef;
+    --soft: #a9b5c0;
+    --slate: #9fb0c1;
+    --deep: #c7d3de;
+    --link: #b9d0e6;
+    --focus: #f0c419;
+    --night: #070a0d;
+    --skip: #7ea3c3;
+    --ran: #c3d0dc;
+    --would: #d49b6f;
+    --fail: #e5835f;
+    --none: #24303a;
+    --none-edge: #6f8090;
+    --photo-grade: brightness(0.62) saturate(0.85) hue-rotate(-6deg);
+  }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; scroll-padding-top: 4.25rem; }
+body { margin: 0; background: var(--sky); color: var(--ink); font: 400 15px/1.55 var(--text); text-rendering: optimizeLegibility; }
+@media (min-width: 1100px) { body { font-size: 15.5px; } }
+h1, h2, h3 { font-weight: 600; margin: 0; }
+p { margin: 0; }
+button { font: inherit; color: inherit; }
+a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
+a:hover { text-decoration-color: var(--cere); text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.mono { font-family: var(--mono); }
+.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.muted { color: var(--soft); }
+.unknown { color: var(--soft); font-style: italic; }
+[hidden] { display: none !important; }
+.skip-link { position: absolute; left: -999px; top: 0; z-index: 50; background: var(--ink); color: var(--sky); padding: 0.5rem 0.9rem; }
+.skip-link:focus { left: 0.5rem; top: 0.5rem; }
+
+/* The bar: the falcon, the repository, the sections, and the run being read. */
+.bar { position: sticky; top: 0; z-index: 30; display: flex; align-items: center; gap: 1.1rem; min-height: 3.25rem; padding: 0.35rem var(--gut); background: var(--sky); border-bottom: 1px solid var(--line); }
+.bar .mark { flex: none; display: flex; }
+.bar .mark svg { display: block; height: 1.75rem; width: auto; }
+.bar .where { min-width: 0; font: 400 0.82rem/1.2 var(--mono); color: var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar nav { display: flex; gap: 1.1rem; margin-left: auto; font-size: 0.86rem; white-space: nowrap; }
+.bar nav a { color: var(--ink); text-decoration: none; }
+.bar nav a:hover { text-decoration: underline; text-decoration-color: var(--cere); }
+.runswitch { display: inline-flex; flex: none; border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; }
+.runswitch button { border: 0; background: var(--sheet); padding: 0.38rem 0.7rem; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+.runswitch button + button { border-left: 1px solid var(--rule); }
+.runswitch button[aria-pressed="true"] { background: var(--ink); color: var(--sky); }
+.runswitch b { font-weight: 600; }
+@media (max-width: 1180px) { .bar nav { display: none; } .runswitch { margin-left: auto; } }
+
+/* The masthead: the falcon on its ledge looks across at what the evidence says. */
+.mast { display: grid; grid-template-columns: minmax(0, 33fr) minmax(0, 67fr); align-items: start; border-bottom: 1px solid var(--line); }
+.ledge { margin: 0; position: sticky; top: 3.25rem; overflow: hidden; background: #8e9cb0; height: calc(100vh - 3.25rem); min-height: 22rem; max-height: 62rem; }
+.ledge img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 14% 46%; filter: var(--photo-grade); }
+.id { padding: 2rem var(--gut) 2.25rem clamp(1.25rem, 3vw, 3rem); min-width: 0; }
+.brand { display: block; width: 9.75rem; }
+.brand svg { display: block; width: 100%; height: auto; }
+.brand svg path, .bar .mark svg path { fill: var(--ink); }
+h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-spacing: -0.015em; margin: 1.35rem 0 0.5rem; overflow-wrap: anywhere; }
+.kind { color: var(--soft); max-width: 46rem; }
+.runs { display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 0.75rem 2.5rem; margin-top: 1.25rem; }
+.runfacts { border-top: 1px solid var(--ink); padding-top: 0.55rem; min-width: 0; }
+.runfacts h2 { font-size: 0.95rem; margin: 0 0 0.35rem; }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 0.15rem 1rem; margin: 0; font-size: 0.85rem; }
+.facts dt { color: var(--soft); }
+.facts dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.rf { display: grid; grid-template-columns: repeat(auto-fill, minmax(9.75rem, 1fr)); gap: 0.55rem 1.25rem; margin: 0; }
+.rf div { min-width: 0; }
+.rf div.wide { grid-column: span 2; }
+.rf dt { font-size: 0.76rem; color: var(--soft); }
+.rf dd { margin: 0.05rem 0 0; font: 400 0.86rem/1.35 var(--mono); overflow-wrap: anywhere; }
+
+/* Answers: the four questions the report exists for, each with the state of its evidence. */
+.answers { margin-top: 1.9rem; border-top: 2px solid var(--ink); }
+.ans { display: grid; grid-template-columns: 12.5rem minmax(0, 1fr); gap: 0.4rem 1.75rem; padding: 1rem 0 1.05rem; border-bottom: 1px solid var(--line); }
+.ans > h3 { font-size: 1rem; line-height: 1.35; padding-top: 0.2rem; }
+.vals { display: grid; grid-template-columns: repeat(var(--n, 1), minmax(0, 1fr)); gap: 0.75rem 2rem; min-width: 0; }
+.val { min-width: 0; }
+.val .who { font-size: 0.78rem; color: var(--soft); margin-bottom: 0.1rem; }
+.fig { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.55rem; }
+.fig b { font: 400 2rem/1.05 var(--mono); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.fig b.word { font: 600 1.5rem/1.1 var(--text); letter-spacing: -0.01em; }
+.fig span { font-size: 1rem; }
+.say { margin-top: 0.3rem; color: var(--soft); font-size: 0.9rem; max-width: 44rem; }
+.say + .say { margin-top: 0.2rem; }
+.ev { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.84rem; margin: 0.45rem 0 0; white-space: nowrap; }
+.eye { width: 1.05rem; height: 1.05rem; flex: none; }
+.eye .iris { fill: var(--cere); stroke: #15181c; stroke-width: 1.1; }
+.eye .pupil { fill: #15181c; }
+.eye .ring { fill: none; stroke: var(--slate); stroke-width: 1.6; }
+.eye .dashed { stroke-dasharray: 2.4 2.2; }
+.chips { display: inline; }
+.reasonbtn { border: 0; background: none; padding: 0; color: var(--link); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.18em; cursor: pointer; font-size: inherit; }
+.reasonbtn:hover { text-decoration-color: var(--cere); text-decoration-thickness: 2px; }
+
+/* Sections share one heading shape: the title, with its reading note set beside it. */
+.sec { padding: 2.6rem var(--gut) 2.9rem; border-bottom: 1px solid var(--line); min-width: 0; }
+.sec.bench { background: var(--sheet); }
+.head { display: grid; grid-template-columns: 15rem minmax(0, 46rem); gap: 0.6rem 2.5rem; align-items: baseline; margin-bottom: 1.5rem; }
+.head h2 { font-size: 1.45rem; line-height: 1.2; letter-spacing: -0.01em; }
+.head p { color: var(--soft); font-size: 0.92rem; }
+.legend { display: flex; flex-wrap: wrap; gap: 0.35rem 1.25rem; margin: 0 0 1rem; font-size: 0.82rem; color: var(--soft); }
+.legend span { display: inline-flex; align-items: center; gap: 0.4rem; }
+.sw { display: inline-block; width: 0.85rem; height: 0.85rem; flex: none; border-radius: 1px; }
+
+/* Outcome swatches, shared by the map, the timeline and the explorer. */
+.k-all-skipped { background: var(--skip); }
+.k-mixed { background: repeating-linear-gradient(135deg, var(--skip) 0 3px, var(--ran) 3px 6px); }
+.k-ran { background: var(--ran); }
+.k-unknown { background: radial-gradient(circle, var(--none-edge) 0.9px, transparent 1.1px) 0 0 / 4px 4px, var(--sheet); box-shadow: inset 0 0 0 1px var(--none-edge); }
+.k-no-commands { background: transparent; box-shadow: inset 0 0 0 1px var(--rule); }
+.k-no-evidence { background: repeating-linear-gradient(135deg, var(--none-edge) 0 1px, transparent 1px 4px); box-shadow: inset 0 0 0 1px var(--none-edge); }
+.k-untracked { background: var(--haze); box-shadow: inset 0 0 0 1px var(--rule); }
+.k-not-run { background: transparent; outline: 1px dashed var(--rule); outline-offset: -1px; }
+.k-omitted { background: var(--cere); box-shadow: inset 0 0 0 1px #15181c; }
+.k-would { background: repeating-linear-gradient(135deg, var(--would) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px var(--would); }
+.k-failkey { background: var(--ran); box-shadow: inset 3px 0 0 var(--fail), 0 0 0 1px var(--fail); }
+.d-skip { background: var(--skip); }
+.d-run { background: var(--ran); }
+.d-early { background: repeating-linear-gradient(90deg, var(--ran) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px var(--ran); }
+.d-unknown { background: var(--none); box-shadow: inset 0 0 0 1px var(--none-edge); }
+
+/* Needs a look. */
+.flags { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--ink); max-width: 72rem; }
+.flags li { display: grid; grid-template-columns: 0.55rem minmax(0, 1fr) auto; gap: 0.9rem; align-items: baseline; padding: 0.6rem 0; border-bottom: 1px solid var(--line); }
+.flags .lvl { width: 0.55rem; height: 0.55rem; align-self: center; }
+.flags .lvl.problem { background: var(--fail); }
+.flags .lvl.note { background: transparent; box-shadow: inset 0 0 0 1.5px var(--slate); }
+.flags .what { min-width: 0; overflow-wrap: anywhere; }
+.flags li.problem .t { font-weight: 600; }
+.flags .what small { display: block; color: var(--soft); font-size: 0.84rem; }
+.go { border: 1px solid var(--rule); border-radius: 3px; background: var(--sheet); padding: 0.28rem 0.65rem; font-size: 0.82rem; cursor: pointer; white-space: nowrap; }
+.go:hover { border-color: var(--ink); }
+.quiet { max-width: 52rem; border-top: 1px solid var(--ink); padding-top: 0.75rem; }
+
+/* The workflow map: layered by needs, drawn left to right; select a box to read its jobs. */
+.mapwrap { position: relative; overflow-x: auto; overflow-y: hidden; padding: 0.3rem 0.2rem 1.1rem; scrollbar-width: thin; }
+.cols { position: relative; display: grid; grid-auto-flow: column; grid-auto-columns: 14rem; column-gap: 3.25rem; align-items: start; width: max-content; min-width: 100%; }
+.col { position: relative; z-index: 1; display: flex; flex-direction: column; gap: 0.7rem; }
+.edges { position: absolute; left: 0; top: 0; z-index: 0; pointer-events: none; overflow: visible; }
+.edges path { fill: none; stroke: var(--rule); stroke-width: 1.15; }
+.edges path.on { stroke: var(--ink); stroke-width: 2; }
+.edges path.dim { opacity: 0.28; }
+.node { display: grid; gap: 0.32rem; width: 100%; min-width: 0; text-align: left; padding: 0.5rem 0.62rem 0.58rem; background: var(--sheet); border: 1px solid var(--rule); border-radius: 3px; cursor: pointer; }
+.node:hover { border-color: var(--ink); }
+.node[aria-pressed="true"] { border-color: var(--ink); box-shadow: 0 0 0 2px var(--cere); }
+.node.near { border-color: var(--deep); }
+.node.ghost { border-style: dashed; background: transparent; color: var(--soft); }
+.node.loose { border-style: dashed; }
+.node b { font: 400 0.84rem/1.25 var(--mono); overflow-wrap: anywhere; }
+.node small { font-size: 0.76rem; line-height: 1.3; color: var(--soft); }
+.node .needs { display: none; overflow-wrap: anywhere; }
+.strip { display: flex; gap: 1px; height: 6px; }
+.strip i { display: block; height: 100%; min-width: 3px; }
+.fampanel { margin-top: 1.25rem; border-top: 2px solid var(--ink); padding-top: 1rem; display: grid; grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); gap: 1rem 2.5rem; }
+.fampanel h3 { font: 400 1.15rem/1.25 var(--mono); overflow-wrap: anywhere; }
+.fampanel .facts { margin-top: 0.6rem; }
+.joblist { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.joblist li { display: grid; grid-template-columns: 0.85rem minmax(0, 1fr) auto auto; gap: 0.75rem; align-items: center; padding: 0.42rem 0; border-bottom: 1px solid var(--line); font-size: 0.88rem; }
+.joblist li .sw { width: 0.85rem; height: 0.85rem; }
+.linkbtn { border: 0; background: none; padding: 0; text-align: left; color: var(--link); cursor: pointer; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.18em; overflow-wrap: anywhere; min-width: 0; }
+.linkbtn:hover { text-decoration-color: var(--cere); text-decoration-thickness: 2px; }
+
+/* The timeline: one bar per job from runner start to finish, against the run's wall clock. */
+.stats { display: flex; flex-wrap: wrap; gap: 0.75rem 3rem; margin: 0 0 1.35rem; }
+.stat { display: grid; gap: 0.1rem; min-width: 0; }
+.stat b { font: 400 1.65rem/1.1 var(--mono); font-variant-numeric: tabular-nums; }
+.stat span { font-size: 0.82rem; color: var(--soft); max-width: 17rem; }
+.tl { --label: 13rem; position: relative; }
+.axis { position: relative; height: 1.35rem; margin-left: var(--label); }
+.axis span { position: absolute; top: 0; transform: translateX(-50%); font: 0.72rem/1 var(--mono); color: var(--soft); white-space: nowrap; }
+.axis span.first { transform: none; }
+.axis span.last { transform: translateX(-100%); }
+.lanes { position: relative; border-bottom: 1px solid var(--line); }
+.grid { position: absolute; top: 0; bottom: 0; left: var(--label); right: 0; pointer-events: none; }
+.grid i { position: absolute; top: 0; bottom: 0; width: 1px; background: var(--line); }
+.lane { position: relative; display: grid; grid-template-columns: var(--label) minmax(0, 1fr); align-items: start; border-top: 1px solid var(--pale); }
+.lname { font: 0.78rem/1.3 var(--mono); padding: 0.32rem 0.8rem 0.32rem 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.track { position: relative; height: calc(var(--rows, 1) * 13px + 10px); }
+.tbar { position: absolute; top: calc(5px + var(--row, 0) * 13px); height: 9px; min-width: 2px; padding: 0; border: 0; border-radius: 1px; cursor: pointer; }
+.tbar.fail { box-shadow: inset 3px 0 0 var(--fail); }
+.tbar.k-ran.fail, .tbar.k-mixed.fail { box-shadow: inset 3px 0 0 var(--fail), 0 0 0 1px var(--fail); }
+.tbar:hover, .tbar:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; z-index: 3; }
+.tbar.sel { outline: 2px solid var(--cere); outline-offset: 1px; z-index: 2; }
+.lane.dim .tbar { opacity: 0.32; }
+.undrawn { margin-top: 1rem; font-size: 0.86rem; color: var(--soft); }
+.tip { position: fixed; z-index: 60; max-width: 22rem; padding: 0.5rem 0.65rem; background: var(--night); color: var(--night-ink); border-radius: 3px; font-size: 0.8rem; line-height: 1.4; pointer-events: none; box-shadow: 0 8px 24px rgb(10 14 18 / 0.25); }
+.tip b { display: block; color: #f3f6f8; font-weight: 600; overflow-wrap: anywhere; }
+.tip span { display: block; color: var(--night-soft); }
+
+/* The planner: what it omitted, what it would have omitted, what it sent to run. */
+.planstate { display: grid; grid-template-columns: minmax(0, 22rem) minmax(0, 1fr); gap: 0.75rem 2.5rem; align-items: start; margin-bottom: 1.5rem; }
+.planstate .word { font: 600 2.2rem/1 var(--text); letter-spacing: -0.02em; color: var(--ink); }
+.planstate p { color: var(--soft); max-width: 44rem; }
+.planstate p + p { margin-top: 0.35rem; }
+.tally { display: grid; grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr)); border-top: 1px solid var(--ink); margin-bottom: 1rem; }
+.tally button { display: grid; gap: 0.15rem; text-align: left; padding: 0.7rem 0.9rem 0.75rem 0.8rem; border: 0; border-bottom: 1px solid var(--line); border-left: 3px solid transparent; background: none; cursor: pointer; }
+.tally button:hover { background: var(--pale); }
+.tally button[aria-pressed="true"] { border-left-color: var(--cere); background: var(--pale); }
+.tally b { font: 400 1.6rem/1.1 var(--mono); font-variant-numeric: tabular-nums; }
+.tally span { font-size: 0.86rem; color: var(--soft); }
+.postlaunch { margin-top: 2rem; display: grid; grid-template-columns: 15rem minmax(0, 1fr); gap: 0.6rem 2.5rem; }
+.postlaunch h3 { font-size: 1.05rem; line-height: 1.3; }
+.postlaunch p { color: var(--soft); font-size: 0.9rem; margin-top: 0.35rem; }
+
+/* Tables. */
+.tablewrap { min-width: 0; }
+table.rows { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+table.rows caption { text-align: left; }
+table.rows th { text-align: left; font-weight: 600; font-size: 0.8rem; color: var(--soft); padding: 0.45rem 0.6rem; border-bottom: 1px solid var(--ink); white-space: nowrap; vertical-align: bottom; }
+table.rows td { padding: 0.5rem 0.6rem; border-bottom: 1px solid var(--line); vertical-align: top; min-width: 0; }
+table.rows th:first-child, table.rows td:first-child { padding-left: 0; }
+table.rows td.n, table.rows th.n { text-align: right; white-space: nowrap; }
+table.rows td.n { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+table.rows td.key { font-family: var(--mono); font-size: 0.82rem; overflow-wrap: anywhere; }
+table.rows tr.jobrow:hover > td, table.rows tr.cmdrow:hover > td { background: var(--pale); }
+table.rows tr.jobrow.expanded > td { background: var(--pale); border-bottom-color: transparent; }
+.cell-name { display: grid; gap: 0.1rem; min-width: 0; }
+.cell-name .fam { font: 0.76rem/1.3 var(--mono); color: var(--soft); overflow-wrap: anywhere; }
+.cell-name .meta { display: none; font-size: 0.78rem; color: var(--soft); }
+.tl2 { display: flex; align-items: center; gap: 0.45rem; margin-top: 0.22rem; font-size: 0.8rem; color: var(--soft); }
+.tl2 .mini { margin: 0; flex: none; }
+.open { display: flex; align-items: flex-start; gap: 0.45rem; border: 0; background: none; padding: 0; text-align: left; cursor: pointer; color: var(--ink); font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.open::before { content: ""; flex: none; width: 0.45rem; height: 0.45rem; margin-top: 0.42em; border-right: 1.5px solid var(--slate); border-bottom: 1.5px solid var(--slate); transform: rotate(-45deg); transition: transform 0.12s; }
+.open[aria-expanded="true"]::before { transform: rotate(45deg); }
+.outcome { display: inline-flex; align-items: center; gap: 0.45rem; }
+.mini { display: inline-flex; gap: 1px; width: 4.5rem; height: 6px; vertical-align: middle; margin-right: 0.45rem; }
+.mini i { display: block; height: 100%; }
+.dec { display: inline-flex; align-items: center; gap: 0.4rem; white-space: nowrap; }
+.src { font-size: 0.74rem; color: var(--soft); display: block; }
+.bad { color: var(--fail); }
+.more { margin-top: 0.9rem; }
+
+/* The explorer: every count is a filter. */
+.xp { display: grid; grid-template-columns: 16rem minmax(0, 1fr); gap: 2.25rem; align-items: start; }
+.ledger { position: sticky; top: 4rem; max-height: calc(100vh - 4.75rem); overflow: auto; padding: 0 0.25rem 0.5rem 0; scrollbar-width: thin; }
+.ledger .cap { font-size: 0.82rem; color: var(--soft); margin-bottom: 0.3rem; }
+.ledger h3 { font-size: 0.84rem; margin: 0.75rem 0 0.12rem; }
+.ledger h3:first-of-type { margin-top: 0.3rem; }
+.lrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.75rem; width: 100%; padding: 0.19rem 0.5rem 0.19rem 0.6rem; border: 0; border-left: 3px solid transparent; background: none; text-align: left; cursor: pointer; font-size: 0.85rem; line-height: 1.28; }
+.lrow:hover { background: var(--pale); }
+.lrow[aria-pressed="true"] { border-left-color: var(--cere); background: var(--pale); font-weight: 600; }
+.lrow .n { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.lrow.zero { color: var(--soft); }
+.lsum { display: none; }
+.tools { display: flex; flex-wrap: wrap; gap: 0.7rem 1rem; align-items: center; margin-bottom: 0.8rem; }
+.search { flex: 1 1 16rem; min-width: 0; height: 2.35rem; padding: 0 0.75rem; border: 1px solid var(--rule); border-radius: 3px; background: var(--sheet); font: inherit; color: inherit; }
+.search::placeholder { color: var(--soft); opacity: 1; }
+.seg { display: inline-flex; border: 1px solid var(--rule); border-radius: 3px; overflow: hidden; flex: none; }
+.seg button { border: 0; background: var(--sheet); padding: 0.42rem 0.8rem; cursor: pointer; font-size: 0.85rem; }
+.seg button + button { border-left: 1px solid var(--rule); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--sky); }
+.sortby { display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.85rem; color: var(--soft); }
+.sortby select { height: 2.35rem; border: 1px solid var(--rule); border-radius: 3px; background: var(--sheet); color: var(--ink); font: inherit; padding: 0 0.4rem; }
+.showing { display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem; align-items: baseline; font-size: 0.86rem; color: var(--soft); margin-bottom: 0.6rem; }
+.showing b { color: var(--ink); font-weight: 600; }
+.facet { display: inline-flex; align-items: center; gap: 0.3rem; border: 1px solid var(--rule); border-radius: 3px; background: var(--sheet); padding: 0.1rem 0.45rem; font-size: 0.8rem; cursor: pointer; }
+.facet::after { content: "\00d7"; color: var(--soft); }
+.empty { padding: 1.25rem 0; color: var(--soft); border-bottom: 1px solid var(--line); }
+
+/* A job's record, opened inside the table. */
+tr.detail > td { background: var(--sheet); padding: 1rem 1.1rem 1.35rem !important; border-bottom: 1px solid var(--rule); }
+.rec { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.5fr); gap: 1.35rem 2.25rem; }
+.rec > .cmdsec { grid-column: 1 / -1; }
+.hscroll { overflow-x: auto; scrollbar-width: thin; max-width: 100%; }
+table.commands th, table.cmds th { white-space: normal; }
+.rec h4 { font-size: 0.86rem; font-weight: 600; margin: 0 0 0.45rem; }
+.rec section + section { margin-top: 1.1rem; }
+.counters { display: grid; grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr)); gap: 0 1.5rem; font-size: 0.83rem; }
+.counters div { display: flex; justify-content: space-between; gap: 0.75rem; border-bottom: 1px dotted var(--line); padding: 0.2rem 0; min-width: 0; }
+.counters dt { color: var(--soft); min-width: 0; overflow-wrap: anywhere; }
+.counters dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.denom { display: flex; height: 10px; gap: 1px; margin: 0.45rem 0 0.4rem; background: transparent; }
+.denom i { display: block; height: 100%; min-width: 2px; }
+.denom .m { background: var(--ran); }
+.denom .d { background: repeating-linear-gradient(135deg, var(--ran) 0 2px, transparent 2px 4px); box-shadow: inset 0 0 0 1px var(--ran); }
+.denom .u { background: var(--none); box-shadow: inset 0 0 0 1px var(--none-edge); }
+.denomkey { display: flex; flex-wrap: wrap; gap: 0.25rem 1.1rem; font-size: 0.8rem; color: var(--soft); }
+.denomkey span { display: inline-flex; align-items: center; gap: 0.35rem; }
+table.cmds { font-size: 0.82rem; }
+table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
+.warnlist { margin: 0; padding-left: 1.1rem; font-size: 0.85rem; }
+.warnlist li + li { margin-top: 0.2rem; }
+
+/* Between runs. */
+.side { display: grid; grid-template-columns: 15rem repeat(2, minmax(0, 13rem)); gap: 0; border-top: 1px solid var(--ink); margin-bottom: 1.75rem; max-width: 41rem; font-size: 0.88rem; }
+.side > div { padding: 0.42rem 0.75rem 0.42rem 0; border-bottom: 1px solid var(--line); min-width: 0; }
+.side .v { font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; }
+.side .h { font-family: var(--text); font-weight: 600; font-size: 0.8rem; color: var(--soft); }
+.change { white-space: nowrap; }
+
+/* Notes: how to read the numbers, set in the dark under the run. */
+.notes { background: var(--night); color: var(--night-ink); padding: 3rem var(--gut) 3rem; }
+.notes h2 { font-size: 1.45rem; color: #f3f6f8; margin-bottom: 1.4rem; }
+.notes dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(19rem, 1fr)); gap: 1.2rem 3rem; margin: 0; }
+.notes dt { font-weight: 600; color: #f3f6f8; }
+.notes dd { margin: 0.25rem 0 0; color: var(--night-soft); font-size: 0.9rem; }
+.notes .problems { margin-top: 2rem; border-top: 1px solid #2a3540; padding-top: 1rem; }
+.notes .problems h3 { font-size: 1rem; color: #f3f6f8; margin-bottom: 0.5rem; }
+.notes .problems li { color: var(--night-soft); font-size: 0.88rem; overflow-wrap: anywhere; }
+.sign { display: flex; align-items: center; gap: 0.8rem; margin-top: 2.5rem; padding-top: 1.25rem; border-top: 1px solid #2a3540; color: var(--night-soft); font-size: 0.85rem; }
+.sign svg { height: 2rem; width: auto; flex: none; }
+.sign svg path { fill: #e6ebef; }
+
+/* The cover: the brand alone, shown only where a first screen is short and narrow. */
+.cover { display: none; }
+.cover-photo { margin: 0; position: relative; overflow: hidden; background: #8e9cb0; }
+.cover-photo img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 16% 46%; filter: var(--photo-grade); }
+.cover-text { display: grid; align-content: center; gap: 0.35rem; padding: 1rem clamp(1rem, 4vw, 2rem); min-width: 0; }
+.cover-logo { width: 7.5rem; margin-bottom: 0.4rem; }
+.cover-logo svg { display: block; width: 100%; height: auto; }
+.cover-logo svg path { fill: var(--ink); }
+.cover-title { font: 600 2.35rem/1.02 var(--text); letter-spacing: -0.02em; }
+.cover-sub { color: var(--soft); font-size: 0.95rem; max-width: 18rem; }
+.cover-hint { display: inline-flex; align-items: center; gap: 0.45rem; margin-top: 0.6rem; font-size: 0.82rem; color: var(--soft); }
+.cover-hint::before { content: ""; width: 0.45rem; height: 0.45rem; border-right: 1.5px solid var(--slate); border-bottom: 1.5px solid var(--slate); transform: rotate(45deg) translate(-0.1rem, -0.1rem); }
+@media (max-width: 900px) and (max-height: 480px) {
+  body { display: flex; flex-direction: column; }
+  body > * { min-width: 0; }
+  .cover { order: -2; display: grid; grid-template-columns: minmax(0, 45fr) minmax(0, 55fr); height: 100vh; min-height: 15rem; border-bottom: 1px solid var(--line); }
+  .bar { order: -1; }
+  .ledge { display: none; }
+  .mast { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* A file that cannot be read. */
+.fatal .say { font-size: 1rem; color: var(--ink); }
+.fatal ul { margin: 1rem 0 0; padding-left: 1.1rem; color: var(--soft); }
+
+@media (max-width: 1100px) {
+  .mast { grid-template-columns: minmax(0, 28fr) minmax(0, 72fr); }
+  .ans { grid-template-columns: 1fr; gap: 0.35rem; }
+  .head { grid-template-columns: 1fr; }
+  .rec { grid-template-columns: minmax(0, 1fr); }
+  .planstate, .postlaunch, .fampanel { grid-template-columns: 1fr; }
+}
+@media (max-width: 900px) {
+  .mast { grid-template-columns: 1fr; }
+  .ledge { position: relative; top: auto; min-height: 0; height: 12.5rem; max-height: none; }
+  .ledge img { object-position: 12% 30%; }
+  .id { padding: 1.4rem var(--gut) 1.75rem; }
+  .brand { width: 8rem; }
+  h1.repo { margin-top: 1rem; }
+  .xp { grid-template-columns: 1fr; gap: 1rem; }
+  .ledger { position: static; max-height: none; overflow: visible; padding: 0; border-top: 1px solid var(--ink); }
+  .lsum { display: flex; justify-content: space-between; align-items: center; gap: 1rem; width: 100%; padding: 0.6rem 0; border: 0; border-bottom: 1px solid var(--line); background: none; cursor: pointer; text-align: left; font-size: 0.9rem; }
+  .lsum b { font-weight: 600; }
+  .lsum::after { content: ""; flex: none; width: 0.5rem; height: 0.5rem; border-right: 1.5px solid var(--slate); border-bottom: 1.5px solid var(--slate); transform: rotate(45deg); }
+  .ledger.closed .lgroups { display: none; }
+  .ledger .cap { margin-top: 0.6rem; }
+}
+@media (max-width: 760px) {
+  .cols { grid-auto-flow: row; grid-auto-columns: auto; grid-template-columns: minmax(0, 1fr); row-gap: 2rem; width: auto; min-width: 0; }
+  .col { flex-direction: row; flex-wrap: wrap; gap: 0.6rem; }
+  .node { width: calc(50% - 0.3rem); }
+  .node .needs { display: block; }
+  .edges { display: none; }
+  .tl { --label: 0px; }
+  .lane { grid-template-columns: minmax(0, 1fr); }
+  .lname { justify-self: start; position: relative; z-index: 1; max-width: 100%; padding: 0.35rem 0.5rem 0.05rem 0; background: var(--sky); }
+  .vals { grid-template-columns: 1fr; }
+  .tally { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  table.rows thead { display: none; }
+  table.rows, table.rows tbody, table.rows tr, table.rows td { display: block; width: 100%; }
+  table.rows tr { border-bottom: 1px solid var(--line); padding: 0.45rem 0; }
+  table.rows td { border: 0; padding: 0.12rem 0 !important; text-align: left !important; white-space: normal !important; }
+  table.rows td[data-label]::before { content: attr(data-label) ": "; color: var(--soft); font-family: var(--text); font-size: 0.78rem; }
+  table.rows td.n { font-size: 0.84rem; }
+  table.rows td.empty { display: none !important; }
+  table.rows tr.jobrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name time" "out src"; column-gap: 0.9rem; row-gap: 0.3rem; padding: 0.65rem 0; }
+  table.rows tr.jobrow > td { width: auto; }
+  tr.jobrow > .c-name { grid-area: name; }
+  tr.jobrow > .c-time { grid-area: time; text-align: right !important; }
+  tr.jobrow > .c-out { grid-area: out; }
+  tr.jobrow > .c-src { grid-area: src; align-self: end; text-align: right !important; }
+  tr.jobrow > .c-cov, tr.jobrow > .c-concl { display: none !important; }
+  tr.jobrow .fam { display: none; }
+  tr.jobrow .meta { display: block; }
+  tr.jobrow > .c-out { display: flex !important; flex-wrap: wrap; align-items: center; gap: 0.15rem 0.8rem; }
+  tr.jobrow .tl2 { margin-top: 0; }
+  table.rows tr.cmdrow, table.rows tr.reccmd, table.rows tr.planrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 0.9rem; row-gap: 0.12rem; padding: 0.6rem 0; }
+  tr.cmdrow > td, tr.reccmd > td, tr.planrow > td { width: auto; grid-column: 1 / -1; }
+  tr.cmdrow > .c-job, tr.reccmd > .c-key, tr.planrow > .c-leg { grid-column: 1; grid-row: 1; }
+  tr.cmdrow > .c-time, tr.reccmd > .c-time, tr.planrow > .c-dec { grid-column: 2; grid-row: 1; text-align: right !important; }
+  tr.cmdrow > .c-time::before, tr.reccmd > .c-time::before { content: none !important; }
+  table.rows tr.cmprow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 0.9rem; row-gap: 0.15rem; padding: 0.6rem 0; }
+  table.rows tr.cmprow > td { width: auto; }
+  tr.cmprow > .c-key { grid-column: 1 / -1; order: -1; }
+  tr.cmprow > .c-scope { grid-column: 1 / -1; }
+  tr.detail > td { padding: 0.9rem 0.75rem 1rem !important; }
+  .side { grid-template-columns: minmax(0, 1fr) repeat(2, minmax(0, 6.5rem)); }
+  .facts { grid-template-columns: max-content minmax(0, 1fr); }
+  .sign { flex-wrap: wrap; }
+}
+@media (max-width: 520px) {
+  .fig b { font-size: 1.75rem; }
+  .runswitch button { padding: 0.36rem 0.5rem; font-size: 0.78rem; }
+  .bar { gap: 0.7rem; }
+}
+@media (max-width: 340px) { .node { width: 100%; } }
+@media (prefers-reduced-motion: reduce) { .open::before { transition: none; } }
+@media print {
+  .bar, .tools, .ledger, .go, .more { display: none !important; }
+  body { background: #fff; }
+  .xp { grid-template-columns: 1fr; }
+}
+</style>
+</head>
+<body>
+<a class="skip-link" href="#explorer">Skip to the explorer</a>
+<!-- The cover holds only the brand. It fills the first screen at short, narrow sizes, which is
+     where a link preview is taken, so a preview never shows a repository, a figure or a job. -->
+<div class="cover" id="cover">
+  <figure class="cover-photo"><img id="photo" src="data:image/webp;base64,__STOOP_PHOTO__" alt="" width="800" height="533"></figure>
+  <div class="cover-text">
+    <div class="cover-logo" id="logo">__STOOP_LOGO__</div>
+    <p class="cover-title">CI report</p>
+    <p class="cover-sub">What ran, what stoop skipped, and why.</p>
+    <p class="cover-hint">Scroll for the report</p>
+  </div>
+</div>
+<div class="bar" id="bar" hidden></div>
+<header class="mast" id="top">
+  <figure class="ledge"><img id="ledge-photo" alt="A peregrine falcon on a concrete ledge, looking out over a city at dawn" width="800" height="533"></figure>
+  <div class="id">
+    <div class="brand" id="brand"></div>
+    <div id="identity"></div>
+    <div class="answers" id="answers" hidden></div>
+  </div>
+</header>
+<main id="main">
+  <section class="sec" id="attention" aria-labelledby="attention-h" hidden></section>
+  <section class="sec" id="map" aria-labelledby="map-h" hidden></section>
+  <section class="sec" id="timeline" aria-labelledby="timeline-h" hidden></section>
+  <section class="sec" id="planner" aria-labelledby="planner-h" hidden></section>
+  <section class="sec bench" id="explorer" aria-labelledby="explorer-h" hidden></section>
+  <section class="sec" id="compare" aria-labelledby="compare-h" hidden></section>
+</main>
+<footer class="notes" id="notes"></footer>
+<div class="tip" id="tip" role="tooltip" hidden></div>
+<script id="stoop-data" type="application/json">__STOOP_DATA__</script>
+<script>
+(() => {
+  'use strict';
+
+  // ---------- constants
+  const NS = 'http://www.w3.org/2000/svg';
+  const SCHEMA = 'stoop.ci.report/1';
+  const COVERAGE = ['complete', 'partial', 'unavailable', 'untracked', 'not-run'];
+  const DECISIONS = ['skip', 'run', 'early', 'unknown'];
+  const SOURCES = ['measured', 'derived', 'unknown'];
+  const STATES = ['active', 'shadow', 'absent', 'unknown'];
+  const MAX = { jobs: 4000, commands: 2000, entries: 4000, list: 200, text: 300, rows: 400 };
+  const GH = /^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/actions\/runs\/[1-9]\d*(?:\/attempts\/[1-9]\d*|\/job\/[1-9]\d*)?$/;
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const $ = (id) => document.getElementById(id);
+
+  const DECISION_LABEL = { skip: 'Skipped', run: 'Ran', early: 'Exited early', unknown: 'Unknown' };
+  const COVERAGE_LABEL = { complete: 'Complete', partial: 'Partial', unavailable: 'Unavailable', untracked: 'Not using stoop', 'not-run': 'Did not run' };
+  const COVERAGE_SHORT = { complete: 'Complete', partial: 'Partial', unavailable: 'Unavailable', untracked: 'No stoop', 'not-run': 'Not run' };
+  const CAT_SHORT = { 'all-skipped': 'All skipped', mixed: 'Mixed', ran: 'None skipped', unknown: 'Unknown', 'no-commands': 'No commands', 'no-evidence': 'No evidence', untracked: 'No stoop', 'not-run': 'Not run' };
+  const CAT = {
+    'all-skipped': 'Every tracked command skipped',
+    mixed: 'Some skipped, some not',
+    ran: 'Nothing skipped',
+    unknown: 'Decisions unknown',
+    'no-commands': 'No tracked commands',
+    'no-evidence': 'No stoop evidence',
+    untracked: 'Not using stoop',
+    'not-run': 'Did not run',
+  };
+  const CAT_ORDER = ['all-skipped', 'mixed', 'ran', 'unknown', 'no-commands', 'no-evidence', 'untracked', 'not-run'];
+  const COUNTER_LABEL = {
+    commands: 'Tracked commands', skipped: 'Skipped', ran: 'Ran', recorded: 'Recorded a pass', unrecorded: 'Ran, not recorded',
+    failed: 'Failed', exited_early: 'Exited early', would_skip: 'Would skip (shadow)', would_skip_failed: 'Would skip, then failed (shadow)',
+    would_exit_early: 'Would exit early (shadow)', untraced: 'Untraced', plain: 'Ran plain', off: 'Off', skipped_shared: 'Skipped from a shared pass',
+    queued: 'Queued to publish', published: 'Published', publish_failed: 'Publish failed', queue_failed: 'Queue failed', unconfirmed: 'Unconfirmed',
+    contested: 'Contested', dropped: 'Dropped', guard_refused_commands: 'Kept out by the path guard',
+    command_ms: 'Command time', lookup_ms: 'Proof lookup time', saved_ms: 'Recorded time of skipped commands', attempt: 'Attempt',
+  };
+  const COUNTER_ORDER = ['commands', 'skipped', 'ran', 'recorded', 'unrecorded', 'failed', 'exited_early', 'would_skip', 'would_skip_failed', 'would_exit_early', 'untraced', 'plain', 'off', 'skipped_shared', 'queued', 'published', 'publish_failed', 'queue_failed', 'unconfirmed', 'contested', 'dropped', 'guard_refused_commands', 'command_ms', 'lookup_ms', 'saved_ms', 'attempt'];
+  const MS_COUNTERS = new Set(['command_ms', 'lookup_ms', 'saved_ms']);
+  const STATUS_LABEL = {
+    absent: 'Not in the job list',
+    listed: 'Listed by Actions, never started',
+    conflict: 'Conflict: a job with this name started',
+    ran: 'Ran',
+    'listed-run': 'Listed, did not start',
+    'absent-run': 'No job with this name',
+  };
+
+  // ---------- elements, built only from text nodes and properties
+  function add(el, kids) {
+    for (const kid of kids) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      if (Array.isArray(kid)) add(el, kid);
+      else el.append(kid instanceof Node ? kid : String(kid));
+    }
+    return el;
+  }
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    if (props) {
+      for (const k of Object.keys(props)) {
+        const v = props[k];
+        if (v === null || v === undefined || v === false) continue;
+        if (k === 'class') el.className = v;
+        else if (k === 'text') el.textContent = v;
+        else if (k === 'data') for (const d of Object.keys(v)) el.dataset[d] = String(v[d]);
+        else if (k === 'style') for (const p of Object.keys(v)) el.style.setProperty(p, String(v[p]));
+        else if (k.slice(0, 2) === 'on') el.addEventListener(k.slice(2), v);
+        else if (k === 'href' || k === 'src') continue;
+        else el.setAttribute(k, v === true ? '' : String(v));
+      }
+    }
+    return add(el, kids);
+  }
+  // replaceChildren turns null into the text "null"; this skips empty slots instead.
+  function put(el, ...kids) {
+    el.replaceChildren();
+    return add(el, kids);
+  }
+  function sv(tag, attrs, ...kids) {
+    const el = document.createElementNS(NS, tag);
+    if (attrs) for (const k of Object.keys(attrs)) if (attrs[k] !== null && attrs[k] !== undefined) el.setAttribute(k, String(attrs[k]));
+    return add(el, kids);
+  }
+  // The only way an address reaches the page: a GitHub Actions run or job of this report's repository.
+  function link(href, label, cls) {
+    if (typeof href !== 'string' || !GH.test(href)) return h('span', { class: cls }, label);
+    const a = document.createElement('a');
+    a.href = href;
+    a.target = '_blank';
+    a.rel = 'noopener noreferrer';
+    a.referrerPolicy = 'no-referrer';
+    if (cls) a.className = cls;
+    return add(a, [label]);
+  }
+
+  // ---------- formatting
+  const nf = new Intl.NumberFormat('en-US');
+  const int = (n) => nf.format(Math.round(n));
+  const plural = (n, one, many) => `${int(n)} ${n === 1 ? one : (many || one + 's')}`;
+  function secs(s) {
+    if (s === null || s === undefined || !Number.isFinite(s)) return 'unknown';
+    const t = Math.round(s);
+    if (t < 60) return `${t} s`;
+    if (t < 3600) return `${Math.floor(t / 60)} m ${String(t % 60).padStart(2, '0')} s`;
+    return `${Math.floor(t / 3600)} h ${String(Math.floor((t % 3600) / 60)).padStart(2, '0')} m`;
+  }
+  function msText(v) {
+    if (v === null || v === undefined || !Number.isFinite(v)) return 'unknown';
+    if (v < 1000) return `${int(v)} ms`;
+    if (v < 60000) return `${(v / 1000).toFixed(2)} s`;
+    return secs(v / 1000);
+  }
+  // A prior duration recorded in whole seconds stays in whole seconds.
+  function priorText(v) {
+    if (v === null) return 'unknown';
+    return v % 1000 === 0 ? secs(v / 1000) : msText(v);
+  }
+  function utc(t) {
+    if (t === null) return 'unknown';
+    return new Date(t).toISOString().replace('T', ' ').replace(/(\.\d+)?Z$/, ' UTC');
+  }
+  function human(word) {
+    if (!word) return 'No reason recorded';
+    const s = word.replace(/[-_]+/g, ' ').trim();
+    return s.charAt(0).toUpperCase() + s.slice(1);
+  }
+  const unknownSpan = (label = 'unknown') => h('span', { class: 'unknown' }, label);
+  const sum = (list, f) => list.reduce((a, x) => a + (f(x) || 0), 0);
+
+  // ---------- validation: the file is untrusted
+  const problems = [];
+  const problem = (m) => { if (problems.length < 100) problems.push(m); };
+  class Fatal extends Error {}
+  const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+  function text(v, max = MAX.text) {
+    if (typeof v !== 'string') return null;
+    const clean = v.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, '');
+    return clean.length > max ? clean.slice(0, max) + '\u2026' : clean;
+  }
+  const count = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null);
+  const posInt = (v) => (Number.isSafeInteger(v) && v > 0 ? v : null);
+  const bool = (v) => (typeof v === 'boolean' ? v : null);
+  const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]00:00)$/;
+  function time(v, where) {
+    if (v === null || v === undefined) return null;
+    if (typeof v !== 'string' || !ISO.test(v)) { problem(`${where} has a timestamp that is not ISO UTC; treated as unknown.`); return null; }
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : null;
+  }
+  const strings = (v, max) => (Array.isArray(v) ? v.filter((s) => typeof s === 'string').slice(0, max).map((s) => text(s, 500)) : []);
+  function validRepo(repo) {
+    if (typeof repo !== 'string') return false;
+    const parts = repo.split('/');
+    return parts.length === 2 && parts.every((p) => p !== '' && p !== '.' && p !== '..' && /^[A-Za-z0-9._-]+$/.test(p));
+  }
+  const sha = (v) => (typeof v === 'string' && /^[0-9a-fA-F]{7,64}$/.test(v) ? v.toLowerCase() : null);
+
+  function validate(doc) {
+    if (!isObj(doc)) throw new Fatal('The embedded data is not a report object.');
+    if (doc.schema !== SCHEMA) throw new Fatal(`The embedded data is not a ${SCHEMA} report.`);
+    if (!validRepo(doc.repo)) throw new Fatal('The report does not name a valid OWNER/REPO repository.');
+    if (!Array.isArray(doc.runs) || doc.runs.length < 1 || doc.runs.length > 2) throw new Fatal('The report must hold one or two runs.');
+    const two = doc.runs.length === 2;
+    const runs = doc.runs.map((r, i) => validRun(r, two ? (i === 0 ? 'Baseline' : 'Comparison') : 'Run'));
+    return { repo: doc.repo, runs };
+  }
+  function validRun(r, role) {
+    const what = role === 'Run' ? 'run' : `${role.toLowerCase()} run`;
+    if (!isObj(r)) throw new Fatal(`The ${what} is not an object.`);
+    const id = posInt(r.id);
+    const attempt = posInt(r.attempt);
+    if (!id || !attempt) throw new Fatal(`The ${what} has no valid run ID and attempt.`);
+    const where = `${role} run`;
+    const run = {
+      role, id, attempt,
+      event: text(r.event, 60) || 'unknown',
+      workflow: text(r.workflow, 200) || 'unknown',
+      sha: sha(r.sha),
+      checkout: sha(r.checkout),
+      conclusion: text(r.conclusion, 40) || 'unknown',
+      started: time(r.started, where),
+      completed: time(r.completed, where),
+      warnings: strings(r.warnings, MAX.list),
+      jobs: [],
+      plan: null,
+    };
+    const seen = new Set();
+    const jobs = Array.isArray(r.jobs) ? r.jobs : [];
+    if (!Array.isArray(r.jobs)) problem(`${where} has no job list.`);
+    if (jobs.length > MAX.jobs) problem(`${where} lists ${int(jobs.length)} jobs; the first ${int(MAX.jobs)} are shown.`);
+    for (const j of jobs.slice(0, MAX.jobs)) {
+      const job = validJob(j, where);
+      if (!job) continue;
+      if (seen.has(job.id)) { problem(`${where}: job ${job.id} appears more than once; the first record is kept.`); continue; }
+      seen.add(job.id);
+      run.jobs.push(job);
+    }
+    run.plan = validPlan(r.plan, where);
+    return run;
+  }
+  function validJob(j, where) {
+    if (!isObj(j)) { problem(`${where}: a job record is not an object and was left out.`); return null; }
+    const id = posInt(j.id);
+    const name = text(j.name, 300);
+    if (!id || name === null || name === '') { problem(`${where}: a job without a valid ID and name was left out.`); return null; }
+    const at = `${where}, job ${id}`;
+    let coverage = j.coverage;
+    if (!COVERAGE.includes(coverage)) { problem(`${at} has no known coverage value; shown as unavailable.`); coverage = 'unavailable'; }
+    let needs = null;
+    if (Array.isArray(j.needs)) needs = [...new Set(strings(j.needs, 200).filter((s) => s !== ''))];
+    else if (j.needs !== null && j.needs !== undefined) problem(`${at} has needs that are not a list; treated as unknown.`);
+    let totals = null;
+    if (isObj(j.totals)) totals = validTotals(j.totals);
+    else if (j.totals !== null && j.totals !== undefined) problem(`${at} has totals that are not an object; left out.`);
+    const commands = [];
+    const list = Array.isArray(j.commands) ? j.commands : [];
+    if (list.length > MAX.commands) problem(`${at} lists ${int(list.length)} commands; the first ${int(MAX.commands)} are shown.`);
+    for (const c of list.slice(0, MAX.commands)) { const cmd = validCommand(c, at); if (cmd) commands.push(cmd); }
+    const guards = {};
+    if (isObj(j.guards)) {
+      for (const [k, v] of Object.entries(j.guards).slice(0, 64)) {
+        const n = count(v);
+        const key = text(k, 80);
+        if (n !== null && n > 0 && key) guards[key] = n;
+      }
+    }
+    return {
+      id, name,
+      family: text(j.family, 200) || null,
+      needs,
+      scope: text(j.scope, 200) || null,
+      version: text(j.version, 60) || null,
+      conclusion: text(j.conclusion, 40) || 'unknown',
+      started: time(j.started, at),
+      completed: time(j.completed, at),
+      seconds: count(j.seconds),
+      coverage, totals, commands, guards,
+      warnings: strings(j.warnings, 50),
+    };
+  }
+  function validTotals(t) {
+    const out = { nums: {}, mode: text(t.mode, 40), store: text(t.store, 40), full: bool(t.full), record: bool(t.record) };
+    for (const [k, v] of Object.entries(t).slice(0, 80)) {
+      if (k === 'mode' || k === 'store' || k === 'full' || k === 'record' || k === 'v') continue;
+      const n = count(v);
+      if (n !== null && /^[a-z][a-z0-9_]{0,40}$/.test(k)) out.nums[k] = n;
+    }
+    return out;
+  }
+  function validCommand(c, at) {
+    if (!isObj(c) || typeof c.key !== 'string' || c.key === '') { problem(`${at} has a command without a key; left out.`); return null; }
+    let source = SOURCES.includes(c.source) ? c.source : 'unknown';
+    let ms = count(c.ms);
+    if (ms !== null && source === 'unknown') { problem(`${at} has a command time without a source; treated as unknown.`); ms = null; }
+    if (ms === null) source = 'unknown';
+    return {
+      key: text(c.key, 200),
+      decision: DECISIONS.includes(c.decision) ? c.decision : 'unknown',
+      reason: text(c.reason, 120) || null,
+      ms, source,
+      lookup_ms: count(c.lookup_ms),
+      prior_ms: count(c.prior_ms),
+      replay: bool(c.replay),
+      shared: bool(c.shared),
+      guard: text(c.guard, 240) || null,
+    };
+  }
+  function validPlan(p, where) {
+    if (!isObj(p)) { problem(`${where} has no planner evidence object; shown as unknown.`); return { state: 'unknown', entries: [], warnings: [] }; }
+    const state = STATES.includes(p.state) ? p.state : 'unknown';
+    if (!STATES.includes(p.state)) problem(`${where} has no known planner state; shown as unknown.`);
+    const entries = [];
+    const list = Array.isArray(p.entries) ? p.entries : [];
+    for (const e of list.slice(0, MAX.entries)) {
+      if (!isObj(e)) continue;
+      const job = text(e.job, 200);
+      const name = text(e.name, 300);
+      const key = text(e.key, 200);
+      if (!job || !name || !key || (e.decision !== 'skip' && e.decision !== 'run') || typeof e.would_skip !== 'boolean') {
+        problem(`${where}: a planner decision with missing fields was left out.`);
+        continue;
+      }
+      entries.push({ job, name, key, decision: e.decision, would_skip: e.would_skip, reason: text(e.reason, 120) || null, log: typeof e.log === 'string' ? e.log : null });
+    }
+    return { state, entries, warnings: strings(p.warnings, MAX.list) };
+  }
+
+  // ---------- links
+  const encRepo = (repo) => repo.split('/').map(encodeURIComponent).join('/');
+  const runHref = (repo, run) => `https://github.com/${encRepo(repo)}/actions/runs/${run.id}/attempts/${run.attempt}`;
+  const jobHref = (repo, runId, jobId) => `https://github.com/${encRepo(repo)}/actions/runs/${runId}/job/${jobId}`;
+  // A planner receipt's evidence is accepted only as this repository's Actions job, then rebuilt from its numbers.
+  function evidence(url, repo) {
+    if (typeof url !== 'string' || url.length > 300) return null;
+    const prefix = `https://github.com/${repo}/actions/runs/`;
+    if (!url.startsWith(prefix)) return null;
+    const m = /^([1-9]\d{0,18})\/job\/([1-9]\d{0,18})$/.exec(url.slice(prefix.length));
+    if (!m) return null;
+    const run = Number(m[1]);
+    const job = Number(m[2]);
+    if (!posInt(run) || !posInt(job)) return null;
+    return { run, job, href: jobHref(repo, run, job) };
+  }
+
+  // ---------- derived model
+  function eventLabel(e) {
+    const known = { pull_request: 'PR', pull_request_target: 'PR', merge_group: 'Queue', push: 'Push', schedule: 'Scheduled', workflow_dispatch: 'Manual', workflow_run: 'Follow-up' };
+    return known[e] || e;
+  }
+  // Totals count every command a job ran under stoop; per-command lines can be incomplete.
+  // When totals count more commands than were itemized, the job's tally comes from totals.
+  function tallyOf(job) {
+    const c = job.counts;
+    const t = job.totals && job.totals.nums;
+    if (t && t.commands !== undefined && t.skipped !== undefined && t.commands > c.n) {
+      return { source: 'totals', n: t.commands, skip: Math.min(t.skipped, t.commands), run: Math.max(0, t.commands - t.skipped), early: 0, unknown: 0 };
+    }
+    if (c.n > 0) return { source: 'itemized', n: c.n, skip: c.skip, run: c.run, early: c.early, unknown: c.unknown };
+    if (t && t.commands > 0) return { source: 'totals', n: t.commands, skip: 0, run: 0, early: 0, unknown: t.commands };
+    return { source: 'none', n: 0, skip: 0, run: 0, early: 0, unknown: 0 };
+  }
+  function categorize(job) {
+    if (job.coverage === 'not-run') return 'not-run';
+    if (job.coverage === 'untracked') return 'untracked';
+    if (job.coverage === 'unavailable') return 'no-evidence';
+    const t = job.tally;
+    if (!t.n) return 'no-commands';
+    if (t.skip === t.n) return 'all-skipped';
+    if (t.skip === 0) return t.run + t.early > 0 ? 'ran' : 'unknown';
+    return 'mixed';
+  }
+  const failed = (job) => /^(failure|timed_out|startup_failure)$/.test(job.conclusion) || Boolean(job.totals && job.totals.nums.failed > 0);
+
+  function derive(run, repo) {
+    run.jobById = new Map();
+    run.cmds = [];
+    for (const job of run.jobs) {
+      run.jobById.set(job.id, job);
+      const c = { n: job.commands.length, skip: 0, run: 0, early: 0, unknown: 0 };
+      job.commands.forEach((cmd, i) => {
+        c[cmd.decision] += 1;
+        run.cmds.push({ job, c: cmd, i, later: false, here: false });
+      });
+      job.counts = c;
+      job.tally = tallyOf(job);
+      job.cat = categorize(job);
+      job.fail = failed(job);
+      const total = job.totals && job.totals.nums.command_ms !== undefined ? job.totals.nums.command_ms : null;
+      const measured = sum(job.commands, (x) => (x.source === 'measured' ? x.ms : 0));
+      const derivedMs = sum(job.commands, (x) => (x.source === 'derived' ? x.ms : 0));
+      job.timing = {
+        total, measured, derived: derivedMs,
+        unallocated: total === null ? null : Math.max(0, total - measured - derivedMs),
+        over: total !== null && measured + derivedMs > total + 1,
+        untimed: job.commands.filter((x) => x.ms === null).length,
+      };
+      job.hay = [job.name, job.family, job.scope, job.version, job.conclusion, job.coverage, CAT[job.cat], ...job.commands.flatMap((x) => [x.key, x.reason, human(x.reason), x.guard])].filter(Boolean).join('\n').toLowerCase();
+    }
+    run.started0 = run.started;
+    const starts = run.jobs.map((j) => j.started).filter((t) => t !== null);
+    const ends = run.jobs.map((j) => j.completed).filter((t) => t !== null);
+    run.t0 = starts.length ? Math.min(run.started !== null ? run.started : Infinity, ...starts) : run.started;
+    run.t1 = ends.length ? Math.max(run.completed !== null ? run.completed : -Infinity, ...ends) : run.completed;
+    run.elapsed = run.started !== null && run.completed !== null && run.completed >= run.started ? (run.completed - run.started) / 1000 : null;
+    classifyPlan(run, repo);
+    buildGraph(run);
+  }
+
+  function classifyPlan(run, repo) {
+    const byName = new Map();
+    for (const j of run.jobs) { if (!byName.has(j.name)) byName.set(j.name, []); byName.get(j.name).push(j); }
+    for (const e of run.plan.entries) {
+      const matches = (byName.get(e.name) || []).filter((j) => j.family === null || j.family === e.job);
+      const started = matches.filter((j) => j.coverage !== 'not-run');
+      e.matches = matches;
+      e.startedMatch = started[0] || null;
+      if (e.decision === 'skip') {
+        e.status = started.length ? 'conflict' : matches.length ? 'listed' : 'absent';
+        e.cat = e.status === 'conflict' ? 'conflict' : 'omitted';
+      } else {
+        e.cat = e.would_skip ? 'would' : 'run';
+        e.status = started.length ? 'ran' : matches.length ? 'listed-run' : 'absent-run';
+      }
+      e.link = evidence(e.log, repo);
+      e.badLink = e.log !== null && e.link === null;
+    }
+    const entries = run.plan.entries;
+    run.planSets = {
+      omitted: entries.filter((e) => e.cat === 'omitted'),
+      conflict: entries.filter((e) => e.cat === 'conflict'),
+      would: entries.filter((e) => e.cat === 'would'),
+      run: entries.filter((e) => e.cat === 'run'),
+      all: entries,
+    };
+  }
+
+  function buildGraph(run) {
+    const fams = new Map();
+    const get = (id) => {
+      if (!fams.has(id)) fams.set(id, { id, jobs: [], needs: new Set(), known: false, unknownJobs: 0, entries: [], ghost: false, splitNeeds: false });
+      return fams.get(id);
+    };
+    run.loose = [];
+    for (const job of run.jobs) {
+      if (job.family === null) { run.loose.push(job); continue; }
+      const f = get(job.family);
+      if (f.jobs.length && job.needs !== null && f.known) {
+        const before = [...f.needs].sort().join('\n');
+        const mine = [...job.needs].sort().join('\n');
+        if (before !== mine) f.splitNeeds = true;
+      }
+      f.jobs.push(job);
+      if (job.needs === null) f.unknownJobs += 1;
+      else { f.known = true; job.needs.forEach((n) => f.needs.add(n)); }
+    }
+    for (const e of run.plan.entries) get(e.job).entries.push(e);
+    for (const f of [...fams.values()]) for (const n of f.needs) if (!fams.has(n)) get(n).ghost = true;
+    for (const f of fams.values()) if (f.ghost && !f.jobs.length && !f.entries.length) f.known = true;
+
+    const layer = new Map();
+    const active = new Set();
+    let cyclic = false;
+    const depth = (id) => {
+      if (layer.has(id)) return layer.get(id);
+      if (active.has(id)) { cyclic = true; return 0; }
+      active.add(id);
+      let d = 0;
+      for (const n of fams.get(id).needs) if (fams.has(n)) d = Math.max(d, depth(n) + 1);
+      active.delete(id);
+      layer.set(id, d);
+      return d;
+    };
+    for (const id of fams.keys()) depth(id);
+    if (cyclic) problem(`${run.role} run: the needs between workflow jobs form a cycle; the map breaks it.`);
+
+    const anc = new Map();
+    const ancestors = (id, stack) => {
+      if (anc.has(id)) return anc.get(id);
+      if (stack.has(id)) return new Set();
+      stack.add(id);
+      const out = new Set();
+      for (const n of fams.get(id).needs) {
+        if (!fams.has(n)) continue;
+        out.add(n);
+        for (const a of ancestors(n, stack)) out.add(a);
+      }
+      stack.delete(id);
+      anc.set(id, out);
+      return out;
+    };
+    const edges = [];
+    for (const f of fams.values()) {
+      const direct = [...f.needs].filter((n) => fams.has(n) && n !== f.id);
+      for (const u of direct) {
+        const implied = direct.some((w) => w !== u && ancestors(w, new Set()).has(u));
+        edges.push({ from: u, to: f.id, implied });
+      }
+    }
+    const firstStart = (f) => Math.min(...f.jobs.map((j) => (j.started === null ? Infinity : j.started)), Infinity);
+    const cols = [];
+    for (const [id, d] of layer) { if (!cols[d]) cols[d] = []; cols[d].push(id); }
+    for (let i = 0; i < cols.length; i++) if (!cols[i]) cols[i] = [];
+    cols.forEach((c) => c.sort((a, b) => firstStart(fams.get(a)) - firstStart(fams.get(b)) || (a < b ? -1 : a > b ? 1 : 0)));
+    const shown = edges.filter((e) => !e.implied);
+    const preds = new Map();
+    const succs = new Map();
+    for (const e of shown) {
+      if (!preds.has(e.to)) preds.set(e.to, []);
+      preds.get(e.to).push(e.from);
+      if (!succs.has(e.from)) succs.set(e.from, []);
+      succs.get(e.from).push(e.to);
+    }
+    const pos = new Map();
+    const reindex = () => cols.forEach((c) => c.forEach((id, i) => pos.set(id, i)));
+    const bary = (id, list) => (list && list.length ? list.reduce((a, x) => a + pos.get(x), 0) / list.length : pos.get(id));
+    reindex();
+    for (let sweep = 0; sweep < 4; sweep++) {
+      for (let d = 1; d < cols.length; d++) {
+        const score = new Map(cols[d].map((id) => [id, bary(id, preds.get(id))]));
+        cols[d].sort((a, b) => score.get(a) - score.get(b));
+        reindex();
+      }
+      for (let d = cols.length - 2; d >= 0; d--) {
+        const score = new Map(cols[d].map((id) => [id, bary(id, succs.get(id))]));
+        cols[d].sort((a, b) => score.get(a) - score.get(b));
+        reindex();
+      }
+    }
+    run.fams = fams;
+    run.cols = cols.filter((c) => c.length);
+    run.edges = edges;
+    run.famOrder = run.cols.flat();
+    run.dependents = succs;
+    for (const f of fams.values()) {
+      const timed = f.jobs.filter((j) => j.seconds !== null);
+      f.mean = timed.length ? sum(timed, (j) => j.seconds) / timed.length : null;
+      f.timed = timed.length;
+      f.allDependents = edges.filter((e) => e.from === f.id).map((e) => e.to);
+    }
+  }
+
+  function compareRuns(a, b) {
+    const index = (run) => {
+      const m = new Map();
+      const noScope = [];
+      for (const x of run.cmds) {
+        if (x.job.scope === null) { noScope.push(x); continue; }
+        const k = `${x.job.scope}\u0000${x.c.key}`;
+        if (!m.has(k)) m.set(k, []);
+        m.get(k).push(x);
+      }
+      return { m, noScope };
+    };
+    const A = index(a);
+    const B = index(b);
+    const rows = [];
+    const keys = new Set([...A.m.keys(), ...B.m.keys()]);
+    for (const k of keys) {
+      const xa = A.m.get(k) || [];
+      const xb = B.m.get(k) || [];
+      const [scope, key] = k.split('\u0000');
+      if (xa.length > 1 || xb.length > 1) { rows.push({ scope, key, a: null, b: null, na: xa.length, nb: xb.length, cat: 'ambiguous' }); continue; }
+      const ra = xa[0] || null;
+      const rb = xb[0] || null;
+      let cat;
+      if (ra && !rb) cat = 'only-a';
+      else if (!ra && rb) cat = 'only-b';
+      else {
+        const da = ra.c.decision;
+        const db = rb.c.decision;
+        const workedA = da === 'run' || da === 'early';
+        const workedB = db === 'run' || db === 'early';
+        if (db === 'skip' && workedA) cat = 'later';
+        else if (da === 'skip' && db === 'skip') cat = 'both-skip';
+        else if (da === 'skip' && workedB) cat = 'skip-then-ran';
+        else if (workedA && workedB) cat = 'both-ran';
+        else cat = 'unknown';
+      }
+      const row = { scope, key, a: ra, b: rb, na: xa.length, nb: xb.length, cat };
+      row.fast = cat === 'later' && ra.c.ms !== null && ra.c.ms < 1000;
+      if (cat === 'later') { ra.later = true; rb.here = true; }
+      rows.push(row);
+    }
+    for (const x of A.noScope) rows.push({ scope: null, key: x.c.key, a: x, b: null, na: 1, nb: 0, cat: 'no-scope' });
+    for (const x of B.noScope) rows.push({ scope: null, key: x.c.key, a: null, b: x, na: 0, nb: 1, cat: 'no-scope' });
+    rows.sort((p, q) => (p.key < q.key ? -1 : p.key > q.key ? 1 : 0));
+    const by = (cat) => rows.filter((r) => r.cat === cat);
+    return {
+      rows,
+      sets: {
+        later: by('later'),
+        fast: rows.filter((r) => r.fast),
+        'both-skip': by('both-skip'),
+        'both-ran': by('both-ran'),
+        'skip-then-ran': by('skip-then-ran'),
+        unknown: by('unknown'),
+        'only-a': by('only-a'),
+        'only-b': by('only-b'),
+        ambiguous: by('ambiguous'),
+        'no-scope': by('no-scope'),
+      },
+      matched: rows.filter((r) => r.a && r.b).length,
+    };
+  }
+
+  function buildSets(run, index, cmp) {
+    const S = {};
+    const cset = (id, pred) => { S[id] = { mode: 'commands', items: run.cmds.filter(pred) }; };
+    const jset = (id, pred) => { S[id] = { mode: 'jobs', items: run.jobs.filter(pred) }; };
+    cset('cmd-all', () => true);
+    cset('skip', (x) => x.c.decision === 'skip');
+    cset('not-skipped', (x) => x.c.decision !== 'skip');
+    cset('ran', (x) => x.c.decision === 'run');
+    cset('early', (x) => x.c.decision === 'early');
+    cset('unknown', (x) => x.c.decision === 'unknown');
+    cset('fast', (x) => x.c.ms !== null && x.c.ms < 1000);
+    cset('untimed', (x) => x.c.ms === null);
+    cset('replayed', (x) => x.c.replay === true);
+    cset('published', (x) => x.c.shared === true);
+    cset('guard', (x) => x.c.guard !== null);
+    if (cmp) {
+      if (index === 0) {
+        cset('later', (x) => x.later);
+        cset('fast-later', (x) => x.later && x.c.ms !== null && x.c.ms < 1000);
+      } else {
+        cset('later', (x) => x.here);
+      }
+    }
+    jset('job-all', () => true);
+    jset('all-skipped', (j) => j.cat === 'all-skipped');
+    jset('mixed', (j) => j.cat === 'mixed');
+    jset('no-skip', (j) => j.cat === 'ran');
+    jset('no-commands', (j) => j.cat === 'no-commands');
+    jset('gap', (j) => j.coverage === 'partial' || j.coverage === 'unavailable');
+    jset('untracked', (j) => j.coverage === 'untracked');
+    jset('not-run', (j) => j.coverage === 'not-run');
+    jset('failed', (j) => j.fail);
+    jset('early-jobs', (j) => j.counts.early > 0 || Boolean(j.totals && j.totals.nums.exited_early > 0));
+    jset('shadow', (j) => Boolean(j.totals && j.totals.mode === 'shadow'));
+    jset('store', (j) => Boolean(j.totals && ['cold', 'untrusted', 'none'].includes(j.totals.store)));
+    jset('guarded', (j) => Object.keys(j.guards).length > 0 || j.commands.some((c) => c.guard !== null));
+    jset('warned', (j) => j.warnings.length > 0);
+    run.sets = S;
+  }
+
+  function summarize(run) {
+    const jobs = run.jobs;
+    const started = jobs.filter((j) => j.coverage !== 'not-run');
+    const tracked = jobs.filter((j) => j.coverage === 'complete' || j.coverage === 'partial');
+    const gaps = started.filter((j) => j.coverage === 'partial' || j.coverage === 'unavailable');
+    const unitemized = jobs.filter((j) => j.totals && j.totals.nums.commands !== undefined && j.totals.nums.commands > j.counts.n);
+    const timed = started.filter((j) => j.seconds !== null);
+    const reasons = new Map();
+    for (const x of run.cmds) if (x.c.decision === 'run') reasons.set(x.c.reason || '', (reasons.get(x.c.reason || '') || 0) + 1);
+    const versions = new Map();
+    for (const j of jobs) if (j.version) versions.set(j.version, (versions.get(j.version) || 0) + 1);
+    return {
+      started: started.length,
+      notRun: jobs.length - started.length,
+      tracked: tracked.length,
+      complete: jobs.filter((j) => j.coverage === 'complete').length,
+      gaps: gaps.length,
+      itemized: run.cmds.length,
+      skip: run.sets.skip.items.length,
+      ran: run.sets.ran.items.length,
+      early: run.sets.early.items.length,
+      unknown: run.sets.unknown.items.length,
+      replayed: run.sets.replayed.items.length,
+      published: run.sets.published.items.length,
+      allSkipped: run.sets['all-skipped'].items.length,
+      jobsWithRun: jobs.filter((j) => j.counts.run > 0).length,
+      unitemizedJobs: unitemized.length,
+      unitemizedCmds: sum(unitemized, (j) => j.totals.nums.commands - j.counts.n),
+      unitemizedSkipped: sum(unitemized, (j) => Math.max(0, (j.totals.nums.skipped || 0) - j.counts.skip)),
+      shadowJobs: run.sets.shadow.items.length,
+      wouldSkip: sum(jobs, (j) => (j.totals ? j.totals.nums.would_skip || 0 : 0)),
+      saved: sum(jobs, (j) => (j.totals ? j.totals.nums.saved_ms || 0 : 0)),
+      savedJobs: jobs.filter((j) => j.totals && j.totals.nums.saved_ms !== undefined).length,
+      runner: sum(timed, (j) => j.seconds),
+      timed: timed.length,
+      untimedJobs: started.length - timed.length,
+      reasons: [...reasons.entries()].sort((p, q) => q[1] - p[1] || (p[0] < q[0] ? -1 : 1)),
+      versions: [...versions.entries()].sort((p, q) => q[1] - p[1]),
+    };
+  }
+
+  // ---------- state
+  let R = null;
+  const state = { run: 0, mode: 'jobs', filter: 'job-all', family: null, q: '', sort: 'start', open: new Set(), limit: MAX.rows, planCat: 'omitted', cmpCat: 'later', ledgerOpen: false };
+  const cur = () => R.runs[state.run];
+
+  // ---------- small parts
+  function eye(stateName) {
+    const svg = sv('svg', { class: 'eye', viewBox: '0 0 20 20', 'aria-hidden': 'true', focusable: 'false' });
+    if (stateName === 'observed' || stateName === 'partial') {
+      svg.append(sv('circle', { class: 'iris', cx: 10, cy: 10, r: 7.6 }));
+      svg.append(stateName === 'observed' ? sv('circle', { class: 'pupil', cx: 10, cy: 10, r: 3.4 }) : sv('path', { class: 'pupil', d: 'M10 6.6 A3.4 3.4 0 0 0 10 13.4 Z' }));
+    } else {
+      svg.append(sv('circle', { class: stateName === 'none' ? 'ring dashed' : 'ring', cx: 10, cy: 10, r: 7.2 }));
+    }
+    return svg;
+  }
+  const ev = (stateName, label) => h('p', { class: `ev ev-${stateName}`, data: { state: stateName } }, eye(stateName), h('span', null, label));
+  const swatch = (cls, label) => h('span', { class: `sw ${cls}`, title: label || null, 'aria-hidden': label ? null : 'true' });
+  function legend(items) {
+    return h('div', { class: 'legend' }, items.map(([cls, label]) => h('span', null, swatch(cls), label)));
+  }
+  function mini(job) {
+    const t = job.tally;
+    if (!t.n) return null;
+    const box = h('span', { class: 'mini', 'aria-hidden': 'true' });
+    for (const d of DECISIONS) if (t[d]) box.append(h('i', { class: `d-${d}`, style: { width: `${(t[d] / t.n) * 100}%` } }));
+    return box;
+  }
+  function tallyText(job) {
+    const t = job.tally;
+    if (t.source === 'itemized') {
+      const parts = [`${int(t.skip)} of ${int(t.n)} skipped`];
+      if (t.early) parts.push(`${int(t.early)} exited early`);
+      if (t.unknown) parts.push(`${int(t.unknown)} unknown`);
+      return parts.join(', ');
+    }
+    if (t.source === 'totals') {
+      if (t.unknown === t.n) return `${int(t.n)} counted, decisions unknown`;
+      return `${int(t.skip)} of ${int(t.n)} skipped, from totals; ${int(job.counts.n)} itemized`;
+    }
+    if (job.coverage === 'not-run') return 'did not run';
+    if (job.coverage === 'untracked') return 'not tracked';
+    if (job.coverage === 'unavailable') return 'no evidence';
+    return 'none tracked';
+  }
+  const runName = (run) => `${eventLabel(run.event)} run`;
+  function runTitle(run) {
+    if (R.runs.length === 1) return runName(run);
+    const same = runName(R.runs[0]) === runName(R.runs[1]);
+    return same ? `${run.role} ${runName(run)}` : runName(run);
+  }
+
+  // ---------- the bar
+  function renderBar() {
+    const bar = $('bar');
+    const mark = cloneMark();
+    const nav = h('nav', { 'aria-label': 'Sections' },
+      [['answers', 'Answers'], ['attention', 'Needs a look'], ['map', 'Map'], ['timeline', 'Timeline'], ['planner', 'Planner'], ['explorer', 'Explorer'], R.runs.length > 1 ? ['compare', 'Between runs'] : null]
+        .filter(Boolean).map(([id, label]) => { const a = h('a', null, label); a.setAttribute('href', `#${id}`); return a; }));
+    const kids = [h('span', { class: 'mark' }, mark), h('span', { class: 'where' }, R.repo), nav];
+    if (R.runs.length > 1) {
+      const sw = h('div', { class: 'runswitch', role: 'group', 'aria-label': 'Run shown in the map, timeline, planner and explorer' });
+      R.runs.forEach((run, i) => sw.append(h('button', { type: 'button', 'aria-pressed': String(i === state.run), data: { run: i }, onclick: () => setRun(i) }, h('b', null, run.role), ` \u00b7 ${runTitle(run)}`)));
+      kids.push(sw);
+    }
+    bar.replaceChildren(...kids);
+    bar.hidden = false;
+  }
+  function cloneMark() {
+    const logo = $('brand').querySelector('svg');
+    if (!logo) return h('span', { class: 'sr' }, 'stoop');
+    const mark = logo.cloneNode(true);
+    for (const t of mark.querySelectorAll('title')) t.remove();
+    mark.removeAttribute('aria-label');
+    mark.removeAttribute('role');
+    mark.removeAttribute('width');
+    mark.removeAttribute('height');
+    mark.setAttribute('aria-hidden', 'true');
+    mark.setAttribute('focusable', 'false');
+    mark.setAttribute('viewBox', '16 4 96 142');
+    return mark;
+  }
+  function syncSwitch() {
+    for (const b of document.querySelectorAll('.runswitch button')) b.setAttribute('aria-pressed', String(Number(b.dataset.run) === state.run));
+  }
+
+  // ---------- identity
+  function renderIdentity() {
+    const two = R.runs.length === 2;
+    const wf = [...new Set(R.runs.map((r) => r.workflow))].join(' and ');
+    const kind = two
+      ? `CI report comparing two runs of ${wf}: the ${runTitle(R.runs[0])} as the baseline, then the ${runTitle(R.runs[1])}.`
+      : `CI report for one ${runTitle(R.runs[0])} of ${wf}.`;
+    $('identity').replaceChildren(
+      h('h1', { class: 'repo' }, R.repo),
+      h('p', { class: 'kind' }, kind),
+      h('div', { class: 'runs' }, R.runs.map(runFacts)),
+    );
+  }
+  function runFacts(run) {
+    const pairs = [
+      ['Run', link(runHref(R.repo, run), `${run.id}, attempt ${run.attempt}`)],
+      ['Event', run.event],
+      ['Workflow', run.workflow],
+      ['Commit', run.sha ? run.sha.slice(0, 12) : unknownSpan()],
+    ];
+    if (run.checkout && run.checkout !== run.sha) pairs.push(['Checked out', run.checkout.slice(0, 12)]);
+    pairs.push(['Conclusion', run.conclusion], ['Started', run.started === null ? unknownSpan() : utc(run.started)], ['Elapsed', run.elapsed === null ? unknownSpan() : secs(run.elapsed)]);
+    return h('section', { class: 'runfacts' },
+      h('h2', null, R.runs.length === 1 ? runTitle(run) : `${run.role}: ${runTitle(run)}`),
+      h('dl', { class: 'rf' }, pairs.map(([k, v]) => h('div', { class: k === 'Run' || k === 'Started' ? 'wide' : null }, h('dt', null, k), h('dd', null, v)))));
+  }
+
+  // ---------- answers
+  function renderAnswers() {
+    const box = $('answers');
+    const two = R.runs.length === 2;
+    const row = (q, build) => h('article', { class: 'ans', style: { '--n': R.runs.length } },
+      h('h3', null, q),
+      h('div', { class: 'vals' }, R.runs.map((run, i) => h('div', { class: 'val', data: { run: i } }, two ? h('p', { class: 'who' }, `${run.role}: ${runTitle(run)}`) : null, build(run, i)))));
+    const kids = [
+      h('h2', { class: 'sr', id: 'answers-h' }, 'Is stoop working?'),
+      row('Did proof reuse work?', reuseAnswer),
+      row('What actually ran?', ranAnswer),
+      row('Did the planner avoid runner starts?', plannerAnswer),
+      row('Why did work rerun?', rerunAnswer),
+    ];
+    if (two) kids.push(betweenAnswer());
+    box.replaceChildren(...kids);
+    box.hidden = false;
+  }
+  const fig = (value, words, word) => h('p', { class: 'fig' }, h('b', { class: word ? 'word' : null }, value), words ? h('span', null, words) : null);
+  function reuseAnswer(run) {
+    const s = run.sum;
+    const out = [];
+    let st;
+    let label;
+    if (s.itemized > 0) out.push(fig(int(s.skip), `of ${int(s.itemized)} itemized commands skipped`));
+    else if (s.unitemizedCmds > 0) out.push(fig(int(s.unitemizedSkipped), `of ${int(s.unitemizedCmds)} commands counted by totals skipped`));
+    else out.push(fig('0', 'tracked commands recorded'));
+    const skips = s.skip + s.unitemizedSkipped;
+    if (skips > 0) { st = s.gaps ? 'partial' : 'observed'; label = s.gaps ? 'Partly observed' : 'Observed'; }
+    else if (s.tracked > 0) { st = s.gaps ? 'partial' : 'not'; label = s.gaps ? 'Inconclusive' : 'Not observed'; }
+    else { st = 'none'; label = 'No evidence'; }
+    out.push(ev(st, label));
+    const lines = [];
+    lines.push(`${plural(s.allSkipped, 'job')} skipped every tracked command after a runner started.`);
+    if (s.replayed || s.published) lines.push(`Separately from skips: ${plural(s.replayed, 'skip')} replayed a log, ${plural(s.published, 'pass', 'passes')} published.`);
+    if (s.shadowJobs) lines.push(`Shadow mode in ${plural(s.shadowJobs, 'job')}: ${int(s.wouldSkip)} of ${s.shadowJobs === 1 ? 'its' : 'their'} commands would have skipped. Shadow is not applied.`);
+    if (s.saved > 0) lines.push(`Recorded time of the skipped commands: ${msText(s.saved)}, from their passes. Not a measured saving for this run.`);
+    if (s.gaps) lines.push(`Coverage is partial or unavailable in ${plural(s.gaps, 'started job')}, so counts are a floor.`);
+    else if (s.started) lines.push(`Coverage is complete in ${int(s.complete)} of ${plural(s.started, 'started job')}.`);
+    if (s.unitemizedCmds && s.itemized > 0) lines.push(`Totals lines count ${plural(s.unitemizedCmds, 'more command')} that ${s.unitemizedCmds === 1 ? 'was' : 'were'} not itemized, ${int(s.unitemizedSkipped)} of them skipped, in ${plural(s.unitemizedJobs, 'job')}.`);
+    lines.forEach((l) => out.push(h('p', { class: 'say' }, l)));
+    return out;
+  }
+  function ranAnswer(run) {
+    const s = run.sum;
+    const out = [fig(int(s.started), `of ${plural(run.jobs.length, 'job')} started`)];
+    let st = 'observed';
+    let label = 'Measured';
+    if (!run.jobs.length) { st = 'none'; label = 'No jobs in the report'; }
+    else if (!s.started) { st = 'not'; label = 'Nothing started'; }
+    else if (s.untimedJobs || s.gaps) { st = 'partial'; label = 'Partly measured'; }
+    out.push(ev(st, label));
+    out.push(h('p', { class: 'say' }, `${plural(s.ran, 'tracked command')} ran in ${plural(s.jobsWithRun, 'job')}${s.early ? `, ${int(s.early)} exited early` : ''}${s.notRun ? `. ${plural(s.notRun, 'job')} did not run` : ''}.`));
+    out.push(h('p', { class: 'say' }, `Runner time, the sum of ${plural(s.timed, 'job duration')}: ${s.timed ? secs(s.runner) : 'unknown'}. Elapsed, run start to finish: ${run.elapsed === null ? 'unknown' : secs(run.elapsed)}.`));
+    if (s.untimedJobs) out.push(h('p', { class: 'say' }, `${plural(s.untimedJobs, 'started job')} ${s.untimedJobs === 1 ? 'has' : 'have'} no duration and ${s.untimedJobs === 1 ? 'is' : 'are'} left out of runner time.`));
+    return out;
+  }
+  function plannerAnswer(run) {
+    const p = run.planSets;
+    const state = run.plan.state;
+    const out = [];
+    if (state === 'active') {
+      out.push(fig(int(p.omitted.length), p.omitted.length === 1 ? 'leg omitted before a runner started' : 'legs omitted before a runner started'));
+      if (p.omitted.length) out.push(p.conflict.length ? ev('partial', 'Observed, with conflicts') : ev('observed', 'Observed'));
+      else out.push(p.conflict.length ? ev('partial', 'Only conflicting receipts') : ev('not', 'Not observed'));
+      const absent = p.omitted.filter((e) => e.status === 'absent').length;
+      const listed = p.omitted.filter((e) => e.status === 'listed').length;
+      if (p.omitted.length) out.push(h('p', { class: 'say' }, `From planner receipts, checked against the job list: ${int(absent)} not in it, ${int(listed)} listed by Actions but never started.`));
+      if (p.conflict.length) out.push(h('p', { class: 'say' }, `${plural(p.conflict.length, 'more receipt')} ${p.conflict.length === 1 ? 'says' : 'say'} omitted, but a job with that name started. ${p.conflict.length === 1 ? 'It is' : 'They are'} shown as ${p.conflict.length === 1 ? 'a conflict' : 'conflicts'} and not counted.`));
+      out.push(h('p', { class: 'say' }, `${plural(p.run.length, 'leg')} planned to run.`));
+    } else if (state === 'shadow') {
+      out.push(fig('0', 'legs omitted: the planner ran in shadow'));
+      out.push(ev('not', 'Not applied (shadow)'));
+      out.push(h('p', { class: 'say' }, `${plural(p.would.length, 'leg')} would have been omitted. Shadow decisions are not applied, so those runners still started.`));
+    } else if (state === 'absent') {
+      out.push(fig('Absent', null, true));
+      out.push(ev('not', 'No planner in use'));
+      out.push(h('p', { class: 'say' }, 'No stoop planner receipts in the inspected workflow and logs.'));
+    } else {
+      out.push(fig('Unknown', null, true));
+      out.push(ev('none', 'No evidence'));
+      out.push(h('p', { class: 'say' }, 'Planner evidence was inconclusive.'));
+    }
+    if (run.plan.warnings.length) out.push(h('p', { class: 'say' }, `Planner warnings: ${plural(run.plan.warnings.length, 'warning')}, listed under Needs a look.`));
+    return out;
+  }
+  function rerunAnswer(run, i) {
+    const s = run.sum;
+    const out = [fig(int(s.ran), s.ran === 1 ? 'tracked command reran' : 'tracked commands reran')];
+    const missing = s.reasons.filter(([r]) => r === '').reduce((a, [, n]) => a + n, 0);
+    if (!s.ran) out.push(s.gaps ? ev('partial', 'Inconclusive') : ev('not', 'Nothing reran'));
+    else out.push(missing ? ev('partial', 'Some reasons missing') : ev('observed', 'Reasons recorded'));
+    const top = s.reasons.filter(([r]) => r !== '').slice(0, 5);
+    if (top.length) {
+      const p = h('p', { class: 'say' });
+      top.forEach(([r, n], k) => {
+        if (k) p.append(', ');
+        p.append(h('button', { type: 'button', class: 'reasonbtn', data: { reason: r }, onclick: () => showReason(i, r) }, human(r)), ` ${int(n)}`);
+      });
+      if (s.reasons.filter(([r]) => r !== '').length > top.length) p.append(', and more in the explorer');
+      p.append('.');
+      out.push(p);
+    }
+    if (missing) out.push(h('p', { class: 'say' }, `${plural(missing, 'run')} without a recorded reason.`));
+    return out;
+  }
+  function betweenAnswer() {
+    const c = R.cmp;
+    const a = runTitle(R.runs[0]);
+    const b = runTitle(R.runs[1]);
+    const st = c.sets.later.length ? (c.sets.ambiguous.length || c.sets['no-scope'].length ? 'partial' : 'observed') : c.matched ? 'not' : 'none';
+    const label = { observed: 'Observed', partial: 'Partly observed', not: 'Not observed', none: 'No matched commands' }[st];
+    return h('article', { class: 'ans' },
+      h('h3', null, 'What changed between the runs?'),
+      h('div', { class: 'vals', style: { '--n': 1 } }, h('div', { class: 'val' },
+        fig(int(c.sets.later.length), `commands ran in the ${a} and skipped in the ${b}`),
+        ev(st, label),
+        h('p', { class: 'say' }, `Matched by a scope and key that are unique in each run. ${int(c.sets.fast.length)} of them were under 1 s in the ${a}.`),
+        c.sets.ambiguous.length ? h('p', { class: 'say' }, `${plural(c.sets.ambiguous.length, 'key')} repeat within a run and ${c.sets.ambiguous.length === 1 ? 'was' : 'were'} not compared.`) : null,
+        h('p', { class: 'say' }, 'A match shows the same command identity, not which pass the later skip used.'))));
+  }
+
+  // ---------- needs a look
+  function flagsFor(run, i) {
+    const pre = R.runs.length > 1 ? `${runTitle(run)}: ` : '';
+    const out = [];
+    const items = flagItems(run, i, pre);
+    for (const it of items) out.push(pre ? it : { ...it, text: it.text.charAt(0).toUpperCase() + it.text.slice(1) });
+    return out;
+  }
+  function flagItems(run, i, pre) {
+    const s = run.sum;
+    const out = [];
+    const go = (label, fn) => h('button', { type: 'button', class: 'go', onclick: fn }, label);
+    const show = (filter) => go('Show', () => { setRun(i); applyFilter(filter, true); });
+    const gapN = run.sets.gap.items.length;
+    if (gapN) {
+      const partial = run.jobs.filter((j) => j.coverage === 'partial').length;
+      out.push({ lvl: 'problem', text: `${pre}${plural(gapN, 'job')} with partial or unavailable stoop evidence`, sub: `${int(partial)} partial, ${int(gapN - partial)} unavailable. Counts from these jobs are incomplete.`, act: show('gap') });
+    }
+    const conflicts = run.planSets.conflict.length;
+    if (conflicts) out.push({ lvl: 'problem', text: `${pre}${plural(conflicts, 'planner conflict')}`, sub: 'Receipts say a leg was omitted, but a job with that name started.', act: go('Show', () => { setRun(i); showPlan('conflict'); }) });
+    if (run.plan.state !== 'active' && run.planSets.omitted.length + run.planSets.conflict.length) out.push({ lvl: 'problem', text: `${pre}omissions recorded while the planner state is ${run.plan.state}`, sub: 'The receipts and the planner state disagree.', act: go('Show', () => { setRun(i); showPlan(run.planSets.omitted.length ? 'omitted' : 'conflict'); }) });
+    const failedN = run.sets.failed.items.length;
+    if (failedN) out.push({ lvl: 'problem', text: `${pre}${plural(failedN, 'job')} failed or recorded failed commands`, act: show('failed') });
+    if (s.versions.length > 1) {
+      const sub = h('small', null, 'Versions: ');
+      s.versions.forEach(([v, n], k) => {
+        if (k) sub.append(', ');
+        sub.append(h('button', { type: 'button', class: 'reasonbtn', onclick: () => { setRun(i); state.q = v; applyFilter('job-all', true); } }, v), ` in ${plural(n, 'job')}`);
+      });
+      out.push({ lvl: 'note', text: `${pre}mixed stoop versions`, node: sub });
+    }
+    const early = run.sets.early.items.length;
+    if (early) out.push({ lvl: 'note', text: `${pre}${plural(early, 'command')} exited early`, act: show('early') });
+    const guard = run.sets.guard.items.length;
+    const guarded = run.sets.guarded.items.length;
+    if (guard || guarded) out.push({ lvl: 'note', text: `${pre}the path guard kept ${plural(guard, 'pass', 'passes')} out of the relay`, sub: `In ${plural(guarded, 'job')}. Counts only; no names are recorded.`, act: show(guard ? 'guard' : 'guarded') });
+    const store = run.sets.store.items.length;
+    if (store) out.push({ lvl: 'note', text: `${pre}${plural(store, 'job')} had a cold or untrusted store`, sub: 'A cold or untrusted store cannot show a matching proof, so nothing could skip there.', act: show('store') });
+    if (s.shadowJobs) out.push({ lvl: 'note', text: `${pre}${plural(s.shadowJobs, 'job')} in shadow mode`, sub: `${plural(s.wouldSkip, 'command')} would skip. Nothing in shadow is applied.`, act: show('shadow') });
+    const untracked = run.sets.untracked.items.length;
+    if (untracked) out.push({ lvl: 'note', text: `${pre}${plural(untracked, 'job')} ran without stoop`, act: show('untracked') });
+    const unknownDecisions = run.sets.unknown.items.length;
+    if (unknownDecisions) out.push({ lvl: 'note', text: `${pre}${plural(unknownDecisions, 'command')} with an unknown decision`, act: show('unknown') });
+    const over = run.jobs.filter((j) => j.timing.over).length;
+    if (over) out.push({ lvl: 'note', text: `${pre}${plural(over, 'job')} where command times exceed the job's command total`, sub: 'The two clocks disagree; per-command times are shown as recorded.' });
+    const splits = [...run.fams.values()].filter((f) => f.splitNeeds).map((f) => f.id);
+    if (splits.length) out.push({ lvl: 'note', text: `${pre}jobs of the same workflow job disagree on needs`, sub: splits.join(', ') });
+    for (const w of run.warnings) out.push({ lvl: 'note', text: `${pre}${w}` });
+    for (const w of run.plan.warnings) out.push({ lvl: 'note', text: `${pre}planner: ${w}` });
+    const warned = run.sets.warned.items.length;
+    if (warned) out.push({ lvl: 'note', text: `${pre}${plural(warned, 'job')} with warnings`, act: show('warned') });
+    return out;
+  }
+  function renderAttention() {
+    const sec = $('attention');
+    const items = R.runs.flatMap(flagsFor);
+    if (R.cmp && R.cmp.sets.ambiguous.length) items.push({ lvl: 'note', text: `${plural(R.cmp.sets.ambiguous.length, 'command key')} repeat within a run and were not compared`, act: h('button', { type: 'button', class: 'go', onclick: () => showCompare('ambiguous') }, 'Show') });
+    if (problems.length) items.push({ lvl: 'problem', text: `The report file had ${plural(problems.length, 'problem')}`, sub: 'Listed in the notes at the end. Records that failed checks were left out or shown as unknown.' });
+    const head = h('div', { class: 'head' }, h('h2', { id: 'attention-h' }, 'Needs a look'), h('p', null, 'Gaps in the evidence and things a human should check. Each item opens the exact records behind it.'));
+    let body;
+    if (items.length) {
+      body = h('ul', { class: 'flags' }, items.map((it) => h('li', { class: it.lvl },
+        h('span', { class: `lvl ${it.lvl}`, 'aria-hidden': 'true' }),
+        h('div', { class: 'what' }, h('span', { class: 'sr' }, it.lvl === 'problem' ? 'Problem: ' : 'Note: '), h('span', { class: 't' }, it.text), it.sub ? h('small', null, it.sub) : null, it.node || null),
+        it.act || h('span'))));
+    } else {
+      const covered = R.runs.map((run) => `${R.runs.length > 1 ? `${runTitle(run)}: ` : ''}coverage complete in ${int(run.sum.complete)} of ${plural(run.sum.started, 'started job')}`).join('; ');
+      body = h('div', { class: 'quiet' }, h('p', null, `Nothing in the collected evidence is flagged. ${covered.charAt(0).toUpperCase() + covered.slice(1)}.`), h('p', { class: 'muted' }, 'That covers what was collected, not jobs or runs outside this report.'));
+    }
+    sec.replaceChildren(head, body);
+    sec.hidden = false;
+  }
+
+  // ---------- workflow map
+  const FAM_SEGMENTS = [...CAT_ORDER];
+  function familyNode(run, f) {
+    const counts = {};
+    for (const j of f.jobs) counts[j.cat] = (counts[j.cat] || 0) + 1;
+    const omitted = f.entries.filter((e) => e.cat === 'omitted').length;
+    const conflicts = f.entries.filter((e) => e.cat === 'conflict').length;
+    const would = f.entries.filter((e) => e.cat === 'would').length;
+    const strip = h('span', { class: 'strip', 'aria-hidden': 'true' });
+    const total = f.jobs.length + omitted;
+    for (const cat of FAM_SEGMENTS) if (counts[cat]) strip.append(h('i', { class: `k-${cat}`, style: { flex: String(counts[cat]) } }));
+    if (omitted) strip.append(h('i', { class: 'k-omitted', style: { flex: String(omitted) } }));
+    const parts = [];
+    if (f.ghost && !f.jobs.length) parts.push('not in the job list');
+    else parts.push(plural(f.jobs.length, 'job'));
+    if (omitted) parts.push(`${int(omitted)} omitted`);
+    if (would) parts.push(`${int(would)} would skip`);
+    if (f.mean !== null) parts.push(`mean ${secs(f.mean)}`);
+    if (!f.known && f.jobs.length) parts.push('needs unknown');
+    const summary = CAT_ORDER.filter((c) => counts[c]).map((c) => `${int(counts[c])} ${CAT[c].toLowerCase()}`).join(', ');
+    const label = `${f.id}: ${parts.join(', ')}${summary ? `. ${summary}` : ''}${omitted ? `. ${int(omitted)} omitted by the planner` : ''}${conflicts ? `. ${plural(conflicts, 'planner conflict')}` : ''}.`;
+    return h('button', {
+      type: 'button',
+      class: `node${f.ghost && !f.jobs.length ? ' ghost' : ''}${!f.known && f.jobs.length ? ' loose' : ''}`,
+      'aria-pressed': String(state.family === f.id),
+      'aria-label': label,
+      data: { family: f.id },
+      onclick: () => selectFamily(state.family === f.id ? null : f.id),
+    }, h('b', null, f.id), h('small', null, parts.join(' \u00b7 '), conflicts ? h('span', { class: 'bad' }, ` \u00b7 ${plural(conflicts, 'conflict')}`) : null),
+    h('small', { class: 'needs' }, f.ghost && !f.jobs.length ? 'needed by another job' : !f.known ? 'needs unknown' : f.needs.size ? `needs ${[...f.needs].join(', ')}` : 'needs nothing'), total ? strip : null);
+  }
+  function renderMap() {
+    const run = cur();
+    const sec = $('map');
+    const head = h('div', { class: 'head' }, h('h2', { id: 'map-h' }, 'Workflow map'),
+      h('p', null, 'Each box is a workflow job and its matrix legs, placed after the jobs it needs at the run\u2019s commit. Lines are direct needs; a line already implied by a longer path is left out but kept in the box\u2019s detail. Select a box to read its jobs.'));
+    const legendNode = legend([['k-all-skipped', CAT['all-skipped']], ['k-mixed', CAT.mixed], ['k-ran', CAT.ran], ['k-unknown', CAT.unknown], ['k-no-commands', CAT['no-commands']], ['k-no-evidence', CAT['no-evidence']], ['k-untracked', CAT.untracked], ['k-not-run', CAT['not-run']], ['k-omitted', 'Omitted by the planner']]);
+    if (!run.fams.size && !run.loose.length) {
+      sec.replaceChildren(head, h('p', { class: 'empty' }, 'No jobs in this run.'));
+      sec.hidden = false;
+      return;
+    }
+    const cols = h('div', { class: 'cols' });
+    const edges = sv('svg', { class: 'edges', 'aria-hidden': 'true', focusable: 'false' });
+    cols.append(edges);
+    for (const col of run.cols) cols.append(h('div', { class: 'col' }, col.map((id) => familyNode(run, run.fams.get(id)))));
+    const wrap = h('div', { class: 'mapwrap', role: 'group', 'aria-label': 'Workflow jobs by dependency order' }, cols);
+    const kids = [head, legendNode, wrap];
+    if (run.loose.length) {
+      kids.push(h('p', { class: 'undrawn' }, `${plural(run.loose.length, 'job')} with no recorded workflow job: `, h('button', { type: 'button', class: 'linkbtn', onclick: () => selectFamily('\u0000') }, 'show them')));
+    }
+    const panel = h('div', { id: 'fampanel' });
+    kids.push(panel);
+    sec.replaceChildren(...kids);
+    sec.hidden = false;
+    drawEdges();
+    renderFamilyPanel();
+  }
+  let edgeFrame = 0;
+  function drawEdges() {
+    cancelAnimationFrame(edgeFrame);
+    edgeFrame = requestAnimationFrame(() => {
+      const run = cur();
+      const cols = document.querySelector('#map .cols');
+      const svg = cols && cols.querySelector('.edges');
+      if (!svg) return;
+      const box = cols.getBoundingClientRect();
+      svg.setAttribute('width', String(cols.scrollWidth));
+      svg.setAttribute('height', String(cols.scrollHeight));
+      svg.replaceChildren();
+      const vertical = window.matchMedia('(max-width: 760px)').matches;
+      if (vertical) return;
+      const node = (id) => cols.querySelector(`.node[data-family="${CSS.escape(id)}"]`);
+      const sel = state.family;
+      for (const e of run.edges) {
+        if (e.implied) continue;
+        const a = node(e.from);
+        const b = node(e.to);
+        if (!a || !b) continue;
+        const ra = a.getBoundingClientRect();
+        const rb = b.getBoundingClientRect();
+        let d;
+        if (vertical) {
+          const x1 = ra.left + ra.width / 2 - box.left;
+          const y1 = ra.bottom - box.top;
+          const x2 = rb.left + rb.width / 2 - box.left;
+          const y2 = rb.top - box.top;
+          const dy = Math.max(14, (y2 - y1) / 2);
+          d = `M${x1.toFixed(1)},${y1.toFixed(1)} C${x1.toFixed(1)},${(y1 + dy).toFixed(1)} ${x2.toFixed(1)},${(y2 - dy).toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`;
+        } else {
+          const x1 = ra.right - box.left;
+          const y1 = ra.top + ra.height / 2 - box.top;
+          const x2 = rb.left - box.left;
+          const y2 = rb.top + rb.height / 2 - box.top;
+          const dx = Math.max(18, (x2 - x1) / 2);
+          d = `M${x1.toFixed(1)},${y1.toFixed(1)} C${(x1 + dx).toFixed(1)},${y1.toFixed(1)} ${(x2 - dx).toFixed(1)},${y2.toFixed(1)} ${x2.toFixed(1)},${y2.toFixed(1)}`;
+        }
+        const on = sel !== null && (e.from === sel || e.to === sel);
+        svg.append(sv('path', { d, class: on ? 'on' : sel !== null ? 'dim' : null, 'data-from': e.from, 'data-to': e.to }));
+      }
+    });
+  }
+  function selectFamily(id) {
+    state.family = id;
+    state.limit = MAX.rows;
+    const run = cur();
+    for (const n of document.querySelectorAll('#map .node')) {
+      const fid = n.dataset.family;
+      n.setAttribute('aria-pressed', String(fid === id));
+      const near = id !== null && run.edges.some((e) => !e.implied && ((e.from === id && e.to === fid) || (e.to === id && e.from === fid)));
+      n.classList.toggle('near', near);
+    }
+    drawEdges();
+    renderFamilyPanel();
+    renderTimelineSelection();
+    renderExplorer();
+  }
+  function renderFamilyPanel() {
+    const panel = $('fampanel');
+    if (!panel) return;
+    const run = cur();
+    const id = state.family;
+    if (id === null) { panel.replaceChildren(); panel.className = ''; return; }
+    const loose = id === '\u0000';
+    const f = loose ? null : run.fams.get(id);
+    const jobs = loose ? run.loose : f ? f.jobs : [];
+    const title = loose ? 'No recorded workflow job' : id;
+    const facts = [];
+    if (f) {
+      facts.push(['Needs', f.known ? ([...f.needs].join(', ') || 'none, a root') : 'unknown']);
+      facts.push(['Needed by', (run.dependents.get(f.id) || []).concat(f.allDependents.filter((x) => !(run.dependents.get(f.id) || []).includes(x))).join(', ') || 'none']);
+      facts.push(['Jobs', String(jobs.length)]);
+      facts.push(['Mean runner time', f.mean === null ? 'unknown' : `${secs(f.mean)} over ${plural(f.timed, 'job')}`]);
+      const omitted = f.entries.filter((e) => e.cat === 'omitted').length;
+      const conflicts = f.entries.filter((e) => e.cat === 'conflict').length;
+      const would = f.entries.filter((e) => e.cat === 'would').length;
+      const planned = f.entries.filter((e) => e.cat === 'run').length;
+      if (f.entries.length) facts.push(['Planner', `${int(omitted)} omitted, ${int(conflicts)} in conflict, ${int(would)} would skip, ${int(planned)} planned to run`]);
+    }
+    const list = h('ul', { class: 'joblist' }, jobs.map((j) => h('li', null,
+      swatch(`k-${j.cat}`, CAT[j.cat]),
+      h('button', { type: 'button', class: 'linkbtn', onclick: () => openJob(j.id) }, j.name),
+      h('span', { class: 'num muted' }, secs(j.seconds)),
+      link(jobHref(R.repo, run.id, j.id), 'Actions'))));
+    panel.className = 'fampanel';
+    panel.replaceChildren(
+      h('div', null, h('h3', null, title), facts.length ? h('dl', { class: 'facts' }, facts.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])) : null,
+        h('p', { class: 'more' }, h('button', { type: 'button', class: 'go', onclick: () => { applyFilter('job-all', true); } }, 'Show in the explorer'), ' ', h('button', { type: 'button', class: 'go', onclick: () => selectFamily(null) }, 'Clear selection'))),
+      jobs.length ? list : h('p', { class: 'muted' }, f && f.ghost ? 'Needed by another job, but no job of this name is in the run.' : 'No jobs of this workflow job are in the run.'));
+  }
+
+  // ---------- timeline
+  function packRows(jobs) {
+    const rows = [];
+    const placed = [];
+    for (const j of jobs) {
+      let r = rows.findIndex((end) => end <= j.started);
+      if (r === -1) { r = rows.length; rows.push(j.completed); } else rows[r] = j.completed;
+      placed.push([j, r]);
+    }
+    return { placed, rows: Math.max(1, rows.length) };
+  }
+  function ticks(span) {
+    const steps = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200];
+    const step = steps.find((s) => span / s <= 7) || 86400;
+    const out = [];
+    for (let t = 0; t <= span + 1e-6; t += step) out.push(t);
+    return out;
+  }
+  const tickLabel = (t) => (t === 0 ? '0' : t < 60 ? `${t} s` : t < 3600 ? `${t / 60} m` : t % 3600 === 0 ? `${t / 3600} h` : `${Math.floor(t / 3600)} h ${Math.round((t % 3600) / 60)} m`);
+  function renderTimeline() {
+    const run = cur();
+    const sec = $('timeline');
+    const s = run.sum;
+    const head = h('div', { class: 'head' }, h('h2', { id: 'timeline-h' }, 'Timeline'),
+      h('p', null, 'Each bar is one job, from runner start to finish, so it includes setup and teardown but not time spent waiting for a runner. Elapsed is the run\u2019s wall clock. Runner time adds every job\u2019s duration, so it is usually larger than elapsed.'));
+    const stats = h('div', { class: 'stats' },
+      h('div', { class: 'stat' }, h('b', null, run.elapsed === null ? 'unknown' : secs(run.elapsed)), h('span', null, 'Elapsed, run start to finish')),
+      h('div', { class: 'stat' }, h('b', null, s.timed ? secs(s.runner) : 'unknown'), h('span', null, `Runner time, the sum of ${plural(s.timed, 'job duration')}`)),
+      h('div', { class: 'stat' }, h('b', null, int(s.started)), h('span', null, `Jobs started, ${int(s.notRun)} did not run`)));
+    const leg = legend([['k-all-skipped', CAT['all-skipped']], ['k-mixed', CAT.mixed], ['k-ran', CAT.ran], ['k-unknown', CAT.unknown], ['k-no-commands', CAT['no-commands']], ['k-no-evidence', CAT['no-evidence']], ['k-untracked', CAT.untracked], ['k-failkey', 'Failed, marked at its start']]);
+    const drawable = run.jobs.filter((j) => j.started !== null && j.completed !== null && j.completed >= j.started);
+    const undrawn = run.jobs.filter((j) => j.coverage !== 'not-run' && !drawable.includes(j));
+    const kids = [head, stats, leg];
+    if (!drawable.length || run.t0 === null || run.t1 === null || run.t1 <= run.t0) {
+      kids.push(h('p', { class: 'empty' }, 'No job has both a start and a finish time, so nothing is drawn.'));
+    } else {
+      const span = (run.t1 - run.t0) / 1000;
+      const tl = h('div', { class: 'tl' });
+      const axis = h('div', { class: 'axis', 'aria-hidden': 'true' });
+      const grid = h('div', { class: 'grid', 'aria-hidden': 'true' });
+      const marks = ticks(span);
+      marks.forEach((t, k) => {
+        const left = `${(t / span) * 100}%`;
+        axis.append(h('span', { class: k === 0 ? 'first' : t / span > 0.97 ? 'last' : null, style: { left } }, tickLabel(t)));
+        grid.append(h('i', { style: { left } }));
+      });
+      const lanes = h('div', { class: 'lanes' }, grid);
+      const groups = [];
+      for (const id of run.famOrder) {
+        const jobs = run.fams.get(id).jobs.filter((j) => drawable.includes(j));
+        if (jobs.length) groups.push([id, jobs]);
+      }
+      const looseJobs = run.loose.filter((j) => drawable.includes(j));
+      if (looseJobs.length) groups.push(['\u0000', looseJobs]);
+      for (const [id, jobs] of groups) {
+        jobs.sort((a, b) => a.started - b.started || a.id - b.id);
+        const { placed, rows } = packRows(jobs);
+        const track = h('div', { class: 'track', style: { '--rows': rows } });
+        for (const [j, r] of placed) {
+          const left = ((j.started - run.t0) / (run.t1 - run.t0)) * 100;
+          const width = ((j.completed - j.started) / (run.t1 - run.t0)) * 100;
+          track.append(h('button', {
+            type: 'button',
+            class: `tbar k-${j.cat}${j.fail ? ' fail' : ''}`,
+            style: { left: `${left.toFixed(3)}%`, width: `${Math.max(width, 0).toFixed(3)}%`, '--row': r },
+            'aria-label': `${j.name}: ${secs(j.seconds)}, ${CAT[j.cat].toLowerCase()}${j.fail ? ', failed' : ''}. Open its record.`,
+            data: { job: j.id },
+            onclick: () => openJob(j.id),
+            onpointerenter: (ev2) => showTip(ev2.currentTarget, j),
+            onpointerleave: hideTip,
+            onfocus: (ev2) => showTip(ev2.currentTarget, j),
+            onblur: hideTip,
+          }));
+        }
+        lanes.append(h('div', { class: 'lane', data: { family: id } }, h('div', { class: 'lname', title: id === '\u0000' ? 'No recorded workflow job' : id }, id === '\u0000' ? 'no workflow job' : id), track));
+      }
+      tl.append(axis, lanes);
+      kids.push(tl);
+    }
+    if (undrawn.length) {
+      const p = h('p', { class: 'undrawn' }, `${plural(undrawn.length, 'started job')} without both timestamps ${undrawn.length === 1 ? 'is' : 'are'} not drawn: `);
+      undrawn.slice(0, 12).forEach((j, k) => { if (k) p.append(', '); p.append(h('button', { type: 'button', class: 'linkbtn', onclick: () => openJob(j.id) }, j.name)); });
+      if (undrawn.length > 12) p.append(`, and ${int(undrawn.length - 12)} more`);
+      p.append('.');
+      kids.push(p);
+    }
+    sec.replaceChildren(...kids);
+    sec.hidden = false;
+    renderTimelineSelection();
+  }
+  function renderTimelineSelection() {
+    const id = state.family;
+    for (const lane of document.querySelectorAll('#timeline .lane')) lane.classList.toggle('dim', id !== null && lane.dataset.family !== id);
+    const open = state.open;
+    for (const b of document.querySelectorAll('#timeline .tbar')) b.classList.toggle('sel', open.has(Number(b.dataset.job)));
+  }
+  function showTip(el, j) {
+    const tip = $('tip');
+    tip.replaceChildren(
+      h('b', null, j.name),
+      h('span', null, `${j.family || 'no workflow job'} \u00b7 ${secs(j.seconds)}`),
+      h('span', null, `${CAT[j.cat]} \u00b7 ${tallyText(j)}`),
+      h('span', null, `Conclusion: ${j.conclusion}`));
+    tip.hidden = false;
+    const r = el.getBoundingClientRect();
+    const tr = tip.getBoundingClientRect();
+    let left = r.left + r.width / 2 - tr.width / 2;
+    left = Math.max(8, Math.min(left, window.innerWidth - tr.width - 8));
+    let top = r.top - tr.height - 8;
+    if (top < 8) top = r.bottom + 8;
+    tip.style.left = `${left}px`;
+    tip.style.top = `${top}px`;
+  }
+  function hideTip() { $('tip').hidden = true; }
+
+  // ---------- planner
+  const PLAN_CATS = [
+    ['omitted', 'Omitted before a runner started', 'Planner receipts with a skip decision, checked against the job list: the leg was left out of the matrix, so no runner started for it.'],
+    ['conflict', 'Conflicts', 'Receipts say omitted, but a job with that name started. They are not counted as omissions and no saving is claimed.'],
+    ['would', 'Would skip, not applied', 'A proof existed, but the planner did not omit the leg, so a runner still started. This is a possibility, not a saving.'],
+    ['run', 'Planned to run', 'The planner sent the leg to run, with its reason.'],
+    ['all', 'All receipts', 'Every planner decision in the run.'],
+  ];
+  function renderPlanner() {
+    const run = cur();
+    const sec = $('planner');
+    const st = run.plan.state;
+    const head = h('div', { class: 'head' }, h('h2', { id: 'planner-h' }, 'Planner'),
+      h('p', null, 'What the stoop planner decided before any runner started, from its receipts only. Jobs that never started and jobs whose commands all skipped are not planner omissions, and are counted separately below.'));
+    const words = {
+      active: ['Active', 'The planner applied its decisions. Legs it omitted never received a runner.'],
+      shadow: ['Shadow', 'The planner recorded what it would do and changed nothing. Every leg it saw still ran.'],
+      absent: ['Absent', 'No stoop planner receipts in the inspected workflow and logs.'],
+      unknown: ['Unknown', 'The evidence about the planner was inconclusive.'],
+    }[st];
+    const statebox = h('div', { class: 'planstate' }, h('p', { class: 'word', data: { state: st } }, words[0]),
+      h('div', null, h('p', null, words[1]), run.plan.warnings.map((w) => h('p', null, `Warning: ${w}`))));
+    const kids = [head, statebox];
+    if (run.plan.entries.length) {
+      const tally = h('div', { class: 'tally', role: 'group', 'aria-label': 'Planner decisions' }, PLAN_CATS.map(([id, label]) => h('button', {
+        type: 'button', 'aria-pressed': String(state.planCat === id), data: { plan: id }, onclick: () => { state.planCat = id; renderPlanner(); },
+      }, h('b', null, int(run.planSets[id].length)), h('span', null, label))));
+      const note = PLAN_CATS.find((c) => c[0] === state.planCat);
+      const entries = run.planSets[state.planCat];
+      kids.push(tally, h('p', { class: 'showing' }, note[2]));
+      if (entries.length) {
+        const table = h('table', { class: 'rows plan' },
+          h('caption', { class: 'sr' }, `${note[1]} in the ${runTitle(run)}`),
+          h('thead', null, h('tr', null, ['Workflow job', 'Leg', 'Key', 'Decision', 'Reason', 'Evidence', 'In the job list'].map((t) => h('th', { scope: 'col' }, t)))),
+          h('tbody', null, entries.map((e) => h('tr', { class: 'planrow', data: { cat: e.cat, name: e.name, key: e.key, status: e.status } },
+            h('td', { 'data-label': 'Workflow job', class: 'c-fam key' }, e.job),
+            h('td', { class: 'c-leg' }, e.startedMatch ? h('button', { type: 'button', class: 'linkbtn', onclick: () => openJob(e.startedMatch.id) }, e.name) : h('b', null, e.name)),
+            h('td', { 'data-label': 'Key', class: 'c-key key' }, e.key),
+            h('td', { class: 'c-dec' }, e.decision === 'skip' ? 'Omit' : e.would_skip ? 'Run (would skip)' : 'Run'),
+            h('td', { 'data-label': 'Reason', class: 'c-reason' }, human(e.reason)),
+            h('td', { 'data-label': 'Evidence', class: 'c-ev' }, e.link ? link(e.link.href, `Original job log, run ${e.link.run}`) : e.badLink ? h('span', { class: 'bad' }, 'Rejected: not this repository\u2019s Actions job') : unknownSpan('none')),
+            h('td', { 'data-label': 'In the job list', class: `c-status${e.status === 'conflict' ? ' bad' : ''}` }, STATUS_LABEL[e.status])))));
+        kids.push(h('div', { class: 'tablewrap' }, table));
+      } else kids.push(h('p', { class: 'empty' }, 'No receipts in this group.'));
+    } else {
+      kids.push(h('p', { class: 'empty' }, st === 'absent' ? 'No planner receipts to list.' : 'No planner receipts were found in this run.'));
+    }
+    const post = run.sets['all-skipped'].items;
+    const postBox = h('div', { class: 'postlaunch' },
+      h('div', null, h('h3', null, 'Started, then every tracked command skipped'), h('p', null, 'A runner started for these jobs and every command stoop tracked in them skipped. They are not planner omissions.')),
+      post.length ? h('ul', { class: 'joblist' }, post.map((j) => h('li', null, swatch('k-all-skipped', CAT['all-skipped']), h('button', { type: 'button', class: 'linkbtn', onclick: () => openJob(j.id) }, j.name), h('span', { class: 'num muted' }, secs(j.seconds)), link(jobHref(R.repo, run.id, j.id), 'Actions'))))
+        : h('p', { class: 'empty' }, 'None in this run.'));
+    kids.push(postBox);
+    sec.replaceChildren(...kids);
+    sec.hidden = false;
+  }
+  function showPlan(cat) {
+    state.planCat = cat;
+    renderPlanner();
+    $('planner').scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+  }
+
+  // ---------- explorer
+  function ledgerGroups(run) {
+    const two = R.runs.length === 2;
+    const other = two ? runTitle(R.runs[1 - state.run]) : '';
+    const cmd = [['cmd-all', 'All itemized commands'], ['skip', 'Skipped'], ['not-skipped', 'Not skipped'], ['ran', 'Ran'], ['early', 'Exited early'], ['unknown', 'Decision unknown'], ['fast', 'Under 1 s'], ['untimed', 'Time unknown'], ['replayed', 'Log replayed'], ['published', 'Pass published'], ['guard', 'Path guard']];
+    if (two && state.run === 0) cmd.push(['later', `Skipped later, in the ${other}`], ['fast-later', 'Under 1 s, skipped later']);
+    if (two && state.run === 1) cmd.push(['later', `Ran in the ${other}, skipped here`]);
+    return [
+      ['Commands', cmd],
+      ['Jobs', [['job-all', 'All jobs'], ['all-skipped', 'Every command skipped'], ['mixed', 'Some skipped, some not'], ['no-skip', 'Nothing skipped'], ['no-commands', 'No tracked commands'], ['gap', 'Coverage gap'], ['untracked', 'Not using stoop'], ['not-run', 'Did not run'], ['failed', 'Failed'], ['early-jobs', 'With early exits'], ['shadow', 'Shadow mode'], ['store', 'Cold or untrusted store'], ['guarded', 'Path guard refusals'], ['warned', 'With warnings']]],
+      ['Planner', [['plan-omitted', 'Omitted before runner start', 'omitted'], ['plan-would', 'Would skip, not applied', 'would'], ['plan-run', 'Planned to run', 'run'], ['plan-conflict', 'Conflicts', 'conflict']]],
+    ];
+  }
+  function labelOf(id) {
+    for (const [, rows] of ledgerGroups(cur())) for (const r of rows) if (r[0] === id) return r[1];
+    return id;
+  }
+  function renderExplorerShell() {
+    const sec = $('explorer');
+    const head = h('div', { class: 'head' }, h('h2', { id: 'explorer-h' }, 'Explorer'),
+      h('p', null, 'Every count is a filter, exact for the run shown. Open a job to read its counters, its command times and what they add up to, and its links.'));
+    const ledger = h('div', { class: `ledger${state.ledgerOpen ? '' : ' closed'}`, id: 'ledger' });
+    const panel = h('div', { class: 'tablewrap' },
+      h('div', { class: 'tools' },
+        h('label', { class: 'sr', for: 'q' }, 'Search jobs and commands'),
+        h('input', { class: 'search', id: 'q', type: 'search', placeholder: 'Search job, workflow job, key, reason or version', autocomplete: 'off', spellcheck: 'false', oninput: onSearch }),
+        h('div', { class: 'seg', role: 'group', 'aria-label': 'Rows' },
+          h('button', { type: 'button', data: { mode: 'jobs' }, onclick: () => setMode('jobs') }, 'Jobs'),
+          h('button', { type: 'button', data: { mode: 'commands' }, onclick: () => setMode('commands') }, 'Commands')),
+        h('label', { class: 'sortby' }, 'Order ', h('select', { id: 'sort', onchange: (e) => { state.sort = e.target.value; renderExplorer(); } },
+          h('option', { value: 'start' }, 'Start order'), h('option', { value: 'longest' }, 'Longest first'), h('option', { value: 'name' }, 'Name')))),
+      h('div', { class: 'showing', id: 'showing', 'aria-live': 'polite' }),
+      h('div', { id: 'rows' }));
+    sec.replaceChildren(head, h('div', { class: 'xp' }, ledger, panel));
+    sec.hidden = false;
+  }
+  let searchTimer = 0;
+  function onSearch(e) {
+    clearTimeout(searchTimer);
+    const v = e.target.value;
+    searchTimer = setTimeout(() => { state.q = v; state.limit = MAX.rows; renderExplorer(); }, 120);
+  }
+  function setMode(mode) {
+    if (state.mode === mode) return;
+    state.mode = mode;
+    state.filter = mode === 'jobs' ? 'job-all' : 'cmd-all';
+    state.limit = MAX.rows;
+    renderExplorer();
+  }
+  function applyFilter(id, scroll) {
+    const run = cur();
+    if (id.startsWith('plan-')) { showPlan(id.slice(5)); return; }
+    if (!run.sets[id]) id = 'job-all';
+    state.filter = id;
+    state.mode = run.sets[id].mode;
+    state.limit = MAX.rows;
+    state.ledgerOpen = false;
+    renderExplorer();
+    if (scroll) $('explorer').scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+  }
+  function showReason(i, reason) {
+    setRun(i);
+    state.q = reason;
+    applyFilter('ran', true);
+  }
+  function renderLedger() {
+    const run = cur();
+    const box = $('ledger');
+    const groups = ledgerGroups(run);
+    const lsum = h('button', { type: 'button', class: 'lsum', 'aria-expanded': String(state.ledgerOpen), 'aria-controls': 'lgroups', onclick: () => { state.ledgerOpen = !state.ledgerOpen; box.classList.toggle('closed', !state.ledgerOpen); lsum.setAttribute('aria-expanded', String(state.ledgerOpen)); } },
+      h('span', null, 'Filter: ', h('b', null, labelOf(state.filter)), ` (${int(run.sets[state.filter] ? run.sets[state.filter].items.length : 0)})`));
+    const inner = h('div', { class: 'lgroups', id: 'lgroups' }, h('p', { class: 'cap' }, `Counts for the ${runTitle(run)}`));
+    for (const [title, rows] of groups) {
+      inner.append(h('h3', null, title));
+      for (const [id, label, planId] of rows) {
+        const n = planId ? run.planSets[planId].length : run.sets[id].items.length;
+        inner.append(h('button', {
+          type: 'button', class: `lrow${n ? '' : ' zero'}`, 'aria-pressed': String(!planId && state.filter === id), data: { filter: id },
+          onclick: () => applyFilter(id, false),
+        }, h('span', null, label), h('span', { class: 'n' }, int(n))));
+      }
+    }
+    box.replaceChildren(lsum, inner);
+  }
+  function visible(run) {
+    const set = run.sets[state.filter] || run.sets['job-all'];
+    let items = set.items;
+    const fam = state.family;
+    const jobOf = (x) => (set.mode === 'jobs' ? x : x.job);
+    if (fam !== null) items = items.filter((x) => (fam === '\u0000' ? jobOf(x).family === null : jobOf(x).family === fam));
+    const terms = state.q.toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length) {
+      items = items.filter((x) => {
+        const hay = set.mode === 'jobs' ? x.hay : [x.job.name, x.job.family, x.job.scope, x.job.version, x.c.key, x.c.reason, human(x.c.reason), x.c.guard, DECISION_LABEL[x.c.decision]].filter(Boolean).join('\n').toLowerCase();
+        return terms.every((t) => hay.includes(t));
+      });
+    }
+    const order = state.sort;
+    const startOf = (j) => (j.started === null ? Infinity : j.started);
+    items = [...items];
+    if (set.mode === 'jobs') {
+      if (order === 'longest') items.sort((a, b) => (b.seconds === null ? -1 : b.seconds) - (a.seconds === null ? -1 : a.seconds) || a.id - b.id);
+      else if (order === 'name') items.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id - b.id));
+      else items.sort((a, b) => startOf(a) - startOf(b) || a.id - b.id);
+    } else {
+      if (order === 'longest') items.sort((a, b) => (b.c.ms === null ? -1 : b.c.ms) - (a.c.ms === null ? -1 : a.c.ms) || a.job.id - b.job.id || a.i - b.i);
+      else if (order === 'name') items.sort((a, b) => (a.c.key < b.c.key ? -1 : a.c.key > b.c.key ? 1 : a.job.id - b.job.id));
+      else items.sort((a, b) => startOf(a.job) - startOf(b.job) || a.job.id - b.job.id || a.i - b.i);
+    }
+    return { mode: set.mode, items };
+  }
+  function renderExplorer() {
+    const run = cur();
+    if (!run.sets[state.filter]) state.filter = state.mode === 'jobs' ? 'job-all' : 'cmd-all';
+    renderLedger();
+    for (const b of document.querySelectorAll('#explorer .seg button')) b.setAttribute('aria-pressed', String(b.dataset.mode === state.mode));
+    const q = $('q');
+    if (q && q.value !== state.q) q.value = state.q;
+    const sort = $('sort');
+    if (sort) sort.value = state.sort;
+    const { mode, items } = visible(run);
+    const showing = $('showing');
+    const facets = [];
+    if (state.family !== null) facets.push(h('button', { type: 'button', class: 'facet', 'aria-label': 'Clear the workflow job filter', onclick: () => selectFamily(null) }, state.family === '\u0000' ? 'no workflow job' : state.family));
+    if (state.q) facets.push(h('button', { type: 'button', class: 'facet', 'aria-label': 'Clear the search', onclick: () => { state.q = ''; renderExplorer(); } }, `\u201c${state.q}\u201d`));
+    showing.replaceChildren(h('span', null, h('b', { id: 'count' }, int(items.length)), ` ${mode === 'jobs' ? (items.length === 1 ? 'job' : 'jobs') : items.length === 1 ? 'command' : 'commands'}: ${labelOf(state.filter)}`), ...facets);
+    const host = $('rows');
+    if (!items.length) {
+      host.replaceChildren(h('p', { class: 'empty' }, 'Nothing matches.'));
+      renderTimelineSelection();
+      return;
+    }
+    const shown = items.slice(0, state.limit);
+    host.replaceChildren(mode === 'jobs' ? jobsTable(run, shown) : commandsTable(run, shown));
+    if (items.length > shown.length) host.append(h('p', { class: 'more' }, h('button', { type: 'button', class: 'go', onclick: () => { state.limit = Infinity; renderExplorer(); } }, `Show all ${int(items.length)}`)));
+    renderTimelineSelection();
+  }
+  function jobsTable(run, jobs) {
+    const body = h('tbody');
+    for (const j of jobs) {
+      const open = state.open.has(j.id);
+      const detailId = `job-${run.id}-${j.id}`;
+      const row = h('tr', { class: `jobrow${open ? ' expanded' : ''}`, data: { job: j.id, cat: j.cat } },
+        h('td', { class: 'c-name' }, h('div', { class: 'cell-name' },
+          h('button', { type: 'button', class: 'open', 'aria-expanded': String(open), 'aria-controls': detailId, onclick: () => toggleJob(j.id) }, j.name),
+          h('span', { class: 'fam' }, j.family || 'no workflow job'),
+          h('span', { class: 'meta' }, `${j.family || 'no workflow job'} \u00b7 ${COVERAGE_SHORT[j.coverage].toLowerCase()} coverage \u00b7 ${j.conclusion}`))),
+        h('td', { class: 'c-out' }, h('span', { class: 'outcome', title: CAT[j.cat] }, swatch(`k-${j.cat}`), CAT_SHORT[j.cat]), h('span', { class: 'tl2' }, mini(j), tallyText(j))),
+        h('td', { class: 'c-time n' }, j.seconds === null ? unknownSpan() : secs(j.seconds)),
+        h('td', { class: 'c-cov' }, COVERAGE_SHORT[j.coverage]),
+        h('td', { class: `c-concl${j.fail ? ' bad' : ''}` }, j.conclusion),
+        h('td', { class: 'c-src' }, link(jobHref(R.repo, run.id, j.id), 'Actions')));
+      body.append(row);
+      if (open) body.append(h('tr', { class: 'detail', id: detailId, data: { job: j.id } }, h('td', { colspan: '6' }, jobRecord(run, j))));
+    }
+    return h('table', { class: 'rows jobs' },
+      h('caption', { class: 'sr' }, `Jobs in the ${runTitle(run)}`),
+      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Job'), h('th', { scope: 'col' }, 'Outcome and commands'), h('th', { scope: 'col', class: 'n' }, 'Runner time'), h('th', { scope: 'col' }, 'Coverage'), h('th', { scope: 'col' }, 'Conclusion'), h('th', { scope: 'col' }, h('span', { class: 'sr' }, 'Source')))),
+      body);
+  }
+  const blank = (v) => v === null || v === undefined;
+  function commandsTable(run, refs) {
+    return h('div', { class: 'hscroll' }, h('table', { class: 'rows commands' },
+      h('caption', { class: 'sr' }, `Commands in the ${runTitle(run)}`),
+      h('thead', null, h('tr', null, ['Job', 'Key', 'Decision', 'Reason', 'Time', 'Prior', 'Replay', 'Published', 'Path guard'].map((t, k) => h('th', { scope: 'col', class: k === 4 || k === 5 ? 'n' : null }, t)))),
+      h('tbody', null, refs.map((x) => h('tr', { class: 'cmdrow', data: { job: x.job.id, key: x.c.key, decision: x.c.decision } },
+        h('td', { class: 'c-job' }, h('button', { type: 'button', class: 'linkbtn', onclick: () => openJob(x.job.id) }, x.job.name)),
+        h('td', { class: 'c-key key' }, x.c.key),
+        h('td', { class: 'c-dec' }, h('span', { class: 'dec' }, swatch(`d-${x.c.decision}`), DECISION_LABEL[x.c.decision])),
+        h('td', { 'data-label': 'Reason', class: 'c-reason' }, x.c.reason ? human(x.c.reason) : x.c.decision === 'skip' ? 'Proof matched' : unknownSpan('none recorded')),
+        h('td', { 'data-label': 'Time', class: 'c-time n' }, x.c.ms === null ? unknownSpan() : msText(x.c.ms), x.c.ms !== null && x.c.source === 'derived' ? h('span', { class: 'src' }, 'derived remainder') : null),
+        h('td', { 'data-label': 'Prior', class: `c-prior n${blank(x.c.prior_ms) ? ' empty' : ''}` }, x.c.prior_ms === null ? unknownSpan('none') : priorText(x.c.prior_ms)),
+        h('td', { 'data-label': 'Replay', class: `c-replay${blank(x.c.replay) ? ' empty' : ''}` }, x.c.replay === null ? unknownSpan() : x.c.replay ? 'Yes' : 'No'),
+        h('td', { 'data-label': 'Published', class: `c-pub${blank(x.c.shared) ? ' empty' : ''}` }, x.c.shared === null ? unknownSpan() : x.c.shared ? 'Yes' : 'No'),
+        h('td', { 'data-label': 'Path guard', class: `c-guard${blank(x.c.guard) ? ' empty' : ''}` }, x.c.guard ? x.c.guard : unknownSpan('none')))))));
+  }
+  function jobRecord(run, j) {
+    const facts = [
+      ['Workflow job', j.family || 'not recorded'],
+      ['Direct needs', j.needs === null ? 'unknown' : j.needs.length ? j.needs.join(', ') : 'none, a root'],
+      ['Scope', j.scope || 'not recorded'],
+      ['stoop version', j.version || 'not recorded'],
+      ['Coverage', COVERAGE_LABEL[j.coverage]],
+      ['Conclusion', j.conclusion],
+      ['Started', utc(j.started)],
+      ['Finished', utc(j.completed)],
+      ['Runner time', j.seconds === null ? 'unknown' : secs(j.seconds)],
+    ];
+    if (j.totals) {
+      if (j.totals.mode) facts.push(['Mode', j.totals.mode]);
+      if (j.totals.store) facts.push(['Store', j.totals.store]);
+      if (j.totals.full !== null) facts.push(['Full run', j.totals.full ? 'yes' : 'no']);
+      if (j.totals.record !== null) facts.push(['Records passes', j.totals.record ? 'yes' : 'no']);
+    }
+    const left = h('div', null,
+      h('section', null, h('h4', null, 'Job'), h('dl', { class: 'facts' }, facts.map(([k, v]) => [h('dt', null, k), h('dd', null, v)]))),
+      h('section', null, h('h4', null, 'Sources'), h('p', null, link(jobHref(R.repo, run.id, j.id), `Job ${j.id} on GitHub Actions`)), h('p', null, link(runHref(R.repo, run), `Run ${run.id}, attempt ${run.attempt}`))),
+      j.warnings.length ? h('section', null, h('h4', null, 'Warnings'), h('ul', { class: 'warnlist' }, j.warnings.map((w) => h('li', null, w)))) : null);
+    const right = h('div', null, countersSection(j), timingSection(j), guardsSection(j));
+    return h('div', { class: 'rec' }, left, right, commandsSection(j));
+  }
+  function countersSection(j) {
+    if (!j.totals) return h('section', null, h('h4', null, 'stoop totals'), h('p', { class: 'muted' }, j.coverage === 'untracked' ? 'This job ran without stoop.' : j.coverage === 'not-run' ? 'This job did not run.' : 'No totals line was available for this job.'));
+    const keys = Object.keys(j.totals.nums);
+    const known = COUNTER_ORDER.filter((k) => keys.includes(k));
+    const other = keys.filter((k) => !COUNTER_ORDER.includes(k)).sort();
+    const missing = ['commands', 'skipped', 'ran', 'command_ms'].filter((k) => !keys.includes(k));
+    return h('section', null, h('h4', null, 'stoop totals'),
+      h('dl', { class: 'counters' }, [...known, ...other].map((k) => h('div', { data: { counter: k } }, h('dt', null, COUNTER_LABEL[k] || k), h('dd', null, MS_COUNTERS.has(k) ? msText(j.totals.nums[k]) : int(j.totals.nums[k]))))),
+      missing.length ? h('p', { class: 'say' }, `Not in this job\u2019s totals: ${missing.join(', ')}. Older totals lines lack some counters.`) : null,
+      j.totals.nums.saved_ms !== undefined ? h('p', { class: 'say' }, 'Recorded time of skipped commands is taken from their passes, minus restore time. It is not a measured saving for this job.') : null);
+  }
+  function timingSection(j) {
+    const t = j.timing;
+    if (!j.commands.length && t.total === null) return null;
+    const out = h('section', null, h('h4', null, 'Command time'));
+    if (t.total === null) {
+      out.append(h('p', { class: 'muted' }, `No command total was recorded. ${int(j.commands.length - t.untimed)} of ${plural(j.commands.length, 'command')} carry their own time.`));
+      return out;
+    }
+    const denom = Math.max(t.total, t.measured + t.derived, 1);
+    const bar = h('div', { class: 'denom', role: 'img', 'aria-label': `Command total ${msText(t.total)}: ${msText(t.measured)} measured, ${msText(t.derived)} derived, ${msText(t.unallocated)} not allocated to a command.` });
+    if (t.measured) bar.append(h('i', { class: 'm', style: { width: `${(t.measured / denom) * 100}%` } }));
+    if (t.derived) bar.append(h('i', { class: 'd', style: { width: `${(t.derived / denom) * 100}%` } }));
+    if (t.unallocated) bar.append(h('i', { class: 'u', style: { width: `${(t.unallocated / denom) * 100}%` } }));
+    out.append(
+      h('p', null, `Total ${msText(t.total)}, from the job\u2019s totals.`),
+      bar,
+      h('div', { class: 'denomkey' },
+        h('span', null, swatch('d-run'), `Measured ${msText(t.measured)}`),
+        h('span', null, h('span', { class: 'sw', style: { background: 'repeating-linear-gradient(135deg, var(--ran) 0 2px, transparent 2px 4px)', 'box-shadow': 'inset 0 0 0 1px var(--ran)' } }), `Derived remainder ${msText(t.derived)}`),
+        h('span', null, swatch('d-unknown'), `Not allocated ${msText(t.unallocated)}`)));
+    if (t.untimed) out.append(h('p', { class: 'say' }, `${plural(t.untimed, 'command')} ${t.untimed === 1 ? 'has' : 'have'} no time of ${t.untimed === 1 ? 'its' : 'their'} own. The unallocated part is not divided among ${t.untimed === 1 ? 'it' : 'them'}.`));
+    if (t.over) out.append(h('p', { class: 'say bad' }, 'The per-command times add up to more than the total; the clocks disagree.'));
+    return out;
+  }
+  function commandsSection(j) {
+    if (!j.commands.length) return h('section', { class: 'cmdsec' }, h('h4', null, 'Commands'), h('p', { class: 'muted' }, j.totals && j.totals.nums.commands > 0 ? 'Totals count commands, but no per-command lines were available.' : 'No tracked commands.'));
+    return h('section', { class: 'cmdsec' }, h('h4', null, `Commands (${int(j.commands.length)})`), h('div', { class: 'hscroll' },
+      h('table', { class: 'rows cmds' },
+        h('thead', null, h('tr', null, ['Key', 'Decision', 'Reason', 'Time', 'Lookup', 'Prior', 'Replay', 'Published', 'Path guard'].map((t, k) => h('th', { scope: 'col', class: k >= 3 && k <= 5 ? 'n' : null }, t)))),
+        h('tbody', null, j.commands.map((c) => h('tr', { class: 'reccmd', data: { key: c.key } },
+          h('td', { class: 'c-key key' }, c.key),
+          h('td', { class: 'c-dec' }, h('span', { class: 'dec' }, swatch(`d-${c.decision}`), DECISION_LABEL[c.decision])),
+          h('td', { 'data-label': 'Reason', class: 'c-reason' }, c.reason ? human(c.reason) : c.decision === 'skip' ? 'Proof matched' : unknownSpan('none recorded')),
+          h('td', { 'data-label': 'Time', class: 'c-time n' }, c.ms === null ? unknownSpan() : msText(c.ms), c.ms !== null ? h('span', { class: 'src' }, c.source === 'derived' ? 'derived remainder' : 'measured') : null),
+          h('td', { 'data-label': 'Lookup', class: `c-lookup n${blank(c.lookup_ms) ? ' empty' : ''}` }, c.lookup_ms === null ? unknownSpan() : msText(c.lookup_ms)),
+          h('td', { 'data-label': 'Prior', class: `c-prior n${blank(c.prior_ms) ? ' empty' : ''}` }, c.prior_ms === null ? unknownSpan('none') : priorText(c.prior_ms)),
+          h('td', { 'data-label': 'Replay', class: `c-replay${blank(c.replay) ? ' empty' : ''}` }, c.replay === null ? unknownSpan() : c.replay ? 'Yes' : 'No'),
+          h('td', { 'data-label': 'Published', class: `c-pub${blank(c.shared) ? ' empty' : ''}` }, c.shared === null ? unknownSpan() : c.shared ? 'Yes' : 'No'),
+          h('td', { 'data-label': 'Path guard', class: `c-guard${blank(c.guard) ? ' empty' : ''}` }, c.guard || unknownSpan('none'))))))));
+  }
+  function guardsSection(j) {
+    const keys = Object.keys(j.guards);
+    if (!keys.length) return null;
+    return h('section', null, h('h4', null, 'Path guard'),
+      h('p', { class: 'say' }, 'Counts of protected names the guard kept out of the relay, by how the pass held them and their category. No names are recorded.'),
+      h('dl', { class: 'counters' }, keys.sort().map((k) => h('div', null, h('dt', null, k.replace('/', ' \u00b7 ')), h('dd', null, int(j.guards[k]))))));
+  }
+  function toggleJob(id) {
+    if (state.open.has(id)) state.open.delete(id); else state.open.add(id);
+    renderExplorer();
+    const btn = document.querySelector(`#explorer tr.jobrow[data-job="${id}"] button.open`);
+    if (btn) btn.focus({ preventScroll: true });
+  }
+  function openJob(id) {
+    const run = cur();
+    const job = run.jobById.get(id);
+    if (!job) return;
+    state.mode = 'jobs';
+    if (!run.sets[state.filter] || run.sets[state.filter].mode !== 'jobs') state.filter = 'job-all';
+    let { items } = visible(run);
+    if (!items.includes(job)) { state.filter = 'job-all'; state.family = null; state.q = ''; items = visible(run).items; }
+    const at = items.indexOf(job);
+    if (at >= state.limit) state.limit = at + 1;
+    state.open.add(id);
+    if (state.family === null) { for (const n of document.querySelectorAll('#map .node')) n.setAttribute('aria-pressed', 'false'); renderFamilyPanel(); drawEdges(); }
+    renderExplorer();
+    const row = document.querySelector(`#explorer tr.jobrow[data-job="${id}"]`);
+    if (row) {
+      row.scrollIntoView({ block: 'center', behavior: reduced ? 'auto' : 'smooth' });
+      const btn = row.querySelector('button.open');
+      if (btn) btn.focus({ preventScroll: true });
+    }
+  }
+
+  // ---------- between runs
+  function renderCompare() {
+    const sec = $('compare');
+    if (R.runs.length < 2) { sec.hidden = true; return; }
+    const [a, b] = R.runs;
+    const c = R.cmp;
+    const an = runTitle(a);
+    const bn = runTitle(b);
+    const head = h('div', { class: 'head' }, h('h2', { id: 'compare-h' }, 'Between runs'),
+      h('p', null, `Commands are matched by a scope and key that appear exactly once in each run. A match shows the same command identity; it does not show which pass the ${bn} used. Durations differ for many reasons, so no speedup is computed.`));
+    const rowsOf = (label, fa, fb) => [h('div', null, label), h('div', { class: 'v' }, fa), h('div', { class: 'v' }, fb)];
+    const side = h('div', { class: 'side', role: 'table', 'aria-label': 'The two runs side by side' },
+      h('div', { class: 'h' }, ''), h('div', { class: 'h v' }, an), h('div', { class: 'h v' }, bn),
+      rowsOf('Jobs started', int(a.sum.started), int(b.sum.started)),
+      rowsOf('Elapsed, start to finish', secs(a.elapsed), secs(b.elapsed)),
+      rowsOf('Runner time, sum of jobs', a.sum.timed ? secs(a.sum.runner) : 'unknown', b.sum.timed ? secs(b.sum.runner) : 'unknown'),
+      rowsOf('Itemized commands', int(a.sum.itemized), int(b.sum.itemized)),
+      rowsOf('Skipped', int(a.sum.skip), int(b.sum.skip)),
+      rowsOf('Ran', int(a.sum.ran), int(b.sum.ran)),
+      rowsOf('Legs omitted by the planner', int(a.planSets.omitted.length), int(b.planSets.omitted.length)));
+    const cats = [
+      ['later', `Ran, then skipped in the ${bn}`],
+      ['fast', `Under 1 s in the ${an}, then skipped`],
+      ['both-skip', 'Skipped both times'],
+      ['both-ran', 'Ran both times'],
+      ['skip-then-ran', 'Skipped, then ran'],
+      ['unknown', 'A decision unknown'],
+      ['only-a', `Only in the ${an}`],
+      ['only-b', `Only in the ${bn}`],
+      ['ambiguous', 'Not compared: key repeats'],
+      ['no-scope', 'Not compared: no scope'],
+    ];
+    const tally = h('div', { class: 'tally', role: 'group', 'aria-label': 'Command matches' }, cats.map(([id, label]) => h('button', {
+      type: 'button', 'aria-pressed': String(state.cmpCat === id), data: { cmp: id }, onclick: () => { state.cmpCat = id; renderCompare(); },
+    }, h('b', null, int(c.sets[id].length)), h('span', null, label))));
+    const list = c.sets[state.cmpCat];
+    const cell = (x, run) => (x ? [h('span', { class: 'dec' }, swatch(`d-${x.c.decision}`), DECISION_LABEL[x.c.decision]), x.c.ms !== null ? h('span', { class: 'src' }, msText(x.c.ms)) : null, h('span', { class: 'src' }, h('button', { type: 'button', class: 'linkbtn', onclick: () => { setRun(run); openJob(x.job.id); } }, x.job.name))] : unknownSpan('absent'));
+    const table = list.length ? h('table', { class: 'rows compare' },
+      h('caption', { class: 'sr' }, cats.find((x) => x[0] === state.cmpCat)[1]),
+      h('thead', null, h('tr', null, ['Scope', 'Key', an, bn].map((t) => h('th', { scope: 'col' }, t)))),
+      h('tbody', null, list.slice(0, 1000).map((r) => h('tr', { class: 'cmprow', data: { key: r.key, scope: r.scope === null ? '' : r.scope, cat: r.cat } },
+        h('td', { 'data-label': 'Scope', class: 'c-scope key' }, r.scope === null ? unknownSpan('none') : r.scope),
+        h('td', { class: 'c-key key' }, r.key),
+        h('td', { 'data-label': an, class: 'c-a' }, r.cat === 'ambiguous' ? `${int(r.na)} occurrences` : cell(r.a, 0)),
+        h('td', { 'data-label': bn, class: 'c-b' }, r.cat === 'ambiguous' ? `${int(r.nb)} occurrences` : cell(r.b, 1))))))
+      : h('p', { class: 'empty' }, 'Nothing in this group.');
+    put(sec, head, side, tally, table, list.length > 1000 ? h('p', { class: 'muted more' }, `The first 1,000 of ${int(list.length)} are listed.`) : null);
+    sec.hidden = false;
+  }
+  function showCompare(cat) {
+    state.cmpCat = cat;
+    renderCompare();
+    $('compare').scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' });
+  }
+
+  // ---------- notes
+  function renderNotes(fatal) {
+    const terms = [
+      ['Skipped', 'stoop found a pass whose recorded inputs still match, restored its outputs and did not run the command.'],
+      ['Omitted before a runner started', 'The planner left the leg out of the matrix, so Actions never started a runner for it. Only planner receipts count.'],
+      ['Would skip', 'Shadow mode or a shadow planner saw a matching pass and changed nothing. A possibility, never a saving.'],
+      ['Every tracked command skipped', 'A runner started and each command stoop tracked skipped. This is not a planner omission.'],
+      ['Elapsed and runner time', 'Elapsed is one run\u2019s wall clock. Runner time adds the duration of each job, setup and teardown included, queue time excluded.'],
+      ['Command time', 'Measured for a command that ran, or derived as the one unambiguous remainder of the job\u2019s total. A total is never split evenly; the rest stays unallocated.'],
+      ['Recorded time of skipped commands', 'stoop\u2019s saved_ms: the recorded duration of the skipped commands\u2019 passes, minus restore time. Not a measured end-to-end saving.'],
+      ['Coverage', 'Complete when stoop\u2019s totals and per-command lines were both read. Partial or unavailable means counts from that job are incomplete.'],
+      ['Evidence states', 'Observed: the evidence shows it. Partly observed or inconclusive: some evidence is missing. Not observed: the evidence shows it did not happen. No evidence: nothing to judge by.'],
+      ['Replay and publication', 'A skip may replay the original log; a pass may be published to a shared store. Both are counted apart from skips.'],
+    ];
+    const box = $('notes');
+    const kids = [h('h2', null, 'Reading the numbers'), h('dl', null, terms.map(([t, d]) => [h('div', null, h('dt', null, t), h('dd', null, d))]))];
+    if (problems.length) kids.push(h('div', { class: 'problems', id: 'problems' }, h('h3', null, `Problems in the report file (${int(problems.length)})`), h('ul', null, problems.map((p) => h('li', null, p)))));
+    const mark = cloneMark();
+    kids.push(h('p', { class: 'sign' }, mark, h('span', null, fatal ? 'stoop report ci. Nothing in this file loads from the network.' : `stoop report ci, ${SCHEMA}. Made from GitHub Actions records on this machine; nothing in this file loads from the network.`)));
+    box.replaceChildren(...kids);
+  }
+
+  // ---------- run switching
+  function setRun(i) {
+    if (!R || i === state.run || !R.runs[i]) return;
+    state.run = i;
+    state.family = null;
+    state.open = new Set();
+    state.limit = MAX.rows;
+    if (!cur().sets[state.filter]) state.filter = state.mode === 'jobs' ? 'job-all' : 'cmd-all';
+    syncSwitch();
+    renderMap();
+    renderTimeline();
+    renderPlanner();
+    renderExplorer();
+  }
+
+  // ---------- boot
+  // The logo and the photograph are written once, into the cover; the masthead shows copies.
+  function brand() {
+    const logo = $('logo').querySelector('svg');
+    if (logo) $('brand').append(logo.cloneNode(true));
+    const photo = $('photo').getAttribute('src');
+    if (photo && photo.startsWith('data:image/webp;base64,')) $('ledge-photo').setAttribute('src', photo);
+  }
+  function fatal(message) {
+    document.title = 'stoop CI report: unreadable';
+    const id = $('identity');
+    id.className = 'fatal';
+    put(id, h('h1', { class: 'repo' }, 'This report cannot be read'), h('p', { class: 'say' }, message),
+      h('p', { class: 'say muted' }, 'Generate it again with stoop report ci, or check the file given to --input.'),
+      problems.length ? h('ul', null, problems.map((p) => h('li', null, p))) : null);
+    renderNotes(true);
+  }
+  function boot() {
+    brand();
+    let doc;
+    try {
+      const raw = $('stoop-data').textContent;
+      doc = JSON.parse(raw);
+    } catch (e) {
+      fatal('The report data in this file is missing or is not valid JSON.');
+      return;
+    }
+    try {
+      R = validate(doc);
+    } catch (e) {
+      if (e instanceof Fatal) { fatal(e.message); return; }
+      throw e;
+    }
+    R.runs.forEach((run) => derive(run, R.repo));
+    if (R.runs.length === 2) R.cmp = compareRuns(R.runs[0], R.runs[1]);
+    R.runs.forEach((run, i) => { buildSets(run, i, Boolean(R.cmp)); run.sum = summarize(run); });
+    document.title = `stoop CI report: ${R.repo}, ${R.runs.map((r) => `run ${r.id}`).join(' and ')}`;
+    renderBar();
+    renderIdentity();
+    renderAnswers();
+    renderAttention();
+    renderMap();
+    renderTimeline();
+    renderPlanner();
+    renderExplorerShell();
+    renderExplorer();
+    renderCompare();
+    renderNotes(false);
+    let resizeFrame = 0;
+    window.addEventListener('resize', () => { cancelAnimationFrame(resizeFrame); resizeFrame = requestAnimationFrame(() => { drawEdges(); hideTip(); }); });
+    window.addEventListener('scroll', hideTip, { passive: true });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { hideTip(); if (state.family !== null) selectFamily(null); } });
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(drawEdges);
+    document.documentElement.dataset.ready = 'true';
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

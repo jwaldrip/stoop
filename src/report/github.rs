@@ -1,0 +1,1272 @@
+//! Read-only collection of Actions evidence. Logs stay in memory and are never returned.
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Mutex,
+};
+use std::time::{Duration, Instant};
+
+const MAX_BODY: usize = 16 * 1024 * 1024;
+const MAX_PAGES: usize = 100;
+const WORKERS: usize = 4;
+
+fn valid_repo(repo: &str) -> bool {
+    let p: Vec<_> = repo.split('/').collect();
+    p.len() == 2
+        && p.iter().all(|s| {
+            !s.is_empty()
+                && s.len() <= 100
+                && *s != "."
+                && *s != ".."
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        })
+}
+// Diagnostics can follow the JSON record on the same log line. Reject duplicate fields at
+// every depth rather than silently selecting one of two conflicting counter values.
+fn leading_json(s: &str) -> Option<Value> {
+    use serde::Deserialize;
+    struct Unique(Value);
+    impl<'de> Deserialize<'de> for Unique {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Unique;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("JSON without duplicate object fields")
+                }
+                fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Unique, E> {
+                    Ok(Unique(json!(v)))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Unique, E> {
+                    Ok(Unique(json!(v)))
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Unique, E> {
+                    Ok(Unique(json!(v)))
+                }
+                fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Unique, E> {
+                    serde_json::Number::from_f64(v)
+                        .map(|n| Unique(Value::Number(n)))
+                        .ok_or_else(|| E::custom("invalid number"))
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Unique, E> {
+                    Ok(Unique(json!(v)))
+                }
+                fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Unique, E> {
+                    Ok(Unique(json!(v)))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Unique, E> {
+                    Ok(Unique(Value::Null))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Unique, E> {
+                    Ok(Unique(Value::Null))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Unique, A::Error> {
+                    let mut out = Vec::new();
+                    while let Some(Unique(value)) = seq.next_element()? {
+                        out.push(value);
+                    }
+                    Ok(Unique(Value::Array(out)))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Unique, A::Error> {
+                    let mut out = Map::new();
+                    while let Some((key, Unique(value))) = map.next_entry::<String, Unique>()? {
+                        if out.insert(key, value).is_some() {
+                            return Err(serde::de::Error::custom("duplicate field"));
+                        }
+                    }
+                    Ok(Unique(Value::Object(out)))
+                }
+            }
+            d.deserialize_any(Visitor)
+        }
+    }
+    Unique::deserialize(&mut serde_json::Deserializer::from_str(s))
+        .ok()
+        .map(|v| v.0)
+}
+fn valid_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+fn safe_text(s: &str) -> Option<&str> {
+    (!s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)).then_some(s)
+}
+fn field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k)?.as_str().and_then(safe_text)
+}
+fn id(v: &Value, k: &str) -> Option<u64> {
+    v.get(k)?.as_u64().filter(|x| *x > 0)
+}
+
+// A bounded reader prevents gh's output or a stalled network request from hanging the CLI.
+fn get(endpoint: &str, raw: bool) -> Result<Vec<u8>, String> {
+    let mut command = Command::new("gh");
+    command.args(["api", "--hostname", "github.com", "--method", "GET"]);
+    if raw {
+        command.args(["-H", "Accept: application/vnd.github.raw+json"]);
+    }
+    if endpoint.ends_with("/logs") {
+        command.arg("--allow-escape-sequences");
+    }
+    let mut child = command
+        .arg(endpoint)
+        .current_dir("/")
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_PAGER", "cat")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "GitHub request failed".to_string())?;
+    let mut pipe = child.stdout.take().ok_or("GitHub request failed")?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let r = pipe
+            .by_ref()
+            .take((MAX_BODY + 1) as u64)
+            .read_to_end(&mut b)
+            .map(|_| b);
+        let _ = tx.send(r);
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let data = match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(Ok(v)) if v.len() <= MAX_BODY => v,
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("GitHub response unavailable or too large".into());
+        }
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(data),
+            Ok(Some(_)) | Err(_) => return Err("GitHub request failed".into()),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("GitHub request timed out".into());
+            }
+        }
+    }
+}
+fn get_json(endpoint: &str) -> Result<Value, String> {
+    serde_json::from_slice(&get(endpoint, false)?).map_err(|_| "Invalid GitHub response".into())
+}
+
+// Keep pagination and validation independent of the transport for fixture tests.
+fn jobs_with<F>(run: u64, attempt: u64, base: &str, mut fetch: F) -> Result<Vec<Value>, String>
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    let mut all = Vec::new();
+    let mut ids = BTreeSet::new();
+    let mut expected = None;
+    for page in 1..=MAX_PAGES {
+        let endpoint =
+            format!("{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100&page={page}");
+        let data = fetch(&endpoint)?;
+        let n = data
+            .get("total_count")
+            .and_then(Value::as_u64)
+            .ok_or("Incomplete job listing")? as usize;
+        if expected.replace(n).is_some_and(|old| old != n) || n > MAX_PAGES * 100 {
+            return Err("Inconsistent job listing".into());
+        }
+        let list = data
+            .get("jobs")
+            .and_then(Value::as_array)
+            .ok_or("Incomplete job listing")?;
+        if list.len() > 100 {
+            return Err("Invalid job listing".into());
+        }
+        for job in list {
+            let jid = id(job, "id").ok_or("Invalid job identity")?;
+            if !ids.insert(jid)
+                || id(job, "run_id") != Some(run)
+                || job
+                    .get("run_attempt")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|a| a != attempt)
+                || field(job, "name").is_none()
+            {
+                return Err("Invalid job identity".into());
+            }
+            all.push(job.clone());
+        }
+        if all.len() == n {
+            return Ok(all);
+        }
+        if all.len() > n || list.is_empty() {
+            return Err("Incomplete job listing".into());
+        }
+    }
+    Err("Job listing exceeds limit".into())
+}
+
+fn utc(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let n = |a, z| -> Option<i64> {
+        let x = &b[a..z];
+        if !x.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(x).ok()?.parse().ok()
+    };
+    let (y, m, d, h, mi, se) = (
+        n(0, 4)?,
+        n(5, 7)?,
+        n(8, 10)?,
+        n(11, 13)?,
+        n(14, 16)?,
+        n(17, 19)?,
+    );
+    if y < 1970 || !(1..=12).contains(&m) || h > 23 || mi > 59 || se > 59 {
+        return None;
+    }
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if d < 1 || d > days[(m - 1) as usize] {
+        return None;
+    }
+    let yy = y - i64::from(m <= 2);
+    let era = yy / 400;
+    let yo = yy - era * 400;
+    let mp = m + if m > 2 { -3 } else { 9 };
+    let day = era * 146097 + yo * 365 + yo / 4 - yo / 100 + (153 * mp + 2) / 5 + d - 1 - 719468;
+    u64::try_from(day * 86400 + h * 3600 + mi * 60 + se).ok()
+}
+fn stamp(v: &Value, name: &str) -> Option<String> {
+    field(v, name)
+        .filter(|s| utc(s).is_some())
+        .map(str::to_string)
+}
+fn reason(s: &str) -> &'static str {
+    let s = s.to_ascii_lowercase();
+    if s.contains("forced") || s.contains("stoop_full") || s.contains("stoop_off") {
+        "forced"
+    } else if s.contains("no candidate") || s.contains("no proof") || s.contains("no pass") {
+        "no candidate"
+    } else if s.contains("unavailable") || s.contains("missing") || s.contains("log") {
+        "proof unavailable"
+    } else if s.contains("env") {
+        "changed environment"
+    } else if s.contains("changed") || s.contains("input") {
+        "changed input"
+    } else if s == "proved" || s.contains("unchanged") {
+        "proved"
+    } else {
+        "other"
+    }
+}
+fn key(s: &str) -> Option<&str> {
+    (!s.is_empty()
+        && s.len() <= 256
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b)))
+    .then_some(s)
+}
+fn command(k: &str) -> Value {
+    json!({"key":k,"decision":"unknown","reason":null,"ms":null,"source":"unknown","lookup_ms":null,"prior_ms":null,"replay":null,"shared":null,"guard":null})
+}
+// The producer uses a fixed guard vocabulary; never echo arbitrary keys as categories.
+fn guard_count(k: &str, n: u64) -> bool {
+    crate::guard_diag::Counts::parse(&format!("{k}={n}")).is_some()
+}
+fn add_guards(out: &mut Map<String, Value>, counts: &Map<String, Value>) {
+    for (k, v) in counts {
+        if let Some(n) = v.as_u64().filter(|n| guard_count(k, *n)) {
+            let old = out.get(k).and_then(Value::as_u64).unwrap_or(0);
+            out.insert(k.clone(), json!(old.saturating_add(n)));
+        }
+    }
+}
+// ANSI sequences are transport formatting, not part of a Stoop record.
+fn without_ansi(s: &str) -> String {
+    let mut result = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            result.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    result
+}
+fn valid_log(repo: &str, s: &str) -> bool {
+    let prefix = format!("https://github.com/{repo}/actions/runs/");
+    let Some(tail) = s.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some((r, j)) = tail.split_once("/job/") else {
+        return false;
+    };
+    !r.is_empty()
+        && !j.is_empty()
+        && r.bytes().all(|b| b.is_ascii_digit())
+        && j.bytes().all(|b| b.is_ascii_digit())
+        && r.parse::<u64>().ok().is_some_and(|x| x > 0)
+        && j.parse::<u64>().ok().is_some_and(|x| x > 0)
+}
+fn plan_entry(v: &Value, repo: &str) -> Option<Value> {
+    let job = key(field(v, "job")?)?;
+    let name = field(v, "name")?;
+    let k = key(field(v, "key")?)?;
+    let decision = field(v, "decision")?;
+    if decision != "run" && decision != "skip" {
+        return None;
+    }
+    let would_skip = v.get("would_skip")?.as_bool()?;
+    let why = reason(field(v, "reason")?);
+    let log = v
+        .get("log")
+        .and_then(Value::as_str)
+        .filter(|s| valid_log(repo, s));
+    Some(
+        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log}),
+    )
+}
+
+#[derive(Default)]
+struct Evidence {
+    totals: Option<Value>,
+    commands: Vec<Value>,
+    guards: Map<String, Value>,
+    plan: Vec<Value>,
+    modes: BTreeSet<bool>,
+    checkout: Option<String>,
+    tested: BTreeSet<String>,
+    families: BTreeSet<(String, String)>,
+    malformed: bool,
+    scope: Option<String>,
+    family: Option<String>,
+    version: Option<String>,
+}
+fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
+    let mut e = Evidence::default();
+    let mut cmds: BTreeMap<String, Value> = BTreeMap::new();
+    let mut times: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut expecting_checkout = false;
+    let mut replay_count = 0usize;
+    for raw_line in String::from_utf8_lossy(bytes).lines() {
+        let cleaned;
+        let line = if raw_line.contains('\u{1b}') {
+            cleaned = without_ansi(raw_line);
+            cleaned.as_str()
+        } else {
+            raw_line
+        };
+        // GitHub log lines prefix the message with an ISO timestamp.
+        let body = line.split_once(' ').map_or(line, |(a, b)| {
+            if a.len() >= 20
+                && a.as_bytes().get(10) == Some(&b'T')
+                && a.ends_with('Z')
+                && a.bytes()
+                    .all(|c| c.is_ascii_digit() || b"-:TZ.".contains(&c))
+            {
+                b
+            } else {
+                line
+            }
+        });
+        if expecting_checkout {
+            let sha = body.trim().trim_matches(|c| c == '\'' || c == '"');
+            if valid_sha(sha) && e.checkout.is_none() {
+                e.checkout = Some(sha.to_ascii_lowercase());
+            }
+            expecting_checkout = false;
+        }
+        if e.checkout.is_none() && body.contains("git log -1 --format=%H") {
+            expecting_checkout = true;
+        }
+        if let Some(rest) = body.strip_prefix("CI context checker checkout: ") {
+            if let Some((checker, tested)) = rest.split_once("; tested checkout: ") {
+                if valid_sha(checker) && valid_sha(tested) {
+                    e.tested.insert(tested.to_ascii_lowercase());
+                }
+            }
+        }
+        if let Some(rest) = body
+            .strip_prefix("stoop: ci-pass-v1 ")
+            .or_else(|| body.strip_prefix("stoop: ci-pass-v2 "))
+        {
+            let parts: Vec<_> = rest.split_ascii_whitespace().collect();
+            if parts.len() >= 4
+                && key(parts[0]).is_some()
+                && valid_sha(parts[1])
+                && key(parts[2]).is_some()
+                && parts[3]
+                    .strip_prefix("p-")
+                    .is_some_and(|x| x.len() == 32 && x.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                e.families
+                    .insert((parts[0].to_string(), parts[1].to_ascii_lowercase()));
+            }
+        }
+        if let Some(rest) = body.strip_prefix("stoop: ci-time-v1 ") {
+            if let Ok(v) = serde_json::from_str::<Value>(rest) {
+                if let (Some(k), Some(ms)) = (
+                    field(&v, "key").and_then(key),
+                    v.get("ms").and_then(Value::as_u64),
+                ) {
+                    times.entry(k.to_string()).or_default().push(ms);
+                } else {
+                    e.malformed = true;
+                }
+            } else {
+                e.malformed = true;
+            }
+        } else if let Some(rest) = body.strip_prefix("stoop: totals ") {
+            if let Some(v) = leading_json(rest) {
+                if v.is_object() && e.totals.is_none() {
+                    e.scope = field(&v, "scope").map(str::to_string);
+                    e.family = field(&v, "job").and_then(key).map(str::to_string);
+                    e.totals = Some(v);
+                } else {
+                    e.malformed = true;
+                }
+            } else {
+                e.malformed = true;
+            }
+        } else if let Some(rest) = body.strip_prefix("stoop: ci-plan-v1 ") {
+            if let Ok(v) = serde_json::from_str::<Value>(rest) {
+                if let Some(mode) = v.get("what_if").and_then(Value::as_bool) {
+                    e.modes.insert(mode);
+                    let entries: Vec<&Value> =
+                        if let Some(a) = v.get("entries").and_then(Value::as_array) {
+                            a.iter().collect()
+                        } else {
+                            v.get("entry").into_iter().collect()
+                        };
+                    if entries.is_empty() {
+                        e.malformed = true;
+                    }
+                    for item in entries {
+                        if let Some(x) = plan_entry(item, repo) {
+                            e.plan.push(x)
+                        } else {
+                            e.malformed = true
+                        }
+                    }
+                } else {
+                    e.malformed = true;
+                }
+            } else {
+                e.malformed = true;
+            }
+        } else if let Some(rest) = body.strip_prefix("stoop: guard-refusals ") {
+            if let Ok(v) = serde_json::from_str::<Value>(rest) {
+                if let Some(scopes) = v.get("scopes").and_then(Value::as_array) {
+                    for scope in scopes {
+                        if let Some(counts) = scope.get("counts").and_then(Value::as_object) {
+                            add_guards(&mut e.guards, counts);
+                        }
+                    }
+                }
+            }
+        } else if let Some(rest) = body
+            .strip_prefix("stoop: run full ")
+            .and_then(|rest| rest.split_once(" ("))
+        {
+            if let Some(k) = key(rest.0) {
+                *decisions.entry(k.to_owned()).or_default() += 1;
+                let c = cmds.entry(k.to_owned()).or_insert_with(|| command(k));
+                c["decision"] = json!("run");
+                c["reason"] = json!("forced");
+            }
+        } else if let Some(rest) = body
+            .strip_prefix("stoop: skip ")
+            .or_else(|| body.strip_prefix("stoop: run "))
+        {
+            if let Some((k, detail)) = rest.split_once(": ") {
+                if let Some(k) = key(k) {
+                    *decisions.entry(k.to_owned()).or_default() += 1;
+                    let c = cmds.entry(k.to_owned()).or_insert_with(|| command(k));
+                    c["decision"] = json!(if body.starts_with("stoop: skip ") {
+                        "skip"
+                    } else {
+                        "run"
+                    });
+                    c["reason"] = json!(reason(detail));
+                    if c["decision"] == "skip" {
+                        if let Some((_, t)) = detail.rsplit_once('(') {
+                            if let Some(n) =
+                                t.split_once("ms)").and_then(|(s, _)| s.parse::<u64>().ok())
+                            {
+                                c["lookup_ms"] = json!(n);
+                            }
+                        }
+                        if let Some((_, t)) = detail.split_once("the recorded run took ") {
+                            if let Some(ms) = t
+                                .split_whitespace()
+                                .next()
+                                .and_then(|x| x.strip_suffix("ms"))
+                                .and_then(|x| x.parse::<u64>().ok())
+                            {
+                                c["prior_ms"] = json!(ms);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(k) = body
+            .strip_prefix("stoop: shared a pass for ")
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(key)
+        {
+            cmds.entry(k.to_string()).or_insert_with(|| command(k))["shared"] = json!(true);
+        } else if let Some(k) = body
+            .strip_prefix("stoop: exited early: a peer passed ")
+            .and_then(key)
+        {
+            cmds.entry(k.to_string()).or_insert_with(|| command(k))["decision"] = json!("early");
+        }
+        if body.starts_with("stoop: replaying the log recorded ") {
+            replay_count += 1;
+        }
+        let version = body.strip_prefix("stoop ").or_else(|| {
+            body.strip_prefix("stoop: ")
+                .and_then(|s| s.split_whitespace().next())
+        });
+        if let Some(v) = version {
+            let numeric = v.strip_prefix('v').unwrap_or(v);
+            if numeric
+                .split('.')
+                .next()
+                .is_some_and(|x| x.parse::<u64>().is_ok())
+                && v.len() <= 32
+                && v.bytes()
+                    .all(|x| x.is_ascii_alphanumeric() || b".-+".contains(&x))
+            {
+                e.version = Some(v.to_string());
+            }
+        }
+    }
+    for (k, c) in &mut cmds {
+        if decisions.get(k) == Some(&1) && c["decision"] == "run" {
+            if let Some(values) = times.get(k).filter(|values| values.len() == 1) {
+                c["ms"] = json!(values[0]);
+                c["source"] = json!("measured");
+            }
+        }
+    }
+    if replay_count == 1 {
+        let skipped: Vec<_> = cmds
+            .values_mut()
+            .filter(|c| c["decision"] == "skip")
+            .collect();
+        if skipped.len() == 1 {
+            skipped.into_iter().next().unwrap()["replay"] = json!(true);
+        }
+    }
+    e.commands = cmds.into_values().collect();
+    if let Some(t) = &e.totals {
+        if let Some(counts) = t.get("guard_refused").and_then(Value::as_object) {
+            // Totals and the separate line describe the same counts, not independent events.
+            let mut totals_guards = Map::new();
+            add_guards(&mut totals_guards, counts);
+            if !totals_guards.is_empty() {
+                e.guards = totals_guards;
+            }
+        }
+        let candidates: Vec<usize> = e
+            .commands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c["decision"] == "run").then_some(i))
+            .collect();
+        let counter = |k: &str| t.get(k).and_then(Value::as_u64);
+        // Guard totals belong to the job. Attribute them to a command only
+        // when there is exactly one possible recipient.
+        if !e.malformed
+            && counter("commands") == Some(1)
+            && counter("guard_refused_commands") == Some(1)
+            && !e.guards.is_empty()
+        {
+            if let [only] = e.commands.as_mut_slice() {
+                if only["decision"] == "run"
+                    && only["key"]
+                        .as_str()
+                        .is_some_and(|k| decisions.get(k) == Some(&1))
+                {
+                    only["guard"] = json!(e
+                        .guards
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "));
+                }
+            }
+        }
+        let denominator = counter("commands").and_then(|n| {
+            ["skipped", "exited_early", "untraced", "plain", "off"]
+                .iter()
+                .try_fold(n, |remaining, k| remaining.checked_sub(counter(k)?))
+        });
+        // The total includes time spent by untraced/plain/off commands, so it cannot
+        // be apportioned to traced commands when any of those categories is present.
+        let clock_compatible = ["exited_early", "untraced", "plain", "off"]
+            .iter()
+            .all(|k| counter(k) == Some(0));
+        if denominator == Some(candidates.len() as u64)
+            && clock_compatible
+            && candidates.iter().all(|i| {
+                e.commands[*i]["key"]
+                    .as_str()
+                    .is_some_and(|k| decisions.get(k) == Some(&1))
+            })
+        {
+            let unknown: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|i| e.commands[*i]["ms"].is_null())
+                .collect();
+            if unknown.len() == 1 {
+                let known = candidates
+                    .iter()
+                    .filter_map(|i| e.commands[*i]["ms"].as_u64())
+                    .try_fold(0u64, u64::checked_add);
+                if let Some(ms) = t
+                    .get("command_ms")
+                    .and_then(Value::as_u64)
+                    .zip(known)
+                    .and_then(|(total, known)| total.checked_sub(known))
+                {
+                    e.commands[unknown[0]]["ms"] = json!(ms);
+                    e.commands[unknown[0]]["source"] = json!(if candidates.len() == 1 {
+                        "measured"
+                    } else {
+                        "derived"
+                    });
+                }
+            }
+        }
+    }
+    e
+}
+
+fn totals(v: &Value) -> Option<Value> {
+    let obj = v.as_object()?;
+    let mut out = Map::new();
+    // Only counters are retained. Never copy arbitrary fields from a log.
+    for k in [
+        "commands",
+        "skipped",
+        "ran",
+        "recorded",
+        "failed",
+        "exited_early",
+        "command_ms",
+        "saved_ms",
+        "lookup_ms",
+        "would_skip",
+        "would_skip_failed",
+        "untraced",
+        "skipped_shared",
+        "queued",
+        "published",
+        "publish_failed",
+        "queue_failed",
+        "unconfirmed",
+        "would_exit_early",
+        "contested",
+        "unrecorded",
+        "plain",
+        "off",
+        "dropped",
+        "guard_refused_commands",
+    ] {
+        out.insert(
+            k.to_string(),
+            obj.get(k)
+                .filter(|v| v.as_u64().is_some())
+                .cloned()
+                .unwrap_or(Value::Null),
+        );
+    }
+    for k in ["mode", "store"] {
+        if let Some(s) = field(v, k) {
+            let value = match (k, s) {
+                ("mode", "on" | "off" | "shadow") => s,
+                ("store", "restored" | "verified" | "untrusted" | "cold" | "none" | "unknown") => s,
+                _ => "other",
+            };
+            out.insert(k.into(), json!(value));
+        } else {
+            out.insert(k.into(), Value::Null);
+        }
+    }
+    out.insert(
+        "full".into(),
+        v.get("full")
+            .and_then(Value::as_bool)
+            .map_or(Value::Null, |x| json!(x)),
+    );
+    Some(Value::Object(out))
+}
+fn workflow_path(s: &str) -> Option<&str> {
+    let p = s.split('@').next()?;
+    let name = p.strip_prefix(".github/workflows/")?;
+    (!name.is_empty()
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|x| x.is_ascii_alphanumeric() || b"-_.".contains(&x))
+        && (name.ends_with(".yml") || name.ends_with(".yaml")))
+    .then_some(p)
+}
+type WorkflowJobs = BTreeMap<String, (String, Vec<String>)>;
+// Only a local reusable workflow runs at the caller's observed revision.
+// Don't claim that planning was absent across an uninspected call boundary.
+fn may_plan(
+    text: &str,
+    jobs: &Map<String, Value>,
+    seen: &mut BTreeSet<String>,
+    load: &mut impl FnMut(&str) -> Option<String>,
+) -> bool {
+    if text.contains("stoop plan") || text.contains("stoop-plan") {
+        return true;
+    }
+    for call in jobs.values().filter_map(|job| job.get("uses")) {
+        let Some(path) = call.as_str().and_then(|s| s.strip_prefix("./")) else {
+            return true;
+        };
+        if workflow_path(path) != Some(path) {
+            return true;
+        }
+        if !seen.insert(path.to_owned()) {
+            continue;
+        }
+        if seen.len() > 20 {
+            return true;
+        }
+        let Some(source) = load(path) else {
+            return true;
+        };
+        let Ok(doc) = crate::gha::workflow::parse_document(&source) else {
+            return true;
+        };
+        let Some(nested) = doc.get("jobs").and_then(Value::as_object) else {
+            return true;
+        };
+        if may_plan(&source, nested, seen, load) {
+            return true;
+        }
+    }
+    false
+}
+
+fn workflow_jobs(
+    text: &str,
+    mut load: impl FnMut(&str) -> Option<String>,
+) -> Option<(WorkflowJobs, bool)> {
+    let doc = crate::gha::workflow::parse_document(text).ok()?;
+    let jobs = doc.get("jobs")?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (id, job) in jobs {
+        key(id)?;
+        let name = job.get("name").and_then(Value::as_str).unwrap_or(id);
+        let needs = match job.get("needs") {
+            None => vec![],
+            Some(Value::String(s)) => vec![key(s)?.to_string()],
+            Some(Value::Array(a)) => a
+                .iter()
+                .map(|v| key(v.as_str()?).map(str::to_string))
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        out.insert(id.clone(), (name.to_owned(), needs));
+    }
+    Some((out, may_plan(text, jobs, &mut BTreeSet::new(), &mut load)))
+}
+fn observed_checkout(evidence: &[Option<Evidence>]) -> (Option<String>, bool, bool) {
+    let checkouts: BTreeSet<_> = evidence
+        .iter()
+        .flatten()
+        .filter(|e| e.totals.is_some() || !e.commands.is_empty())
+        .filter_map(|e| e.checkout.clone())
+        .collect();
+    let tested: BTreeSet<_> = evidence
+        .iter()
+        .flatten()
+        .flat_map(|e| e.tested.iter().cloned())
+        .collect();
+    let conflict = checkouts.len() > 1
+        || tested.len() > 1
+        || (!tested.is_empty() && !checkouts.is_empty() && tested != checkouts);
+    let checkout = if !conflict && tested.len() == 1 {
+        tested.iter().next().cloned()
+    } else if !conflict && tested.is_empty() && checkouts.len() == 1 {
+        checkouts.iter().next().cloned()
+    } else {
+        None
+    };
+    let tracked_only = checkout.is_some() && tested.is_empty();
+    (checkout, conflict, tracked_only)
+}
+fn build_job(
+    job: &Value,
+    evidence: Option<Evidence>,
+    sha: Option<&str>,
+    wf: Option<&WorkflowJobs>,
+) -> (Value, Evidence) {
+    let name = field(job, "name").unwrap_or("unknown");
+    let status = field(job, "conclusion").unwrap_or("unknown");
+    let available = evidence.is_some();
+    let mut e = evidence.unwrap_or_default();
+    let mut warnings = Vec::<&str>::new();
+    let matched: Vec<_> = wf
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .filter(|(id, (n, _))| name == n || name == id.as_str())
+        .collect();
+    let receipt_family = if e.families.len() == 1 {
+        e.families
+            .iter()
+            .next()
+            .filter(|(_, source_sha)| Some(source_sha.as_str()) == sha)
+            .and_then(|(id, _)| wf.and_then(|jobs| jobs.get_key_value(id)))
+    } else {
+        None
+    };
+    let totals_family = e
+        .family
+        .as_ref()
+        .and_then(|id| wf.and_then(|jobs| jobs.get_key_value(id)));
+    let selected = if matched.len() == 1 {
+        Some((matched[0].0, matched[0].1))
+    } else {
+        receipt_family.or(totals_family)
+    };
+    let family = selected.map(|(id, _)| id.as_str());
+    let needs = selected.map(|(_, (_, needs))| needs);
+    let start = stamp(job, "started_at");
+    let end = stamp(job, "completed_at");
+    let seconds = if status == "skipped" {
+        None
+    } else {
+        start
+            .as_deref()
+            .and_then(utc)
+            .zip(end.as_deref().and_then(utc))
+            .and_then(|(a, b)| b.checked_sub(a))
+    };
+    let data = e.totals.as_ref().and_then(totals);
+    let coverage = if status == "skipped" {
+        "not-run"
+    } else if !available {
+        warnings.push("Job log unavailable");
+        "unavailable"
+    } else if let Some(t) = &e.totals {
+        let count = t.get("commands").and_then(Value::as_u64);
+        let known = e
+            .commands
+            .iter()
+            .filter(|c| c["decision"] != "unknown")
+            .count() as u64;
+        if count == Some(known)
+            && !e.malformed
+            && [
+                "ran",
+                "skipped",
+                "recorded",
+                "failed",
+                "exited_early",
+                "command_ms",
+                "saved_ms",
+                "lookup_ms",
+                "would_skip",
+                "would_skip_failed",
+                "untraced",
+            ]
+            .iter()
+            .all(|k| t.get(k).and_then(Value::as_u64).is_some())
+        {
+            "complete"
+        } else {
+            warnings.push("Command evidence is incomplete");
+            "partial"
+        }
+    } else if !e.commands.is_empty() {
+        warnings.push("Totals unavailable");
+        "partial"
+    } else {
+        "untracked"
+    };
+    let c = std::mem::take(&mut e.commands);
+    (
+        json!({"id":id(job,"id"),"name":name,"family":family,"needs":needs,"scope":e.scope,"version":e.version,"conclusion":status,"started":start,"completed":end,"seconds":seconds,"coverage":coverage,"totals":data,"commands":c,"guards":e.guards,"warnings":warnings}),
+        e,
+    )
+}
+
+fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
+    if run.0 == 0 || run.1 == Some(0) {
+        return Err("Invalid run identity".into());
+    }
+    let base = format!("/repos/{repo}");
+    let meta = get_json(&format!("{base}/actions/runs/{}", run.0))?;
+    if id(&meta, "id") != Some(run.0)
+        || meta
+            .pointer("/repository/full_name")
+            .and_then(Value::as_str)
+            .is_none_or(|s| !s.eq_ignore_ascii_case(repo))
+    {
+        return Err("Run does not belong to repository".into());
+    }
+    let attempt = run
+        .1
+        .or_else(|| id(&meta, "run_attempt"))
+        .ok_or("Run attempt unavailable")?;
+    let meta = if run.1.is_some() {
+        get_json(&format!("{base}/actions/runs/{}/attempts/{attempt}", run.0))?
+    } else {
+        meta
+    };
+    if id(&meta, "id") != Some(run.0)
+        || id(&meta, "run_attempt") != Some(attempt)
+        || meta
+            .pointer("/repository/full_name")
+            .and_then(Value::as_str)
+            .is_none_or(|s| !s.eq_ignore_ascii_case(repo))
+    {
+        return Err("Run attempt identity mismatch".into());
+    }
+    let sha = field(&meta, "head_sha")
+        .filter(|s| valid_sha(s))
+        .ok_or("Invalid run commit")?
+        .to_ascii_lowercase();
+    let jobs = jobs_with(run.0, attempt, &base, get_json)?;
+    let next = AtomicUsize::new(0);
+    let evidence = Mutex::new(
+        (0..jobs.len())
+            .map(|_| None)
+            .collect::<Vec<Option<Evidence>>>(),
+    );
+    std::thread::scope(|scope| {
+        for _ in 0..WORKERS.min(jobs.len()) {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= jobs.len() {
+                    break;
+                }
+                if field(&jobs[i], "conclusion") == Some("skipped") {
+                    continue;
+                }
+                let endpoint = format!("{base}/actions/jobs/{}/logs", id(&jobs[i], "id").unwrap());
+                if let Ok(bytes) = get(&endpoint, false) {
+                    let parsed = parse_log(&bytes, repo);
+                    evidence.lock().unwrap()[i] = Some(parsed);
+                }
+            });
+        }
+    });
+    let evidence = evidence.into_inner().map_err(|_| "Log collection failed")?;
+    // Only jobs carrying Stoop evidence are observations of the tracked checkout.
+    // Other jobs may deliberately check out a policy baseline before the tested tree.
+    let (checkout, checkout_conflict, tracked_only) = observed_checkout(&evidence);
+    let wf = checkout.as_ref().and_then(|sha| {
+        let load = |path: &str| {
+            let bytes = get(&format!("{base}/contents/{path}?ref={sha}"), true).ok()?;
+            String::from_utf8(bytes).ok()
+        };
+        let source = load(workflow_path(field(&meta, "path")?)?)?;
+        workflow_jobs(&source, load)
+    });
+    let mut rendered = Vec::new();
+    let mut decisions = Vec::new();
+    let mut modes = BTreeSet::new();
+    let mut warnings = Vec::new();
+    let mut incomplete = wf.is_none();
+    if wf.is_none() {
+        warnings.push("Workflow at the observed checkout is unavailable");
+    }
+    if checkout_conflict {
+        warnings.push("Tracked jobs or tested-checkout receipts disagree");
+    } else if tracked_only {
+        warnings.push("Checkout is observed in Stoop-tracked jobs only");
+    }
+    for (j, log) in jobs.iter().zip(evidence) {
+        if log.is_none() && field(j, "conclusion") != Some("skipped") {
+            incomplete = true;
+        }
+        let (row, e) = build_job(j, log, checkout.as_deref(), wf.as_ref().map(|x| &x.0));
+        if e.malformed {
+            incomplete = true;
+        }
+        decisions.extend(e.plan);
+        modes.extend(e.modes);
+        rendered.push(row);
+    }
+    let state = if modes.len() > 1 {
+        warnings.push("Conflicting planner modes");
+        "unknown"
+    } else if modes.contains(&true) {
+        "shadow"
+    } else if modes.contains(&false) {
+        "active"
+    } else if incomplete || wf.as_ref().is_some_and(|x| x.1) {
+        warnings.push("No planner receipt found; workflow or log evidence is inconclusive");
+        "unknown"
+    } else {
+        "absent"
+    };
+    if state == "active" {
+        for d in &decisions {
+            if d["decision"] == "skip"
+                && rendered
+                    .iter()
+                    .any(|j| j["name"] == d["name"] && j["conclusion"] != "skipped")
+            {
+                warnings.push("Planner omission conflicts with a started job");
+                break;
+            }
+        }
+    }
+    Ok(
+        json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":stamp(&meta,"updated_at"),"jobs":rendered,"plan":{"state":state,"entries":decisions,"warnings":[]},"warnings":warnings}),
+    )
+}
+
+pub(crate) fn collect(
+    repo: &str,
+    run: (u64, Option<u64>),
+    compare: Option<(u64, Option<u64>)>,
+) -> Result<Value, String> {
+    if !valid_repo(repo) {
+        return Err("Invalid repository".into());
+    }
+    let mut runs = vec![one(repo, run)?];
+    if let Some(other) = compare {
+        runs.push(one(repo, other)?);
+    }
+    Ok(json!({"schema":"stoop.ci.report/1","repo":repo,"runs":runs}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn local_workflow_calls_need_evidence_at_the_same_revision() {
+        let root = "jobs:\n  verify:\n    uses: ./.github/workflows/check.yml\n  again:\n    uses: ./.github/workflows/check.yml\n";
+        let mut calls = Vec::new();
+        let (_, uncertain) = workflow_jobs(root, |p| {
+            calls.push(p.to_owned());
+            Some("jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps: []\n".into())
+        })
+        .unwrap();
+        assert!(!uncertain);
+        assert_eq!(calls, [".github/workflows/check.yml"]);
+        assert!(workflow_jobs(root, |_| None).unwrap().1);
+        assert!(
+            workflow_jobs(root, |_| Some(
+                "jobs:\n  build:\n    steps:\n      - run: stoop plan --ci\n".into()
+            ))
+            .unwrap()
+            .1
+        );
+        assert!(
+            workflow_jobs(
+                "jobs:\n  build:\n    uses: org/repo/.github/workflows/ci.yml@v1\n",
+                |_| panic!("external workflow")
+            )
+            .unwrap()
+            .1
+        );
+    }
+    #[test]
+    fn pagination_rejects_duplicate_and_incomplete() {
+        let page = |n| json!({"total_count":101,"jobs":(n..n+100).map(|id| json!({"id":id,"run_id":8,"run_attempt":1,"name":"build"})).collect::<Vec<_>>()});
+        let mut i = 0;
+        assert!(jobs_with(8,1,"/repos/a/b", |_| { i+=1; Ok(if i==1 {page(1)} else {json!({"total_count":101,"jobs":[{"id":101,"run_id":8,"run_attempt":1,"name":"test"}]})}) }).is_ok());
+        assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(page(1))).is_err());
+        assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(
+            json!({"total_count":1,"jobs":[]})
+        ))
+        .is_err());
+    }
+    #[test]
+    fn redacts_reasons_and_preserves_ambiguous_timings() {
+        let log = b"2024-01-01T00:00:00Z stoop: run a-11: changed /private/secret\n2024-01-01T00:00:01Z stoop: run b-22: no pass\n2024-01-01T00:00:02Z stoop: totals {\"commands\":2,\"ran\":2,\"skipped\":0,\"command_ms\":500}\n";
+        let e = parse_log(log, "example/project");
+        let s = serde_json::to_string(&e.commands).unwrap();
+        assert!(!s.contains("private"));
+        assert!(e.commands.iter().all(|c| c["ms"].is_null()));
+    }
+    #[test]
+    fn plan_receipts_are_sanitized_and_shadow_is_retained() {
+        let l = b"stoop: ci-plan-v1 {\"what_if\":true,\"entry\":{\"job\":\"test\",\"name\":\"test\",\"key\":\"job-1\",\"decision\":\"run\",\"would_skip\":true,\"reason\":\"changed /private\",\"log\":\"https://evil.example/token\"}}\n";
+        let e = parse_log(l, "example/project");
+        assert!(e.modes.contains(&true));
+        assert_eq!(e.plan[0]["reason"], "changed input");
+        assert!(e.plan[0]["log"].is_null());
+    }
+    #[test]
+    fn multiple_command_receipts_reconcile_only_unambiguous_remainder() {
+        let l = b"stoop: run first-1: no pass\nstoop: run second-2: changed input\nstoop: ci-time-v1 {\"key\":\"first-1\",\"ms\":12}\nstoop: totals {\"commands\":2,\"skipped\":0,\"exited_early\":0,\"untraced\":0,\"plain\":0,\"off\":0,\"ran\":0,\"recorded\":2,\"command_ms\":42}\n";
+        let e = parse_log(l, "example/project");
+        assert_eq!(e.commands[0]["ms"], 12);
+        assert_eq!(e.commands[0]["source"], "measured");
+        assert_eq!(e.commands[1]["ms"], 30);
+        assert_eq!(e.commands[1]["source"], "derived");
+        let l = b"stoop: run first-1: no pass\nstoop: run first-1: no pass\nstoop: ci-time-v1 {\"key\":\"first-1\",\"ms\":12}\nstoop: totals {\"commands\":2,\"skipped\":0,\"exited_early\":0,\"untraced\":0,\"plain\":0,\"off\":0,\"ran\":0,\"recorded\":2,\"command_ms\":42}\n";
+        let e = parse_log(l, "example/project");
+        assert!(e.commands[0]["ms"].is_null());
+    }
+    #[test]
+    fn extracts_primary_checkout_ansi_version_and_keyed_events() {
+        let l = b"2024-01-01T00:00:00.123Z \x1b[36m[command]/usr/bin/git log -1 --format=%H\x1b[0m\n2024-01-01T00:00:01.000Z 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n2024-01-01T00:00:02.000Z [command]/usr/bin/git log -1 --format=%H\n2024-01-01T00:00:03.000Z bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n2024-01-01T00:00:04.000Z stoop: 0.17.1 (linux), mode on, reader role, store cold\nstoop: skip check-1: 1 inputs unchanged since yesterday (8ms)\nstoop: replaying the log recorded yesterday\nstoop: shared a pass for check-1 (published)\n";
+        let e = parse_log(l, "example/project");
+        assert_eq!(
+            e.checkout.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(e.version.as_deref(), Some("0.17.1"));
+        assert_eq!(e.commands[0]["replay"], true);
+        assert_eq!(e.commands[0]["shared"], true);
+    }
+    #[test]
+    fn totals_job_maps_matrix_family_and_guards_not_double_counted() {
+        let l = b"stoop: skip check-1: 1 inputs unchanged since yesterday (1ms)\nstoop: guard-refusals {\"scopes\":[{\"counts\":{\"tracked-input/env-file\":2,\"tracked-input/secret.txt\":1}}]}\nstoop: totals {\"job\":\"test\",\"commands\":1,\"skipped\":1,\"ran\":0,\"recorded\":0,\"failed\":0,\"exited_early\":0,\"command_ms\":0,\"saved_ms\":0,\"lookup_ms\":1,\"would_skip\":0,\"would_skip_failed\":0,\"untraced\":0,\"plain\":0,\"off\":0,\"guard_refused\":{\"tracked-input/env-file\":2}}\n";
+        let e = parse_log(l, "example/project");
+        let wf = BTreeMap::from([(
+            "test".to_string(),
+            ("Test matrix".to_string(), vec!["prepare".to_string()]),
+        )]);
+        let (j, _) = build_job(
+            &json!({"id":1,"name":"Test (linux)","conclusion":"success"}),
+            Some(e),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            Some(&wf),
+        );
+        assert_eq!(j["family"], "test");
+        assert_eq!(j["needs"], json!(["prepare"]));
+        assert_eq!(j["guards"]["tracked-input/env-file"], 2);
+        assert!(j["guards"].get("tracked-input/secret.txt").is_none());
+        assert!(j["commands"][0]["guard"].is_null());
+    }
+    #[test]
+    fn totals_with_nested_guards_and_trailing_diagnostics() {
+        let l = b"stoop: run unit-1: no pass\nstoop: totals {\"commands\":1,\"ran\":0,\"recorded\":1,\"skipped\":0,\"exited_early\":0,\"untraced\":0,\"plain\":0,\"off\":0,\"command_ms\":42,\"guard_refused\":{\"tracked-input/credentials-name\":1},\"guard_refused_commands\":1}stoop: unrelated diagnostic {text}\n";
+        let e = parse_log(l, "example/project");
+        assert_eq!(e.totals.as_ref().unwrap()["commands"], 1);
+        assert_eq!(e.commands[0]["ms"], 42);
+        assert_eq!(e.guards["tracked-input/credentials-name"], 1);
+        assert_eq!(e.commands[0]["guard"], "tracked-input/credentials-name");
+        let ambiguous = String::from_utf8_lossy(l)
+            .replace("\"commands\":1", "\"commands\":2")
+            .replace(
+                "stoop: totals",
+                "stoop: run unit-2: changed input\nstoop: totals",
+            );
+        let e = parse_log(ambiguous.as_bytes(), "example/project");
+        assert_eq!(e.commands.len(), 2);
+        assert!(e.commands.iter().all(|c| c["guard"].is_null()));
+        assert!(leading_json("{\"commands\":1,\"guard_refused\":{\"tracked-input/env-file\":1,\"tracked-input/env-file\":2}}suffix").is_none());
+        assert!(leading_json("{\"commands\":1,\"commands\":2}suffix").is_none());
+    }
+    #[test]
+    fn checkout_ignores_untracked_baseline_but_rejects_real_conflicts() {
+        let sha_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let sha_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let tracked = parse_log(
+            format!("[command]git log -1 --format=%H\n{sha_a}\nstoop: run check-1: no pass\n")
+                .as_bytes(),
+            "example/project",
+        );
+        let unrelated = parse_log(
+            format!("[command]git log -1 --format=%H\n{sha_b}\n").as_bytes(),
+            "example/project",
+        );
+        let marker = parse_log(
+            format!("CI context checker checkout: {sha_b}; tested checkout: {sha_a}\n").as_bytes(),
+            "example/project",
+        );
+        let (checkout, conflict, tracked_only) =
+            observed_checkout(&[Some(tracked), Some(unrelated), Some(marker)]);
+        assert_eq!(checkout.as_deref(), Some(sha_a));
+        assert!(!conflict);
+        assert!(!tracked_only);
+        let tracked = parse_log(
+            format!("[command]git log -1 --format=%H\n{sha_a}\nstoop: run check-1: no pass\n")
+                .as_bytes(),
+            "example/project",
+        );
+        let other = parse_log(
+            format!("[command]git log -1 --format=%H\n{sha_b}\nstoop: run check-2: no pass\n")
+                .as_bytes(),
+            "example/project",
+        );
+        let (checkout, conflict, _) = observed_checkout(&[Some(tracked), Some(other)]);
+        assert!(checkout.is_none());
+        assert!(conflict);
+    }
+    #[test]
+    fn precise_single_command_and_timestamps() {
+        let l = b"stoop: run key-1: no pass\nstoop: totals {\"commands\":1,\"ran\":0,\"recorded\":1,\"skipped\":0,\"exited_early\":0,\"untraced\":0,\"plain\":0,\"off\":0,\"command_ms\":42}\n";
+        let e = parse_log(l, "example/project");
+        assert_eq!(e.commands[0]["ms"], 42);
+        assert_eq!(e.commands[0]["source"], "measured");
+        assert_eq!(
+            utc("2024-01-01T00:00:01Z").unwrap() - utc("2024-01-01T00:00:00Z").unwrap(),
+            1
+        );
+        assert!(utc("2023-02-29T00:00:00Z").is_none());
+    }
+}

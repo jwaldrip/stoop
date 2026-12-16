@@ -41,8 +41,9 @@ fn flags(text: &str) -> BTreeSet<String> {
 
 /// The `stoop <command>` words the guide names, for the words that are commands.
 fn commands(text: &str) -> BTreeSet<String> {
-    const COMMANDS: [&str; 10] = [
-        "run", "explain", "sh", "ls", "stats", "forget", "pull", "prune", "plan", "mcp",
+    const COMMANDS: &[&str] = &[
+        "run", "explain", "sh", "ls", "stats", "forget", "pull", "prune", "plan", "mcp", "ci",
+        "report", "relay",
     ];
     let mut found = BTreeSet::new();
     for (index, _) in text.match_indices("stoop ") {
@@ -141,12 +142,13 @@ fn the_guide_tool_returns_every_heading_of_the_shared_file() {
 #[test]
 fn every_command_and_flag_the_guide_names_exists_in_the_help() {
     let guide = guide_file();
-    let known = format!(
-        "{}\n{}\n{}",
+    let known = [
         help(&["--help"]),
         help(&["mcp", "--help"]),
-        help(&["plan", "--help"])
-    );
+        help(&["plan", "--help"]),
+        help(&["report", "ci", "--help"]),
+    ]
+    .join("\n");
     for command in commands(&guide) {
         assert!(
             known.contains(&format!("stoop {command}")) || known.contains(&format!("| {command}")),
