@@ -234,13 +234,15 @@ fn reconcile(run: &Value, repo: &str) -> Value {
             conflicts += 1;
             continue;
         }
+        // Run-only jobs can share the empty command set's key. They still
+        // disqualify a colliding proposal, but claim no savings themselves.
+        if first["would_skip"] != true {
+            continue;
+        }
         if names.get(name.as_str()).copied().unwrap_or(0) > 1
             || leg_keys.get(leg_key.as_str()).copied().unwrap_or(0) > 1
         {
             unverified += 1;
-            continue;
-        }
-        if first["would_skip"] != true {
             continue;
         }
         if state == "active" && first["decision"] != "skip" {
@@ -399,6 +401,21 @@ mod tests {
         let s = calc(&mut r);
         assert_eq!(s["planner_ms"], 0);
         assert_eq!(s["conflicts"], 1);
+    }
+    #[test]
+    fn run_only_collisions_count_only_against_proposed_savings() {
+        let mut r = report();
+        let fixed = json!({"job":"setup","name":"Setup","key":"job-a","decision":"run",
+            "would_skip":false,"commands":null,"log":null});
+        let mut check = fixed.clone();
+        check["job"] = json!("check");
+        check["name"] = json!("Check");
+        r["runs"][0]["plan"]["entries"] = json!([fixed, check]);
+        assert_eq!(calc(&mut r)["unverified"], 0);
+        r["runs"][0]["plan"]["entries"][0] = leg();
+        let s = calc(&mut r);
+        assert_eq!(s["unverified"], 1);
+        assert_eq!(s["planner_ms"], 0);
     }
     #[test]
     fn execution_conflicts_across_family_and_keeps_actual_savings() {
