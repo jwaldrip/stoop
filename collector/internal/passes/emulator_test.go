@@ -225,14 +225,14 @@ func TestSharedPassEmulators(t *testing.T) {
 	put("100", "11", a)
 	// A pre-upgrade row has no verification marker. A later verified log can
 	// replace that row's proof once without extending its retention or veto.
-	for _, contested := range []bool{false, true} {
+	// Each case has its own rate budget, since the fixture clock is fixed.
+	for _, repo := range []string{"501", "502"} {
+		contested := repo == "502"
+		h.Allowlist[repo] = RepoQuota
 		key := "legacy-repair"
-		if contested {
-			key = "legacy-contested"
-		}
-		legacy := makeEnv(key, "legacy", "100", "11")
-		put("100", "11", legacy)
-		legacyRef := db.Collection("repos").Doc("100").Collection("keys").Doc(key).Collection("passes").Doc(legacy.Signature)
+		legacy := makeEnv(key, "legacy", repo, "11")
+		put(repo, "11", legacy)
+		legacyRef := db.Collection("repos").Doc(repo).Collection("keys").Doc(key).Collection("passes").Doc(legacy.Signature)
 		if _, err := legacyRef.Update(ctx, []firestore.Update{{Path: "log_verified", Value: firestore.Delete}}); err != nil {
 			t.Fatal(err)
 		}
@@ -245,22 +245,22 @@ func TestSharedPassEmulators(t *testing.T) {
 			t.Fatal(err)
 		}
 		if contested {
-			if w := call("100", "33", "POST", "/v1/contradictions", map[string]any{"key": key, "signature": legacy.Signature}); w.Code != http.StatusNoContent {
+			if w := call(repo, "33", "POST", "/v1/contradictions", map[string]any{"key": key, "signature": legacy.Signature}); w.Code != http.StatusNoContent {
 				t.Fatalf("legacy contradiction: %d", w.Code)
 			}
 		}
 		logBytes := []byte("verified log bytes")
 		logHash := fmt.Sprintf("%x", blake3.Sum256(logBytes))
-		upload("100", "44", logHash, logBytes)
-		finish("100", "44", logHash)
+		upload(repo, "44", logHash, logBytes)
+		finish(repo, "44", logHash)
 		newProof := []byte(fmt.Sprintf(`{"v":9,"proof":{"created":%d,"log":{"v":1,"object":%q,"size":%d,"bytes":4}}}`, now.Unix(), logHash, len(logBytes)))
 		newHash := fmt.Sprintf("%x", blake3.Sum256(newProof))
-		upload("100", "44", newHash, newProof)
-		finish("100", "44", newHash)
+		upload(repo, "44", newHash, newProof)
+		finish(repo, "44", newHash)
 		replacement := legacy
 		replacement.ProofHash = newHash
 		replacement.RepairLogless = true
-		put("100", "44", replacement)
+		put(repo, "44", replacement)
 		after, err := legacyRef.Get(ctx)
 		if err != nil {
 			t.Fatal(err)

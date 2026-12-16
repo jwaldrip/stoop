@@ -218,7 +218,7 @@ proof 1 (0s ago):
 <section class="lines" id="ci">
   <div class="body">
     <h2>Reuse a pass on a fresh runner.</h2>
-    <p>Give a fresh runner access to checks that already passed. These examples use <a href="docs/ci.html#shared-passes">your own pass service</a>. Set <code>STOOP_PASS_URL</code> to its HTTPS origin. GitHub Actions also works with <a href="docs/getting-started.html#ci">just its cache and artifacts</a>.</p>
+    <p>Use Stoop 0.19.0 or later with <a href="docs/ci.html#shared-passes">your own pass service</a>. Set <code>STOOP_PASS_URL</code> to its HTTPS origin. GitHub Actions can also use <a href="docs/getting-started.html#ci">just its cache and artifacts</a>.</p>
     <div class="recipes" data-tabs>
       <div role="tablist" aria-label="CI provider">
         <button role="tab" id="r1" aria-controls="s1" aria-selected="true">GitHub Actions</button>
@@ -234,7 +234,7 @@ proof 1 (0s ago):
       <div class="panel" role="tabpanel" id="s2" aria-labelledby="r2">
         <h3 class="vh">GitLab CI</h3>
         {{recipe:gitlab}}
-        <p class="aside">Install Stoop on the runner. GitLab issues a job token for the audience you specify.</p>
+        <p class="aside">The job installs Stoop in the Rust image. GitLab issues a token for your service.</p>
       </div>
       <div class="panel" role="tabpanel" id="s3" aria-labelledby="r3">
         <h3 class="vh">CircleCI</h3>
@@ -311,7 +311,7 @@ proof 1 (0s ago):
     <ol class="contents">
       <li><span class="n">i</span><a href="docs/getting-started.html">Getting started</a><p>Install, the first run, reading <code>explain</code>.</p></li>
       <li><span class="n">ii</span><a href="docs/how-it-works.html">How it works</a><p>The overlay, proofs, keys, and reasons a run may not be recorded.</p></li>
-      <li><span class="n">iii</span><a href="docs/ci.html">CI recipes</a><p>GitHub Actions, GitLab CI, CircleCI, Buildkite, the cache directory and git sync.</p></li>
+      <li><span class="n">iii</span><a href="docs/ci.html">CI recipes</a><p>Connect GitHub Actions, GitLab CI, CircleCI and Buildkite to your pass service.</p></li>
       <li><span class="n">iv</span><a href="docs/cli.html">CLI reference</a><p>Every command, flag, variable and exit code.</p></li>
       <li><span class="n">v</span><a href="docs/mcp.html">Agent plugin and MCP server</a><p>Install the skills for Claude Code, Codex or omp, or connect another MCP client.</p></li>
       <li><span class="n">vi</span><a href="docs/stoopignore.html">.stoopignore</a><p>Paths whose reads don't count.</p></li>
