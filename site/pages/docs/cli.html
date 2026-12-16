@@ -19,6 +19,7 @@
     <tr><td><code>stoop pull [--sync git[:remote]]</code></td><td>Fetch proof refs from a <a href="ci.html#sync">Git-backed store</a>. The pass service does not use this command.</td></tr>
     <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
     <tr><td><code>stoop plan --ci</code></td><td>Check prior Actions jobs against command proofs. <code>--what-if</code> keeps every job. Experimental, on Unix only.</td></tr>
+    <tr><td><code>stoop ci verify --needs FILE</code></td><td>Check the plan, matrix outputs and dependency results against the original <a href="ci.html#dynamic-planning">inventory</a>. Repeat <code>--matrix JOB=FILE</code> for each generated matrix. <code>--format json</code> lists the omitted checks and their source logs.</td></tr>
     <tr><td><code>stoop plan [options]</code></td><td>Evaluate experimental GitHub Actions job skips. See <a href="ci.html#experimental-planning">the planner contract</a>.</td></tr>
     <tr><td><code>stoop mcp [--allow-run] [--root DIR]</code></td><td>Serve the MCP tools to an agent. See <a href="mcp.html">the MCP reference</a>.</td></tr>
     <tr><td><code>stoop prune [--sync git[:remote]] [--max-age DUR]</code></td><td>Delete published proofs older than <code>--max-age</code> (default 7d). Needs write access.</td></tr>
@@ -43,6 +44,7 @@
 <p>The store root, including an implicit <code>.stoop</code> directory, and every directory on its path are trusted and must not be replaced while stoop runs.</p>
 
 <h2 id="ci-report">Read a CI run</h2>
+<p>Available in Stoop 0.19.0 and later. The source runs may use older versions. Their logs determine which measurements the report can show.</p>
 <p>Use <code>stoop report ci</code> to see which jobs started, which commands ran and which proofs Stoop reused. Give it the first GitHub Actions run ID and, optionally, a later run from the same repository. Append <code>:ATTEMPT</code> to select an attempt. The command reads GitHub with <code>gh</code> and never reruns the checks.</p>
 <pre><code>stoop report ci --repo "$REPO" --run "$PR_RUN" --compare "$QUEUE_RUN" --output ci.html</code></pre>
 <p>Open the file in a browser. It works offline. Jobs that started and then skipped every command still used a runner. The plan view separates those from decisions made before startup. Missing logs can leave individual timings or decisions unknown. The sum of parallel job times is not elapsed workflow time.</p>
