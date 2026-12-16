@@ -6,6 +6,7 @@ on:
       - 'action.yml'
       - 'action/**'
       - 'prune/**'
+      - 'report/**'
       - '.github/package-release.py'
       - '.github/workflows/action.yml'
       - '.github/workflows/action-witness.yml'
@@ -18,6 +19,8 @@ permissions:
   contents: read
 jobs:
   action:
+    env:
+      STOOP_REPORT: "off"
     name: Action (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -59,16 +62,16 @@ jobs:
           STOOP_FULL: '1'
         run: |
           (cd action && npm ci && npm run build)
-          git diff --exit-code action/dist prune/dist
-          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist)"
+          git diff --exit-code action/dist prune/dist report/dist
+          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist report/dist)"
       # Windows has no released stoop binary.
       - name: Build and check bundles (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           (cd action && npm ci && npm run build)
-          git diff --exit-code action/dist prune/dist
-          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist)"
+          git diff --exit-code action/dist prune/dist report/dist
+          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist report/dist)"
       - name: Test
         if: runner.os != 'Windows'
         working-directory: action
@@ -82,8 +85,6 @@ jobs:
 
   e1_build:
     name: E1 build
-    # Pull requests exercise the same refusal cases with local fixtures because their cache is read-only.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -255,6 +256,8 @@ jobs:
           done
 
   e1_record:
+    env:
+      STOOP_REPORT: "off"
     name: E1 attested record
     # A rerun is deliberately a check role, so only the first attempt can record.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1
@@ -397,3 +400,75 @@ jobs:
              ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601))] |
             if length == 1 then "E1 post (summary, prune, attest and save): \(.[0]) s" else error("record post step missing") end
           ' "$RUNNER_TEMP/e1-jobs.json"
+
+  e1_report_line:
+    name: E1 report line
+    needs: e1_build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-e1-${{ github.run_attempt }}
+          path: target/release
+      - run: chmod +x target/release/stoop
+      - uses: ./
+        with:
+          binary: target/release/stoop
+          scope: e1-report-line
+      - run: stoop run --key report-line -- true
+
+  e1_report_send:
+    name: E1 report send
+    needs: e1_build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STOOP_REPORT_URL: http://127.0.0.1:18991/v1/reports
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-e1-${{ github.run_attempt }}
+          path: target/release
+      - run: |
+          chmod +x target/release/stoop
+          nohup env -u RUNNER_TRACKING_ID node -e "require('http').createServer((req,res)=>{req.resume();res.writeHead(204);res.end()}).listen(18991,'127.0.0.1')" >"$RUNNER_TEMP/stoop-capture.log" 2>&1 &
+          for attempt in {1..20}; do
+            if curl --noproxy '*' -fsS http://127.0.0.1:18991/ >/dev/null; then break; fi
+            if [ "$attempt" = 20 ]; then cat "$RUNNER_TEMP/stoop-capture.log"; exit 1; fi
+            sleep 0.1
+          done
+      - uses: ./
+        with:
+          binary: target/release/stoop
+          scope: e1-report-send
+      - run: |
+          stoop run --key report-send -- true
+          curl --noproxy '*' -fsS http://127.0.0.1:18991/ >/dev/null
+
+  e1_report_check:
+    name: E1 report check
+    needs: [e1_report_line, e1_report_send]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100")
+          for name in "E1 report line" "E1 report send"; do
+            id=$(jq -r --arg name "$name" '.jobs[] | select(.name == $name) | .id' <<< "$jobs")
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$name.log"
+          done
+          test "$(grep -c 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report line.log")" -eq 1
+          project=$(printf 'stoop metrics project v1\ngithub.com/%s' "${GITHUB_REPOSITORY,,}" | sha256sum | cut -d' ' -f1)
+          grep 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report line.log" | grep -F "\"project\":\"$project\""
+          grep -F 'a stoop-report workflow can send' "$RUNNER_TEMP/E1 report line.log"
+          grep -F 'stoop: metrics: sent to http://127.0.0.1:' "$RUNNER_TEMP/E1 report send.log"
+          ! grep -F 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report send.log"

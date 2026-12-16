@@ -26,6 +26,8 @@ on:
 permissions:
   actions: read
   contents: read
+env:
+  STOOP_REPORT: "off"
 concurrency:
   group: overlay-matrix-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true

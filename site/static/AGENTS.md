@@ -103,7 +103,7 @@ For GitHub Actions, GitLab CI, CircleCI and Buildkite, use https://stoop.build/d
 
 CI ledger rows are advisory and can be changed by a same-user process. On Windows the ledger is a no-op, `summary` and `prune --local` exit 2, and `stoop sh` publishes no job journal. See https://stoop.build/docs/cli.html#ci-ledger.
 
-stoop sends no metrics unless a job sets `STOOP_REPORT`, and only from GitHub Actions. Where a repository's CI sets it, `STOOP_REPORT=off` on the job, or on any step that runs stoop, stops stoop sending that job's report. `DO_NOT_TRACK=1` stops it too, but setting or clearing it re-records proofs. The hosted collector counts reports only from the repositories it admits and refuses the rest. See https://stoop.build/docs/privacy.html#reports.
+On github.com Actions, stoop reports job counts at the end of the job by default. Set `STOOP_REPORT=off` or `DO_NOT_TRACK=1` on the job and its reporter to stop reporting. Setting or clearing `DO_NOT_TRACK` re-records proofs. The hosted collector accepts authenticated reports unless the repository or owner is denied. See https://stoop.build/docs/privacy.html#reports.
 
 ## The changed-unit placeholder
 

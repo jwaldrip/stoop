@@ -8,6 +8,26 @@ import (
 	"testing"
 )
 
+func TestSharedReportVectors(t *testing.T) {
+	data, err := os.ReadFile("../../schema/report-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vectors []struct {
+		Valid bool   `json:"valid"`
+		Body  string `json:"body"`
+	}
+	if err := json.Unmarshal(data, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	for _, vector := range vectors {
+		_, err := Decode([]byte(vector.Body))
+		if (err == nil) != vector.Valid {
+			t.Errorf("Decode(%q): %v", vector.Body, err)
+		}
+	}
+}
+
 func validReport() Report {
 	return Report{V: 1, Source: GitHubActions, Report: strings.Repeat("a", 32), Seq: 1, Project: strings.Repeat("b", 64), Counters: Counters{Checks: 2, Skipped: 1, SavedMS: 10, LargestSavedMS: 10}}
 }
@@ -53,19 +73,30 @@ func TestBoundsAndRules(t *testing.T) {
 		name   string
 		mutate func(*Report)
 	}{
-		{"version", func(r *Report) { r.V = 2 }}, {"source", func(r *Report) { r.Source = "other" }},
-		{"report", func(r *Report) { r.Report = strings.Repeat("A", 32) }}, {"project", func(r *Report) { r.Project = "abc" }},
-		{"seq-low", func(r *Report) { r.Seq = 0 }}, {"seq-high", func(r *Report) { r.Seq = 1_000_001 }},
+		{"version", func(r *Report) { r.V = 2 }},
+		{"source", func(r *Report) { r.Source = "other" }},
+		{"report", func(r *Report) { r.Report = strings.Repeat("A", 32) }},
+		{"project", func(r *Report) { r.Project = "abc" }},
+		{"seq-low", func(r *Report) { r.Seq = 0 }},
+		{"seq-high", func(r *Report) { r.Seq = 1_000_001 }},
 		{"dev-seq", func(r *Report) { r.Source = Developer; r.Seq = 2 }},
-		{"checks-low", func(r *Report) { r.Checks = 0 }}, {"checks-high", func(r *Report) { r.Checks = 1_000_001 }},
-		{"skip-low", func(r *Report) { r.Skipped = -1 }}, {"skip-high", func(r *Report) { r.Skipped = 3 }},
-		{"unknown-low", func(r *Report) { r.SkippedUnknown = -1 }}, {"unknown-high", func(r *Report) { r.SkippedUnknown = 2 }},
-		{"saved-low", func(r *Report) { r.SavedMS = -1 }}, {"saved-high", func(r *Report) { r.SavedMS = 604_800_001 }},
-		{"overhead-low", func(r *Report) { r.OverheadMS = -1 }}, {"overhead-high", func(r *Report) { r.OverheadMS = 604_800_001 }},
-		{"largest-low", func(r *Report) { r.LargestSavedMS = -1 }}, {"largest-high", func(r *Report) { r.SavedMS = 604_800_000; r.LargestSavedMS = 432_000_001 }},
+		{"checks-low", func(r *Report) { r.Checks = 0 }},
+		{"checks-high", func(r *Report) { r.Checks = 1_000_001 }},
+		{"skip-low", func(r *Report) { r.Skipped = -1 }},
+		{"skip-high", func(r *Report) { r.Skipped = 3 }},
+		{"unknown-low", func(r *Report) { r.SkippedUnknown = -1 }},
+		{"unknown-high", func(r *Report) { r.SkippedUnknown = 2 }},
+		{"saved-low", func(r *Report) { r.SavedMS = -1 }},
+		{"saved-high", func(r *Report) { r.SavedMS = 604_800_001 }},
+		{"overhead-low", func(r *Report) { r.OverheadMS = -1 }},
+		{"overhead-high", func(r *Report) { r.OverheadMS = 604_800_001 }},
+		{"largest-low", func(r *Report) { r.LargestSavedMS = -1 }},
+		{"largest-high", func(r *Report) { r.SavedMS = 604_800_000; r.LargestSavedMS = 432_000_001 }},
 		{"largest-over-sum", func(r *Report) { r.LargestSavedMS = 11 }},
-		{"age-low", func(r *Report) { r.LongestUnchangedS = -1 }}, {"age-high", func(r *Report) { r.LongestUnchangedS = 31_536_001 }},
-		{"inputs-low", func(r *Report) { r.InputsChecked = -1 }}, {"inputs-high", func(r *Report) { r.InputsChecked = 10_000_000_001 }},
+		{"age-low", func(r *Report) { r.LongestUnchangedS = -1 }},
+		{"age-high", func(r *Report) { r.LongestUnchangedS = 31_536_001 }},
+		{"inputs-low", func(r *Report) { r.InputsChecked = -1 }},
+		{"inputs-high", func(r *Report) { r.InputsChecked = 10_000_000_001 }},
 		{"saved-unknown", func(r *Report) { r.SkippedUnknown = 1 }},
 	}
 	for _, tc := range tests {
@@ -108,9 +139,11 @@ func TestValidUpperBounds(t *testing.T) {
 	r := Report{
 		V: 1, Source: GitHubActions, Report: strings.Repeat("a", 32),
 		Seq: 1_000_000, Project: strings.Repeat("b", 64),
-		Counters: Counters{Checks: 1_000_000, Skipped: 1_000_000, SkippedUnknown: 999_999,
+		Counters: Counters{
+			Checks: 1_000_000, Skipped: 1_000_000, SkippedUnknown: 999_999,
 			SavedMS: 604_800_000, OverheadMS: 604_800_000, LargestSavedMS: 432_000_000,
-			LongestUnchangedS: 31_536_000, InputsChecked: 10_000_000_000},
+			LongestUnchangedS: 31_536_000, InputsChecked: 10_000_000_000,
+		},
 	}
 	b, err := json.Marshal(r)
 	if err != nil {

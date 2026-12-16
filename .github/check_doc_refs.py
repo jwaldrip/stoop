@@ -12,18 +12,23 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ACTION = re.compile(r"jwaldrip/stoop@([^\s<`\"'&]*)")
+ACTION = re.compile(r"jwaldrip/stoop(?:/(prune|report))?@([^\s<`\"'&]*)(?:[ \t]+#\s*(v\d+\.\d+\.\d+))?")
 VERSION = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z")
 
 
-def check(paths, published_release):
+def check(paths, published_release, release_commit=None):
     errors = []
     count = 0
     for path in paths:
         for match in ACTION.finditer(path.read_text(encoding="utf-8")):
+            subaction, ref, version = match.groups()
+            if subaction and not ref:
+                continue
             count += 1
-            ref = match.group(1)
-            if not VERSION.fullmatch(ref):
+            if subaction and re.fullmatch(r"[0-9a-f]{40}", ref) and version:
+                if not published_release(version) or release_commit is None or release_commit(version) != ref:
+                    errors.append(f"{path}: {subaction} pin does not match published {version}")
+            elif not VERSION.fullmatch(ref):
                 errors.append(f"{path}: action ref {ref!r} is not a release tag")
             elif not published_release(ref):
                 errors.append(f"{path}: {ref} is not an existing published release tag")
@@ -60,7 +65,14 @@ def main():
             return False
         return release.get("tag_name") == tag and not release.get("draft", True) and bool(release.get("published_at"))
 
-    errors = check(paths, published_release)
+    def release_commit(tag):
+        result = subprocess.run(
+            ["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"],
+            cwd=ROOT, capture_output=True, text=True, check=False,
+        )
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    errors = check(paths, published_release, release_commit)
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1

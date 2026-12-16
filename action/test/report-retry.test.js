@@ -1,0 +1,100 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp, rm, writeFile, readFile} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {report} from '../src/report.js';
+import {projectFor} from '../src/lib/metrics-line.js';
+
+const body = JSON.stringify({v: 1, source: 'github-actions', report: '0'.repeat(32), seq: 1, project: projectFor('owner/repo'), checks: 1, skipped: 0, skipped_unknown: 0, saved_ms: 0, overhead_ms: 0, largest_saved_ms: 0, longest_unchanged_s: 0, inputs_checked: 0});
+
+async function fixture(fn) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-'));
+  try {
+    const file = path.join(dir, 'event');
+    await writeFile(file, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {id: 1, run_attempt: 2, head_repository: {full_name: 'owner/repo'}}}));
+    const env = {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: file, GITHUB_REPOSITORY: 'owner/repo'};
+    const calls = [];
+    const coreApi = {getInput: () => '', warning() {}, setSecret: (x) => calls.push(['secret', x]), getIDToken: async (x) => { calls.push(['token', x]); return 'token'; }, summary: {addTable() { return this; }, async write() { calls.push(['summary']); }}};
+    await fn({env, coreApi, calls});
+  } finally { await rm(dir, {recursive: true, force: true}); }
+}
+
+test('respects quota and skips cross-repository runs', () => fixture(async ({env, coreApi}) => {
+  let calls = 0;
+  const fetcher = async () => { calls++; return Response.json({jobs: [{id: 1}]}, {headers: {'x-ratelimit-remaining': '299'}}); };
+  await report({env, coreApi, fetcher});
+  assert.equal(calls, 1);
+  env.GITHUB_REPOSITORY = 'other/repo';
+  await report({env, coreApi, fetcher});
+  assert.equal(calls, 1);
+  env.STOOP_REPORT = 'off';
+  await report({env, coreApi, fetcher});
+  assert.equal(calls, 1);
+}));
+
+test('refreshes a rejected OIDC token once', () => fixture(async ({env, coreApi, calls}) => {
+  let posts = 0;
+  const fetcher = async (url) => {
+    url = String(url);
+    if (url.includes('/attempts/')) return Response.json({jobs: [{id: 1, status: 'completed', conclusion: 'success', steps: [{name: 'stoop'}], check_run_url: 'https://api.github.com/check-runs/5'}]});
+    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    return new Response(null, {status: ++posts === 1 ? 401 : 204});
+  };
+  const result = await report({env, coreApi, fetcher, sleep: async () => {}});
+  assert.equal(result.reported, 1);
+  assert.equal(calls.filter(([kind, audience]) => kind === 'token' && audience.endsWith('/v1/reports')).length, 2);
+}));
+
+test('stops after five consecutive report refusals', () => fixture(async ({env, coreApi}) => {
+  let posts = 0;
+  const jobs = Array.from({length: 7}, (_, i) => ({id: i + 1, status: 'completed', conclusion: 'success', steps: [{name: 'stoop'}], check_run_url: `https://api.github.com/check-runs/${i + 1}`}));
+  const fetcher = async (url) => {
+    url = String(url);
+    if (url.includes('/attempts/')) return Response.json({jobs});
+    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    posts++;
+    return new Response(null, {status: 403});
+  };
+  const result = await report({env, coreApi, fetcher, sleep: async () => {}});
+  assert.equal(posts, 5);
+  assert.equal(result.refused, 5);
+}));
+
+test('gives up after three retries on rate limiting', () => fixture(async ({env, coreApi}) => {
+  let posts = 0;
+  const delays = [];
+  const fetcher = async (url) => {
+    url = String(url);
+    if (url.includes('/attempts/')) return Response.json({jobs: [{id: 1, status: 'completed', conclusion: 'failure', steps: [{name: 'stoop'}], check_run_url: 'https://api.github.com/check-runs/5'}]});
+    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    posts++;
+    return new Response(null, {status: 429, headers: {'retry-after': '120'}});
+  };
+  const result = await report({env, coreApi, fetcher, sleep: async (ms) => delays.push(ms)});
+  assert.equal(posts, 4);
+  assert.deepEqual(delays, [60000, 60000, 60000]);
+  assert.equal(result.failed, 1);
+}));
+
+test('retries transient collector responses and masks the claim before uploading', () => fixture(async ({env, coreApi, calls}) => {
+  coreApi.getInput = (key) => key === 'claim' ? 'true' : '';
+  let posts = 0;
+  const artifact = {async uploadArtifact(name, files, root, options) {
+    assert.equal(name, 'stoop-badge'); assert.equal(options.retentionDays, 1);
+    assert.equal(JSON.parse(await readFile(files[0])).badge, 'a'.repeat(26));
+    assert.deepEqual(calls.at(-1), ['secret', 'a'.repeat(26)]);
+  }};
+  const fetcher = async (url) => {
+    url = String(url);
+    if (url.includes('/attempts/')) return Response.json({jobs: [{id: 1, status: 'completed', conclusion: 'success', steps: [{name: 'stoop'}], check_run_url: 'https://api.github.com/check-runs/5'}]});
+    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    if (url.endsWith('/v1/claim')) return Response.json({badge: 'a'.repeat(26)});
+    posts++;
+    return posts === 1 ? new Response(null, {status: 429, headers: {'retry-after': '1'}}) : new Response(null, {status: 204});
+  };
+  const result = await report({env, coreApi, fetcher, artifact, sleep: async () => {}});
+  assert.equal(result.reported, 1);
+  assert.equal(posts, 2);
+  assert.ok(calls.some((x) => x[0] === 'token' && x[1] === 'https://metrics.stoop.build'));
+}));
