@@ -1,0 +1,152 @@
+import {createHash} from 'node:crypto';
+
+const ENDPOINT = 'https://reports.stoop.build/v1/runs';
+const MAX_TIME = 4_320_000_000_000;
+const MAX_COUNT = 1_000_000;
+const events = new Set(['push', 'pull_request', 'pull_request_target', 'merge_group', 'schedule', 'workflow_dispatch']);
+const conclusions = new Set(['success', 'failure', 'cancelled', 'timed_out', 'skipped', 'neutral', 'action_required', 'startup_failure']);
+const decisions = new Set(['run', 'skip', 'early', 'unknown']);
+const savingsKeys = ['realized_ms', 'planner_ms', 'post_launch_ms', 'projected_ms', 'overlap_commands', 'unknown', 'unverified', 'conflicts'];
+
+function number(value, max = Number.MAX_SAFE_INTEGER) {
+  if (!Number.isSafeInteger(value) || value < 0 || value > max) throw new Error('invalid hosted measurement');
+  return value;
+}
+function positive(value, max) {
+  const n = number(value, max);
+  if (!n) throw new Error('invalid hosted identity');
+  return n;
+}
+function timestamp(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value)) throw new Error('invalid run time');
+  const ms = Date.parse(value);
+  if (!Number.isSafeInteger(ms) || ms < 0 || new Date(ms).toISOString() !== value.replace('Z', '.000Z')) throw new Error('invalid run time');
+  return ms / 1000;
+}
+function add(a, b, max) { return number(a + b, max); }
+function nullableTime(value) { return value == null ? null : number(value, MAX_TIME); }
+
+// Both ref namespaces must be readable; an error is not evidence that a ref is absent.
+export async function resolvePushRef(metadata, repo, api) {
+  if (metadata.event !== 'push' || typeof metadata.head_branch !== 'string' ||
+      !metadata.head_branch || metadata.head_branch.length > 1024 || /[\u0000-\u001f\u007f]/.test(metadata.head_branch)) return 'other';
+  const name = metadata.head_branch;
+  try {
+    const find = async (kind) => {
+      const pages = await api(`repos/${repo}/git/matching-refs/${kind}/${encodeURIComponent(name)}`, true);
+      if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error('invalid refs');
+      return pages.flat().filter((ref) => ref?.ref === `refs/${kind}/${name}`);
+    };
+    const [heads, tags] = await Promise.all([find('heads'), find('tags')]);
+    if (heads.length + tags.length !== 1) return 'other';
+    const ref = (heads[0] || tags[0]).object;
+    if (!ref || typeof ref.sha !== 'string' || !/^[a-f0-9]{40}$/.test(ref.sha)) return 'other';
+    if (heads.length) return ref.type === 'commit' && ref.sha === metadata.head_sha ? 'branch' : 'other';
+    if (ref.type === 'commit') return ref.sha === metadata.head_sha ? 'tag' : 'other';
+    if (ref.type !== 'tag') return 'other';
+    const tag = await api(`repos/${repo}/git/tags/${ref.sha}`);
+    return tag?.object?.type === 'commit' && tag.object.sha === metadata.head_sha ? 'tag' : 'other';
+  } catch {
+    return 'other';
+  }
+}
+
+// Project only counters and fixed enums. No job metadata or raw command keys are copied.
+export function hostedRecord({document, metadata, repoId, mode, includeCommands, pushRefKind = 'other'}) {
+  if (!['public', 'private'].includes(mode) || !Number.isSafeInteger(repoId) || repoId < 1 ||
+      document?.schema !== 'stoop.ci.report/1' || !Array.isArray(document.runs) || document.runs.length !== 1) throw new Error('invalid hosted report');
+  const report = document.runs[0];
+  const run = {
+    id: positive(metadata.id), attempt: positive(metadata.run_attempt, 10000), workflow_id: positive(metadata.workflow_id),
+    head_sha: metadata.head_sha, event: events.has(metadata.event) ? metadata.event : 'other', ref_kind: 'other', pr_number: null,
+    started_at: timestamp(metadata.run_started_at), updated_at: timestamp(metadata.updated_at),
+    conclusion: conclusions.has(metadata.conclusion) ? metadata.conclusion : 'other',
+  };
+  if (!/^[a-f0-9]{40}$/.test(run.head_sha) || run.updated_at < run.started_at ||
+      report.id !== run.id || report.attempt !== run.attempt || report.sha !== run.head_sha) throw new Error('run identity mismatch');
+  const pr = Array.isArray(metadata.pull_requests) && metadata.pull_requests.length === 1 ? metadata.pull_requests[0]?.number : null;
+  const branch = typeof metadata.head_branch === 'string' ? metadata.head_branch : '';
+  const queue = /^gh-readonly-queue\/[^/]+\/pr-([1-9]\d*)-[A-Za-z0-9]+$/.exec(branch);
+  if (queue) { run.ref_kind = 'merge_queue'; run.pr_number = positive(Number(queue[1])); }
+  else if (pr != null) { run.ref_kind = 'pull_request'; run.pr_number = positive(pr); }
+  else if (metadata.event === 'push' && ['branch', 'tag'].includes(pushRefKind)) run.ref_kind = pushRefKind;
+  if (!Array.isArray(report.jobs) || report.jobs.length > 10000) throw new Error('invalid job count');
+  const totals = {jobs: report.jobs.length, tracked: 0, partial: 0, unavailable: 0, untracked: 0, not_run: 0, pending: 0,
+    commands: 0, skipped: 0, ran: 0, exited_early: 0, failed: 0, command_ms: 0, lookup_ms: 0, runner_ms: 0};
+  const coverage = {complete: 'tracked', partial: 'partial', unavailable: 'unavailable', untracked: 'untracked', 'not-run': 'not_run', pending: 'pending'};
+  const commands = includeCommands ? [] : null;
+  let truncated = false;
+  for (const job of report.jobs) {
+    if (!Object.hasOwn(coverage, job?.coverage)) throw new Error('invalid job coverage');
+    totals[coverage[job.coverage]]++;
+    if (job.seconds != null) totals.runner_ms = add(totals.runner_ms, number(job.seconds, MAX_TIME / 1000) * 1000, MAX_TIME);
+    if (job.totals != null) {
+      const t = job.totals;
+      // Missing counters on partial evidence are unknown, not executions.
+      if (t.commands != null) {
+        const n = number(t.commands, MAX_COUNT);
+        const skipped = t.skipped == null ? 0 : number(t.skipped, MAX_COUNT);
+        const early = t.exited_early == null ? 0 : number(t.exited_early, MAX_COUNT);
+        if (skipped + early > n) throw new Error('invalid execution counts');
+        totals.commands = add(totals.commands, n, MAX_COUNT);
+        totals.skipped = add(totals.skipped, skipped, MAX_COUNT);
+        totals.exited_early = add(totals.exited_early, early, MAX_COUNT);
+        if (t.skipped != null && t.exited_early != null) totals.ran = add(totals.ran, n - skipped - early, MAX_COUNT);
+        totals.failed = add(totals.failed, t.failed == null ? 0 : number(t.failed, MAX_COUNT), MAX_COUNT);
+      }
+      for (const key of ['command_ms', 'lookup_ms']) {
+        if (t[key] != null) totals[key] = add(totals[key], number(t[key], MAX_TIME), MAX_TIME);
+      }
+    }
+    if (commands && job.commands != null) {
+      if (!Array.isArray(job.commands)) throw new Error('invalid commands');
+      for (const entry of job.commands) {
+        if (commands.length === 1024) { truncated = true; break; }
+        if (typeof entry?.key !== 'string' || !/^[A-Za-z0-9_./-]{1,256}$/.test(entry.key)) throw new Error('invalid command key');
+        commands.push({cmd: createHash('sha256').update(`stoop hosted command v1\n${repoId}\n${entry.key}`).digest('hex').slice(0, 32),
+          decision: decisions.has(entry.decision) ? entry.decision : 'unknown',
+          ms: nullableTime(entry.ms), lookup_ms: nullableTime(entry.lookup_ms), prior_ms: nullableTime(entry.prior_ms)});
+      }
+    }
+  }
+  if (totals.pending !== report.pending || totals.skipped + totals.ran + totals.exited_early > totals.commands || totals.failed > totals.commands) throw new Error('inconsistent totals');
+  const savings = {};
+  for (const key of savingsKeys) savings[key] = number(report.savings?.[key], key.endsWith('_ms') ? MAX_TIME : MAX_COUNT);
+  if (savings.realized_ms !== savings.planner_ms + savings.post_launch_ms) throw new Error('inconsistent savings');
+  if (savings.post_launch_ms > 0 && totals.skipped + totals.exited_early === 0) throw new Error('unsubstantiated savings');
+  const record = {v: 1, mode, run, totals, savings, commands, truncated};
+  if (Buffer.byteLength(JSON.stringify(record)) > 256 * 1024) throw new Error('hosted record too large');
+  return record;
+}
+
+export async function publishHosted({env, coreApi, execute, fetcher = fetch, token, repo, source, document, mode, includeCommands}) {
+  if (mode === 'off' || env.DO_NOT_TRACK) return false;
+  if (!['public', 'private'].includes(mode) || env.GITHUB_EVENT_NAME !== 'workflow_run' || !source.event ||
+      source.event.repository?.full_name !== repo) throw new Error('untrusted publishing context');
+  const child = {...env, GH_TOKEN: token};
+  const api = async (endpoint, paginate = false) => {
+    const result = await execute('gh', paginate ? ['api', '--paginate', '--slurp', endpoint] : ['api', endpoint],
+      {env: child, windowsHide: true, timeout: 30000, maxBuffer: 4 * 1024 * 1024});
+    return JSON.parse(result.stdout);
+  };
+  const repository = await api(`repos/${repo}`);
+  if (!Number.isSafeInteger(repository.id) || repository.id < 1 || String(repository.id) !== env.GITHUB_REPOSITORY_ID ||
+      repository.full_name !== repo || source.event.repository?.id !== repository.id ||
+      !Number.isSafeInteger(source.event.workflow_run.head_repository?.id) || source.event.workflow_run.head_repository.id < 1 ||
+      String(source.event.workflow_run.id) !== source.id || String(source.event.workflow_run.run_attempt) !== source.attempt ||
+      typeof repository.default_branch !== 'string' ||
+      env.GITHUB_WORKFLOW_REF !== `${repo}/.github/workflows/stoop-report.yml@refs/heads/${repository.default_branch}`) throw new Error('untrusted reporting workflow');
+  const metadata = await api(`repos/${repo}/actions/runs/${source.id}/attempts/${source.attempt}`);
+  if (String(metadata.id) !== source.id || String(metadata.run_attempt) !== source.attempt ||
+      metadata.repository?.id !== repository.id || metadata.head_repository?.id !== source.event.workflow_run.head_repository.id ||
+      metadata.head_repository?.full_name !== source.event.workflow_run.head_repository.full_name ||
+      metadata.workflow_id !== source.event.workflow_run.workflow_id ||
+      metadata.head_sha !== source.event.workflow_run.head_sha || metadata.status !== 'completed') throw new Error('source run mismatch');
+  const pushRefKind = await resolvePushRef(metadata, repo, api);
+  const record = hostedRecord({document, metadata, repoId: repository.id, mode, includeCommands, pushRefKind});
+  const oidc = await coreApi.getIDToken(ENDPOINT);
+  const response = await fetcher(ENDPOINT, {method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30000),
+    headers: {'content-type': 'application/json', authorization: `Bearer ${oidc}`}, body: JSON.stringify(record)});
+  if (response.status !== 204) throw new Error('hosted publication failed');
+  return true;
+}

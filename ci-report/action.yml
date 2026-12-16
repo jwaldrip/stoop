@@ -1,0 +1,24 @@
+name: stoop CI report
+description: Attach a report for the current workflow attempt
+inputs:
+  github-token:
+    description: GitHub token with actions read permission
+    default: ${{ github.token }}
+  binary:
+    description: Path to a compatible Stoop binary, or empty to install the verified release
+    default: ''
+  retention-days:
+    description: Artifact retention in days (1 to 90)
+    default: '7'
+  publish:
+    description: Hosted report visibility (off, public, or private)
+    default: 'off'
+  publish-commands:
+    description: Include hashed command measurements in the hosted report
+    default: 'false'
+outputs:
+  artifact-id:
+    description: ID of the uploaded report artifact
+runs:
+  using: node24
+  main: dist/main.cjs
