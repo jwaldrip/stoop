@@ -432,6 +432,7 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
     let mut times: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
     let mut expecting_checkout = false;
+    let mut other_checkouts = BTreeSet::new();
     let mut replay_count = 0usize;
     for raw_line in String::from_utf8_lossy(bytes).lines() {
         let cleaned;
@@ -456,18 +457,32 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         });
         if expecting_checkout {
             let sha = body.trim().trim_matches(|c| c == '\'' || c == '"');
-            if valid_sha(sha) && e.checkout.is_none() {
-                e.checkout = Some(sha.to_ascii_lowercase());
+            if valid_sha(sha) {
+                if e.checkout.is_none() {
+                    e.checkout = Some(sha.to_ascii_lowercase());
+                } else {
+                    other_checkouts.insert(sha.to_ascii_lowercase());
+                }
             }
             expecting_checkout = false;
         }
-        if e.checkout.is_none() && body.contains("git log -1 --format=%H") {
+        if body.contains("git log -1 --format=%H") {
             expecting_checkout = true;
         }
         if let Some(rest) = body.strip_prefix("CI context checker checkout: ") {
             if let Some((checker, tested)) = rest.split_once("; tested checkout: ") {
                 if valid_sha(checker) && valid_sha(tested) {
-                    e.tested.insert(tested.to_ascii_lowercase());
+                    let tested = tested.to_ascii_lowercase();
+                    // A tracked gate can check out its protected code first. Reattribute
+                    // only when this job's own log corroborates both sides of the pair.
+                    if e.checkout
+                        .as_ref()
+                        .is_some_and(|sha| sha.eq_ignore_ascii_case(checker))
+                        && other_checkouts.contains(&tested)
+                    {
+                        e.checkout = Some(tested.clone());
+                    }
+                    e.tested.insert(tested);
                 }
             }
         }
@@ -1063,8 +1078,7 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
         }
     });
     let evidence = evidence.into_inner().map_err(|_| "Log collection failed")?;
-    // Only jobs carrying Stoop evidence are observations of the tracked checkout.
-    // Other jobs may deliberately check out a policy baseline before the tested tree.
+    // Reconcile the tested tree across tracked jobs and explicit checkout receipts.
     let (checkout, checkout_conflict, tracked_only) = observed_checkout(&evidence);
     let wf = checkout.as_ref().and_then(|sha| {
         let load = |path: &str| {
@@ -1341,6 +1355,24 @@ mod tests {
         let (checkout, conflict, _) = observed_checkout(&[Some(tracked), Some(other)]);
         assert!(checkout.is_none());
         assert!(conflict);
+    }
+    #[test]
+    fn tracked_gate_requires_both_checkouts_before_discarding_its_baseline() {
+        let base = "b".repeat(40);
+        let head = "a".repeat(40);
+        let other = "c".repeat(40);
+        let check = |checker: &str, second: &str| {
+            let log = format!(
+                "[command]git log -1 --format=%H\n{base}\n\
+                 [command]git log -1 --format=%H\n{second}\n\
+                 CI context checker checkout: {checker}; tested checkout: {head}\n\
+                 stoop: run full check-1 (always)\nstoop: totals {{\"commands\":1}}\n"
+            );
+            observed_checkout(&[Some(parse_log(log.as_bytes(), "example/project"))])
+        };
+        assert_eq!(check(&base, &head), (Some(head.clone()), false, false));
+        assert_eq!(check(&base, &other), (None, true, false));
+        assert_eq!(check(&other, &head), (None, true, false));
     }
     #[test]
     fn precise_single_command_and_timestamps() {
