@@ -28,8 +28,10 @@ enum Mode {
 
 fn default_mode() -> Mode {
     if place::place() == place::Place::GitHubActions
-        && std::env::var("GITHUB_SERVER_URL")
-            .is_ok_and(|url| url.trim_end_matches('/').eq_ignore_ascii_case("https://github.com"))
+        && std::env::var("GITHUB_SERVER_URL").is_ok_and(|url| {
+            url.trim_end_matches('/')
+                .eq_ignore_ascii_case("https://github.com")
+        })
     {
         Mode::End
     } else {

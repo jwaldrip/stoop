@@ -77,9 +77,19 @@ fn unset_reporting_is_silent_outside_github_com() {
         &[],
         &[("CI", "true")],
         &[("SUDO_UID", "1")],
-        &[("ACT", "true"), ("GITHUB_ACTIONS", "true"), ("GITHUB_SERVER_URL", "https://github.com")],
-        &[("GITHUB_ACTIONS", "true"), ("GITHUB_SERVER_URL", "https://github.example")],
-        &[("GITHUB_ACTIONS", "true"), ("GITHUB_SERVER_URL", "https://example.ghe.com")],
+        &[
+            ("ACT", "true"),
+            ("GITHUB_ACTIONS", "true"),
+            ("GITHUB_SERVER_URL", "https://github.com"),
+        ],
+        &[
+            ("GITHUB_ACTIONS", "true"),
+            ("GITHUB_SERVER_URL", "https://github.example"),
+        ],
+        &[
+            ("GITHUB_ACTIONS", "true"),
+            ("GITHUB_SERVER_URL", "https://example.ghe.com"),
+        ],
     ];
     for values in cases {
         let fixture = Fixture::new();

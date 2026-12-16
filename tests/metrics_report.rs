@@ -288,7 +288,9 @@ fn missing_oidc_disables_reporting_without_network() {
         }
         let output = command.output().unwrap();
         success(&output);
-        assert!(stderr(&output).contains("a stoop-report workflow can send its stoop: metrics-v1 line"));
+        assert!(
+            stderr(&output).contains("a stoop-report workflow can send its stoop: metrics-v1 line")
+        );
         assert!(!stderr(&output).contains("grant id-token"));
         let stdout = String::from_utf8_lossy(&output.stdout);
         if dry {
@@ -451,10 +453,12 @@ fn default_github_reports_and_failed_end_emits_once() {
         let server = Capture::new(status);
         let fixture = Fixture::new();
         fixture.seed();
-        let output = fixture.command(&server.url)
+        let output = fixture
+            .command(&server.url)
             .env("GITHUB_SERVER_URL", "https://GitHub.com/")
             .args(["report", "--quiet"])
-            .output().unwrap();
+            .output()
+            .unwrap();
         success(&output);
         let stdout = String::from_utf8_lossy(&output.stdout);
         if status == 503 {
@@ -465,9 +469,12 @@ fn default_github_reports_and_failed_end_emits_once() {
             assert!(stdout.is_empty());
             assert_eq!(server.requests().len(), 1);
         }
-        let second = fixture.command(&server.url)
+        let second = fixture
+            .command(&server.url)
             .env("GITHUB_SERVER_URL", "https://github.com")
-            .args(["report", "--quiet"]).output().unwrap();
+            .args(["report", "--quiet"])
+            .output()
+            .unwrap();
         assert!(second.stdout.is_empty());
         assert!(!stderr(&second).contains("nothing to send"));
     }
