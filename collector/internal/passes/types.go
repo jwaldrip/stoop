@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 )
 
 const (
@@ -37,24 +37,30 @@ type Probe struct {
 	Content string `json:"content"`
 }
 type Origin struct {
-	RepositoryID   string `json:"-" firestore:"repository_id"`
-	RunID          string `json:"run_id" firestore:"run_id"`
-	RunAttempt     int64  `json:"run_attempt" firestore:"run_attempt"`
-	JobWorkflowRef string `json:"-" firestore:"job_workflow_ref"`
-	WorkflowSHA    string `json:"-" firestore:"workflow_sha"`
-	Event          string `json:"-" firestore:"event"`
-	Ref            string `json:"-" firestore:"ref"`
-	SHA            string `json:"-" firestore:"sha"`
-	Actor          string `json:"-" firestore:"actor"`
+	RepositoryID   string          `json:"-" firestore:"repository_id"`
+	RunID          string          `json:"run_id" firestore:"run_id"`
+	RunAttempt     int64           `json:"run_attempt" firestore:"run_attempt"`
+	JobWorkflowRef string          `json:"-" firestore:"job_workflow_ref"`
+	WorkflowSHA    string          `json:"-" firestore:"workflow_sha"`
+	Event          string          `json:"-" firestore:"event"`
+	Ref            string          `json:"-" firestore:"ref"`
+	SHA            string          `json:"-" firestore:"sha"`
+	Actor          string          `json:"-" firestore:"actor"`
+	Provider       ciauth.Provider `json:"-" firestore:"provider"`
+	Issuer         string          `json:"-" firestore:"issuer"`
+	JobID          string          `json:"-" firestore:"job_id"`
+	ConfigRef      string          `json:"-" firestore:"config_ref"`
 }
 type Envelope struct {
-	Key        string  `json:"key"`
-	Signature  string  `json:"signature"`
-	Pathset    Pathset `json:"pathset"`
-	Content    string  `json:"content"`
-	ProofHash  string  `json:"proof_hash"`
-	Created    uint64  `json:"created"`
-	DurationMS *uint64 `json:"duration_ms"`
+	Key           string  `json:"key"`
+	Signature     string  `json:"signature"`
+	Pathset       Pathset `json:"pathset"`
+	Content       string  `json:"content"`
+	ProofHash     string  `json:"proof_hash"`
+	Created       uint64  `json:"created"`
+	DurationMS    *uint64 `json:"duration_ms"`
+	RepairLogless bool    `json:"repair_logless,omitempty"`
+	logConfirmed  bool
 }
 type Pass struct {
 	Signature   string  `json:"signature" firestore:"signature"`
@@ -75,7 +81,7 @@ type CandidatePage struct {
 }
 
 type Verifier interface {
-	Verify(context.Context, string) (oidc.Identity, error)
+	Verify(context.Context, string) (ciauth.Identity, error)
 }
 type UploadReservation struct {
 	Size        int64     `firestore:"size"`

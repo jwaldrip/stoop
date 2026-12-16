@@ -16,6 +16,8 @@ pub(crate) struct Entry {
     pub reason: Option<String>,
     pub gated: bool,
     #[serde(skip)]
+    pub transport: String,
+    #[serde(skip)]
     pub matrix: Option<Value>,
 }
 
@@ -26,6 +28,10 @@ pub(crate) struct Leg {
     pub commands: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unresolved: Option<String>,
+    #[serde(skip)]
+    pub digest: Option<String>,
+    #[serde(skip)]
+    pub platform: Option<String>,
     pub name: String,
     pub dimension: Option<String>,
     #[serde(skip)]
@@ -38,6 +44,10 @@ pub(crate) struct Leg {
     pub identities: Vec<Option<String>>,
     #[serde(skip)]
     pub directories: Vec<String>,
+    #[serde(skip)]
+    pub max_ages: Vec<Option<u64>>,
+    #[serde(skip)]
+    pub ignores: Vec<Vec<String>>,
 }
 
 pub(crate) fn add_matrix(matrices: &mut BTreeMap<String, Value>, arg: &str) -> Result<(), String> {
@@ -77,9 +87,119 @@ fn needs(job: &Value, id: &str) -> bool {
             .is_some_and(|a| a.iter().any(matches))
 }
 
-fn gate(job: &Value, plan: &str, id: &str) -> bool {
-    let expected = format!("${{{{ !cancelled() && (needs.{plan}.result != 'success' || !contains(needs.{plan}.outputs.skip, ',{id},')) }}}}");
-    job["needs"] == json!([plan]) && job["if"] == expected
+pub(crate) fn add_runner(map: &mut BTreeMap<String, String>, arg: &str) -> Result<(), String> {
+    let (label, platform) = arg
+        .split_once('=')
+        .ok_or("expected --runner LABEL=PLATFORM")?;
+    if label.is_empty()
+        || !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        || !matches!(platform, "linux/x86_64" | "linux/aarch64")
+        || map.contains_key(label)
+    {
+        return Err("invalid or duplicate runner declaration".into());
+    }
+    map.insert(label.to_owned(), platform.to_owned());
+    Ok(())
+}
+
+fn digest(prefix: &str, domain: &[u8], bytes: &[u8]) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(domain);
+    hash.update(bytes);
+    format!("{prefix}{}", &hash.finalize().to_hex()[..32])
+}
+
+pub(crate) fn leg_digest(value: &Value) -> String {
+    // serde_json's default map representation sorts keys recursively.
+    digest("l-", b"stoop-ci-leg-v1\0", value.to_string().as_bytes())
+}
+
+pub(crate) fn universe_digest(legs: &[String]) -> String {
+    digest("u-", b"stoop-ci-universe-v1\0", legs.join("\n").as_bytes())
+}
+
+pub(crate) fn emitted_digest(value: &str) -> String {
+    digest("e-", b"", value.as_bytes())
+}
+
+fn valid_condition(condition: &str, plan: &str) -> bool {
+    let compact: String = condition
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if condition.trim().is_empty()
+        || condition.contains("${{")
+        || condition.contains("}}")
+        || compact.contains(&format!("needs.{}", plan.to_ascii_lowercase()))
+        || compact.contains("needs[")
+    {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut quoted = false;
+    let mut previous_pipe = false;
+    for c in condition.chars() {
+        match c {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            '|' if !quoted && depth == 0 && previous_pipe => return false,
+            _ => {}
+        }
+        previous_pipe = c == '|';
+    }
+    depth == 0 && !quoted
+}
+
+pub(crate) fn gated(job: &Value, plan: &str, id: &str) -> bool {
+    let count = match &job["needs"] {
+        Value::String(s) => usize::from(s.eq_ignore_ascii_case(plan)),
+        Value::Array(a) => a
+            .iter()
+            .filter(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(plan)))
+            .count(),
+        _ => 0,
+    };
+    if count != 1 {
+        return false;
+    }
+    let Some(expr) = job["if"]
+        .as_str()
+        .and_then(|s| s.trim().strip_prefix("${{"))
+        .and_then(|s| s.trim().strip_suffix("}}"))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let Some(head) = expr.strip_prefix("!cancelled() && ") else {
+        return false;
+    };
+    let fixed = format!(
+        "(needs.{plan}.result != 'success' || !contains(needs.{plan}.outputs.skip, ',{id},'))"
+    );
+    let dynamic = format!(
+        "needs.{plan}.result == 'success' && !contains(needs.{plan}.outputs.skip, ',{id},')"
+    );
+    let uses_dynamic = job
+        .pointer("/strategy/matrix")
+        .and_then(Value::as_str)
+        .is_some_and(|s| {
+            s.trim() == format!("${{{{ fromJSON(needs.{plan}.outputs.matrix-{id}) }}}}")
+        });
+    let tail = if uses_dynamic { &dynamic } else { &fixed };
+    head == tail
+        || head
+            .strip_suffix(tail)
+            .and_then(|s| s.strip_suffix("&& "))
+            .is_some_and(|c| valid_condition(c.trim(), plan))
 }
 
 /// Only undo our own exact transport. In particular, never treat arbitrary
@@ -124,6 +244,7 @@ fn env(layers: [&Value; 3], leg: &Value) -> Result<BTreeMap<String, String>, Str
         for (name, value) in map.as_object().ok_or("dynamic environment")? {
             if (name == "STOOP_REPORT" && matches!(value.as_str(), Some("end" | "off")))
                 || (name == "STOOP_RELAY" && matches!(value.as_str(), Some("on" | "off")))
+                || (name == "STOOP_MATRIX_CONTEXT" && value == "${{ toJSON(matrix) }}")
             {
                 continue;
             }
@@ -231,15 +352,34 @@ fn checkout_cwd(path: &str) -> Result<String, String> {
     Ok(cwd)
 }
 
-fn leg_model(
-    w: &Workflow,
-    id: &str,
-    job: &Value,
-    value: Value,
-    declared: &[String],
+struct InventoryContext<'a> {
+    w: &'a Workflow,
+    plan: &'a str,
+    identity_env: &'a [String],
+    supplied: &'a BTreeMap<String, Value>,
+    scope: Option<&'a str>,
+    optional_matrices: &'a BTreeSet<String>,
+    runners: &'a BTreeMap<String, String>,
+    neutral: &'a BTreeSet<String>,
+    planning: bool,
+}
+
+struct JobContext<'a> {
+    inventory: &'a InventoryContext<'a>,
+    id: &'a str,
+    job: &'a Value,
+    gated: bool,
     dynamic: bool,
-    scope: Option<&str>,
-) -> Result<Leg, String> {
+}
+
+fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
+    let w = context.inventory.w;
+    let id = context.id;
+    let job = context.job;
+    let declared = context.inventory.identity_env;
+    let dynamic = context.dynamic;
+    let scope = context.inventory.scope;
+    let runners = context.inventory.runners;
     let steps = job["steps"].as_array().ok_or("no steps")?;
     let installed = action(steps);
     let with = installed.map(|a| &a["with"]);
@@ -250,18 +390,20 @@ fn leg_model(
         }
         None
     } else {
-        Some(match input.and_then(Value::as_str) {
+        match input.and_then(Value::as_str) {
             Some("${{ toJSON(matrix.leg.id) }}")
                 if value.pointer("/leg/id").is_some_and(Value::is_string)
                     && value.as_object().is_some_and(|v| v.len() == 1) =>
             {
-                matrix::dimension(&value)?
+                Some(matrix::dimension(&value)?)
             }
-            Some("${{ toJSON(matrix) }}") => value.to_string(),
-            None if input.is_none() && !dynamic => value.to_string(),
-            None if input.is_none() => matrix::dimension(&value)?,
+            Some("${{ toJSON(matrix) }}") => Some(value.to_string()),
+            None if input.is_none() && !dynamic => Some(value.to_string()),
+            // Setup previews the identity it will insert. Planning must still
+            // require an actual producer binding before using that identity.
+            None if input.is_none() => Some(matrix::dimension(&value)?),
             _ => return Err("matrix input does not identify the full leg".into()),
-        })
+        }
     };
     let mut names: BTreeSet<&str> = declared.iter().map(String::as_str).collect();
     if let Some(input) = with.and_then(|m| m.get("identity-env")) {
@@ -275,17 +417,43 @@ fn leg_model(
         );
     }
     let name = display_name(id, job, &value)?;
-    let runner =
-        if job["runs-on"] == "${{ matrix.leg.runner }}" && value["leg"]["runner"].is_array() {
-            value["leg"]["runner"].to_string()
-        } else {
-            scalar(&job["runs-on"], &value)?
-        };
+    let runner = if job["runs-on"].is_array() {
+        job["runs-on"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| scalar(v, &value))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|v| json!(v).to_string())?
+    } else if let Some(array) = matrix_array(&job["runs-on"], &value) {
+        array.to_string()
+    } else {
+        scalar(&job["runs-on"], &value)?
+    };
+    let platform = runner_platform(&runner, runners);
     let mut commands = Vec::new();
-    let mut unresolved = None;
+    let mut unresolved = if context.inventory.planning && dynamic && input.is_none() {
+        Some("matrix identity is missing".to_owned())
+    } else if platform.is_none() {
+        Some("runner platform undeclared".to_owned())
+    } else {
+        None
+    };
+    if std::iter::once(job).chain(steps).any(|item| {
+        item.get("timeout-minutes").is_some_and(|v| {
+            scalar(v, &value)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .is_none()
+        })
+    }) {
+        unresolved = Some("timeout depends on a runtime expression".into());
+    }
     let mut primary = Vec::new();
     let mut identities = Vec::new();
     let mut directories = Vec::new();
+    let mut max_ages = Vec::new();
+    let mut ignores = Vec::new();
     let mut seen = BTreeSet::new();
     for step in steps {
         let Some(body) = step.get("run") else {
@@ -301,6 +469,20 @@ fn leg_model(
             continue;
         }
         let body = matrix::render(body, &value)?;
+        if step.get("if").is_some() {
+            unresolved = Some("conditional Stoop command".into());
+            continue;
+        }
+        if shell
+            .split_ascii_whitespace()
+            .any(|word| word == "--allow-id-token")
+            || body
+                .split_ascii_whitespace()
+                .any(|word| word == "--allow-id-token")
+        {
+            unresolved = Some("--allow-id-token command".into());
+            continue;
+        }
         let invocation = if ordinary {
             if !body.starts_with("stoop run ") {
                 continue;
@@ -309,6 +491,10 @@ fn leg_model(
                 unresolved = Some("command arguments must be expanded on the runner".to_owned());
                 continue;
             };
+            if context.inventory.planning {
+                unresolved
+                    .get_or_insert_with(|| "ordinary Stoop command has no planning receipt".into());
+            }
             Some(parsed)
         } else {
             None
@@ -318,13 +504,55 @@ fn leg_model(
             .transpose()?
             .unwrap_or_default();
         let cwd = checkout_cwd(&wd)?;
+        let mut shell_options = None;
         if !ordinary && !shell.is_empty() {
             let words: Vec<_> = shell.split_ascii_whitespace().collect();
             if words.last() != Some(&"{0}")
                 || !words.windows(2).any(|pair| pair == ["stoop", "sh"])
                 || words.iter().filter(|&&w| w == "{0}").count() != 1
+                || words.iter().any(|word| {
+                    *word != "{0}"
+                        && !word.bytes().all(|b| {
+                            b.is_ascii_alphanumeric()
+                                || matches!(b, b'_' | b'-' | b'.' | b'/' | b'=')
+                        })
+                })
             {
                 return Err("shell arguments cannot be resolved before launch".into());
+            }
+            let index = words
+                .windows(2)
+                .position(|pair| pair == ["stoop", "sh"])
+                .unwrap();
+            let args: Vec<std::ffi::OsString> = words[index + 2..words.len() - 1]
+                .iter()
+                .map(|word| std::ffi::OsString::from(*word))
+                .collect();
+            let supported = words[index + 2..words.len() - 1]
+                .iter()
+                .filter(|word| word.starts_with("--"))
+                .all(|word| {
+                    matches!(
+                        *word,
+                        "--allow-network" | "--ignore" | "--max-age" | "--identity-env"
+                    )
+                });
+            match crate::parse(&args) {
+                Ok((opts, rest))
+                    if supported
+                        && rest.is_empty()
+                        && !opts.no_record
+                        && !opts.allow_id_token
+                        && opts.probes.is_empty() =>
+                {
+                    shell_options = Some(opts)
+                }
+                _ if context.inventory.planning => {
+                    unresolved.get_or_insert_with(|| {
+                        "shell options cannot be evaluated before launch".into()
+                    });
+                }
+                _ => {}
             }
         }
         let mut step_names = names.clone();
@@ -375,9 +603,11 @@ fn leg_model(
         commands.push(key);
         identities.push(identity);
         directories.push(cwd);
+        max_ages.push(shell_options.as_ref().and_then(|o| o.max_age));
+        ignores.push(shell_options.map(|o| o.ignore).unwrap_or_default());
     }
     if commands.is_empty() && unresolved.is_none() {
-        return Err("no Stoop command".into());
+        unresolved = Some("no Stoop command".into());
     }
     // The universe, dependency gate and presentation labels aren't execution
     // identity. Adding a sibling must not rename existing work.
@@ -409,22 +639,84 @@ fn leg_model(
         key,
         commands,
         unresolved,
+        digest: dynamic.then(|| leg_digest(&value)),
+        platform: platform.clone(),
         name,
         dimension,
         value,
-        runner,
+        runner: match platform.as_deref() {
+            Some("linux/x86_64") => "ubuntu-latest".into(),
+            Some("linux/aarch64") => "ubuntu-24.04-arm".into(),
+            _ => runner,
+        },
         steps: primary,
         identities,
         directories,
+        max_ages,
+        ignores,
     })
+}
+
+fn matrix_array<'a>(expression: &Value, leg: &'a Value) -> Option<&'a Value> {
+    let text = expression
+        .as_str()?
+        .trim()
+        .strip_prefix("${{")?
+        .strip_suffix("}}")?
+        .trim();
+    let mut parts = text.split('.');
+    if parts.next()? != "matrix" {
+        return None;
+    }
+    let mut result = leg;
+    let mut count = 0;
+    for part in parts {
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return None;
+        }
+        result = result.get(part)?;
+        count += 1;
+    }
+    (count > 0 && result.is_array()).then_some(result)
+}
+
+fn runner_platform(runner: &str, declared: &BTreeMap<String, String>) -> Option<String> {
+    let labels: Vec<String> = if runner.starts_with('[') {
+        serde_json::from_str(runner).ok()?
+    } else {
+        vec![runner.to_owned()]
+    };
+    if labels.is_empty() {
+        return None;
+    }
+    let mut platform: Option<String> = None;
+    for label in labels {
+        let p = match label.as_str() {
+            "ubuntu-latest" | "ubuntu-22.04" | "ubuntu-24.04" | "ubuntu-26.04" => "linux/x86_64",
+            "ubuntu-latest-arm" | "ubuntu-22.04-arm" | "ubuntu-24.04-arm" | "ubuntu-26.04-arm" => {
+                "linux/aarch64"
+            }
+            _ => declared.get(&label)?.as_str(),
+        };
+        if platform.as_deref().is_some_and(|previous| previous != p) {
+            return None;
+        }
+        platform = Some(p.to_owned());
+    }
+    platform
 }
 
 fn read_only(permissions: &Value) -> bool {
     permissions.is_null()
         || permissions == "read-all"
-        || permissions
-            .as_object()
-            .is_some_and(|map| map.values().all(|v| v == "read" || v == "none"))
+        || permissions.as_object().is_some_and(|map| {
+            map.iter()
+                .all(|(key, v)| v == "read" || v == "none" || (key == "id-token" && v == "write"))
+        })
 }
 
 // Only automatically wrap a plain check. An unfamiliar command can still
@@ -472,31 +764,471 @@ fn plain_check(body: &str) -> bool {
         })
 }
 
-fn eligible(
-    w: &Workflow,
-    id: &str,
-    job: &Value,
-    plan: &str,
-    gated: bool,
-    legs: &[Leg],
+// Setup expressions may depend on stable job inputs, but never on the event,
+// branch, or another job's output. Literal shell text is not interpreted.
+fn safe_setup_expression(expr: &str) -> bool {
+    let mut chars = expr.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            let mut closed = false;
+            while let Some(next) = chars.next() {
+                if next == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            if !closed {
+                return false;
+            }
+        } else if c.is_ascii_alphabetic() || c == '_' {
+            let mut word = String::from(c);
+            while chars
+                .peek()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+            {
+                word.push(chars.next().unwrap());
+            }
+            let word = word.to_ascii_lowercase();
+            // A literal array index selects data already covered by the leg
+            // digest. Dynamic indexing can introduce another context.
+            if word.starts_with("matrix.") {
+                while chars.next_if_eq(&'[').is_some() {
+                    if !chars.peek().is_some_and(char::is_ascii_digit) {
+                        return false;
+                    }
+                    while chars.next_if(char::is_ascii_digit).is_some() {}
+                    if chars.next() != Some(']') {
+                        return false;
+                    }
+                }
+            }
+            if let Some((root, _)) = word.split_once('.') {
+                if root == "github" {
+                    if word != "github.token" {
+                        return false;
+                    }
+                } else if !matches!(
+                    root,
+                    "matrix" | "steps" | "vars" | "secrets" | "env" | "runner" | "job" | "strategy"
+                ) {
+                    return false;
+                }
+            } else if !matches!(
+                word.as_str(),
+                "matrix"
+                    | "true"
+                    | "false"
+                    | "null"
+                    | "always"
+                    | "success"
+                    | "failure"
+                    | "cancelled"
+                    | "join"
+                    | "format"
+                    | "contains"
+                    | "startswith"
+                    | "endswith"
+                    | "tojson"
+                    | "fromjson"
+            ) {
+                return false;
+            }
+        } else if matches!(c, '[' | ']' | '"' | '`') {
+            return false;
+        }
+    }
+    true
+}
+
+fn setup_value_safe(value: &Value) -> bool {
+    match value {
+        Value::String(s) => {
+            let mut remaining = s.as_str();
+            while let Some((_, rest)) = remaining.split_once("${{") {
+                let Some((expr, tail)) = rest.split_once("}}") else {
+                    return false;
+                };
+                if !safe_setup_expression(expr) {
+                    return false;
+                }
+                remaining = tail;
+            }
+            !remaining.contains("}}")
+        }
+        Value::Array(a) => a.iter().all(setup_value_safe),
+        Value::Object(m) => m.values().all(setup_value_safe),
+        _ => true,
+    }
+}
+
+// Only prove an inactive setup when its condition is a direct matrix value or
+// a simple same-type comparison. Unknown conditions are treated as active.
+fn setup_condition_false(condition: &Value, leg: &Value) -> bool {
+    if condition == false {
+        return true;
+    }
+    let Some(mut expr) = condition.as_str().map(str::trim) else {
+        return false;
+    };
+    if let Some(inner) = expr.strip_prefix("${{").and_then(|s| s.strip_suffix("}}")) {
+        expr = inner.trim();
+    }
+    let (negate, expr) = if let Some(rest) = expr.strip_prefix('!') {
+        (true, rest.trim())
+    } else {
+        (false, expr)
+    };
+    if expr.contains(['&', '|', '(', ')', '[', ']']) {
+        return false;
+    }
+    let (path, comparison) = if let Some((left, right)) = expr.split_once(" == ") {
+        (left.trim(), Some((false, right.trim())))
+    } else if let Some((left, right)) = expr.split_once(" != ") {
+        (left.trim(), Some((true, right.trim())))
+    } else {
+        (expr, None)
+    };
+    let Some(path) = path.strip_prefix("matrix.") else {
+        return false;
+    };
+    let empty = Value::String(String::new());
+    let mut value = leg;
+    for part in path.split('.') {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        let mut matches = object
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(part));
+        let Some((_, found)) = matches.next() else {
+            value = &empty;
+            break;
+        };
+        if matches.next().is_some() {
+            return false;
+        }
+        value = found;
+    }
+    if negate && comparison.is_some() {
+        return false;
+    }
+    let result = if let Some((unequal, right)) = comparison {
+        let equals =
+            if let Some(literal) = right.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                let Some(actual) = value.as_str() else {
+                    return false;
+                };
+                actual.eq_ignore_ascii_case(&literal.replace("''", "'"))
+            } else if right == "true" || right == "false" {
+                let Some(actual) = value.as_bool() else {
+                    return false;
+                };
+                actual == (right == "true")
+            } else {
+                return false;
+            };
+        equals != unequal
+    } else {
+        match value {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64().is_some_and(|n| n != 0.0),
+            Value::String(s) => !s.is_empty(),
+            _ => true,
+        }
+    };
+    !(result ^ negate)
+}
+
+// A failed token lookup may only affect the Stoop action's read-only lookup
+// credential. Do not extend this exception to arbitrary nonblocking steps.
+fn optional_lookup_step(job: &Value, step: &Value) -> bool {
+    let Some(uses) = step["uses"].as_str() else {
+        return false;
+    };
+    let Some(pin) = uses.strip_prefix("actions/create-github-app-token@") else {
+        return false;
+    };
+    let Some(id) = step["id"].as_str().filter(|id| valid_id(id)) else {
+        return false;
+    };
+    if pin.len() != 40
+        || !pin.bytes().all(|b| b.is_ascii_hexdigit())
+        || step["continue-on-error"] != true
+        || step.as_object().is_none_or(|m| {
+            m.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "id" | "name" | "if" | "uses" | "with" | "continue-on-error"
+                )
+            })
+        })
+        || step["if"]
+            .as_str()
+            .is_some_and(|s| !safe_setup_expression(s))
+    {
+        return false;
+    }
+    let Some(inputs) = step["with"].as_object() else {
+        return false;
+    };
+    if inputs.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "app-id" | "private-key" | "owner" | "repositories" | "permission-actions"
+        )
+    }) || inputs.get("permission-actions") != Some(&json!("read"))
+        || inputs.get("owner") != Some(&json!("${{ github.repository_owner }}"))
+        || !inputs.contains_key("app-id")
+        || !inputs.contains_key("private-key")
+        || inputs
+            .iter()
+            .any(|(k, v)| k != "owner" && !setup_value_safe(v))
+    {
+        return false;
+    }
+    let token = format!("${{{{ steps.{id}.outputs.token || github.token }}}}");
+    let Some(action) = job["steps"].as_array().and_then(|steps| action(steps)) else {
+        return false;
+    };
+    if action.pointer("/with/github-token") != Some(&json!(token)) {
+        return false;
+    }
+    let rendered = job.to_string().to_ascii_lowercase();
+    let token = token.to_ascii_lowercase();
+    if rendered.matches(&token).count() != 1 {
+        return false;
+    }
+    let remainder = rendered.replace(&token, "");
+    let compact: String = remainder.chars().filter(|c| !c.is_whitespace()).collect();
+    !compact.contains("steps.") && !compact.contains("steps[") && !compact.contains("tojson(steps)")
+}
+
+fn neutral_steps(
+    context: &JobContext<'_>,
+    steps: &[Value],
+    legs: &mut [Leg],
 ) -> Result<(), String> {
-    if legs.iter().any(|l| l.unresolved.is_some()) {
+    let w = context.inventory.w;
+    let job = context.job;
+    let gated = context.gated;
+    let mut checkout = false;
+    let mut stoop = false;
+    for step in steps {
+        let fields = step.as_object().ok_or("invalid step")?;
+        let optional_lookup = optional_lookup_step(job, step);
+        if fields.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "name"
+                    | "id"
+                    | "run"
+                    | "uses"
+                    | "with"
+                    | "env"
+                    | "working-directory"
+                    | "shell"
+                    | "timeout-minutes"
+                    | "if"
+            ) && !(k == "continue-on-error" && optional_lookup)
+        }) {
+            return Err("conditional or non-blocking step".into());
+        }
+        if !optional_lookup
+            && (!setup_value_safe(step)
+                || step["if"]
+                    .as_str()
+                    .is_some_and(|s| !safe_setup_expression(s)))
+        {
+            for leg in legs.iter_mut() {
+                if !setup_condition_false(&step["if"], &leg.value) {
+                    leg.unresolved
+                        .get_or_insert_with(|| "setup depends on run context".into());
+                }
+            }
+        }
+        if let Some(uses) = step["uses"].as_str() {
+            if step.get("run").is_some() || uses.starts_with("./") || uses.starts_with("docker://")
+            {
+                return Err("unmodeled setup or external effect".into());
+            }
+            let (kind, pin) = uses.rsplit_once('@').ok_or("unversioned action")?;
+            if pin.len() != 40 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("setup must use immutable action pins".into());
+            }
+            if kind == "actions/checkout" {
+                if !checkout && step.get("if").is_some() {
+                    for leg in legs.iter_mut() {
+                        leg.unresolved
+                            .get_or_insert_with(|| "conditional checkout".into());
+                    }
+                }
+                checkout = true;
+            }
+            if kind == "jwaldrip/stoop" {
+                if !checkout || stoop {
+                    return Err("incomplete check setup".into());
+                }
+                if step.get("env").and_then(Value::as_object).is_some_and(|m| {
+                    m.keys().any(|key| {
+                        matches!(
+                            key.to_ascii_uppercase().as_str(),
+                            "STOOP_OFF" | "STOOP_FULL" | "STOOP_SHADOW"
+                        )
+                    })
+                }) {
+                    return Err("Stoop mode override is not known to the planner".into());
+                }
+                if step.get("if").is_some() {
+                    for leg in legs.iter_mut() {
+                        leg.unresolved
+                            .get_or_insert_with(|| "conditional Stoop setup".into());
+                    }
+                }
+                let inputs = step["with"]
+                    .as_object()
+                    .ok_or("unsupported Stoop configuration")?;
+                if !inputs.contains_key("scope")
+                    || inputs.keys().any(|k| {
+                        !matches!(
+                            k.as_str(),
+                            "scope"
+                                | "matrix"
+                                | "identity-env"
+                                | "relay"
+                                | "lookup-timeout"
+                                | "mode"
+                                | "relay-retention-days"
+                                | "github-token"
+                        )
+                    })
+                    || step["with"].get("mode").is_some_and(|m| {
+                        if m == "on" || m == "" {
+                            return false;
+                        }
+                        if m != "${{ vars.STOOP_MODE }}" || !context.inventory.planning {
+                            return true;
+                        }
+                        let plan_steps = w.root["jobs"][context.inventory.plan]["steps"].as_array();
+                        let matches: Vec<_> = plan_steps
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| s["id"] == "plan")
+                            .collect();
+                        matches.len() != 1
+                            || matches[0].pointer("/env/STOOP_PLANNER_MODE")
+                                != Some(&json!("${{ vars.STOOP_MODE }}"))
+                    })
+                {
+                    return Err("unsupported Stoop configuration".into());
+                }
+                stoop = true;
+            }
+        } else if step.get("run").is_none() {
+            return Err("missing command".into());
+        }
+    }
+    if !checkout || !stoop || (gated && legs.is_empty()) {
+        return Err("incomplete check setup".into());
+    }
+    // A Stoop shell that cannot be resolved is not safe to infer.
+    for step in steps.iter().filter(|s| s.get("run").is_some()) {
+        if let Some(shell) = default(w, job, step, "shell") {
+            for leg in legs.iter_mut() {
+                if let Ok(shell) = scalar(shell, &leg.value) {
+                    if shell.split_ascii_whitespace().any(|s| s == "stoop") {
+                        let words: Vec<_> = shell.split_ascii_whitespace().collect();
+                        if words.last() != Some(&"{0}")
+                            || !words.windows(2).any(|p| p == ["stoop", "sh"])
+                            || words.iter().filter(|&&w| w == "{0}").count() != 1
+                            || words.iter().any(|word| {
+                                *word != "{0}"
+                                    && !word.bytes().all(|b| {
+                                        b.is_ascii_alphanumeric()
+                                            || matches!(b, b'_' | b'-' | b'.' | b'/' | b'=')
+                                    })
+                            })
+                        {
+                            leg.unresolved.get_or_insert_with(|| {
+                                "command uses an unsupported shell or options".into()
+                            });
+                        }
+                    }
+                } else {
+                    leg.unresolved.get_or_insert_with(|| {
+                        "command uses an unsupported shell or options".into()
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
+    let w = context.inventory.w;
+    let id = context.id;
+    let job = context.job;
+    let plan = context.inventory.plan;
+    let gated = context.gated;
+    let planning = context.inventory.planning;
+    let neutral = context.inventory.neutral.contains(id);
+    let dynamic = context.dynamic;
+    if !planning && legs.iter().any(|leg| leg.unresolved.is_some()) {
         return Err("one or more commands require runtime expansion".into());
     }
-    if !gated && (job.get("if").is_some() || job.get("needs").is_some()) {
+    if !planning && !gated && (job.get("if").is_some() || job.get("needs").is_some()) {
         return Err("existing condition or dependencies".into());
     }
     if w.root.pointer("/defaults/run/working-directory").is_some() {
         return Err("workflow changes the planner checkout directory".into());
     }
-    if job["strategy"]["matrix"].is_string() && !gated {
+    if job["strategy"]["matrix"].is_string() && !gated && !planning {
         return Err("dynamic matrix inventory only".into());
     }
-    if w.root["jobs"]
-        .as_object()
-        .unwrap()
-        .values()
-        .any(|j| needs(j, id))
+    if planning && !job["needs"].is_null() {
+        let jobs = w.root["jobs"].as_object().ok_or("missing jobs")?;
+        let dependencies = match &job["needs"] {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().map(|v| v.as_str().unwrap_or("")).collect(),
+            _ => return Err("invalid dependencies".into()),
+        };
+        if dependencies.iter().any(|dep| !jobs.contains_key(*dep)) {
+            return Err("unknown dependency".into());
+        }
+    }
+    if gated {
+        let dependencies = match &job["needs"] {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().map(|v| v.as_str().unwrap_or("")).collect(),
+            _ => return Err("invalid dependencies".into()),
+        };
+        let jobs = w.root["jobs"].as_object().ok_or("missing jobs")?;
+        if dependencies.iter().any(|dep| !jobs.contains_key(*dep)) {
+            return Err("unknown dependency".into());
+        }
+        for dependent in jobs.values().filter(|j| needs(j, id)) {
+            let condition = dependent["if"].as_str().unwrap_or("").trim();
+            let condition = condition
+                .strip_prefix("${{")
+                .map(str::trim_start)
+                .unwrap_or(condition);
+            if !needs(dependent, plan)
+                || !(condition.starts_with("always()") || condition.starts_with("!cancelled()"))
+            {
+                return Err("dependent does not account for the planner".into());
+            }
+        }
+    } else if !planning
+        && w.root["jobs"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|j| needs(j, id))
     {
         return Err("another job depends on this result".into());
     }
@@ -540,24 +1272,19 @@ fn eligible(
     }) {
         return Err("job has outputs, side effects or unsupported settings".into());
     }
-    if legs.iter().any(|leg| {
-        !matches!(
-            leg.runner.as_str(),
-            "ubuntu-latest"
-                | "ubuntu-22.04"
-                | "ubuntu-24.04"
-                | "ubuntu-26.04"
-                | "ubuntu-22.04-arm"
-                | "ubuntu-24.04-arm"
-        )
-    }) {
-        return Err("runner cannot be validated before allocation".into());
-    }
     let steps = job["steps"].as_array().ok_or("no steps")?;
-    if std::iter::once(job).chain(steps).any(|s| {
-        s.get("timeout-minutes")
-            .is_some_and(|v| v.as_u64().is_none())
-    }) {
+    if !planning
+        && std::iter::once(job).chain(steps).any(|s| {
+            s.get("timeout-minutes").is_some_and(|v| {
+                legs.iter().any(|leg| {
+                    scalar(v, &leg.value)
+                        .ok()
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .is_none()
+                })
+            })
+        })
+    {
         return Err("timeout depends on a runtime expression".into());
     }
     if job
@@ -575,6 +1302,15 @@ fn eligible(
         return Err("dynamic matrix strategy controls".into());
     }
     let installed = action(steps).is_some();
+    if planning
+        && dynamic
+        && job.pointer("/env/STOOP_MATRIX_CONTEXT") != Some(&json!("${{ toJSON(matrix) }}"))
+    {
+        return Err("matrix context binding is missing".into());
+    }
+    if neutral {
+        return neutral_steps(context, steps, legs);
+    }
     let (mut checkout, mut stoop, mut runs) = (false, false, 0);
     for step in steps {
         if step.as_object().ok_or("invalid step")?.keys().any(|k| {
@@ -636,6 +1372,7 @@ fn eligible(
                                         | "lookup-timeout"
                                         | "mode"
                                         | "relay-retention-days"
+                                        | "github-token"
                                 )
                             })
                     }) {
@@ -650,6 +1387,8 @@ fn eligible(
                     if gated
                         && job.pointer("/strategy/matrix").is_some()
                         && step["with"].get("matrix").is_none()
+                        && job.pointer("/env/STOOP_MATRIX_CONTEXT")
+                            != Some(&json!("${{ toJSON(matrix) }}"))
                     {
                         return Err("matrix identity is missing".into());
                     }
@@ -697,6 +1436,47 @@ pub(crate) fn inventory_with(
     scope: Option<&str>,
     optional_matrices: &BTreeSet<String>,
 ) -> Result<Vec<Entry>, String> {
+    inventory_impl(&InventoryContext {
+        w,
+        plan,
+        identity_env,
+        supplied,
+        scope,
+        optional_matrices,
+        runners: &BTreeMap::new(),
+        neutral: &BTreeSet::new(),
+        planning: false,
+    })
+}
+
+pub(crate) fn planning_inventory(
+    w: &Workflow,
+    plan: &str,
+    supplied: &BTreeMap<String, Value>,
+    scope: Option<&str>,
+    runners: &BTreeMap<String, String>,
+    neutral: &BTreeSet<String>,
+) -> Result<Vec<Entry>, String> {
+    inventory_impl(&InventoryContext {
+        w,
+        plan,
+        identity_env: &[],
+        supplied,
+        scope,
+        optional_matrices: &BTreeSet::new(),
+        runners,
+        neutral,
+        planning: true,
+    })
+}
+
+fn inventory_impl(context: &InventoryContext<'_>) -> Result<Vec<Entry>, String> {
+    let w = context.w;
+    let plan = context.plan;
+    let identity_env = context.identity_env;
+    let supplied = context.supplied;
+    let optional_matrices = context.optional_matrices;
+    let planning = context.planning;
     if !valid_id(plan) {
         return Err("invalid plan job id".into());
     }
@@ -715,12 +1495,12 @@ pub(crate) fn inventory_with(
         if id == plan {
             continue;
         }
-        let gated = gate(job, plan, id);
+        let gated = gated(job, plan, id);
         if !gated
-            && (needs(job, plan)
+            && ((!planning && needs(job, plan))
                 || job["if"]
                     .as_str()
-                    .is_some_and(|s| s.contains(&format!("needs.{plan}.outputs.")))
+                    .is_some_and(|s| s.contains(&format!("needs.{plan}.outputs.skip")))
                 || job
                     .pointer("/strategy/matrix")
                     .and_then(Value::as_str)
@@ -731,16 +1511,43 @@ pub(crate) fn inventory_with(
         let mut entry = Entry {
             id: id.clone(),
             gated,
+            transport: if supplied.contains_key(id) {
+                "dynamic"
+            } else if job.pointer("/strategy/matrix").is_some() {
+                "literal"
+            } else {
+                "fixed"
+            }
+            .into(),
             legs: Vec::new(),
             reason: None,
             matrix: None,
         };
         let dynamic = supplied.contains_key(id);
+        let expected_dynamic = format!("${{{{ fromJSON(needs.{plan}.outputs.matrix-{id}) }}}}");
+        if gated
+            && !dynamic
+            && job.pointer("/strategy/matrix").and_then(Value::as_str)
+                == Some(expected_dynamic.as_str())
+        {
+            return Err(format!("{id}: dynamic matrix needs --matrix JOB=FILE"));
+        }
+        let job_context = JobContext {
+            inventory: context,
+            id,
+            job,
+            gated,
+            dynamic,
+        };
+        let expected_matrix = format!("${{{{ fromJSON(needs.{plan}.outputs.matrix-{id}) }}}}");
         if dynamic
-            && (gated
+            && ((!planning && gated)
                 || !job
                     .pointer("/strategy/matrix")
-                    .is_some_and(Value::is_string))
+                    .is_some_and(Value::is_string)
+                || (gated
+                    && job.pointer("/strategy/matrix").and_then(Value::as_str)
+                        != Some(expected_matrix.as_str())))
         {
             return Err(format!("{id}: --matrix requires an ungated dynamic matrix"));
         }
@@ -761,11 +1568,35 @@ pub(crate) fn inventory_with(
                 }
             };
             for value in values {
-                let leg = leg_model(w, id, job, value, identity_env, dynamic, scope)?;
+                let leg = match leg_model(&job_context, value.clone()) {
+                    Ok(leg) => leg,
+                    Err(reason)
+                        if reason.contains("duplicate") || reason.contains("ambiguous primary") =>
+                    {
+                        return Err(reason)
+                    }
+                    Err(reason) => Leg {
+                        key: format!("job-{}", &leg_digest(&value)[2..]),
+                        commands: Vec::new(),
+                        unresolved: Some(reason),
+                        digest: dynamic.then(|| leg_digest(&value)),
+                        platform: None,
+                        name: display_name(id, job, &value)
+                            .unwrap_or_else(|_| format!("{id} ({})", leg_digest(&value))),
+                        dimension: None,
+                        value,
+                        runner: String::new(),
+                        steps: Vec::new(),
+                        identities: Vec::new(),
+                        directories: Vec::new(),
+                        max_ages: Vec::new(),
+                        ignores: Vec::new(),
+                    },
+                };
                 entry.legs.push(leg);
             }
             if let Some(matrix) = &entry.matrix {
-                if !gated && !dynamic && !optional_matrices.contains(id) {
+                if !planning && !gated && !dynamic && !optional_matrices.contains(id) {
                     return Err("matrix contexts retained; only use --optional-matrix for non-required legs".into());
                 }
                 if !dynamic
@@ -781,12 +1612,12 @@ pub(crate) fn inventory_with(
                     );
                 }
             }
-            eligible(w, id, job, plan, gated, &entry.legs)
+            eligible(&job_context, &mut entry.legs)
         })();
         if let Err(reason) = result {
             if reason.contains("duplicate")
                 || reason.contains("ambiguous primary")
-                || (gated && !dynamic)
+                || (!planning && gated && !dynamic)
             {
                 return Err(format!("{id}: {reason}"));
             }
@@ -894,6 +1725,610 @@ mod tests {
                     .contains("drift")
             );
         }
+    }
+
+    #[test]
+    fn setup_may_test_a_matrix_list_without_admitting_run_context() {
+        assert!(safe_setup_expression("matrix.leg.tools[0] != null"));
+        assert!(safe_setup_expression("matrix.leg.tools[12] == 'node'"));
+        for expr in [
+            "matrix.leg.tools[github.run_number]",
+            "matrix.leg.tools[0] && github.ref",
+            "matrix.leg.tools[]",
+            "matrix.leg.tools[2",
+            "github['event']",
+            "steps.setup.outputs.files[0]",
+        ] {
+            assert!(!safe_setup_expression(expr), "{expr}");
+        }
+    }
+
+    #[test]
+    fn dynamic_legs_keep_individual_reasons_and_context() {
+        let text = r#"
+on: pull_request
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ready
+  planner:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ready
+  unit:
+    name: ${{ matrix.leg.name }}
+    needs: [planner, prepare]
+    if: ${{ !cancelled() && (needs.prepare.result == 'success') && needs.planner.result == 'success' && !contains(needs.planner.outputs.skip, ',unit,') }}
+    strategy:
+      matrix: ${{ fromJSON(needs.planner.outputs.matrix-unit) }}
+    runs-on: ${{ matrix.leg.runner }}
+    timeout-minutes: ${{ matrix.leg.timeout }}
+    permissions: {contents: read, id-token: write}
+    env:
+      STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}
+    defaults:
+      run:
+        shell: ${{ matrix.leg.shell }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: jwaldrip/stoop@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          scope: unit
+          matrix: ${{ toJSON(matrix) }}
+      - name: Setup
+        if: ${{ matrix.leg.setup }}
+        shell: bash
+        run: echo setup
+      - name: Prepare tools
+        if: ${{ matrix.leg.tools[0] != null }}
+        shell: bash
+        env:
+          TOOLS: ${{ join(matrix.leg.tools, ' ') }}
+        run: echo "$TOOLS"
+      - name: Run
+        run: ${{ matrix.leg.run }}
+  result:
+    needs: [planner, unit]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo done
+"#;
+        let workflow = crate::gha::workflow::parse(".github/workflows/test.yml", text).unwrap();
+        let values = json!({"include":[
+            {"leg":{"name":"known","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh {0}","setup":true,"run":"cargo test"}},
+            {"leg":{"name":"unknown","runner":"other","timeout":20,"shell":"ci-sandbox stoop sh {0}","setup":false,"run":"cargo check"}},
+            {"leg":{"name":"expanded","runner":"pool-x","timeout":20,"shell":"bash","setup":true,"run":"stoop run -- cargo test $FLAGS"}},
+            {"leg":{"name":"timeout","runner":"pool-x","timeout":"invalid","shell":"ci-sandbox stoop sh {0}","setup":false,"run":"cargo lint"}},
+            {"leg":{"name":"inactive","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh {0}","setup":false,"run":"cargo clippy"}},
+            {"leg":{"name":"bad shell","runner":"pool-x","timeout":20,"shell":"bad; stoop sh {0}","setup":false,"run":"cargo build"}}
+        ]});
+        let supplied = BTreeMap::from([("unit".to_owned(), values.clone())]);
+        let runners = BTreeMap::from([("pool-x".to_owned(), "linux/x86_64".to_owned())]);
+        let neutral = BTreeSet::from(["unit".to_owned()]);
+        let entries =
+            planning_inventory(&workflow, "planner", &supplied, None, &runners, &neutral).unwrap();
+        let unit = entries.iter().find(|entry| entry.id == "unit").unwrap();
+        assert!(unit.gated && unit.reason.is_none());
+        assert_eq!(unit.transport, "dynamic");
+        assert_eq!(unit.legs.len(), 6);
+        assert_eq!(unit.legs[0].max_ages, [None]);
+        assert_eq!(unit.legs[0].ignores, [Vec::<String>::new()]);
+        assert!(
+            unit.legs[0].unresolved.is_none(),
+            "{:?}",
+            unit.legs[0].unresolved
+        );
+        assert!(unit.legs[5].unresolved.is_some());
+        assert_eq!(unit.legs[0].platform.as_deref(), Some("linux/x86_64"));
+        assert_eq!(
+            unit.legs[0].digest.as_deref(),
+            Some(leg_digest(&values["include"][0]).as_str())
+        );
+        assert_eq!(
+            unit.legs[1].unresolved.as_deref(),
+            Some("runner platform undeclared")
+        );
+        assert_eq!(
+            unit.legs[2].unresolved.as_deref(),
+            Some("command arguments must be expanded on the runner")
+        );
+        assert_eq!(
+            unit.legs[3].unresolved.as_deref(),
+            Some("timeout depends on a runtime expression")
+        );
+        let conditional_primary = text.replace(
+            "      - name: Run\n        run:",
+            "      - name: Run\n        if: ${{ matrix.leg.setup }}\n        run:",
+        );
+        let conditional =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &conditional_primary)
+                .unwrap();
+        let conditional_entries =
+            planning_inventory(&conditional, "planner", &supplied, None, &runners, &neutral)
+                .unwrap();
+        assert_eq!(
+            conditional_entries
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .unresolved
+                .as_deref(),
+            Some("conditional Stoop command")
+        );
+        let unpinned = text.replace(
+            "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+            "actions/checkout@v4",
+        );
+        let unpinned =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &unpinned).unwrap();
+        assert!(
+            planning_inventory(&unpinned, "planner", &supplied, None, &runners, &neutral)
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .reason
+                .is_some()
+        );
+        let option_values = json!({"include":[
+            {"leg":{"name":"options","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh --ignore .cache-file --max-age 2h {0}","setup":false,"run":"cargo test"}}
+        ]});
+        let option_supplied = BTreeMap::from([("unit".to_owned(), option_values)]);
+        let option_entries = planning_inventory(
+            &workflow,
+            "planner",
+            &option_supplied,
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        let option_leg = &option_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap()
+            .legs[0];
+        assert!(option_leg.unresolved.is_none());
+        assert_eq!(option_leg.max_ages, [Some(7200)]);
+        assert_eq!(option_leg.ignores, [vec![".cache-file".to_owned()]]);
+        let keyed_text = text.replace(
+            "          matrix: ${{ toJSON(matrix) }}",
+            "          matrix: ${{ toJSON(matrix.leg.id) }}",
+        );
+        let keyed_workflow =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &keyed_text).unwrap();
+        let input = |shell: &str| {
+            BTreeMap::from([(
+                "unit".to_owned(),
+                json!({"include":[
+                    {"leg":{"id":"one","name":"keyed","runner":"pool-x","timeout":20,"shell":shell,"setup":false,"run":"cargo test"}}
+                ]}),
+            )])
+        };
+        let keyed_a = planning_inventory(
+            &keyed_workflow,
+            "planner",
+            &input("stoop sh {0}"),
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        let keyed_b = planning_inventory(
+            &keyed_workflow,
+            "planner",
+            &input("stoop sh --ignore .cache-file --max-age 2h {0}"),
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        assert_eq!(
+            keyed_a
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .commands,
+            keyed_b
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .commands,
+        );
+        for flag in ["--always", "--no-record", "--allow-id-token", "--unknown"] {
+            let values = input(&format!("stoop sh {flag} {{0}}"));
+            let entries = planning_inventory(
+                &keyed_workflow,
+                "planner",
+                &values,
+                None,
+                &runners,
+                &neutral,
+            )
+            .unwrap();
+            assert!(entries
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .unresolved
+                .is_some());
+        }
+        let probe_values = json!({"include":[
+            {"leg":{"name":"probe","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh --probe verify {0}","setup":false,"run":"cargo test"}}
+        ]});
+        let probe_supplied = BTreeMap::from([("unit".to_owned(), probe_values)]);
+        let probe_entries = planning_inventory(
+            &workflow,
+            "planner",
+            &probe_supplied,
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        assert!(probe_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap()
+            .legs[0]
+            .unresolved
+            .is_some());
+        let ordinary_values = json!({"include":[
+            {"leg":{"name":"ordinary","runner":"pool-x","timeout":20,"shell":"bash","setup":false,"run":"stoop run -- cargo test"}}
+        ]});
+        let ordinary_supplied = BTreeMap::from([("unit".to_owned(), ordinary_values)]);
+        let ordinary_entries = planning_inventory(
+            &workflow,
+            "planner",
+            &ordinary_supplied,
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        assert_eq!(
+            ordinary_entries
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .unresolved
+                .as_deref(),
+            Some("ordinary Stoop command has no planning receipt")
+        );
+        assert!(planning_inventory(
+            &workflow,
+            "planner",
+            &BTreeMap::new(),
+            None,
+            &runners,
+            &neutral
+        )
+        .is_err());
+        for bare in ["always()", "!cancelled()"] {
+            let changed = text.replace("if: ${{ always() }}", &format!("if: '{bare}'"));
+            let changed =
+                crate::gha::workflow::parse(".github/workflows/test.yml", &changed).unwrap();
+            let entries =
+                planning_inventory(&changed, "planner", &supplied, None, &runners, &neutral)
+                    .unwrap();
+            assert!(entries
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .reason
+                .is_none());
+        }
+        let implicit = text.replace("if: ${{ always() }}", "if: success()");
+        let implicit =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &implicit).unwrap();
+        let entries =
+            planning_inventory(&implicit, "planner", &supplied, None, &runners, &neutral).unwrap();
+        assert!(entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap()
+            .reason
+            .is_some());
+        let no_neutral = planning_inventory(
+            &workflow,
+            "planner",
+            &supplied,
+            None,
+            &runners,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert!(no_neutral
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap()
+            .reason
+            .is_some());
+        let bad_context = text.replace(
+            "      STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}",
+            "      OTHER: ok",
+        );
+        let bad = crate::gha::workflow::parse(".github/workflows/test.yml", &bad_context).unwrap();
+        assert!(
+            planning_inventory(&bad, "planner", &supplied, None, &runners, &neutral)
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .reason
+                .is_some()
+        );
+        let scoped_setup = text.replace("        shell: bash\n        run: echo setup",
+            "        shell: bash\n        env:\n          BASE: ${{ github.ref }}\n        run: echo setup");
+        let scoped =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &scoped_setup).unwrap();
+        let scoped_entries =
+            planning_inventory(&scoped, "planner", &supplied, None, &runners, &neutral).unwrap();
+        let scoped_unit = scoped_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap();
+        assert_eq!(
+            scoped_unit.legs[0].unresolved.as_deref(),
+            Some("setup depends on run context")
+        );
+        assert!(scoped_unit.legs[4].unresolved.is_none());
+        let optional = text.replace(
+            "      - uses: jwaldrip/stoop@",
+            "      - id: lookup\n        if: ${{ vars.APP_ID != '' }}\n        continue-on-error: true\n        uses: actions/create-github-app-token@11bd71901bbe5b1630ceea73d27597364c9af683\n        with:\n          app-id: ${{ vars.APP_ID }}\n          private-key: ${{ secrets.APP_KEY }}\n          owner: ${{ github.repository_owner }}\n          repositories: example\n          permission-actions: read\n      - uses: jwaldrip/stoop@")
+            .replace("          scope: unit", "          scope: unit\n          github-token: ${{ steps.lookup.outputs.token || github.token }}");
+        let optional_workflow =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &optional).unwrap();
+        let optional_entries = planning_inventory(
+            &optional_workflow,
+            "planner",
+            &supplied,
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        let optional_unit = optional_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap();
+        assert!(optional_unit.reason.is_none() && optional_unit.legs[0].unresolved.is_none());
+        let bad_optional = optional.replace(
+            "          permission-actions: read",
+            "          permission-actions: write",
+        );
+        let bad_optional =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &bad_optional).unwrap();
+        assert!(planning_inventory(
+            &bad_optional,
+            "planner",
+            &supplied,
+            None,
+            &runners,
+            &neutral
+        )
+        .unwrap()
+        .iter()
+        .find(|entry| entry.id == "unit")
+        .unwrap()
+        .reason
+        .is_some());
+        let escaped_token = optional.replace("        run: echo setup",
+            "        env:\n          LEAK: ${{ steps.lookup.outputs.token }}\n        run: echo setup");
+        let escaped_token =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &escaped_token).unwrap();
+        assert!(planning_inventory(
+            &escaped_token,
+            "planner",
+            &supplied,
+            None,
+            &runners,
+            &neutral
+        )
+        .unwrap()
+        .iter()
+        .find(|entry| entry.id == "unit")
+        .unwrap()
+        .reason
+        .is_some());
+        let nonblocking_check = text.replace(
+            "      - name: Run\n",
+            "      - name: Run\n        continue-on-error: true\n",
+        );
+        let nonblocking_check =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &nonblocking_check).unwrap();
+        assert!(planning_inventory(
+            &nonblocking_check,
+            "planner",
+            &supplied,
+            None,
+            &runners,
+            &neutral
+        )
+        .unwrap()
+        .iter()
+        .find(|entry| entry.id == "unit")
+        .unwrap()
+        .reason
+        .is_some());
+        let bad_mode = text.replace(
+            "          scope: unit",
+            "          scope: unit\n          mode: ${{ vars.STOOP_MODE }}",
+        );
+        let bound_mode = bad_mode.replace(
+            "  planner:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ready",
+            "  planner:\n    runs-on: ubuntu-latest\n    steps:\n      - id: plan\n        env:\n          STOOP_PLANNER_MODE: ${{ vars.STOOP_MODE }}\n        run: echo ready",
+        );
+        let bound = crate::gha::workflow::parse(".github/workflows/test.yml", &bound_mode).unwrap();
+        let bound_entries =
+            planning_inventory(&bound, "planner", &supplied, None, &runners, &neutral).unwrap();
+        let bound_unit = bound_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap();
+        assert!(
+            bound_unit.gated
+                && bound_unit.reason.is_none()
+                && bound_unit.legs[0].unresolved.is_none()
+        );
+        let shadow = bound_mode.replace(
+            "if: ${{ !cancelled() && (needs.prepare.result == 'success') && needs.planner.result == 'success' && !contains(needs.planner.outputs.skip, ',unit,') }}",
+            "if: ${{ needs.prepare.result == 'success' }}",
+        ).replace(
+            "${{ fromJSON(needs.planner.outputs.matrix-unit) }}",
+            "${{ fromJSON(needs.prepare.outputs.matrix) }}",
+        );
+        let shadow = crate::gha::workflow::parse(".github/workflows/test.yml", &shadow).unwrap();
+        let shadow_entries =
+            planning_inventory(&shadow, "planner", &supplied, None, &runners, &neutral).unwrap();
+        let shadow_unit = shadow_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap();
+        assert!(
+            !shadow_unit.gated
+                && shadow_unit.reason.is_none()
+                && shadow_unit.legs[0].unresolved.is_none()
+        );
+        let bad_mode =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &bad_mode).unwrap();
+        assert!(
+            planning_inventory(&bad_mode, "planner", &supplied, None, &runners, &neutral)
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .reason
+                .is_some()
+        );
+        let action_override = text.replace(
+            "      - uses: jwaldrip/stoop@11bd71901bbe5b1630ceea73d27597364c9af683",
+            "      - uses: jwaldrip/stoop@11bd71901bbe5b1630ceea73d27597364c9af683\n        env: { STOOP_FULL: '1' }",
+        );
+        let action_override =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &action_override).unwrap();
+        assert!(planning_inventory(
+            &action_override,
+            "planner",
+            &supplied,
+            None,
+            &runners,
+            &neutral
+        )
+        .unwrap()
+        .iter()
+        .find(|entry| entry.id == "unit")
+        .unwrap()
+        .reason
+        .is_some());
+        let off_mode = text.replace(
+            "          scope: unit",
+            "          scope: unit\n          mode: off",
+        );
+        let off_mode =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &off_mode).unwrap();
+        assert!(
+            planning_inventory(&off_mode, "planner", &supplied, None, &runners, &neutral)
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .reason
+                .is_some()
+        );
+        let unsafe_setup = text.replace(
+            "if: ${{ matrix.leg.setup }}",
+            "if: ${{ github.ref == 'refs/heads/main' }}",
+        );
+        let bad = crate::gha::workflow::parse(".github/workflows/test.yml", &unsafe_setup).unwrap();
+        assert_eq!(
+            planning_inventory(&bad, "planner", &supplied, None, &runners, &neutral)
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .unresolved
+                .as_deref(),
+            Some("setup depends on run context")
+        );
+        let bad_dependent = text.replace("needs: [planner, unit]", "needs: [unit]");
+        let bad =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &bad_dependent).unwrap();
+        assert_eq!(
+            planning_inventory(&bad, "planner", &supplied, None, &runners, &neutral)
+                .unwrap()
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("dependent does not account for the planner")
+        );
+    }
+
+    #[test]
+    fn gates_reject_condition_bypasses_and_wrong_transport() {
+        let gate = "${{ !cancelled() && (needs.plan.result != 'success' || !contains(needs.plan.outputs.skip, ',unit,')) }}";
+        let mut job = json!({"needs":["plan","prepare"],"if":gate});
+        assert!(gated(&job, "plan", "unit"));
+        job["if"] = json!("${{ !cancelled() && true || false && (needs.plan.result != 'success' || !contains(needs.plan.outputs.skip, ',unit,')) }}");
+        assert!(!gated(&job, "plan", "unit"));
+        job["if"] = json!(gate);
+        job["strategy"] = json!({"matrix":"${{ fromJSON(needs.plan.outputs.matrix-unit) }}"});
+        assert!(!gated(&job, "plan", "unit"));
+    }
+
+    #[test]
+    fn canonical_digests_and_runner_validation_are_stable() {
+        assert_eq!(
+            leg_digest(&json!({"z": 1, "a":{"z":2,"a":3}})),
+            leg_digest(&json!({"a":{"a":3,"z":2},"z":1}))
+        );
+        assert_ne!(leg_digest(&json!({"x":1})), leg_digest(&json!({"x":2})));
+        let mut runners = BTreeMap::new();
+        assert!(add_runner(&mut runners, "pool.x=linux/aarch64").is_ok());
+        assert!(add_runner(&mut runners, "pool.x=linux/aarch64").is_err());
+        assert!(add_runner(&mut runners, "pool other=linux/aarch64").is_err());
+        assert_eq!(
+            runner_platform(r#"["pool.x","ubuntu-24.04-arm"]"#, &runners).as_deref(),
+            Some("linux/aarch64")
+        );
+        assert!(runner_platform(r#"["pool.x","ubuntu-latest"]"#, &runners).is_none());
+        assert!(setup_condition_false(
+            &json!("${{ matrix.enabled }}"),
+            &json!({"enabled": false})
+        ));
+        assert!(setup_condition_false(
+            &json!("${{ matrix.environment.optional }}"),
+            &json!({"other": true})
+        ));
+        assert!(!setup_condition_false(
+            &json!("${{ matrix.enabled }}"),
+            &json!({"enabled": "false"})
+        ));
+        assert!(setup_condition_false(
+            &json!("${{ matrix.kind != 'none' }}"),
+            &json!({"kind":"NONE"})
+        ));
+        assert!(!setup_condition_false(
+            &json!("${{ matrix.enabled && github.ref == 'main' }}"),
+            &json!({"enabled": false})
+        ));
+        assert_eq!(
+            matrix_array(
+                &json!("${{ matrix.platform.labels }}"),
+                &json!({"platform":{"labels":["pool.x"]}})
+            ),
+            Some(&json!(["pool.x"]))
+        );
     }
 
     #[test]

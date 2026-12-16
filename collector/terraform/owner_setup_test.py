@@ -130,9 +130,17 @@ if name == "gh":
         emit(json.loads(path.read_text()))
         sys.exit(0)
     if args[:2] == ["secret", "set"]:
-        if args[2] != "METRICS_OWNER_PRINCIPAL_SHA256" or sys.stdin.read() != data["owner_sha256"]:
+        payload = sys.stdin.read()
+        if args[2] == "METRICS_OWNER_PRINCIPAL_SHA256" and payload == data["owner_sha256"]:
+            pass
+        elif args[2] == "METRICS_REPORTS_REPOSITORIES" and payload == "123,456":
+            pass
+        else:
             sys.exit(1)
-        (dir / "secrets.json").write_text(json.dumps([{"name": args[2]}]))
+        path = dir / "secrets.json"
+        entries = [entry for entry in json.loads(path.read_text()) if entry["name"] != args[2]]
+        entries.append({"name": args[2]})
+        path.write_text(json.dumps(entries))
         sys.exit(0)
     if args[:2] == ["variable", "set"]:
         var = args[2]
@@ -150,6 +158,9 @@ if name == "gh":
         elif path.endswith("/actions/oidc/customization/sub"):
             emit({"use_default": True, "use_immutable_subject": True,
                   "sub_claim_prefix": "repo:jwaldrip@43164/stoop@1461965814"})
+        elif "/actions/workflows/collector.yml/runs?" in path:
+            active = os.environ.get("FAKE_COLLECTOR_ACTIVE") == "1" and "status=queued" in path
+            emit({"total_count": int(active), "workflow_runs": [{"status": "queued"}] if active else []})
         elif "/actions/variables?" in path:
             variables = json.loads((dir / "variables.json").read_text())
             emit({"total_count": len(variables), "variables": variables})
@@ -183,6 +194,11 @@ elif args[:2] == ["auth", "print-access-token"]:
     print("fake-token")
 elif args[:2] == ["projects", "describe"]:
     emit({"projectId": data["project"], "projectNumber": data["number"]})
+elif args[:2] == ["projects", "add-iam-policy-binding"] and any("reports-run@" in a for a in args):
+    complete = json.loads((dir / "reports-complete.json").read_text())
+    data["project_policy"] = complete["project_policy"]
+    data["ancestors"][0]["policy"] = complete["ancestors"][0]["policy"]
+    (dir / "data.json").write_text(json.dumps(data))
 elif args[:2] == ["projects", "get-iam-policy"]:
     emit(data["project_policy"])
 elif args[:2] == ["projects", "get-ancestors-iam-policy"]:
@@ -197,6 +213,17 @@ elif args[:3] == ["storage", "buckets", "get-iam-policy"]:
     emit(data["passes_bucket_policy"] if args[3] == "gs://" + data["project"] + "-passes" else data["bucket_policy"])
 elif args[:3] == ["iam", "service-accounts", "list"]:
     emit([] if os.environ.get("FAKE_EMPTY") == "1" else data["accounts"])
+elif args[:3] == ["iam", "service-accounts", "create"] and args[3] == "stoop-metrics-reports-run":
+    complete = json.loads((dir / "reports-complete.json").read_text())
+    email = next(entry["email"] for entry in complete["accounts"] if "reports-run@" in entry["email"])
+    data["accounts"].append({"email": email})
+    data["account_policies"][email] = {"bindings": []}
+    data["keys"][email] = []
+    (dir / "data.json").write_text(json.dumps(data))
+elif args[:3] == ["iam", "service-accounts", "add-iam-policy-binding"] and "reports-run@" in args[3]:
+    complete = json.loads((dir / "reports-complete.json").read_text())
+    data["account_policies"][args[3]] = complete["account_policies"][args[3]]
+    (dir / "data.json").write_text(json.dumps(data))
 elif args[:3] == ["iam", "service-accounts", "get-iam-policy"]:
     emit(data["account_policies"][args[3]])
 elif args[:4] == ["iam", "service-accounts", "keys", "list"]:
@@ -214,13 +241,40 @@ elif args[:3] == ["iam", "roles", "describe"]:
             target = "organizations/" + value("--organization") + "/roles/" + target
         emit(next(role for role in data["role_definitions"] if role["name"] == target))
 elif args[:2] == ["secrets", "list"]:
-    emit([] if os.environ.get("FAKE_EMPTY") == "1" else [{"name": "projects/" + data["number"] + "/secrets/stoop-metrics-pkey"}])
+    names = ["stoop-metrics-pkey"] + json.loads((dir / "reports-containers.json").read_text())
+    emit([] if os.environ.get("FAKE_EMPTY") == "1" else [{"name": f"projects/{data['number']}/secrets/{n}"} for n in names])
+elif args[:2] == ["secrets", "create"]:
+    path = dir / "reports-containers.json"
+    names = json.loads(path.read_text())
+    if args[2] in names or "--replication-policy=automatic" not in args:
+        sys.exit(1)
+    path.write_text(json.dumps(names + [args[2]]))
 elif args[:2] == ["secrets", "describe"]:
     emit({"replication": {"automatic": {}}})
+elif args[:2] == ["secrets", "add-iam-policy-binding"] and args[2].startswith("stoop-reports-"):
+    complete = json.loads((dir / "reports-complete.json").read_text())
+    data.setdefault("reports_policies", {})[args[2]] = complete["reports_policies"][args[2]]
+    (dir / "data.json").write_text(json.dumps(data))
 elif args[:2] == ["secrets", "get-iam-policy"]:
-    emit(data["secret_policy"])
+    if args[2].startswith("stoop-reports-"):
+        emit(data.get("reports_policies", {}).get(args[2], {"bindings": []}))
+    else:
+        emit(data["secret_policy"])
+elif args[:3] == ["secrets", "versions", "describe"]:
+    if os.environ.get("FAKE_REPORTS_TRUST_FAIL") == "1":
+        sys.exit(1)
+    secret = next(a.split("=", 1)[1] for a in args if a.startswith("--secret="))
+    emit({"name": f"projects/{data['project']}/secrets/{secret}/versions/1",
+          "state": os.environ.get("FAKE_REPORTS_VERSION_STATE", "ENABLED")})
 elif args[:3] == ["secrets", "versions", "list"]:
-    emit([])
+    if args[3].startswith("stoop-reports-") and os.environ.get("FAKE_REPORTS_VERSIONS") == "1":
+        if os.environ.get("FAKE_REPORTS_MISSING_VERSION") == args[3]:
+            emit([])
+        else:
+            emit([{"name": f"projects/{data['project']}/secrets/{args[3]}/versions/1",
+                   "state": os.environ.get("FAKE_REPORTS_VERSION_STATE", "ENABLED")}])
+    else:
+        emit([])
 elif args[:3] == ["iam", "workload-identity-pools", "list"]:
     emit([] if os.environ.get("FAKE_EMPTY") == "1" else [data["pool"]])
 elif args[:3] == ["iam", "workload-identity-pools", "describe"]:
@@ -256,6 +310,7 @@ class FakeRail:
         self.save()
         (self.directory / "variables.json").write_text("[]")
         (self.directory / "secrets.json").write_text("[]")
+        (self.directory / "reports-containers.json").write_text("[]")
         for name in ("gcloud", "gh", "curl"):
             fake = self.directory / name
             fake.write_text(FAKE)
@@ -276,10 +331,11 @@ class FakeRail:
         path = self.directory / "calls.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def run(self, mode="apply", **overrides):
+    def run(self, mode="apply", input_text=None, **overrides):
         return subprocess.run(["bash", str(HERE / "owner-setup.sh"), mode,
                                self.data["project"], self.data["number"], self.data["bucket"]],
-                              cwd=ROOT, env=self.env | overrides, capture_output=True, text=True, timeout=60)
+                              cwd=ROOT, env=self.env | overrides, input=input_text,
+                              capture_output=True, text=True, timeout=60)
 
     def trust(self, mode="gcp", **overrides):
         return subprocess.run(["bash", str(ROOT / "collector/scripts/verify-cloud-trust.sh"), mode,
@@ -305,6 +361,20 @@ class OwnerSetupTest(unittest.TestCase):
         text = result.stdout + result.stderr + json.dumps(self.rail.calls())
         self.assertNotIn("owner@example.invalid", text.casefold())
         self.assertNotIn(self.rail.data["owner_sha256"], text)
+
+    def test_provisioned_reports_trust_checks_secret_metadata_and_bindings(self):
+        self.rail.data.update(fixtures.HostedReportsTrustTest().candidate())
+        self.rail.save()
+        result = self.rail.trust(TF_VAR_reports_provisioned="true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        result = self.rail.trust(TF_VAR_reports_provisioned="true", FAKE_REPORTS_VERSION_STATE="DISABLED")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("malformed or incomplete", result.stderr)
+        self.rail.data["reports_policies"]["stoop-reports-app-key"] = fixtures.policy(set())
+        self.rail.save()
+        result = self.rail.trust(TF_VAR_reports_provisioned="true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cloud trust check failed", result.stderr)
 
     def test_failed_trust_read_names_safe_label_and_exit_without_cloud_stderr(self):
         result = self.rail.trust(FAKE_FAIL_PROJECT="1")
@@ -744,6 +814,114 @@ class PassesOwnerSetupTest(unittest.TestCase):
         self.rail.save()
         result = self.rail.run("passes-verify")
         self.assertNotEqual(result.returncode, 0)
+
+
+class ReportsOwnerSetupTest(unittest.TestCase):
+    names = ["stoop-reports-app-key", "stoop-reports-oauth-secret", "stoop-reports-session-key"]
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.rail = FakeRail(self.tmp.name)
+        data = self.rail.data
+        self.rail.variables([
+            {"name": "METRICS_GCP_PROJECT", "value": data["project"]},
+            {"name": "METRICS_GCP_PROJECT_NUMBER", "value": data["number"]},
+            {"name": "METRICS_WIF_PROVIDER", "value": fixtures.trust.provider_name(data["number"])},
+            {"name": "METRICS_TF_STATE_BUCKET", "value": data["bucket"]},
+        ])
+        (self.rail.directory / "secrets.json").write_text(json.dumps([{"name": "METRICS_OWNER_PRINCIPAL_SHA256"}]))
+        (self.rail.directory / "reports-complete.json").write_text(json.dumps(fixtures.HostedReportsTrustTest().candidate()))
+        self.args = {"FAKE_REPORTS_VERSIONS": "1", "STOOP_REPORTS_GITHUB_APP_ID": "987",
+                     "STOOP_REPORTS_GITHUB_CLIENT_ID": "Iv1.example"}
+
+    def prepared(self):
+        (self.rail.directory / "reports-containers.json").write_text(json.dumps(self.names))
+
+    def test_print_and_two_stage_setup(self):
+        printed = self.rail.run("reports-print")
+        self.assertEqual(printed.returncode, 0, printed.stderr)
+        self.assertEqual(self.rail.calls(), [])
+        self.assertLess(printed.stdout.index("complete cloud trust"), printed.stdout.index("STOOP_REPORTS_PROVISIONED=true"))
+        prepared = self.rail.run("reports-prepare")
+        self.assertEqual(prepared.returncode, 0, prepared.stderr)
+        self.assertEqual([c[3] for c in writes(self.rail.calls()) if c[:3] == ["gcloud", "secrets", "create"]], self.names)
+        self.assertTrue(all(c[:3] == ["gcloud", "secrets", "create"] for c in writes(self.rail.calls())))
+        applied = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        operations = writes(self.rail.calls())
+        github = [c for c in operations if c[0] == "gh"]
+        self.assertEqual([c[3] for c in github], ["STOOP_REPORTS_GITHUB_APP_ID", "STOOP_REPORTS_GITHUB_CLIENT_ID",
+                                                 "METRICS_REPORTS_REPOSITORIES", "STOOP_REPORTS_PROVISIONED"])
+        self.assertNotIn("123,456", applied.stdout + applied.stderr + json.dumps(self.rail.calls()))
+        self.assertFalse(any(c[:4] in (["gcloud", "secrets", "versions", "access"],
+                                      ["gcloud", "secrets", "versions", "add"])
+                             for c in self.rail.calls()))
+        verified = self.rail.run("reports-verify", FAKE_REPORTS_VERSIONS="1")
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_missing_version_refuses_without_writes(self):
+        self.prepared()
+        result = self.rail.run("reports-apply", input_text="123,456", **self.args,
+                               FAKE_REPORTS_MISSING_VERSION=self.names[0])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), [])
+
+    def test_existing_secret_grant_refuses_without_writes(self):
+        self.prepared()
+        self.rail.data["reports_policies"] = {self.names[0]: {
+            "bindings": [{"role": "roles/secretmanager.secretAccessor", "members": ["allUsers"]}]}}
+        self.rail.save()
+        result = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), [])
+
+    def test_active_collector_refuses_without_writes(self):
+        self.prepared()
+        result = self.rail.run("reports-apply", input_text="123,456", **self.args, FAKE_COLLECTOR_ACTIVE="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), [])
+
+    def test_invalid_ids_refuse_without_writes(self):
+        self.prepared()
+        for ids in ("123,123", "0,456", "123,456\n789"):
+            with self.subTest(ids=ids):
+                result = self.rail.run("reports-apply", input_text=ids, **self.args)
+                self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), [])
+
+    def test_trust_failure_precedes_github_writes(self):
+        self.prepared()
+        result = self.rail.run("reports-apply", input_text="123,456", **self.args, FAKE_REPORTS_TRUST_FAIL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(any(c[:3] == ["gcloud", "iam", "service-accounts"] and "create" in c for c in writes(self.rail.calls())))
+        self.assertFalse(any(c[0] == "gh" for c in writes(self.rail.calls())))
+
+    def test_existing_secret_requires_explicit_resume(self):
+        self.prepared()
+        (self.rail.directory / "secrets.json").write_text(json.dumps([
+            {"name": "METRICS_OWNER_PRINCIPAL_SHA256"}, {"name": "METRICS_REPORTS_REPOSITORIES"}]))
+        result = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("STOOP_REPORTS_RESUME_SECRET=confirmed", result.stderr)
+        self.assertEqual(writes(self.rail.calls()), [])
+
+    def test_partial_cloud_state_refused(self):
+        self.prepared()
+        self.rail.data["accounts"].append({"email": f"stoop-metrics-reports-run@{self.rail.data['project']}.iam.gserviceaccount.com"})
+        self.rail.save()
+        result = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), [])
+
+    def test_provisioned_refuses_apply(self):
+        self.prepared()
+        variables = json.loads((self.rail.directory / "variables.json").read_text())
+        variables.append({"name": "STOOP_REPORTS_PROVISIONED", "value": "true"})
+        self.rail.variables(variables)
+        result = self.rail.run("reports-apply", input_text="123,456", **self.args)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), [])
 
 
 if __name__ == "__main__":

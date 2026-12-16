@@ -1,0 +1,559 @@
+package hosted
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jwaldrip/stoop/collector/internal/oidc"
+)
+
+type fakeVerifier struct {
+	id  oidc.Identity
+	err error
+}
+
+func (f fakeVerifier) Verify(context.Context, string) (oidc.Identity, error) { return f.id, f.err }
+
+type fakeStore struct {
+	mu                   sync.Mutex
+	nonces               map[string]time.Time
+	records              []RunRecord
+	listErr              error
+	next                 string
+	repo                 Repository
+	rec                  RunRecord
+	missing              bool
+	published, withdrawn bool
+	err                  error
+}
+
+func (f *fakeStore) Lookup(context.Context, string) (Repository, error) {
+	if f.missing {
+		return Repository{}, ErrNotFound
+	}
+	return f.repo, f.err
+}
+
+func (f *fakeStore) Publish(_ context.Context, _ string, r Repository, v RunRecord) error {
+	f.published = true
+	f.repo = r
+	f.rec = v
+	return f.err
+}
+
+func (f *fakeStore) List(_ context.Context, _ Repository, _ string, limit int) ([]RunRecord, string, error) {
+	if f.listErr != nil {
+		return nil, "", f.listErr
+	}
+	if f.err != nil {
+		return nil, "", f.err
+	}
+	if f.records != nil {
+		rows := f.records
+		if len(rows) > limit {
+			rows = rows[:limit]
+		}
+		return rows, f.next, nil
+	}
+	return []RunRecord{f.rec}, "", nil
+}
+
+func (f *fakeStore) Get(context.Context, Repository, int64, int64) (RunRecord, error) {
+	return f.rec, f.err
+}
+func (f *fakeStore) Withdraw(context.Context, Repository) error { f.withdrawn = true; return f.err }
+
+func (f *fakeStore) RememberLogin(_ context.Context, nonce string, expiry time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	if f.nonces == nil {
+		f.nonces = make(map[string]time.Time)
+	}
+	if _, exists := f.nonces[nonce]; exists {
+		return errors.New("duplicate")
+	}
+	f.nonces[nonce] = expiry
+	return nil
+}
+
+func (f *fakeStore) ConsumeLogin(_ context.Context, nonce string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return false, f.err
+	}
+	expiry, ok := f.nonces[nonce]
+	delete(f.nonces, nonce)
+	return ok && expiry.After(time.Now()), nil
+}
+
+type fakeGitHub struct {
+	mu                           sync.Mutex
+	recent                       map[string]githubRun
+	runs                         map[string]githubRun
+	runErrors                    map[string]error
+	runCalls                     []string
+	repo                         githubRepo
+	wrapper, source              githubRun
+	err, errorActions, errorUser error
+	errorJobs                    error
+	calls                        int
+}
+
+func (f *fakeGitHub) Installation(context.Context, string, string) (string, githubRepo, error) {
+	f.calls++
+	return "3:token", f.repo, f.err
+}
+
+func (f *fakeGitHub) Run(_ context.Context, _ string, _ string, id, attempt int64) (githubRun, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := fmt.Sprintf("%d/%d", id, attempt)
+	f.runCalls = append(f.runCalls, key)
+	if err := f.runErrors[key]; err != nil {
+		return githubRun{}, err
+	}
+	if run, ok := f.runs[key]; ok {
+		return run, nil
+	}
+	if f.errorActions != nil {
+		return githubRun{}, f.errorActions
+	}
+	if id == 99 {
+		return f.wrapper, nil
+	}
+	return f.source, nil
+}
+
+func (f *fakeGitHub) History(context.Context, string, string) (map[string]githubRun, error) {
+	return f.recent, f.errorActions
+}
+func (f *fakeGitHub) Jobs(context.Context, string, string, int64, int64) error { return f.errorJobs }
+func (f *fakeGitHub) User(context.Context, string) (int64, error)              { return 5, f.errorUser }
+func (f *fakeGitHub) Exchange(context.Context, string, string) (string, time.Time, error) {
+	return "user-token", time.Now().Add(time.Hour), f.err
+}
+
+func fixture(t *testing.T) (*Handler, *fakeStore, *fakeGitHub, oidc.Identity) {
+	t.Helper()
+	raw, err := os.ReadFile("../../schema/hosted-run-vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := DecodeRun(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Mode = "public"
+	s := &fakeStore{repo: Repository{ID: "1", OwnerID: "2", InstallationID: "3", Mode: "public", Visibility: "public"}, rec: rec}
+	branch := "main"
+	g := &fakeGitHub{repo: githubRepo{ID: 1, Visibility: "public", DefaultBranch: "main"}, wrapper: githubRun{ID: 99, Attempt: 1, HeadSHA: strings.Repeat("a", 40), Event: "workflow_run", Path: ".github/workflows/stoop-report.yml", Branch: &branch}, source: githubRun{ID: rec.Run.ID, Attempt: rec.Run.Attempt, HeadSHA: rec.Run.HeadSHA}}
+	g.repo.Owner.ID = 2
+	session, err := newSessions(bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := oidc.Identity{Repository: "example/project", RepositoryID: "1", OwnerID: "2", Visibility: "public", Ref: "refs/heads/main", EventName: "workflow_run", WorkflowRef: "example/project/.github/workflows/stoop-report.yml@refs/heads/main", RunID: "99", RunAttempt: "1", SHA: strings.Repeat("a", 40)}
+	return &Handler{PublishAccepted: true, ViewsAccepted: true, Store: s, Verifier: fakeVerifier{id: id}, GitHub: g, Sessions: session, ClientID: "client", Repositories: map[string]string{"1": "public", "2": "private"}}, s, g, id
+}
+
+func request(h http.Handler, method, path string, body io.Reader, c *http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, body)
+	if method == "POST" && path == "/v1/runs" {
+		r.Header.Set("Authorization", "Bearer token")
+	}
+	if c != nil {
+		r.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestPublishChecks(t *testing.T) {
+	h, s, g, id := fixture(t)
+	raw, _ := json.Marshal(s.rec)
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 204 || !s.published {
+		t.Fatalf("publish: %d %s", w.Code, w.Body.String())
+	}
+	s.published = false
+	delete(h.Repositories, id.RepositoryID)
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 || s.published {
+		t.Fatal("non-pilot repository accepted")
+	}
+	h.Repositories[id.RepositoryID] = "public"
+	h.Verifier = fakeVerifier{err: oidc.ErrInvalid}
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 401 || s.published {
+		t.Fatal("invalid token accepted")
+	}
+	id.EventName = "push"
+	h.Verifier = fakeVerifier{id: id}
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 || s.published {
+		t.Fatal("untrusted workflow accepted")
+	}
+	id.EventName = "workflow_run"
+	id.Visibility = "private"
+	h.Verifier = fakeVerifier{id: id}
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 {
+		t.Fatal("private public claim accepted")
+	}
+	id.Visibility = ""
+	h.Verifier = fakeVerifier{id: id}
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 {
+		t.Fatal("missing visibility accepted")
+	}
+	id.Visibility = "public"
+	h.Verifier = fakeVerifier{id: id}
+	g.wrapper.Branch = new(string)
+	*g.wrapper.Branch = "other"
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 {
+		t.Fatal("non-default wrapper accepted")
+	}
+	*g.wrapper.Branch = "main"
+	g.source.HeadSHA = strings.Repeat("b", 40)
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 422 {
+		t.Fatal("wrong run sha accepted")
+	}
+	g.source.HeadSHA = s.rec.Run.HeadSHA
+	g.err = errDenied
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 {
+		t.Fatal("uninstalled app accepted")
+	}
+	g.err = nil
+	if w := request(h, "POST", "/v1/runs", strings.NewReader(`{"v":1,"v":1}`), nil); w.Code != 400 {
+		t.Fatal("bad schema accepted")
+	}
+	h.PublishAccepted = false
+	if w := request(h, "POST", "/v1/runs", nil, nil); w.Code != 410 {
+		t.Fatal("switch ignored")
+	}
+}
+
+func TestPilotPublicationModeAndVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, repoID, mode, signedVisibility, liveVisibility string
+		want                                                 int
+	}{
+		{"public accepted", "1", "public", "public", "public", 204},
+		{"public pilot private mode", "1", "private", "public", "public", 403},
+		{"public pilot private signed", "1", "public", "private", "public", 403},
+		{"public pilot changed live", "1", "public", "public", "private", 403},
+		{"private accepted", "2", "private", "private", "private", 204},
+		{"private pilot public mode", "2", "public", "private", "private", 403},
+		{"private pilot public signed", "2", "private", "public", "private", 403},
+		{"private pilot changed live", "2", "private", "private", "public", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, s, g, id := fixture(t)
+			id.RepositoryID = tc.repoID
+			id.Visibility = tc.signedVisibility
+			h.Verifier = fakeVerifier{id: id}
+			g.repo.ID, _ = strconv.ParseInt(tc.repoID, 10, 64)
+			g.repo.Visibility = tc.liveVisibility
+			rec := s.rec
+			rec.Mode = tc.mode
+			raw, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil)
+			if w.Code != tc.want || s.published != (tc.want == 204) {
+				t.Fatalf("status=%d published=%t", w.Code, s.published)
+			}
+		})
+	}
+}
+
+func TestPilotViewModeAndVisibility(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	paths := []string{"/github/example/project", "/github/example/project/data.json", "/github/example/project/runs/123/attempts/1", "/github/example/project/runs/123/attempts/1/data.json"}
+	s.repo.Mode = "private"
+	for _, path := range paths {
+		if w := request(h, "GET", path, nil, nil); w.Code != 404 {
+			t.Fatalf("%s public pilot stored private mode: %d", path, w.Code)
+		}
+	}
+	s.repo.ID, s.repo.Mode, s.repo.Visibility = "2", "public", "public"
+	g.repo.ID = 2
+	for _, path := range paths {
+		if w := request(h, "GET", path, nil, nil); w.Code != 404 {
+			t.Fatalf("%s private pilot stored public mode: %d", path, w.Code)
+		}
+	}
+	s.repo.Mode, s.repo.Visibility = "private", "private"
+	g.repo.Visibility = "public"
+	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "__session", Value: value}
+	for _, path := range paths {
+		if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
+			t.Fatalf("%s private pilot changed live visibility: %d", path, w.Code)
+		}
+	}
+}
+
+func TestViewAccessAndWithdrawal(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	path := "/github/example/project/data.json"
+	w := request(h, "GET", path, nil, nil)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "stoop.hosted.history/1") {
+		t.Fatalf("public %d %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("cacheable")
+	}
+	delete(h.Repositories, s.repo.ID)
+	if w = request(h, "GET", path, nil, nil); w.Code != 401 {
+		t.Fatal("removed repository exposed")
+	}
+	h.Repositories[s.repo.ID] = "public"
+	g.repo.Visibility = "private"
+	w = request(h, "GET", path, nil, nil)
+	if w.Code != 404 || !s.withdrawn {
+		t.Fatal("visibility change retained public access")
+	}
+	g.repo.ID = 2
+	g.repo.Visibility = "private"
+	s.repo.ID = "2"
+	s.repo.Visibility = "private"
+	s.repo.Mode = "private"
+	if w = request(h, "GET", path, nil, nil); w.Code != 401 {
+		t.Fatal("private without session")
+	}
+	s.missing = true
+	if other := request(h, "GET", path, nil, nil); other.Code != w.Code || other.Body.String() != w.Body.String() {
+		t.Fatal("lookup distinguishes private")
+	}
+	s.missing = false
+	cookieValue, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "__session", Value: cookieValue}
+	if w = request(h, "GET", path, nil, cookie); w.Code != 200 {
+		t.Fatalf("private authorized %d %s", w.Code, w.Body.String())
+	}
+	g.errorActions = errDenied
+	if w = request(h, "GET", path, nil, cookie); w.Code != 404 {
+		t.Fatal("revoked actions access exposed records")
+	}
+	g.errorActions = errUnauthorized
+	if w = request(h, "GET", path, nil, cookie); w.Code != 401 || len(w.Result().Cookies()) == 0 {
+		t.Fatal("expired user token not cleared")
+	}
+	g.errorActions = nil
+	g.errorUser = errDenied
+	if w = request(h, "GET", path, nil, cookie); w.Code != 404 {
+		t.Fatal("denied identity exposed records")
+	}
+	g.errorUser = errUnauthorized
+	if w = request(h, "GET", path, nil, cookie); w.Code != 401 {
+		t.Fatal("expired identity did not require login")
+	}
+	g.errorUser = nil
+	g.repo.ID = 7
+	if w = request(h, "GET", path, nil, cookie); w.Code != 404 {
+		t.Fatal("repository transfer accepted")
+	}
+	g.repo.ID = 2
+	g.err = errGitHubNotFound
+	s.withdrawn = false
+	if w = request(h, "GET", path, nil, cookie); w.Code != 404 || !s.withdrawn {
+		t.Fatal("uninstalled app was not withdrawn")
+	}
+	g.err = errDenied
+	s.withdrawn = false
+	if w = request(h, "GET", path, nil, cookie); w.Code != 404 || s.withdrawn {
+		t.Fatal("transient app failure changed stored data")
+	}
+	g.err = nil
+	s.err = errors.New("failure")
+	if w = request(h, "GET", path, nil, cookie); w.Code != 503 {
+		t.Fatal("store errors misreported")
+	}
+}
+
+func TestRunViewChecksJobs(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	s.repo.ID = "2"
+	s.repo.Mode = "private"
+	s.repo.Visibility = "private"
+	g.repo.ID = 2
+	g.repo.Visibility = "private"
+	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "__session", Value: value}
+	path := fmt.Sprintf("/github/example/project/runs/%d/attempts/%d/data.json", s.rec.Run.ID, s.rec.Run.Attempt)
+	if w := request(h, "GET", path, nil, cookie); w.Code != 200 {
+		t.Fatalf("authorized run: %d", w.Code)
+	}
+	g.errorJobs = errDenied
+	if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
+		t.Fatalf("jobs denied: %d", w.Code)
+	}
+}
+
+func TestHistoryLabelsMatchAttemptsAndBoundPage(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	var rows []RunRecord
+	for i := int64(0); i < 25; i++ {
+		r := s.rec
+		r.Run.ID = 1000 + i
+		rows = append(rows, r)
+	}
+	s.records, s.next = rows, "next"
+	branch, workflow := "older-branch", "older-workflow"
+	g.runs = make(map[string]githubRun)
+	for _, r := range rows {
+		g.runs[fmt.Sprintf("%d/%d", r.Run.ID, r.Run.Attempt)] = githubRun{
+			ID: r.Run.ID, Attempt: r.Run.Attempt, HeadSHA: r.Run.HeadSHA, Branch: &branch, Name: &workflow,
+		}
+	}
+	// A matching run with the wrong SHA must never supply its name.
+	bad := g.runs["1000/1"]
+	bad.HeadSHA = strings.Repeat("f", 40)
+	g.recent = map[string]githubRun{"1000/1": bad, "1001/1": g.runs["1001/1"]}
+	w := request(h, "GET", "/github/example/project/data.json?before=valid", nil, nil)
+	if w.Code != 200 {
+		t.Fatalf("history: %d %s", w.Code, w.Body.String())
+	}
+	var data historyData
+	if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if len(data.Rows) != 20 || data.Next == nil || *data.Next != "next" {
+		t.Fatalf("unexpected pagination: %+v", data)
+	}
+	if data.Rows[0].Branch == nil || *data.Rows[0].Branch != branch || data.Rows[0].Workflow == nil || *data.Rows[0].Workflow != workflow {
+		t.Fatalf("older run labels missing: %+v", data.Rows[0])
+	}
+	g.mu.Lock()
+	calls := append([]string(nil), g.runCalls...)
+	g.mu.Unlock()
+	if len(calls) != 19 {
+		t.Fatalf("expected at most one bounded lookup per missing page item: %v", calls)
+	}
+	// A direct lookup with the wrong SHA yields no names, never mismatched labels.
+	g.runs["1000/1"] = bad
+	w = request(h, "GET", "/github/example/project/data.json", nil, nil)
+	if w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &data); err != nil {
+		t.Fatal(err)
+	}
+	if data.Rows[0].Branch != nil || data.Rows[0].Workflow != nil {
+		t.Fatal("labels attached to wrong SHA")
+	}
+}
+
+func TestHistoryTransientAndCursorErrors(t *testing.T) {
+	h, s, g, _ := fixture(t)
+	path := "/github/example/project/data.json"
+	g.errorActions = errGitHubTransient
+	if w := request(h, "GET", path, nil, nil); w.Code != 200 {
+		t.Fatalf("public transient: %d", w.Code)
+	}
+	g.errorActions = errDenied
+	if w := request(h, "GET", path, nil, nil); w.Code != 404 {
+		t.Fatalf("public denied: %d", w.Code)
+	}
+	g.errorActions = nil
+	key := fmt.Sprintf("%d/%d", s.rec.Run.ID, s.rec.Run.Attempt)
+	g.runErrors = map[string]error{key: errGitHubTransient}
+	if w := request(h, "GET", path, nil, nil); w.Code != 200 {
+		t.Fatalf("public attempt enrichment outage: %d", w.Code)
+	}
+	g.runErrors[key] = errDenied
+	if w := request(h, "GET", path, nil, nil); w.Code != 404 {
+		t.Fatalf("public attempt permission denial: %d", w.Code)
+	}
+	g.runErrors = nil
+	s.listErr = ErrInvalidCursor
+	for _, p := range []string{"/github/example/project?before=stale", path + "?before=stale"} {
+		if w := request(h, "GET", p, nil, nil); w.Code != 400 {
+			t.Fatalf("cursor %s: %d", p, w.Code)
+		}
+	}
+	s.listErr = nil
+	s.repo.ID, s.repo.Mode, s.repo.Visibility = "2", "private", "private"
+	g.repo.ID, g.repo.Visibility = 2, "private"
+	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "__session", Value: value}
+	g.runErrors = map[string]error{key: errGitHubTransient}
+	if w := request(h, "GET", path, nil, cookie); w.Code != 503 {
+		t.Fatalf("private attempt enrichment outage: %d", w.Code)
+	}
+	g.runErrors = nil
+	g.errorActions = errGitHubTransient
+	if w := request(h, "GET", path, nil, cookie); w.Code != 503 {
+		t.Fatalf("private transient: %d", w.Code)
+	}
+	g.errorActions = errDenied
+	if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
+		t.Fatalf("private denied: %d", w.Code)
+	}
+}
+
+func TestMissingHistoryStopsSignedInLoop(t *testing.T) {
+	h, s, _, _ := fixture(t)
+	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie := &http.Cookie{Name: "__session", Value: value}
+	for _, missing := range []bool{true, false} {
+		s.missing = missing
+		if !missing {
+			delete(h.Repositories, s.repo.ID)
+		}
+		for _, p := range []string{"/github/example/project", "/github/example/project/data.json"} {
+			if w := request(h, "GET", p, nil, cookie); w.Code != 404 {
+				t.Fatalf("signed-in missing %s: %d", p, w.Code)
+			}
+			w := request(h, "GET", p, nil, nil)
+			if strings.HasSuffix(p, ".json") && w.Code != 401 {
+				t.Fatalf("anonymous missing JSON: %d", w.Code)
+			}
+			if !strings.HasSuffix(p, ".json") && w.Code != 302 {
+				t.Fatalf("anonymous missing HTML: %d", w.Code)
+			}
+		}
+	}
+}
+
+func TestDisabledRoutesAvoidGitHub(t *testing.T) {
+	h, _, g, _ := fixture(t)
+	h.PublishAccepted = false
+	h.ViewsAccepted = false
+	for _, path := range []string{"/v1/runs", "/github/example/project", "/auth/login"} {
+		if w := request(h, "GET", path, nil, nil); w.Code != 410 {
+			t.Fatalf("%s: %d", path, w.Code)
+		}
+	}
+	if g.calls != 0 {
+		t.Fatal("disabled route reached github")
+	}
+}

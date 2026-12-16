@@ -718,5 +718,188 @@ class PassesPlanGuardTest(unittest.TestCase):
         self.assertIn("deletion of this resource type is not allowed", result.stderr)
 
 
+class HostedReportsPlanGuardTest(unittest.TestCase):
+    def candidate(self):
+        candidate = plan("runtime", existing=True)
+        image = f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"
+        values = {
+            "reports_provisioned": True, "reports_publish_accepted": False,
+            "reports_views_accepted": False, "reports_github_app_id": "123",
+            "reports_github_client_id": "Iv1.example", "reports_repositories": "1,2",
+            "commit_sha": "a" * 40, "image": image,
+        }
+        candidate["variables"].update({key: {"value": value} for key, value in values.items()})
+        env_values = {
+            "GOOGLE_CLOUD_PROJECT": PROJECT, "FIRESTORE_DATABASE": "reports",
+            "PUBLIC_ORIGIN": "https://reports.stoop.build",
+            "PUBLISH_AUDIENCE": "https://reports.stoop.build/v1/runs",
+            "PUBLISH_ACCEPTED": "false", "VIEWS_ACCEPTED": "false",
+            "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "Iv1.example", "REPORTS_REPOSITORIES": "1,2",
+        }
+        env = [{"name": name, "value": value} for name, value in env_values.items()]
+        for name, secret in (("APP_KEY", "stoop-reports-app-key"),
+                             ("OAUTH_SECRET", "stoop-reports-oauth-secret"),
+                             ("SESSION_KEY", "stoop-reports-session-key")):
+            env.append({"name": name, "value_source": [{"secret_key_ref": [{"secret": secret, "version": "1"}]}]})
+        candidate["resource_changes"].extend([
+            change("google_cloud_run_v2_service", {
+                "project": PROJECT, "name": "stoop-reports", "location": "us-central1",
+                "ingress": "INGRESS_TRAFFIC_ALL", "invoker_iam_disabled": True,
+                "default_uri_disabled": False, "deletion_protection": True,
+                "labels": {"stoop-commit": "a" * 40},
+                "template": [{"service_account": f"stoop-metrics-reports-run@{PROJECT}.iam.gserviceaccount.com",
+                              "volumes": [], "timeout": "30s", "max_instance_request_concurrency": 80,
+                              "scaling": [{"min_instance_count": 0, "max_instance_count": 1}],
+                              "containers": [{"image": image, "command": ["/stoop-reports"],
+                                              "env": env, "volume_mounts": []}]}],
+            }),
+            change("google_firebase_hosting_version", {
+                "site_id": f"{PROJECT}-reports", "config": [{"rewrites": [
+                    {"glob": "**", "run": [{"service_id": "stoop-reports", "region": "us-central1"}]}]}],
+            }),
+            change("google_firebase_hosting_release", {"site_id": f"{PROJECT}-reports"}),
+        ])
+        version, release = candidate["resource_changes"][-2:]
+        version["address"] = "module.hosted_reports[0].google_firebase_hosting_version.reports"
+        release["address"] = "module.hosted_reports[0].google_firebase_hosting_release.reports"
+        version["change"]["after_unknown"] = {"name": True}
+        release["change"]["after_unknown"] = {"version_name": True}
+        candidate["configuration"] = {"root_module": {"module_calls": {"hosted_reports": {"module": {
+            "resources": [{"address": "google_firebase_hosting_release.reports",
+                           "expressions": {"version_name": {"references": [
+                               "google_firebase_hosting_version.reports.name",
+                               "google_firebase_hosting_version.reports",
+                           ]}}}],
+        }}}}}
+        return candidate
+
+    def test_accepts_default_off_service_and_denies_creation_enabled(self):
+        candidate = self.candidate()
+        self.assertEqual(check("runtime", candidate).returncode, 0)
+        for switch in ("reports_publish_accepted", "reports_views_accepted"):
+            with self.subTest(switch=switch):
+                invalid = copy.deepcopy(candidate)
+                invalid["variables"][switch]["value"] = True
+                self.assertNotEqual(check("runtime", invalid).returncode, 0)
+
+    def test_denies_environment_and_isolation_drift(self):
+        for name, value in (("FIRESTORE_DATABASE", "(default)"), ("PUBLISH_ACCEPTED", "true"),
+                            ("PUBLIC_ORIGIN", "https://metrics.stoop.build")):
+            with self.subTest(name=name):
+                candidate = self.candidate()
+                env = candidate["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"]
+                next(item for item in env if item["name"] == name)["value"] = value
+                self.assertNotEqual(check("runtime", candidate).returncode, 0)
+        for field, value in (("secret", "stoop-metrics-pkey"), ("version", "latest")):
+            with self.subTest(field=field):
+                candidate = self.candidate()
+                env = candidate["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"]
+                entry = next(item for item in env if item["name"] == "APP_KEY")
+                entry["value_source"][0]["secret_key_ref"][0][field] = value
+                self.assertNotEqual(check("runtime", candidate).returncode, 0)
+        candidate = self.candidate()
+        candidate["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"].append(
+            {"name": "FIRESTORE_EMULATOR_HOST", "value": "localhost:1234"})
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+    def test_hosting_log_exclusion_is_scoped_to_reports(self):
+        candidate = plan("bootstrap", existing=True)
+        candidate["resource_changes"].extend([
+            change("google_firestore_database", {
+                "project": PROJECT, "name": "reports", "location_id": "us-central1", "type": "FIRESTORE_NATIVE",
+                "delete_protection_state": "DELETE_PROTECTION_ENABLED", "deletion_policy": "PREVENT",
+            }),
+            change("google_firebaserules_release", {
+                "project": PROJECT, "name": "cloud.firestore/reports",
+                "ruleset_name": f"projects/{PROJECT}/rulesets/test-rules",
+            }),
+            change("google_firebase_hosting_site", {
+                "project": PROJECT, "site_id": f"{PROJECT}-reports", "deletion_policy": "PREVENT",
+            }),
+            change("google_firebase_hosting_custom_domain", {
+                "project": PROJECT, "site_id": f"{PROJECT}-reports",
+                "custom_domain": "reports.stoop.build", "deletion_policy": "PREVENT",
+            }),
+            change("google_logging_project_exclusion", {
+                "project": PROJECT, "name": "stoop-reports-requests", "disabled": False,
+                "filter": 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-reports" AND log_id("run.googleapis.com/requests")',
+            }),
+        ])
+        for collection in ("repos", "names", "runs", "login_states"):
+            candidate["resource_changes"].append(change("google_firestore_field", {
+                "project": PROJECT, "database": "reports", "collection": collection, "field": "expire_at",
+                "ttl_config": [{}], "index_config": [{"indexes": []}],
+            }))
+        candidate["resource_changes"].append(change("google_firestore_field", {
+            "project": PROJECT, "database": "reports", "collection": "runs", "field": "record",
+            "ttl_config": [], "index_config": [{"indexes": []}],
+        }))
+        candidate["resource_changes"].append(change("google_logging_project_exclusion", {
+            "project": PROJECT, "name": "stoop-reports-hosting-requests", "disabled": False,
+            "filter": ('resource.type="firebase_domain" AND log_id("firebasehosting.googleapis.com/webrequests") '
+                       'AND httpRequest.requestUrl=~"(?i)^https?://(reports\\\\.stoop\\\\.build|'
+                       f'{PROJECT}-reports\\\\.web\\\\.app|{PROJECT}-reports\\\\.firebaseapp\\\\.com)'
+                       '\\\\.?(:[0-9]+)?([/?]|$)"'),
+        }))
+        self.assertEqual(check("bootstrap", candidate).returncode, 0)
+        incomplete = copy.deepcopy(candidate)
+        del incomplete["resource_changes"][-1]
+        self.assertNotEqual(check("bootstrap", incomplete).returncode, 0)
+        candidate["resource_changes"][-1]["change"]["after"]["filter"] = 'log_id("firebasehosting.googleapis.com/webrequests")'
+        self.assertNotEqual(check("bootstrap", candidate).returncode, 0)
+
+    def test_reports_release_binds_checked_hosting_version(self):
+        candidate = self.candidate()
+        self.assertEqual(check("runtime", candidate).returncode, 0)
+        expression = candidate["configuration"]["root_module"]["module_calls"]["hosted_reports"]["module"]["resources"][0]["expressions"]["version_name"]
+        expression["references"] = ["google_firebase_hosting_version.other.name"]
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+        candidate = self.candidate()
+        version, release = candidate["resource_changes"][-2:]
+        version["change"]["after_unknown"] = {}
+        release["change"]["after_unknown"] = {}
+        version["change"]["after"]["name"] = "sites/example/versions/checked"
+        release["change"]["after"]["version_name"] = "sites/example/versions/checked"
+        self.assertEqual(check("runtime", candidate).returncode, 0)
+        release["change"]["after"]["version_name"] = "sites/example/versions/stale"
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+        release["change"]["after_unknown"] = {"version_name": True}
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+    def test_reports_must_use_the_same_image_as_metrics(self):
+        candidate = self.candidate()
+        metrics = candidate["resource_changes"][0]["change"]["after"]["template"][0]["containers"][0]
+        metrics["image"] = f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{'b' * 64}"
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+    def test_invalid_allowlist_is_rejected(self):
+        for value in ("1", "1,1", "01,2", "1,2,3", ""):
+            with self.subTest(value=value):
+                candidate = self.candidate()
+                candidate["variables"]["reports_repositories"]["value"] = value
+                self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+    def test_existing_service_cannot_enable_until_logging_is_verified(self):
+        for switch in ("reports_publish_accepted", "reports_views_accepted"):
+            candidate = self.candidate()
+            candidate["resource_changes"][-3]["change"]["actions"] = ["update"]
+            candidate["variables"][switch]["value"] = True
+            result = check("runtime", candidate)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("activation is blocked", result.stderr)
+
+    def test_denies_wrong_rewrite_or_provisioning_state(self):
+        candidate = self.candidate()
+        candidate["resource_changes"][-2]["change"]["after"]["config"][0]["rewrites"][0]["run"][0]["service_id"] = "stoop-metrics"
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+        candidate = self.candidate()
+        candidate["variables"]["reports_provisioned"]["value"] = False
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+        candidate = self.candidate()
+        del candidate["resource_changes"][-1]
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

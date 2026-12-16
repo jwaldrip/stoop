@@ -28,6 +28,8 @@ struct FakeService {
     candidate_requests: Arc<Mutex<Vec<Value>>>,
     candidate_contested: Arc<AtomicBool>,
     contradiction_requests: Arc<Mutex<Vec<Value>>>,
+    log_hash: Arc<Mutex<Option<String>>>,
+    run_id: Arc<Mutex<String>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -51,6 +53,10 @@ impl FakeService {
         let server_candidate_contested = Arc::clone(&candidate_contested);
         let contradiction_requests = Arc::new(Mutex::new(Vec::new()));
         let server_contradiction_requests = Arc::clone(&contradiction_requests);
+        let log_hash = Arc::new(Mutex::new(None));
+        let server_log_hash = Arc::clone(&log_hash);
+        let run_id = Arc::new(Mutex::new("42".to_owned()));
+        let server_run_id = Arc::clone(&run_id);
         let thread = thread::spawn(move || {
             let mut staged = HashMap::<String, Vec<u8>>::new();
             let mut blobs = HashMap::<String, Vec<u8>>::new();
@@ -154,7 +160,7 @@ impl FakeService {
                             .filter(|pass| after.is_none_or(|cursor| pass["signature"].as_str().unwrap() > cursor))
                             .map(|pass| json!({
                                 "signature":pass["signature"],"proof_hash":pass["proof_hash"],
-                                "origin":{"run_id":"42","run_attempt":1},
+                                "origin":{"run_id":*server_run_id.lock().unwrap(),"run_attempt":1},
                                 "contested_by":if server_candidate_contested.load(Ordering::Acquire) {
                                     json!({"run_id":"43","run_attempt":1})
                                 } else { Value::Null },
@@ -206,7 +212,7 @@ impl FakeService {
                                 })
                             }).map(|pass| json!({
                                 "signature":pass["signature"],"proof_hash":pass["proof_hash"],
-                                "origin":{"run_id":"42","run_attempt":1},
+                                "origin":{"run_id":*server_run_id.lock().unwrap(),"run_attempt":1},
                                 "contested_by":if server_candidate_contested.load(Ordering::Acquire) {
                                     json!({"run_id":"43","run_attempt":1})
                                 } else { Value::Null }
@@ -221,6 +227,14 @@ impl FakeService {
                         if !blobs.contains_key(proof) || !blobs.contains_key(pathset) {
                             (422, Vec::new())
                         } else {
+                            if let Ok(document) = serde_json::from_slice::<Value>(&blobs[proof]) {
+                                if let Some(hash) = document
+                                    .pointer("/proof/log/object")
+                                    .and_then(Value::as_str)
+                                {
+                                    *server_log_hash.lock().unwrap() = Some(hash.to_owned());
+                                }
+                            }
                             passes.push(envelope);
                             (204, Vec::new())
                         }
@@ -266,6 +280,8 @@ impl FakeService {
             candidate_requests,
             candidate_contested,
             contradiction_requests,
+            log_hash,
+            run_id,
             thread: Some(thread),
         }
     }
@@ -333,6 +349,10 @@ struct Fixture {
 
 impl Fixture {
     fn start(origin: &str) -> Self {
+        Self::start_with(origin, false)
+    }
+
+    fn start_with(origin: &str, fixed: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "stoop-relay-shared-{}-{}",
             std::process::id(),
@@ -349,7 +369,25 @@ impl Fixture {
             socket: root.join("stoop/relay.sock"),
             root,
         };
-        fixture.launch(origin);
+        if fixed {
+            let output = fixture
+                .cli()
+                .env_remove("RUNNER_TEMP")
+                .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
+                .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+                .env("STOOP_JOB_TEMP", &fixture.root)
+                .env("STOOP_PASS_TOKEN", "header.payload.signature")
+                .args(["relay", "start", "--url", origin])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            fixture.launch(origin);
+        }
         fixture
     }
 
@@ -366,6 +404,7 @@ impl Fixture {
                 "https://example.actions.githubusercontent.com/token",
             )
             .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "fixture-token")
+            .env("STOOP_PASS_TOKEN", "wrong.fixed.token")
             .output()
             .unwrap();
         assert!(
@@ -623,6 +662,81 @@ fn flush_prints_service_cap_reason_without_losing_the_pass_count() {
             "{stderr}"
         );
     }
+}
+
+#[test]
+fn fixed_token_replays_logs_and_outputs_in_cold_stores() {
+    let service = FakeService::start();
+    *service.run_id.lock().unwrap() = "a11ce000-1234-4567-89ab-0123456789ab".into();
+    let fixture = Fixture::start_with(&service.origin, true);
+    let roots: Vec<_> = ["writer", "reader-one", "reader-two", "unavailable"]
+        .iter()
+        .map(|name| {
+            let root = fixture.root.join(name);
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("input"), b"same bytes").unwrap();
+            root
+        })
+        .collect();
+    let run = |root: &Path| {
+        fixture.cli()
+            .current_dir(root)
+            .env("STOOP_PASS_TOKEN", "header.payload.signature")
+            .args([
+                "run", "--root", ".", "--restore", "output", "--",
+                "sh", "-c",
+                "test -z \"${STOOP_PASS_TOKEN+x}\" || exit 91; cat input >/dev/null; mkdir -p output; printf payload > output/file; printf 'captured stdout\\n'; printf 'captured stderr\\n' >&2",
+            ])
+            .output()
+            .unwrap()
+    };
+    let first = run(&roots[0]);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, b"captured stdout\n");
+    let flushed = fixture
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(
+        flushed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&flushed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&flushed.stdout).contains("published 1"));
+    let log_hash = service
+        .log_hash
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("published log");
+    for root in &roots[1..3] {
+        let result = run(root);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains("stoop: skip"));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("captured stderr"));
+        assert_eq!(result.stdout, b"captured stdout\n");
+        assert_eq!(fs::read(root.join("output/file")).unwrap(), b"payload");
+    }
+    *service.corrupt.lock().unwrap() = Some(log_hash);
+    fixture.restart(&service.origin);
+    let unavailable = run(&roots[3]);
+    assert!(
+        unavailable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unavailable.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&unavailable.stderr).contains("stoop: skip"));
+    assert_eq!(unavailable.stdout, b"captured stdout\n");
+    assert_eq!(fs::read(roots[3].join("output/file")).unwrap(), b"payload");
 }
 
 #[test]

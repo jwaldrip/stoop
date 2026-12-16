@@ -1,0 +1,143 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {ciReport} from '../src/ci-report.js';
+
+function fixture() {
+  return {schema: 'stoop.ci.report/1', repo: 'owner/repo', runs: [{id: 123, attempt: 2, pending: 1,
+    savings: {realized_ms: 30, planner_ms: 10, post_launch_ms: 20, projected_ms: 40, overlap_commands: 1, unknown: 0, unverified: 0, conflicts: 0},
+    jobs: [{coverage: 'complete', name: '| [x](https://evil)', totals: {commands: 2, ran: 0, skipped: 1, exited_early: 0, recorded: 1, failed: 0, would_skip: 0}},
+      {coverage: 'pending', totals: null}]}]};
+}
+function harness(options = {}) {
+  const inputs = {'github-token': 'a-secret-token', binary: '/local/stoop', 'retention-days': '7', ...options.inputs};
+  const state = {calls: [], uploads: [], warnings: [], outputs: {}, summary: '', secrets: []};
+  const coreApi = {
+    getInput: (key) => inputs[key], setSecret: (value) => state.secrets.push(value),
+    warning: (text) => state.warnings.push(text), setOutput: (key, value) => { state.outputs[key] = value; },
+    summary: {addRaw(text) { state.summary += text; return this; }, async write() {}},
+  };
+  const artifact = {async uploadArtifact(name, files, root, settings) {
+    state.uploads.push({name, files: [...files], root, settings, bodies: await Promise.all(files.map((f) => readFile(f, 'utf8')))});
+    if (options.uploadFail) throw new Error('upload failed');
+    return {id: 87};
+  }};
+  const installer = async (args) => { state.installArgs = args; return {shim: !!options.shim, file: '/installed/stoop'}; };
+  const execute = async (file, args, extra) => {
+    state.calls.push({file, args, env: extra.env});
+    if (options.executeFail) throw new Error('tool failed');
+    const output = args[args.indexOf('--output') + 1];
+    if (args.includes('json')) await writeFile(output, JSON.stringify(options.report ?? fixture()));
+    else if (!options.missingHtml) await writeFile(output, '<html>report</html>');
+  };
+  const env = {GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2',
+    'INPUT_GITHUB-TOKEN': 'a-secret-token', ACTIONS_RUNTIME_TOKEN: 'runtime-secret', GITHUB_TOKEN: 'another-secret', ...options.env};
+  const run = () => ciReport({env, coreApi, artifact, installer, execute, ...(options.publisher ? {publisher: options.publisher} : {}),
+    fetcher: async () => { throw new Error('unexpected network'); }});
+  return {state, run};
+}
+
+test('uploads exactly HTML and JSON for this attempt, and summarizes only fixed data', async () => {
+  const {state, run} = harness();
+  await run();
+  assert.equal(state.uploads.length, 1);
+  const upload = state.uploads[0];
+  assert.equal(upload.name, 'stoop-ci-report-2');
+  assert.deepEqual(upload.files.map((file) => file.slice(upload.root.length + 1)), ['stoop-ci-report.html', 'stoop-ci-report.json']);
+  assert.deepEqual(upload.settings, {retentionDays: 7});
+  assert.deepEqual(state.calls[0].args, ['report', 'ci', '--repo', 'owner/repo', '--run', '123:2', '--format', 'json', '--output', upload.files[1]]);
+  assert.deepEqual(state.calls[1].args, ['report', 'ci', '--input', upload.files[1], '--format', 'html', '--output', upload.files[0]]);
+  assert.equal(state.installArgs.env['INPUT_GITHUB-TOKEN'], undefined);
+  assert.equal(state.installArgs.env.GITHUB_TOKEN, undefined);
+  assert.equal(state.calls[0].env.GH_TOKEN, 'a-secret-token');
+  assert.equal(state.calls[1].env.GH_TOKEN, undefined);
+  assert.ok(state.calls.every((call) => !call.env['INPUT_GITHUB-TOKEN'] && !call.env.ACTIONS_RUNTIME_TOKEN &&
+    !call.env.GITHUB_TOKEN && !call.args.join(' ').includes('a-secret-token')));
+  assert.ok(!state.summary.includes('https://evil'));
+  assert.match(state.summary, /2 total, 1 ran, 1 skipped, 1 recorded/);
+  assert.match(state.summary, /saved: 30 ms \(10 ms planner, 20 ms after launch\)/);
+  assert.match(state.summary, /would save: 40 ms/);
+  assert.match(state.summary, /1 jobs still running, including this one/);
+  assert.match(state.summary, /https:\/\/github.com\/owner\/repo\/actions\/runs\/123\/artifacts\/87/);
+  assert.equal(state.outputs['artifact-id'], '87');
+  assert.deepEqual(state.secrets, ['a-secret-token']);
+});
+
+test('partial reports succeed, warn, and do not turn missing counts into exact totals', async () => {
+  const report = fixture();
+  report.runs[0].jobs[0].coverage = 'partial';
+  report.runs[0].jobs[0].totals.exited_early = null;
+  report.runs[0].savings.unknown = 1;
+  report.runs[0].jobs[0].reason = 'malicious <script>reason</script>';
+  const {state, run} = harness({report});
+  await run();
+  assert.equal(state.uploads.length, 1);
+  assert.equal(state.warnings.length, 1);
+  assert.match(state.summary, /incomplete counts/);
+  assert.match(state.summary, /2 total, 1 ran/);
+  assert.match(state.summary, /At least saved/);
+  assert.doesNotMatch(state.summary, /malicious|script/);
+});
+
+test('missing identity, invalid retention, shim and CLI failures prevent upload', async () => {
+  for (const options of [{env: {GITHUB_RUN_ID: ''}}, {inputs: {'retention-days': '91'}}, {shim: true}, {executeFail: true}, {missingHtml: true}]) {
+    const {state, run} = harness(options);
+    await assert.rejects(run());
+    assert.equal(state.uploads.length, 0);
+    if (options.shim) assert.equal(state.calls.length, 0);
+  }
+});
+
+test('rejects untrusted invalid report fields and mismatched attempts', async () => {
+  for (const mutate of [
+    (r) => { r.repo = 'other/repo'; },
+    (r) => { r.runs[0].attempt = 1; },
+    (r) => { r.runs[0].savings.realized_ms = 31; },
+    (r) => { r.runs[0].savings.unknown = '<script>'; },
+    (r) => { r.runs[0].jobs[0].coverage = '__proto__'; },
+    (r) => { r.runs[0].jobs[0].totals.exited_early = -1; },
+  ]) {
+    const report = fixture(); mutate(report);
+    const {state, run} = harness({report});
+    await assert.rejects(run());
+    assert.equal(state.uploads.length, 0);
+  }
+});
+
+test('workflow_run reports the source attempt but links the artifact on the reporting run', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-ci-event-'));
+  try {
+    const eventFile = path.join(dir, 'event.json');
+    await writeFile(eventFile, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {
+      id: 123, run_attempt: 2, repository: {full_name: 'owner/repo'}}}));
+    let called;
+    const {state, run} = harness({env: {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile,
+      GITHUB_RUN_ID: '900', GITHUB_RUN_ATTEMPT: '9'}, inputs: {publish: 'private', 'publish-commands': 'true'},
+      publisher: async (args) => { called = args; return true; }});
+    await run();
+    assert.equal(state.calls[0].args[state.calls[0].args.indexOf('--run') + 1], '123:2');
+    assert.match(state.summary, /actions\/runs\/900\/artifacts\/87/);
+    assert.match(state.summary, /reports\.stoop\.build\/github\/owner\/repo\/runs\/123\/attempts\/2/);
+    assert.doesNotMatch(state.summary, /including this one/);
+    assert.equal(called.mode, 'private');
+    assert.equal(called.includeCommands, true);
+    assert.equal(called.source.id, '123');
+    assert.equal(state.uploads[0].name, 'stoop-ci-report-2-reporter-9');
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('publisher failure keeps artifact output and base summary while failing safely', async () => {
+  const {state, run} = harness({publisher: async () => { throw new Error('sensitive service response'); }});
+  await assert.rejects(run(), {message: 'hosted publication failed'});
+  assert.equal(state.outputs['artifact-id'], '87');
+  assert.match(state.summary, /actions\/runs\/123\/artifacts\/87/);
+  assert.doesNotMatch(state.summary, /sensitive|Hosted history/);
+});
+
+test('upload failure fails the action without a summary', async () => {
+  const {state, run} = harness({uploadFail: true});
+  await assert.rejects(run());
+  assert.equal(state.summary, '');
+});

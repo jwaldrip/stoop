@@ -21,7 +21,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
     io::Write,
@@ -30,8 +30,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--what-if] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. --what-if keeps every job.";
+const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--what-if] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. --what-if keeps every job. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
 const PREFIX: &str = "stoop: ci-pass-v1 ";
+const PREFIX_V2: &str = "stoop: ci-pass-v2 ";
 const MAX_OUTPUT: usize = 450 * 1024;
 
 fn hex(s: &str, n: usize) -> bool {
@@ -53,7 +54,19 @@ pub(crate) fn receipt(outcome: &run::Outcome) {
         && outcome.key.strip_prefix("sh-").is_some_and(|s| hex(s, 20))
         && proof.strip_prefix("p-").is_some_and(|s| hex(s, 32))
     {
-        eprintln!("{PREFIX}{job} {sha} {} {proof}", outcome.key);
+        let matrix = run::env_str("STOOP_MATRIX_CONTEXT")
+            .filter(|s| s.len() <= 64 * 1024)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .filter(Value::is_object);
+        if let Some(matrix) = matrix {
+            eprintln!(
+                "{PREFIX_V2}{job} {sha} {} {proof} {}",
+                outcome.key,
+                model::leg_digest(&matrix)
+            );
+        } else {
+            eprintln!("{PREFIX}{job} {sha} {} {proof}", outcome.key);
+        }
     }
 }
 
@@ -66,13 +79,27 @@ impl VerifiedJob {
     }
 }
 
-fn receipts(job: &PastJob, id: &str, keys: &[String], log: &str) -> Option<Vec<StepRecord>> {
+fn receipts(
+    job: &PastJob,
+    id: &str,
+    keys: &[String],
+    log: &str,
+    leg_digest: Option<&str>,
+) -> Option<Vec<StepRecord>> {
     let mut steps = Vec::new();
     for line in log.lines() {
         let Some((stamp, text)) = line.split_once(' ') else {
             continue;
         };
-        let Some(receipt) = text.strip_prefix(PREFIX) else {
+        let receipt = if let Some(receipt) = text.strip_prefix(PREFIX_V2) {
+            leg_digest?;
+            receipt
+        } else if let Some(receipt) = text.strip_prefix(PREFIX) {
+            if leg_digest.is_some() {
+                return None;
+            }
+            receipt
+        } else {
             continue;
         };
         if !stamp.ends_with('Z') || !stamp.contains('T') {
@@ -86,7 +113,15 @@ fn receipts(job: &PastJob, id: &str, keys: &[String], log: &str) -> Option<Vec<S
             return None;
         }
         let digest = parts.next()?;
-        if !digest.strip_prefix("p-").is_some_and(|s| hex(s, 32)) || parts.next().is_some() {
+        if !digest.strip_prefix("p-").is_some_and(|s| hex(s, 32)) {
+            return None;
+        }
+        if let Some(expected) = leg_digest {
+            if parts.next() != Some(expected) {
+                return None;
+            }
+        }
+        if parts.next().is_some() {
             return None;
         }
         steps.push(StepRecord {
@@ -107,6 +142,11 @@ struct Options {
     format: String,
     output: Option<PathBuf>,
     max_age: u64,
+    budget: u64,
+    runners: BTreeMap<String, String>,
+    neutral: BTreeSet<String>,
+    setup_inputs: BTreeSet<String>,
+    argv: Vec<String>,
 }
 
 fn options(args: &[OsString]) -> Result<Options, String> {
@@ -119,6 +159,11 @@ fn options(args: &[OsString]) -> Result<Options, String> {
         }
         .into(),
         max_age: run::DEFAULT_MAX_AGE,
+        budget: 60,
+        argv: args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect(),
         ..Default::default()
     };
     let mut args = args.iter();
@@ -135,6 +180,20 @@ fn options(args: &[OsString]) -> Result<Options, String> {
             Some("--format") => opts.format = next()?.into(),
             Some("--output") => opts.output = Some(next()?.into()),
             Some("--max-age") => opts.max_age = run::parse_age(next()?)?,
+            Some("--budget") => opts.budget = next()?.parse().map_err(|_| "invalid budget")?,
+            Some("--runner") => model::add_runner(&mut opts.runners, next()?)?,
+            Some("--neutral-setup") => {
+                let id = next()?;
+                if !model::valid_id(id) || !opts.neutral.insert(id.to_owned()) {
+                    return Err("invalid or duplicate neutral setup job".into());
+                }
+            }
+            Some("--setup-input") => {
+                let path = next()?;
+                if !valid_setup_input(path) || !opts.setup_inputs.insert(path.to_owned()) {
+                    return Err("expected a unique repository-relative setup path".into());
+                }
+            }
             Some("--matrix") => {
                 model::add_matrix(&mut opts.matrices, next()?)?;
             }
@@ -147,6 +206,7 @@ fn options(args: &[OsString]) -> Result<Options, String> {
     if !matches!(opts.format.as_str(), "text" | "json" | "github")
         || !model::valid_id(&opts.plan)
         || !(1..=run::DEFAULT_MAX_AGE).contains(&opts.max_age)
+        || !(1..=600).contains(&opts.budget)
     {
         return Err(HELP.into());
     }
@@ -168,6 +228,54 @@ fn valid_path(path: &str) -> bool {
             && s.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
     })
+}
+
+fn valid_setup_input(path: &str) -> bool {
+    path.split('/').all(|part| {
+        !matches!(part, "" | "." | ".." | ".git")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
+}
+
+// A setup script can change the result without the traced command opening it.
+// Compare the committed paths, modes and blob/tree IDs. Missing entries or
+// objects in a partial checkout must never look like an unchanged setup.
+fn setup_tree(rev: &str, paths: &BTreeSet<String>) -> Option<Vec<u8>> {
+    if paths.is_empty() || !hex(rev, 40) {
+        return None;
+    }
+    let out = Command::new("git")
+        .args([
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            rev,
+            "--",
+        ])
+        .args(paths)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut found = BTreeSet::new();
+    for row in out.stdout.strip_suffix(&[0])?.split(|b| *b == 0) {
+        let (entry, path) = std::str::from_utf8(row).ok()?.split_once('\t')?;
+        if !(entry.starts_with("100644 blob ")
+            || entry.starts_with("100755 blob ")
+            || entry.starts_with("040000 tree "))
+            || !paths.contains(path)
+            || !found.insert(path)
+        {
+            return None;
+        }
+    }
+    (found.len() == paths.len()).then_some(out.stdout)
 }
 
 fn same_workflow(path: &str, current: &str, earlier: &str) -> bool {
@@ -198,7 +306,7 @@ fn same_workflow(path: &str, current: &str, earlier: &str) -> bool {
         && ids.next().is_none()
 }
 
-fn wired(w: &Workflow, entries: &[Entry], plan: &str) -> bool {
+fn wired(w: &Workflow, entries: &[Entry], plan: &str, argv: &[String]) -> bool {
     let job = &w.root["jobs"][plan];
     if job["outputs"]["skip"] != "${{ steps.plan.outputs.skip }}" {
         return false;
@@ -209,8 +317,49 @@ fn wired(w: &Workflow, entries: &[Entry], plan: &str) -> bool {
     let Some(last) = steps.last() else {
         return false;
     };
+    if argv.len() < 2 || argv[0] != "--format" || argv[1] != "github" {
+        return false;
+    }
+    let mut expected = vec!["stoop", "plan", "--ci"];
+    expected.extend(argv.iter().map(String::as_str));
+    let mut iter = argv.iter().map(String::as_str);
+    while let Some(arg) = iter.next() {
+        match arg {
+            "--what-if" => {}
+            "--format" if iter.next() == Some("github") => {}
+            "--budget"
+                if iter
+                    .next()
+                    .is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit())) => {}
+            "--neutral-setup" if iter.next().is_some_and(model::valid_id) => {}
+            "--setup-input" if iter.next().is_some_and(valid_setup_input) => {}
+            "--runner"
+                if iter.next().is_some_and(|v| {
+                    v.split_once('=').is_some_and(|(label, platform)| {
+                        !label.is_empty()
+                            && label.bytes().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-')
+                            })
+                            && matches!(platform, "linux/x86_64" | "linux/aarch64")
+                    })
+                }) => {}
+            "--matrix"
+                if iter.next().is_some_and(|v| {
+                    v.split_once('=').is_some_and(|(id, path)| {
+                        model::valid_id(id)
+                            && !path.is_empty()
+                            && !path.contains("..")
+                            && !path.starts_with('/')
+                            && path.bytes().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'/' | b'-')
+                            })
+                    })
+                }) => {}
+            _ => return false,
+        }
+    }
     if last["id"] != "plan"
-        || last["run"] != "stoop plan --ci --format github"
+        || last["run"].as_str() != Some(expected.join(" ").as_str())
         || last["shell"] != "bash"
         || last.get("if").is_some()
         || last.get("continue-on-error").is_some()
@@ -226,17 +375,11 @@ fn wired(w: &Workflow, entries: &[Entry], plan: &str) -> bool {
             let output = format!("matrix-{}", entry.id);
             if job["outputs"][&output] != format!("${{{{ steps.plan.outputs.{output} }}}}")
                 || !other["strategy"]["matrix"].is_string()
+                || (entry.transport == "dynamic"
+                    && job["outputs"]["report"] != "${{ steps.plan.outputs.report }}")
             {
                 return false;
             }
-        }
-        if !entry.gated
-            && (other["needs"] == plan
-                || other["needs"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == plan)))
-        {
-            return false;
         }
     }
     true
@@ -250,11 +393,21 @@ struct Sources<'a> {
     scope: String,
     deadline: Instant,
     workflow_matches: BTreeMap<String, bool>,
+    neutral: &'a BTreeSet<String>,
+    setup_inputs: &'a BTreeSet<String>,
+    current_setup: Option<Vec<u8>>,
+    setup_matches: BTreeMap<String, bool>,
     ctx: PlanCtx<'a>,
 }
 
+struct Proven {
+    url: String,
+    // In command order. Missing duration is different from a measured zero.
+    durations: Vec<Option<u64>>,
+}
+
 impl Sources<'_> {
-    fn check(&mut self, id: &str, leg: &Leg) -> Result<String, String> {
+    fn check(&mut self, id: &str, leg: &Leg) -> Result<Proven, String> {
         if Instant::now() >= self.deadline {
             return Err("budget exhausted".into());
         }
@@ -280,27 +433,49 @@ impl Sources<'_> {
             {
                 return Err("workflow changed or source unavailable".into());
             }
+            if self.neutral.contains(id) {
+                let current = self
+                    .current_setup
+                    .as_deref()
+                    .ok_or("setup inputs unavailable")?;
+                if !*self
+                    .setup_matches
+                    .entry(job.sha.clone())
+                    .or_insert_with(|| {
+                        setup_tree(&job.sha, self.setup_inputs).as_deref() == Some(current)
+                    })
+                {
+                    return Err("setup changed or source unavailable".into());
+                }
+            }
             let log = history::job_log(self.repo, job.job_id, self.deadline)
                 .ok_or("original log unavailable")?;
-            if let Some(steps) = receipts(job, id, keys, &log) {
+            if let Some(steps) = receipts(job, id, keys, &log, leg.digest.as_deref()) {
                 selected = Some((job, steps));
                 break;
             }
             // A runner can have reused a pass without making a new one.
             // Search for its recording, but never step over failed work or
             // accept a partial/mismatched receipt set.
-            if log.contains(PREFIX) || !log.contains("stoop: skip") {
-                return Err("no exact recorded step receipts".into());
+            if log.contains(PREFIX) || log.contains(PREFIX_V2) || !log.contains("stoop: skip") {
+                return Err(if leg.digest.is_some() {
+                    "leg value changed"
+                } else {
+                    "no exact recorded step receipts"
+                }
+                .into());
             }
         }
         let (job, steps) = selected.ok_or("no matching recording")?;
         let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
-        let arch = if leg.runner.ends_with("-arm") {
-            "ARM64"
-        } else {
-            "X64"
-        };
+        let arch =
+            if leg.platform.as_deref() == Some("linux/aarch64") || leg.runner.ends_with("-arm") {
+                "ARM64"
+            } else {
+                "X64"
+            };
         let mut created = u64::MAX;
+        let mut durations = Vec::with_capacity(steps.len());
         for (i, step) in steps.iter().enumerate() {
             let key = &step.key;
             if self.ctx.proofs.is_refused(key).unwrap_or(true) {
@@ -330,6 +505,7 @@ impl Sources<'_> {
                         return Err("command proof identity mismatch".into());
                     }
                     created = created.min(p.created);
+                    durations.push(p.duration_ms);
                     break;
                 }
                 let continuation = more.take().ok_or("recorded proof unavailable")?;
@@ -351,7 +527,11 @@ impl Sources<'_> {
             job: id.to_owned(),
             leg: leg.dimension.clone(),
             key: Some(leg.key.clone()),
-            runs_on: json!(leg.runner),
+            runs_on: json!(match leg.platform.as_deref() {
+                Some("linux/aarch64") => "ubuntu-24.04-arm",
+                Some("linux/x86_64") => "ubuntu-latest",
+                _ => &leg.runner,
+            }),
             needs: Vec::new(),
             if_text: None,
             steps: keys
@@ -360,8 +540,8 @@ impl Sources<'_> {
                 .map(|(i, key)| StepSpec::Traced {
                     index: i + 1,
                     key: key.clone(),
-                    max_age: None,
-                    ignore: Vec::new(),
+                    max_age: leg.max_ages[i],
+                    ignore: leg.ignores[i].clone(),
                 })
                 .collect(),
             blocked: None,
@@ -394,7 +574,10 @@ impl Sources<'_> {
         if Instant::now() >= self.deadline {
             return Err("budget exhausted".into());
         }
-        Ok(job.url.clone())
+        Ok(Proven {
+            url: job.url.clone(),
+            durations,
+        })
     }
 }
 
@@ -402,6 +585,7 @@ struct Plan {
     report: Value,
     outputs: String,
     summary: String,
+    log: Vec<Value>,
 }
 
 // Keep the original literal universe unless at least one leg has a positive
@@ -409,20 +593,23 @@ struct Plan {
 fn select(
     entries: &[Entry],
     what_if: bool,
-    mut check: impl FnMut(&str, &Leg) -> Result<String, String>,
+    mut check: impl FnMut(&str, &Leg) -> Result<Proven, String>,
 ) -> Plan {
     let mut jobs = Vec::new();
+    let mut logs = Vec::new();
     let mut skip = String::from(",");
     let mut outputs = String::new();
     let mut summary = String::from("### Stoop job plan\n\n");
+    let mut potential_ms = Some(0_u64);
+    let mut planned_commands = 0;
     for job in entries {
         let mut run = Vec::new();
         let mut rows = Vec::new();
         for leg in &job.legs {
-            let result = match &job.reason {
-                Some(reason) => Err(reason.clone()),
-                None if !job.gated && !what_if => Err("not gated".into()),
-                None => check(&job.id, leg),
+            let result = match (&job.reason, &leg.unresolved) {
+                (Some(reason), _) | (_, Some(reason)) => Err(reason.clone()),
+                _ if !job.gated && !what_if => Err("not gated".into()),
+                _ => check(&job.id, leg),
             };
             let omit = result.is_ok() && !what_if && job.gated;
             if !omit {
@@ -430,13 +617,31 @@ fn select(
             }
             let action = if omit { "skip" } else { "run" };
             let reason = result.as_ref().err().map_or("proved", String::as_str);
-            let source = result.as_ref().ok();
-            if let Some(url) = source {
+            let source = result.as_ref().ok().map(|pass| pass.url.as_str());
+            let measurements = if let Ok(pass) = &result {
                 let verb = if omit { "skip" } else { "would skip" };
+                let total = pass
+                    .durations
+                    .iter()
+                    .try_fold(0_u64, |sum, ms| sum.checked_add((*ms)?));
+                planned_commands += leg.commands.len();
+                potential_ms = potential_ms.and_then(|sum| sum.checked_add(total?));
+                let recorded = total
+                    .map(|ms| format!(", recorded {}", crate::metrics::format::fmt_duration(ms)))
+                    .unwrap_or_default();
                 summary.push_str(&format!(
-                    "* `{}` `{}`: {verb}, [original job log]({url})\n",
-                    job.id, leg.key
+                    "* `{}` `{}`: {verb}, [original job log]({}){recorded}\n",
+                    job.id, leg.key, pass.url
                 ));
+                // The log is evidence for the final report, not an addition
+                // to the bounded matrix and required-check job outputs.
+                Some(
+                    leg.commands
+                        .iter()
+                        .zip(&pass.durations)
+                        .map(|(key, ms)| json!({"key":key,"ms":ms}))
+                        .collect::<Vec<_>>(),
+                )
             } else {
                 summary.push_str(&format!(
                     "* `{}` `{}`: run ({})\n",
@@ -444,27 +649,64 @@ fn select(
                     leg.key,
                     crate::plan::output::escape(reason)
                 ));
-            }
-            rows.push(json!({"name":leg.name,"key":leg.key,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}));
+                None
+            };
+            rows.push(json!({"name":leg.name,"key":leg.key,"digest":leg.digest,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}));
+            logs.push(json!({"what_if":what_if,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements}}));
         }
-        if job.gated && job.reason.is_none() && !job.legs.is_empty() && !what_if {
-            if run.is_empty() {
+        let mut emitted = None;
+        if job.gated && !job.legs.is_empty() {
+            if run.is_empty() && !what_if {
                 skip.push_str(&job.id);
                 skip.push(',');
-            } else if job.matrix.is_some() && run.len() < job.legs.len() {
-                outputs.push_str(&format!("matrix-{}={}\n", job.id, json!({"include":run})));
+            } else if job.matrix.is_some()
+                && (job.transport == "dynamic" || (!what_if && run.len() < job.legs.len()))
+            {
+                let matrix = json!({"include":run}).to_string();
+                emitted = Some(model::emitted_digest(&matrix));
+                outputs.push_str(&format!("matrix-{}={matrix}\n", job.id));
             }
         }
         if job.legs.is_empty() {
             summary.push_str(&format!("* `{}`: run (not statically plannable)\n", job.id));
         }
-        jobs.push(json!({"id":job.id,"gated":job.gated,"reason":job.reason,"legs":rows}));
+        let digests: Option<Vec<String>> = job.legs.iter().map(|l| l.digest.clone()).collect();
+        let universe = if job.transport == "dynamic" {
+            digests.map(|d| model::universe_digest(&d))
+        } else {
+            None
+        };
+        jobs.push(json!({"id":job.id,"gated":job.gated,"transport":job.transport,"transport_ready":job.gated && !what_if,"reason":job.reason,"universe_digest":universe,"emitted_digest":emitted,"legs":rows}));
     }
     outputs.push_str(&format!("skip={skip}\n"));
+    if planned_commands > 0 {
+        let label = if what_if {
+            "Shadow estimate"
+        } else {
+            "Planned savings"
+        };
+        let estimate = potential_ms
+            .map(crate::metrics::format::fmt_duration)
+            .unwrap_or_else(|| "unknown (missing recorded durations)".into());
+        summary.push_str(&format!(
+            "\n{label}: **{estimate}** across {planned_commands} commands. The final CI report checks which commands actually ran before counting savings.\n"
+        ));
+    }
     Plan {
-        report: json!({"schema":"stoop.ci.plan/1", "what_if":what_if, "skip":skip, "jobs":jobs}),
+        report: json!({"schema":"stoop.ci.plan/2", "what_if":what_if, "skip":skip, "jobs":jobs}),
         outputs,
         summary,
+        log: logs,
+    }
+}
+
+// Preserve per-scope Action overrides. A nontrivial mode can change which
+// checks are forced or observed, so the runner must make that decision.
+fn mode_allows_planning(bound: bool, mode: Result<String, std::env::VarError>) -> bool {
+    match mode {
+        Ok(value) => matches!(value.trim(), "" | "on"),
+        Err(std::env::VarError::NotPresent) => !bound,
+        Err(std::env::VarError::NotUnicode(_)) => false,
     }
 }
 
@@ -483,87 +725,121 @@ fn execute(o: &Options) -> Result<Plan, String> {
     let root = std::env::current_dir().map_err(|_| "working directory unavailable")?;
     let dir = run::env_str("STOOP_STORE").map(PathBuf::from);
     let scope = dir.as_deref().and_then(|d| run::shared_scope(&root, d));
-    let entries = model::inventory_with(
+    let entries = model::planning_inventory(
         &workflow,
         &o.plan,
-        &[],
         &o.matrices,
         scope.as_deref(),
-        &Default::default(),
+        &o.runners,
+        &o.neutral,
     )?;
-    let run_all = |reason: &str| Ok(select(&entries, o.what_if, |_, _| Err(reason.to_owned())));
-    if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"]
-        .iter()
-        .any(|k| run::env_switch(k, true))
-        || run::env_str("GITHUB_EVENT_NAME").as_deref() == Some("schedule")
-    {
-        return run_all("full run");
-    }
-    if !run::env_switch("GITHUB_ACTIONS", true)
-        || running.as_ref() != Some(path)
-        || run::env_str("GITHUB_JOB").as_deref() != Some(&o.plan)
-        || run::env_str("GITHUB_SERVER_URL").as_deref() != Some("https://github.com")
-        || (!o.what_if && !wired(&workflow, &entries, &o.plan))
-    {
-        return run_all("not the running planner workflow");
-    }
-    let Some(relay) = Client::peer() else {
-        return run_all("peer relay unavailable");
-    };
-    let mut tree = GitTree::load(&root, "HEAD").map_err(|_| "committed checkout unavailable")?;
-    let sha = tree.commit();
-    if run::env_str("GITHUB_SHA").as_deref() != Some(sha)
-        || run::env_str("GITHUB_WORKFLOW_SHA").as_deref() != Some(sha)
-    {
-        return run_all("checkout differs from workflow revision");
-    }
-    let committed = Command::new("git")
-        .args(["--no-replace-objects", "show", &format!("{sha}:{path}")])
-        .output()
-        .map_err(|_| "cannot read committed workflow")?;
-    if !committed.status.success() || committed.stdout != text.as_bytes() {
-        return run_all("uncommitted workflow");
-    }
-    let dir = dir.ok_or("missing Action proof store")?;
-    let scope = scope.ok_or("missing repository scope")?;
-    let current = run::env_str("GITHUB_RUN_ID")
-        .and_then(|v| v.parse().ok())
-        .ok_or("invalid run id")?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let history = match history::recent(&repo, path, current, o.max_age) {
-        Ok(history) => history,
-        Err(reason) => return run_all(&reason),
-    };
-    let gh = GhCtx::from_env()?;
-    let proofs = Store::new(dir.clone());
-    let jobs = JobStore::new(dir);
-    let ctx = PlanCtx {
-        tree: &mut tree,
-        proofs: &proofs,
-        jobs: &jobs,
-        check: &Unverified,
-        now: proof::now(),
-        max_age: o.max_age,
-        github_vars: gh.verified_vars(&o.plan),
-        salt: run::env_salt(),
-        event_path: run::env_str("GITHUB_EVENT_PATH"),
-        event: gh.event_id(),
-        explain: false,
-        prefilter: Prefilter::On,
-    };
-    let mut sources = Sources {
-        repo: &repo,
-        workflow: &workflow,
-        history,
-        relay,
-        scope,
-        deadline,
-        workflow_matches: BTreeMap::new(),
-        ctx,
-    };
-    Ok(select(&entries, o.what_if, |id, leg| {
-        sources.check(id, leg)
-    }))
+    let run_all = |reason: &str| select(&entries, o.what_if, |_, _| Err(reason.to_owned()));
+    let result = (|| -> Result<Plan, String> {
+        let mode_bound = workflow.root["jobs"][&o.plan]["steps"]
+            .as_array()
+            .is_some_and(|steps| {
+                steps.iter().any(|step| {
+                    step["id"] == "plan"
+                        && step["env"]["STOOP_PLANNER_MODE"] == "${{ vars.STOOP_MODE }}"
+                })
+            });
+        if !mode_allows_planning(mode_bound, std::env::var("STOOP_PLANNER_MODE")) {
+            return Ok(run_all("runner mode override"));
+        }
+        if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"]
+            .iter()
+            .any(|k| run::env_switch(k, true))
+            || run::env_str("GITHUB_EVENT_NAME").as_deref() == Some("schedule")
+        {
+            return Ok(run_all("full run"));
+        }
+        if !run::env_switch("GITHUB_ACTIONS", true)
+            || running.as_ref() != Some(path)
+            || run::env_str("GITHUB_JOB").as_deref() != Some(&o.plan)
+            || run::env_str("GITHUB_SERVER_URL").as_deref() != Some("https://github.com")
+            || (!o.what_if && !wired(&workflow, &entries, &o.plan, &o.argv))
+        {
+            return Ok(run_all("not the running planner workflow"));
+        }
+        let Some(relay) = Client::peer() else {
+            return Ok(run_all("peer relay unavailable"));
+        };
+        let mut tree =
+            GitTree::load(&root, "HEAD").map_err(|_| "committed checkout unavailable")?;
+        let sha = tree.commit();
+        if run::env_str("GITHUB_SHA").as_deref() != Some(sha)
+            || run::env_str("GITHUB_WORKFLOW_SHA").as_deref() != Some(sha)
+        {
+            return Ok(run_all("checkout differs from workflow revision"));
+        }
+        let committed = Command::new("git")
+            .args(["--no-replace-objects", "show", &format!("{sha}:{path}")])
+            .output()
+            .map_err(|_| "cannot read committed workflow")?;
+        if !committed.status.success() || committed.stdout != text.as_bytes() {
+            return Ok(run_all("uncommitted workflow"));
+        }
+        let dir = dir.ok_or("missing Action proof store")?;
+        let scope = scope.ok_or("missing repository scope")?;
+        let current = run::env_str("GITHUB_RUN_ID")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|id| *id > 0)
+            .ok_or("invalid run id")?;
+        let _attempt = run::env_str("GITHUB_RUN_ATTEMPT")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|attempt| *attempt > 0)
+            .ok_or("invalid run attempt")?;
+        let deadline = Instant::now() + Duration::from_secs(o.budget);
+        let history = match history::recent(&repo, path, current, o.max_age, deadline) {
+            Ok(history) => history,
+            Err(reason) => return Ok(run_all(&reason)),
+        };
+        let gh = GhCtx::from_env()?;
+        let proofs = Store::new(dir.clone());
+        let jobs = JobStore::new(dir);
+        let current_setup = setup_tree(sha, &o.setup_inputs);
+        let ctx = PlanCtx {
+            tree: &mut tree,
+            proofs: &proofs,
+            jobs: &jobs,
+            check: &Unverified,
+            now: proof::now(),
+            max_age: o.max_age,
+            github_vars: gh.verified_vars(&o.plan),
+            salt: run::env_salt(),
+            event_path: run::env_str("GITHUB_EVENT_PATH"),
+            event: gh.event_id(),
+            explain: false,
+            prefilter: Prefilter::On,
+        };
+        let mut sources = Sources {
+            repo: &repo,
+            workflow: &workflow,
+            history,
+            relay,
+            scope,
+            deadline,
+            workflow_matches: BTreeMap::new(),
+            neutral: &o.neutral,
+            setup_inputs: &o.setup_inputs,
+            current_setup,
+            setup_matches: BTreeMap::new(),
+            ctx,
+        };
+        Ok(select(&entries, o.what_if, |id, leg| {
+            sources.check(id, leg)
+        }))
+    })();
+    let mut plan = result.unwrap_or_else(|reason| run_all(&reason));
+    plan.report["repository"] = json!(repo);
+    plan.report["workflow"] = json!(path);
+    plan.report["sha"] = json!(run::env_str("GITHUB_SHA"));
+    plan.report["run_id"] =
+        json!(run::env_str("GITHUB_RUN_ID").and_then(|s| s.parse::<u64>().ok()));
+    plan.report["run_attempt"] =
+        json!(run::env_str("GITHUB_RUN_ATTEMPT").and_then(|s| s.parse::<u64>().ok()));
+    plan.report["plan_job"] = json!(o.plan);
+    Ok(plan)
 }
 
 fn append(name: &str, text: &str) -> Result<(), String> {
@@ -581,14 +857,34 @@ fn publish(o: &Options, plan: &Plan) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&plan.report).map_err(|_| "cannot serialize plan")?;
         fs::write(path, bytes).map_err(|_| "cannot write plan")?;
     }
+    let mut report = plan.report.clone();
+    if let Some(jobs) = report["jobs"].as_array_mut() {
+        for job in jobs {
+            if let Some(legs) = job["legs"].as_array_mut() {
+                for leg in legs {
+                    if let Some(obj) = leg.as_object_mut() {
+                        obj.remove("commands");
+                    }
+                }
+            }
+        }
+    }
     match o.format.as_str() {
-        "json" => println!("{}", plan.report),
+        "json" => println!("{report}"),
         "github" => {
-            if plan.outputs.len() > MAX_OUTPUT || plan.summary.len() > 1024 * 1024 {
+            let output = format!("{}report={}\n", plan.outputs, report);
+            if output.len() > MAX_OUTPUT || plan.summary.len() > 1024 * 1024 {
                 return Err("plan exceeds GitHub output budget".into());
             }
             append("GITHUB_STEP_SUMMARY", &plan.summary)?;
-            append("GITHUB_OUTPUT", &plan.outputs)?;
+            append("GITHUB_OUTPUT", &output)?;
+            for entry in &plan.log {
+                let safe = entry
+                    .to_string()
+                    .replace("##[", "#\\u0023[")
+                    .replace("::", "\\u003a\\u003a");
+                eprintln!("stoop: ci-plan-v1 {safe}");
+            }
         }
         _ => print!("{}", plan.summary),
     }
@@ -604,21 +900,18 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
         Ok(o) => o,
         Err(e) => {
             eprintln!("stoop plan --ci: {}", run::safe(&e));
-            return 2;
+            return if args.iter().any(|arg| arg == "--matrix") {
+                1
+            } else {
+                2
+            };
         }
     };
     let plan = match execute(&o) {
         Ok(plan) => plan,
         Err(message) => {
-            eprintln!(
-                "stoop plan --ci: {}; running every job",
-                run::safe(&message)
-            );
-            return if o.format == "github" && append("GITHUB_OUTPUT", "skip=,\n").is_ok() {
-                0
-            } else {
-                1
-            };
+            eprintln!("stoop plan --ci: {}; no plan emitted", run::safe(&message));
+            return 1;
         }
     };
     // A failed write may have emitted only part of a matrix. Consumers
@@ -637,6 +930,19 @@ mod tests {
     use super::*;
     use crate::stepkey;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn mode_overrides_never_hide_a_runner_decision() {
+        use std::env::VarError::NotPresent;
+        assert!(mode_allows_planning(false, Err(NotPresent)));
+        assert!(!mode_allows_planning(true, Err(NotPresent)));
+        for mode in ["", "on"] {
+            assert!(mode_allows_planning(true, Ok(mode.into())));
+        }
+        for mode in ["off", "shadow", "on, lint=shadow", "invalid"] {
+            assert!(!mode_allows_planning(true, Ok(mode.into())));
+        }
+    }
 
     fn inventory() -> Vec<Entry> {
         let text = r#"name: CI
@@ -678,7 +984,12 @@ jobs:
         let w = workflow::parse(&w.path, &rendered).unwrap();
         let entries =
             model::inventory_with(&w, plan, &[], &BTreeMap::new(), None, &BTreeSet::new()).unwrap();
-        assert!(wired(&w, &entries, plan));
+        assert!(wired(
+            &w,
+            &entries,
+            plan,
+            &["--format".into(), "github".into()]
+        ));
         assert_eq!(entries[0].legs.len(), 5);
         assert_eq!(
             entries[0]
@@ -705,6 +1016,50 @@ jobs:
         entries
     }
 
+    fn timed(url: &str, leg: &Leg) -> Proven {
+        Proven {
+            url: url.to_owned(),
+            durations: vec![Some(1_200); leg.commands.len()],
+        }
+    }
+
+    #[test]
+    fn planner_timing_is_provisional_and_only_comes_from_the_matched_pass() {
+        let mut entries = inventory();
+        entries[0].legs[0].commands.push("sh-second".into());
+        let url = "https://github.com/example/project/actions/runs/10/job/20";
+        let evidence = |_: &str, leg: &Leg| {
+            if leg.value["n"] == 1 {
+                Ok(Proven {
+                    url: url.into(),
+                    durations: vec![Some(0), None],
+                })
+            } else {
+                Err("budget exhausted".into())
+            }
+        };
+        let active = select(&entries, false, evidence);
+        let shadow = select(&entries, true, evidence);
+        for plan in [&active, &shadow] {
+            assert_eq!(
+                plan.log[0]["entry"]["commands"],
+                json!([
+                    {"key": entries[0].legs[0].commands[0], "ms":0},
+                    {"key":"sh-second","ms":null}
+                ])
+            );
+            assert!(plan.log[1]["entry"]["commands"].is_null());
+            assert!(plan
+                .summary
+                .contains("unknown (missing recorded durations)"));
+            assert!(!plan.summary.contains(", recorded "));
+            assert!(!plan.outputs.contains("\"ms\""));
+        }
+        assert_eq!(active.log[0]["entry"]["decision"], "skip");
+        assert_eq!(shadow.log[0]["entry"]["decision"], "run");
+        assert!(shadow.summary.contains("Shadow estimate"));
+    }
+
     #[test]
     fn a_partial_plan_preserves_only_unproven_legs_and_links_each_proof() {
         let entries = inventory();
@@ -713,7 +1068,7 @@ jobs:
             if leg.value["n"] == 2 || leg.value["n"] == 4 {
                 Err("original log unavailable".into())
             } else {
-                Ok(url.into())
+                Ok(timed(url, leg))
             }
         });
         assert_eq!(
@@ -721,11 +1076,15 @@ jobs:
             "matrix-test={\"include\":[{\"n\":2},{\"n\":4}]}\nskip=,\n"
         );
         assert_eq!(partial.summary.matches(url).count(), 3);
+        assert!(partial
+            .summary
+            .contains("Planned savings: **3s** across 3 commands"));
+        assert_eq!(partial.log[0]["entry"]["commands"][0]["ms"], 1200);
         assert_eq!(partial.report["jobs"][0]["legs"][1]["decision"], "run");
         assert_eq!(partial.report["jobs"][0]["legs"][0]["log"], url);
-        let all = select(&entries, false, |_, _| Ok(url.into()));
+        let all = select(&entries, false, |_, leg| Ok(timed(url, leg)));
         assert_eq!(all.outputs, "skip=,test,\n");
-        let shadow = select(&entries, true, |_, _| Ok(url.into()));
+        let shadow = select(&entries, true, |_, leg| Ok(timed(url, leg)));
         assert_eq!(shadow.outputs, "skip=,\n");
         assert_eq!(shadow.report["jobs"][0]["legs"][0]["would_skip"], true);
         let none = select(&entries, false, |_, _| Err("inputs changed".into()));
@@ -754,7 +1113,7 @@ jobs:
             )
         };
         let log = receipt("sh-one") + &receipt("sh-two");
-        assert!(receipts(&job, "test", &keys, &log).is_some());
+        assert!(receipts(&job, "test", &keys, &log, None).is_some());
         for bad in [
             String::new(),
             receipt("sh-one"),
@@ -763,8 +1122,73 @@ jobs:
             log.replace(&job.sha, &"c".repeat(40)),
             log.clone() + &log,
         ] {
-            assert!(receipts(&job, "test", &keys, &bad).is_none());
+            assert!(receipts(&job, "test", &keys, &bad, None).is_none());
         }
-        assert!(receipts(&job, "lint", &keys, &log).is_none());
+        assert!(receipts(&job, "lint", &keys, &log, None).is_none());
+
+        let digest = model::leg_digest(&json!({"leg":{"id":"one","flags":["a"]}}));
+        let v2 = log
+            .replace(PREFIX, PREFIX_V2)
+            .lines()
+            .map(|line| format!("{line} {digest}\n"))
+            .collect::<String>();
+        assert!(receipts(&job, "test", &keys, &v2, Some(&digest)).is_some());
+        assert!(receipts(&job, "test", &keys, &log, Some(&digest)).is_none());
+        assert!(receipts(&job, "test", &keys, &v2, None).is_none());
+        let changed = model::leg_digest(&json!({"leg":{"id":"one","flags":["b"]}}));
+        assert!(receipts(&job, "test", &keys, &v2, Some(&changed)).is_none());
+    }
+
+    #[test]
+    fn dynamic_plans_emit_full_or_partial_universe_and_per_leg_reasons() {
+        let mut entries = inventory();
+        let entry = &mut entries[0];
+        entry.transport = "dynamic".into();
+        for leg in &mut entry.legs {
+            leg.digest = Some(model::leg_digest(&leg.value));
+        }
+        entry.legs[1].unresolved = Some("command arguments must be expanded on the runner".into());
+        let url = "https://github.com/example/project/actions/runs/10/job/20";
+        let partial = select(&entries, false, |_, leg| {
+            if leg.value["n"] == 3 {
+                Err("original log unavailable".into())
+            } else {
+                Ok(timed(url, leg))
+            }
+        });
+        let matrix_line = partial
+            .outputs
+            .lines()
+            .find(|s| s.starts_with("matrix-test="))
+            .unwrap();
+        let matrix: Value = serde_json::from_str(matrix_line.split_once('=').unwrap().1).unwrap();
+        assert_eq!(matrix["include"], json!([{"n":2},{"n":3}]));
+        assert_eq!(partial.report["jobs"][0]["legs"][1]["decision"], "run");
+        assert_eq!(
+            partial.report["jobs"][0]["legs"][2]["reason"],
+            "original log unavailable"
+        );
+        assert_eq!(partial.report["jobs"][0]["legs"][0]["log"], url);
+        assert_eq!(
+            partial.report["jobs"][0]["emitted_digest"],
+            model::emitted_digest(matrix_line.split_once('=').unwrap().1)
+        );
+        let fallback = select(&entries, false, |_, _| Err("history unavailable".into()));
+        let matrix_line = fallback
+            .outputs
+            .lines()
+            .find(|s| s.starts_with("matrix-test="))
+            .unwrap();
+        let matrix: Value = serde_json::from_str(matrix_line.split_once('=').unwrap().1).unwrap();
+        assert_eq!(matrix["include"].as_array().unwrap().len(), 5);
+        assert_eq!(fallback.report["skip"], ",");
+        let shadow = select(&entries, true, |_, leg| Ok(timed(url, leg)));
+        assert_eq!(shadow.report["jobs"][0]["transport_ready"], false);
+        assert_eq!(shadow.report["jobs"][0]["legs"][0]["would_skip"], true);
+        assert_eq!(shadow.report["jobs"][0]["legs"][0]["decision"], "run");
+        entries[0].legs[1].unresolved = None;
+        let all = select(&entries, false, |_, leg| Ok(timed(url, leg)));
+        assert_eq!(all.report["skip"], ",test,");
+        assert!(!all.outputs.contains("matrix-test="));
     }
 }

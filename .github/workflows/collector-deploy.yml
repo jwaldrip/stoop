@@ -10,6 +10,8 @@ on:
         required: true
       METRICS_REPORT_DENIED:
         required: false
+      METRICS_REPORTS_REPOSITORIES:
+        required: false
     outputs:
       deployed:
         description: Whether this revision was deployed rather than superseded
@@ -56,6 +58,9 @@ env:
   METRICS_GCP_PROJECT_NUMBER: ${{ vars.METRICS_GCP_PROJECT_NUMBER }}
   METRICS_TF_STATE_BUCKET: ${{ vars.METRICS_TF_STATE_BUCKET }}
   STOOP_PASSES_PROVISIONED: ${{ vars.STOOP_PASSES_PROVISIONED || 'false' }}
+  TF_VAR_reports_provisioned: ${{ vars.STOOP_REPORTS_PROVISIONED || 'false' }}
+  TF_VAR_reports_github_app_id: ${{ vars.STOOP_REPORTS_GITHUB_APP_ID || '' }}
+  TF_VAR_reports_github_client_id: ${{ vars.STOOP_REPORTS_GITHUB_CLIENT_ID || '' }}
   TF_IN_AUTOMATION: 'true'
   TF_INPUT: 'false'
 
@@ -312,6 +317,7 @@ jobs:
         shell: bash
         env:
           TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
+          TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}
         # stoop: unwrapped -- reads remote state and cloud resources without a state lock
         run: collector/scripts/plan-readonly.sh runtime
 
@@ -481,6 +487,7 @@ jobs:
           IMAGE: ${{ steps.image.outputs.image }}
           PREVIEW_ACTIONS: ${{ needs.plan_runtime.outputs.actions }}
           TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
+          TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}
         # stoop: unwrapped -- applies the checked runtime plan to cloud resources
         run: |
           set -euo pipefail
@@ -494,6 +501,10 @@ jobs:
           passvars="$RUNNER_TEMP/stoop-runtime-passes.tfvars.json"
           trap 'rm -f "$plan" "$planjson" "$runlog" "$summary" "$post" "$passvars"' EXIT
           [[ $STOOP_PASSES_PROVISIONED == true || $STOOP_PASSES_PROVISIONED == false ]] || { echo 'Invalid passes provisioning switch.' >&2; exit 1; }
+          [[ $TF_VAR_reports_provisioned == true || $TF_VAR_reports_provisioned == false ]] || { echo 'Invalid reports provisioning switch.' >&2; exit 1; }
+          if [[ $TF_VAR_reports_provisioned == false ]]; then
+            export TF_VAR_reports_repositories=""
+          fi
           # A JSON var file preserves the boolean type in the plan consumed by check-plan.py.
           printf '{"passes_provisioned": %s}\n' "$STOOP_PASSES_PROVISIONED" > "$passvars"
           root=collector/terraform/runtime
@@ -571,6 +582,43 @@ jobs:
           grep -qi '^cache-control: no-store' "$headers"
           printf 'Passes unauthenticated route: HTTP %s (enabled=%s)\n' "$status" "$enabled" | tee -a "$GITHUB_STEP_SUMMARY"
           printf 'Passes serving revision: %s\nPasses origin: %s\n' "$revision" "$origin" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Verify reports service stays disabled
+        if: steps.freshness.outputs.deploy == 'true' && env.TF_VAR_reports_provisioned == 'true'
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        # stoop: unwrapped -- reads the deployed revision and sends no valid reports
+        run: |
+          set -euo pipefail
+          root=collector/terraform/runtime
+          [[ "$(terraform -chdir="$root" output -raw hosted_reports_publish_accepted)" == false ]]
+          [[ "$(terraform -chdir="$root" output -raw hosted_reports_views_accepted)" == false ]]
+          service="$(gcloud run services describe stoop-reports --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
+          revision="$(jq -er '.status.latestReadyRevisionName | select(type == "string" and length > 0)' <<< "$service")"
+          [[ "$revision" =~ ^stoop-reports-[a-z0-9-]+$ && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          jq -e --arg revision "$revision" --arg commit "$GITHUB_SHA" '
+            .metadata.labels["stoop-commit"] == $commit and
+            .status.latestCreatedRevisionName == $revision and
+            any(.status.conditions[]?; .type == "Ready" and .status == "True") and
+            ([.status.traffic[]? | select((.percent // 0) > 0)] |
+             length == 1 and .[0].revisionName == $revision and .[0].percent == 100)
+          ' <<< "$service" >/dev/null
+          details="$(gcloud run revisions describe "$revision" --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
+          expected="us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@$IMAGE_DIGEST"
+          jq -e --arg image "$expected" '.spec.containers | length == 1 and .[0].image == $image' <<< "$details" >/dev/null
+          origin="$(terraform -chdir="$root" output -raw hosted_reports_uri)"
+          [[ "$origin" =~ ^https://stoop-reports-[a-z0-9.-]+\.run\.app$ ]]
+          headers="$(mktemp "$RUNNER_TEMP/reports-headers.XXXXXXXX")"
+          trap 'rm -f "$headers"' EXIT
+          for target in "$origin" "https://${METRICS_GCP_PROJECT}-reports.web.app"; do
+            status="$(curl --silent --show-error --max-time 20 -X POST -D "$headers" -o /dev/null -w '%{http_code}' "$target/v1/runs")"
+            [[ "$status" == 410 ]] || { echo 'Reports publish route was not disabled.' >&2; exit 1; }
+            grep -qi '^cache-control: no-store' "$headers"
+            status="$(curl --silent --show-error --max-time 20 -D "$headers" -o /dev/null -w '%{http_code}' "$target/github/example/example")"
+            [[ "$status" == 410 ]] || { echo 'Reports view route was not disabled.' >&2; exit 1; }
+            grep -qi '^cache-control: no-store' "$headers"
+          done
+          echo 'Reports disabled routes returned HTTP 410 with no-store on direct and Hosting origins.' >> "$GITHUB_STEP_SUMMARY"
       - name: Publish deployment outputs
         id: publish
         shell: bash

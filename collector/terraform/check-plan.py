@@ -275,6 +275,86 @@ def check_pass_run(after, change, project, plan):
                 f"incorrect passes environment value: {name}")
 
 
+def check_hosted_reports_run(after, change, project, plan):
+    for key in ("project", "name", "location", "ingress", "invoker_iam_disabled",
+                "default_uri_disabled", "deletion_protection", "labels"):
+        known(change, key)
+    require(variable(plan, "reports_provisioned") is True, "reports resources not provisioned")
+    publish = variable(plan, "reports_publish_accepted")
+    views = variable(plan, "reports_views_accepted")
+    require(type(publish) is bool and type(views) is bool, "reports switches must be known booleans")
+    require(not publish and not views,
+            "reports activation is blocked until all project and ancestor request-log destinations are verified")
+    if "create" in change.get("actions", []):
+        require(not publish and not views, "reports switches must be off on service creation")
+    require(after.get("project") == project and after.get("name") == "stoop-reports"
+            and after.get("location") == "us-central1"
+            and after.get("ingress") == "INGRESS_TRAFFIC_ALL"
+            and after.get("invoker_iam_disabled") is True
+            and after.get("default_uri_disabled") is False
+            and after.get("deletion_protection") is True,
+            "incorrect reports service configuration")
+    require(after.get("labels", {}).get("stoop-commit") == variable(plan, "commit_sha"),
+            "reports revision must carry the tested commit")
+    template = one(after.get("template"), "reports template")
+    known(change, "template", 0, "service_account")
+    require(template.get("service_account") == f"stoop-metrics-reports-run@{project}.iam.gserviceaccount.com"
+            and empty(template.get("volumes")), "incorrect reports identity or volumes")
+    scaling = one(template.get("scaling"), "reports scaling")
+    known(change, "template", 0, "scaling", 0, "max_instance_count")
+    require(scaling.get("max_instance_count") == 1 and scaling.get("min_instance_count") in (0, None)
+            and template.get("timeout") == "30s" and template.get("max_instance_request_concurrency") == 80,
+            "incorrect reports scaling or timeout")
+    container = one(template.get("containers"), "reports container")
+    for key in ("image", "env", "command", "volume_mounts"):
+        known(change, "template", 0, "containers", 0, key)
+    image = container.get("image")
+    pattern = rf"us-central1-docker\.pkg\.dev/{re.escape(project)}/collector/stoop-metrics@sha256:[0-9a-f]{{64}}"
+    require(isinstance(image, str) and re.fullmatch(pattern, image) and image == variable(plan, "image")
+            and container.get("command") == ["/stoop-reports"] and empty(container.get("volume_mounts")),
+            "incorrect reports image, command or mounts")
+    app_id = variable(plan, "reports_github_app_id")
+    client_id = variable(plan, "reports_github_client_id")
+    require(isinstance(app_id, str) and re.fullmatch(r"[1-9][0-9]*", app_id)
+            and isinstance(client_id, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", client_id),
+            "reports GitHub App identifiers must be configured")
+    repositories = variable(plan, "reports_repositories")
+    require(isinstance(repositories, str) and re.fullmatch(r"[1-9][0-9]*,[1-9][0-9]*", repositories)
+            and len(set(repositories.split(","))) == 2, "invalid reports repository allowlist")
+    expected = {
+        "GOOGLE_CLOUD_PROJECT": project,
+        "FIRESTORE_DATABASE": "reports",
+        "PUBLIC_ORIGIN": "https://reports.stoop.build",
+        "PUBLISH_AUDIENCE": "https://reports.stoop.build/v1/runs",
+        "PUBLISH_ACCEPTED": str(publish).lower(),
+        "VIEWS_ACCEPTED": str(views).lower(),
+        "GITHUB_APP_ID": app_id,
+        "GITHUB_CLIENT_ID": client_id,
+        "REPORTS_REPOSITORIES": repositories,
+    }
+    secrets = {
+        "APP_KEY": "stoop-reports-app-key",
+        "OAUTH_SECRET": "stoop-reports-oauth-secret",
+        "SESSION_KEY": "stoop-reports-session-key",
+    }
+    env = container.get("env")
+    require(isinstance(env, list) and all(isinstance(e, dict) and isinstance(e.get("name"), str) for e in env),
+            "invalid reports environment")
+    by_name = {e["name"]: e for e in env}
+    require(len(env) == len(by_name) and set(by_name) == set(expected) | set(secrets),
+            "reports environment names must match the contract exactly")
+    for name, value in expected.items():
+        require(by_name[name].get("value") == value and empty(by_name[name].get("value_source")),
+                f"incorrect reports environment value: {name}")
+    for name, secret_name in secrets.items():
+        entry = by_name[name]
+        require(empty(entry.get("value")), f"{name} must use a secret reference")
+        source = one(entry.get("value_source"), f"{name} source")
+        key = one(source.get("secret_key_ref"), f"{name} reference")
+        require(key.get("secret") == secret_name and key.get("version") == "1",
+                f"incorrect {name} secret reference")
+
+
 def check_scheduler(after, change, project):
     for key in ("project", "name", "region", "schedule", "time_zone", "attempt_deadline"):
         known(change, key)
@@ -301,15 +381,51 @@ def check_scheduler(after, change, project):
 def check_hosting_version(after, change, project):
     known(change, "site_id")
     known(change, "config", 0, "rewrites")
-    require(after.get("site_id") == f"{project}-metrics", "incorrect Hosting site")
+    site = after.get("site_id")
+    require(site in {f"{project}-metrics", f"{project}-reports"}, "incorrect Hosting site")
     config = one(after.get("config"), "Hosting config")
     require(empty(config.get("redirects")), "Hosting redirects are not allowed")
     rewrite = one(config.get("rewrites"), "Hosting rewrites")
     run = one(rewrite.get("run"), "Hosting rewrite target")
-    require(rewrite.get("glob") == "**" and run.get("service_id") == "stoop-metrics"
-            and run.get("region") == "us-central1", "Hosting must rewrite all paths to the collector")
+    service = "stoop-metrics" if site == f"{project}-metrics" else "stoop-reports"
+    require(rewrite.get("glob") == "**" and run.get("service_id") == service
+            and run.get("region") == "us-central1", "Hosting must rewrite all paths to its service")
     require(empty(rewrite.get("function")) and empty(rewrite.get("dynamic_links")),
             "unexpected Hosting rewrite target")
+
+
+def check_reports_hosting_binding(plan, version, release):
+    require(version.get("address") == "module.hosted_reports[0].google_firebase_hosting_version.reports"
+            and release.get("address") == "module.hosted_reports[0].google_firebase_hosting_release.reports",
+            "reports Hosting resources must use the reviewed module addresses")
+    version_change, release_change = version["change"], release["change"]
+    version_name = version_change["after"].get("name")
+    release_name = release_change["after"].get("version_name")
+    version_unknown = unknown_at(version_change.get("after_unknown", {}), "name")
+    release_unknown = unknown_at(release_change.get("after_unknown", {}), "version_name")
+    if not version_unknown and not release_unknown:
+        require(isinstance(version_name, str) and version_name and version_name == release_name,
+                "reports Hosting release must reference its checked version")
+        return
+    require(version_unknown and release_unknown and version_name is None and release_name is None,
+            "reports Hosting version binding is partially unknown")
+    configuration = plan.get("configuration") or {}
+    root = configuration.get("root_module") or {}
+    module_call = (root.get("module_calls") or {}).get("hosted_reports") or {}
+    resources = (module_call.get("module") or {}).get("resources") or []
+    require(isinstance(resources, list), "reports Hosting configuration is missing")
+    matches = [item for item in resources if isinstance(item, dict)
+               and item.get("address") == "google_firebase_hosting_release.reports"]
+    require(len(matches) == 1, "reports Hosting release configuration is missing or duplicated")
+    expression = (matches[0].get("expressions") or {}).get("version_name")
+    require(isinstance(expression, dict) and set(expression) == {"references"}
+            and isinstance(expression["references"], list), "reports Hosting release reference is missing")
+    references = expression["references"]
+    require("google_firebase_hosting_version.reports.name" in references
+            and set(references) <= {"google_firebase_hosting_version.reports",
+                                    "google_firebase_hosting_version.reports.name"}
+            and len(references) == len(set(references)),
+            "reports Hosting release must reference the checked version configuration")
 
 
 def check_registry(after, change, project):
@@ -352,6 +468,8 @@ def check_after(kind, after, change, project, switches, plan):
     if kind == "google_cloud_run_v2_service":
         if after.get("name") == "stoop-passes":
             check_pass_run(after, change, project, plan)
+        elif after.get("name") == "stoop-reports":
+            check_hosted_reports_run(after, change, project, plan)
         else:
             check_run(after, change, project, switches, plan)
     elif kind == "google_cloud_scheduler_job":
@@ -363,7 +481,7 @@ def check_after(kind, after, change, project, switches, plan):
     elif kind == "google_firestore_database":
         for key in ("project", "name", "location_id", "type", "delete_protection_state", "deletion_policy"):
             known(change, key)
-        require(after.get("project") == project and after.get("name") == "(default)"
+        require(after.get("project") == project and after.get("name") in {"(default)", "reports"}
                 and after.get("location_id") == "us-central1" and after.get("type") == "FIRESTORE_NATIVE"
                 and after.get("delete_protection_state") == "DELETE_PROTECTION_ENABLED"
                 and after.get("deletion_policy") == "PREVENT", "incorrect protected Firestore database")
@@ -375,16 +493,21 @@ def check_after(kind, after, change, project, switches, plan):
     elif kind == "google_firestore_field":
         for key in ("project", "database", "collection", "field", "index_config"):
             known(change, key)
-        require(after.get("project") == project and after.get("database") == "(default)"
-                and after.get("collection") in {"jobs", "projects", "passes", "pathsets", "reservations"} and after.get("field") == "expire_at",
-                "incorrect TTL field")
-        # The provider computes TTL state and offset, but the block itself must be present.
+        database, collection, field = after.get("database"), after.get("collection"), after.get("field")
+        require(after.get("project") == project and (
+            (database == "(default)" and collection in {"jobs", "projects", "passes", "pathsets", "reservations"} and field == "expire_at")
+            or (database == "reports" and collection in {"repos", "names", "runs", "login_states"} and field == "expire_at")
+            or (database == "reports" and collection == "runs" and field == "record")
+        ), "incorrect Firestore field")
         mask = change.get("after_unknown") or {}
         require(isinstance(mask, dict) and mask.get("ttl_config") is not True, "TTL configuration is unknown")
-        ttl = one(after.get("ttl_config"), "TTL config")
-        require(empty(ttl.get("expiration_offset")), "TTL expiration offset must not be set")
-        require(empty(one(after.get("index_config"), "TTL index config").get("indexes")),
-                "TTL fields must not be indexed")
+        if field == "expire_at":
+            ttl = one(after.get("ttl_config"), "TTL config")
+            require(empty(ttl.get("expiration_offset")), "TTL expiration offset must not be set")
+        else:
+            require(empty(after.get("ttl_config")), "record must not have TTL")
+        require(empty(one(after.get("index_config"), "field index config").get("indexes")),
+                "protected fields must not be indexed")
     elif kind == "google_secret_manager_secret_version":
         for key in ("secret", "deletion_policy", "secret_data_wo_version", "is_secret_data_base64", "secret_data", "enabled"):
             known(change, key)
@@ -400,17 +523,20 @@ def check_after(kind, after, change, project, switches, plan):
     elif kind == "google_firebase_hosting_site":
         for key in ("project", "site_id", "deletion_policy"):
             known(change, key)
-        require(after.get("project") == project and after.get("site_id") == f"{project}-metrics"
+        require(after.get("project") == project and after.get("site_id") in {f"{project}-metrics", f"{project}-reports"}
                 and after.get("deletion_policy") == "PREVENT", "incorrect protected Hosting site")
     elif kind == "google_firebase_hosting_custom_domain":
         for key in ("project", "site_id", "custom_domain", "deletion_policy"):
             known(change, key)
-        require(after.get("project") == project and after.get("site_id") == f"{project}-metrics"
-                and after.get("custom_domain") == "metrics.stoop.build"
-                and after.get("deletion_policy") == "PREVENT", "incorrect protected Hosting domain")
+        require(after.get("project") == project and (
+            (after.get("site_id"), after.get("custom_domain")) in {
+                (f"{project}-metrics", "metrics.stoop.build"),
+                (f"{project}-reports", "reports.stoop.build")
+            }) and after.get("deletion_policy") == "PREVENT", "incorrect protected Hosting domain")
     elif kind == "google_firebase_hosting_release":
         known(change, "site_id")
-        require(after.get("site_id") == f"{project}-metrics", "incorrect Hosting release site")
+        require(after.get("site_id") in {f"{project}-metrics", f"{project}-reports"},
+                "incorrect Hosting release site")
     elif kind == "google_firebaserules_ruleset":
         known(change, "project")
         known(change, "source")
@@ -421,15 +547,25 @@ def check_after(kind, after, change, project, switches, plan):
     elif kind == "google_firebaserules_release":
         known(change, "project")
         known(change, "name")
-        require(after.get("project") == project and after.get("name") == "cloud.firestore",
+        require(after.get("project") == project and after.get("name") in {"cloud.firestore", "cloud.firestore/reports"},
                 "incorrect Firestore rules release")
     elif kind == "google_logging_project_exclusion":
         for key in ("project", "name", "filter", "disabled"):
             known(change, key)
-        expected = 'resource.type="cloud_run_revision" AND resource.labels.service_name="stoop-metrics" AND log_id("run.googleapis.com/requests")'
-        require(after.get("project") == project and after.get("name") == "stoop-metrics-requests"
+        names = {"stoop-metrics-requests": "stoop-metrics", "stoop-reports-requests": "stoop-reports"}
+        name = after.get("name")
+        service = names.get(name)
+        if name == "stoop-reports-hosting-requests":
+            escaped_project = project.replace(".", r"\.")
+            expected = ('resource.type="firebase_domain" AND log_id("firebasehosting.googleapis.com/webrequests") '
+                        'AND httpRequest.requestUrl=~"(?i)^https?://(reports\\\\.stoop\\\\.build|'
+                        f'{escaped_project}-reports\\\\.web\\\\.app|{escaped_project}-reports\\\\.firebaseapp\\\\.com)'
+                        '\\\\.?(:[0-9]+)?([/?]|$)"')
+        else:
+            expected = f'resource.type="cloud_run_revision" AND resource.labels.service_name="{service}" AND log_id("run.googleapis.com/requests")'
+        require(after.get("project") == project and (service is not None or name == "stoop-reports-hosting-requests")
                 and after.get("filter") == expected and after.get("disabled") in (False, None),
-                "incorrect Cloud Run request log exclusion")
+                "incorrect request log exclusion")
 
 
 def check_plan(root, plan):
@@ -450,6 +586,9 @@ def check_plan(root, plan):
     require(isinstance(changes, list), "invalid resource changes")
     count = 0
     singletons = set()
+    reports_fields = set()
+    services = {}
+    reports_hosting = {}
     rules = {}
     for resource in changes:
         require(isinstance(resource, dict) and resource.get("mode") in {"data", "managed"},
@@ -463,11 +602,28 @@ def check_plan(root, plan):
         require(kind in ALLOWED[root], "resource type is not allowed")
         require(isinstance(actions, list), "invalid resource action")
         if kind not in {"google_firestore_field", "google_firestore_index"}:
-            singleton = (kind, (change.get("after") or {}).get("name")) if kind == "google_cloud_run_v2_service" else kind
+            after = change.get("after") or {}
+            if kind in {"google_cloud_run_v2_service", "google_firestore_database", "google_firebaserules_release", "google_logging_project_exclusion"}:
+                singleton = (kind, after.get("name"))
+            elif kind in {"google_firebase_hosting_version", "google_firebase_hosting_release", "google_firebase_hosting_site", "google_firebase_hosting_custom_domain"}:
+                singleton = (kind, after.get("site_id"))
+            else:
+                singleton = kind
             require(singleton not in singletons, "duplicate singleton resource type is not allowed")
             singletons.add(singleton)
-        if kind in {"google_firebaserules_ruleset", "google_firebaserules_release"}:
-            rules[kind] = change
+        if kind == "google_cloud_run_v2_service" and change.get("after"):
+            services[change["after"].get("name")] = change["after"]
+        if kind in {"google_firebase_hosting_version", "google_firebase_hosting_release"} and (change.get("after") or {}).get("site_id") == f"{project}-reports":
+            reports_hosting[kind] = resource
+        if kind == "google_firestore_field" and (change.get("after") or {}).get("database") == "reports":
+            after = change["after"]
+            field_key = (after.get("collection"), after.get("field"))
+            require(field_key not in reports_fields, "duplicate reports Firestore field")
+            reports_fields.add(field_key)
+        if kind == "google_firebaserules_ruleset":
+            rules["ruleset"] = change
+        elif kind == "google_firebaserules_release":
+            rules[(change.get("after") or {}).get("name")] = change
         count += 1
         if first_plan:
             require(actions == ["create"], "an initial plan may only create managed resources")
@@ -480,7 +636,7 @@ def check_plan(root, plan):
         else:
             raise ValueError("unknown resource action")
         if (kind == "google_cloud_run_v2_service" and "create" in actions
-                and (change.get("after") or {}).get("name") != "stoop-passes"):
+                and (change.get("after") or {}).get("name") == "stoop-metrics"):
             require(not any(switches[name] for name in
                             ("reports_accepted", "reads_accepted", "badge_reads_accepted", "claim_route_accepted")),
                     "Cloud Run creation and replacement require report, read, badge and claim routes off")
@@ -493,23 +649,71 @@ def check_plan(root, plan):
         require(type(provisioned) is bool, "passes provisioning must be a known boolean")
         require((("google_cloud_run_v2_service", "stoop-passes") in singletons) == provisioned,
                 "passes service presence must match owner provisioning")
+    if root == "runtime" and (
+        ("google_cloud_run_v2_service", "stoop-reports") in singletons
+        or ("google_firebase_hosting_version", f"{project}-reports") in singletons
+        or ("google_firebase_hosting_release", f"{project}-reports") in singletons
+    ):
+        require("reports_provisioned" in plan.get("variables", {}),
+                "reports resources require an explicit provisioning decision")
+    if root == "runtime" and "reports_provisioned" in plan.get("variables", {}):
+        provisioned = variable(plan, "reports_provisioned")
+        require(type(provisioned) is bool, "reports provisioning must be a known boolean")
+        require((("google_cloud_run_v2_service", "stoop-reports") in singletons) == provisioned,
+                "reports service presence must match owner provisioning")
+        require((("google_firebase_hosting_version", f"{project}-reports") in singletons) == provisioned
+                and (("google_firebase_hosting_release", f"{project}-reports") in singletons) == provisioned,
+                "reports hosting presence must match owner provisioning")
+        if provisioned:
+            check_reports_hosting_binding(plan, reports_hosting["google_firebase_hosting_version"],
+                                          reports_hosting["google_firebase_hosting_release"])
+            require("stoop-metrics" in services, "reports require the reviewed metrics service in the plan")
+            metrics_template = one(services["stoop-metrics"].get("template"), "metrics template")
+            metrics_container = one(metrics_template.get("containers"), "metrics container")
+            reports_template = one(services["stoop-reports"].get("template"), "reports template")
+            reports_container = one(reports_template.get("containers"), "reports container")
+            require(metrics_container.get("image") == reports_container.get("image"),
+                    "reports and metrics must use the same reviewed image")
+        publish = variable(plan, "reports_publish_accepted")
+        views = variable(plan, "reports_views_accepted")
+        require(type(publish) is bool and type(views) is bool,
+                "reports switches must be known booleans")
+        if not provisioned:
+            require(not publish and not views, "reports switches require provisioned resources")
+            require(variable(plan, "reports_repositories") == "", "reports allowlist requires provisioned resources")
     if root == "runtime" and (switches["reports_accepted"] or switches["reads_accepted"]):
         require(("google_cloud_run_v2_service", "stoop-metrics") in singletons,
                 "enabling reports or totals requires an existing Cloud Run service in the plan")
     if root == "bootstrap":
-        require(set(rules) == {"google_firebaserules_ruleset", "google_firebaserules_release"},
-                "Firestore ruleset and release are both required")
-        ruleset, release = rules["google_firebaserules_ruleset"], rules["google_firebaserules_release"]
+        require(set(rules) in ({"ruleset", "cloud.firestore"}, {"ruleset", "cloud.firestore", "cloud.firestore/reports"}),
+                "Firestore ruleset and required releases must be present")
+        ruleset = rules["ruleset"]
         ruleset_name = ruleset["after"].get("name")
-        release_name = release["after"].get("ruleset_name")
-        if ruleset_name is None and release_name is None:
-            require(ruleset.get("actions") == ["create"] and release.get("actions") == ["create"]
-                    and unknown_at(ruleset.get("after_unknown", {}), "name")
-                    and unknown_at(release.get("after_unknown", {}), "ruleset_name"),
-                    "unknown Firestore ruleset binding")
-        else:
-            require(isinstance(ruleset_name, str) and ruleset_name and ruleset_name == release_name,
-                    "Firestore release must reference the managed ruleset")
+        for key in set(rules) - {"ruleset"}:
+            release = rules[key]
+            release_name = release["after"].get("ruleset_name")
+            if ruleset_name is None and release_name is None:
+                require(ruleset.get("actions") == ["create"] and release.get("actions") == ["create"]
+                        and unknown_at(ruleset.get("after_unknown", {}), "name")
+                        and unknown_at(release.get("after_unknown", {}), "ruleset_name"),
+                        "unknown Firestore ruleset binding")
+            else:
+                require(isinstance(ruleset_name, str) and ruleset_name and ruleset_name == release_name,
+                        "Firestore release must reference the managed ruleset")
+        reports_enabled = ("google_firestore_database", "reports") in singletons
+        reports_resources = (
+            ("google_firebaserules_release", "cloud.firestore/reports"),
+            ("google_firebase_hosting_site", f"{project}-reports"),
+            ("google_firebase_hosting_custom_domain", f"{project}-reports"),
+            ("google_logging_project_exclusion", "stoop-reports-requests"),
+            ("google_logging_project_exclusion", "stoop-reports-hosting-requests"),
+        )
+        require(all((resource in singletons) == reports_enabled for resource in reports_resources),
+                "reports substrate must include its database, rules, site, domain and logging exclusions")
+        require(reports_fields == ({("repos", "expire_at"), ("names", "expire_at"),
+                                   ("runs", "expire_at"), ("login_states", "expire_at"),
+                                   ("runs", "record")} if reports_enabled else set()),
+                "reports Firestore fields must match the retention and index contract")
     return count, first_plan
 
 

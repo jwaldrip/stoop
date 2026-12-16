@@ -530,6 +530,120 @@ fn skipped(result: &Output) {
 }
 
 #[test]
+fn shared_log_fetch_rechecks_input_and_contest() {
+    for contest in [false, true] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let producer = workspace(&temp.0, "producer");
+        let consumer = workspace(&temp.0, "consumer");
+        let first = command(&producer, &relay.path, SCRIPT, &[])
+            .env_remove("STOOP_NO_OUTPUTS")
+            .output()
+            .unwrap();
+        recorded(&first);
+        let log_hash = {
+            let state = relay.state.lock().unwrap();
+            let record = state.records.values().next().unwrap();
+            assert!(record.envelope.repair_logless);
+            let proof: serde_json::Value =
+                serde_json::from_slice(&state.blobs[&record.envelope.proof_hash]).unwrap();
+            proof["proof"]["log"]["object"].as_str().unwrap().to_owned()
+        };
+        {
+            let mut state = relay.state.lock().unwrap();
+            if contest {
+                state.contest_during_blob = Some(log_hash);
+            } else {
+                state.rewrite_during_blob =
+                    Some((log_hash, consumer.join("input"), b"changed".to_vec()));
+            }
+        }
+        let result = command(&consumer, &relay.path, SCRIPT, &[])
+            .env_remove("STOOP_NO_OUTPUTS")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert_eq!(result.stdout, b"ran");
+        assert!(
+            !stderr(&result).contains("stoop: skip"),
+            "{}",
+            stderr(&result)
+        );
+        let state = relay.state.lock().unwrap();
+        if contest {
+            assert!(state.contest_during_blob.is_none());
+            assert!(state.records.values().any(|record| record.contested));
+        } else {
+            assert!(state.rewrite_during_blob.is_none());
+            assert_eq!(fs::read(consumer.join("input")).unwrap(), b"changed");
+        }
+    }
+}
+
+#[test]
+fn only_proofs_with_a_validated_log_request_logless_repair() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let legacy = workspace(&temp.0, "legacy");
+    recorded(&output(&legacy, &relay.path, SCRIPT, &[]));
+    assert!(
+        !relay
+            .state
+            .lock()
+            .unwrap()
+            .records
+            .values()
+            .next()
+            .unwrap()
+            .envelope
+            .repair_logless
+    );
+
+    let empty = workspace(&temp.0, "empty");
+    let result = command(&empty, &relay.path, "cat input >/dev/null", &[])
+        .env_remove("STOOP_NO_OUTPUTS")
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(result.stdout.is_empty());
+    let state = relay.state.lock().unwrap();
+    let record = state
+        .records
+        .values()
+        .find(|record| record.envelope.repair_logless)
+        .unwrap();
+    let proof: serde_json::Value =
+        serde_json::from_slice(&state.blobs[&record.envelope.proof_hash]).unwrap();
+    assert!(proof["proof"]["log"]["object"].is_null());
+}
+
+#[test]
+fn customer_log_precedes_unavailable_outputs_cache() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "producer");
+    let consumer = workspace(&temp.0, "consumer");
+    recorded(
+        &command(&producer, &relay.path, SCRIPT, &[])
+            .env_remove("STOOP_NO_OUTPUTS")
+            .output()
+            .unwrap(),
+    );
+    let result = command(&consumer, &relay.path, SCRIPT, &[])
+        .env_remove("STOOP_NO_OUTPUTS")
+        .env("STOOP_OUTPUTS_RELAY", temp.0.join("missing-cache.sock"))
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stderr(&result).contains("stoop: skip"),
+        "{}",
+        stderr(&result)
+    );
+    assert_eq!(result.stdout, b"ran");
+}
+
+#[test]
 fn pass_reused_across_workspaces_and_byte_change_runs() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));

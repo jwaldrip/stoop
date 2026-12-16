@@ -116,7 +116,21 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
 
 // Stop after restore and replay, before any sink can add its own lock or I/O time.
 pub(crate) fn settle(outcome: &Outcome, started: Instant, quiet: bool) -> Option<Counters> {
-    settle_at(outcome, elapsed_ms(started), (!quiet).then(std::io::stderr))
+    let counters = settle_at(outcome, elapsed_ms(started), (!quiet).then(std::io::stderr));
+    // The job total alone can't tell a report how long each command took.
+    // Use the ledger clock and never emit the command line or a skip as a run.
+    if !quiet
+        && matches!(outcome.measure, Measure::Ran { .. })
+        && outcome.report.decision.is_some()
+        && crate::run::env_switch("GITHUB_ACTIONS", true)
+    {
+        let timing = serde_json::json!({
+            "key": crate::run::safe(&outcome.key),
+            "ms": outcome.report.command_ms,
+        });
+        let _ = writeln!(std::io::stderr(), "stoop: ci-time-v1 {timing}");
+    }
+    counters
 }
 
 fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<Counters> {
@@ -148,6 +162,10 @@ fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<C
 
 pub(crate) fn note(store: &Path, contribution: Option<Counters>) {
     stats::note(store, contribution);
+    note_job(contribution);
+}
+
+pub(crate) fn note_job(contribution: Option<Counters>) {
     let mode = mode(true);
     #[cfg(unix)]
     {
@@ -172,8 +190,11 @@ pub(crate) fn note(store: &Path, contribution: Option<Counters>) {
         }
     }
     #[cfg(not(unix))]
-    if mode != Mode::Disabled {
-        eligible(mode);
+    {
+        let _ = contribution;
+        if mode != Mode::Disabled {
+            eligible(mode);
+        }
     }
 }
 

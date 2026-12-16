@@ -1,6 +1,6 @@
 //! Read-only GitHub Actions history. A truncated or inconsistent listing is an error, never an
 //! empty history. Workflow runs are ordered by creation time; at most five pages are examined,
-//! and at most eight eligible source runs are retained. Each run's jobs must fit in three pages.
+//! and at most eight eligible source runs are retained. Each run's jobs must fit in five pages.
 //! Older runs end the search only after that order has been checked. API bodies and diagnostic
 //! output are never displayed.
 
@@ -26,9 +26,8 @@ pub(crate) struct PastJob {
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const PER_PAGE: usize = 100;
 const MAX_RUN_PAGES: usize = 5;
-const MAX_JOB_PAGES: usize = 3;
+const MAX_JOB_PAGES: usize = 5;
 const MAX_SOURCE_RUNS: usize = 8;
-const DEADLINE: Duration = Duration::from_secs(45);
 
 struct GhChild(Child);
 impl Drop for GhChild {
@@ -226,12 +225,12 @@ pub(crate) fn recent(
     workflow: &str,
     current_run: u64,
     max_age: u64,
+    deadline: Instant,
 ) -> Result<Vec<PastJob>, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Invalid system clock")?
         .as_secs();
-    let deadline = Instant::now() + DEADLINE;
     recent_with(repo, workflow, current_run, max_age, now, |endpoint| {
         json(endpoint, deadline)
     })
@@ -355,16 +354,18 @@ where
                     {
                         return Err("Inconsistent GitHub job".into());
                     }
-                    let name = text(job, "name")?.to_owned();
-                    if !names.insert(name.clone()) {
-                        return Err("Ambiguous GitHub job names".into());
-                    }
+                    let name = text(job, "name")?;
                     let status = text(job, "status")?;
                     let job_conclusion =
                         job.get("conclusion").and_then(Value::as_str).unwrap_or("");
-                    // A skipped job is not evidence of either execution or failure.
+                    // Skipped matrices can share an unevaluated name. Their IDs still
+                    // count for pagination, but none can supply execution evidence.
                     if status == "completed" && job_conclusion == "skipped" {
                         continue;
+                    }
+                    let name = name.to_owned();
+                    if !names.insert(name.clone()) {
+                        return Err("Ambiguous GitHub job names".into());
                     }
                     let steps = job
                         .get("steps")
@@ -570,6 +571,31 @@ mod tests {
     }
 
     #[test]
+    fn retrieves_jobs_beyond_the_first_page_without_truncation() {
+        let mut f = fixtures();
+        let make_job = |id: u64| {
+            json!({
+                "id": id, "run_id": 10, "run_attempt": 2,
+                "name": format!("check {id}"), "status": "completed", "conclusion": "success",
+                "steps": [{"number": 1, "name": "test", "status": "completed", "conclusion": "success"}]
+            })
+        };
+        *jobs(&mut f) =
+            json!({"total_count": 101, "jobs": (1..=100).map(make_job).collect::<Vec<_>>()});
+        f.insert(
+            format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=2"),
+            json!({"total_count": 101, "jobs": [make_job(101)]}),
+        );
+        let all = run(&f, 100_000).unwrap();
+        assert_eq!(all.len(), 101);
+        assert_eq!(all[100].job_id, 101);
+        f.remove(&format!(
+            "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=2"
+        ));
+        assert!(run(&f, 100_000).is_err());
+    }
+
+    #[test]
     fn successful_exact_attempt_is_returned() {
         let result = run(&fixtures(), 100_000).unwrap();
         assert_eq!(result.len(), 1);
@@ -694,6 +720,32 @@ mod tests {
         let result = run(&f, 100_000).unwrap();
         assert!(result[0].success);
         assert_eq!(result[0].steps, ["test"]);
+    }
+
+    #[test]
+    fn skipped_matrix_placeholders_do_not_hide_a_completed_job() {
+        let mut f = fixtures();
+        let page = jobs(&mut f);
+        let mut placeholder = page["jobs"][0].clone();
+        placeholder["name"] = json!("matrix.check.name");
+        placeholder["conclusion"] = json!("skipped");
+        for id in [21, 22] {
+            placeholder["id"] = json!(id);
+            page["jobs"]
+                .as_array_mut()
+                .unwrap()
+                .push(placeholder.clone());
+        }
+        page["total_count"] = json!(3);
+        let recorded = run(&f, 100_000).unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].success);
+
+        let page = jobs(&mut f);
+        for index in [1, 2] {
+            page["jobs"][index]["conclusion"] = json!("success");
+        }
+        assert!(run(&f, 100_000).is_err());
     }
 
     #[test]

@@ -209,14 +209,21 @@ exec cat "$HOME/$name"
         }
     });
     let plan = |sha: &str, what_if: bool| {
+        let output_file = dir.0.join("outputs");
+        let summary_file = dir.0.join("summary");
+        fs::write(&output_file, "").unwrap();
+        fs::write(&summary_file, "").unwrap();
         let mut cmd = stoop();
         cmd.env("GITHUB_JOB", "stoop-plan")
             .env("GITHUB_RUN_ID", "99")
+            .env("GITHUB_RUN_ATTEMPT", "1")
             .env("GITHUB_SHA", sha)
             .env("GITHUB_WORKFLOW_SHA", sha)
+            .env("GITHUB_OUTPUT", &output_file)
+            .env("GITHUB_STEP_SUMMARY", &summary_file)
             .env("STOOP_PEER_RELAY", "1")
             .env("STOOP_OUTPUTS_RELAY", &socket)
-            .args(["plan", "--ci", "--format", "json"]);
+            .args(["plan", "--ci", "--format", "github"]);
         if what_if {
             cmd.arg("--what-if");
         }
@@ -226,7 +233,13 @@ exec cat "$HOME/$name"
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        let contents = fs::read_to_string(output_file).unwrap();
+        let report = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("report="))
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("stoop: ci-plan-v1 "));
+        serde_json::from_str::<Value>(report).unwrap()
     };
     fs::write(root.join("unrelated"), "unchanged work on another revision").unwrap();
     let next = commit();
@@ -268,4 +281,459 @@ exec cat "$HOME/$name"
     assert_eq!(changed["skip"], ",", "{changed}");
     drop(UnixStream::connect(&socket).unwrap());
     worker.join().unwrap();
+}
+
+#[test]
+fn dynamic_recorded_proofs_select_partial_then_full_and_reject_changed_leg() {
+    let dir = Scratch(
+        std::env::temp_dir().join(format!("stoop-plan-dynamic-proof-{}", std::process::id())),
+    );
+    let root = dir.0.join("checkout");
+    let store = dir.0.join("store");
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&root)
+            .env_clear()
+            .env("HOME", &dir.0)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/example/project",
+    ]);
+    let workflow = ".github/workflows/ci.yml";
+    let runner = if cfg!(target_arch = "aarch64") {
+        "ubuntu-24.04-arm"
+    } else {
+        "ubuntu-24.04"
+    };
+    let text = format!(
+        r#"name: CI
+on: push
+jobs:
+  stoop-plan:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{{{ steps.plan.outputs.skip }}}}
+      report: ${{{{ steps.plan.outputs.report }}}}
+      matrix-test: ${{{{ steps.plan.outputs.matrix-test }}}}
+    steps:
+      - id: plan
+        shell: bash
+        run: stoop plan --ci --format github --matrix test=matrix.json --budget 180 --neutral-setup test --setup-input setup.sh
+  test:
+    name: Part ${{{{ matrix.leg.id }}}}
+    needs: [stoop-plan]
+    if: ${{{{ !cancelled() && needs.stoop-plan.result == 'success' && !contains(needs.stoop-plan.outputs.skip, ',test,') }}}}
+    runs-on: {runner}
+    strategy:
+      matrix: ${{{{ fromJSON(needs.stoop-plan.outputs.matrix-test) }}}}
+    env:
+      STOOP_MATRIX_CONTEXT: ${{{{ toJSON(matrix) }}}}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: jwaldrip/stoop@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        with:
+          scope: test
+          matrix: ${{{{ toJSON(matrix.leg.id) }}}}
+      - name: Check input
+        shell: stoop sh {{0}}
+        run: |
+          test -s input
+          printf 'checked\n'
+"#
+    );
+    fs::write(root.join(workflow), text).unwrap();
+    fs::write(root.join("input"), "first").unwrap();
+    fs::write(root.join("setup.sh"), "echo prepare\n").unwrap();
+    fs::write(dir.0.join("script"), "test -s input\nprintf 'checked\\n'\n").unwrap();
+    fs::write(dir.0.join("event"), "{}").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "fixture"]);
+    let old = git(&["rev-parse", "HEAD"]);
+    let legs = [
+        json!({"leg":{"id":"a","install":"one"}}),
+        json!({"leg":{"id":"b","install":"two"}}),
+        json!({"leg":{"id":"c","install":"three"}}),
+    ];
+    let stoop = || {
+        let mut c = support::stoop();
+        c.clear_stoop_env()
+            .current_dir(&root)
+            .env("HOME", &dir.0)
+            .env("STOOP_STORE", &store)
+            .env("STOOP_LEARN_VOLATILE", "0")
+            .env("STOOP_REPORT", "off")
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.0.display()))
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_REPOSITORY", "example/project")
+            .env("GITHUB_EVENT_NAME", "push")
+            .env("GITHUB_EVENT_PATH", dir.0.join("event"))
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("example/project/{workflow}@refs/heads/feature"),
+            );
+        c
+    };
+    for (index, leg) in legs.iter().enumerate() {
+        let id = leg["leg"]["id"].as_str().unwrap();
+        let recorded = stoop()
+            .env("GITHUB_JOB", "test")
+            .env("GITHUB_RUN_ID", "10")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_SHA", &old)
+            .env("STOOP_MATRIX", json!(id).to_string())
+            .env("STOOP_MATRIX_CONTEXT", leg.to_string())
+            .arg("sh")
+            .arg(dir.0.join("script"))
+            .output()
+            .unwrap();
+        assert!(
+            recorded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&recorded.stderr)
+        );
+        let stderr = String::from_utf8(recorded.stderr).unwrap();
+        let receipt = stderr
+            .lines()
+            .find(|line| line.starts_with("stoop: ci-pass-v2 "))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        fs::write(
+            dir.0.join(format!("log{}", 20 + index)),
+            format!("2026-01-01T00:00:00.001Z {receipt}\n"),
+        )
+        .unwrap();
+    }
+    let now = Command::new("date")
+        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
+        .output()
+        .unwrap();
+    let run = json!({"id":10,"path":workflow,"workflow_id":5,"head_sha":old,"run_attempt":1,"status":"completed","conclusion":"success","event":"push","created_at":String::from_utf8(now.stdout).unwrap().trim(),"repository":{"id":1},"head_repository":{"id":1}});
+    for (name, data) in [
+        ("repo", json!({"id":1,"full_name":"example/project"})),
+        (
+            "current",
+            json!({"id":99,"workflow_id":5,"path":workflow,"repository":{"id":1}}),
+        ),
+        ("workflow", json!({"id":5,"path":workflow})),
+        ("run", run.clone()),
+        ("runs", json!({"total_count":1,"workflow_runs":[run]})),
+    ] {
+        fs::write(dir.0.join(name), data.to_string()).unwrap();
+    }
+    let write_jobs = |count: usize| {
+        let jobs: Vec<_> = (0..count).map(|i| json!({
+            "id":20+i,"run_id":10,"run_attempt":1,
+            "name":format!("Part {}", legs[i]["leg"]["id"].as_str().unwrap()),
+            "status":"completed","conclusion":"success",
+            "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]
+        })).collect();
+        fs::write(
+            dir.0.join("jobs"),
+            json!({"total_count":count,"jobs":jobs}).to_string(),
+        )
+        .unwrap();
+    };
+    write_jobs(2);
+    let gh = dir.0.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$6" in
+  */actions/jobs/20/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log20;;
+  */actions/jobs/21/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log21;;
+  */actions/jobs/22/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log22;;
+  */actions/runs/1[01]/attempts/1/jobs\?*) name=jobs;;
+  */actions/workflows/5/runs\?*) name=runs;;
+  */actions/workflows/5) name=workflow;;
+  */actions/runs/99) name=current;;
+  */actions/runs/1[01]) name=run;;
+  /repos/example/project) name=repo;;
+  *) exit 1;;
+esac
+exec cat "$HOME/$name"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(gh, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = dir.0.join("peer.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let worker = std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut connection = connection.unwrap();
+            let mut size = [0; 4];
+            if connection.read_exact(&mut size).is_err() {
+                break;
+            }
+            let mut data = vec![0; u32::from_be_bytes(size) as usize];
+            connection.read_exact(&mut data).unwrap();
+            let request: Value = serde_json::from_slice(&data).unwrap();
+            assert_eq!(request["op"], "pass-find");
+            let response = br#"{"status":"miss"}"#;
+            connection
+                .write_all(&(response.len() as u32).to_be_bytes())
+                .unwrap();
+            connection.write_all(response).unwrap();
+        }
+    });
+    fs::write(root.join("unrelated"), "another revision").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "later"]);
+    let matrix = root.join("matrix.json");
+    let output = dir.0.join("output");
+    let summary = dir.0.join("summary");
+    let plan = |universe: &[Value], what_if: bool| {
+        let current = git(&["rev-parse", "HEAD"]);
+        fs::write(&matrix, json!({"include":universe}).to_string()).unwrap();
+        fs::write(&output, "").unwrap();
+        fs::write(&summary, "").unwrap();
+        let mut cmd = stoop();
+        cmd.env("GITHUB_JOB", "stoop-plan")
+            .env("GITHUB_RUN_ID", "99")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_SHA", &current)
+            .env("GITHUB_WORKFLOW_SHA", &current)
+            .env("GITHUB_OUTPUT", &output)
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .env("STOOP_PEER_RELAY", "1")
+            .env("STOOP_OUTPUTS_RELAY", &socket)
+            .args([
+                "plan",
+                "--ci",
+                "--format",
+                "github",
+                "--matrix",
+                "test=matrix.json",
+                "--budget",
+                "180",
+                "--neutral-setup",
+                "test",
+                "--setup-input",
+                "setup.sh",
+            ]);
+        if what_if {
+            cmd.arg("--what-if");
+        }
+        let process = cmd.output().unwrap();
+        assert!(
+            process.status.success(),
+            "{}",
+            String::from_utf8_lossy(&process.stderr)
+        );
+        let out = fs::read_to_string(&output).unwrap();
+        assert!(out.len() <= 450 * 1024);
+        let report: Value =
+            serde_json::from_str(out.lines().find_map(|l| l.strip_prefix("report=")).unwrap())
+                .unwrap();
+        // The eligibility receipt, not the scheduler's limited job output,
+        // carries the matched command clock for the later run report.
+        let receipts: Vec<Value> = String::from_utf8(process.stderr)
+            .unwrap()
+            .lines()
+            .filter_map(|s| s.strip_prefix("stoop: ci-plan-v1 "))
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(receipts.len(), universe.len());
+        for (receipt, row) in receipts
+            .iter()
+            .zip(report["jobs"][0]["legs"].as_array().unwrap())
+        {
+            assert!(row.get("commands").is_none());
+            let leg = &receipt["entry"];
+            assert_eq!(leg["key"], row["key"]);
+            assert_eq!(receipt["what_if"], what_if);
+            if row["would_skip"] == true {
+                assert!(leg["commands"][0]["ms"].is_u64(), "{leg}");
+                assert!(leg["commands"][0]["key"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("sh-"));
+            } else {
+                assert!(leg["commands"].is_null());
+            }
+        }
+        let emitted = out
+            .lines()
+            .find_map(|l| l.strip_prefix("matrix-test="))
+            .map(|s| serde_json::from_str::<Value>(s).unwrap());
+        (report, emitted)
+    };
+    let (partial, emitted) = plan(&legs, false);
+    assert_eq!(partial["skip"], ",", "{partial}");
+    assert_eq!(emitted.unwrap()["include"], json!([legs[2]]));
+    assert_eq!(partial["jobs"][0]["legs"][0]["decision"], "skip");
+    assert_eq!(partial["jobs"][0]["legs"][1]["decision"], "skip");
+    assert_eq!(partial["jobs"][0]["legs"][2]["decision"], "run");
+    assert_eq!(
+        partial["jobs"][0]["legs"][0]["log"],
+        "https://github.com/example/project/actions/runs/10/job/20"
+    );
+    let (shadow, shadow_matrix) = plan(&legs, true);
+    assert_eq!(shadow["skip"], ",");
+    assert_eq!(shadow["jobs"][0]["legs"][0]["would_skip"], true);
+    assert_eq!(shadow["jobs"][0]["legs"][0]["decision"], "run");
+    assert_eq!(shadow_matrix.unwrap()["include"], json!(legs));
+    write_jobs(3);
+    let (all, emitted) = plan(&legs, false);
+    assert_eq!(all["skip"], ",test,", "{all}");
+    assert!(emitted.is_none());
+    let mut changed = legs.clone();
+    changed[0]["leg"]["install"] = json!("changed");
+    let (changed_plan, emitted) = plan(&changed, false);
+    assert_eq!(changed_plan["skip"], ",");
+    assert_eq!(emitted.unwrap()["include"], json!([changed[0]]));
+    assert_eq!(
+        changed_plan["jobs"][0]["legs"][0]["reason"],
+        "leg value changed"
+    );
+    assert_eq!(changed_plan["jobs"][0]["legs"][1]["decision"], "skip");
+    // The primary check never reads setup.sh. Its committed change still
+    // invalidates every leg that relied on the old setup.
+    fs::write(root.join("setup.sh"), "echo different\n").unwrap();
+    git(&["add", "setup.sh"]);
+    git(&["commit", "-qm", "change only setup"]);
+    let (setup_change, emitted) = plan(&legs, false);
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    assert_eq!(
+        setup_change["jobs"][0]["legs"][0]["reason"],
+        "setup changed or source unavailable"
+    );
+    fs::write(root.join("setup.sh"), "echo prepare\n").unwrap();
+    git(&["add", "setup.sh"]);
+    git(&["commit", "-qm", "restore setup bytes"]);
+    // Reusing the same successful logs under a different source run must not
+    // authenticate proofs recorded by the original run.
+    for file in ["run", "runs", "jobs"] {
+        let path = dir.0.join(file);
+        let data = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"id\":10", "\"id\":11")
+            .replace("\"run_id\":10", "\"run_id\":11");
+        fs::write(path, data).unwrap();
+    }
+    let (wrong_origin, emitted) = plan(&legs, false);
+    assert_eq!(wrong_origin["skip"], ",");
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    assert_eq!(
+        wrong_origin["jobs"][0]["legs"][0]["reason"],
+        "command proof identity mismatch"
+    );
+    drop(UnixStream::connect(&socket).unwrap());
+    worker.join().unwrap();
+}
+
+#[test]
+fn dynamic_full_run_emits_universe_and_missing_universe_fails_closed() {
+    let dir =
+        Scratch(std::env::temp_dir().join(format!("stoop-plan-dynamic-{}", std::process::id())));
+    let root = &dir.0;
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    let workflow = ".github/workflows/ci.yml";
+    fs::write(root.join(workflow), r#"name: CI
+on: push
+jobs:
+  stoop-plan:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      report: ${{ steps.plan.outputs.report }}
+      matrix-test: ${{ steps.plan.outputs.matrix-test }}
+    steps:
+      - id: plan
+        shell: bash
+        run: stoop plan --ci --format github --matrix test=matrix.json
+  test:
+    name: Part ${{ matrix.leg.id }}
+    needs: [stoop-plan]
+    if: ${{ !cancelled() && needs.stoop-plan.result == 'success' && !contains(needs.stoop-plan.outputs.skip, ',test,') }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJSON(needs.stoop-plan.outputs.matrix-test) }}
+    env:
+      STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check
+        shell: stoop sh {0}
+        run: echo check
+"#).unwrap();
+    fs::write(
+        root.join("matrix.json"),
+        r#"{"include":[{"leg":{"id":"a","option":1}},{"leg":{"id":"b","option":2}}]}"#,
+    )
+    .unwrap();
+    let output = root.join("output");
+    let summary = root.join("summary");
+    fs::write(&output, "").unwrap();
+    fs::write(&summary, "").unwrap();
+    let command = |file: &str| {
+        let mut c = support::stoop();
+        c.clear_stoop_env()
+            .current_dir(root)
+            .env("GITHUB_JOB", "stoop-plan")
+            .env("GITHUB_REPOSITORY", "example/project")
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("example/project/{workflow}@refs/heads/main"),
+            )
+            .env("GITHUB_OUTPUT", &output)
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .env("STOOP_FULL", "1")
+            .args(["plan", "--ci", "--format", "github", "--matrix", file]);
+        c.output().unwrap()
+    };
+    let full = command("test=matrix.json");
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let content = fs::read_to_string(&output).unwrap();
+    let matrix: Value = serde_json::from_str(
+        content
+            .lines()
+            .find_map(|l| l.strip_prefix("matrix-test="))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(matrix["include"].as_array().unwrap().len(), 2);
+    let report: Value = serde_json::from_str(
+        content
+            .lines()
+            .find_map(|l| l.strip_prefix("report="))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report["schema"], "stoop.ci.plan/2");
+    assert_eq!(report["skip"], ",");
+    assert_eq!(report["jobs"][0]["legs"].as_array().unwrap().len(), 2);
+    assert!(!content.contains("\"commands\""));
+    fs::write(&output, "").unwrap();
+    let missing = command("test=missing.json");
+    assert!(!missing.status.success());
+    assert_eq!(fs::read_to_string(&output).unwrap(), "");
 }

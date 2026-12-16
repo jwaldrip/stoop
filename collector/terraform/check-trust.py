@@ -37,6 +37,8 @@ PERMISSION_FORMAT = re.compile(
 SLASH_FORM_READ_VERBS = {"get", "list", "getIamPolicy", "getAttestationRules"}
 IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply", "run")
 PASSES_IDENTITY = "passes-run"
+REPORTS_IDENTITY = "reports-run"
+REPORTS_SECRETS = frozenset({"stoop-reports-app-key", "stoop-reports-oauth-secret", "stoop-reports-session-key"})
 WIF_IDENTITIES = ("plan", "bootstrap-apply", "deploy-apply")
 RETIRED_IDENTITIES = ("apply", "bootstrap", "deploy", "proof")
 ANCESTOR_READ_PERMISSIONS = {
@@ -352,7 +354,7 @@ def pool_name(number):
     return f"projects/{number}/locations/global/workloadIdentityPools/stoop-github"
 
 
-def expected_project_bindings(project, include_passes=False):
+def expected_project_bindings(project, include_passes=False, include_reports=False):
     expected = set()
     for ident, roles in PROJECT_ROLES.items():
         for role in roles:
@@ -363,6 +365,9 @@ def expected_project_bindings(project, include_passes=False):
     if include_passes:
         expected.add(("roles/datastore.user", f"serviceAccount:{account(project, PASSES_IDENTITY)}", condition(
             "stoop-passes-database", f"resource.name=='projects/{project}/databases/(default)'")))
+    if include_reports:
+        expected.add(("roles/datastore.user", f"serviceAccount:{account(project, REPORTS_IDENTITY)}", condition(
+            "stoop-reports-database", f"resource.name=='projects/{project}/databases/reports'")))
     return expected
 
 
@@ -498,6 +503,8 @@ def check_planned_roles(roles):
     for role in project_roles:
         require(role in roles, "planned project role definition unavailable")
         require(not dangerous_permissions(roles[role]), "collector role has dangerous planned project permissions")
+        require("secretmanager.versions.access" not in roles[role],
+                "collector project role must not read secret payloads")
     for role, allowed_permissions in ACCOUNT_ROLE_PERMISSIONS.items():
         require(role in roles, "planned account role definition unavailable")
         require(dangerous_permissions(roles[role]) <= allowed_permissions,
@@ -552,7 +559,7 @@ def is_service_agent_binding(member, number, role, permissions):
 
 
 def check_scope(entries, scope, project, number, roles, owner_sha256, sdk_account=None):
-    collectors = {f"serviceaccount:{account(project, ident)}".casefold() for ident in (*IDENTITIES, PASSES_IDENTITY)}
+    collectors = {f"serviceaccount:{account(project, ident)}".casefold() for ident in (*IDENTITIES, PASSES_IDENTITY, REPORTS_IDENTITY)}
     retired = {f"serviceaccount:{account(project, ident)}".casefold() for ident in RETIRED_IDENTITIES}
     plan = f"serviceaccount:{account(project, 'plan')}".casefold()
     read_permissions = set()
@@ -627,7 +634,7 @@ def check_ancestors(project, number, policies, project_entries, roles, owner_sha
 def check_iam(project, number, owner_sha256, account_policies, project_policy, ancestors,
               role_definitions, secret_policy, accounts, keys, bucket, bucket_policy,
               bucket_metadata, managed_folders, managed_folder_policies, hmac_keys, key_creation_policy, key_upload_policy,
-              key_policy_sources, complete, provider_verified):
+              key_policy_sources, complete, provider_verified, reports_policies=None, reports_provisioned=False):
     require(isinstance(project, str) and re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project) is not None,
             "invalid project id")
     require(isinstance(number, str) and re.fullmatch(r"[0-9]+", number) is not None, "invalid project number")
@@ -648,10 +655,21 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
         email = item.get("email")
         require(isinstance(email, str) and re.fullmatch(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+", email) is not None,
                 "invalid service account inventory")
-        if email.casefold() in {account(project, ident).casefold() for ident in (*IDENTITIES, PASSES_IDENTITY)}:
+        if email.casefold() in {account(project, ident).casefold() for ident in (*IDENTITIES, PASSES_IDENTITY, REPORTS_IDENTITY)}:
             require(item.get("disabled", False) is False, "required service account disabled")
         emails.append(email)
     require(len(emails) == len({email.casefold() for email in emails}), "duplicate service account")
+    has_reports = account(project, REPORTS_IDENTITY).casefold() in {email.casefold() for email in emails}
+    require(has_reports == reports_provisioned, "reports identity must match the provisioning decision")
+    if reports_provisioned:
+        require(isinstance(reports_policies, dict) and set(reports_policies) == REPORTS_SECRETS,
+                "reports secret policy inventory incomplete")
+        for name, policy in reports_policies.items():
+            actual = binding_entries(policy, f"{name} policy")
+            expected = {("roles/secretmanager.secretAccessor", f"serviceAccount:{account(project, REPORTS_IDENTITY)}", None)}
+            require(actual == expected, f"{name} policy bindings differ")
+    else:
+        require(not reports_policies, "unexpected reports secret policy inventory")
     sdk_accounts = [email for email in emails if is_sdk_member(f"serviceAccount:{email}", project)]
     require(len(sdk_accounts) <= 1, "multiple Firebase Admin SDK accounts")
     sdk_account = sdk_accounts[0] if sdk_accounts else None
@@ -671,7 +689,7 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
                 "Firebase Admin SDK account has an additional account grant")
         require(not any(member.casefold() in retired for _, member, _ in actual),
                 "retired identity has service account access")
-        ident = next((name for name in (*IDENTITIES, PASSES_IDENTITY) if email.casefold() == account(project, name).casefold()), None)
+        ident = next((name for name in (*IDENTITIES, PASSES_IDENTITY, REPORTS_IDENTITY) if email.casefold() == account(project, name).casefold()), None)
         if ident in WIF_IDENTITIES:
             principal = f"principalSet://iam.googleapis.com/{pool_name(number)}/attribute.stoop_identity/{ident}"
             expected = {("roles/iam.workloadIdentityUser", principal, None)}
@@ -681,6 +699,10 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
             expected = {("roles/iam.serviceAccountUser",
                          f"serviceAccount:{account(project, 'deploy-apply')}", None)}
             require(actual == expected if complete else actual <= expected, "run account policy bindings differ")
+        elif ident == REPORTS_IDENTITY:
+            expected = {("roles/iam.serviceAccountUser",
+                         f"serviceAccount:{account(project, 'deploy-apply')}", None)}
+            require(actual == expected, "reports account policy bindings differ")
         elif ident == PASSES_IDENTITY:
             expected = {
                 ("roles/iam.serviceAccountUser", f"serviceAccount:{account(project, 'deploy-apply')}", None),
@@ -699,11 +721,16 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
     project_entries = canonical_entries(binding_entries(project_policy, "project policy"), project, number)
     check_scope(project_entries, "project", project, number, roles, owner_sha256, sdk_account)
     ancestor_entries = check_ancestors(project, number, ancestors, project_entries, roles, owner_sha256, complete)
+    if reports_provisioned:
+        for role, member, _ in project_entries | ancestor_entries:
+            require_principal("secretmanager.versions.access" not in roles[role]
+                              or is_owner(member, owner_sha256),
+                              "non-owner has inherited secret payload access", member)
     require(not any(is_sdk_member(member, project) for _, member, _ in ancestor_entries),
             "Firebase Admin SDK account has an inherited grant")
     check_key_policy_sources(project, number, ancestors, key_policy_sources)
     has_passes = account(project, PASSES_IDENTITY).casefold() in {email.casefold() for email in emails}
-    expected = expected_project_bindings(project, include_passes=has_passes)
+    expected = expected_project_bindings(project, include_passes=has_passes, include_reports=has_reports)
     found = set()
     for role, member, cond in project_entries:
         if not member.casefold().startswith("serviceaccount:"):
@@ -740,7 +767,7 @@ def check_iam(project, number, owner_sha256, account_policies, project_policy, a
         require_principal(not any(member.casefold() == f"serviceaccount:service-{number}@{domain}.iam.gserviceaccount.com"
                                   for domain in SERVICE_AGENT_ROLES),
                           "Google service agent has an additional bucket grant", member)
-    members = {f"serviceAccount:{account(project, ident)}".casefold() for ident in (*IDENTITIES, PASSES_IDENTITY)}
+    members = {f"serviceAccount:{account(project, ident)}".casefold() for ident in (*IDENTITIES, PASSES_IDENTITY, REPORTS_IDENTITY)}
     found = {entry for entry in bucket_entries if entry[1].casefold() in members}
     expected = expected_bucket_bindings(project, bucket)
     require(found == expected if complete else found <= expected, "bucket collector bindings differ")
@@ -895,7 +922,7 @@ def check_provider(number, pool, providers, provider):
 def check_gcp(project, number, owner_sha256, pool, providers, provider, proof_role,
               account_policies, project_policy, ancestors, role_definitions, secret_policy,
               accounts, keys, bucket, bucket_policy, bucket_metadata, managed_folders, managed_folder_policies, hmac_keys,
-              key_creation_policy, key_upload_policy, key_policy_sources):
+              key_creation_policy, key_upload_policy, key_policy_sources, reports_policies=None, reports_provisioned=False):
     check_provider(number, pool, providers, provider)
     check_proof_role(project, proof_role, number)
     require(role_index(role_definitions, project, number).get(
@@ -904,7 +931,8 @@ def check_gcp(project, number, owner_sha256, pool, providers, provider, proof_ro
     check_iam(project, number, owner_sha256, account_policies, project_policy, ancestors,
               role_definitions, secret_policy, accounts, keys, bucket, bucket_policy,
               bucket_metadata, managed_folders, managed_folder_policies, hmac_keys, key_creation_policy, key_upload_policy,
-              key_policy_sources, complete=True, provider_verified=True)
+              key_policy_sources, complete=True, provider_verified=True,
+              reports_policies=reports_policies, reports_provisioned=reports_provisioned)
 
 
 def inventory_names(items, label):
@@ -921,7 +949,8 @@ def inventory_names(items, label):
 def check_preflight(project, number, owner_sha256, account_policies, project_policy, ancestors,
                     role_definitions, accounts, keys, bucket, bucket_policy, bucket_metadata,
                     managed_folders, managed_folder_policies, hmac_keys, roles_list, proof_role, secrets_list, secret_policy,
-                    pools, providers, provider, key_creation_policy, key_upload_policy, key_policy_sources):
+                    pools, providers, provider, key_creation_policy, key_upload_policy, key_policy_sources,
+                    reports_policies=None, reports_provisioned=False):
     role_names = inventory_names(roles_list, "custom roles")
     for name in role_names:
         parts = name.split("/")
@@ -982,7 +1011,8 @@ def check_preflight(project, number, owner_sha256, account_policies, project_pol
     check_iam(project, number, owner_sha256, account_policies, project_policy, ancestors,
               role_definitions, secret_policy, accounts, keys, bucket, bucket_policy,
               bucket_metadata, managed_folders, managed_folder_policies, hmac_keys, key_creation_policy, key_upload_policy,
-              key_policy_sources, complete=False, provider_verified=provider_verified)
+              key_policy_sources, complete=False, provider_verified=provider_verified,
+              reports_policies=reports_policies, reports_provisioned=reports_provisioned)
 
 
 def parse_pairs(values, label):
@@ -1030,6 +1060,8 @@ def main():
         command.add_argument("--role-definition", action="append", default=[], metavar="FILE")
         command.add_argument("--proof-role", required=name == "gcp")
         command.add_argument("--secret-policy", required=name == "gcp")
+        command.add_argument("--reports-provisioned", action="store_true")
+        command.add_argument("--reports-secret-policy", action="append", default=[], metavar="NAME=FILE")
         command.add_argument("--providers", required=name == "gcp")
         command.add_argument("--provider", required=name == "gcp")
         if name == "preflight":
@@ -1069,6 +1101,8 @@ def main():
                 "key_policy_sources": load(args.key_policy_sources),
                 "proof_role": load(args.proof_role) if args.proof_role else None,
                 "secret_policy": load(args.secret_policy) if args.secret_policy else None,
+                "reports_policies": parse_pairs(args.reports_secret_policy, "reports secret policy"),
+                "reports_provisioned": args.reports_provisioned,
                 "providers": load(args.providers) if args.providers else None,
                 "provider": load(args.provider) if args.provider else None,
             }

@@ -29,6 +29,8 @@ The installer puts `stoop` in `~/.local/bin` unless `STOOP_INSTALL_DIR` names an
 | `stoop prune` | Delete published proofs older than `--max-age`. Needs write access to the remote. |
 | `stoop prune --local [--max-age DUR] [--max-size SIZE]` | Prune the local store, retaining locked keys and unrecognized files. |
 | `stoop summary` | Print CI ledger totals and append a GitHub job summary when available. |
+| `stoop report ci --repo OWNER/REPO --run ID [--compare ID] --output FILE` | Read Actions using gh and write a standalone HTML report. Add `--format json` to save data for `stoop report ci --input FILE`. This does not send metrics. |
+| `stoop relay start --url ORIGIN` | Start a job relay to your own pass service. Use `stoop relay flush` to confirm deliveries and `stoop relay stop` to stop it. |
 | `stoop store attest --scope SCOPE` | Request a GitHub OIDC attestation for the selected store and scope. Check the printed result. |
 | `stoop store verify --scope SCOPE` | Verify a store's attestation; exits 1 on refusal. |
 | `stoop outputs list [--store DIR] [--outputs-store DIR]` | Print one tab-separated line per set of outputs a stored proof names and the outputs store holds in full: content digest, object count, bytes. Proofs that recorded the same outputs share a line. Used by CI integrations that publish bundles. |
@@ -97,7 +99,7 @@ In a private repository the Action shares each successful command across refs, w
 
 On GitHub-hosted Ubuntu 24.04 and 26.04 (current `ubuntu-latest`), stoop records out of the box with `fuse-sudo`. On stock Ubuntu 24.04 and 26.04, unprivileged user namespaces are restricted (`kernel.apparmor_restrict_unprivileged_userns=1`), so inside an unprivileged sandbox without sudo, `fuse-userns` cannot start and stoop falls back cleanly to running once without a proof when no unprivileged fallback tier can record; controlled runner testing succeeded only where the runner administrator provisioned a different user-namespace policy. Do not weaken host kernel security settings as a workaround. On tested Ubuntu 26.04 images, forced unprivileged `fuse-host` runs the command once and fails to record with `overlay teardown or observation failed: Operation not permitted (os error 1)`, leaving nothing mounted, unlike Ubuntu 24.04 controls; automatic unmount cleanup is retained (https://github.com/jwaldrip/stoop/issues/352), affecting only 26.04 hosts with neither usable user namespaces nor passwordless sudo. `ubuntu-slim` cannot start the overlay, so commands run without proofs there.
 
-Manual cache restores can trust entries a pull request's own runs saved. Git sync trusts anyone who can push `refs/stoop/*`; `STOOP_SYNC_WRITE` does not enforce server permissions. Restrict writers and read https://stoop.build/docs/ci.html#sync before enabling it.
+For GitHub Actions, GitLab CI, CircleCI and Buildkite, use https://stoop.build/docs/ci.html#shared-passes for a customer-deployed pass service. The service checks the issuer, audience and project identity. Only give trusted jobs access. Use the default checkout store with a fresh runner. GitHub can also use its native cache and artifacts without that service. The hosted metrics collector never stores passes.
 
 CI ledger rows are advisory and can be changed by a same-user process. On Windows the ledger is a no-op, `summary` and `prune --local` exit 2, and `stoop sh` publishes no job journal. See https://stoop.build/docs/cli.html#ci-ledger.
 

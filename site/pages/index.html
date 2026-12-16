@@ -217,8 +217,8 @@ proof 1 (0s ago):
 
 <section class="lines" id="ci">
   <div class="body">
-    <h2>One step in your pipeline.</h2>
-    <p>Install stoop, wrap the commands that can safely skip, and give fresh runners a way to reuse proofs. The GitHub Action installs stoop and manages its cache. Other providers can use their CI cache or git sync.</p>
+    <h2>Reuse a pass on a fresh runner.</h2>
+    <p>Use Stoop 0.19.0 or later with <a href="docs/ci.html#shared-passes">your own pass service</a>. Set <code>STOOP_PASS_URL</code> to its HTTPS origin. GitHub Actions can also use <a href="docs/getting-started.html#ci">just its cache and artifacts</a>.</p>
     <div class="recipes" data-tabs>
       <div role="tablist" aria-label="CI provider">
         <button role="tab" id="r1" aria-controls="s1" aria-selected="true">GitHub Actions</button>
@@ -228,73 +228,23 @@ proof 1 (0s ago):
       </div>
       <div class="panel" role="tabpanel" id="s1" aria-labelledby="r1">
         <h3 class="vh">GitHub Actions</h3>
-<pre><code><span class="k">permissions</span>:
-  <span class="k">contents</span>: read
-  <span class="k">id-token</span>: write
-<span class="k">jobs</span>:
-  <span class="k">test</span>:
-    <span class="k">runs-on</span>: ubuntu-latest
-    <span class="k">defaults</span>:
-      <span class="k">run</span>:
-        <span class="k">shell</span>: stoop sh {0}
-    <span class="k">steps</span>:
-      - <span class="k">uses</span>: actions/checkout@v4
-      - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
-        <span class="k">with</span>:
-          <span class="k">scope</span>: test
-      - <span class="k">run</span>: cargo fmt --check
-      - <span class="k">run</span>: cargo test</code></pre>
-        <p class="aside">The action installs stoop and manages its job cache. Give the job <code>id-token: write</code> so the action can attest the store it saves. See the recipe for the trust limits and <a href="docs/ci.html#runner-mounts">the runner notes</a>.</p>
+        {{recipe:github}}
+        <p class="aside">The action installs Stoop. The relay requests a GitHub identity token for your service.</p>
       </div>
       <div class="panel" role="tabpanel" id="s2" aria-labelledby="r2">
         <h3 class="vh">GitLab CI</h3>
-<pre><code><span class="k">test</span>:
-  <span class="k">image</span>: rust:1
-  <span class="k">variables</span>:
-    <span class="k">STOOP_SYNC</span>: git
-  <span class="k">before_script</span>:
-    - curl -fsSL https://stoop.build/install.sh | sh
-    - export PATH="$HOME/.local/bin:$PATH"
-    - if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then export STOOP_SYNC_WRITE=1; fi
-    - stoop pull
-  <span class="k">script</span>:
-    - stoop run -- cargo test</code></pre>
-        <p class="aside">GitLab keeps caches for protected and unprotected branches separate, so git sync shares main's proofs with merge requests.</p>
+        {{recipe:gitlab}}
+        <p class="aside">The job installs Stoop in the Rust image. GitLab issues a token for your service.</p>
       </div>
       <div class="panel" role="tabpanel" id="s3" aria-labelledby="r3">
         <h3 class="vh">CircleCI</h3>
-<pre><code><span class="k">version</span>: 2.1
-<span class="k">jobs</span>:
-  <span class="k">test</span>:
-    <span class="k">docker</span>:
-      - <span class="k">image</span>: rust:1
-    <span class="k">steps</span>:
-      - checkout
-      - <span class="k">run</span>: curl -fsSL https://stoop.build/install.sh | sh &amp;&amp; echo 'export PATH="$HOME/.local/bin:$PATH"' &gt;&gt; "$BASH_ENV"
-      - <span class="k">restore_cache</span>:
-          <span class="k">keys</span>:
-            - stoop-main-
-      - <span class="k">run</span>: stoop run -- cargo test
-      - <span class="k">when</span>:
-          <span class="k">condition</span>:
-            <span class="k">equal</span>: [ main, &lt;&lt; pipeline.git.branch &gt;&gt; ]
-          <span class="k">steps</span>:
-            - <span class="k">save_cache</span>:
-                <span class="k">key</span>: stoop-main-&#123;&#123; .Revision &#125;&#125;
-                <span class="k">paths</span>: [ .stoop ]</code></pre>
-        <p class="aside">Restore everywhere, save from main only.</p>
+        {{recipe:circleci}}
+        <p class="aside">Use CircleCI's environment CLI to request a token for the service, rather than the default organization audience.</p>
       </div>
       <div class="panel" role="tabpanel" id="s4" aria-labelledby="r4">
         <h3 class="vh">Buildkite</h3>
-<pre><code><span class="k">steps</span>:
-  - <span class="k">label</span>: ":rust: test"
-    <span class="k">env</span>:
-      <span class="k">STOOP_SYNC</span>: git
-    <span class="k">command</span>: |
-      if [ "$BUILDKITE_BRANCH" = "$BUILDKITE_PIPELINE_DEFAULT_BRANCH" ]; then export STOOP_SYNC_WRITE=1; fi
-      stoop pull
-      stoop run -- cargo test</code></pre>
-        <p class="aside">Buildkite has no built-in cache on self-hosted agents, which makes git sync the natural fit: nothing to host.</p>
+        {{recipe:buildkite}}
+        <p class="aside">Install Stoop on the agent. The agent supplies a token for this pipeline.</p>
       </div>
     </div>
     <p><a href="docs/ci.html">Recipes for GitHub Actions, GitLab CI, CircleCI and Buildkite</a></p>
@@ -361,7 +311,7 @@ proof 1 (0s ago):
     <ol class="contents">
       <li><span class="n">i</span><a href="docs/getting-started.html">Getting started</a><p>Install, the first run, reading <code>explain</code>.</p></li>
       <li><span class="n">ii</span><a href="docs/how-it-works.html">How it works</a><p>The overlay, proofs, keys, and reasons a run may not be recorded.</p></li>
-      <li><span class="n">iii</span><a href="docs/ci.html">CI recipes</a><p>GitHub Actions, GitLab CI, CircleCI, Buildkite, the cache directory and git sync.</p></li>
+      <li><span class="n">iii</span><a href="docs/ci.html">CI recipes</a><p>Connect GitHub Actions, GitLab CI, CircleCI and Buildkite to your pass service.</p></li>
       <li><span class="n">iv</span><a href="docs/cli.html">CLI reference</a><p>Every command, flag, variable and exit code.</p></li>
       <li><span class="n">v</span><a href="docs/mcp.html">Agent plugin and MCP server</a><p>Install the skills for Claude Code, Codex or omp, or connect another MCP client.</p></li>
       <li><span class="n">vi</span><a href="docs/stoopignore.html">.stoopignore</a><p>Paths whose reads don't count.</p></li>

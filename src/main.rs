@@ -15,7 +15,7 @@ mod gha;
 mod gitprobe;
 #[allow(dead_code)]
 mod gittree;
-#[cfg(unix)]
+#[cfg_attr(not(unix), allow(dead_code))]
 mod guard_diag;
 mod http;
 mod ignore;
@@ -44,6 +44,7 @@ mod plan;
 mod proof;
 #[cfg(unix)]
 mod relay;
+mod report;
 mod run;
 mod stepkey;
 mod summary;
@@ -105,18 +106,21 @@ USAGE
   stoop ls [--store DIR] [--outputs-store DIR]  list recorded proofs and stores
   stoop stats [--json] [--store DIR]             show local savings and overhead
   stoop report [--dry-run] [--quiet]             report job totals when enabled
+  stoop report ci --repo OWNER/REPO --run ID     build a local CI report (see report ci --help)
   stoop badge --svg FILE [--store DIR]          write a local 30-day badge
   stoop forget [--volatile] <key>               drop a proof or learned names
   stoop ci setup [--write|--check]              preview or apply GitHub Actions job gates
     --workflow PATH [--repository OWNER/REPO]   inspect a workflow and its Actions keys
     --matrix JOB=FILE                           inspect a supplied matrix without running its producer
     --optional-matrix JOB                       allow pruning only when no leg is required
+  stoop ci verify --needs FILE                 verify the plan and required job coverage
   stoop plan --ci [--what-if] [--format github] select checks before runner allocation
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
-  stoop relay start|flush|stop                  share passes within this job
+  stoop relay start --url ORIGIN                connect to your shared pass service
+  stoop relay flush|stop                        finish uploads or stop the relay
   stoop outputs list [--store DIR] [--outputs-store DIR]  list the output bundles a job can publish
   stoop outputs bundle DIGEST --into DIR         copy one verified output bundle into an empty directory
   stoop prune --outputs [--grace DUR]            remove unused local outputs
@@ -163,6 +167,7 @@ OPTIONS
   --sync-write      publish proofs to the remote (trusted runs only)
   --ignore PATTERN  paths whose reads do not count (also .stoopignore)
   --no-record       check and run, but never write a proof (untrusted jobs)
+  --always          run without lookup or proof capture, and measure the command
   --caller-skips    count an explain decision when its caller skips on success
   --allow-id-token  allow names in STOOP_PASS_ENV; runs untraced and unrecorded
   --status-fd N    write launch and outcome JSON lines to descriptor N (Unix)
@@ -196,6 +201,10 @@ ENVIRONMENT
   STOOP_CAPTURE_ALLOW  paths whose outputs the secret guard does not check, one pattern per line
   STOOP_SECRET_ENV  extra variable names whose values must not be captured (comma- or space-separated)
   STOOP_OUTPUTS_STORE  default for --outputs-store
+  STOOP_PASS_MODE=on   check and publish through your pass relay
+  STOOP_PASS           Unix socket of the job's pass relay
+  STOOP_JOB_TEMP       private job directory when RUNNER_TEMP is not set
+  STOOP_PASS_TOKEN     job OIDC token for relay startup outside GitHub Actions
   STOOP_OUTPUTS_RELAY  socket of an outputs relay that supplies output bundles missing from the
                     outputs store; a missing or failing relay runs the command
   STOOP_LEARN_VOLATILE=0  same as --no-learn-volatile (empty, 0, false, no and off mean off)
@@ -227,13 +236,17 @@ GITHUB ACTIONS
   Ledger rows are trusted only as much as other steps in the same job.
 
 SHARING PROOFS
+  Use your pass service from GitHub Actions, GitLab CI, CircleCI or Buildkite.
+  See https://stoop.build/docs/ci.html#shared-passes for setup and trust limits.
+
+OPTIONAL GIT TRANSPORT
   --sync git[:REMOTE]  fetch proofs from the repository's git remote on a miss
                        (refs/stoop/<key>); no server to host. Or set STOOP_SYNC.
   --sync-write         publish proofs to it. Off by default: only trusted runs
                        (the default branch) should write. Or STOOP_SYNC_WRITE=1.
   stoop pull           fetch every published proof once, at the start of a job
   stoop prune          delete published proofs older than --max-age (needs write)
-  Without push access, cache the `.stoop/` directory with the CI's own cache.
+  Git sync does not transfer captured outputs or logs.
 
 BLIND SPOTS
   The overlay observes the repository, not network traffic, the clock, or
@@ -500,6 +513,11 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
     {
         eprintln!("stoop: STOOP_SHIMS has been removed; runtime hooks are no longer used");
     }
+    if let [cmd, subcommand, rest @ ..] = args.as_slice() {
+        if cmd == "report" && subcommand == "ci" {
+            return report::command(rest);
+        }
+    }
     metrics::observe_opt_out(&args);
     let Some(first) = args.first() else {
         print!("{HELP}");
@@ -648,6 +666,21 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
                 eprintln!("stoop: {error}");
                 return 2;
             }
+        }
+    }
+    if o.always {
+        if !matches!(cmd.as_str(), "run" | "sh") {
+            eprintln!("stoop: --always is for stoop run and stoop sh only");
+            return 2;
+        }
+        if !o.restore.is_empty()
+            || !o.probes.is_empty()
+            || o.sync.is_some()
+            || o.sync_write
+            || o.quiet
+        {
+            eprintln!("stoop: --always cannot be combined with --restore, --probe, --sync, --sync-write or --quiet");
+            return 2;
         }
     }
     match cmd.as_str() {
@@ -990,6 +1023,7 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
     let store = run::store_for(&o, &cwd, &root);
     let argv = o.argv.clone();
     let quiet = o.quiet;
+    let always = o.always && !run::env_switch("STOOP_OFF", true);
     #[cfg(unix)]
     let shell = o.shell_key;
     let outcome = if enable_hooks {
@@ -1005,7 +1039,11 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
     }
     let contribution = metrics::settle(&outcome, started, quiet);
     ledger::append(&outcome, &argv, &root, &cwd, contribution.as_ref());
-    metrics::note(&store, contribution);
+    if always {
+        metrics::note_job(contribution);
+    } else {
+        metrics::note(&store, contribution);
+    }
     outcome.status
 }
 
@@ -1913,6 +1951,10 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--enable-ci-env" => o.enable_ci_env = true,
             "--ignore" => o.ignore.push(val("--ignore")?),
             "--no-record" => o.no_record = true,
+            "--always" => {
+                o.always = true;
+                o.no_record = true;
+            }
             "--allow-id-token" => o.allow_id_token = true,
             "--literal" => o.literal = true,
             "--observer" => {
@@ -2015,7 +2057,7 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
         set_panic_intent(PanicIntent::Run);
         return run::plain(&o.argv, &o.pass_env);
     }
-    let remote = sync_for(o).ok();
+    let remote = if o.always { None } else { sync_for(o).ok() };
     let publishing = run::env_switch("GITHUB_ACTIONS", true)
         && !o.no_record
         && !run::env_switch("STOOP_NO_RECORD", true)
@@ -2363,6 +2405,7 @@ fn status_launch_announced() -> bool {
 /// `stoop run` for the MCP server. The decision goes to the status descriptor as one JSON line.
 /// The command's stdout and stderr stay its own, and nothing parses them for a decision.
 fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
+    let always = o.always && !run::env_switch("STOOP_OFF", true);
     if let Err(error) = check_status_fd(fd) {
         eprintln!("stoop: {error}");
         return 2;
@@ -2390,7 +2433,10 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
     let precheck_hook = std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on");
     #[cfg(not(unix))]
     let precheck_hook = true;
-    if let Some(error) = precheck_hook.then(|| run::hook_refusal(&o)).flatten() {
+    if let Some(error) = (precheck_hook && !always)
+        .then(|| run::hook_refusal(&o))
+        .flatten()
+    {
         eprintln!("stoop: {error}");
         emit_decision(
             fd,
@@ -2428,7 +2474,11 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         status["restored"] = serde_json::json!(restored);
     }
     emit_decision(fd, status);
-    metrics::note(&metric_store, contribution);
+    if always {
+        metrics::note_job(contribution);
+    } else {
+        metrics::note(&metric_store, contribution);
+    }
     outcome.status
 }
 

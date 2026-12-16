@@ -3,21 +3,23 @@
 # This replaces the human readiness check that used to precede the production approval.
 set -euo pipefail
 set +x
-if [[ $# != 1 || ! "$1" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]]; then
-  echo 'usage: check-domain-ready.sh PROJECT_ID' >&2
+if [[ $# -lt 1 || $# -gt 2 || ! "$1" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ || ! "${2:-metrics}" =~ ^(metrics|reports)$ ]]; then
+  echo 'usage: check-domain-ready.sh PROJECT_ID [metrics|reports]' >&2
   exit 2
 fi
 project=$1
+site=${2:-metrics}
+domain="$site.stoop.build"
 umask 077
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/stoop-domain.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 stop() {
-  echo "STOP: $1 Do not deploy the runtime until metrics.stoop.build is ready." >&2
+  echo "STOP: $1 Do not deploy the runtime until $domain is ready." >&2
   exit 1
 }
 token="$(gcloud auth print-access-token)" || stop 'Cannot mint a read token.'
 [[ -n "$token" ]] || stop 'Cannot mint a read token.'
-url="https://firebasehosting.googleapis.com/v1beta1/projects/$project/sites/$project-metrics/customDomains/metrics.stoop.build"
+url="https://firebasehosting.googleapis.com/v1beta1/projects/$project/sites/$project-$site/customDomains/$domain"
 # The bearer token stays off the command line; the response body is never printed.
 curl --silent --show-error --fail-with-body --config <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$url" > "$tmp/domain.json" || {
   unset token

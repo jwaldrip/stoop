@@ -50,6 +50,22 @@ run "bootstrap_resources" {
     condition     = google_logging_project_exclusion.requests.filter == "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"stoop-metrics\" AND log_id(\"run.googleapis.com/requests\")"
     error_message = "The collector request-log exclusion must match the expected filter."
   }
+  assert {
+    condition     = google_firestore_database.reports.name == "reports" && google_firestore_database.reports.deletion_policy == "PREVENT" && google_firestore_database.reports.delete_protection_state == "DELETE_PROTECTION_ENABLED" && google_firebaserules_release.reports.name == "cloud.firestore/reports" && google_firebaserules_release.reports.ruleset_name == google_firebaserules_ruleset.firestore.name
+    error_message = "The reports database must be protected and use the deny-all ruleset."
+  }
+  assert {
+    condition     = toset(keys(google_firestore_field.reports_expire_at)) == toset(["repos", "names", "runs", "login_states"]) && alltrue([for field in google_firestore_field.reports_expire_at : field.database == "reports" && field.field == "expire_at" && length(field.ttl_config) == 1 && length(one(field.index_config).indexes) == 0]) && google_firestore_field.reports_record.database == "reports" && google_firestore_field.reports_record.collection == "runs" && google_firestore_field.reports_record.field == "record" && length(one(google_firestore_field.reports_record.index_config).indexes) == 0
+    error_message = "Reports collections must expire and stored records must not be indexed."
+  }
+  assert {
+    condition     = google_firebase_hosting_site.reports.site_id == "stoop-ci-test-reports" && google_firebase_hosting_site.reports.deletion_policy == "PREVENT" && google_firebase_hosting_custom_domain.reports.custom_domain == "reports.stoop.build" && google_firebase_hosting_custom_domain.reports.deletion_policy == "PREVENT"
+    error_message = "Reports must have its own protected Hosting site and domain."
+  }
+  assert {
+    condition     = google_logging_project_exclusion.reports_requests.filter == "resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"stoop-reports\" AND log_id(\"run.googleapis.com/requests\")" && google_logging_project_exclusion.reports_hosting_requests.filter == "resource.type=\"firebase_domain\" AND log_id(\"firebasehosting.googleapis.com/webrequests\") AND httpRequest.requestUrl=~\"(?i)^https?://(reports\\\\.stoop\\\\.build|stoop-ci-test-reports\\\\.web\\\\.app|stoop-ci-test-reports\\\\.firebaseapp\\\\.com)\\\\.?(:[0-9]+)?([/?]|$)\""
+    error_message = "Reports request-log exclusions must cover the reports service and Hosting origins only."
+  }
 }
 
 run "repeat_bootstrap" {

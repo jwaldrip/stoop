@@ -4,7 +4,59 @@ The main-branch deployment rail runs for pushes that change collector inputs aft
 
 ## Shared passes setup
 
-**Hosted policy.** The stoop-hosted deployment serves metrics only. Shared passes are a component for customers to deploy in their own project. The hosted pipeline may keep a `stoop-passes` service that is disabled, never an enabled one: `check-plan.py` refuses any plan with `passes_enabled` true, allows no storage bucket or bucket IAM resource in either root, and the deploy job's "Verify passes service stays disabled" step requires the service revision to match the commit and image and its `POST /v1/pathsets` to answer 410 with `Cache-Control: no-store` from the container. `/healthz` is not a usable probe on `run.app`: Google Frontend reserves it and answers with its own 404 page, so the container never sees it. Setting `STOOP_PASSES_PROVISIONED` to false would plan a delete of the existing `stoop-passes` service, which `check-plan.py` refuses (only Firestore indexes may be deleted); retiring the service needs its own reviewed change. The service account and bucket made by `passes-apply` are outside Terraform and are untouched by any plan.
+Use a Google Cloud project you control. The service stores the pass index in Firestore and verified proofs, path lists, files and replay logs in a private Cloud Storage bucket. Use the service and CLI from the same release (0.19.0 or newer). You do not need the metrics collector or its repository setup script.
+
+Provision these resources in your project's infrastructure pipeline:
+
+1. Enable Cloud Run, Firestore, Cloud Storage, IAM Credentials and Artifact Registry. Build `collector/Dockerfile` with `collector/` as its context. Push the Linux image to your registry and pass its immutable digest to the module below.
+2. Create the Native mode `(default)` Firestore database in `us-central1`. Enable TTL on `expire_at` for the `pathsets`, `passes` and `reservations` collection groups. Create the `passes` collection index from [indexes.json](internal/store/firestore/indexes.json): `content` ascending, `pathset` ascending, `expire_at` descending. Wait for the index to become ready.
+3. Create `PROJECT_ID-passes` in `us-central1` with uniform bucket access and public access prevention. Disable soft delete and versioning. Apply [both lifecycle rules](terraform/passes/lifecycle.json) so staging objects expire after one day and verified objects expire eight days after their custom time.
+4. Create `stoop-metrics-passes-run@PROJECT_ID.iam.gserviceaccount.com`. Grant it `roles/datastore.user` on that database, `roles/storage.objectUser` on that bucket and `roles/iam.serviceAccountTokenCreator` on itself. Give your Cloud Run deployer permission to deploy the image and `roles/iam.serviceAccountUser` on this runtime account.
+5. Use [the passes module](terraform/passes/main.tf) directly from your own Terraform root with the Google provider. The example assumes the Stoop source is checked out at `./stoop`. Define the project inputs in your own pipeline. Start with `enabled = false`, then enable after checking the service address and the allowlist.
+
+```hcl
+module "passes" {
+  source         = "./stoop/collector/terraform/passes"
+  project_id     = var.project_id
+  project_number = var.project_number
+  image          = var.image_digest
+  commit_sha     = var.source_commit
+  enabled        = false
+  repositories   = var.repositories
+  ci_issuers     = var.ci_issuers
+}
+
+output "pass_origin" { value = module.passes.origin }
+```
+
+Supply `repositories` and `ci_issuers` as input values, for example in a `.tfvars` file. Keep only the projects and providers you use. GitHub needs no issuer entry. Use `ci_issuers = {}` for GitHub alone. With direct service configuration the corresponding variables are `PASSES_REPOSITORIES` (keys mapped to byte quotas or `null`) and `PASSES_PROVIDERS` (JSON objects as below).
+
+```hcl
+ci_issuers = {
+  gitlab    = { issuer = "https://gitlab.example.com" }
+  circleci  = { org_id = "12345678-1234-1234-1234-123456789abc" }
+  buildkite = {}
+}
+
+repositories = {
+  "42" = {}
+  "gitlab:gitlab.example.com:42" = {}
+  "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc" = {}
+  "buildkite:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc" = {}
+}
+```
+
+Keys are provider-scoped and must match the configured issuer or organization. Each key has its own quota and storage namespace. All tokens must have an audience equal to `PASSES_ORIGIN`. GitLab jobs declare `id_tokens` with `aud: <origin>`. CircleCI's default token has the organization as its audience, so mint a custom audience with `circleci run oidc get --claims '{"aud":"<origin>"}'`. Buildkite jobs request one with `buildkite-agent oidc request-token --audience <origin>`. Put the token in `STOOP_PASS_TOKEN` for the relay, and do not print it. See the [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), [CircleCI custom claims](https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/), and [Buildkite OIDC](https://buildkite.com/docs/agent/cli/reference/oidc/) references.
+
+The verifier accepts RS256 and discovers the provider's keys from its configured issuer. GitLab's [discovery document](https://gitlab.com/.well-known/openid-configuration) publishes `/oauth/discovery/keys`. CircleCI's organization-specific discovery document is at `https://oidc.circleci.com/org/<org-id>/.well-known/openid-configuration` and publishes an organization-scoped JWKS URL. [Buildkite's discovery document](https://agent.buildkite.com/.well-known/openid-configuration) publishes `/.well-known/jwks`. The existing GitHub verifier uses the key URL published in [GitHub's discovery document](https://token.actions.githubusercontent.com/.well-known/openid-configuration). These documents advertise RS256.
+
+Set `STOOP_PASS_URL` in CI to the exact `pass_origin` output. Cloud Run accepts requests at the public origin. The service checks the signed identity, audience and allowlist. An unauthenticated `POST /v1/pathsets` should return 410 before you enable it and 401 once enabled. For the first trusted check, look for a confirmed upload at flush, then run the same check on a clean runner and check for a shared hit and the original output. If you need to stop sharing, turn `enabled` off in your pipeline. Keep the bucket private even when the service is off.
+
+## Stoop-hosted operations only
+
+The following commands refer to the Stoop project. Do not use them for a customer deployment.
+
+**Hosted policy.** The existing metrics service and the opt-in repository history service have separate data, origins and access rules. Customers deploy shared passes in their own projects. The hosted pipeline may keep a `stoop-passes` service that is disabled, never an enabled one: `check-plan.py` refuses any plan with `passes_enabled` true, allows no storage bucket or bucket IAM resource in either root, and the deploy job's "Verify passes service stays disabled" step requires the service revision to match the commit and image and its `POST /v1/pathsets` to answer 410 with `Cache-Control: no-store` from the container. `/healthz` is not a usable probe on `run.app`: Google Frontend reserves it and answers with its own 404 page, so the container never sees it. Setting `STOOP_PASSES_PROVISIONED` to false would plan a delete of the existing `stoop-passes` service, which `check-plan.py` refuses (only Firestore indexes may be deleted); retiring the service needs its own reviewed change. The service account and bucket made by `passes-apply` are outside Terraform and are untouched by any plan.
 
 The passes runtime starts only after the owner provisions its private bucket and identity. Run these from the repository root in the authenticated owner session:
 
@@ -16,7 +68,7 @@ collector/terraform/owner-setup.sh passes-verify stoop-metrics 423865385875 stoo
 
 `passes-print` is read-only. `passes-apply` creates the `stoop-metrics-passes-run` service account and `stoop-metrics-passes` bucket only when absent. The bucket uses Standard storage in `us-central1`, uniform access, public-access prevention, disabled soft delete, a one-day staging lifecycle, and an eight-day verified-object custom-time lifecycle. It grants that account `roles/storage.objectUser` on the bucket and database-scoped `roles/datastore.user`. It grants `roles/iam.serviceAccountUser` to `stoop-metrics-deploy-apply` on the passes account and `roles/iam.serviceAccountTokenCreator` to the passes account on itself. It verifies these boundaries before setting the `STOOP_PASSES_PROVISIONED` repository variable. `passes-verify` checks them again. It does not read or replace the collector owner secret.
 
-CI adds Firestore TTL policies independently of owner setup. After setup, a qualifying main-branch collector deployment creates the `stoop-passes` Cloud Run service with sharing off by default and verifies its revision and health. An unauthenticated `POST /v1/pathsets` returns 410 while sharing is off. Enable sharing in a separate change after verification; the same request then returns 401. Provisioning alone does not deploy the service.
+CI adds Firestore TTL policies independently of owner setup. After setup, a qualifying main-branch collector deployment creates the `stoop-passes` Cloud Run service with sharing off and verifies its revision and disabled response. Provisioning alone does not deploy the service.
 
 The service trusts the job. It cannot tell stoop from other code running as the job's user. Its boundaries are the verified GitHub repository claim, cross-repository isolation, the allowlist of two repositories, one of them private, size and rate limits, create-only object URLs, BLAKE3 verification before promotion, and expiry. A repository's own jobs can publish or contest its passes.
 
@@ -25,6 +77,23 @@ Each object is capped at 64 MiB. Add repositories and optional per-repository `q
 For the first deployment, a reused blob remains eligible for lifecycle deletion eight days after its original promotion; a newer pass does not extend its lifetime. If it expires first, a missing path-list blob makes shared lookup for the key fail wide, so the command runs instead of skipping. The next successful publication using that path list uploads it again when the service reports it missing, subject to rate and quota limits. A different path list does not repair the missing one.
 
 An empty bucket, empty Firestore collections, and a Cloud Run service with zero instances incur no storage or idle-instance charge. Uploads, Firestore operations, request handling, and retained bytes are billed under [Cloud Storage](https://cloud.google.com/storage/pricing), [Firestore](https://cloud.google.com/firestore/pricing), and [Cloud Run](https://cloud.google.com/run/pricing) pricing. The fake GCS emulator does not validate signed URL signatures or XML precondition headers. The tests adapt the header to an emulator precondition; production GCS and IAM enforcement remain unproven until owner setup, `passes-verify`, and a live probe.
+
+## Repository history pilot
+
+`ci-report` attaches its files to GitHub without contacting the history service unless a repository chooses publication. The separate `report` action still handles job counters. Neither an App installation nor a public repository turns on history.
+
+Provision in this order. Use the protected deployment pipelines for infrastructure changes. Do not put App keys, OAuth secrets or session keys in Git, Terraform variables or workflow output.
+
+1. Leave `STOOP_REPORTS_PROVISIONED` unset. Bootstrap creates the `reports` Firestore database, its deny-all rules and expiry policies, the `PROJECT_ID-reports` Firebase site, the custom domain and request-log exclusions. Keep the DNS change separate until the site exists.
+2. In the owner's Cloud Shell, from the reviewed main commit, run `collector/terraform/owner-setup.sh reports-print PROJECT_ID PROJECT_NUMBER STATE_BUCKET` to review the changes. Keep collector merges on hold and wait for running collector workflows to finish. Use the same command with `reports-prepare` to create only the empty secret containers. The owner must be signed in to Google Cloud and GitHub.
+3. Register a GitHub App with read-only Actions and metadata, no webhooks, expiring user tokens and callback `https://reports.stoop.build/auth/callback`. Restrict each installation to selected repositories. Deliver the App private key to `stoop-reports-app-key`, the OAuth client secret to `stoop-reports-oauth-secret`, and 32 random bytes encoded as standard base64 to `stoop-reports-session-key`. Each must have enabled version 1. Rotation requires a reviewed update to the version references and plan checks.
+4. In the same owner session, set `STOOP_REPORTS_GITHUB_APP_ID` and `STOOP_REPORTS_GITHUB_CLIENT_ID` to the public App identifiers. Run `reports-apply` with the same project arguments. Supply two distinct numeric repository IDs on standard input, public ID first and private ID second, separated by one comma and no spaces. The command creates the keyless reports-run account, checks the grants below, stores the CSV as the masked `METRICS_REPORTS_REPOSITORIES` secret and sets `STOOP_REPORTS_PROVISIONED=true` last. Run `reports-verify` before resuming collector changes. A partial setup requires owner inspection. Changing a variable alone does not deploy code.
+5. On the next collector deployment through CI, verify the runtime serves the intended image. Both `POST /v1/runs` and `GET /github/example/example` must give 410 and `Cache-Control: no-store` on the direct service and the reports site's `web.app` address.
+6. Verify the site's ownership and requested DNS updates before routing `reports.stoop.build` through the DNS workflow. Require an active certificate and no domain issues before activation. Perform the **STOOP-LOGS-01** review below for the reports site too. Request URLs can identify private repositories or contain a callback query. Inspect the project and ancestor destinations, not just the project exclusions. A separate reviewed activation must admit the switches and update the disabled-route checks. Verify denial without current Actions access and verify the published attempt against its source. Set publication explicitly in the enrolled repository's default-branch `stoop-report.yml` only after activation.
+
+The trust check requires the keyless `stoop-metrics-reports-run@PROJECT_ID.iam.gserviceaccount.com` account only while provisioned. It gets `roles/datastore.user` under condition `stoop-reports-database` with `resource.name=='projects/PROJECT_ID/databases/reports'`. Only deploy-apply gets `roles/iam.serviceAccountUser` on that account. Only reports-run gets `roles/secretmanager.secretAccessor` on each of the three secret containers. The deployment identities need metadata, never secret contents.
+
+A repeat upload replaces that run attempt. An identity, installation, visibility or mode change starts a separate history on publication. Withdrawal invalidates the current history and removes its name lookup. Inaccessible records can remain at rest until Firestore TTL deletes them. Reads enforce the 90-day limit independently. To stop new uploads remove `publish` from the reporter. To withdraw access uninstall the App. To contain a service-wide issue, disable both acceptance switches while keeping the service provisioned. Removing provisioning would request deletion.
 
 ## Trust and deployment gates
 

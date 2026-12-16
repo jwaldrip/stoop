@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<title>__DASHBOARD_REPO__ · stoop reports</title>
+<style>__DASHBOARD_STYLE__</style>
+</head>
+<body data-mode="__DASHBOARD_MODEKEY__">
+<a class="skip" href="#ledger">Skip to the run ledger</a>
+<header class="bar">
+  <a class="lockup" href="https://stoop.build/" aria-label="stoop">__DASHBOARD_LOGO__</a>
+  <span class="product">reports</span>
+  <div class="who">
+    <span class="mode">__DASHBOARD_MODE__</span>
+    <a class="repo-link" id="repo-link" href="https://github.com/__DASHBOARD_REPO__">__DASHBOARD_REPO__ on GitHub</a>
+    <button class="quiet" type="button" id="signout" hidden>Sign out</button>
+  </div>
+</header>
+<main id="main">
+  <section class="band" aria-labelledby="title">
+    <div class="intro">
+      <h1 id="title">__DASHBOARD_REPO__</h1>
+      <p class="lede">Estimated command time Stoop avoided in this repository's CI, run by run.</p>
+    </div>
+    <div class="headline">
+      <p class="figure" id="figure" hidden><span class="big" id="saved"></span> <span class="unit" id="saved-note"></span></p>
+      <p class="scope" id="scope"></p>
+    </div>
+  </section>
+
+  <form class="filters" id="filters" hidden>
+    <label for="f-source">Source
+      <select id="f-source" name="source"></select>
+    </label>
+    <label for="f-workflow">Workflow
+      <select id="f-workflow" name="workflow"></select>
+    </label>
+    <label class="grow" for="f-query">Pull request, branch, run or commit
+      <input id="f-query" name="query" type="search" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="check" for="f-gaps"><input id="f-gaps" name="gaps" type="checkbox"> Only runs with gaps in the evidence</label>
+    <button class="quiet" type="reset" id="f-clear">Clear filters</button>
+  </form>
+
+  <section class="statement" id="statement" aria-label="Totals for the runs in view" hidden>
+    <dl class="tally" id="tally"></dl>
+    <p class="coverage" id="coverage"></p>
+  </section>
+
+  <section class="trend" id="trend" aria-labelledby="trend-h" hidden>
+    <h2 id="trend-h">Avoided over time</h2>
+    <div class="charts">
+      <figure class="chart" id="chart-days">
+        <figcaption><span class="cap">Command time avoided to date, by day</span> <span class="key"><span class="sw planner"></span>before jobs started <span class="sw post"></span>after jobs started <span class="sw shadow"></span>shadow estimate, not added</span></figcaption>
+        <div class="plot" id="plot-days"></div>
+        <p class="readout" id="readout-days"></p>
+        <details class="data">
+          <summary>Daily figures</summary>
+          <div class="scroll"><table id="table-days"></table></div>
+        </details>
+      </figure>
+      <figure class="chart" id="chart-runs">
+        <figcaption><span class="cap">Command time avoided per run attempt</span> <span class="key"><span class="sw planner"></span>before <span class="sw post"></span>after <span class="sw shadow"></span>shadow <span class="sw gap"></span>evidence gap</span></figcaption>
+        <div class="plot" id="plot-runs"></div>
+        <p class="readout" id="readout-runs"></p>
+      </figure>
+    </div>
+  </section>
+
+  <section class="worth" id="worth" aria-labelledby="worth-h" hidden>
+    <h2 id="worth-h">What the avoided command time could be worth</h2>
+    <div class="worth-grid">
+      <div class="inputs">
+        <p>Enter your own figures. Nothing is filled in for you, and nothing you type is stored or sent. Each line treats an estimated minute of command time avoided as one runner-minute: priced at your rate, drawing your wattage, on your grid.</p>
+        <label for="s-price">Price per runner-minute, in US dollars
+          <input id="s-price" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" aria-describedby="s-price-e">
+        </label>
+        <p class="field-error" id="s-price-e" hidden>Enter a number of 0 or more.</p>
+        <label for="s-watts">Power drawn per runner, in watts
+          <input id="s-watts" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" aria-describedby="s-watts-e">
+        </label>
+        <p class="field-error" id="s-watts-e" hidden>Enter a number of 0 or more.</p>
+        <label for="s-grid">Grid intensity, in grams of CO2e per kWh
+          <input id="s-grid" type="text" inputmode="decimal" autocomplete="off" spellcheck="false" aria-describedby="s-grid-e">
+        </label>
+        <p class="field-error" id="s-grid-e" hidden>Enter a number of 0 or more.</p>
+      </div>
+      <div class="results" aria-live="polite">
+        <dl class="sums" id="sums"></dl>
+        <p class="caveat">A what-if from the figures you enter, applied to the command time avoided in view. It is not a bill or an emissions statement: whether an avoided command would have held a runner that long, plan pricing, included minutes and whether these runners are billed at all are unknown to this page.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="ledger" id="ledger" aria-labelledby="ledger-h" hidden>
+    <h2 id="ledger-h">Run ledger</h2>
+    <p class="ledger-note" id="ledger-note"></p>
+    <div class="table-wrap">
+      <table id="runs">
+        <thead>
+          <tr>
+            <th scope="col" class="c-when" aria-sort="descending"><button type="button" class="sort" data-sort="started">Started (UTC)</button></th>
+            <th scope="col" class="c-run">Run</th>
+            <th scope="col" class="c-source">Source and workflow</th>
+            <th scope="col" class="c-result">Result</th>
+            <th scope="col" class="c-cmds">Commands</th>
+            <th scope="col" class="c-saved"><button type="button" class="sort" data-sort="saved">Avoided</button></th>
+            <th scope="col" class="c-shadow">Shadow</th>
+            <th scope="col" class="c-gaps">Evidence</th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <p class="empty" id="empty" hidden></p>
+    <p class="more" id="more"></p>
+  </section>
+
+  <section class="method" id="method" aria-labelledby="method-h">
+    <figure class="plate" aria-hidden="true"><img src="data:image/webp;base64,__DASHBOARD_FOG__" alt="" width="800" height="533"></figure>
+    <div class="notes">
+      <h2 id="method-h">How these numbers are made</h2>
+      <dl>
+        <div><dt>Command time avoided</dt><dd>An estimate of how long the work that did not run would have taken: commands Stoop skipped after their jobs launched, plus jobs or commands its planner left out before launch, each timed by the duration recorded with the proof that matched. It is not runner time and not elapsed workflow time: jobs run side by side and wait on each other, so no workflow is claimed to have finished sooner by this much.</dd></div>
+        <div><dt>Shadow estimate</dt><dd>In shadow mode the planner reports what it would have left out, and those jobs run anyway. That estimate is shown on its own and never added to the time avoided. A command the planner would omit that was also skipped inside its job is counted once, as a skip.</dd></div>
+        <div><dt>Zero and unknown</dt><dd>A run shows 0 s when its timed avoidance came to nothing. Skips or omissions without a recorded duration are counted as gaps beside that figure: their time is unknown, so it is left out of every total rather than counted as zero. Planner receipts that could not be matched to a job (unverified) or that disagreed (conflicts) are left out the same way.</dd></div>
+        <div><dt>Jobs read in full</dt><dd>Jobs whose Stoop records were complete. Partial, unavailable and untracked jobs contribute only what could be read, and jobs that did not run or were still running contribute nothing measured. What was not read is unknown, not zero.</dd></div>
+        <div><dt>What each record holds</dt><dd>Counts, durations, run and workflow numbers, the commit hash, timestamps and the outcome. Commands appear only as one-way digests, and only when the repository opted in to command detail. Workflow and branch names are read from GitHub when the page is viewed and are not stored.</dd></div>
+        <div><dt>Coverage</dt><dd>Reports keep 90 days of history. This page loads 100 run attempts at a time, newest first, and every total covers only the attempts loaded and matching the filters. An attempt published again replaces its earlier record and is counted once. Days are UTC, and a run counts on the day it started.</dd></div>
+      </dl>
+    </div>
+  </section>
+  <noscript><p class="noscript">This report draws its totals, charts and ledger with JavaScript. The same data is available as <a href="/github/__DASHBOARD_REPO__/data.json">JSON</a>.</p></noscript>
+</main>
+<footer class="foot">
+  <a class="lockup" href="https://stoop.build/" aria-label="stoop">__DASHBOARD_LOGO__</a>
+  <p>Hosted reports for repositories that publish their Stoop CI records. <a href="https://stoop.build/docs/privacy.html">What is collected</a></p>
+</footer>
+__DASHBOARD_DATA__
+<script>__DASHBOARD_SCRIPT__</script>
+</body>
+</html>

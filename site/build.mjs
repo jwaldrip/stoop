@@ -278,10 +278,21 @@ const collapse = (s) => s.replace(/\s+/g, " ").trim();
 const DOC_SEARCH = DOCS.map(([slug, title]) => `<li><a href="docs/${slug}.html">${title}<span>${SUMMARY[slug]}</span></a></li>`).join("\n        ");
 // Source examples carry a real release tag for the docs-ref check. Built examples
 // use the current Cargo.toml version on the home page and throughout the docs.
+// The homepage tabs and get_ci_recipe use the same examples as the field guide.
+const ciPage = readPage(join(here, "pages", "docs", "ci.html"));
+const samples = new Map();
+for (const [block, provider] of ciPage.body.matchAll(/<pre data-recipe="([a-z]+)">[\s\S]*?<\/pre>/g)) {
+  if (samples.has(provider)) throw new Error(`duplicate recipe: ${provider}`);
+  samples.set(provider, block);
+}
 const home = (() => {
   const { meta, body } = readPage(join(here, "pages", "index.html"));
   const html = finish(head({ title: meta.title, description: meta.description, root: "", canonical: "", markdown: `${SITE}/index.md` }) +
     "\n" + body.replaceAll("{{logo}}", LOGO).replaceAll("{{toggle}}", TOGGLE).replaceAll("{{root}}", "")
+      .replace(/\{\{recipe:([a-z]+)\}\}/g, (_, provider) => {
+        if (!samples.has(provider)) throw new Error(`missing recipe: ${provider}`);
+        return samples.get(provider);
+      })
       .replaceAll("{{version}}", VERSION).replaceAll("{{docsearch}}", DOC_SEARCH)
       .replaceAll("{{collector}}", COLLECTOR ? ` data-collector="${COLLECTOR}"` : "")
       .replace(/jwaldrip\/stoop@v\d+\.\d+\.\d+/g, `jwaldrip/stoop@v${VERSION}`));
@@ -290,7 +301,7 @@ const home = (() => {
   return { kind: "home", key: "index.html", path: "index.md", canonicalUrl: `${SITE}/`, meta, html };
 })();
 const docsPages = DOCS.map(([slug]) => {
-  const { meta, body } = readPage(join(here, "pages", "docs", `${slug}.html`));
+  const { meta, body } = slug === "ci" ? ciPage : readPage(join(here, "pages", "docs", `${slug}.html`));
   const content = body.replaceAll("{{root}}", "../").replace(/jwaldrip\/stoop@v\d+\.\d+\.\d+/g, `jwaldrip/stoop@v${VERSION}`);
   return { kind: "docs", slug, key: `docs/${slug}.html`, path: `docs/${slug}.md`, canonicalUrl: `${SITE}/docs/${slug}.html`, meta, html: finish(docsPage(slug, meta, content)) };
 });
@@ -351,7 +362,7 @@ const recipes = {};
   for (const node of descendants(article)) {
     if (node.type !== "element") continue;
     if (node.tag === "h2") current = { id: node.attrs.id, title: collapse(textOf(node)) };
-    else if (node.tag === "pre" && current && !found.has(current.id)) {
+    else if (node.tag === "pre" && current && RECIPE_SECTIONS[node.attrs["data-recipe"]] === current.id) {
       found.set(current.id, { title: current.title, language: languageOf(node), code: textOf(node).replace(/\n$/, "") });
     }
   }

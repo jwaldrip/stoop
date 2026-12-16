@@ -25,9 +25,11 @@ class DocumentationRefsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "page.html"
             sha = "a" * 40
-            path.write_text(f"uses: jwaldrip/stoop/report@{sha} # v0.5.1", encoding="utf-8")
-            self.assertEqual(check([path], lambda tag: True, lambda tag: sha), [])
-            self.assertTrue(check([path], lambda tag: True, lambda tag: "b" * 40))
+            for name in ("report", "ci-report", "prune"):
+                with self.subTest(name=name):
+                    path.write_text(f"uses: jwaldrip/stoop/{name}@{sha} # v0.5.1", encoding="utf-8")
+                    self.assertEqual(check([path], lambda tag: True, lambda tag: sha), [])
+                    self.assertTrue(check([path], lambda tag: True, lambda tag: "b" * 40))
 
     def test_missing_release_rejected(self):
         self.assertTrue(self.check_text("uses: jwaldrip/stoop@v99.0.0"))

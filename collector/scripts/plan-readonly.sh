@@ -12,7 +12,7 @@ for key in "${!TF_LOG@}"; do unset "$key"; done
 dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/stoop-plan.XXXXXXXX")
 trap 'rm -rf -- "$dir"' EXIT
 mkdir -p "$dir/collector/terraform" "$dir/collector/internal/store/firestore"
-cp -R collector/terraform/bootstrap collector/terraform/runtime collector/terraform/contract collector/terraform/passes "$dir/collector/terraform/"
+cp -R collector/terraform/bootstrap collector/terraform/runtime collector/terraform/contract collector/terraform/passes collector/terraform/reports "$dir/collector/terraform/"
 cp collector/internal/store/firestore/indexes.json "$dir/collector/internal/store/firestore/indexes.json"
 module="$dir/collector/terraform/$root"
 # The GCS backend initializes absent state by writing it, even with plan -lock=false.
@@ -53,6 +53,10 @@ terraform -chdir="$module" init -input=false -no-color -lockfile=readonly > "$lo
 args=(-var="project_id=$METRICS_GCP_PROJECT")
 if [[ $root == runtime ]]; then
   [[ ${STOOP_PASSES_PROVISIONED:-false} == true || ${STOOP_PASSES_PROVISIONED:-false} == false ]] || { echo 'Invalid passes provisioning switch.' >&2; exit 1; }
+  [[ ${TF_VAR_reports_provisioned:-false} == true || ${TF_VAR_reports_provisioned:-false} == false ]] || { echo 'Invalid reports provisioning switch.' >&2; exit 1; }
+  if [[ ${TF_VAR_reports_provisioned:-false} == false ]]; then
+    export TF_VAR_reports_repositories=""
+  fi
   # A JSON var file preserves the boolean type in the plan consumed by check-plan.py.
   printf '{"passes_provisioned": %s}\n' "${STOOP_PASSES_PROVISIONED:-false}" > "$dir/passes.tfvars.json"
   # No image has been pushed yet. This sentinel is never deployed.

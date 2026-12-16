@@ -19,29 +19,33 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"cloud.google.com/go/storage"
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/zeebo/blake3"
 	"google.golang.org/api/googleapi"
 )
 
-type testVerifier struct{ clock *time.Time }
-type verifierFunc func(context.Context, string) (oidc.Identity, error)
+type (
+	testVerifier struct{ clock *time.Time }
+	verifierFunc func(context.Context, string) (ciauth.Identity, error)
+)
 
-func (f verifierFunc) Verify(ctx context.Context, token string) (oidc.Identity, error) {
+func (f verifierFunc) Verify(ctx context.Context, token string) (ciauth.Identity, error) {
 	return f(ctx, token)
 }
 
-func (v testVerifier) Verify(_ context.Context, token string) (oidc.Identity, error) {
+func (v testVerifier) Verify(_ context.Context, token string) (ciauth.Identity, error) {
 	parts := strings.Split(token, ":")
 	if len(parts) != 2 {
-		return oidc.Identity{}, oidc.ErrInvalid
+		return ciauth.Identity{}, oidc.ErrInvalid
 	}
 	expiry := v.clock.Add(time.Hour).Unix()
 	if parts[1] == "expired" {
 		expiry = v.clock.Add(-time.Second).Unix()
 	}
-	return oidc.Identity{RepositoryID: parts[0], RunID: parts[1], RunAttempt: "1", EventName: "push", Ref: "refs/heads/main", Actor: "tester", JobWorkflowRef: "workflow", WorkflowSHA: "workflow-sha", SHA: "commit-sha", ExpiresAt: expiry}, nil
+	return ciauth.Identity{Tenant: parts[0], RunID: parts[1], RunAttempt: 1, Event: "push", Ref: "refs/heads/main", Actor: "tester", JobWorkflowRef: "workflow", WorkflowSHA: "workflow-sha", SHA: "commit-sha", ExpiresAt: expiry}, nil
 }
+
 func loopback(t *testing.T, addr string, isURL bool) {
 	t.Helper()
 	if isURL {
@@ -56,6 +60,7 @@ func loopback(t *testing.T, addr string, isURL bool) {
 		t.Fatalf("emulator must be loopback: %q", addr)
 	}
 }
+
 func TestSharedPassEmulators(t *testing.T) {
 	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	objects := os.Getenv("STORAGE_EMULATOR_HOST")
@@ -216,8 +221,105 @@ func TestSharedPassEmulators(t *testing.T) {
 			t.Fatalf("publish: %d proof=%s read=%v store=%v", w.Code, proof, readErr, storeErr)
 		}
 	}
+	// Exercise identical keys, pathsets and signatures through both real
+	// emulator stores. A provider mix-up would return another job's proof.
+	org := "12345678-1234-1234-1234-123456789abc"
+	projectID := "abcdef01-1234-1234-1234-123456789abc"
+	providers := []ciauth.Identity{
+		{Provider: ciauth.GitHub, Tenant: "42", RunID: "101"},
+		{Provider: ciauth.GitLab, Tenant: "gitlab:gitlab.example:42", RunID: "102"},
+		{Provider: ciauth.CircleCI, Tenant: "circleci:" + org + ":" + projectID, RunID: "a11ce000-1234-4567-89ab-0123456789ab"},
+		{Provider: ciauth.Buildkite, Tenant: "buildkite:" + org + ":" + projectID, RunID: "103"},
+	}
+	original := h.Verifier
+	identities := tenantVerifier{}
+	h.Verifier = identities
+	proofs := make(map[string]Envelope)
+	for _, id := range providers {
+		id.RunAttempt, id.ExpiresAt = 1, now.Add(time.Hour).Unix()
+		identities[id.Tenant+":"+id.RunID] = id
+		h.Allowlist[id.Tenant] = RepoQuota
+		env := makeEnv("shared-key", string(id.Provider), id.Tenant, id.RunID)
+		put(id.Tenant, id.RunID, env)
+		proofs[id.Tenant] = env
+	}
+	for i, id := range providers {
+		env := proofs[id.Tenant]
+		query := map[string]any{"key": env.Key, "probes": []Probe{{Pathset: env.Pathset.ID, Content: env.Content}}}
+		res := call(id.Tenant, id.RunID, "POST", "/v1/passes:find", query)
+		var result struct {
+			Passes []Pass `json:"passes"`
+		}
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &result) != nil || len(result.Passes) != 1 ||
+			result.Passes[0].ProofHash != env.ProofHash || result.Passes[0].Origin.RunID != id.RunID {
+			t.Fatalf("%s: wrong proof for shared key: %d %+v", id.Provider, res.Code, result)
+		}
+		other := proofs[providers[(i+1)%len(providers)].Tenant]
+		if w := call(id.Tenant, id.RunID, "POST", "/v1/blobs:get", map[string]any{"hash": other.ProofHash}); w.Code != http.StatusNotFound {
+			t.Fatalf("%s: other provider's proof returned %d", id.Provider, w.Code)
+		}
+	}
+	h.Verifier = original
+
 	a := makeEnv("a-command", "A", "100", "11")
 	put("100", "11", a)
+	// A pre-upgrade row has no verification marker. A later verified log can
+	// replace that row's proof once without extending its retention or veto.
+	// Each case has its own rate budget, since the fixture clock is fixed.
+	for _, repo := range []string{"501", "502"} {
+		contested := repo == "502"
+		h.Allowlist[repo] = RepoQuota
+		key := "legacy-repair"
+		legacy := makeEnv(key, "legacy", repo, "11")
+		put(repo, "11", legacy)
+		legacyRef := db.Collection("repos").Doc(repo).Collection("keys").Doc(key).Collection("passes").Doc(legacy.Signature)
+		if _, err := legacyRef.Update(ctx, []firestore.Update{{Path: "log_verified", Value: firestore.Delete}}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := legacyRef.Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prior storedPass
+		if err := before.DataTo(&prior); err != nil {
+			t.Fatal(err)
+		}
+		if contested {
+			if w := call(repo, "33", "POST", "/v1/contradictions", map[string]any{"key": key, "signature": legacy.Signature}); w.Code != http.StatusNoContent {
+				t.Fatalf("legacy contradiction: %d", w.Code)
+			}
+		}
+		logBytes := []byte("verified log bytes")
+		logHash := fmt.Sprintf("%x", blake3.Sum256(logBytes))
+		upload(repo, "44", logHash, logBytes)
+		finish(repo, "44", logHash)
+		newProof := []byte(fmt.Sprintf(`{"v":9,"proof":{"created":%d,"log":{"v":1,"object":%q,"size":%d,"bytes":4}}}`, now.Unix(), logHash, len(logBytes)))
+		newHash := fmt.Sprintf("%x", blake3.Sum256(newProof))
+		upload(repo, "44", newHash, newProof)
+		finish(repo, "44", newHash)
+		replacement := legacy
+		replacement.ProofHash = newHash
+		replacement.RepairLogless = true
+		put(repo, "44", replacement)
+		after, err := legacyRef.Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got storedPass
+		if err := after.DataTo(&got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.ExpireAt.Equal(prior.ExpireAt) {
+			t.Fatal("legacy repair extended retention")
+		}
+		if contested {
+			if got.Pass.ProofHash != legacy.ProofHash || got.Pass.ContestedBy == nil || got.LogVerified != nil {
+				t.Fatalf("legacy veto was overwritten: %+v", got)
+			}
+		} else if got.Pass.ProofHash != newHash || got.Pass.Origin.RunID != "44" || got.Pass.ContestedBy != nil || got.LogVerified == nil || !*got.LogVerified {
+			t.Fatalf("legacy proof not repaired: %+v", got)
+		}
+	}
 	raceA := makeEnv("race-command", "race-a", "100", "51")
 	raceB := makeEnv("race-command", "race-b", "100", "52")
 	results := make(chan int, 2)
@@ -402,10 +504,10 @@ func TestSharedPassEmulators(t *testing.T) {
 		t.Fatalf("expired token: %d", w.Code)
 	}
 	beforeVerify, savedVerifier := now, h.Verifier
-	h.Verifier = verifierFunc(func(context.Context, string) (oidc.Identity, error) {
+	h.Verifier = verifierFunc(func(context.Context, string) (ciauth.Identity, error) {
 		exp := now.Add(time.Second).Unix()
 		now = now.Add(2 * time.Second)
-		return oidc.Identity{RepositoryID: "100", RunID: "11", RunAttempt: "1", ExpiresAt: exp}, nil
+		return ciauth.Identity{Tenant: "100", RunID: "11", RunAttempt: 1, ExpiresAt: exp}, nil
 	})
 	if w := call("100", "11", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 401 {
 		t.Fatalf("token expired during verification: %d", w.Code)

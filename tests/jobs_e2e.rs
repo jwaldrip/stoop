@@ -1159,7 +1159,7 @@ fn blocked_job_reports_initialization_error_only_once() {
 }
 
 #[test]
-fn missing_runner_temp_refuses_publishing_without_launch() {
+fn missing_job_temp_refuses_publishing_without_launch() {
     let w = Ws::new(
         "missing-temp",
         &["printf ran >> marker\n", "echo second >> marker\n"],
@@ -1169,6 +1169,7 @@ fn missing_runner_temp_refuses_publishing_without_launch() {
         let out = w
             .command(script, "1")
             .env_remove("RUNNER_TEMP")
+            .env_remove("STOOP_JOB_TEMP")
             .env("TMPDIR", &w.temp)
             .output()
             .unwrap();
@@ -1183,7 +1184,9 @@ fn missing_runner_temp_refuses_publishing_without_launch() {
     assert_eq!(
         errors
             .lines()
-            .filter(|line| *line == "stoop: cannot open job state: missing RUNNER_TEMP")
+            .filter(|line| {
+                *line == "stoop: cannot open job state: missing RUNNER_TEMP or STOOP_JOB_TEMP"
+            })
             .count(),
         2
     );

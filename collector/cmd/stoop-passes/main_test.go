@@ -4,16 +4,22 @@ import (
 	"os"
 	"testing"
 
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
+	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/jwaldrip/stoop/collector/internal/passes"
 )
 
 func TestRepositoryQuotas(t *testing.T) {
-	got, err := parseRepositories(`{"1278135054":null,"1461965814":2147483648}`)
+	verifier, err := ciauth.New(ciauth.Config{Audience: "https://passes.invalid"}, oidc.New("https://passes.invalid"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := parseRepositories(`{"1278135054":null,"1461965814":2147483648}`, verifier)
 	if err != nil || got["1278135054"] != passes.RepoQuota || got["1461965814"] != 2147483648 {
 		t.Fatalf("quotas=%v err=%v", got, err)
 	}
 	for _, raw := range []string{`{}`, `{"0":null}`, `{"01":null}`, `{"123":0}`, `{"123":-1}`, `{"123":1.5}`, `{"123":9223372036854775808}`, `{"123":null,"123":null}`, `{"123":null} trailing`, `[]`} {
-		if _, err := parseRepositories(raw); err == nil {
+		if _, err := parseRepositories(raw, verifier); err == nil {
 			t.Errorf("accepted %s", raw)
 		}
 	}
@@ -43,5 +49,19 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	t.Setenv("PASSES_REPOSITORIES", `{"1278135054":0}`)
 	if _, err := readConfig(); err == nil {
 		t.Fatal("accepted a nonpositive quota")
+	}
+	t.Setenv("PASSES_PROVIDERS", `{"gitlab":{"issuer":"https://gitlab.example"}}`)
+	t.Setenv("PASSES_REPOSITORIES", `{"42":null,"gitlab:gitlab.example:42":null}`)
+	if cfg, err := readConfig(); err != nil || len(cfg.repositories) != 2 {
+		t.Fatalf("provider configuration rejected: %v", err)
+	}
+	t.Setenv("PASSES_REPOSITORIES", `{"gitlab:other.example:42":null}`)
+	if _, err := readConfig(); err == nil {
+		t.Fatal("accepted an unconfigured GitLab host")
+	}
+	t.Setenv("PASSES_PROVIDERS", `{}`)
+	t.Setenv("PASSES_REPOSITORIES", `{"gitlab:gitlab.example:42":null}`)
+	if _, err := readConfig(); err == nil {
+		t.Fatal("accepted an unconfigured provider")
 	}
 }

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { ensureBuilt, SITE, SITE_DIR } from "./support/build.mjs";
 import { tokenFor } from "./support/token.mjs";
 import { REGISTRATION_URL } from "../lib/origin-trial.mjs";
+import { findAll, parseHtml, textOf } from "../lib/html.mjs";
 
 const read = (rel) => readFileSync(join(SITE_DIR, rel), "utf8");
 const index = () => JSON.parse(read("docs-index.json"));
@@ -121,6 +122,77 @@ test("the discovery text has no en or em dash, and the index carries the install
   const data = index();
   assert.equal(data.install.command, "curl -fsSL https://stoop.build/install.sh | sh");
   assert.deepEqual(Object.keys(data.recipes).sort(), ["buildkite", "circleci", "github", "gitlab"]);
+});
+
+test("each copyable recipe connects to the customer's service on the homepage, in the guide and through WebMCP", () => {
+  const recipes = index().recipes;
+  const auth = {
+    github: "id-token: write",
+    gitlab: "aud: $STOOP_PASS_URL",
+    circleci: "circleci run oidc get --aud",
+    buildkite: "buildkite-agent oidc request-token --audience",
+  };
+  for (const path of ["index.html", "docs/ci.html"]) {
+    const nodes = findAll(parseHtml(read(path)), (n) => n.tag === "pre" && n.attrs["data-recipe"]);
+    assert.equal(nodes.length, Object.keys(auth).length);
+    for (const [provider, token] of Object.entries(auth)) {
+      const block = nodes.find((n) => n.attrs["data-recipe"] === provider);
+      assert.ok(block, `${path} has a ${provider} example`);
+      const code = textOf(block);
+      assert.equal(code, recipes[provider].code);
+      assert.ok(code.includes(token));
+      assert.match(code, /stoop relay start --url [^\n]*STOOP_PASS_URL[\s\S]*cargo test/);
+      assert.match(code, /stoop relay flush[\s\S]*stoop relay stop/);
+      assert.doesNotMatch(code, /STOOP_SYNC|stoop pull/);
+    }
+  }
+});
+
+test("job scripts preserve check results when sharing fails and flush failed checks", () => {
+  const recipes = index().recipes;
+  assert.match(recipes.gitlab.code, /image: rust:1/);
+  for (const provider of ["gitlab", "circleci", "buildkite"]) {
+    const code = recipes[provider].code.replaceAll("$$", () => "$");
+    const script = code.match(/^ +set -e\n[\s\S]*?stoop run -- cargo test$/m)?.[0];
+    assert.ok(script, provider);
+    // No real provider CLI, installer or network in this job.
+    const shell = `
+      curl() { echo "install \${STOOP_PASS_TOKEN:+leaked}" >&2; }
+      sh() { :; }
+      mktemp() { echo /private/job; }
+      circleci() { [ "$CASE" != mint ] && echo fixture; }
+      buildkite-agent() { circleci; }
+      stoop() {
+        case "$1 $2" in
+          'relay start') echo "start \${STOOP_PASS_TOKEN:+present}"; [ "$CASE" != start ] ;;
+          'run --') echo "check $STOOP_PASS_MODE \${STOOP_PASS_TOKEN:+leaked}"; return "$CHECK" ;;
+          'relay flush') echo flush; return 1 ;;
+          'relay stop') echo stop; return 1 ;;
+          *) exit 100 ;;
+        esac
+      }
+      ${script}`;
+    for (const phase of ["mint", "start", "delivery"]) {
+      for (const result of [0, 42]) {
+        const run = spawnSync("/bin/bash", ["-c", shell], {
+          encoding: "utf8",
+          env: {
+            PATH: "/nonexistent", HOME: "/nonexistent", STOOP_PASS_URL: "https://passes.example",
+            CASE: phase, CHECK: String(result),
+            STOOP_PASS_TOKEN: provider === "gitlab" && phase !== "mint" ? "fixture" : "",
+          },
+        });
+        const label = `${provider} ${phase}: ${run.stderr}`;
+        assert.equal(run.status, result, label);
+        assert.doesNotMatch(run.stderr, /leaked/, label);
+        const expected = phase === "mint" ? [] : ["start present"];
+        if (phase === "delivery") expected.push("check on", "flush", "stop");
+        else expected.push("check off");
+        assert.deepEqual(run.stdout.trim().split("\n").map((s) => s.trim()), expected, label);
+        if (provider === "gitlab") assert.match(run.stderr, /install /);
+      }
+    }
+  }
 });
 
 test("the verbatim agent guide recommends the same published Action as the README", () => {

@@ -60,6 +60,8 @@ class WorkflowTest(unittest.TestCase):
             METRICS_WIF_PROVIDER="projects/123456/locations/global/workloadIdentityPools/stoop-github/providers/stoop-main",
             METRICS_TF_STATE_BUCKET="stoop-state-example",
             STOOP_PASSES_PROVISIONED="false",
+            TF_VAR_reports_provisioned="false",
+            TF_VAR_reports_repositories="",
             MOCK_HEAD=NEW,
             MOCK_APIS="run.googleapis.com",
             MOCK_SERVICES="[]",
@@ -355,7 +357,7 @@ args = sys.argv[1:]
 if args[1] == "plan":
     files = {arg.partition("=")[2]: Path(arg.partition("=")[2]).read_text() for arg in args if arg.startswith("-var-file=")}
     with open(os.environ["TF_CALLS"], "a") as calls:
-        calls.write(json.dumps({"args": args, "files": files}) + "\n")
+        calls.write(json.dumps({"args": args, "files": files, "reports_repositories": os.environ.get("TF_VAR_reports_repositories")}) + "\n")
 elif args[1] == "show":
     sys.stdout.write(Path(os.environ["MOCK_PLAN"]).read_text())
 elif args[1] not in ("init", "apply"):
@@ -373,6 +375,7 @@ elif args[1] not in ("init", "apply"):
             values = json.loads(text)
             self.assertEqual(set(values), {"passes_provisioned"})
             self.assertIs(values["passes_provisioned"], value == "true")
+            self.assertEqual(call["reports_repositories"], "")
 
     def test_runtime_apply_plans_take_boolean_passes_var_file(self):
         calls = self.directory / "terraform-calls"
@@ -397,6 +400,56 @@ elif args[1] not in ("init", "apply"):
                 self.assertFalse(calls.exists())
                 self.assertFalse(passvars.exists())
 
+    def test_runtime_rejects_invalid_reports_provisioning(self):
+        variables = {"RUNNER_TEMP": str(self.directory)}
+        for provisioned, repositories, message in (
+            ("True", "", "Invalid reports provisioning switch."),
+        ):
+            with self.subTest(provisioned=provisioned):
+                result = self.run_step("Apply runtime plan", **(variables | {
+                    "TF_VAR_reports_provisioned": provisioned,
+                    "TF_VAR_reports_repositories": repositories,
+                }))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("1,2", result.stderr)
+
+    def test_reports_allowlist_is_masked_and_step_scoped(self):
+        binding = "TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}"
+        self.assertEqual(TEXT.count(binding), 2)
+        self.assertNotIn("vars.STOOP_REPORTS_REPOSITORIES", TEXT)
+        caller = (ROOT / ".github/workflows/collector.yml").read_text()
+        self.assertIn("METRICS_REPORTS_REPOSITORIES: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}", caller)
+
+    def test_staged_reports_secret_is_not_passed_when_unprovisioned(self):
+        calls = self.directory / "terraform-calls"
+        self.record_terraform_plans()
+        variables = {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
+                     "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
+                     "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=5, update=0, replace=0, delete=0, no-op=0",
+                     "TF_VAR_reports_provisioned": "false", "TF_VAR_reports_repositories": "1,2"}
+        result = self.run_step("Apply runtime plan", **variables)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("1,2", result.stdout + result.stderr)
+        self.assertEqual([json.loads(line)["reports_repositories"] for line in calls.read_text().splitlines()], ["", ""])
+
+    def test_provisioned_reports_secret_reaches_the_runtime_plans(self):
+        calls = self.directory / "terraform-calls"
+        self.record_terraform_plans()
+        spec = importlib.util.spec_from_file_location("reports_fixtures", ROOT / "collector/terraform/check_plan_test.py")
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        plan = self.directory / "reports-plan.json"
+        plan.write_text(json.dumps(fixtures.HostedReportsPlanGuardTest().candidate()))
+        variables = {"MOCK_PLAN": str(plan), "TF_CALLS": str(calls),
+                     "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
+                     "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=3, update=0, replace=0, delete=0, no-op=5",
+                     "TF_VAR_reports_provisioned": "true", "TF_VAR_reports_repositories": "1,2"}
+        result = self.run_step("Apply runtime plan", **variables)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("1,2", result.stdout + result.stderr)
+        self.assertEqual([json.loads(line)["reports_repositories"] for line in calls.read_text().splitlines()], ["1,2", "1,2"])
+
     def test_readonly_runtime_preview_takes_boolean_passes_var_file(self):
         repo = self.directory / "repo"
         for name in ("collector/scripts/plan-readonly.sh", "collector/scripts/validate-ci-context.sh",
@@ -404,7 +457,7 @@ elif args[1] not in ("init", "apply"):
                      "collector/internal/store/firestore/indexes.json"):
             (repo / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, repo / name)
-        for name in ("bootstrap", "runtime", "contract", "passes"):
+        for name in ("bootstrap", "runtime", "contract", "passes", "reports"):
             shutil.copytree(ROOT / "collector/terraform" / name, repo / "collector/terraform" / name,
                             ignore=shutil.ignore_patterns(".terraform"))
         self._fake("gcloud", r'''#!/usr/bin/env bash
@@ -421,6 +474,7 @@ esac
         temp = self.directory / "runner-temp"
         temp.mkdir()
         env = self.env | {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
+                          "TF_VAR_reports_repositories": "1,2",
                           "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary")}
 
         def preview(value):
@@ -446,7 +500,7 @@ esac
     def test_plan_and_proof_contract(self):
         self.assertEqual(
             set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),
-            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED"},
+            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED", "METRICS_REPORTS_REPOSITORIES"},
         )
         for action in re.findall(r"(?m)^      - uses: ([^\s#]+)", TEXT):
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
@@ -983,7 +1037,7 @@ else:
         self.assertNotIn("required_reviewers", TEXT)
         self.assertEqual(TEXT.count("python3 collector/terraform/check-trust.py environment"), 3)
 
-    def domain_gate(self, domain, curl_rc=0, token="tok-secret", script=None):
+    def domain_gate(self, domain, curl_rc=0, token="tok-secret", script=None, site=None):
         self._fake("gcloud", r'''#!/usr/bin/env bash
 set -eu
 if [[ "$*" == "auth print-access-token" ]]; then
@@ -1013,7 +1067,7 @@ printf '%s\n' "$MOCK_DOMAIN"
             "TMPDIR": str(self.directory),
         }
         result = subprocess.run(
-            [str(script or ROOT / "collector/scripts/check-domain-ready.sh"), "stoop-example"], cwd=ROOT, env=env,
+            [str(script or ROOT / "collector/scripts/check-domain-ready.sh"), "stoop-example"] + ([site] if site else []), cwd=ROOT, env=env,
             capture_output=True, text=True, timeout=10, check=False,
         )
         return result, args, config
@@ -1057,6 +1111,14 @@ printf '%s\n' "$MOCK_DOMAIN"
                 self.assertNotIn("DNS and certificate ready", result.stdout)
                 self.assertNotIn("DNS mismatch", result.stdout + result.stderr)
                 self.assertNotIn("tok-secret", result.stdout + result.stderr)
+
+    def test_reports_domain_readiness_uses_the_isolated_site(self):
+        result, args, _ = self.domain_gate(self.ready_domain(), site="reports")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("/projects/stoop-example/sites/stoop-example-reports/customDomains/reports.stoop.build", args.read_text())
+        result, _, _ = self.domain_gate(self.ready_domain(hostState="HOST_UNVERIFIED"), site="reports")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reports.stoop.build", result.stderr)
 
     def test_domain_readiness_gate_fails_closed_when_unreadable(self):
         for label, kwargs in {
@@ -1161,6 +1223,53 @@ fi
         self.assertIn(marker, script)
         old = script.replace(marker, '[[ "$(curl --silent --show-error --max-time 20 -o /dev/null -w \'%{http_code}\' "$origin/healthz")" == 200 ]]\n' + marker, 1)
         self.assertNotEqual(run(script=old).returncode, 0)
+
+    def test_reports_verification_checks_both_disabled_routes(self):
+        name = "Verify reports service stays disabled"
+        revision = "stoop-reports-00001-abc"
+        digest = "sha256:" + "c" * 64
+        image = f"us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics@{digest}"
+        service = {"metadata": {"labels": {"stoop-commit": NEW}},
+                   "status": {"latestReadyRevisionName": revision, "latestCreatedRevisionName": revision,
+                              "conditions": [{"type": "Ready", "status": "True"}],
+                              "traffic": [{"percent": 100, "revisionName": revision}]}}
+        described = {"spec": {"containers": [{"image": image}]}}
+        self._fake("terraform", r'''#!/usr/bin/env bash
+set -eu
+case "$*" in
+  *hosted_reports_publish_accepted|*hosted_reports_views_accepted) printf false ;;
+  *hosted_reports_uri) printf 'https://stoop-reports-test.a.run.app' ;;
+  *) exit 9 ;;
+esac
+''')
+        self._fake("curl", r'''#!/usr/bin/env bash
+set -eu
+url="" headers=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in -D) headers=$2; shift ;; http*) url=$1 ;; esac
+  shift
+done
+printf '%s\n' "$url" >> "$CURL_URLS"
+printf 'HTTP/2 410\r\ncache-control: no-store\r\n\r\n' > "$headers"
+if [[ "$url" == *"$BAD_PATH" && -n "$BAD_PATH" ]]; then printf 200; else printf 410; fi
+''')
+        urls = self.directory / "reports-urls"
+        env = self.env | {
+            "MOCK_SERVICE": json.dumps(service), "MOCK_REVISION": json.dumps(described),
+            "IMAGE_DIGEST": digest, "RUNNER_TEMP": str(self.directory),
+            "GITHUB_STEP_SUMMARY": str(self.directory / "summary"), "CURL_URLS": str(urls), "BAD_PATH": "",
+        }
+        def run(**changes):
+            return subprocess.run(["bash", "-c", step_script(name)], cwd=ROOT, env=env | changes,
+                                  capture_output=True, text=True, timeout=10, check=False)
+        result = run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        requested = urls.read_text().splitlines()
+        self.assertEqual(len(requested), 4)
+        self.assertTrue(any(url.startswith("https://stoop-example-reports.web.app/") for url in requested))
+        self.assertFalse(any("reports.stoop.build" in url for url in requested))
+        for path in ("/v1/runs", "/github/example/example"):
+            self.assertNotEqual(run(BAD_PATH=path).returncode, 0)
 
     def test_domain_readiness_tests_detect_a_weakened_gate(self):
         source = (ROOT / "collector/scripts/check-domain-ready.sh").read_text()

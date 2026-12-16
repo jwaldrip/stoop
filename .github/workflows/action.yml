@@ -7,6 +7,9 @@ on:
       - 'action/**'
       - 'prune/**'
       - 'report/**'
+      - 'ci-report/**'
+      - 'collector/schema/hosted-run-vectors.json'
+      - 'collector/schema/hosted-run-v1.json'
       - '.github/package-release.py'
       - '.github/workflows/action.yml'
       - '.github/workflows/action-witness.yml'
@@ -62,16 +65,16 @@ jobs:
           STOOP_FULL: '1'
         run: |
           (cd action && npm ci && npm run build)
-          git diff --exit-code action/dist prune/dist report/dist
-          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist report/dist)"
+          git diff --exit-code action/dist prune/dist report/dist ci-report/dist
+          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist report/dist ci-report/dist)"
       # Windows has no released stoop binary.
       - name: Build and check bundles (Windows)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           (cd action && npm ci && npm run build)
-          git diff --exit-code action/dist prune/dist report/dist
-          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist report/dist)"
+          git diff --exit-code action/dist prune/dist report/dist ci-report/dist
+          test -z "$(git ls-files --others --exclude-standard -- action/dist prune/dist report/dist ci-report/dist)"
       - name: Test
         if: runner.os != 'Windows'
         working-directory: action
@@ -83,9 +86,65 @@ jobs:
         working-directory: action
         run: npm test
 
+  ci_report_roundtrip:
+    name: CI report artifact round trip
+    needs: [action, e1_build, e1_prime, e1_check, e1_check_logs, e1_record, e1_scope_check, e1_verify, e1_report_line, e1_report_send, e1_report_check]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.e1_build.outputs.binary_artifact }}
+          path: target/release
+      - run: |
+          chmod +x target/release/stoop
+          echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
+      - name: Create current attempt report
+        id: report
+        uses: ./ci-report
+        with:
+          binary: ${{ github.workspace }}/target/release/stoop
+          retention-days: '1'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: stoop-ci-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-report-roundtrip
+      - name: Check downloaded report
+        # Each attempt must verify its own upload, even when the source tree is unchanged.
+        shell: stoop sh --always {0}
+        env:
+          REPORT_DIR: ${{ runner.temp }}/ci-report-roundtrip
+          ARTIFACT_ID: ${{ steps.report.outputs.artifact-id }}
+        run: |
+          node --input-type=module -e '
+            import {readFileSync, readdirSync} from "node:fs";
+            import {join} from "node:path";
+            import assert from "node:assert/strict";
+            const dir = process.env.REPORT_DIR;
+            assert.deepEqual(readdirSync(dir).sort(), ["stoop-ci-report.html", "stoop-ci-report.json"]);
+            const report = JSON.parse(readFileSync(join(dir, "stoop-ci-report.json")));
+            assert.equal(report.runs.length, 1);
+            assert.equal(String(report.runs[0].id), process.env.GITHUB_RUN_ID);
+            assert.equal(String(report.runs[0].attempt), process.env.GITHUB_RUN_ATTEMPT);
+            assert.ok(report.runs[0].pending >= 1);
+            const s = report.runs[0].savings;
+            assert.equal(s.realized_ms, s.planner_ms + s.post_launch_ms);
+            assert.match(readFileSync(join(dir, "stoop-ci-report.html"), "utf8"), /<html/i);
+            assert.match(process.env.ARTIFACT_ID, /^[1-9][0-9]*$/);
+          '
+
   e1_build:
     name: E1 build
     runs-on: ubuntu-latest
+    outputs:
+      binary_artifact: stoop-e1-${{ github.run_attempt }}
     permissions:
       contents: read
     steps:

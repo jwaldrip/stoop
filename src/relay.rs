@@ -43,6 +43,7 @@ struct Startup {
     curl: PathBuf,
     request_url: Option<String>,
     request_token: Option<String>,
+    fixed_token: Option<String>,
 }
 
 pub(crate) fn command(args: &[OsString]) -> i32 {
@@ -80,7 +81,9 @@ pub(crate) fn command(args: &[OsString]) -> i32 {
 }
 
 fn socket_path() -> Result<PathBuf, String> {
-    let root = std::env::var_os("RUNNER_TEMP").ok_or("RUNNER_TEMP is not set")?;
+    let root = std::env::var_os("RUNNER_TEMP")
+        .or_else(|| std::env::var_os("STOOP_JOB_TEMP"))
+        .ok_or("RUNNER_TEMP or STOOP_JOB_TEMP is not set")?;
     Ok(PathBuf::from(root).join("stoop/relay.sock"))
 }
 
@@ -107,6 +110,7 @@ fn start(url: &OsStr) -> Result<(), String> {
         curl: resolve_curl()?,
         request_url: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL"),
         request_token: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+        fixed_token: crate::run::pass_token_value().and_then(|value| value.into_string().ok()),
     };
     let executable = std::env::current_exe().map_err(|_| "cannot locate stoop")?;
     let mut command = Command::new(executable);
@@ -128,6 +132,11 @@ fn start(url: &OsStr) -> Result<(), String> {
                 .request_token
                 .as_ref()
                 .is_some_and(|v| contains(bytes, v.as_bytes()))
+            || startup
+                .fixed_token
+                .as_ref()
+                .is_some_and(|v| contains(bytes, v.as_bytes()))
+            || key == "STOOP_PASS_TOKEN"
         {
             command.env_remove(key);
         }
@@ -298,8 +307,11 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         return Err("curl is unavailable".into());
     }
     let credentials = match (startup.request_url, startup.request_token) {
-        (Some(url), Some(token)) => Some(Credentials::from_parts(url, token)),
-        _ => None,
+        (Some(url), Some(token)) => Some(Auth::Github(Credentials::from_parts(url, token))),
+        _ => startup
+            .fixed_token
+            .filter(|value| valid_fixed_token(value))
+            .map(Auth::Fixed),
     };
     let state = crate::journal::JobState::open()?;
     let guard = state.lock()?;
@@ -485,16 +497,42 @@ fn peer(stream: &UnixStream) -> Option<i32> {
     credentials.same_uid.then_some(credentials.pid.unwrap_or(0))
 }
 
+enum Auth {
+    Github(Credentials),
+    Fixed(String),
+}
+
+fn valid_fixed_token(value: &str) -> bool {
+    value.len() <= 8192
+        && value.split('.').count() == 3
+        && value.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
 struct Service {
     origin: String,
     curl: PathBuf,
-    credentials: Option<Credentials>,
+    credentials: Option<Auth>,
     token: Mutex<Option<(String, Instant)>>,
 }
 
 impl Service {
     fn bearer(&self, deadline: Instant, refresh: bool) -> Result<String, &'static str> {
         let credentials = self.credentials.as_ref().ok_or("unauthenticated")?;
+        let credentials = match credentials {
+            Auth::Fixed(value) => {
+                return if refresh {
+                    Err("unauthenticated")
+                } else {
+                    Ok(value.clone())
+                }
+            }
+            Auth::Github(credentials) => credentials,
+        };
         let mut token = self.token.lock().map_err(|_| "unavailable")?;
         if !refresh {
             if let Some((value, until)) = token.as_ref() {
@@ -1666,6 +1704,39 @@ mod tests {
         (origin, thread)
     }
 
+    #[test]
+    fn fixed_bearer_is_validated_and_never_refreshed() {
+        assert!(valid_fixed_token("header.payload.signature"));
+        for value in ["", "a.b", "a..c", "a.b.c.d", "a.b.c=", "a.b c.d"] {
+            assert!(!valid_fixed_token(value));
+        }
+        assert!(!valid_fixed_token(&format!("{}.b.c", "a".repeat(8190))));
+        let (origin, server) = fake_service(401, Duration::ZERO);
+        let service = Service {
+            origin,
+            curl: resolve_curl().unwrap(),
+            credentials: Some(Auth::Fixed("header.payload.signature".into())),
+            token: Mutex::new(None),
+        };
+        assert!(matches!(
+            service.api(
+                "POST",
+                "/v1/passes:find",
+                &json!({}),
+                Instant::now() + CALL_TIMEOUT
+            ),
+            Err("unauthenticated")
+        ));
+        let request = server.join().unwrap();
+        let authorization = format!(
+            "authorization: bearer {}",
+            ["header", "payload", "signature"].join(".")
+        );
+        assert!(String::from_utf8_lossy(&request)
+            .to_ascii_lowercase()
+            .contains(&authorization));
+    }
+
     fn fake_body(status: u16, body: String) -> (String, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -1686,10 +1757,10 @@ mod tests {
         let service = Arc::new(Service {
             origin,
             curl: resolve_curl().unwrap(),
-            credentials: Some(Credentials::from_parts(
+            credentials: Some(Auth::Github(Credentials::from_parts(
                 "fixture-url".into(),
                 "fixture-token".into(),
-            )),
+            ))),
             token: Mutex::new(Some((
                 "header.payload.signature".into(),
                 Instant::now() + Duration::from_secs(60),
@@ -1734,6 +1805,7 @@ mod tests {
             proof_hash: "1".repeat(64),
             created: 1,
             duration_ms: None,
+            repair_logless: false,
         }
     }
 

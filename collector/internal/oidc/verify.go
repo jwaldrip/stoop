@@ -19,13 +19,17 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 )
 
-const issuer = "https://token.actions.githubusercontent.com"
-const jwksURL = issuer + "/.well-known/jwks"
-const maxToken = 8192
-const maxKeys = 65536
+const (
+	issuer   = "https://token.actions.githubusercontent.com"
+	jwksURL  = issuer + "/.well-known/jwks"
+	maxToken = 8192
+	maxKeys  = 65536
+)
 
-var ErrInvalid = errors.New("invalid token")
-var ErrUnavailable = errors.New("identity keys unavailable")
+var (
+	ErrInvalid     = errors.New("invalid token")
+	ErrUnavailable = errors.New("identity keys unavailable")
+)
 
 type Verifier struct {
 	audience, url        string
@@ -80,6 +84,7 @@ func object(data []byte) (map[string]json.RawMessage, error) {
 	}
 	return result, nil
 }
+
 func stringClaim(fields map[string]json.RawMessage, name string) (string, error) {
 	var value string
 	raw := fields[name]
@@ -88,6 +93,7 @@ func stringClaim(fields map[string]json.RawMessage, name string) (string, error)
 	}
 	return value, nil
 }
+
 func integerClaim(fields map[string]json.RawMessage, name string) (int64, error) {
 	var value int64
 	raw := fields[name]
@@ -99,6 +105,7 @@ func integerClaim(fields map[string]json.RawMessage, name string) (int64, error)
 
 type Identity struct {
 	Repository, RepositoryID, OwnerID, CheckRunID string
+	Visibility                                    string
 	WorkflowRef, JobWorkflowRef, Ref, EventName   string
 	RunID, RunAttempt, WorkflowSHA, SHA, Actor    string
 	ExpiresAt                                     int64
@@ -205,11 +212,12 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	if rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) != nil {
 		return zero, ErrInvalid
 	}
-	var workflowRef, jobWorkflowRef, ref, eventName, runID, runAttempt, workflowSHA, sha, actor string
+	var workflowRef, jobWorkflowRef, ref, eventName, runID, runAttempt, workflowSHA, sha, actor, visibility string
 	for name, value := range map[string]*string{
 		"workflow_ref": &workflowRef, "job_workflow_ref": &jobWorkflowRef,
 		"ref": &ref, "event_name": &eventName, "run_id": &runID,
 		"run_attempt": &runAttempt, "workflow_sha": &workflowSHA, "sha": &sha, "actor": &actor,
+		"repository_visibility": &visibility,
 	} {
 		if _, exists := fields[name]; exists {
 			*value, err = stringClaim(fields, name)
@@ -218,9 +226,11 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 			}
 		}
 	}
-	return Identity{Repository: repo, RepositoryID: repoID, OwnerID: ownerID, CheckRunID: checkRunID,
+	return Identity{
+		Repository: repo, RepositoryID: repoID, OwnerID: ownerID, CheckRunID: checkRunID, Visibility: visibility,
 		WorkflowRef: workflowRef, JobWorkflowRef: jobWorkflowRef, Ref: ref, EventName: eventName,
-		RunID: runID, RunAttempt: runAttempt, WorkflowSHA: workflowSHA, SHA: sha, Actor: actor, ExpiresAt: exp}, nil
+		RunID: runID, RunAttempt: runAttempt, WorkflowSHA: workflowSHA, SHA: sha, Actor: actor, ExpiresAt: exp,
+	}, nil
 }
 
 type jwk struct {

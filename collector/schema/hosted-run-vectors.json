@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "mode": "private",
+  "run": {"id": 123, "attempt": 1, "workflow_id": 456, "head_sha": "0123456789abcdef0123456789abcdef01234567", "event": "pull_request", "ref_kind": "pull_request", "pr_number": 7, "started_at": 1700000000, "updated_at": 1700000300, "conclusion": "success"},
+  "totals": {"jobs": 2, "tracked": 1, "partial": 1, "unavailable": 0, "untracked": 0, "not_run": 0, "pending": 0, "commands": 3, "skipped": 1, "ran": 1, "exited_early": 1, "failed": 0, "command_ms": 16000, "lookup_ms": 300, "runner_ms": 210000},
+  "savings": {"realized_ms": 7000, "planner_ms": 5000, "post_launch_ms": 2000, "projected_ms": 9000, "overlap_commands": 0, "unknown": 0, "unverified": 0, "conflicts": 0},
+  "commands": [{"cmd": "0123456789abcdef0123456789abcdef", "decision": "skip", "ms": null, "lookup_ms": 100, "prior_ms": 5000}],
+  "truncated": false
+}
