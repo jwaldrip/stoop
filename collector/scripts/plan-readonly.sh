@@ -57,11 +57,12 @@ if [[ $root == runtime ]]; then
   if [[ ${TF_VAR_reports_provisioned:-false} == false ]]; then
     export TF_VAR_reports_repositories=""
   fi
-  # A JSON var file preserves the boolean type in the plan consumed by check-plan.py.
-  printf '{"passes_provisioned": %s}\n' "${STOOP_PASSES_PROVISIONED:-false}" > "$dir/passes.tfvars.json"
+  # Terraform records environment inputs as strings in the plan JSON.
+  printf '{"passes_provisioned": %s, "reports_provisioned": %s}\n' \
+    "${STOOP_PASSES_PROVISIONED:-false}" "${TF_VAR_reports_provisioned:-false}" > "$dir/provisioning.tfvars.json"
   # No image has been pushed yet. This sentinel is never deployed.
   args+=(-var="image=us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@sha256:0000000000000000000000000000000000000000000000000000000000000000" -var="commit_sha=$GITHUB_SHA"
-         -var="project_number=$METRICS_GCP_PROJECT_NUMBER" -var-file="$dir/passes.tfvars.json")
+         -var="project_number=$METRICS_GCP_PROJECT_NUMBER" -var-file="$dir/provisioning.tfvars.json")
 fi
 terraform -chdir="$module" plan -json -input=false -no-color -lock=false "${args[@]}" -out="$dir/plan.tfplan" > "$log" 2>&1 || {
   echo 'Read-only Terraform plan failed; no state or plan was published.' >&2

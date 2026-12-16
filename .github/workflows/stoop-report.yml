@@ -1,0 +1,30 @@
+name: Stoop run history
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  history:
+    # Only the default branch's pinned reporter runs here. Never check out the source revision.
+    if: >-
+      vars.STOOP_HISTORY_ENABLED == 'true' &&
+      github.repository == 'jwaldrip/stoop' && github.repository_id == '1461965814' &&
+      github.event.repository.private == false &&
+      github.event.workflow_run.repository.id == github.event.repository.id &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      contains(fromJSON('["pull_request","merge_group","push"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    steps:
+      - uses: jwaldrip/stoop/ci-report@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
+        with:
+          publish: public
+          publish-commands: 'true'

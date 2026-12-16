@@ -132,7 +132,7 @@
       actions: read
       contents: read
     steps:
-      - uses: jwaldrip/stoop/ci-report@&lt;release-commit-sha&gt;
+      - uses: jwaldrip/stoop/ci-report@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
         with:
           retention-days: '7'</code></pre>
 <p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
@@ -146,7 +146,7 @@
 <p>Badge claims use the collector's <code>PUBLIC_ORIGIN</code> as the token audience; the hosted collector's is <code>https://metrics.stoop.build</code>. Denied repositories and owners cannot claim badges. Deletion uses the required <code>DELETE_AUDIENCE</code>, a distinct HTTPS URL configured on the collector, and is off on the hosted collector. Tokens can be reused while accepted, including up to 60 seconds after expiration, so treat them as credentials.</p>
 <p>Since-launch totals report whether their history is complete. After a long interruption, old reports may have expired before they could be counted. The response marks those days as unverified and reports pending days still being recovered. The last 30 days remain separate.</p>
 <h3 id="report-action">Report jobs without an OIDC token</h3>
-<p>Jobs without <code>id-token: write</code> print their unsent counts as a metrics line. Add the following as <code>.github/workflows/stoop-report.yml</code>, replacing the workflow names and runner label with those used by your repository. Pin the action to the v0.18.0 release commit SHA when available. GitHub runs this workflow from the default branch, not from pull request code. See <a href="privacy.html#reporter">reporter privacy</a>.</p>
+<p>Jobs without <code>id-token: write</code> print their unsent counts as a metrics line. Add the following as <code>.github/workflows/stoop-report.yml</code>, replacing the workflow names and runner label with those used by your repository. Pin the action to a published release commit as shown below. GitHub runs this workflow from the default branch, not from pull request code. See <a href="privacy.html#reporter">reporter privacy</a>.</p>
 <pre><code>name: stoop report
 
 # Sends the stoop counts of this repository's CI jobs to https://metrics.stoop.build after each CI run.
@@ -175,7 +175,7 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: jwaldrip/stoop/report@a1d92c30808106ded53e4ab19465766fa5f3d659 # v0.18.0
+      - uses: jwaldrip/stoop/report@b4a005e6529c01227ff5c541a949f2f7f0621429 # v0.19.0
         with:
           claim: true</code></pre>
 <p>Download the <code>stoop-badge</code> artifact to get the badge address, add it to the README, then remove <code>claim: true</code>. The address is unlisted, not secret; anyone with it can read the badge and its JSON counters.</p>
