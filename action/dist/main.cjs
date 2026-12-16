@@ -115188,7 +115188,7 @@ async function setup(options) {
     identityEnv,
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : "300"
   };
-  if (env.RUNNER_OS !== "Windows") {
+  if (env.RUNNER_OS !== "Windows" && process.platform !== "win32") {
     await (0, import_promises10.mkdir)(base, { mode: 448 }).catch((error2) => {
       if (error2.code !== "EEXIST") throw error2;
     });

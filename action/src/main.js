@@ -371,7 +371,7 @@ export async function setup(options) {
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
     matrix, identityEnv,
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
-  if (env.RUNNER_OS !== 'Windows') {
+  if (env.RUNNER_OS !== 'Windows' && process.platform !== 'win32') {
     await mkdir(base, {mode: 0o700}).catch((error) => {
       if (error.code !== 'EEXIST') throw error;
     });

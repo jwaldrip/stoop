@@ -21,8 +21,10 @@ def check(paths, published_release, release_commit=None):
     count = 0
     for path in paths:
         for match in ACTION.finditer(path.read_text(encoding="utf-8")):
-            count += 1
             subaction, ref, version = match.groups()
+            if subaction and not ref:
+                continue
+            count += 1
             if subaction and re.fullmatch(r"[0-9a-f]{40}", ref) and version:
                 if not published_release(version) or release_commit is None or release_commit(version) != ref:
                     errors.append(f"{path}: {subaction} pin does not match published {version}")
