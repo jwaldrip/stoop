@@ -115188,6 +115188,19 @@ async function setup(options) {
     identityEnv,
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : "300"
   };
+  if (env.RUNNER_OS !== "Windows") {
+    await (0, import_promises10.mkdir)(base, { mode: 448 }).catch((error2) => {
+      if (error2.code !== "EEXIST") throw error2;
+    });
+    const stat2 = await (0, import_promises10.lstat)(base);
+    if (!stat2.isDirectory() || stat2.isSymbolicLink() || stat2.uid !== process.getuid()) {
+      throw new Error("stoop temporary directory is not owned by the runner");
+    }
+    await (0, import_promises10.chmod)(base, 448);
+    if (env.STOOP_REPORT === void 0 && !env.DO_NOT_TRACK && resolved.mode !== "off" && /^https:\/\/github\.com\/?$/i.test(env.GITHUB_SERVER_URL ?? "")) {
+      console.log("stoop: this job's counts go to https://metrics.stoop.build when the job ends; STOOP_REPORT=off or DO_NOT_TRACK=1 stops it (https://stoop.build/docs/privacy.html)");
+    }
+  }
   await clearStore(store);
   let state3;
   try {

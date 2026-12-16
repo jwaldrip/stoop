@@ -1,0 +1,35 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp, rm, writeFile} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {report, collectorOrigin} from '../src/report.js';
+import {projectFor} from '../src/lib/metrics-line.js';
+
+const body = () => JSON.stringify({v: 1, source: 'github-actions', report: '0'.repeat(32), seq: 1, project: projectFor('owner/repo'), checks: 1, skipped: 0, skipped_unknown: 0, saved_ms: 0, overhead_ms: 0, largest_saved_ms: 0, longest_unchanged_s: 0, inputs_checked: 0});
+
+test('reports one job from the correct attempt with its check run id', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-test-'));
+  try {
+    const eventFile = path.join(dir, 'event.json');
+    await writeFile(eventFile, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {id: 12, run_attempt: 3, head_repository: {full_name: 'owner/repo'}}}));
+    const seen = [];
+    const summary = {addTable() { return this; }, async write() {}};
+    const coreApi = {getInput: () => '', warning() {}, summary, async getIDToken(audience) { seen.push(audience); return 'oidc'; }};
+    const fetcher = async (url, options) => {
+      url = String(url); seen.push(url);
+      if (url.includes('/attempts/3/jobs')) return Response.json({jobs: [{id: 22, status: 'completed', conclusion: 'success', steps: [{name: 'stoop run'}], check_run_url: 'https://api.github.com/repos/owner/repo/check-runs/42'}]});
+      if (url.includes('/jobs/22/logs')) return new Response(`stoop: metrics-v1 ${body()}\n`);
+      assert.equal(options.headers['X-Stoop-Source-Check-Run-Id'], '42');
+      return new Response(null, {status: 204});
+    };
+    const result = await report({env: {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_REPOSITORY: 'owner/repo'}, coreApi, fetcher});
+    assert.equal(result.reported, 1);
+    assert.ok(seen.includes('https://metrics.stoop.build/v1/reports'));
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('rejects non-loopback HTTP collectors', () => {
+  assert.throws(() => collectorOrigin('http://example.com'));
+  assert.equal(collectorOrigin('http://127.0.0.1:3000'), 'http://127.0.0.1:3000');
+});

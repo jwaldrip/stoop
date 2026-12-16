@@ -18,6 +18,14 @@ class DocumentationRefsTest(unittest.TestCase):
     def test_sha_rejected(self):
         self.assertTrue(self.check_text("uses: jwaldrip/stoop@" + "a" * 40))
 
+    def test_subaction_pin_matches_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "page.html"
+            sha = "a" * 40
+            path.write_text(f"uses: jwaldrip/stoop/report@{sha} # v0.5.1", encoding="utf-8")
+            self.assertEqual(check([path], lambda tag: True, lambda tag: sha), [])
+            self.assertTrue(check([path], lambda tag: True, lambda tag: "b" * 40))
+
     def test_missing_release_rejected(self):
         self.assertTrue(self.check_text("uses: jwaldrip/stoop@v99.0.0"))
 

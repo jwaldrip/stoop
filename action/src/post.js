@@ -221,6 +221,18 @@ export async function finish(options) {
     // The outputs store this job chose is not the one an environment file may have named since.
     if (state.outputs) env = {...env, STOOP_OUTPUTS_STORE: state.outputs.store};
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
+    if (env.STOOP_REPORT === undefined && env.RUNNER_OS !== 'Windows') {
+      await attempt(coreApi, 'report', async () => {
+        const result = await runBinary(state.file, ['report', '--quiet'], {
+          env: childEnv(env, {oidc: true}), timeout: COMMAND_TIMEOUT_MS, windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        for (const line of result.stdout.split(/\r?\n/)) {
+          if (/^stoop: metrics-v1 \{[^\r\n]*\}$/.test(line)) console.log(line);
+        }
+        echo({stderr: result.stderr});
+      });
+    }
     if (state.role !== 'record') return;
     await attempt(coreApi, 'prune', () => run(state.file, ['prune', '--local', '--max-age', '7d', '--max-size', `${MAX_STORE_MIB}M`], env));
     await attempt(coreApi, 'prune outputs', () => run(state.file, ['prune', '--outputs'], env));

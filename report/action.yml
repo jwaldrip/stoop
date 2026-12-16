@@ -1,0 +1,21 @@
+name: stoop report
+description: Send stoop job counts from a completed workflow run
+inputs:
+  github-token:
+    description: GitHub token with actions read permission
+    default: ${{ github.token }}
+  claim:
+    description: Upload a one-day badge address artifact
+    default: 'false'
+  api-reserve:
+    description: Stop reading logs below this API quota
+    default: '300'
+  max-jobs:
+    description: Maximum jobs to inspect
+    default: '256'
+  collector-origin:
+    description: Metrics collector origin
+    default: https://metrics.stoop.build
+runs:
+  using: node24
+  main: dist/main.cjs

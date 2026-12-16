@@ -1,0 +1,5 @@
+[
+  {"valid":true,"body":"{\"v\":1,\"source\":\"github-actions\",\"report\":\"00000000000000000000000000000000\",\"seq\":1,\"project\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"checks\":1,\"skipped\":0,\"skipped_unknown\":0,\"saved_ms\":0,\"overhead_ms\":0,\"largest_saved_ms\":0,\"longest_unchanged_s\":0,\"inputs_checked\":0}"},
+  {"valid":false,"body":"{\"v\":1}"},
+  {"valid":false,"body":"not json"}
+]

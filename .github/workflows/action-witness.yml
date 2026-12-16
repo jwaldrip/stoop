@@ -9,6 +9,8 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  STOOP_REPORT: "off"
 jobs:
   witness:
     name: 'expected failure: a step fails before the post step'

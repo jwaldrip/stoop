@@ -114320,6 +114320,20 @@ async function finish(options) {
     }
     if (state3.outputs) env = { ...env, STOOP_OUTPUTS_STORE: state3.outputs.store };
     await attempt(coreApi, "summary", () => summarize(state3, env, coreApi));
+    if (env.STOOP_REPORT === void 0 && env.RUNNER_OS !== "Windows") {
+      await attempt(coreApi, "report", async () => {
+        const result = await runBinary(state3.file, ["report", "--quiet"], {
+          env: childEnv(env, { oidc: true }),
+          timeout: COMMAND_TIMEOUT_MS,
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024
+        });
+        for (const line of result.stdout.split(/\r?\n/)) {
+          if (/^stoop: metrics-v1 \{[^\r\n]*\}$/.test(line)) console.log(line);
+        }
+        echo({ stderr: result.stderr });
+      });
+    }
     if (state3.role !== "record") return;
     await attempt(coreApi, "prune", () => run(state3.file, ["prune", "--local", "--max-age", "7d", "--max-size", `${MAX_STORE_MIB}M`], env));
     await attempt(coreApi, "prune outputs", () => run(state3.file, ["prune", "--outputs"], env));
