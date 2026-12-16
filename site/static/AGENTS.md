@@ -42,8 +42,8 @@ Options go before `--`. Everything after `--` is the command. Useful options:
 - `--key NAME` names the proof. By default it is derived from the command, the arguments and the directory.
 - `--root DIR` sets the repository root. By default it is the nearest directory with `.git`.
 - `--probe CMD` checks external state. Its output must match for a skip.
-- `--allow-network` is accepted for compatibility and has no effect. Use a probe for external state.
-- `--observer auto` uses the overlay and, on Linux x86-64 and arm64, falls back to the ptrace tracer when the overlay cannot start. `--observer overlay` never falls back; `--observer ptrace` forces the tracer. A proof from one observer is never read as a proof from the other.
+- The overlay doesn't observe network traffic. Use `--probe` when external state can change the result. With the Linux fallback, `--allow-network` or a probe permits recording despite a network or local-service connection.
+- Stoop tries the overlay first. On Linux x86-64 and arm64 it falls back to the ptrace tracer if no overlay tier starts the command. The proof names the observer. See https://stoop.build/docs/how-it-works.html#trace.
 - `--max-age DUR` makes a proof stop counting after DUR. The default is `7d`.
 - `--ignore PATTERN` and `.stoopignore` list paths whose reads do not count.
 - `--env-mention-ignore PATTERN` stops matching input files being read for variable names. They stay inputs.
@@ -81,7 +81,11 @@ The decision appears on stderr. A separate line reports savings after a skip fin
 
 A failed run writes no new proof. Prior proofs normally remain; if a forced recording run matched a proof and then failed, stoop drops the key's local proofs. `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.
 
-Linux uses FUSE or NFS; macOS uses NFS. On macOS, another process working exactly in the repository root prevents recording. Use `shell: stoop sh {0}` for a CI step, or start stoop from a subfolder with `--root` naming the repository, with no other process working in the root. Windows source builds use SMB on build 26100 or later, but there is no Windows release binary yet: https://github.com/jwaldrip/stoop/issues/320 tracks paths that can bypass the mapped drive. When a mount refuses cleanly before the command starts, stoop runs the command once without a proof and returns its exit status; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.
+Linux uses FUSE or NFS; macOS uses NFS. On macOS, another process working exactly in the repository root prevents recording. Use `shell: stoop sh {0}` for a CI step, or start stoop from a subfolder with `--root` naming the repository, with no other process working in the root.
+
+Windows source builds use SMB on build 26100 or later, but there is no Windows release binary yet: https://github.com/jwaldrip/stoop/issues/320 tracks paths that can bypass the mapped drive.
+
+If no overlay tier starts the command, Linux x86-64 and arm64 try the ptrace tracer. If it cannot start, or the overlay cannot start on macOS or Windows, stoop runs the command once without a proof and returns its exit status. If a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.
 
 Use `explain` to see the decision without launching the command. It checks local proofs only; configured probes can run. It exits 0 for a skip and 1 for a run.
 
@@ -97,7 +101,11 @@ Only `stoop plan --ci` can use the Action's peer relay for job planning. It requ
 
 In a private repository the Action shares each successful command across refs, with its logs and output bundles (at most 8 MiB, kept one day by default). Reading needs `permissions: actions: read`. A public repository shares only with `relay: on`, because the payload holds plaintext command lines, paths and logs. `relay: off` turns it off. A racing Linux namespace command can exit early on a verified pass before it prints or writes. Windows runners do not share. See https://stoop.build/docs/ci.html#relay.
 
-On GitHub-hosted Ubuntu 24.04 and 26.04 (current `ubuntu-latest`), stoop records out of the box with `fuse-sudo`. On stock Ubuntu 24.04 and 26.04, unprivileged user namespaces are restricted (`kernel.apparmor_restrict_unprivileged_userns=1`), so inside an unprivileged sandbox without sudo, `fuse-userns` cannot start and stoop falls back cleanly to running once without a proof when no unprivileged fallback tier can record; controlled runner testing succeeded only where the runner administrator provisioned a different user-namespace policy. Do not weaken host kernel security settings as a workaround. On tested Ubuntu 26.04 images, forced unprivileged `fuse-host` runs the command once and fails to record with `overlay teardown or observation failed: Operation not permitted (os error 1)`, leaving nothing mounted, unlike Ubuntu 24.04 controls; automatic unmount cleanup is retained (https://github.com/jwaldrip/stoop/issues/352), affecting only 26.04 hosts with neither usable user namespaces nor passwordless sudo. `ubuntu-slim` cannot start the overlay, so commands run without proofs there.
+On GitHub-hosted Ubuntu 24.04 and 26.04 (current `ubuntu-latest`), stoop records out of the box with `fuse-sudo`. On stock Ubuntu 24.04 and 26.04, unprivileged user namespaces are restricted (`kernel.apparmor_restrict_unprivileged_userns=1`), so `fuse-userns` cannot start inside an unprivileged sandbox without sudo. Controlled runner testing succeeded only where the runner administrator provisioned a different user-namespace policy. Do not weaken host kernel security settings as a workaround.
+
+On tested Ubuntu 26.04 images, forced unprivileged `fuse-host` runs the command once and fails to record with `overlay teardown or observation failed: Operation not permitted (os error 1)`, leaving nothing mounted, unlike Ubuntu 24.04 controls. Automatic unmount cleanup is retained (https://github.com/jwaldrip/stoop/issues/352); this affects only 26.04 hosts with neither usable user namespaces nor passwordless sudo.
+
+`ubuntu-slim` cannot start the overlay. On Linux x86-64 and arm64, stoop tries the tracer if no overlay tier starts the command; if that cannot start either, the command runs once without a proof.
 
 For GitHub Actions, GitLab CI, CircleCI and Buildkite, use https://stoop.build/docs/ci.html#shared-passes for a customer-deployed pass service. The service checks the issuer, audience and project identity. Only give trusted jobs access. Use the default checkout store with a fresh runner. GitHub can also use its native cache and artifacts without that service. The hosted metrics collector never stores passes.
 
@@ -123,7 +131,7 @@ Shell expansion before stoop runs can change arguments, tracked files remain inp
 
 The overlay's limits include:
 
-- The network. A network-dependent run can be recorded and skipped; use a probe when external state can change the result.
+- The network. An overlay run can be recorded and skipped even when it uses the network; use a probe when external state can change the result. The tracer refuses to record network or local-service connections unless `--allow-network` or a `--probe` is supplied.
 - The clock and randomness. A proof expires after 7 days by default. `STOOP_FULL=1` re-runs everything without skipping.
 - Files outside the repository, including toolchains, and changes made by another process during the run.
 - The repository root's directory listing, permission bits other than the execute bit, owners, timestamps, free space, filesystem type, the checkout's absolute path and hard-link relationships.

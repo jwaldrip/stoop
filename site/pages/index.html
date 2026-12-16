@@ -107,10 +107,10 @@ proof 1 (0s ago):
 <section class="flock" id="why">
   <img src="images/02-murmuration.webp" srcset="images/02-murmuration-800.webp 800w, images/02-murmuration.webp 1536w" sizes="100vw" width="1536" height="1024" loading="lazy" alt="A murmuration of thousands of starlings over a frosted marsh, and one peregrine diving at a single bird at its edge." data-chrome-lightbox>
   <div class="over">
-    <h2>Most of a pipeline has nothing new to say.</h2>
+    <h2>Run the checks that changed.</h2>
     <div>
-      <p>CI reruns every step on every push. Most of those steps read the same files they read last time and reach the same answer. When agents push all day, that waste compounds.</p>
-      <p>stoop picks out the step whose inputs moved and lets the rest stay folded.</p>
+      <p>A CI run can repeat checks whose inputs haven't changed. stoop records what each command reads and checks those inputs before running it again.</p>
+      <p>When a proof matches, the command skips. When it doesn't, the command runs.</p>
     </div>
   </div>
 </section>
@@ -119,8 +119,8 @@ proof 1 (0s ago):
   <div class="top">
     <img src="images/03-ledge-800.webp" srcset="images/03-ledge-800.webp 800w, images/03-ledge.webp 1536w" sizes="(max-width: 900px) 100vw, 55vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a limestone ledge, eye fixed on the valley far below." data-chrome-lightbox>
     <div>
-      <h2>It watches what commands read.</h2>
-      <p>Declared inputs drift. Someone adds a config file or a script reads an environment variable, and the cache key never hears about it. stoop observes the tracked files a command reads through its mount.</p>
+      <h2>See what a command reads.</h2>
+      <p>A cache key can miss a new config file or an environment variable. stoop observes tracked files a command reads through its mount and checks relevant environment values.</p>
     </div>
   </div>
   <div class="beats" data-tabs>
@@ -128,7 +128,7 @@ proof 1 (0s ago):
       <button role="tab" id="b1" aria-controls="q1" aria-selected="true"><span class="n">01</span><span><b>Watch</b><span class="d">Repository requests through a filesystem overlay.</span></span></button>
       <button role="tab" id="b2" aria-controls="q2" aria-selected="false" tabindex="-1"><span class="n">02</span><span><b>Record</b><span class="d">A proof of the passing run's tracked inputs.</span></span></button>
       <button role="tab" id="b3" aria-controls="q3" aria-selected="false" tabindex="-1"><span class="n">03</span><span><b>Compare</b><span class="d">Check recorded inputs; skip only on a match.</span></span></button>
-      <button role="tab" id="b4" aria-controls="q4" aria-selected="false" tabindex="-1"><span class="n">04</span><span><b>When unsure, run</b><span class="d">A rerun is cheap. A missed failure is not.</span></span></button>
+      <button role="tab" id="b4" aria-controls="q4" aria-selected="false" tabindex="-1"><span class="n">04</span><span><b>When unsure, run</b><span class="d">Run when a proof cannot support a skip.</span></span></button>
     </div>
     <div class="panels">
       <div class="panel" role="tabpanel" id="q1" aria-labelledby="b1">
@@ -170,8 +170,8 @@ proof 1 (0s ago):
       </div>
       <div class="panel" role="tabpanel" id="q4" aria-labelledby="b4">
         <h3 class="vh">When unsure, run</h3>
-        <p>A missing or expired proof makes the command run. A clean pre-mount refusal runs the command once without a proof, unsafe observations prevent recording, and an uncertain launch or teardown failure does not retry and can return 1 without a proof.</p>
-        <p>Network activity is outside the overlay. A network-dependent command can still be recorded and skipped, so use a probe when its result depends on external state.</p>
+        <p>A missing or expired proof makes the command run. If the overlay cannot start before launch, Linux x86-64 and arm64 try a tracer. If no observer starts, the command runs once without a proof. An uncertain launch or teardown is never retried and can return 1.</p>
+        <p>The overlay does not track network traffic. The tracer declines network or local-service connections unless allowed or covered by a probe. Use a probe when a result depends on external state.</p>
         <p><a href="docs/blind-spots.html">Blind spots and how to cover them</a></p>
       </div>
     </div>
@@ -201,7 +201,7 @@ proof 1 (0s ago):
     <div class="badges">
       <div>
         <h3>A badge for a README.</h3>
-        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied. Anyone with the address can also read that repository's 30 days of counters as JSON.</p>
+        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied. Anyone with the image link can see that figure, even for a private repository. The link grants no access to run history.</p>
       </div>
       <figure>
         <ul class="samples">
@@ -274,7 +274,7 @@ proof 1 (0s ago):
     </figure>
     <dl class="blind">
       <dt>The network</dt>
-      <dd>A network-dependent run can be recorded and skipped. Use a probe to check the external state it depends on.</dd>
+      <dd>The overlay does not track network activity, so a network-dependent run can be recorded and skipped. Use a probe to check the external state it depends on.</dd>
       <dt>The clock and randomness</dt>
       <dd>Invisible to the overlay. Proofs expire after 7 days, and <code>STOOP_FULL=1</code> re-proves everything.</dd>
       <dt>Files outside the repository</dt>
@@ -287,7 +287,7 @@ proof 1 (0s ago):
 <section class="against" id="compared">
   <div class="intro">
     <h2>Declared inputs, observed inputs.</h2>
-    <p>Build caches have to know what a task depends on. Most are told. stoop finds out. Other tools offer task graphs and, in Bazel's case, remote execution. stoop restores the outputs a command creates. It is one binary around one command, and it sits happily inside any of them.</p>
+    <p>Build caches need to know a task's dependencies. stoop observes them through the overlay and restores outputs a command creates. Other tools offer task graphs and, in Bazel's case, remote execution. stoop wraps a command and can run alongside them.</p>
   </div>
   <table>
     <thead><tr><th scope="col">Tool</th><th scope="col">How it learns what a task depends on</th><th scope="col">What you keep current</th></tr></thead>
@@ -296,7 +296,7 @@ proof 1 (0s ago):
       <tr><th scope="row">Nx</th><td>Hashes a target's inputs: file sets, runtime values and environment variables named in <code>nx.json</code> or project config. <a class="src" href="https://nx.dev/docs/reference/inputs">nx.dev</a></td><td><code>inputs</code> and <code>namedInputs</code></td></tr>
       <tr><th scope="row">Turborepo</th><td>By default hashes every git-tracked file in the package; the <code>inputs</code> key narrows it. <a class="src" href="https://turborepo.dev/docs/crafting-your-repository/configuring-tasks">turborepo.dev</a></td><td><code>inputs</code> globs</td></tr>
       <tr><th scope="row">actions/cache</th><td>You compose the key, usually from <code>hashFiles()</code> over globs you choose. <a class="src" href="https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching">docs.github.com</a></td><td>The key expression</td></tr>
-      <tr class="us"><th scope="row">stoop</th><td>Observes tracked files and names accessed through its overlay.</td><td>Nothing. A <code>.stoopignore</code> for noise, if you want one.</td></tr>
+      <tr class="us"><th scope="row">stoop</th><td>Observes tracked files and names accessed through its overlay.</td><td>Use <code>.stoopignore</code> for noise when needed.</td></tr>
     </tbody>
   </table>
 </section>
@@ -326,8 +326,8 @@ proof 1 (0s ago):
 
 <section class="ahead" id="ahead">
   <div>
-    <h2>Still learning to fly.</h2>
-    <p>Today a skip needs byte-equal inputs. The roadmap loosens that one careful step at a time.</p>
+    <h2>On the roadmap.</h2>
+    <p>Skips currently require byte-equal inputs. The roadmap explores ways to recognize changes that don't affect a result.</p>
     <ol>
       <li><strong>Executable hashing.</strong> Hash executables by what loads, ignoring build ids, timestamps and debug sections.</li>
       <li><strong>Normalized source.</strong> Ignore comment and whitespace edits, per language, keeping directives that change behavior.</li>

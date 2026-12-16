@@ -1,10 +1,12 @@
 <!--meta {"title": "Blind spots", "description": "What the overlay cannot observe, and how probes, expiry and full runs cover some gaps.", "lede": "The overlay sees repository requests. Here are its limits.", "image": "05-fog", "alt": "A peregrine on a dead branch, half lost in valley fog."}-->
 <h2 id="network">The network</h2>
 <p>The overlay does not observe network activity or local-service state. A network-dependent command can be recorded and skipped even when a response changes. Use a probe to check that state, or leave the step unwrapped.</p>
+<p>Under the Linux tracer fallback, a network or local-service connection prevents recording unless you provide <code>--allow-network</code> or a probe. The overlay does not track network traffic, and <code>--allow-network</code> does not change an overlay run. See <a href="how-it-works.html#trace">how fallback works</a>.</p>
+<h3 id="network-probe">Check external state with a probe</h3>
 <p>A probe's output is hashed into the proof and must match before a skip. It runs before the command and again after it; if it fails or changes, the run is not recorded.</p>
 <pre><code><span class="p">$</span> stoop run --probe 'curl -s https://example.com | sha256sum' \
     -- sh -c 'curl -s https://example.com &gt; page.html'</code></pre>
-<p>Choose a probe that checks the state the result actually depends on, such as a registry lockfile hash, a dependency branch's Git revision, or a database schema version. <code>--allow-network</code> remains accepted for compatibility but has no effect.</p>
+<p>Choose a probe that checks the state the result depends on, such as a registry lockfile hash, a dependency branch's Git revision, or a database schema version.</p>
 
 <h2 id="root-listing">Listing the repository root</h2>
 <p>A proof does not record the entry list of the repository root. A command that depends only on which top-level names exist can be skipped when a name appears or disappears.</p>
@@ -34,16 +36,19 @@
 <p>State a service reads on the command's behalf is outside the mount too. Cover external state with a probe, or leave that step unwrapped.</p>
 
 <h2 id="outputs">Output outside the repository</h2>
-<p>stoop checks that what a run wrote inside the repository is still there, or restores explicitly declared outputs when they are absent. It neither tracks nor restores output written elsewhere. A step whose whole job is to produce files outside the repository (publishing, deploying, filling a shared cache) shouldn't be wrapped.</p>
+<p>Stoop checks that outputs inside the repository are still there, or restores explicitly declared outputs when they are absent. It neither tracks nor restores output written elsewhere. Leave publishing, deploying, and steps that only fill a shared cache unwrapped.</p>
 
 <h2 id="restored-outputs">Restored outputs</h2>
 <p>From the lookup's root-state check until the restore has finished, stoop assumes no other process changes the repository tree or the route to the store. A concurrent writer can invalidate the comparison or interfere with cleanup.</p>
 <p>The order of a lookup is fixed: the inputs are checked first, then every <code>--probe</code> runs, then the root states are read, then the restore happens. A probe that leaves a declared root in a state that does not match the record is therefore seen as a root that differs, and the command runs.</p>
 <p>stoop trusts a probe not to change the repository or the route to it. A probe that does can invalidate the checks made before it ran.</p>
+<h3 id="restore-fidelity">What a restore reproduces</h3>
 <p>Restore reproduces file bytes, executable state, directories and safe relative links. It does not reproduce owners, other mode bits, timestamps, ACLs, extended attributes or hard links. Captured outputs are stored in plaintext. Anyone who can read the store can read them.</p>
 <p>A shadow or forced restore plan checks stored objects for existence and size, not content, so shadow can report a would-skip that an on-mode restore rejects when it hashes the objects while staging; the command then runs.</p>
 <p>Restore creates every missing directory on the way to a restored root, including directories that the recorded command did not create.</p>
+<h3 id="restore-parents">Missing parent directories</h3>
 <p>If the recorded command never looked at an existing parent of a declared root (plain <code>mkdir build/out</code> does not; <code>mkdir -p build/out</code> does), the proof does not record that the parent existed. On a checkout without that parent, a skip creates it and restores the root, even where running the command would have failed.</p>
+<h3 id="restore-trust">Store access and recovery</h3>
 <p>A writer who can change both proofs and the outputs store can make a trusted run restore their bytes within the roots that run declares. Keep both stores writable only by trusted jobs. Git sync shares proofs, not output bytes.</p>
 <p>Someone who can write the outputs store but not the proofs can force a refusal or rollback, or hold the store lock. A committed real <code>.stoop</code> directory is used as the store.</p>
 <p>After a crash or power loss during a prune, a later restore may find data missing; it verifies the data, refuses the restore and runs the command.</p>
@@ -54,7 +59,10 @@
 
 <h2 id="recorded-logs">Recorded logs</h2>
 <p>On Unix, stdout and stderr are captured only when neither is a terminal and outputs are enabled. A captured command sees pipes even when its original destination was a file or <code>/dev/null</code>; its <code>isatty</code> results remain false. <code>STOOP_DEBUG</code> lines printed during capture are included. Windows neither captures nor requires a log.</p>
-<p>stoop retains the first 1 MiB and last 3 MiB and reports the omitted bytes. It rejects logs with NUL bytes, workflow add-mask commands, detected secrets, a stream held open by a child beyond two seconds, or a reader that closes early. The secret guard cannot detect every secret, including encoded values and unknown shapes; stored logs are compressed plaintext readable in shared caches. <code>STOOP_CAPTURE_ALLOW</code> can exempt <code>stoop:log</code> from the secret guard.</p>
+<ul>
+  <li>Stoop retains the first 1 MiB and last 3 MiB and reports the omitted bytes. It rejects logs with NUL bytes, workflow add-mask commands, detected secrets, a stream held open by a child beyond two seconds, or a reader that closes early.</li>
+  <li>The secret guard cannot detect every secret, including encoded values and unknown shapes. Stored logs are compressed plaintext readable in shared caches. <code>STOOP_CAPTURE_ALLOW</code> can exempt <code>stoop:log</code> from the secret guard.</li>
+</ul>
 <p>Replay neutralizes workflow commands and strips control characters and escape sequences except SGR color. Annotations and groups are not recreated. Separate stdout and stderr pipes preserve chunk order as observed, not the exact order of the command's writes.</p>
 
 <h2 id="git">Git history</h2>
@@ -68,44 +76,72 @@
 <h2 id="metadata">Metadata</h2>
 <p>Reading a tracked file counts its bytes and execute bit. When the overlay sees only a stat, a lookup or a listing with attributes, stoop can instead check that the path still names a nonempty tracked regular file with the same execute bit. Its bytes must match the Git index in the current checkout. Empty files, unstaged changes and uncertain index matches keep stricter checks.</p>
 <p>The kernel can answer a read past the end of a file without sending the overlay a read request. A data-capable open or an NFS read permission check keeps the file's fingerprint just in case. Only an observed read contributes environment names.</p>
+<h3 id="metadata-excluded">Metadata outside the proof</h3>
 <p>A command that decides from a timestamp or file size alone can skip after a committed edit. If that value matters, use a probe such as <code>--probe 'wc -c &lt; input'</code> for byte length. Permission bits other than the execute bit, owners, free space, filesystem type, the absolute checkout path and relationships between hard links do not count.</p>
-<p>If a file differs from what an earlier recorded run of the same step read, but keeps its size and modification time to the whole second, stoop refuses to record. A tool caching by size and time may have reused the old result. The check needs the earlier proof and its witness in the same store. A first run, a new store, or a store where that proof is gone has no such witness to compare. Reading the whole file in the new run does not exempt it. The command keeps its exit status; touching the file lets a later run record.</p>
+<p>If a file differs from an earlier recorded read of the same step but keeps its size and modification time to the whole second, stoop refuses to record. A tool caching by size and time may have reused the old result. Reading the whole file in the new run does not exempt it.</p>
+<p>The check needs the earlier proof and its witness in the same store. A first run, a new store, or a store where that proof is gone has no witness to compare. The command keeps its exit status; touching the file lets a later run record.</p>
 
 <h2 id="names">Names that are not UTF-8</h2>
 <p>A run that accesses a path whose name is not valid UTF-8 is not recorded. This prevents a later skip from relying on a path the proof cannot represent faithfully.</p>
 
 <h2 id="inherited-input">Inherited input</h2>
-<p>An inherited descriptor for a regular file or a directory inside the repository makes the command run without a proof, and neither reuses nor records one. The message names the descriptor and the path. For example, <code>stoop run -- cmd &gt; out.txt</code> opens the output before stoop starts and runs without a proof. A redirect inside the wrapped command, such as <code>stoop run -- sh -c 'cmd &gt; out.txt'</code>, is unaffected. Terminals, pipes, sockets, <code>/dev/null</code> and files outside the repository change nothing.</p>
+<p>An inherited descriptor for a regular file or directory inside the repository makes the command run without reusing or recording a proof. The message names the descriptor and path.</p>
+<p>For example, <code>stoop run -- cmd &gt; out.txt</code> opens the output before stoop starts and runs without a proof. A redirect inside the wrapped command, such as <code>stoop run -- sh -c 'cmd &gt; out.txt'</code>, is unaffected. Terminals, pipes, sockets, <code>/dev/null</code> and files outside the repository change nothing.</p>
 
 <h2 id="actions">Actions and runner tools</h2>
 <p>Job records compare each downloaded action repository tree with the runner's action copy when the journal opens. Composite actions' nested refs are checked too. A later plan resolves the refs and downloads the trees again. Unsupported entries, missing copies, unresolved refs, and changed contents make the job run.</p>
-<p>The comparison is a snapshot, not continuous monitoring. Files changed while an action executes or after the journal opens are outside it. Committed <code>node_modules</code> are included in the tree; packages installed or modified at runtime are not. The runner's own tool cache, preinstalled actions, system software, and tools downloaded by setup actions can change without changing the action tree. Use pinned tool versions, probes, expiration, and full runs to bound those changes.</p>
+<p>The comparison is a snapshot. Files changed while an action executes or after the journal opens are outside it. Committed <code>node_modules</code> are included in the tree; packages installed or modified at runtime are not.</p>
+<p>The runner's tool cache, preinstalled actions, system software, and tools downloaded by setup actions can change without changing the action tree. Use pinned tool versions, probes, expiration, and full runs to bound those changes.</p>
+<h3 id="action-trust">Runner and action trust</h3>
 <p>Planning assumes the runner would fetch the same GitHub API archive for the resolved commit. Stoop does not inspect a future runner copy, so an action served from a package with different runtime content would not be detected by this check. A digest-pinned <code>docker://</code> image is identified by its digest; stoop does not inspect the image bytes.</p>
 <p>A job record is as trustworthy as the runners that run the protected branch. A runner that keeps state between jobs and also runs untrusted code can mislead the planner, just as it can mislead any CI result. Stoop does not detect this.</p>
 <p>Reusable-workflow jobs remain unplannable. Docker action tags, submodules, Git LFS pointers, symlinks, and unsupported archive entries fail wide rather than supplying an action witness.</p>
 
 <h2 id="blob-ids">Blob ids in planned skips</h2>
-<p>A recorded blob id stands for the bytes the step read. The planner relies on the recorder taking the blob id and the content id from one read of the file. A recorder that broke that pairing could let a planned skip where hashing would run, and the planner would not notice on its own. <code>stoop plan --prefilter check</code> compares both ways for every record it evaluates, so a disagreement fails the job.</p>
-<p>Equal blob ids rest on git's object ids. Git's collision detection refuses objects that carry known SHA-1 collision attacks, and no second-preimage attack on SHA-1 is known. The planner does not check the runner's own configuration for conversions (for example <code>core.autocrlf</code> in the runner's global config); it relies on the runner setup, as hashing does.</p>
-<p>A symbolic link needs no blob id. Its blob is its target text, and checkout does not convert links, so the planner derives the id from the recorded target. A target the recorder decoded lossily is read from the repository instead.</p>
-<p>Recording drops a run's blob ids in the cases described in <a href="how-it-works.html">how it works</a>. The planner then hashes the affected files, so these cost skips and never correctness. Three cases matter most. An untracked file's content never counts as an input, so it never carries an id. A step that writes the index, such as one that runs <code>git add</code> or <code>git commit</code> before the command, drops the ids of its run. A global configuration or attributes file that is a symbolic link, as dotfile managers often make it, declines every blob id in every run. Git must also report its global and attribute sources in <code>git var -l</code>; a Git that does not declines every blob id.</p>
+<p>A recorded blob id stands for the bytes the step read. The planner relies on the recorder taking the blob id and the content id from one read of the file. A recorder that broke that pairing could let a planned skip where hashing would run, and the planner would not notice on its own.</p>
+<ul>
+  <li><code>stoop plan --prefilter check</code> compares both ways for every record it evaluates, so a disagreement fails the job.</li>
+  <li>Equal blob ids rest on git's object ids. Git's collision detection refuses objects that carry known SHA-1 collision attacks, and no second-preimage attack on SHA-1 is known.</li>
+  <li>The planner does not check the runner's configuration for conversions (for example <code>core.autocrlf</code> in the runner's global config); it relies on the runner setup, as hashing does.</li>
+  <li>A symbolic link needs no blob id. Its blob is its target text, and checkout does not convert links, so the planner derives the id from the recorded target. A target the recorder decoded lossily is read from the repository instead.</li>
+</ul>
+<p>Recording drops a run's blob ids in the cases described in <a href="how-it-works.html">how it works</a>. The planner then hashes the affected files, so these cost skips and never correctness.</p>
+<ul>
+  <li>Untracked file content never counts as an input, so it never carries an id.</li>
+  <li>A step that writes the index, such as one that runs <code>git add</code> or <code>git commit</code> before the command, drops its run's ids.</li>
+  <li>A global configuration or attributes file that is a symbolic link, as dotfile managers often make it, declines every blob id in every run.</li>
+  <li>Git must report its global and attribute sources in <code>git var -l</code>; a Git that does not declines every blob id.</li>
+</ul>
 
 <h2 id="changed-placeholder">Legacy changed placeholders</h2>
 <p>Unit mode has been removed. On a miss, stoop removes a quoted <code>'{changed}'</code> placeholder and its owning option before running the full command. See <a href="cli.html#changed-hook">the CLI reference</a>.</p>
 <span id="unit-coupling"></span><span id="unit-env"></span><span id="unit-skips"></span>
 <h2 id="volatile">Environment relevance</h2>
 <p>stoop counts an ordinary name when it appears in the command or a qualifying input, is on the <a href="how-it-works.html#env">implicit runtime list</a>, or is forced with <code>--env NAME</code>. <code>--ignore-env NAME</code> exempts it unless <code>--env</code> also names it.</p>
-<p>CI metadata, including <code>CI</code>, and <code>STOOP_*</code> controls are omitted by default, including from environment dumps and changed-unit hooks. Use <code>--env NAME</code> or <code>STOOP_ENV</code> for a specific dependency, such as <code>GITHUB_SHA</code> in output or <code>GITHUB_EVENT_PATH</code> and its event payload. Alternatively, <code>--enable-ci-env</code> or <code>STOOP_ENABLE_CI_ENV=1</code> restores ordinary relevance for both families, without forcing all names to count. Changing the policy may require a fresh proof.</p>
-<p>Dynamically constructed, encoded or compressed names can be missed, as can variables read by external tools. Use <code>--env NAME</code> to declare those dependencies, or <code>STOOP_ENV_COUNT_ALL=1</code> for unnamed ordinary names. Hook-injected <code>STOOP_CHANGED*</code> and <code>STOOP_UNITS</code> remain command data. <code>STOOP_ENV_SCAN_ALL</code> is accepted but has no effect.</p>
+<p>CI metadata, including <code>CI</code>, and <code>STOOP_*</code> controls are omitted by default, including from environment dumps and changed-unit hooks. Use <code>--env NAME</code> or <code>STOOP_ENV</code> for a specific dependency, such as <code>GITHUB_SHA</code> in output or <code>GITHUB_EVENT_PATH</code> and its event payload.</p>
+<p>Alternatively, <code>--enable-ci-env</code> or <code>STOOP_ENABLE_CI_ENV=1</code> restores ordinary relevance for both families, without forcing all names to count. Changing the policy may require a fresh proof.</p>
+<div class="note"><p>Use <code>--env NAME</code> for names built at runtime, encoded or compressed names and variables read by external tools. Stoop can miss those. Use <code>STOOP_ENV_COUNT_ALL=1</code> to include unnamed ordinary variables.</p></div>
+<p>Hook-injected <code>STOOP_CHANGED*</code> and <code>STOOP_UNITS</code> remain command data. Stoop accepts <code>STOOP_ENV_SCAN_ALL</code> but ignores it.</p>
 <h2 id="macos-services">System services on macOS</h2>
 <p>On macOS, system services can touch files in a checkout while a command runs. The file-event daemon, <code>fseventsd</code>, walks a newly created tree, and the search indexer, <code>mds</code> and <code>mdworker_shared</code>, reads the attributes of ordinary files. The mount covers the checkout for every process, so these lookups reach stoop's server even when the command never touches those files.</p>
 <p>A service that checks a file's attributes can add a presence check even when the command never touched the file. If the service reads the file, its bytes count too.</p>
 <h2 id="platform">Platforms</h2>
-<p>Linux uses FUSE or NFS, macOS uses loopback NFS, and Windows source builds use SMB on build 26100 or later. There is no Windows release binary yet; <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks native paths that can bypass the mapped drive. If a mount refuses cleanly before the command starts, stoop runs the command once without a proof; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</p>
+<p>Linux tries its overlay tiers first; macOS uses loopback NFS, and Windows source builds use SMB on build 26100 or later. There is no Windows release binary yet; <a href="https://github.com/jwaldrip/stoop/issues/320">issue #320</a> tracks native paths that can bypass the mapped drive.</p>
+<p>On Linux x86-64 and arm64, if no overlay tier starts the command, stoop can fall back to the tracer. If neither can start, the command runs once without a proof. See <a href="how-it-works.html#trace">the tier order and fallback conditions</a>.</p>
+<p>Stoop avoids a duplicate launch; if a launch or teardown failure leaves command start or cleanup uncertain, stoop does not retry and can return 1 without a proof.</p>
+<h3 id="platform-diagnostics">Launch and reporting diagnostics</h3>
 <p>The panic recovery hook is armed for a deliberate restore-refusal diagnostic and marks the command running before spawn succeeds, so unavailable standard error can make its duplicate-launch warning refer to a command that never started.</p>
 <p>In record role, unsafe proof, ignore, or stats fallbacks run plainly and report as unrecorded, but the MCP <code>traced</code> field reports true; the command's exit status remains correct.</p>
 <p>If <code>mount_nfs</code> is refused on macOS, <code>stoop doctor</code> points to the Network Volumes privacy permission.</p>
-<p>On Linux, the private tiers run the command in its own PID namespace. The last-resort <code>fuse-host</code> mount is visible host-wide, so another process of the same user can access it and have its reads attributed to the run. On tested Ubuntu 26.04 images, forced unprivileged <code>fuse-host</code> mounts and runs the command once, then fails to record (<code>stoop doctor</code> prints <code>stoop: overlay fuse-host: unavailable (overlay teardown or observation failed: Operation not permitted (os error 1))</code>, and a run ends with <code>stoop: not recorded: overlay teardown or observation failed: Operation not permitted (os error 1)</code>), leaving nothing mounted, unlike Ubuntu 24.04 controls. Automatic unmount cleanup is retained; <a href="https://github.com/jwaldrip/stoop/issues/352">issue #352</a> tracks supporting unprivileged <code>fuse-host</code> on Ubuntu 26.04 without removing it. Hosted runners and hosts with passwordless sudo or usable user namespaces are unaffected.</p>
+<h3 id="linux-host-mount">Linux host-visible mount</h3>
+<p>On Linux, the private tiers run the command in its own PID namespace. The last-resort <code>fuse-host</code> mount is visible host-wide, so another process of the same user can access it and have its reads attributed to the run.</p>
+<p>On tested Ubuntu 26.04 images, forced unprivileged <code>fuse-host</code> mounts and runs the command once, then fails to record. It leaves nothing mounted, unlike Ubuntu 24.04 controls. Automatic unmount cleanup is retained.</p>
+<ul>
+  <li><code>stoop doctor</code> prints <code>stoop: overlay fuse-host: unavailable (overlay teardown or observation failed: Operation not permitted (os error 1))</code>.</li>
+  <li>A run ends with <code>stoop: not recorded: overlay teardown or observation failed: Operation not permitted (os error 1)</code>.</li>
+</ul>
+<p><a href="https://github.com/jwaldrip/stoop/issues/352">Issue #352</a> tracks supporting unprivileged <code>fuse-host</code> on Ubuntu 26.04 without removing it. Hosted runners and hosts with passwordless sudo or usable user namespaces are unaffected.</p>
+<h3 id="mount-operations">Operations across the mount</h3>
 <p>Unix sockets across the mount edge are unavailable. The NFS tier does not support <code>O_TMPFILE</code> or <code>RENAME_EXCHANGE</code>. A hard link across the repository boundary fails with a cross-device error, so tools that hard-link from a store outside the repository fall back to copying.</p>
 <p>The FUSE server handles one request at a time per export. NFS handles each connection's requests in order. A request waiting on the host, such as an fsync or an earlier-content hash, holds later requests on that connection. macOS mounts can show <code>._</code> companion names.</p>
 
@@ -113,17 +149,28 @@
 <p>The observer holds one descriptor for each directory it opens for lookup and raises its own soft descriptor limit where possible. If it runs out of descriptors, the operation receives the error and the proof is refused. A large JavaScript monorepo has 31,600 directories. The recorder also refuses a proof after more than 1,048,576 paths or more than 1,048,576 names in one listing.</p>
 <p>On Linux, FUSE negotiates a maximum write of 1 MiB, four background requests and a congestion threshold of three.</p>
 <p>Before a file is changed, stoop may hash its earlier contents. If prior-content hashing would exceed 1 GiB in one run, the command continues but the proof is refused.</p>
+<h3 id="overlay-file-access">File access and writes</h3>
 <p>NFS sends no open operation to the server. For a later by-name read or write, if the backing open is denied to the file's owner, stoop can temporarily add the needed owner permission and restore the original mode after opening it. If an open file is renamed aside and its old inode is read, the earlier content is bound to the original name. If that prior cannot be captured, the run is refused.</p>
 <p>A command that renames an existing folder and then reads a file inside it can record a proof without that file's prior bytes and produce a stale skip (<a href="https://github.com/jwaldrip/stoop/issues/330">issue #330</a>).</p>
+<h3 id="overlay-store">Store and outside writes</h3>
 <p>A store inside the checkout is hidden from the command. A run without a proof may still create the store folder for local metrics or environment-learning records; it does not leave a proof for that run. With <code>STOOP_OFF=1</code>, stoop runs the command directly and does not write local metrics.</p>
 <p>A write through another path to the checkout, including a container bind mount, comes from outside the observed run. A later command in the step can miss the change or see old content. If the run read or listed what changed, the changed state can also prevent recording.</p>
 <h2 id="macos-busy">macOS processes and a busy checkout</h2>
-<p>On macOS the overlay sits on the repository folder and every process sees it. stoop does not record while another process has the repository root as its working folder. This includes the bash of a plain <code>run:</code> step, the terminal shell that starts stoop, and an editor terminal or language server opened on the root. That pre-mount refusal falls back cleanly: the command runs once without a proof and stoop prints <code>stoop: not traced (&lt;name&gt; (pid N) is working in &lt;root&gt;, and a mount over that folder would leave it in a folder that no longer exists); running without a proof</code>.</p>
+<p>On macOS the overlay sits on the repository folder and every process sees it. Stoop does not record while another process has the repository root as its working folder. This includes the bash of a plain <code>run:</code> step, the terminal shell that starts stoop, and an editor terminal or language server opened on the root.</p>
+<p>That pre-mount refusal falls back cleanly: the command runs once without a proof and stoop prints <code>stoop: not traced (&lt;name&gt; (pid N) is working in &lt;root&gt;, and a mount over that folder would leave it in a folder that no longer exists); running without a proof</code>.</p>
 <p>With no other process working in the root, use <code>shell: stoop sh {0}</code> for a CI step, or start stoop from a subfolder and use <code>--root</code> to name the repository. Only a working folder exactly equal to the root blocks recording. On Linux the private tiers give the command its own mount view; <code>fuse-host</code> is host-wide.</p>
+<h3 id="macos-unmount">Processes holding the checkout</h3>
 <p>If a process started by the command is still running when the command exits, stoop refuses the proof immediately and prints <code>stoop: not recorded: a process started by the command is still running</code>, followed by <code>stoop: still running: &lt;name&gt; (pid N)</code>.</p>
-<p>Otherwise, if the checkout is held open, stoop keeps serving while it retries a clean unmount with a 2-second budget for starting attempts; an attempt already in flight at 2 seconds is allowed to finish. A release within that window permits recording, and the holder's reads count as inputs. If it remains held, stoop prints <code>stoop: not recorded: the checkout is still in use after the command ended</code>, followed by <code>stoop: held open by: &lt;name&gt; (pid N)</code> for visible holders or <code>stoop: held open by a process this user cannot see</code>.</p>
+<p>Otherwise, if the checkout is held open, stoop keeps serving while it retries a clean unmount with a 2-second budget for starting attempts. An attempt already in flight at 2 seconds is allowed to finish. A release within that window permits recording, and the holder's reads count as inputs.</p>
+<p>If it remains held, stoop prints <code>stoop: not recorded: the checkout is still in use after the command ended</code>, followed by <code>stoop: held open by: &lt;name&gt; (pid N)</code> for visible holders or <code>stoop: held open by a process this user cannot see</code>.</p>
+<h3 id="macos-late-writes">Late writes and observed holds</h3>
 <p>Whether unmount succeeds on the first attempt or after a retry, a request to change the checkout that finishes after the command ended refuses the proof: <code>stoop: not recorded: a request to change the checkout finished after the command ended</code>.</p>
-<p>In controlled tests on both Intel and Apple silicon macOS runners, all six holder controls (a running descendant, short and long user-owned detached holds, a root-owned reader that outlasted the retry budget, a root-owned write finishing after exit, and a brief root-owned read releasing within the 2-second retry budget) passed 20 of 20 runs each. In separate earlier observations of natural Spotlight (<code>mds</code>) activity, holds cleared in 100 to 869 ms across 49 events.</p>
+<p>In controlled tests on both Intel and Apple silicon macOS runners, all six holder controls passed 20 of 20 runs each:</p>
+<ul>
+  <li>A running descendant, and short and long user-owned detached holds.</li>
+  <li>A root-owned reader that outlasted the retry budget, a root-owned write finishing after exit, and a brief root-owned read releasing within the 2-second retry budget.</li>
+</ul>
+<p>In separate earlier observations of natural Spotlight (<code>mds</code>) activity, holds cleared in 100 to 869 ms across 49 events.</p>
 <h2 id="windows-overlay">Windows overlay</h2>
 <p>Each launch chooses an SMB server name. After the command exits, Windows gets up to 250 ms to release a busy drive without force. A drive still in use refuses the proof with <code>stoop: not recorded: the checkout is still in use after the command ended</code> and up to three open paths. Processes the command left behind are stopped when its main process exits.</p>
 <p>The checkout cannot be at a drive or share root, and a launch needs an unmapped drive letter. An outside process left on that letter can see the next checkout when the letter is mapped again. Windows does not capture or restore output, whether named with <code>--restore</code> or chosen by stoop; a proof may be recorded as not restorable, and a missing output makes the command run.</p>

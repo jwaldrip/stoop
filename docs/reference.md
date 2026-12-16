@@ -88,11 +88,16 @@ Without a pinned version, the installer finds the latest GitHub release. It plac
 
 The SHA-256 check detects corruption and a tampered mirror, but a compromised release could replace both the archive and its checksum. When `gh` is installed, the installer verifies GitHub build provenance; otherwise it reports that the check was skipped. Provenance identifies the build, not whether its source is safe. `curl | sh` trusts the domain and TLS to deliver the installer.
 
-## Observers
+## How Stoop records a run
 
-stoop records through the overlay and, on Linux x86-64 and arm64, falls back to the ptrace tracer when the overlay cannot start: no user namespaces, no `/dev/fuse`, a masked `/proc`, or a mount that still refuses writes for the command's user. The tracer needs no mount and no privilege. stoop says on stderr when it used the tracer. It does not try the tracer for a command that does not exist, and a command that is already running is never restarted under it.
+Run `stoop run -- COMMAND`. Stoop mounts the checkout through a filesystem overlay so it can see which files the command reads. Use `stoop doctor` if the overlay won't start.
 
-A proof names the observer that made it, and is read only by that observer: a tracer proof is `provenance changed` to the overlay and the reverse. `--observer overlay` turns the fallback off, `--observer ptrace` forces it, and `stoop doctor` reports whether each is available. The tracer observes system calls, not the overlay's view of the checkout, so it follows the same input rules but has its own blind spots, including network connections, which stop it recording unless `--allow-network` is set. A command sees its signals untouched under the tracer: a SIGSTOP stops it, a SIGCONT resumes it, and a SIGTRAP it raises kills it, as they do untraced. The one difference visible from outside is that `ps` shows a stopped process as `t`, stopped by a tracer, instead of `T`.
+On Linux x86-64 and arm64, a container might lack user namespaces or `/dev/fuse`, mask `/proc`, or refuse writes through the mount. If no overlay tier can start, Stoop can record system calls with ptrace instead. This fallback needs no mount. Stoop reports it on stderr unless you use `--quiet`.
+
+- A missing executable doesn't trigger fallback. Stoop never restarts a command that already ran.
+- The overlay doesn't observe network traffic. With ptrace, network and local-service connections prevent recording unless you supply a `--probe` or `--allow-network`.
+- A proof identifies what recorded it. The planner needs an overlay proof to leave work out before a job starts. See [diagnostic overrides](https://stoop.build/docs/cli.html#opt-observer).
+- Under ptrace, SIGSTOP stops the command, SIGCONT resumes it and SIGTRAP has its usual effect. A stopped process appears in `ps` as `t` (traced) rather than `T`.
 
 ## Sharing proofs across refs
 
