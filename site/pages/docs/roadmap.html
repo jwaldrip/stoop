@@ -18,7 +18,14 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.18.0</h2>
+<h2 id="shipped">Released in 0.19.0</h2>
+<ul>
+  <li><a href="ci.html#dynamic-planning">Plan a generated matrix</a> from the complete job list. Verify omissions against the original checks. Use <code>--always</code> to time a mandatory command that can never skip.</li>
+  <li><a href="cli.html#ci-report">Compare two CI runs</a> or attach an <a href="ci.html#ci-report-action">HTML report and JSON evidence</a> to a workflow. See how much command time each run avoided before and after jobs started.</li>
+  <li>Use a <a href="ci.html#shared-passes">pass service you operate</a> with GitHub Actions, GitLab CI, CircleCI and Buildkite.</li>
+</ul>
+
+<h2 id="release-0-18-0">Released in 0.18.0</h2>
 <ul>
   <li>Stoop reports job counts and timings by default at the end of a GitHub Actions job. Jobs without an OIDC token can use the <a href="ci.html#report-action">reporter action</a> to send their counts. Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> to stop reporting. See <a href="privacy.html#reporter">what is sent</a>.</li>
 </ul>

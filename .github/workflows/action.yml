@@ -8,6 +8,8 @@ on:
       - 'prune/**'
       - 'report/**'
       - 'ci-report/**'
+      - 'collector/schema/hosted-run-vectors.json'
+      - 'collector/schema/hosted-run-v1.json'
       - '.github/package-release.py'
       - '.github/workflows/action.yml'
       - '.github/workflows/action-witness.yml'

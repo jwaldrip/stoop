@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ACTION = re.compile(r"jwaldrip/stoop(?:/(prune|report))?@([^\s<`\"'&]*)(?:[ \t]+#\s*(v\d+\.\d+\.\d+))?")
+ACTION = re.compile(r"jwaldrip/stoop(?:/(prune|report|ci-report))?@([^\s<`\"'&]*)(?:[ \t]+#\s*(v\d+\.\d+\.\d+))?")
 VERSION = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\Z")
 
 

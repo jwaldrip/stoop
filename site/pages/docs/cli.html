@@ -48,6 +48,7 @@
 <p>Use <code>stoop report ci</code> to see which jobs started, which commands ran and which proofs Stoop reused. Give it the first GitHub Actions run ID and, optionally, a later run from the same repository. Append <code>:ATTEMPT</code> to select an attempt. The command reads GitHub with <code>gh</code> and never reruns the checks.</p>
 <pre><code>stoop report ci --repo "$REPO" --run "$PR_RUN" --compare "$QUEUE_RUN" --output ci.html</code></pre>
 <p>Open the file in a browser. It works offline. Jobs that started and then skipped every command still used a runner. The plan view separates those from decisions made before startup. Missing logs can leave individual timings or decisions unknown. The sum of parallel job times is not elapsed workflow time.</p>
+<p>Time saved is an estimate from prior command durations. A verified omission contributes its recorded command time only if the check never ran. A skip inside a job contributes the earlier duration less the cost of the skip. If both appear, Stoop counts the work once. An ambiguous match or incomplete rerun gets no planner credit. The dashed shadow projection stays out of the total. Setup and time waiting for runners are excluded.</p>
 <p>To save evidence and render it again without contacting GitHub:</p>
 <pre><code>stoop report ci --repo "$REPO" --run "$RUN" --format json --output ci.json
 stoop report ci --input ci.json --output run.html</code></pre>

@@ -118,10 +118,28 @@
       - <span class="k">run</span>: stoop run -- cargo fmt --check
       - <span class="k">run</span>: stoop run -- cargo test
       - <span class="k">run</span>: cargo --version</code></pre>
-<p><code>stoop sh</code> keys and runs each entire shell step. <code>stoop run</code> keys each wrapped command separately, so a multi-command step can wrap some commands and leave others plain. Action steps run normally in either form. Jobs that use the stoop action are not plannable; see <a href="#experimental-planning">experimental planning</a>.</p>
+<p><code>stoop sh</code> keys and runs each entire shell step. <code>stoop run</code> keys each wrapped command separately, so a multi-command step can wrap some commands and leave others plain. Action steps run normally in either form. For a mandatory check or a verdict that must read live results, use <code>stoop run --always -- COMMAND</code> or <code>shell: stoop sh --always {0}</code>. Stoop times the command, preserves its exit status and neither looks up nor saves a pass. See <a href="#dynamic-planning">how the CI planner handles Action jobs</a>.</p>
 <p>The action's setup and post steps need host access to the release, Actions cache, and GitHub keys. Wrapped commands need no network access for the integration itself. A sandbox must pass through <code>STOOP_*</code>, <code>RUNNER_TEMP</code>, <code>GITHUB_*</code> and the installed binary's <code>PATH</code>. A command that depends on a network service needs a probe for the external state that can change its result.</p>
 <p>The required <code>scope</code> input names the job cache, using one to 128 ASCII letters, numbers, underscores or hyphens. Different jobs and workflows may share a scope when they should reuse the same proofs. Give matrix legs separate scopes when their stores must stay separate. The action exports the selected value as <code>STOOP_SCOPE</code>. An invalid scope is untrusted and is never restored or saved.</p>
 <p><code>lookup-timeout</code> sets <code>STOOP_LOOKUP_TIMEOUT</code> in seconds, from 1 through 300; its default is 300. Its limits are those of the CLI lookup timeout, not the action's cache download timeout. The retained <code>dtrace</code> input is ignored; a nonempty value other than <code>off</code> prints a notice.</p>
+<h3 id="ci-report-action">Attach a report to a run</h3>
+<p>Add a final job to the workflow you want to inspect. Replace <code>test</code> and <code>lint</code> with every job you want it to wait for. Pin <code>ci-report</code> to a release commit from 0.19.0 or later. The runner needs <code>gh</code>. No checkout, publication setting or identity token is needed.</p>
+<pre><code>  ci-report:
+    needs: [test, lint]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: jwaldrip/stoop/ci-report@&lt;release-commit-sha&gt;
+        with:
+          retention-days: '7'</code></pre>
+<p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
+<h3 id="hosted-history">Publish a run history (opt-in pilot)</h3>
+<p>Hosted history is off by default, including for public repositories. The pilot requires an enrolled repository and the Stoop Reports GitHub App with read access to metadata and Actions. An installation alone publishes nothing.</p>
+<p>For an enrolled repository, run the same pinned <code>ci-report</code> action from the default branch's <code>.github/workflows/stoop-report.yml</code> on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a> below. Use <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Do not check out or execute the source run's code. Set <code>publish: private</code> for readers with GitHub Actions access, or <code>publish: public</code> for anyone to read a public repository's report. Leave <code>publish-commands</code> off unless you also want <a href="privacy.html#hosted-history">per-command measurements</a>.</p>
+<p>Each successful publication links to <code>reports.stoop.build/github/OWNER/REPO</code> and its run attempt. Retrying publication replaces the same attempt. Separate attempts count separately. Price, power and grid intensity are optional inputs to a scenario, not measurements of a bill or of emissions.</p>
 <h3 id="metrics-privacy">Metrics privacy</h3>
 <p>On github.com Actions, stoop reports job counts at the end of the job by default. Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on the job and its reporter to stop reporting. Setting or clearing <code>DO_NOT_TRACK</code> re-records proofs. The collector accepts repositories unless their repository or owner is denied. See <a href="privacy.html#reports">who reports</a>.</p>
 <p>The collector keys a repository's records by its numeric repository ID, so a renamed or transferred repository keeps its counters, and a repository that later takes its old name starts with none.</p>

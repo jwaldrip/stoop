@@ -44,6 +44,12 @@ The planner needs read access to successful Actions jobs from the same repositor
 
 `stoop report ci --repo OWNER/REPO --run ID[:ATTEMPT] [--compare ID[:ATTEMPT]] --output ci.html` uses `gh` to read Actions. The self-contained report separates pre-run omissions, shadow decisions and command skips inside jobs. `--format json` saves the evidence instead. Use `stoop report ci --input ci.json --output ci.html` to render it offline. Choose a new output path. The report contains job names and links, so keep it within the repository's audience. Plain `stoop report` still handles job metrics.
 
+Use `stoop run --always -- COMMAND` or `stoop sh --always SCRIPT` when a verdict has to execute every time. Stoop records timing and the outcome without a pass lookup, recording or replay. A failed verdict still fails the job.
+
+The [CI report Action](https://stoop.build/docs/ci.html#ci-report-action) writes a GitHub summary, uploads HTML and JSON, and returns `artifact-id`. It accepts `github-token` (defaults to the workflow token), `retention-days` (1 to 90, default 7), and an optional local `binary`. A final workflow job reports on its own attempt. A `workflow_run` reporter reads the completed source attempt. Hosting defaults to `publish: 'off'`. The opt-in pilot accepts `public` or `private` only from the default branch's `.github/workflows/stoop-report.yml`. `publish-commands` defaults to `'false'`. See [hosted history privacy](https://stoop.build/docs/privacy.html#hosted-history).
+
+The savings total combines verified omissions and skips inside jobs. Missing evidence, command overlap and unverified reruns never earn a second credit. Shadow projections are separate. These estimates describe command time, not workflow elapsed time, billed runner minutes or measured emissions.
+
 ## Experimental job planning
 
 `stoop plan` can evaluate recorded job proofs before other runners start. **Do not enable plan-skips in workflow gates yet.** At recording, stoop compares each downloaded action tree with the runner's copy and follows nested composite refs. At planning, it resolves refs and downloads the trees again; a moved ref, changed content, or failed verification makes the job run. `STOOP_STRICT_ACTIONS=1` also makes floating remote refs unplannable.
