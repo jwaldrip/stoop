@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jwaldrip/stoop/collector/badge"
 	"github.com/jwaldrip/stoop/collector/internal/httpapi"
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
@@ -50,9 +51,6 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 	var claimComplete atomic.Bool
 	var firstTotals string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !readsAccepted && claimComplete.Load() && strings.HasPrefix(r.URL.Path, "/b/") {
-			t.Error("proof requested claimed badge while reads were disabled")
-		}
 		if r.Method == http.MethodPost && r.URL.Path == "/v1/reports" {
 			body, _ := io.ReadAll(r.Body)
 			if _, err := schema.Decode(body); err == nil {
@@ -102,7 +100,6 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 		data := capture.Body.Bytes()
 		if r.Method == http.MethodGet && r.Header.Get("Cookie") == "" && capture.Code == http.StatusOK {
 			if (mutate == "visitor-totals" && r.URL.Path == "/v1/totals") ||
-				(claimComplete.Load() && mutate == "visitor-json" && strings.HasSuffix(r.URL.Path, ".json")) ||
 				(claimComplete.Load() && mutate == "visitor-svg" && strings.HasSuffix(r.URL.Path, ".svg")) {
 				w.Header().Set("Cache-Control", "public, max-age=600")
 			}
@@ -134,22 +131,6 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 			case "badge-svg-cache":
 				if strings.HasSuffix(r.URL.Path, ".svg") {
 					w.Header().Set("Cache-Control", "public, max-age=3600")
-				}
-			case "badge-json-cache":
-				if strings.HasSuffix(r.URL.Path, ".json") {
-					w.Header().Set("Cache-Control", "public, max-age=600")
-				}
-			case "badge-stale", "visitor-stale":
-				if strings.HasSuffix(r.URL.Path, ".json") && (mutate == "badge-stale" || (claimComplete.Load() && r.Header.Get("Cookie") == "")) {
-					var doc badgeDocument
-					if err := json.Unmarshal(data, &doc); err != nil {
-						t.Error(err)
-					}
-					stale := time.Now().Add(-3 * time.Minute).UTC()
-					doc.AsOf = stale.Format(time.RFC3339)
-					doc.Last30.To = stale.Format("2006-01-02")
-					doc.Last30.From = stale.AddDate(0, 0, -29).Format("2006-01-02")
-					data, _ = json.Marshal(doc)
 				}
 			}
 		}
@@ -189,8 +170,40 @@ func proofServer(t *testing.T, accepted, readsAccepted, authRoutesAccepted bool,
 		if mutate == "svg" && strings.HasSuffix(r.URL.Path, ".svg") && capture.Code == 200 {
 			data = append(append([]byte(nil), data...), byte('x'))
 		}
-		if mutate == "json" && strings.HasSuffix(r.URL.Path, ".json") && capture.Code == 200 {
-			data = append(append([]byte(nil), data[:len(data)-1]...), []byte(",\"extra\":1}")...)
+		if strings.HasSuffix(r.URL.Path, ".json") && strings.HasPrefix(r.URL.Path, "/b/") {
+			switch mutate {
+			case "json-status":
+				capture.Code = http.StatusOK
+			case "json-body":
+				data = []byte("leak")
+			case "json-cache":
+				w.Header().Set("Cache-Control", "public, max-age=600")
+			}
+		}
+		if strings.HasPrefix(r.URL.Path, "/r/") && r.Method == http.MethodPost && mutate == "entry-method" {
+			capture.Code = http.StatusOK
+		}
+		if strings.HasPrefix(r.URL.Path, "/r/") && r.Method == http.MethodGet && capture.Code == http.StatusOK {
+			switch mutate {
+			case "entry-status":
+				capture.Code = http.StatusFound
+			case "entry-leak":
+				data = append(append([]byte(nil), data...), []byte("private data")...)
+			case "entry-claimed-leak":
+				if claimComplete.Load() {
+					data = append(append([]byte(nil), data...), []byte(r.URL.Path)...)
+				}
+			case "entry-cache":
+				w.Header().Set("Cache-Control", "public, max-age=600")
+			case "entry-csp":
+				w.Header().Set("Content-Security-Policy", "default-src *")
+			case "entry-referrer":
+				w.Header().Del("Referrer-Policy")
+			case "entry-robots":
+				w.Header().Del("X-Robots-Tag")
+			case "entry-location":
+				w.Header().Set("Location", "/elsewhere")
+			}
 		}
 		if mutate == "claim" && r.URL.Path == "/v1/claim" && capture.Code == 200 && claims.Add(1) == 2 {
 			data = []byte(`{"badge":"bbbbbbbbbbbbbbbbbbbbbbbbbb"}`)
@@ -269,7 +282,7 @@ func TestProofClaimEnabledDeleteDisabled(t *testing.T) {
 	if err := p.run(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "ok claimed badge includes CI reports") || strings.Contains(out.String(), handle) {
+	if !strings.Contains(out.String(), "ok claimed badge shows reported CI jobs") || strings.Contains(out.String(), handle) {
 		t.Fatalf("expected populated badge without handle: %q", out.String())
 	}
 }
@@ -312,11 +325,11 @@ func TestSafeProofAgainstRealHandler(t *testing.T) {
 }
 
 func TestProofRejectsBrokenResponses(t *testing.T) {
-	for _, kind := range []string{"media", "svg", "redirect", "json", "claim"} {
+	for _, kind := range []string{"media", "svg", "redirect", "json-status", "json-body", "json-cache", "entry-status", "entry-method", "entry-leak", "entry-cache", "entry-csp", "entry-referrer", "entry-robots", "entry-location", "claim", "entry-claimed-leak"} {
 		t.Run(kind, func(t *testing.T) {
 			server, out := proofServer(t, true, true, true, kind)
 			defer server.Close()
-			if err := runProof(t, server, out, true, true, true, kind == "claim"); err == nil {
+			if err := runProof(t, server, out, true, true, true, kind == "claim" || kind == "entry-claimed-leak"); err == nil {
 				t.Fatal("bad response accepted")
 			}
 		})
@@ -378,10 +391,8 @@ func TestForeignReportTokensRewriteClaimsAndKeepTheSignature(t *testing.T) {
 func TestRejectsStaleVisitorResponsesEvenWhenOriginIsFresh(t *testing.T) {
 	for mutation, message := range map[string]string{
 		"visitor-totals":      "totals: invalid headers",
-		"visitor-json":        "claimed badge: invalid headers",
 		"visitor-svg":         "claimed badge SVG: invalid headers",
 		"visitor-wrong-image": "claimed badge SVG: unexpected content",
-		"visitor-stale":       "claimed badge: stale response timestamp",
 	} {
 		t.Run(mutation, func(t *testing.T) {
 			t.Parallel()
@@ -439,7 +450,7 @@ func TestDisabledOriginChecksUseFreshHostingCacheKeys(t *testing.T) {
 }
 
 func TestProofRejectsBrokenDisabledReads(t *testing.T) {
-	for _, kind := range []string{"disabled-status", "disabled-cache", "disabled-body"} {
+	for _, kind := range []string{"disabled-status", "disabled-cache", "disabled-body", "json-status", "json-body", "json-cache", "entry-status", "entry-method", "entry-leak", "entry-cache", "entry-csp", "entry-referrer", "entry-robots", "entry-location"} {
 		t.Run(kind, func(t *testing.T) {
 			server, out := proofServer(t, false, false, true, kind)
 			defer server.Close()
@@ -687,37 +698,33 @@ func TestFreshTimestampRequestBounds(t *testing.T) {
 	}
 }
 
-func TestProofRejectsStaleOrCachedBadges(t *testing.T) {
-	for _, mutation := range []string{"badge-svg-cache", "badge-json-cache", "badge-stale"} {
-		t.Run(mutation, func(t *testing.T) {
-			server, out := proofServer(t, false, true, true, mutation)
-			defer server.Close()
-			err := runProof(t, server, out, false, true, true, false)
-			if err == nil {
-				t.Fatal("invalid badge response accepted")
-			}
-			if mutation == "badge-stale" && !strings.Contains(err.Error(), "empty badge JSON: stale response timestamp") {
-				t.Fatalf("wrong failure: %v", err)
-			}
-		})
+func TestProofRejectsCachedBadge(t *testing.T) {
+	server, out := proofServer(t, false, true, true, "badge-svg-cache")
+	defer server.Close()
+	if err := runProof(t, server, out, false, true, true, false); err == nil {
+		t.Fatal("cached badge accepted")
 	}
 }
 
-func TestBadgeTimestampCacheBounds(t *testing.T) {
-	start := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
-	end := start.Add(5 * time.Second)
-	for _, tc := range []struct {
-		value time.Time
-		valid bool
-	}{
-		{start.Add(-2 * time.Minute), true},
-		{start.Add(-2*time.Minute - time.Second), false},
-		{end.Add(time.Minute), true},
-		{end.Add(time.Minute + time.Second), false},
-	} {
-		_, err := checkedBadgeTime(tc.value.Format(time.RFC3339), start, end)
-		if (err == nil) != tc.valid {
-			t.Fatalf("timestamp=%s err=%v", tc.value, err)
+func TestClaimedSVGCanonical(t *testing.T) {
+	for _, value := range []int64{-1, 0, 1, 59_999, 60_000, 3_600_000, 3_660_000, 9_007_199_254_740_991} {
+		image, err := badge.SVG("ci", &value)
+		if err != nil {
+			t.Fatal(err)
 		}
+		if populated, err := checkClaimedSVG(image); err != nil || !populated {
+			t.Fatalf("value %d: populated=%t err=%v", value, populated, err)
+		}
+		image = append(image, 'x')
+		if _, err := checkClaimedSVG(image); err == nil {
+			t.Fatal("noncanonical badge accepted")
+		}
+	}
+	image, err := badge.SVG("ci", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if populated, err := checkClaimedSVG(image); err != nil || populated {
+		t.Fatalf("empty badge: populated=%t err=%v", populated, err)
 	}
 }

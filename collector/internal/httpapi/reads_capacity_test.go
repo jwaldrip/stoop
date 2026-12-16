@@ -73,7 +73,7 @@ func TestTotalsRemainAvailableAfterAbandonedBadgeRequests(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	for _, ch := range []string{"a", "b", "c"} {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/b/"+strings.Repeat(ch, 26)+".json", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/b/"+strings.Repeat(ch, 26)+".svg", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -113,7 +113,7 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
       const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-badge-'));
       try {
         const file = path.join(dir, 'badge.json');
-        await writeFile(file, JSON.stringify({badge: claim.badge, svg: `${origin}/b/${claim.badge}.svg`, json: `${origin}/b/${claim.badge}.json`}));
+        await writeFile(file, JSON.stringify({badge: claim.badge, svg: `${origin}/b/${claim.badge}.svg`}));
         await artifact.uploadArtifact('stoop-badge', [file], dir, {retentionDays: 1});
       } finally { await rm(dir, {recursive: true, force: true}); }
     }

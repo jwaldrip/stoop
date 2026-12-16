@@ -139,8 +139,13 @@
 <p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
 <h3 id="hosted-history">Publish a run history (opt-in pilot)</h3>
 <p>Hosted history is off by default, including for public repositories. The pilot requires an enrolled repository and the Stoop Reports GitHub App with read access to metadata and Actions. An installation alone publishes nothing.</p>
-<p>For an enrolled repository, run the same pinned <code>ci-report</code> action from the default branch's <code>.github/workflows/stoop-report.yml</code> on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a> below. Use <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Do not check out or execute the source run's code. Set <code>publish: private</code> for readers with GitHub Actions access, or <code>publish: public</code> for anyone to read a public repository's report. Leave <code>publish-commands</code> off unless you also want <a href="privacy.html#hosted-history">per-command measurements</a>.</p>
-<p>Each successful publication links to <code>reports.stoop.build/github/OWNER/REPO</code> and its run attempt. Retrying publication replaces the same attempt. Separate attempts count separately. Price, power and grid intensity are optional inputs to a scenario, not measurements of a bill or of emissions.</p>
+<ol class="steps">
+  <li>In the enrolled repository's default branch, add the pinned <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
+  <li>Grant <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Never check out or run code from the source workflow.</li>
+  <li>Use <code>publish: private</code> to require GitHub sign-in and current Actions access. Use <code>publish: public</code> only for a public repository. Leave <code>publish-commands</code> off unless you want <a href="privacy.html#hosted-history">per-command measurements</a>.</li>
+</ol>
+<p>After publication, the job summary links to <code>reports.stoop.build/OWNER/REPO</code> and the specific run attempt. For owners named <code>auth</code>, <code>v1</code> or <code>github</code>, the path starts with <code>/github/</code>.</p>
+<p>Open a run to inspect its savings. Publishing the same attempt again replaces it. A new attempt counts separately. The cost and carbon charts use the prices, power and grid intensity you enter.</p>
 <h3 id="metrics-privacy">Metrics privacy</h3>
 <p>On github.com Actions, stoop reports job counts at the end of the job by default. Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on the job and its reporter to stop reporting. Setting or clearing <code>DO_NOT_TRACK</code> re-records proofs. The collector accepts repositories unless their repository or owner is denied. See <a href="privacy.html#reports">who reports</a>.</p>
 <p>The collector keys a repository's records by its numeric repository ID, so a renamed or transferred repository keeps its counters, and a repository that later takes its old name starts with none.</p>
@@ -179,7 +184,7 @@ jobs:
       - uses: jwaldrip/stoop/report@v0
         with:
           claim: true</code></pre>
-<p>Download the <code>stoop-badge</code> artifact to get the badge address, add it to the README, then remove <code>claim: true</code>. The address is unlisted, not secret; anyone with it can read the badge and its JSON counters.</p>
+<p>Download the <code>stoop-badge</code> artifact, copy its SVG address into the README, then remove <code>claim: true</code>. Anyone with the image link can see the net time saved, even for a private repository. It grants no access to run history.</p>
 <h3 id="shadow-trial">Counting a shadow trial</h3>
 <p>Each available post-step <code>stoop: totals</code> line reports the mode, role, store state and decisions. A useful trial counts jobs only when <code>mode</code> is <code>shadow</code> and <code>store</code> is <code>verified</code> or <code>restored</code>. Cold and untrusted stores cannot demonstrate a matching proof. For a sample gate, require at least 30 such runs with no <code>would_skip_failed</code>, a default-branch push with <code>recorded</code> above zero and <code>failed</code> zero, and a scheduled full run with both failure counts zero. These ledger totals are advisory, not an authorization boundary.</p>
 <p>To count the named job's available totals from the latest 100 completed pull request runs of a workflow, replace <code>OWNER/REPO</code>, <code>ci.yml</code>, and the job name:</p>

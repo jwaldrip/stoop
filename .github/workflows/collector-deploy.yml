@@ -615,9 +615,11 @@ jobs:
             status="$(curl --silent --show-error --max-time 20 -X POST -D "$headers" -o /dev/null -w '%{http_code}' "$target/v1/runs")"
             [[ "$status" == 410 ]] || { echo 'Reports publish route was not disabled.' >&2; exit 1; }
             grep -qi '^cache-control: no-store' "$headers"
-            status="$(curl --silent --show-error --max-time 20 -D "$headers" -o /dev/null -w '%{http_code}' "$target/github/example/example")"
-            [[ "$status" == 410 ]] || { echo 'Reports view route was not disabled.' >&2; exit 1; }
-            grep -qi '^cache-control: no-store' "$headers"
+            for path in / /example/example /github/example/example; do
+              status="$(curl --silent --show-error --max-time 20 -D "$headers" -o /dev/null -w '%{http_code}' "$target$path")"
+              [[ "$status" == 410 ]] || { echo 'Reports view route was not disabled.' >&2; exit 1; }
+              grep -qi '^cache-control: no-store' "$headers"
+            done
           done
           echo 'Reports disabled routes returned HTTP 410 with no-store on direct and Hosting origins.' >> "$GITHUB_STEP_SUMMARY"
       - name: Publish deployment outputs
