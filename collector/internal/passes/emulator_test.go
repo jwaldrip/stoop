@@ -19,29 +19,33 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"cloud.google.com/go/storage"
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/zeebo/blake3"
 	"google.golang.org/api/googleapi"
 )
 
-type testVerifier struct{ clock *time.Time }
-type verifierFunc func(context.Context, string) (oidc.Identity, error)
+type (
+	testVerifier struct{ clock *time.Time }
+	verifierFunc func(context.Context, string) (ciauth.Identity, error)
+)
 
-func (f verifierFunc) Verify(ctx context.Context, token string) (oidc.Identity, error) {
+func (f verifierFunc) Verify(ctx context.Context, token string) (ciauth.Identity, error) {
 	return f(ctx, token)
 }
 
-func (v testVerifier) Verify(_ context.Context, token string) (oidc.Identity, error) {
+func (v testVerifier) Verify(_ context.Context, token string) (ciauth.Identity, error) {
 	parts := strings.Split(token, ":")
 	if len(parts) != 2 {
-		return oidc.Identity{}, oidc.ErrInvalid
+		return ciauth.Identity{}, oidc.ErrInvalid
 	}
 	expiry := v.clock.Add(time.Hour).Unix()
 	if parts[1] == "expired" {
 		expiry = v.clock.Add(-time.Second).Unix()
 	}
-	return oidc.Identity{RepositoryID: parts[0], RunID: parts[1], RunAttempt: "1", EventName: "push", Ref: "refs/heads/main", Actor: "tester", JobWorkflowRef: "workflow", WorkflowSHA: "workflow-sha", SHA: "commit-sha", ExpiresAt: expiry}, nil
+	return ciauth.Identity{Tenant: parts[0], RunID: parts[1], RunAttempt: 1, Event: "push", Ref: "refs/heads/main", Actor: "tester", JobWorkflowRef: "workflow", WorkflowSHA: "workflow-sha", SHA: "commit-sha", ExpiresAt: expiry}, nil
 }
+
 func loopback(t *testing.T, addr string, isURL bool) {
 	t.Helper()
 	if isURL {
@@ -56,6 +60,7 @@ func loopback(t *testing.T, addr string, isURL bool) {
 		t.Fatalf("emulator must be loopback: %q", addr)
 	}
 }
+
 func TestSharedPassEmulators(t *testing.T) {
 	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	objects := os.Getenv("STORAGE_EMULATOR_HOST")
@@ -402,10 +407,10 @@ func TestSharedPassEmulators(t *testing.T) {
 		t.Fatalf("expired token: %d", w.Code)
 	}
 	beforeVerify, savedVerifier := now, h.Verifier
-	h.Verifier = verifierFunc(func(context.Context, string) (oidc.Identity, error) {
+	h.Verifier = verifierFunc(func(context.Context, string) (ciauth.Identity, error) {
 		exp := now.Add(time.Second).Unix()
 		now = now.Add(2 * time.Second)
-		return oidc.Identity{RepositoryID: "100", RunID: "11", RunAttempt: "1", ExpiresAt: exp}, nil
+		return ciauth.Identity{Tenant: "100", RunID: "11", RunAttempt: 1, ExpiresAt: exp}, nil
 	})
 	if w := call("100", "11", "POST", "/v1/pathsets", map[string]any{"key": a.Key}); w.Code != 401 {
 		t.Fatalf("token expired during verification: %d", w.Code)

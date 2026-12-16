@@ -923,6 +923,18 @@ pub fn read_log(
     }
 }
 
+/// Transfer a proof's log object through the authenticated pass relay.
+#[cfg(unix)]
+pub(crate) fn transfer_shared_log(
+    spec: &LogStore<'_>,
+    reference: &crate::log::LogRef,
+    client: &crate::pass::Client,
+    upload: bool,
+    deadline: Option<std::time::Instant>,
+) -> Result<Option<String>, LogError> {
+    unix::transfer_shared_log(spec, reference, client, upload, deadline)
+}
+
 /// Asks the outputs relay for a log and installs it in the local store.
 #[cfg(unix)]
 pub(crate) fn fetch_log(
@@ -4009,6 +4021,42 @@ mod unix {
             ));
         }
         crate::log::Body::decode(&stored, reference).map_err(LogError::Refused)
+    }
+
+    pub(super) fn transfer_shared_log(
+        spec: &LogStore<'_>,
+        reference: &crate::log::LogRef,
+        client: &crate::pass::Client,
+        upload: bool,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<String>, LogError> {
+        reference.validate().map_err(LogError::Refused)?;
+        let Some(object) = reference.object.as_deref() else {
+            return Ok(None);
+        };
+        if upload {
+            read_log(spec, reference)?;
+        }
+        let store = Store::open_mode(
+            spec.root,
+            spec.proof_store,
+            spec.outputs,
+            spec.explicit,
+            !upload,
+            None,
+            deadline,
+        )
+        .map_err(LogError::Unavailable)?;
+        transfer_member(&store, client, object, false, upload, deadline).map_err(|error| {
+            if check_deadline(deadline).is_err() {
+                LogError::Expired
+            } else {
+                LogError::Unavailable(error.to_string())
+            }
+        })?;
+        drop(store);
+        read_log(spec, reference)?;
+        Ok(Some(object.to_owned()))
     }
 
     /// Asks the outputs relay for a log and installs it in the local store, verified against its

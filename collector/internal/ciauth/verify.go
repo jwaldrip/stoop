@@ -1,0 +1,509 @@
+// Package ciauth verifies CI identities for the customer-operated pass service.
+package ciauth
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/jwaldrip/stoop/collector/internal/oidc"
+)
+
+type Provider string
+
+const (
+	GitHub    Provider = "github"
+	GitLab    Provider = "gitlab"
+	CircleCI  Provider = "circleci"
+	Buildkite Provider = "buildkite"
+)
+
+const (
+	githubIssuer    = "https://token.actions.githubusercontent.com"
+	buildkiteIssuer = "https://agent.buildkite.com"
+)
+
+var (
+	uuid    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	decimal = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
+)
+
+type Identity struct {
+	Provider                                                                            Provider
+	Tenant, RunID                                                                       string
+	RunAttempt                                                                          int64
+	Issuer, Subject, Ref, SHA, Actor, Config, JobID, JobWorkflowRef, WorkflowSHA, Event string
+	ExpiresAt                                                                           int64
+}
+type Config struct {
+	Audience string
+	GitLab   *struct {
+		Issuer string `json:"issuer"`
+	}
+	CircleCI *struct {
+		OrgID string `json:"org_id"`
+	}
+	Buildkite bool
+}
+type keyCache struct {
+	keys          map[string]*rsa.PublicKey
+	expires, next time.Time
+	failed        bool
+	invalid       bool
+}
+type Verifier struct {
+	cfg    Config
+	github interface {
+		Verify(context.Context, string) (oidc.Identity, error)
+	}
+	client *http.Client
+	now    func() time.Time
+	mu     sync.Mutex
+	caches map[string]*keyCache
+}
+
+func validIssuer(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Host != "" && u.User == nil && u.Path == "" && u.RawQuery == "" && u.Fragment == "" && u.Host == strings.ToLower(u.Host) && u.Hostname() != "" && !strings.Contains(u.Host, "%")
+}
+
+func New(cfg Config, github *oidc.Verifier) (*Verifier, error) {
+	if cfg.Audience == "" || github == nil {
+		return nil, errors.New("invalid authentication configuration")
+	}
+	if cfg.GitLab != nil && (!validIssuer(cfg.GitLab.Issuer) || cfg.GitLab.Issuer == githubIssuer || cfg.GitLab.Issuer == buildkiteIssuer || strings.HasPrefix(cfg.GitLab.Issuer, "https://oidc.circleci.com")) {
+		return nil, errors.New("invalid GitLab issuer")
+	}
+	if cfg.CircleCI != nil && !uuid.MatchString(cfg.CircleCI.OrgID) {
+		return nil, errors.New("invalid CircleCI organization")
+	}
+	return &Verifier{cfg: cfg, github: github, client: &http.Client{Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, now: time.Now, caches: map[string]*keyCache{}}, nil
+}
+
+// ValidTenant ensures allowlist keys belong to configured providers and hosts.
+func (v *Verifier) ValidTenant(s string) bool {
+	if decimal.MatchString(s) {
+		return true
+	}
+	p := strings.Split(s, ":")
+	switch {
+	case len(p) >= 3 && p[0] == "gitlab" && v.cfg.GitLab != nil:
+		host := strings.Join(p[1:len(p)-1], ":")
+		u, _ := url.Parse(v.cfg.GitLab.Issuer)
+		return host == u.Host && decimal.MatchString(p[len(p)-1])
+	case len(p) == 3 && p[0] == "circleci" && v.cfg.CircleCI != nil:
+		return p[1] == v.cfg.CircleCI.OrgID && uuid.MatchString(p[2])
+	case len(p) == 3 && p[0] == "buildkite" && v.cfg.Buildkite:
+		return uuid.MatchString(p[1]) && uuid.MatchString(p[2])
+	}
+	return false
+}
+
+func object(b []byte) (map[string]json.RawMessage, error) {
+	d := json.NewDecoder(bytes.NewReader(b))
+	t, e := d.Token()
+	if e != nil || t != json.Delim('{') {
+		return nil, oidc.ErrInvalid
+	}
+	m := map[string]json.RawMessage{}
+	for d.More() {
+		t, e = d.Token()
+		if e != nil {
+			return nil, oidc.ErrInvalid
+		}
+		k, ok := t.(string)
+		if !ok {
+			return nil, oidc.ErrInvalid
+		}
+		if _, ok = m[k]; ok {
+			return nil, oidc.ErrInvalid
+		}
+		var x json.RawMessage
+		if d.Decode(&x) != nil {
+			return nil, oidc.ErrInvalid
+		}
+		m[k] = x
+	}
+	t, e = d.Token()
+	if e != nil || t != json.Delim('}') {
+		return nil, oidc.ErrInvalid
+	}
+	if _, e = d.Token(); !errors.Is(e, io.EOF) {
+		return nil, oidc.ErrInvalid
+	}
+	return m, nil
+}
+
+func str(m map[string]json.RawMessage, k string) (string, error) {
+	var s string
+	if len(m[k]) == 0 || json.Unmarshal(m[k], &s) != nil || s == "" {
+		return "", oidc.ErrInvalid
+	}
+	return s, nil
+}
+
+func num(m map[string]json.RawMessage, k string) (int64, error) {
+	var n int64
+	if len(m[k]) == 0 || bytes.Equal(m[k], []byte("null")) || json.Unmarshal(m[k], &n) != nil {
+		return 0, oidc.ErrInvalid
+	}
+	return n, nil
+}
+
+func optional(m map[string]json.RawMessage, k string) (string, error) {
+	raw, ok := m[k]
+	if !ok || bytes.Equal(raw, []byte("null")) {
+		return "", nil
+	}
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return "", oidc.ErrInvalid
+	}
+	return value, nil
+}
+
+func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
+	var zero Identity
+	if len(token) == 0 || len(token) > 8192 {
+		return zero, oidc.ErrInvalid
+	}
+	p := strings.Split(token, ".")
+	if len(p) != 3 {
+		return zero, oidc.ErrInvalid
+	}
+	enc := base64.RawURLEncoding.Strict()
+	head, e := enc.DecodeString(p[0])
+	if e != nil {
+		return zero, oidc.ErrInvalid
+	}
+	payload, e := enc.DecodeString(p[1])
+	if e != nil {
+		return zero, oidc.ErrInvalid
+	}
+	sig, e := enc.DecodeString(p[2])
+	if e != nil || len(sig) == 0 {
+		return zero, oidc.ErrInvalid
+	}
+	h, e := object(head)
+	if e != nil {
+		return zero, e
+	}
+	f, e := object(payload)
+	if e != nil {
+		return zero, e
+	}
+	iss, e := str(f, "iss")
+	if e != nil {
+		return zero, e
+	}
+	if iss == githubIssuer {
+		g, e := v.github.Verify(ctx, token)
+		if e != nil {
+			return zero, e
+		}
+		attempt, e := strconv.ParseInt(g.RunAttempt, 10, 64)
+		if e != nil || attempt < 1 || g.RunID == "" {
+			return zero, oidc.ErrInvalid
+		}
+		subject, e := optional(f, "sub")
+		if e != nil {
+			return zero, e
+		}
+		return Identity{Provider: GitHub, Tenant: g.RepositoryID, RunID: g.RunID, RunAttempt: attempt, Issuer: iss, Subject: subject, Config: g.WorkflowRef, Ref: g.Ref, SHA: g.SHA, Actor: g.Actor, JobID: g.CheckRunID, JobWorkflowRef: g.JobWorkflowRef, WorkflowSHA: g.WorkflowSHA, Event: g.EventName, ExpiresAt: g.ExpiresAt}, nil
+	}
+	var provider Provider
+	switch {
+	case v.cfg.GitLab != nil && iss == v.cfg.GitLab.Issuer:
+		provider = GitLab
+	case v.cfg.CircleCI != nil && iss == "https://oidc.circleci.com/org/"+v.cfg.CircleCI.OrgID:
+		provider = CircleCI
+	case v.cfg.Buildkite && iss == buildkiteIssuer:
+		provider = Buildkite
+	default:
+		return zero, oidc.ErrInvalid
+	}
+	alg, e := str(h, "alg")
+	if e != nil || alg != "RS256" {
+		return zero, oidc.ErrInvalid
+	}
+	if _, ok := h["crit"]; ok {
+		return zero, oidc.ErrInvalid
+	}
+	kid, e := str(h, "kid")
+	if e != nil || len(kid) > 128 {
+		return zero, oidc.ErrInvalid
+	}
+	aud, e := str(f, "aud")
+	if e != nil || aud != v.cfg.Audience {
+		return zero, oidc.ErrInvalid
+	}
+	exp, e := num(f, "exp")
+	if e != nil {
+		return zero, e
+	}
+	iat, e := num(f, "iat")
+	if e != nil {
+		return zero, e
+	}
+	now := v.now().Unix()
+	if exp <= now-60 || iat > now+60 {
+		return zero, oidc.ErrInvalid
+	}
+	if _, ok := f["nbf"]; ok {
+		nbf, e := num(f, "nbf")
+		if e != nil || nbf > now+60 {
+			return zero, oidc.ErrInvalid
+		}
+	}
+	sub, e := str(f, "sub")
+	if e != nil {
+		return zero, e
+	}
+	id := Identity{Provider: provider, Issuer: iss, Subject: sub, RunAttempt: 1, ExpiresAt: exp}
+	switch provider {
+	case GitLab:
+		project, e := str(f, "project_id")
+		if e != nil || !decimal.MatchString(project) {
+			return zero, oidc.ErrInvalid
+		}
+		run, e := str(f, "pipeline_id")
+		if e != nil || !decimal.MatchString(run) {
+			return zero, oidc.ErrInvalid
+		}
+		u, _ := url.Parse(iss)
+		id.Tenant = "gitlab:" + u.Host + ":" + project
+		id.RunID = run
+	case CircleCI:
+		org, e := str(f, "oidc.circleci.com/org-id")
+		if e != nil || org != v.cfg.CircleCI.OrgID {
+			return zero, oidc.ErrInvalid
+		}
+		project, e := str(f, "oidc.circleci.com/project-id")
+		if e != nil || !uuid.MatchString(project) {
+			return zero, oidc.ErrInvalid
+		}
+		run, e := str(f, "oidc.circleci.com/workflow-id")
+		if e != nil || !uuid.MatchString(run) {
+			return zero, oidc.ErrInvalid
+		}
+		id.Tenant = "circleci:" + org + ":" + project
+		id.RunID = run
+	case Buildkite:
+		org, e := str(f, "organization_id")
+		if e != nil || !uuid.MatchString(org) {
+			return zero, oidc.ErrInvalid
+		}
+		project, e := str(f, "pipeline_id")
+		if e != nil || !uuid.MatchString(project) {
+			return zero, oidc.ErrInvalid
+		}
+		run, e := num(f, "build_number")
+		if e != nil || run < 1 {
+			return zero, oidc.ErrInvalid
+		}
+		id.Tenant = "buildkite:" + org + ":" + project
+		id.RunID = strconv.FormatInt(run, 10)
+	}
+	fields := map[string]*string{}
+	switch provider {
+	case GitLab:
+		fields = map[string]*string{"ref": &id.Ref, "sha": &id.SHA, "user_login": &id.Actor, "ci_config_ref_uri": &id.Config, "job_id": &id.JobID, "ci_config_sha": &id.WorkflowSHA, "pipeline_source": &id.Event}
+	case CircleCI:
+		fields = map[string]*string{"oidc.circleci.com/job-id": &id.JobID}
+	case Buildkite:
+		fields = map[string]*string{"build_branch": &id.Ref, "build_commit": &id.SHA, "job_id": &id.JobID, "build_source": &id.Event}
+	}
+	for k, dst := range fields {
+		*dst, e = optional(f, k)
+		if e != nil {
+			return zero, e
+		}
+	}
+	key, e := v.key(ctx, iss, kid)
+	if e != nil {
+		return zero, e
+	}
+	sum := sha256.Sum256([]byte(p[0] + "." + p[1]))
+	if rsa.VerifyPKCS1v15(key, crypto.SHA256, sum[:], sig) != nil {
+		return zero, oidc.ErrInvalid
+	}
+	return id, nil
+}
+
+type jwk struct{ Kty, Kid, Alg, Use, N, E string }
+
+func (v *Verifier) get(ctx context.Context, u string) ([]byte, error) {
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if e != nil {
+		return nil, oidc.ErrUnavailable
+	}
+	r, e := v.client.Do(req)
+	if e != nil {
+		return nil, oidc.ErrUnavailable
+	}
+	defer r.Body.Close()
+	if r.StatusCode != 200 {
+		return nil, oidc.ErrUnavailable
+	}
+	b, e := io.ReadAll(io.LimitReader(r.Body, 65537))
+	if e != nil || len(b) > 65536 {
+		return nil, oidc.ErrUnavailable
+	}
+	return b, nil
+}
+
+func (v *Verifier) key(ctx context.Context, issuer, kid string) (*rsa.PublicKey, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	now := v.now()
+	c := v.caches[issuer]
+	if c == nil {
+		c = &keyCache{}
+		v.caches[issuer] = c
+	}
+	if now.Before(c.expires) {
+		if k := c.keys[kid]; k != nil {
+			return k, nil
+		}
+	}
+	if now.Before(c.next) {
+		if c.invalid {
+			return nil, oidc.ErrInvalid
+		}
+		if c.failed || !now.Before(c.expires) {
+			return nil, oidc.ErrUnavailable
+		}
+		return nil, oidc.ErrInvalid
+	}
+	c.next = now.Add(time.Minute)
+	c.failed = true
+	c.invalid = false
+	// Bound discovery and key retrieval together, not each independently.
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	b, e := v.get(ctx, issuer+"/.well-known/openid-configuration")
+	if e != nil {
+		return nil, e
+	}
+	var d struct {
+		Issuer string `json:"issuer"`
+		JWKS   string `json:"jwks_uri"`
+	}
+	if json.Unmarshal(b, &d) != nil || d.Issuer != issuer {
+		return nil, oidc.ErrUnavailable
+	}
+	i, _ := url.Parse(issuer)
+	u, e := url.Parse(d.JWKS)
+	if e != nil || u.Scheme != "https" || u.Host != i.Host || u.User != nil || u.Fragment != "" {
+		c.invalid = true
+		return nil, oidc.ErrInvalid
+	}
+	b, e = v.get(ctx, d.JWKS)
+	if e != nil {
+		return nil, e
+	}
+	var doc struct {
+		Keys []jwk `json:"keys"`
+	}
+	if json.Unmarshal(b, &doc) != nil || len(doc.Keys) > 256 {
+		return nil, oidc.ErrUnavailable
+	}
+	keys := map[string]*rsa.PublicKey{}
+	enc := base64.RawURLEncoding.Strict()
+	for _, j := range doc.Keys {
+		if j.Kty != "RSA" || j.Kid == "" || len(j.Kid) > 128 || (j.Alg != "" && j.Alg != "RS256") || (j.Use != "" && j.Use != "sig") {
+			continue
+		}
+		n, e := enc.DecodeString(j.N)
+		if e != nil || len(n) > 6144 {
+			continue
+		}
+		ex, e := enc.DecodeString(j.E)
+		if e != nil || !bytes.Equal(ex, []byte{1, 0, 1}) {
+			continue
+		}
+		modulus := new(big.Int).SetBytes(n)
+		if modulus.BitLen() < 2048 {
+			continue
+		}
+		if keys[j.Kid] != nil {
+			return nil, oidc.ErrUnavailable
+		}
+		keys[j.Kid] = &rsa.PublicKey{N: modulus, E: 65537}
+	}
+	if len(keys) == 0 {
+		return nil, oidc.ErrUnavailable
+	}
+	c.keys = keys
+	c.expires = now.Add(time.Hour)
+	c.failed = false
+	if k := keys[kid]; k != nil {
+		return k, nil
+	}
+	return nil, oidc.ErrInvalid
+}
+
+// ParseProviders accepts only the documented provider configuration shape.
+func ParseProviders(raw, audience string) (Config, error) {
+	c := Config{Audience: audience}
+	if raw == "" {
+		return c, nil
+	}
+	m, e := object([]byte(raw))
+	if e != nil {
+		return c, errors.New("invalid providers")
+	}
+	for k, b := range m {
+		f, e := object(b)
+		if e != nil {
+			return c, errors.New("invalid providers")
+		}
+		switch k {
+		case "gitlab":
+			if len(f) != 1 {
+				return c, errors.New("invalid providers")
+			}
+			s, e := str(f, "issuer")
+			if e != nil {
+				return c, e
+			}
+			c.GitLab = &struct {
+				Issuer string `json:"issuer"`
+			}{s}
+		case "circleci":
+			if len(f) != 1 {
+				return c, errors.New("invalid providers")
+			}
+			s, e := str(f, "org_id")
+			if e != nil {
+				return c, e
+			}
+			c.CircleCI = &struct {
+				OrgID string `json:"org_id"`
+			}{s}
+		case "buildkite":
+			if len(f) != 0 {
+				return c, errors.New("invalid providers")
+			}
+			c.Buildkite = true
+		default:
+			return c, fmt.Errorf("invalid provider %q", k)
+		}
+	}
+	return c, nil
+}

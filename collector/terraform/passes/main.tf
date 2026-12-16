@@ -13,11 +13,24 @@ variable "repositories" {
   type = map(object({
     quota_bytes = optional(number)
   }))
+  validation {
+    condition     = alltrue([for id in keys(var.repositories) : can(regex("^[1-9][0-9]{0,19}$", id)) || can(regex("^gitlab:[a-z0-9.-]+(:[0-9]+)?:[1-9][0-9]{0,19}$", id)) || can(regex("^(circleci|buildkite):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", id))])
+    error_message = "Repository keys must be valid provider-scoped tenant identifiers."
+  }
+}
+variable "ci_issuers" {
+  type = object({
+    gitlab    = optional(object({ issuer = string }))
+    circleci  = optional(object({ org_id = string }))
+    buildkite = optional(object({}))
+  })
+  default = {}
 }
 
 locals {
   service_account = "stoop-metrics-passes-run@${var.project_id}.iam.gserviceaccount.com"
   origin          = "https://stoop-passes-${var.project_number}.us-central1.run.app"
+  ci_issuers      = { for name, provider in var.ci_issuers : name => provider if provider != null }
 }
 
 resource "google_cloud_run_v2_service" "passes" {
@@ -73,6 +86,14 @@ resource "google_cloud_run_v2_service" "passes" {
       env {
         name  = "PASSES_REPOSITORIES"
         value = jsonencode({ for id, repo in var.repositories : id => repo.quota_bytes })
+      }
+      # Preserve the GitHub-only deployment's existing environment.
+      dynamic "env" {
+        for_each = length(local.ci_issuers) == 0 ? [] : [jsonencode(local.ci_issuers)]
+        content {
+          name  = "PASSES_PROVIDERS"
+          value = env.value
+        }
       }
       env {
         name  = "PASSES_ENABLED"

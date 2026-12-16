@@ -4,6 +4,27 @@ The main-branch deployment rail runs for pushes that change collector inputs aft
 
 ## Shared passes setup
 
+The customer-deployed pass service accepts GitHub identities by default. To enable other CI providers, set `ci_issuers` in `terraform/passes` (or `PASSES_PROVIDERS` as JSON when configuring the service directly). This setting does not change metrics reporting.
+
+```hcl
+ci_issuers = {
+  gitlab    = { issuer = "https://gitlab.example.com" }
+  circleci  = { org_id = "12345678-1234-1234-1234-123456789abc" }
+  buildkite = {}
+}
+
+repositories = {
+  "42" = {}
+  "gitlab:gitlab.example.com:42" = {}
+  "circleci:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc" = {}
+  "buildkite:12345678-1234-1234-1234-123456789abc:abcdef01-1234-1234-1234-123456789abc" = {}
+}
+```
+
+Keys are provider-scoped and must match the configured issuer or organization. Each key has its own quota and storage namespace. All tokens must have an audience equal to `PASSES_ORIGIN`. GitLab jobs declare `id_tokens` with `aud: <origin>`. CircleCI's default token has the organization as its audience, so mint a custom audience with `circleci run oidc get --claims '{"aud":"<origin>"}'`. Buildkite jobs request one with `buildkite-agent oidc request-token --audience <origin>`. Put the token in `STOOP_PASS_TOKEN` for the relay, and do not print it. See the [GitLab ID token](https://docs.gitlab.com/ci/secrets/id_token_authentication/), [CircleCI custom claims](https://circleci.com/docs/guides/permissions-authentication/oidc-tokens-with-custom-claims/), and [Buildkite OIDC](https://buildkite.com/docs/agent/cli/reference/oidc/) references.
+
+The verifier accepts RS256 and discovers the provider's keys from its configured issuer. GitLab's [discovery document](https://gitlab.com/.well-known/openid-configuration) publishes `/oauth/discovery/keys`. CircleCI's organization-specific discovery document is at `https://oidc.circleci.com/org/<org-id>/.well-known/openid-configuration` and publishes an organization-scoped JWKS URL. [Buildkite's discovery document](https://agent.buildkite.com/.well-known/openid-configuration) publishes `/.well-known/jwks`. The existing GitHub verifier uses the key URL published in [GitHub's discovery document](https://token.actions.githubusercontent.com/.well-known/openid-configuration). These documents advertise RS256.
+
 **Hosted policy.** The stoop-hosted deployment serves metrics only. Shared passes are a component for customers to deploy in their own project. The hosted pipeline may keep a `stoop-passes` service that is disabled, never an enabled one: `check-plan.py` refuses any plan with `passes_enabled` true, allows no storage bucket or bucket IAM resource in either root, and the deploy job's "Verify passes service stays disabled" step requires the service revision to match the commit and image and its `POST /v1/pathsets` to answer 410 with `Cache-Control: no-store` from the container. `/healthz` is not a usable probe on `run.app`: Google Frontend reserves it and answers with its own 404 page, so the container never sees it. Setting `STOOP_PASSES_PROVISIONED` to false would plan a delete of the existing `stoop-passes` service, which `check-plan.py` refuses (only Firestore indexes may be deleted); retiring the service needs its own reviewed change. The service account and bucket made by `passes-apply` are outside Terraform and are untouched by any plan.
 
 The passes runtime starts only after the owner provisions its private bucket and identity. Run these from the repository root in the authenticated owner session:

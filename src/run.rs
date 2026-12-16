@@ -164,12 +164,15 @@ pub const ID_TOKEN_VARS: [&str; 2] = [
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
 ];
 static ID_TOKEN_ENV: OnceLock<[Option<OsString>; 2]> = OnceLock::new();
+static PASS_TOKEN_ENV: OnceLock<Option<OsString>> = OnceLock::new();
 
 /// Called before any thread or child exists. The journal retains the values,
 /// but every subprocess inherits an environment without them.
 pub fn capture_id_token_env() {
     let values = ID_TOKEN_VARS.map(std::env::var_os);
     let _ = ID_TOKEN_ENV.set(values);
+    let _ = PASS_TOKEN_ENV.set(std::env::var_os("STOOP_PASS_TOKEN"));
+    std::env::remove_var("STOOP_PASS_TOKEN");
     for name in ID_TOKEN_VARS {
         while std::env::var_os(name).is_some() {
             std::env::remove_var(name);
@@ -184,6 +187,13 @@ pub fn id_token_value(name: &str) -> Option<OsString> {
     match ID_TOKEN_ENV.get() {
         Some(values) => values[index].clone(),
         None => std::env::var_os(name),
+    }
+}
+
+pub(crate) fn pass_token_value() -> Option<OsString> {
+    match PASS_TOKEN_ENV.get() {
+        Some(value) => value.clone(),
+        None => std::env::var_os("STOOP_PASS_TOKEN"),
     }
 }
 
@@ -4607,7 +4617,42 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
         // The log is read before any restore plan is built, so no plan, and none of its locks, is
         // held while the relay is asked for it. A proof whose log cannot be read is not a hit.
         if let Some(proof) = result.pending_log.take() {
-            match log_candidate(cx, &proof, deadline) {
+            let log = log_candidate(cx, &proof, deadline);
+            #[cfg(unix)]
+            let log = match log {
+                Err(error)
+                    if error.is_missing()
+                        && !cx.explain
+                        && result.shared_origins.contains_key(&proof.digest()) =>
+                {
+                    (|| {
+                        let client = crate::pass::Client::configured().ok_or_else(|| {
+                            crate::outputs::LogError::Unavailable("pass store unavailable".into())
+                        })?;
+                        let output_store = cx.o.resolved_outputs.as_ref().ok_or_else(|| {
+                            crate::outputs::LogError::Unavailable(
+                                "outputs store unavailable".into(),
+                            )
+                        })?;
+                        let reference = proof.log.as_ref().ok_or_else(|| {
+                            crate::outputs::LogError::Missing("the proof records no log".into())
+                        })?;
+                        let spec = crate::outputs::LogStore {
+                            root: cx.root,
+                            proof_store: cx.store.path(),
+                            outputs: &output_store.read_path,
+                            explicit: output_store.explicit,
+                            implicit_proof: false,
+                        };
+                        crate::outputs::transfer_shared_log(
+                            &spec, reference, &client, false, deadline,
+                        )?;
+                        crate::outputs::read_log(&spec, reference)
+                    })()
+                }
+                other => other,
+            };
+            match log {
                 Ok(body) => {
                     if cx.explain && !cx.o.quiet {
                         eprintln!(
@@ -4940,6 +4985,25 @@ fn publish_shared(
     } else {
         Vec::new()
     };
+    if let Some(reference) = proof.log.as_ref() {
+        let output_store =
+            cx.o.resolved_outputs
+                .as_ref()
+                .ok_or_else(|| SharedPublishError::LocalOnly("missing outputs store".into()))?;
+        let spec = crate::outputs::LogStore {
+            root: cx.root,
+            proof_store: cx.store.path(),
+            outputs: &output_store.path,
+            explicit: output_store.explicit,
+            implicit_proof: output_store.implicit_proof,
+        };
+        if let Some(object) =
+            crate::outputs::transfer_shared_log(&spec, reference, client, true, deadline)
+                .map_err(|error| SharedPublishError::Failed(error.to_string()))?
+        {
+            required_blobs.push(object);
+        }
+    }
     let path_hash = blake3::hash(&paths).to_hex().to_string();
     client
         .put_blob(

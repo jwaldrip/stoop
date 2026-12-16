@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,7 +72,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	quota, ok := h.Allowlist[id.RepositoryID]
+	quota, ok := h.Allowlist[id.Tenant]
 	if !ok {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -82,12 +81,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	attempt, err := strconv.ParseInt(id.RunAttempt, 10, 64)
-	if err != nil || attempt <= 0 || id.RunID == "" {
+	if id.RunAttempt <= 0 || id.RunID == "" {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	allowed, err := h.Index.Allow(ctx, id.RepositoryID, now)
+	allowed, err := h.Index.Allow(ctx, id.Tenant, now)
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -96,8 +94,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		return
 	}
-	origin := Origin{RepositoryID: id.RepositoryID, RunID: id.RunID, RunAttempt: attempt, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.EventName, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
-	h.route(ctx, w, r, id.RepositoryID, quota, origin, now)
+	origin := Origin{RepositoryID: id.Tenant, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
+	h.route(ctx, w, r, id.Tenant, quota, origin, now)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {
@@ -119,6 +117,7 @@ func decode(w http.ResponseWriter, r *http.Request, target any) bool {
 	}
 	return true
 }
+
 func respond(w http.ResponseWriter, value any, err error) {
 	if err != nil {
 		replyError(w, err)
@@ -127,6 +126,7 @@ func respond(w http.ResponseWriter, value any, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(value)
 }
+
 func replyError(w http.ResponseWriter, err error) {
 	var tooLarge *http.MaxBytesError
 	switch {

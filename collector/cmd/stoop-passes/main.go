@@ -19,7 +19,7 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"cloud.google.com/go/storage"
-	"github.com/jwaldrip/stoop/collector/internal/identity"
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 	"github.com/jwaldrip/stoop/collector/internal/passes"
 	"google.golang.org/api/iamcredentials/v1"
@@ -29,11 +29,12 @@ type config struct {
 	project, database, bucket, origin, account, port string
 	enabled                                          bool
 	repositories                                     map[string]int64
+	providers                                        ciauth.Config
 }
 
 // A null quota selects the documented default. IDs and explicit limits are
 // configured together, and duplicate keys fail closed.
-func parseRepositories(raw string) (map[string]int64, error) {
+func parseRepositories(raw string, verifier *ciauth.Verifier) (map[string]int64, error) {
 	invalid := errors.New("invalid repository allowlist or quota")
 	d := json.NewDecoder(strings.NewReader(raw))
 	start, err := d.Token()
@@ -50,7 +51,7 @@ func parseRepositories(raw string) (map[string]int64, error) {
 		if !ok {
 			return nil, invalid
 		}
-		if _, err := identity.RepositoryIDProject(id); err != nil {
+		if !verifier.ValidTenant(id) {
 			return nil, invalid
 		}
 		if _, duplicate := repos[id]; duplicate {
@@ -111,12 +112,21 @@ func readConfig() (config, error) {
 	if err != nil || port < 1 || port > 65535 {
 		return config{}, errors.New("invalid port")
 	}
-	c.repositories, err = parseRepositories(os.Getenv("PASSES_REPOSITORIES"))
+	c.providers, err = ciauth.ParseProviders(os.Getenv("PASSES_PROVIDERS"), c.origin)
+	if err != nil {
+		return config{}, err
+	}
+	verifier, err := ciauth.New(c.providers, oidc.New(c.origin))
+	if err != nil {
+		return config{}, err
+	}
+	c.repositories, err = parseRepositories(os.Getenv("PASSES_REPOSITORIES"), verifier)
 	if err != nil {
 		return config{}, err
 	}
 	return c, nil
 }
+
 func run() error {
 	cfg, err := readConfig()
 	if err != nil {
@@ -138,7 +148,11 @@ func run() error {
 	if err != nil {
 		return errors.New("cannot initialize signer")
 	}
-	handler := &passes.Handler{Enabled: cfg.enabled, Verifier: oidc.New(cfg.origin), Index: &passes.Firestore{Client: db}, Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam}, Allowlist: cfg.repositories}
+	verifier, err := ciauth.New(cfg.providers, oidc.New(cfg.origin))
+	if err != nil {
+		return err
+	}
+	handler := &passes.Handler{Enabled: cfg.enabled, Verifier: verifier, Index: &passes.Firestore{Client: db}, Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam}, Allowlist: cfg.repositories}
 	server := &http.Server{Addr: net.JoinHostPort("", cfg.port), Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
 	done := make(chan error, 1)
 	go func() { done <- server.ListenAndServe() }()
@@ -157,6 +171,7 @@ func run() error {
 		return nil
 	}
 }
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "stoop-passes:", err)

@@ -62,9 +62,20 @@ pub(crate) struct Origin {
 #[cfg(unix)]
 impl Origin {
     fn valid(&self) -> bool {
-        self.run_id.bytes().all(|byte| byte.is_ascii_digit())
-            && self.run_id.parse::<u64>().is_ok_and(|id| id > 0)
-            && self.run_attempt > 0
+        let id = self.run_id.as_bytes();
+        let decimal = !id.is_empty()
+            && id.len() <= 20
+            && id.iter().all(u8::is_ascii_digit)
+            && id.iter().any(|byte| *byte != b'0');
+        let uuid = id.len() == 36
+            && id.iter().enumerate().all(|(index, byte)| {
+                if matches!(index, 8 | 13 | 18 | 23) {
+                    *byte == b'-'
+                } else {
+                    byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
+                }
+            });
+        (decimal || uuid) && self.run_attempt > 0
     }
 }
 
@@ -1250,6 +1261,49 @@ mod tests {
             serde_json::json!({"type":"candidates","candidates":[],"next_cursor":null})
         )
         .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn origin_accepts_numeric_and_canonical_uuid_only() {
+        for id in [
+            "1",
+            "18446744073709551615",
+            "99999999999999999999",
+            "a11ce000-1234-4567-89ab-0123456789ab",
+        ] {
+            assert!(
+                Origin {
+                    run_id: id.into(),
+                    run_attempt: 1
+                }
+                .valid(),
+                "{id}"
+            );
+        }
+        for id in [
+            "",
+            "0",
+            "000",
+            "100000000000000000000",
+            "A11CE000-1234-4567-89AB-0123456789AB",
+            "a11ce0001234456789ab0123456789ab",
+            "123e4567-e89b-12d3-a456-42661417400g",
+        ] {
+            assert!(
+                !(Origin {
+                    run_id: id.into(),
+                    run_attempt: 1
+                })
+                .valid(),
+                "{id}"
+            );
+        }
+        assert!(!(Origin {
+            run_id: "1".into(),
+            run_attempt: 0
+        })
+        .valid());
     }
 
     #[test]
