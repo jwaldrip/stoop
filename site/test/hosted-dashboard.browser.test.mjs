@@ -21,7 +21,10 @@ const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const HOSTED = join(ROOT, "collector", "internal", "hosted");
 const ORIGIN = "http://reports.invalid";
 const REPO = "example/widgets";
-const HISTORY = `${ORIGIN}/github/${REPO}`;
+const HISTORY = `${ORIGIN}/${REPO}`;
+// An owner named like one of the service's own paths keeps the "/github" prefix in every link.
+const RESERVED_REPO = "github/widgets";
+const RESERVED = `${ORIGIN}/github/${RESERVED_REPO}`;
 const NEXT = "c2+older/=";
 const DESKTOP = { width: 1440, height: 900, mobile: false };
 const MOBILE = { width: 390, height: 844, mobile: true };
@@ -42,6 +45,11 @@ function inlineLogo(svg) {
     .replaceAll('<path fill="#15181c"', '<path class="ink"')
     .trim();
 }
+// reportPath in paths.go: the history page's path for a repository.
+function reportPath(name) {
+  const [owner, repo] = name.split("/");
+  return `${["auth", "v1", "github"].includes(owner.toLowerCase()) ? "/github/" : "/"}${owner}/${repo}`;
+}
 function mirror(history) {
   const css = file("dashboard.css").toString("utf8");
   const js = file("dashboard.js").toString("utf8");
@@ -53,6 +61,7 @@ function mirror(history) {
     REPO: escapeHTML(history.repo),
     MODE: history.mode === "public" ? "Public report" : "Private report",
     MODEKEY: history.mode,
+    BASE: escapeHTML(reportPath(history.repo)),
     DATA: `<script type="application/json" id="stoop-data">${embed(JSON.stringify(history))}</script>`,
   };
   let template = file("dashboard.html").toString("utf8");
@@ -210,6 +219,8 @@ const FIXTURES = {
   single: page([SINGLE], null),
   private: page(PRIVATE, null, { mode: "private" }),
   empty: page([], null),
+  reserved: page(PAGE1.slice(0, 12), null, { repo: RESERVED_REPO }),
+  reservedRun: page([PAGE1[3]], null, { repo: RESERVED_REPO }),
 };
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 const realized = (rows) => rows.reduce((a, r) => a + r.savings.realized_ms, 0);
@@ -243,8 +254,10 @@ async function open({ html, csp }, url = HISTORY, view = DESKTOP, { dark = false
     if (message.method === "Runtime.consoleAPICalled" && ["error", "warning"].includes(message.params.type)) logged.push(message.params.args.map((a) => a.value).join(" "));
   });
   await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: "window.__violations = []; document.addEventListener('securitypolicyviolation', (e) => window.__violations.push(`${e.violatedDirective} ${e.blockedURI}`));" });
+  // A fragment never reaches the server, so the page is served for the address without it.
+  const served = url.split("#")[0];
   const requests = await cdp.intercept("*", (request) => {
-    if (request.url === url && request.method === "GET") {
+    if (request.url === served && request.method === "GET") {
       return { status: 200, headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": csp, "cache-control": "no-store" }, body: html };
     }
     return answer(request);
@@ -302,18 +315,36 @@ async function press(cdp, selector) {
   }
   await settle(cdp);
 }
-// Elements that leave the viewport sideways, outside the boxes that scroll on purpose.
+// Elements that leave the viewport sideways, outside the boxes that scroll on purpose: data tables,
+// and the section strip, which scrolls sideways on narrow screens. Each is the outermost element
+// that leaves, with its width and text, so a failure names what to fix.
 const overflow = (cdp) => run(cdp, () => {
   const vw = document.documentElement.clientWidth;
+  const leaves = (el) => {
+    const r = el.getBoundingClientRect();
+    return (r.width > 0 || r.height > 0) && (r.right > vw + 0.5 || r.left < -0.5);
+  };
   const out = [];
   for (const el of document.querySelectorAll("body *")) {
-    if (el.closest(".scroll, svg, .skip, thead, script, style, noscript")) continue;
+    if (el.closest(".scroll, svg, .skip, thead, script, style, noscript, #section-links") || !leaves(el)) continue;
+    if (el.parentElement !== document.body && leaves(el.parentElement)) continue;
     const r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) continue;
-    if (r.right > vw + 0.5 || r.left < -0.5) out.push(`${el.tagName.toLowerCase()}#${el.id}.${String(el.className).split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)}`);
+    out.push(`${el.tagName.toLowerCase()}#${el.id}.${String(el.className).split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)} (${Math.round(r.width)} wide) "${el.textContent.trim().slice(0, 30)}"`);
   }
   return { vw, page: document.documentElement.scrollWidth, out: out.slice(0, 8) };
 });
+// The faces a Linux runner falls back to are wider than the ones the page names. These swap in
+// faces wider still, on any machine that has them, through the page's own custom properties.
+async function wideFaces(cdp) {
+  await run(cdp, () => {
+    const root = document.documentElement.style;
+    root.setProperty("--text", 'Verdana, "DejaVu Sans", sans-serif');
+    root.setProperty("--mono", '"Courier New", "DejaVu Sans Mono", monospace');
+    root.setProperty("--display", 'Verdana, "DejaVu Serif", serif');
+  });
+  await settle(cdp);
+  await settle(cdp);
+}
 async function clean(cdp, problems, logged, requests, allowed = []) {
   assert.deepEqual(problems, [], "the page threw");
   assert.deepEqual(await run(cdp, () => window.__violations), [], "the page broke its own policy");
@@ -348,9 +379,11 @@ test("the history page draws its totals under its own policy, asking for nothing
   assert.match(scope, /^Across 84 run attempts started from .+ to .+ 2026 \(UTC\)\./);
   const untimed = PAGE1.reduce((a, r) => a + r.savings.unknown, 0);
   assert.ok(untimed > 0 && scope.includes(`Another ${untimed} skips or omissions had no recorded duration`), scope);
-  // Every outside link is GitHub's, for this repository, or the stoop site.
+  // Every outside link is GitHub's, for this repository, or the stoop site; every other link stays on
+  // this repository's canonical path or in this page.
   const hrefs = await run(cdp, () => [...document.querySelectorAll("a[href]")].map((a) => a.getAttribute("href")));
-  for (const href of hrefs) assert.ok(href.startsWith(`https://github.com/${REPO}/`) || href.startsWith("https://stoop.build/") || href === `https://github.com/${REPO}` || href.startsWith("#") || href.startsWith(`/github/${REPO}`), href);
+  for (const href of hrefs) assert.ok(href.startsWith(`https://github.com/${REPO}/`) || href.startsWith("https://stoop.build/") || href === `https://github.com/${REPO}` || href.startsWith("#") || href === `/${REPO}` || href.startsWith(`/${REPO}/`), href);
+  assert.equal(hrefs.filter((h) => h.startsWith("/github/")).length, 0, "no link takes the prefixed form for an owner that does not need it");
   // Labels arrive as text, never markup.
   assert.equal(await run(cdp, () => window.__pwned), undefined);
   assert.equal(await run(cdp, () => document.querySelectorAll("img").length), 1);
@@ -396,6 +429,149 @@ test("filters change the figure, the statement, the charts and the ledger togeth
   await clean(cdp, problems, logged, requests);
 });
 
+test("the strip reaches every section and marks the one in view", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#section-links a")].map((a) => [a.textContent, a.getAttribute("href")])), [
+    ["Overview", "#overview"], ["Where", "#where"], ["Over time", "#trend"], ["Runs", "#ledger"], ["Worth", "#worth"], ["How it's counted", "#method"],
+  ]);
+  assert.equal(await run(cdp, () => document.getElementById("back").hidden), true, "the history page has no way back to itself");
+  assert.equal(await run(cdp, () => document.getElementById("crumb-repo").getAttribute("aria-current")), "page");
+  for (const [id, label] of [["ledger", "Runs"], ["where", "Where"], ["trend", "Over time"]]) {
+    await press(cdp, `#section-links a[href='#${id}']`);
+    await until(cdp, (s) => location.hash === `#${s}`, id);
+    await until(cdp, (l) => document.querySelector("#section-links a[aria-current='true']")?.textContent === l, label);
+    const placed = await run(cdp, (s) => {
+      const strip = document.getElementById("sections").getBoundingClientRect();
+      const h2 = document.querySelector(`#${s} h2`).getBoundingClientRect();
+      return { strip: Math.round(strip.top), below: h2.top >= strip.bottom - 1, hit: document.elementFromPoint(h2.left + 4, h2.top + h2.height / 2)?.closest("h2")?.parentElement?.id ?? null };
+    }, id);
+    assert.equal(placed.strip, 0, `${id}: the strip stays at the top`);
+    assert.ok(placed.below && placed.hit === id, `${id}: the heading sits under the strip, uncovered: ${JSON.stringify(placed)}`);
+  }
+  await clean(cdp, problems, logged, requests);
+});
+
+test("a breakdown line opens only its runs, and Back undoes it", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  const queue = PAGE1.filter((r) => r.run.ref_kind === "merge_queue");
+  const lineOf = (sel, text) => run(cdp, (s, t) => {
+    const a = [...document.querySelectorAll(`${s} a.drill`)].find((x) => x.textContent === t);
+    const tr = a.closest("tr");
+    return { href: a.getAttribute("href"), runs: tr.children[1].textContent, ms: Number(tr.querySelector("td:last-child .num").title.replace(/[^0-9]/g, "")) };
+  }, sel, text);
+  // Every source line adds up from the rows, and the lines together make the total.
+  let total = 0;
+  for (const [kind, label] of [["pull_request", "Pull requests"], ["merge_queue", "Merge queue"], ["branch", "Branches"], ["tag", "Tags"], ["other", "Other"]]) {
+    const rows = PAGE1.filter((r) => r.run.ref_kind === kind);
+    if (!rows.length) continue;
+    const line = await lineOf("#by-source", label);
+    assert.deepEqual(line, { href: `#ledger?source=${kind}`, runs: String(rows.length), ms: realized(rows) }, label);
+    total += line.ms;
+  }
+  assert.equal(total, realized(PAGE1));
+  await press(cdp, "#by-source a[href='#ledger?source=merge_queue']");
+  await until(cdp, () => document.getElementById("f-source").value === "merge_queue");
+  assert.deepEqual((await keysShown(cdp)).sort(), queue.map(keyOf).sort());
+  assert.equal(await exactOf(cdp, "#saved"), realized(queue));
+  assert.equal(await exactOf(cdp, ".tally .total .amt"), realized(queue));
+  assert.equal(await run(cdp, () => location.hash), "#ledger?source=merge_queue");
+  assert.equal(await run(cdp, () => document.querySelector("#filtered p").textContent), `Filtered: Merge queue. ${queue.length} of 84 loaded run attempts.`);
+  // A workflow line from here keeps the source already held.
+  const wf = queue[0].run.workflow_id;
+  const both = queue.filter((r) => r.run.workflow_id === wf);
+  await press(cdp, `#by-workflow a[href='#ledger?source=merge_queue&workflow=${wf}']`);
+  await until(cdp, (w) => document.getElementById("f-workflow").value === w, String(wf));
+  assert.deepEqual((await keysShown(cdp)).sort(), both.map(keyOf).sort());
+  // Back undoes one step at a time, and Forward takes it again.
+  await run(cdp, () => history.back());
+  await until(cdp, () => document.getElementById("f-workflow").value === "all" && document.getElementById("f-source").value === "merge_queue");
+  assert.equal(await exactOf(cdp, "#saved"), realized(queue));
+  await run(cdp, () => history.back());
+  await until(cdp, () => document.getElementById("f-source").value === "all");
+  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+  assert.equal(await run(cdp, () => document.getElementById("filtered").hidden), true);
+  await run(cdp, () => history.forward());
+  await until(cdp, () => document.getElementById("f-source").value === "merge_queue");
+  assert.equal(await exactOf(cdp, "#saved"), realized(queue));
+  // The strip's own button clears every filter and keeps the reader where they are.
+  await press(cdp, "#filtered button");
+  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+  assert.equal(await run(cdp, () => location.hash), "#ledger");
+  assert.deepEqual(await keysShown(cdp), PAGE1.map(keyOf));
+  await clean(cdp, problems, logged, requests);
+});
+
+test("pull requests carry their merge queue runs into one line", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  const byPr = new Map();
+  for (const r of PAGE1) {
+    if (r.run.pr_number === null) continue;
+    byPr.set(r.run.pr_number, [...(byPr.get(r.run.pr_number) ?? []), r]);
+  }
+  const lines = await run(cdp, () => [...document.querySelectorAll("#by-pr tbody tr")].map((tr) => ({
+    pr: tr.querySelector("a.drill").textContent, href: tr.querySelector("a.drill").getAttribute("href"), gh: tr.querySelector("a.ext").getAttribute("href"),
+    runs: tr.children[1].textContent, ms: Number(tr.querySelector("td:last-child .num").title.replace(/[^0-9]/g, "")), sub: tr.querySelector("th .sub").textContent,
+  })));
+  assert.equal(lines.length, Math.min(8, byPr.size));
+  for (const l of lines) {
+    const n = Number(l.pr.slice(1));
+    const rows = byPr.get(n);
+    assert.equal(l.runs, String(rows.length), l.pr);
+    assert.equal(l.ms, realized(rows), l.pr);
+    assert.equal(l.href, `#ledger?q=%23${n}`);
+    assert.equal(l.gh, `https://github.com/${REPO}/pull/${n}`);
+    const queued = rows.filter((r) => r.run.ref_kind === "merge_queue").length;
+    assert.match(l.sub, queued ? new RegExp(`, ${queued} merge queue runs?$`) : /^\d+ pull request runs?$/, l.pr);
+  }
+  assert.deepEqual(lines.map((l) => l.ms), lines.map((l) => l.ms).slice().sort((a, b) => b - a), "most time avoided first");
+  assert.match(await run(cdp, () => document.querySelector("#by-pr .more-note")?.textContent ?? ""), byPr.size > 8 ? new RegExp(`^${byPr.size - 8} more in view`) : /^$/);
+  // The opened run names the rest of its pull request, queue runs included.
+  const pick = [...byPr.values()].find((rows) => rows.length > 1 && rows.some((r) => r.run.ref_kind === "merge_queue"));
+  assert.ok(pick, "the fixtures hold a pull request with a merge queue run");
+  await press(cdp, `#rows tr.run[data-key="${keyOf(pick[0])}"] .toggle`);
+  const related = await run(cdp, () => document.querySelector("tr.detail .related").textContent);
+  assert.match(related, new RegExp(`Pull request #${pick[0].run.pr_number} has ${pick.length} run attempts loaded, \\d+ of them in the merge queue`));
+  await press(cdp, "tr.detail .related a.drill");
+  await until(cdp, (n) => document.getElementById("f-query").value === `#${n}`, pick[0].run.pr_number);
+  assert.deepEqual((await keysShown(cdp)).sort(), pick.map(keyOf).sort());
+  await clean(cdp, problems, logged, requests);
+  await run(cdp, () => window.scrollTo(0, document.getElementById("where").offsetTop));
+});
+
+test("an address with filters in its fragment opens filtered, at its section", async () => {
+  const want = PAGE1.filter((r) => r.run.ref_kind === "pull_request" && r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0);
+  const { cdp, problems, logged, requests } = await open(pages.history, `${HISTORY}#ledger?source=pull_request&gaps=1`);
+  assert.deepEqual(await run(cdp, () => [document.getElementById("f-source").value, document.getElementById("f-gaps").checked]), ["pull_request", true]);
+  assert.deepEqual((await keysShown(cdp)).sort(), want.map(keyOf).sort());
+  assert.equal(await exactOf(cdp, "#saved"), realized(want));
+  // The section stops just below the strip, which now names the filters, with its heading uncovered.
+  await until(cdp, () => {
+    const gap = document.querySelector("#ledger h2").getBoundingClientRect().top - document.getElementById("sections").getBoundingClientRect().bottom;
+    return gap >= 0 && gap < 90;
+  });
+  // Values outside the closed lists are dropped, never shown or matched.
+  const odd = await open(pages.history, `${HISTORY}#ledger?source=%3Cb%3E&workflow=abc`);
+  assert.deepEqual(await run(odd.cdp, () => [document.getElementById("f-source").value, document.getElementById("f-workflow").value]), ["all", "all"]);
+  assert.equal(await exactOf(odd.cdp, "#saved"), realized(PAGE1));
+  await clean(cdp, problems, logged, requests);
+});
+
+test("an owner named like the service's own paths keeps the /github prefix in every link", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.reserved, RESERVED);
+  await clean(cdp, problems, logged, requests);
+  const own = await run(cdp, () => [...document.querySelectorAll("a[href^='/']")].map((a) => a.getAttribute("href")));
+  assert.ok(own.length > 12, own.join(" "));
+  for (const href of own) assert.ok(href === `/github/${RESERVED_REPO}` || href.startsWith(`/github/${RESERVED_REPO}/`), href);
+  const r = PAGE1[3];
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-run > a`).getAttribute("href"), keyOf(r)), `/github/${RESERVED_REPO}/runs/${r.run.id}/attempts/${r.run.attempt}`);
+  assert.ok(pages.reserved.html.includes(`<a href="/github/${RESERVED_REPO}/data.json">JSON</a>`), "the no-script link names the same path");
+  const page = await open(pages.reservedRun, `${RESERVED}/runs/${r.run.id}/attempts/${r.run.attempt}`);
+  assert.equal(await run(page.cdp, () => document.getElementById("back").getAttribute("href")), `/github/${RESERVED_REPO}`);
+  assert.equal(await run(page.cdp, () => document.getElementById("attempt").hidden), false);
+  assert.equal(await exactOf(page.cdp, "#saved"), r.savings.realized_ms);
+  await clean(page.cdp, page.problems, page.logged, page.requests);
+});
+
 test("older pages load through data.json and each attempt counts once", async () => {
   const asked = [];
   const answer = (request) => {
@@ -433,7 +609,7 @@ test("an expired session or a bad page leaves the totals as they were", async ()
     assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
     assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 84);
     if (reply.status === 401) {
-      assert.equal(await run(cdp, () => document.querySelector("#coverage a[href^='/auth/login']").getAttribute("href")), `/auth/login?return=${encodeURIComponent(`/github/${REPO}`)}`);
+      assert.equal(await run(cdp, () => document.querySelector("#coverage a[href^='/auth/login']").getAttribute("href")), `/auth/login?return=${encodeURIComponent(`/${REPO}`)}`);
     }
     assert.deepEqual(problems, []);
   }
@@ -520,12 +696,15 @@ test("a run opens with its links, jobs, evidence and command timing", async () =
   assert.ok(detail.detail);
   assert.equal(detail.focused, key, "focus stays on the row's control");
   assert.deepEqual(detail.links.map(([, href]) => href), [
+    `/${REPO}/runs/${r.run.id}/attempts/1`,
     `https://github.com/${REPO}/actions/runs/${r.run.id}/attempts/1`,
     `https://github.com/${REPO}/commit/${r.run.head_sha}`,
     ...(r.run.pr_number !== null ? [`https://github.com/${REPO}/pull/${r.run.pr_number}`] : []),
-    `/github/${REPO}/runs/${r.run.id}/attempts/1`,
-    `/github/${REPO}/runs/${r.run.id}/attempts/1/data.json`,
+    `/${REPO}/runs/${r.run.id}/attempts/1/data.json`,
   ]);
+  assert.equal(detail.links[0][0], "Open this attempt's page");
+  // The run number in the row is the way to the attempt's own page.
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-run > a`).getAttribute("href"), key), `/${REPO}/runs/${r.run.id}/attempts/1`);
   assert.equal(detail.links.at(-1)[2], `example-widgets-run-${r.run.id}-attempt-1.json`);
   assert.equal(detail.facts["Read in full"], String(r.totals.tracked));
   assert.equal(detail.facts["Exited early"], String(r.totals.exited_early));
@@ -618,20 +797,52 @@ test("the worth scenario starts empty, keeps zero apart from missing, and stores
   await shot(cdp, "history-worth");
 });
 
-test("a run page shows that attempt, opened, with its truncation noted", async () => {
+test("a run page is that attempt's own page, one step from every run", async () => {
   const url = `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`;
   const { cdp, problems, logged, requests } = await open(pages.single, url);
   await clean(cdp, problems, logged, requests);
   assert.equal(await exactOf(cdp, "#saved"), SINGLE.savings.realized_ms);
   assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "estimated command time avoided in this run attempt");
-  assert.equal(await run(cdp, () => document.getElementById("trend").hidden && document.getElementById("filters").hidden), true);
-  assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr.run").length), 1);
-  assert.equal(await run(cdp, () => document.querySelector("#rows tr.run .toggle").getAttribute("aria-expanded")), "true");
+  assert.deepEqual(await run(cdp, () => ["overview", "where", "trend", "ledger", "worth"].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true]);
+  assert.equal(await run(cdp, () => document.getElementById("attempt").hidden), false);
+  assert.equal(await run(cdp, () => document.getElementById("title").textContent), `Run ${SINGLE.run.id}, attempt 1`);
+  assert.equal(await run(cdp, () => document.title), `Run ${SINGLE.run.id}, attempt 1 · ${REPO} · stoop reports`);
+  // The way back: the strip's first link, and the breadcrumb.
+  assert.deepEqual(await run(cdp, () => [document.getElementById("back").hidden, document.getElementById("back").getAttribute("href"), document.getElementById("back").textContent]), [false, `/${REPO}`, "All runs"]);
+  assert.deepEqual(await run(cdp, () => [document.getElementById("crumb-repo").getAttribute("href"), document.querySelector("#crumb-run [aria-current='page']").textContent]), [`/${REPO}`, `Run ${SINGLE.run.id} · attempt 1`]);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#section-links a")].map((a) => a.getAttribute("href"))), ["#attempt-summary", "#attempt-jobs", "#attempt-commands", "#method"]);
+  // Where it came from, and the ways into the history from here.
+  const facts = await run(cdp, () => Object.fromEntries([...document.querySelectorAll("#attempt .facts .origin dl > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])));
+  assert.equal(facts.Workflow, SINGLE.workflow);
+  assert.equal(facts.Commit, SINGLE.run.head_sha.slice(0, 7));
+  const links = await run(cdp, () => [...document.querySelectorAll("#attempt .links a")].map((a) => [a.textContent, a.getAttribute("href")]));
+  assert.ok(links.every(([text]) => text !== "Open this attempt's page"), "the page does not link to itself");
+  if (SINGLE.run.pr_number !== null) {
+    assert.ok(links.some(([text, href]) => text === `Runs for pull request #${SINGLE.run.pr_number}` && href === `/${REPO}#ledger?q=%23${SINGLE.run.pr_number}`), JSON.stringify(links));
+  }
+  assert.ok(links.some(([text, href]) => text === "Runs of this workflow" && href === `/${REPO}#ledger?workflow=${SINGLE.run.workflow_id}`), JSON.stringify(links));
   assert.equal(await run(cdp, () => document.querySelectorAll(".cmd-table tbody tr").length), 1024);
   assert.match(await run(cdp, () => document.querySelector(".cmd-table").textContent), /Only the first 1,024 commands were published/);
-  assert.equal(await run(cdp, () => document.querySelector("#coverage a").getAttribute("href")), `/github/${REPO}`);
-  assert.equal(await run(cdp, () => [...document.querySelectorAll(".links a")].some((a) => a.textContent === "Page for this attempt")), false);
+  assert.equal(await run(cdp, () => document.querySelector(".jobsbar").getAttribute("aria-label").startsWith("Read in full:")), true);
   await shot(cdp, "run-page");
+});
+
+test("a run page on a phone keeps the way back in reach", async () => {
+  const url = `${HISTORY}/runs/${SINGLE.run.id}/attempts/1`;
+  const { cdp, problems, logged, requests } = await open(pages.single, url, MOBILE);
+  const o = await overflow(cdp);
+  assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}`);
+  assert.deepEqual(o.out, [], "elements leave the screen");
+  await run(cdp, () => window.scrollTo(0, document.getElementById("attempt-commands").offsetTop));
+  await settle(cdp);
+  const back = await run(cdp, () => {
+    const r = document.getElementById("back").getBoundingClientRect();
+    return { top: Math.round(r.top), height: Math.round(r.height), hit: document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)?.closest("#back") !== null };
+  });
+  assert.ok(back.top === 0 && back.hit && back.height >= 40, `the strip does not hold the way back: ${JSON.stringify(back)}`);
+  await clean(cdp, problems, logged, requests);
+  await run(cdp, () => window.scrollTo(0, 0));
+  await shot(cdp, "run-page-mobile");
 });
 
 test("a private page signs out with its real origin and leaves nothing on screen", async () => {
@@ -648,6 +859,9 @@ test("a private page signs out with its real origin and leaves nothing on screen
   assert.equal(await run(cdp, () => document.getElementById("signout").hidden), false);
   await press(cdp, "#signout");
   await until(cdp, () => /You are signed out/.test(document.getElementById("main").textContent));
+  assert.equal(await run(cdp, () => document.querySelector("#main a").getAttribute("href")), `/auth/login?return=${encodeURIComponent(`/${REPO}`)}`);
+  assert.equal(await run(cdp, () => document.getElementById("sections")), null, "the strip goes with the report");
+  assert.equal(await run(cdp, () => document.getElementById("stoop-data")), null, "the report's data leaves the page too");
   assert.equal(posts.length, 1);
   assert.equal(posts[0].method, "POST");
   const origin = Object.entries(posts[0].headers).find(([k]) => k.toLowerCase() === "origin")?.[1];
@@ -660,7 +874,10 @@ test("an empty history says so and draws nothing else", async () => {
   const { cdp, problems, logged, requests } = await open(pages.empty);
   await clean(cdp, problems, logged, requests);
   assert.equal(await run(cdp, () => document.getElementById("scope").textContent), "No run attempts have been published for this repository in the last 90 days.");
-  assert.deepEqual(await run(cdp, () => ["figure", "filters", "statement", "trend", "worth", "ledger"].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true, true]);
+  assert.deepEqual(await run(cdp, () => ["figure", "filters", "statement", "overview", "where", "trend", "worth", "ledger", "attempt", "sections"].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true, true, true, true, true, true]);
+  assert.equal(await run(cdp, () => document.getElementById("nothing").hidden), false);
+  assert.equal(await run(cdp, () => document.querySelector("#nothing a").getAttribute("href")), "https://stoop.build/docs/ci.html#ci-report-action");
+  await shot(cdp, "empty");
 });
 
 test("a data island outside the record shape shows nothing but the refusal", async () => {
@@ -670,12 +887,16 @@ test("a data island outside the record shape shows nothing but the refusal", asy
   assert.equal(await run(cdp, () => document.getElementById("main").textContent), "This report's data did not match the expected format, so nothing is shown.");
 });
 
-for (const [name, view, dark] of [["desktop", DESKTOP, false], ["desktop-dark", DESKTOP, true], ["mobile", MOBILE, false], ["mobile-dark", MOBILE, true], ["small", SMALL, false]]) {
+for (const [name, view, dark, wide] of [
+  ["desktop", DESKTOP, false], ["desktop-dark", DESKTOP, true], ["mobile", MOBILE, false], ["mobile-dark", MOBILE, true], ["small", SMALL, false],
+  ["small-wide-faces", SMALL, false, true], ["mobile-wide-faces", MOBILE, true, true],
+]) {
   test(`the ${name} layout keeps everything inside the screen and readable`, async () => {
     const { cdp, problems, logged, requests } = await open(pages.history, HISTORY, view, { dark });
+    if (wide) await wideFaces(cdp);
     await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[100])}"] .toggle`);
     const o = await overflow(cdp);
-    assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}`);
+    assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}; past the edge: ${o.out.join("; ") || "nothing outside the boxes that scroll on purpose"}`);
     assert.deepEqual(o.out, [], "elements leave the screen");
     const m = await run(cdp, () => {
       const px = (el) => parseFloat(getComputedStyle(el).fontSize);

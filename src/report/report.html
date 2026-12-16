@@ -164,6 +164,46 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .would-v { font: 400 1.15rem/1.3 var(--mono); margin-top: 0.15rem; }
 .would-v .qual { font: 400 0.82rem/1.3 var(--text); color: var(--soft); }
 .would-n { font-size: 0.78rem; color: var(--soft); margin-top: 0.15rem; }
+/* The run attempts together: one total over the distinct attempts in the file, then each attempt
+   in the order it started, its time saved on one scale. Only these attempts, nothing between them. */
+.across { margin: 0 0 1.5rem; padding: 0 0 1.3rem; border-bottom: 1px solid var(--rule); }
+.across h3 { font-size: 1.05rem; line-height: 1.3; }
+.across-total { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.6rem 2.5rem; margin-top: 0.4rem; }
+.across-sum { min-width: 0; }
+.across-sum .who { font-size: 0.78rem; color: var(--soft); }
+.across-sum .big { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.1rem 0.5rem; margin-top: 0.1rem; }
+.across-sum .big > data, .across-sum .big > b { font: 400 clamp(2.35rem, 3.9vw, 3.3rem)/1 var(--mono); letter-spacing: -0.035em; font-variant-numeric: tabular-nums; }
+.across-sum .big > b.word { font: 600 clamp(1.6rem, 2.6vw, 2.1rem)/1.05 var(--text); letter-spacing: -0.015em; }
+.across-sum .qual { font-size: 0.95rem; color: var(--soft); }
+.across .split { margin: 0 0 0.2rem; }
+.across .split li.apart { margin-top: 0.15rem; }
+.across .split .qual, .runrow .qual { font-size: 0.82rem; color: var(--soft); }
+.across-notes { list-style: none; margin: 0.75rem 0 0; padding: 0; display: grid; gap: 0.15rem; font-size: 0.84rem; color: var(--soft); max-width: 52rem; }
+.across-notes li { position: relative; padding-left: 0.9rem; }
+.across-notes li::before { content: ""; position: absolute; left: 0.1rem; top: 0.6em; width: 0.32rem; height: 0.32rem; background: var(--rule); }
+.runrows { list-style: none; margin: 1rem 0 0; padding: 0; border-top: 1px solid var(--ink); max-width: 64rem; }
+.runrow {
+  display: grid; grid-template-columns: minmax(0, 18rem) minmax(0, 1fr) minmax(6.5rem, max-content) max-content;
+  grid-template-areas: "when bar value go" "who bar value go"; gap: 0.1rem 1.25rem; align-items: center;
+  padding: 0.6rem 0.6rem 0.6rem 0.8rem; border-bottom: 1px solid var(--line); box-shadow: inset 3px 0 0 transparent;
+}
+.runrow.shown { background: var(--sheet); box-shadow: inset 3px 0 0 var(--cere); }
+.rr-when { grid-area: when; font: 400 0.84rem/1.35 var(--mono); }
+.rr-who { grid-area: who; min-width: 0; font-size: 0.8rem; color: var(--soft); overflow-wrap: anywhere; }
+.rr-who b { color: var(--ink); font-weight: 600; }
+.rr-bar { grid-area: bar; min-width: 0; }
+.rr-bar .sb { height: 0.8rem; }
+.sb.unknown { background: transparent; outline: 1px dashed var(--rule); outline-offset: -1px; }
+.rr-v { grid-area: value; text-align: right; font: 400 0.95rem/1.3 var(--mono); white-space: nowrap; }
+.rr-v .word { font: 600 0.95rem/1.3 var(--text); }
+.rr-go { grid-area: go; display: flex; align-items: center; justify-content: flex-end; gap: 0.7rem; }
+.rr-shown { font-size: 0.78rem; color: var(--ink); white-space: nowrap; padding-left: 0.45rem; border-left: 3px solid var(--cere); }
+.across-span { margin-top: 0.6rem; font-size: 0.84rem; color: var(--soft); max-width: 52rem; }
+@media (max-width: 720px) {
+  .runrow { grid-template-columns: minmax(0, 1fr) max-content; grid-template-areas: "when value" "who who" "bar bar" "go go"; gap: 0.3rem 0.9rem; padding-left: 0.7rem; }
+  .rr-go { justify-content: space-between; }
+  .rr-go .go { min-height: 2.5rem; }
+}
 /* SVG charts: text in the page's faces, bars on the theme's fills. */
 .tc { display: block; margin-top: 0.9rem; max-width: 40rem; overflow: visible; }
 .tc text { font: 400 12.5px var(--text); fill: var(--soft); }
@@ -604,7 +644,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
 @media (max-width: 340px) { .node { width: 100%; } }
 @media (prefers-reduced-motion: reduce) { .open::before { transition: none; } }
 @media print {
-  .bar, .tools, .ledger, .go, .more { display: none !important; }
+  .bar, .tools, .ledger, .go, .more, .rr-shown { display: none !important; }
   body { background: #fff; }
   .xp { grid-template-columns: 1fr; }
 }
@@ -1459,7 +1499,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     const bar = $('bar');
     const mark = cloneMark();
     const nav = h('nav', { 'aria-label': 'Sections' },
-      [['score', 'Scorecard'], ['savings', 'Time saved'], ['attention', 'Needs a look'], ['map', 'Map'], ['timeline', 'Timeline'], ['planner', 'Planner'], ['explorer', 'Explorer'], R.runs.length > 1 ? ['compare', 'Between runs'] : null]
+      [['score', 'Scorecard'], R.runs.length > 1 ? ['across', 'Both runs'] : null, ['savings', 'Time saved'], ['attention', 'Needs a look'], ['map', 'Map'], ['timeline', 'Timeline'], ['planner', 'Planner'], ['explorer', 'Explorer'], R.runs.length > 1 ? ['compare', 'Between runs'] : null]
         .filter(Boolean).map(([id, label]) => { const a = h('a', null, label); a.setAttribute('href', `#${id}`); return a; }));
     const kids = [h('span', { class: 'mark' }, mark), h('span', { class: 'where' }, R.repo), nav];
     if (R.runs.length > 1) {
@@ -1486,6 +1526,11 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   }
   function syncSwitch() {
     for (const b of document.querySelectorAll('.runswitch button')) b.setAttribute('aria-pressed', String(Number(b.dataset.run) === state.run));
+    for (const row of document.querySelectorAll('.runrow')) {
+      const shown = Number(row.dataset.run) === state.run;
+      row.classList.toggle('shown', shown);
+      row.querySelector('.rr-shown').hidden = !shown;
+    }
   }
 
   // ---------- identity
@@ -1574,7 +1619,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   // ---------- scorecard
   function renderScore() {
     ensureDefs();
-    const kids = [h('h2', { class: 'sr', id: 'score-h' }, 'Scorecard'), pendingBanner(), heroBlock(), h('div', { class: 'tiles' }, reuseTile(), ranTile(), plannerTile(), rerunTile())];
+    const kids = [h('h2', { class: 'sr', id: 'score-h' }, 'Scorecard'), pendingBanner(), R.runs.length === 2 ? acrossBlock() : null, heroBlock(), h('div', { class: 'tiles' }, reuseTile(), ranTile(), plannerTile(), rerunTile())];
     if (R.cmp) kids.push(betweenLine());
     put($('score'), ...kids);
     $('score').hidden = false;
@@ -1660,6 +1705,123 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
         : legacy === 2 ? 'Both runs were collected before stoop recorded planner time, so only time saved inside jobs is counted for them.'
           : `The ${runTitle(R.runs.find((run) => !run.savings))} was collected before stoop recorded planner time, so only time saved inside jobs is counted for it.`) : null);
   }
+
+  // ---------- the run attempts together
+  // Each run attempt in the file once. An attempt given twice is counted from the record collected
+  // last, or failing that from the later one in the file. Earliest start first; an attempt whose
+  // start was not recorded follows the others, in file order.
+  function distinctAttempts() {
+    const picks = new Map();
+    R.runs.forEach((run, i) => {
+      const k = `${run.id}/${run.attempt}`;
+      if (!picks.has(k)) { picks.set(k, i); return; }
+      const held = R.runs[picks.get(k)].observed;
+      if (run.observed !== null ? held === null || run.observed >= held : held === null) picks.set(k, i);
+    });
+    return [...picks.values()].sort((x, y) => {
+      const a = R.runs[x].started;
+      const b = R.runs[y].started;
+      if (a !== null && b !== null && a !== b) return a - b;
+      if ((a === null) !== (b === null)) return a === null ? 1 : -1;
+      return x - y;
+    });
+  }
+  // One attempt's part of the total: its time saved split as the hero splits it, with "none" when no
+  // finished job used stoop (nothing could be saved) and unknown when no figure was recorded.
+  function attemptPart(i) {
+    const run = R.runs[i];
+    const v = savingsOf(run);
+    const none = !run.sum.stoopJobs && v.source === 'totals';
+    return {
+      i, run, v, none,
+      realized: none ? 0 : v.realized,
+      planner: none ? 0 : v.planner,
+      post: none ? 0 : v.post,
+      least: !none && v.least,
+    };
+  }
+  // A figure summed over the attempts: the known parts, at least when any part is unknown, not
+  // recorded or itself a floor, and null when no part carries it.
+  function partsSum(parts, key, floor) {
+    const known = parts.filter((p) => p[key] !== null);
+    if (!known.length) return { value: null, least: false };
+    return { value: sum(known, (p) => p[key]), least: known.length < parts.length || parts.some(floor) };
+  }
+  function acrossBlock() {
+    const order = distinctAttempts();
+    const parts = order.map(attemptPart);
+    const twice = order.length < R.runs.length;
+    const total = partsSum(parts, 'realized', (p) => p.least);
+    const planner = partsSum(parts, 'planner', (p) => !p.none && p.v.leastPlanner);
+    const post = partsSum(parts, 'post', (p) => !p.none && p.v.leastPost);
+    const recorded = parts.filter((p) => p.v.source === 'savings');
+    const projected = recorded.length ? sum(recorded, (p) => p.v.projected) : null;
+    const projectedLeast = recorded.length < parts.filter((p) => !p.none).length || recorded.some((p) => p.v.leastProjected);
+    const nameOf = (p) => runTitle(p.run);
+    const roleOf = (p) => (twice ? 'Baseline and comparison' : p.run.role);
+    const amount = (f, missing) => (f.value === null ? h('span', { class: 'unknown' }, missing) : [f.least ? h('span', { class: 'qual' }, 'at least ') : null, durEl(f.value)]);
+    const big = total.value === null ? h('b', { class: 'word' }, 'Unknown') : durEl(total.value);
+
+    // What the total leaves out, said where the reader sees the total.
+    const notes = [];
+    if (twice) {
+      const p = parts[0];
+      notes.push(`Both runs in this file are run ${p.run.id}, attempt ${p.run.attempt}, so it is counted once, from the ${p.run.role.toLowerCase()} record${p.run.observed !== null ? ', collected last' : ''}.`);
+    }
+    for (const p of parts) {
+      if (!p.none && p.realized === null) notes.push(`The ${nameOf(p)} recorded no time saved, so the total is at least the rest.`);
+      else if (p.least) notes.push(`Some timings are missing from the ${nameOf(p)}. Its savings and the combined total are lower bounds.`);
+      if (p.v.source === 'totals' && !p.none) notes.push(`The ${nameOf(p)} predates planner records: only its time saved inside jobs is counted.`);
+      if (p.none) notes.push(`No finished job in the ${nameOf(p)} used stoop, so it adds nothing.`);
+      if (p.run.sum.pending) notes.push(`${plural(p.run.sum.pending, 'job')} in the ${nameOf(p)} ${p.run.sum.pending === 1 ? 'was' : 'were'} still running when it was collected; nothing ${p.run.sum.pending === 1 ? 'it' : 'they'} did is counted.`);
+    }
+    const flagged = sum(recorded, (p) => p.v.unverified + p.v.conflicts);
+    if (flagged) notes.push(`${plural(flagged, 'planner receipt')} could not be verified or conflicted, and ${flagged === 1 ? 'is' : 'are'} left out.`);
+
+    // Each attempt in the order it started, on one scale. Only these attempts: nothing between them.
+    const max = Math.max(0, ...parts.map((p) => p.realized || 0));
+    const starts = parts.filter((p) => p.run.started !== null);
+    let span = null;
+    if (parts.length === 2) {
+      const only = 'Only these two attempts count toward the total.';
+      if (starts.length === 2) span = `${parts[1].run.role} started ${secs((parts[1].run.started - parts[0].run.started) / 1000)} after the ${parts[0].run.role.toLowerCase()}. ${only}`;
+      else if (starts.length === 1) span = `The ${nameOf(parts[1])} has no recorded start, so it is listed last. ${only}`;
+      else span = `Neither attempt has a recorded start, so they are listed in the file's order. ${only}`;
+    }
+    const rows = parts.map((p) => {
+      const run = p.run;
+      const bar = p.realized === null
+        ? h('span', { class: 'sb unknown', 'aria-hidden': 'true' })
+        : segBar([['k-omitted', p.planner || 0], ['d-skip', p.post || 0]], max);
+      const value = p.none
+        ? h('b', { class: 'word' }, 'None')
+        : p.realized === null ? h('span', { class: 'unknown' }, 'unknown') : [p.least ? h('span', { class: 'qual' }, 'at least ') : null, durEl(p.realized)];
+      const shown = p.i === state.run;
+      return h('li', { class: `runrow${shown ? ' shown' : ''}`, data: { run: p.i, key: `${run.id}/${run.attempt}`, metric: 'across-run', value: p.realized === null ? 'unknown' : Math.round(p.realized) } },
+        h('span', { class: 'rr-when' }, run.started === null ? h('span', { class: 'unknown' }, 'start not recorded') : utc(run.started)),
+        h('span', { class: 'rr-who' }, h('b', null, roleOf(p)), ` \u00b7 ${eventLabel(run.event)} \u00b7 `, link(runHref(R.repo, run), `run ${run.id}, attempt ${run.attempt}`)),
+        h('span', { class: 'rr-bar' }, bar),
+        h('span', { class: 'rr-v' }, value),
+        h('span', { class: 'rr-go' },
+          h('span', { class: 'rr-shown', hidden: !shown }, 'Shown below'),
+          h('button', { type: 'button', class: 'go', data: { run: p.i }, onclick: () => { setRun(p.i); $('explorer').scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' }); } }, 'Explore this run')));
+    });
+
+    return h('section', { class: 'across', id: 'across', 'aria-labelledby': 'across-h' },
+      h('h3', { id: 'across-h' }, twice ? 'The run attempt in this file' : 'Across both run attempts'),
+      h('div', { class: 'across-total' },
+        h('div', { class: 'across-sum', data: { metric: 'across-saved', value: total.value === null ? 'unknown' : Math.round(total.value), attempts: parts.length, least: total.least ? 'yes' : 'no' } },
+          h('p', { class: 'who' }, twice ? 'Time saved, counted once' : `Time saved, ${plural(parts.length, 'attempt')} counted once each`),
+          h('p', { class: 'big' }, total.least ? h('span', { class: 'qual' }, 'at least') : null, big)),
+        h('ul', { class: 'split' },
+          h('li', { data: { metric: 'across-planner', value: planner.value === null ? 'not-in-report' : Math.round(planner.value) } }, swatch('k-omitted'), h('span', { class: 'sl' }, 'By the planner, legs never started:'), ' ', amount(planner, 'not in this report')),
+          h('li', { data: { metric: 'across-post', value: post.value === null ? 'unknown' : Math.round(post.value) } }, swatch('d-skip'), h('span', { class: 'sl' }, 'Inside jobs, commands skipped:'), ' ', amount(post, 'unknown')),
+          h('li', { class: 'apart', data: { metric: 'across-projected', value: projected === null ? 'not-in-report' : Math.round(projected) } }, swatch('k-would'), h('span', { class: 'sl' }, 'Would save, from shadow decisions, never added:'), ' ', amount({ value: projected, least: projectedLeast }, 'not in this report')))),
+      notes.length ? h('ul', { class: 'across-notes' }, notes.map((n) => h('li', null, n))) : null,
+      h('ol', { class: 'runrows', 'aria-label': 'The run attempts, earliest first' }, rows),
+      span ? h('p', { class: 'across-span' }, span) : null);
+  }
+
   // Per run: command time that ran against time saved after launch and by the planner, and,
   // apart, the shadow projection. One scale for every bar in both runs; nothing is summed.
   function timeChart(run, i, max) {

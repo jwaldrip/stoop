@@ -106989,10 +106989,15 @@ async function ciReport({ env, coreApi, artifact, installer = install, execute =
       await coreApi.summary.addRaw(summary2.text).write();
       throw new Error("hosted publication failed");
     }
-    const hosted = published ? `
-[Hosted history](https://reports.stoop.build/github/${repo}) | [Hosted run](https://reports.stoop.build/github/${repo}/runs/${runId}/attempts/${attempt})
-` : "";
-    await coreApi.summary.addRaw(summary2.text + hosted).write();
+    let summaryText = summary2.text;
+    if (published) {
+      const prefix2 = /^(auth|github|v1)\//i.test(repo) ? "/github" : "";
+      const history = `https://reports.stoop.build${prefix2}/${repo}`;
+      summaryText += `
+[Hosted history](${history}) | [Hosted run](${history}/runs/${runId}/attempts/${attempt})
+`;
+    }
+    await coreApi.summary.addRaw(summaryText).write();
   } finally {
     await (0, import_promises5.rm)(dir, { recursive: true, force: true });
   }

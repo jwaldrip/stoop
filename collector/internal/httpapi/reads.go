@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/jwaldrip/stoop/collector/internal/logx"
+	"github.com/jwaldrip/stoop/collector/internal/reportentry"
 	"github.com/jwaldrip/stoop/collector/internal/totals"
 )
 
@@ -53,18 +54,21 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	if ext == "html" {
-		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
-	}
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if ext == "json" {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
+	if ext == "html" {
+		reportentry.Serve(w, false)
+		return
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	// Keep ServeHTTP's no-store policy for totals, badge JSON and badge images alike.
+	// Keep ServeHTTP's no-store policy for totals and badge images alike.
 	if h.Reads == nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -78,13 +82,7 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 	} else {
 		var result totals.Badge
 		result, err = h.Reads.Badge(ctx, id, h.BadgeReadsAccepted, h.Limits.Badge)
-		if ext == "svg" {
-			body = result.SVG
-		} else if ext == "html" && err == nil {
-			body, err = renderReport(result.JSON)
-		} else {
-			body = result.JSON
-		}
+		body = result.SVG
 	}
 	if errors.Is(err, totals.ErrDisabled) {
 		w.WriteHeader(http.StatusGone)
@@ -104,8 +102,6 @@ func (h *Handler) read(w http.ResponseWriter, r *http.Request) {
 		h.Logs.Inc(logx.Rendered)
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
-	} else if ext == "html" {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	} else {
 		w.Header().Set("Content-Type", "application/json")
 	}

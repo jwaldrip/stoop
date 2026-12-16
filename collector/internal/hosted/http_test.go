@@ -36,10 +36,12 @@ type fakeStore struct {
 	rec                  RunRecord
 	missing              bool
 	published, withdrawn bool
+	lookups              int
 	err                  error
 }
 
 func (f *fakeStore) Lookup(context.Context, string) (Repository, error) {
+	f.lookups++
 	if f.missing {
 		return Repository{}, ErrNotFound
 	}
@@ -281,10 +283,14 @@ func TestPilotPublicationModeAndVisibility(t *testing.T) {
 
 func TestPilotViewModeAndVisibility(t *testing.T) {
 	h, s, g, _ := fixture(t)
-	paths := []string{"/github/example/project", "/github/example/project/data.json", "/github/example/project/runs/123/attempts/1", "/github/example/project/runs/123/attempts/1/data.json"}
+	paths := []string{"/example/project", "/example/project/data.json", "/example/project/runs/123/attempts/1", "/example/project/runs/123/attempts/1/data.json"}
 	s.repo.Mode = "private"
 	for _, path := range paths {
-		if w := request(h, "GET", path, nil, nil); w.Code != 404 {
+		expected := http.StatusFound
+		if strings.HasSuffix(path, "/data.json") {
+			expected = http.StatusUnauthorized
+		}
+		if w := request(h, "GET", path, nil, nil); w.Code != expected {
 			t.Fatalf("%s public pilot stored private mode: %d", path, w.Code)
 		}
 	}
@@ -311,7 +317,7 @@ func TestPilotViewModeAndVisibility(t *testing.T) {
 
 func TestViewAccessAndWithdrawal(t *testing.T) {
 	h, s, g, _ := fixture(t)
-	path := "/github/example/project/data.json"
+	path := "/example/project/data.json"
 	w := request(h, "GET", path, nil, nil)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "stoop.hosted.history/1") {
 		t.Fatalf("public %d %s", w.Code, w.Body.String())
@@ -402,7 +408,7 @@ func TestRunViewChecksJobs(t *testing.T) {
 		t.Fatal(err)
 	}
 	cookie := &http.Cookie{Name: "__session", Value: value}
-	path := fmt.Sprintf("/github/example/project/runs/%d/attempts/%d/data.json", s.rec.Run.ID, s.rec.Run.Attempt)
+	path := fmt.Sprintf("/example/project/runs/%d/attempts/%d/data.json", s.rec.Run.ID, s.rec.Run.Attempt)
 	if w := request(h, "GET", path, nil, cookie); w.Code != 200 {
 		t.Fatalf("authorized run: %d", w.Code)
 	}
@@ -432,7 +438,7 @@ func TestHistoryLabelsMatchAttemptsAndBoundPage(t *testing.T) {
 	bad := g.runs["1000/1"]
 	bad.HeadSHA = strings.Repeat("f", 40)
 	g.recent = map[string]githubRun{"1000/1": bad, "1001/1": g.runs["1001/1"]}
-	w := request(h, "GET", "/github/example/project/data.json?before=valid", nil, nil)
+	w := request(h, "GET", "/example/project/data.json?before=valid", nil, nil)
 	if w.Code != 200 {
 		t.Fatalf("history: %d %s", w.Code, w.Body.String())
 	}
@@ -454,7 +460,7 @@ func TestHistoryLabelsMatchAttemptsAndBoundPage(t *testing.T) {
 	}
 	// A direct lookup with the wrong SHA yields no names, never mismatched labels.
 	g.runs["1000/1"] = bad
-	w = request(h, "GET", "/github/example/project/data.json", nil, nil)
+	w = request(h, "GET", "/example/project/data.json", nil, nil)
 	if w.Code != 200 {
 		t.Fatal(w.Code)
 	}
@@ -468,7 +474,7 @@ func TestHistoryLabelsMatchAttemptsAndBoundPage(t *testing.T) {
 
 func TestHistoryTransientAndCursorErrors(t *testing.T) {
 	h, s, g, _ := fixture(t)
-	path := "/github/example/project/data.json"
+	path := "/example/project/data.json"
 	g.errorActions = errGitHubTransient
 	if w := request(h, "GET", path, nil, nil); w.Code != 200 {
 		t.Fatalf("public transient: %d", w.Code)
@@ -489,7 +495,7 @@ func TestHistoryTransientAndCursorErrors(t *testing.T) {
 	}
 	g.runErrors = nil
 	s.listErr = ErrInvalidCursor
-	for _, p := range []string{"/github/example/project?before=stale", path + "?before=stale"} {
+	for _, p := range []string{"/example/project?before=stale", path + "?before=stale"} {
 		if w := request(h, "GET", p, nil, nil); w.Code != 400 {
 			t.Fatalf("cursor %s: %d", p, w.Code)
 		}
@@ -529,7 +535,7 @@ func TestMissingHistoryStopsSignedInLoop(t *testing.T) {
 		if !missing {
 			delete(h.Repositories, s.repo.ID)
 		}
-		for _, p := range []string{"/github/example/project", "/github/example/project/data.json"} {
+		for _, p := range []string{"/example/project", "/example/project/data.json"} {
 			if w := request(h, "GET", p, nil, cookie); w.Code != 404 {
 				t.Fatalf("signed-in missing %s: %d", p, w.Code)
 			}
@@ -548,7 +554,7 @@ func TestDisabledRoutesAvoidGitHub(t *testing.T) {
 	h, _, g, _ := fixture(t)
 	h.PublishAccepted = false
 	h.ViewsAccepted = false
-	for _, path := range []string{"/v1/runs", "/github/example/project", "/auth/login"} {
+	for _, path := range []string{"/v1/runs", "/", "/example/project", "/github/example/project", "/auth/login"} {
 		if w := request(h, "GET", path, nil, nil); w.Code != 410 {
 			t.Fatalf("%s: %d", path, w.Code)
 		}

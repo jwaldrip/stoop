@@ -113,13 +113,13 @@ jobs:
         shell: stoop sh {0}
     steps:
       - uses: actions/checkout@v4
-      - uses: jwaldrip/stoop@v0.19.0
+      - uses: jwaldrip/stoop@v0
         with:
           scope: test
       - run: cargo test
 ```
 
-For supply-chain hardening, you may pin the commit SHA behind the release tag instead.
+The `v0` tag moves to each verified v0 release. For stricter supply-chain control, pin the commit SHA behind a specific release tag instead.
 
 The action installs stoop and manages the job's cache:
 

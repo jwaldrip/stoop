@@ -1,7 +1,9 @@
 "use strict";
 // stoop reports. The first page of history arrives in the page's own JSON island; older pages come
 // from the same path's data.json. Everything is drawn with DOM and SVG nodes, never markup strings,
-// and every page of data is checked against the closed record shape before it is used.
+// and every page of data is checked against the closed record shape before it is used. The page's
+// fragment ("#ledger?source=merge_queue") holds the section in view and the filters, so a drilldown is
+// a link the browser's Back button undoes; the fragment never leaves the browser.
 (() => {
   const SCHEMA = "stoop.hosted.history/1";
   const MAX_ROWS = 100;
@@ -9,6 +11,7 @@
   const MAX_COUNT = 1000000;
   const MAX_ID = Number.MAX_SAFE_INTEGER;
   const RUN_CHART_LIMIT = 200;
+  const TOP = 8;
   const HOUR_MS = 3600000;
   const DAY = 86400;
   const SVGNS = "http://www.w3.org/2000/svg";
@@ -27,7 +30,9 @@
   const REPO = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
   const SHA = /^[0-9a-f]{40}$/;
   const DIGEST = /^[0-9a-f]{32}$/;
-  const PAGE = /^\/github\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/runs\/([0-9]+)\/attempts\/([0-9]+))?$/;
+  // The page's own path: owner and repository, behind "/github" (in any case) when the owner's name is
+  // one the service keeps for itself, then a run attempt for a run page.
+  const PAGE = /^(\/[Gg][Ii][Tt][Hh][Uu][Bb])?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/runs\/([0-9]+)\/attempts\/([0-9]+))?$/;
   const NUMBER = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/;
 
   const EVENT_TEXT = {
@@ -43,6 +48,8 @@
     ["all", "All sources"], ["pull_request", "Pull requests"], ["merge_queue", "Merge queue"],
     ["branch", "Branches"], ["tag", "Tags"], ["other", "Other"],
   ];
+  const HISTORY_SECTIONS = [["overview", "Overview"], ["where", "Where"], ["trend", "Over time"], ["ledger", "Runs"], ["worth", "Worth"], ["method", "How it's counted"]];
+  const SINGLE_SECTIONS = [["attempt-summary", "Summary"], ["attempt-jobs", "Jobs and commands"], ["attempt-commands", "Command timing"], ["method", "How it's counted"]];
 
   // ---------- the record shape ----------
   const isInt = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
@@ -99,6 +106,11 @@
   const usd = (v) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: v > 0 && v < 1 ? 4 : 2 }).format(v);
   const kwh = (v) => `${decimal(v, v > 0 && v < 1 ? 4 : 2)} kWh`;
   const grams = (v) => (v >= 1000 ? `${decimal(v / 1000, 2)} kg CO2e` : `${decimal(v, v > 0 && v < 10 ? 2 : 0)} g CO2e`);
+  function share(part, whole) {
+    if (whole <= 0) return null;
+    const p = (part / whole) * 100;
+    return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`;
+  }
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const two = (n) => String(n).padStart(2, "0");
   const dayOf = (sec) => Math.floor(sec / DAY);
@@ -147,6 +159,8 @@
   const chevron = () => sv("svg", { viewBox: "0 0 10 10", "aria-hidden": "true", focusable: "false" }, sv("path", { d: "M3 1.5 7 5l-4 3.5" }));
   const external = (href, ...label) => el("a", { href, class: "ext" }, ...label, arrow());
   const na = (text) => el("span", { class: "na", text });
+  // The parts sit in a flex row; the spaces between them only matter to readers of the text.
+  const spaced = (parts) => parts.flatMap((part, i) => (i ? [" ", part] : [part]));
 
   // ---------- the page's data ----------
   const where = PAGE.exec(location.pathname.replace(/\/+$/, ""));
@@ -156,17 +170,19 @@
   } catch {
     first = null;
   }
-  if (!validHistory(first, where ? `${where[1]}/${where[2]}` : null, null)) {
+  if (!validHistory(first, where ? `${where[2]}/${where[3]}` : null, null)) {
     const main = byId("main");
     main.replaceChildren(el("p", { class: "fatal", role: "alert", text: "This report's data did not match the expected format, so nothing is shown." }));
     return;
   }
   const repo = first.repo;
   const mode = first.mode;
-  const base = where ? `/github/${where[1]}/${where[2]}` : null;
-  const single = where && where[3] !== undefined ? `${Number(where[3])}/${Number(where[4])}` : null;
+  // base: the history page's path exactly as the service served this page, prefix and case included.
+  const base = where ? `${where[1] ?? ""}/${where[2]}/${where[3]}` : null;
+  const single = where && where[4] !== undefined ? `${Number(where[4])}/${Number(where[5])}` : null;
   const slug = repo.replace("/", "-");
   const gh = (path) => `https://github.com/${repo}/${path}`;
+  const pageOf = (u) => `${base}/runs/${u.id}/attempts/${u.attempt}`;
   const store = new Map();
   const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
   let next = first.next;
@@ -175,9 +191,10 @@
   let stale = false;
   let loading = false;
   let loadError = null;
-  let open = single;
+  let open = null;
   let order = { key: "started", dir: -1 };
-  const filter = { source: "all", workflow: "all", query: "", gaps: false };
+  const blank = () => ({ source: "all", workflow: "all", query: "", gaps: false });
+  const filter = blank();
   let current = { rows: [], t: null };
 
   function add(rows) {
@@ -236,23 +253,195 @@
     return t;
   }
 
+  // ---------- the fragment: which section, and which filters ----------
+  const isFilter = (f) => isObject(f) && SOURCES.some(([v]) => v === f.source) && (f.workflow === "all" || /^[0-9]{1,16}$/.test(f.workflow)) &&
+    typeof f.query === "string" && f.query.length <= 200 && typeof f.gaps === "boolean";
+  const sameFilter = (a, b) => a.source === b.source && a.workflow === b.workflow && a.query === b.query && a.gaps === b.gaps;
+  // "#ledger?source=merge_queue&q=%23107": the part before "?" names a section, the rest the filters.
+  // A fragment without "?" only moves to its section and leaves the filters as they are.
+  function readHash() {
+    const raw = location.hash.slice(1);
+    const at = raw.indexOf("?");
+    const section = at === -1 ? raw : raw.slice(0, at);
+    const out = { section: /^[a-z][a-z-]{0,31}$/.test(section) ? section : "", filter: null };
+    if (at === -1) return out;
+    const params = new URLSearchParams(raw.slice(at + 1));
+    const f = blank();
+    const source = params.get("source");
+    if (SOURCES.some(([v]) => v === source)) f.source = source;
+    const workflow = params.get("workflow") ?? "";
+    if (/^[0-9]{1,16}$/.test(workflow)) f.workflow = workflow;
+    f.query = (params.get("q") ?? "").slice(0, 200);
+    f.gaps = params.get("gaps") === "1";
+    out.filter = f;
+    return out;
+  }
+  function hashFor(section, f) {
+    const params = new URLSearchParams();
+    if (f.source !== "all") params.set("source", f.source);
+    if (f.workflow !== "all") params.set("workflow", f.workflow);
+    if (f.query.trim() !== "") params.set("q", f.query.trim());
+    if (f.gaps) params.set("gaps", "1");
+    const p = params.toString();
+    return `#${section}${p ? `?${p}` : ""}`;
+  }
+  // Each history entry keeps the filters it was made with, so Back returns to them.
+  function keep(url) {
+    const state = { stoop: 1, filter: { ...filter } };
+    if (url === undefined) history.replaceState(state, "");
+    else history.replaceState(state, "", url);
+  }
+  // A link that shows only some of the runs: the filters held now, with these changed.
+  const drill = (change, ...label) => el("a", { class: "drill", href: hashFor("ledger", { ...filter, ...change }) }, ...label);
+  // The same, from a run page, into the history.
+  const fromHistory = (change) => `${base}${hashFor("ledger", { ...blank(), ...change })}`;
+
+  // The strip's height, for the sections to stop below it.
+  const measureStrip = () => {
+    const strip = byId("sections");
+    if (strip) document.documentElement.style.setProperty("--strip-h", `${Math.ceil(strip.getBoundingClientRect().height)}px`);
+  };
+  function show(id) {
+    const target = byId(id);
+    if (!target || target.closest("[hidden]")) return;
+    measureStrip();
+    target.scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  }
+  // A link into the page makes a new entry with no state of its own: its fragment says what to show,
+  // and the page moves to its section. Back and Forward return to entries that kept their filters, and
+  // the browser puts the scroll back where the reader left it.
+  let gone = false;
+  function arrive() {
+    if (gone) return;
+    const at = readHash();
+    const held = history.state?.stoop === 1 && isFilter(history.state.filter) ? history.state.filter : null;
+    const want = held ?? at.filter;
+    if (!single && want && !sameFilter(want, filter)) applyFilter(want);
+    keep();
+    if (!held && at.section) show(at.section);
+  }
+  function applyFilter(f) {
+    Object.assign(filter, f);
+    renderFilterOptions();
+    byId("f-query").value = filter.query;
+    byId("f-gaps").checked = filter.gaps;
+    renderAll();
+  }
+  // A filter set with the form: everything follows, and the address keeps it for sharing.
+  function changed() {
+    renderAll();
+    const section = readHash().section || "overview";
+    const hash = filtering() ? hashFor(section, filter) : location.hash ? `#${section}` : "";
+    keep(`${location.pathname}${location.search}${hash}`);
+  }
+  function clearFilters() {
+    Object.assign(filter, blank());
+    byId("f-source").value = "all";
+    byId("f-workflow").value = "all";
+    byId("f-query").value = "";
+    byId("f-gaps").checked = false;
+    changed();
+  }
+
+  // ---------- the head: what this page is about ----------
+  function renderHeading() {
+    const crumb = byId("crumb-repo");
+    if (!single) {
+      crumb.setAttribute("aria-current", "page");
+      return;
+    }
+    const [id, attempt] = single.split("/");
+    const name = `Run ${id}, attempt ${attempt}`;
+    document.title = `${name} · ${repo} · stoop reports`;
+    byId("title").textContent = name;
+    const run = byId("crumb-run");
+    run.hidden = false;
+    run.replaceChildren(el("span", { "aria-current": "page", text: `Run ${id} · attempt ${attempt}` }));
+    byId("lede").textContent = `One run attempt in ${repo}: what Stoop avoided in it, job by job and command by command.`;
+    const r = store.get(single) ?? null;
+    if (!r) return;
+    const u = r.run;
+    const wf = workflowOf(r, workflowNames());
+    const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `pull request #${u.pr_number}`) : null;
+    let source;
+    if (u.ref_kind === "pull_request") source = pr ? ["Pull request run for ", pr] : ["Pull request run, ", na("number not available")];
+    else if (u.ref_kind === "merge_queue") source = pr ? ["Merge queue run for ", pr] : "Merge queue run";
+    else if (u.ref_kind === "branch") source = r.branch !== null ? ["Push to ", el("span", { class: "mono", text: clip(r.branch) })] : ["Push, ", na("branch name not available")];
+    else if (u.ref_kind === "tag") source = r.branch !== null ? ["Tag ", el("span", { class: "mono", text: clip(r.branch) })] : ["Tag, ", na("name not available")];
+    else source = EVENT_TEXT[u.event];
+    const context = byId("context");
+    context.hidden = false;
+    context.replaceChildren(
+      el("li", null, el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })),
+      el("li", null, source),
+      el("li", null, wf !== null ? `Workflow ${clip(wf)}` : na(`workflow ${u.workflow_id}, name not available`)));
+  }
+
   // ---------- the band: the total and exactly what it covers ----------
   function renderBand(t, rows) {
     const all = store.size;
-    const figure = byId("figure");
-    const scope = byId("scope");
-    figure.hidden = all === 0;
+    byId("figure").hidden = all === 0;
     byId("saved").textContent = dur(t.realized);
     byId("saved").title = exact(t.realized);
     byId("saved-note").textContent = single ? "estimated command time avoided in this run attempt" : "estimated command time avoided";
     let text;
-    if (all === 0) text = "No run attempts have been published for this repository in the last 90 days.";
-    else if (single) text = rows.length ? `Run ${rows[0].run.id}, attempt ${rows[0].run.attempt}, started ${stamp(rows[0].run.started_at, true)} UTC.` : "This run attempt is not in the data.";
-    else if (!rows.length) text = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} are loaded.`;
+    if (single) text = rows.length ? `Started ${stamp(rows[0].run.started_at, true)} UTC, last updated ${stamp(rows[0].run.updated_at, true)} UTC.` : "This run attempt is not in the data.";
+    else if (all === 0) text = "No run attempts have been published for this repository in the last 90 days.";
+    else if (!rows.length) text = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
     else if (filtering()) text = `Across ${count(rows.length)} of ${plural(all, "loaded run attempt")} that match the filters, started ${span(t.first, t.last)} (UTC).`;
     else text = `Across ${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
     if (rows.length && t.unknown) text += ` Another ${plural(t.unknown, "skip or omission", "skips or omissions")} had no recorded duration and ${t.unknown === 1 ? "is" : "are"} not included.`;
-    scope.textContent = text;
+    byId("scope").textContent = text;
+  }
+
+  // ---------- the strip: the sections, and the filters when there are any ----------
+  const seen = new Map();
+  let shownSections = "";
+  function mark() {
+    const links = [...byId("section-links").querySelectorAll("a")];
+    const now = links.find((a) => seen.get(a.dataset.section)) ?? null;
+    for (const a of links) {
+      if (a === now) a.setAttribute("aria-current", "true");
+      else a.removeAttribute("aria-current");
+    }
+  }
+  const spy = new IntersectionObserver((entries) => {
+    for (const e of entries) seen.set(e.target.id, e.isIntersecting);
+    mark();
+  }, { rootMargin: "-20% 0px -70% 0px" });
+  function renderSections() {
+    const list = (single ? SINGLE_SECTIONS : HISTORY_SECTIONS).filter(([id]) => {
+      const section = byId(id);
+      return section !== null && section.closest("[hidden]") === null;
+    });
+    byId("back").hidden = !single || !base;
+    byId("sections").hidden = !single && list.length < 2;
+    const key = list.map(([id]) => id).join(" ");
+    if (key !== shownSections) {
+      shownSections = key;
+      byId("section-links").replaceChildren(...list.map(([id, label]) => el("li", null, el("a", { data: { section: id }, text: label }))));
+      for (const [id] of list) spy.observe(byId(id));
+    }
+    // Moving between sections keeps the filters in the address, so it can still be shared.
+    for (const a of byId("section-links").querySelectorAll("a")) a.setAttribute("href", single ? `#${a.dataset.section}` : hashFor(a.dataset.section, filter));
+    mark();
+  }
+  function renderFiltered(rows) {
+    const box = byId("filtered");
+    box.hidden = Boolean(single) || store.size === 0 || !filtering();
+    if (box.hidden) {
+      box.replaceChildren();
+      return;
+    }
+    const names = workflowNames();
+    const what = [];
+    if (filter.source !== "all") what.push(SOURCES.find(([v]) => v === filter.source)[1]);
+    if (filter.workflow !== "all") what.push(clip(names.get(Number(filter.workflow)) ?? `workflow ${filter.workflow}`));
+    if (filter.query.trim() !== "") what.push(`“${clip(filter.query.trim())}”`);
+    if (filter.gaps) what.push("with evidence gaps");
+    box.replaceChildren(
+      el("p", null, el("b", { text: "Filtered" }), `: ${what.join(", ")}. ${count(rows.length)} of ${plural(store.size, "loaded run attempt")}.`),
+      el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"));
   }
 
   // ---------- filters ----------
@@ -298,23 +487,19 @@
     tally.replaceChildren(
       line("Command time avoided", dur(t.realized), "Before jobs started plus after jobs started. An estimate from recorded durations, not runner or elapsed time.", { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` } }),
       line("Before jobs started", dur(t.planner), "Jobs or commands the planner left out before launch, timed by their recorded durations.", { title: exact(t.planner) }),
-      line("After jobs started", dur(t.post), "Commands Stoop skipped inside running jobs, timed by their recorded durations.", { title: exact(t.post) }),
+      line("After jobs started", dur(t.post), "Commands Stoop skipped inside running jobs, each its recorded duration less what the skip itself took.", { title: exact(t.post) }),
       line("Shadow estimate", dur(t.projected), "What the planner in shadow mode would have left out. Those jobs ran, so it is not added.", { class: "muted", title: exact(t.projected) }),
       line("Evidence gaps", count(gaps), gaps
         ? `${plural(t.unknown, "skip or omission", "skips or omissions")} without a recorded duration, ${plural(t.unverified, "planner receipt")} that could not be matched to a job, ${plural(t.conflicts, "receipt")} that disagreed. Their time is unknown or unverified, so it is left out of every total rather than counted as zero.`
         : "Every skip, omission and planner receipt in view was timed and matched."),
       line("Jobs read in full", `${count(t.tracked)} of ${count(t.jobs)}`, `${others.length ? `Also ${others.join(", ")}. ` : ""}Recorded job time in view: ${dur(t.runner_ms)}.`),
-      line("Commands", count(t.commands), `${cmdParts.join(", ")}. Time in commands that ran: ${dur(t.command_ms)}. Proof lookups: ${dur(t.lookup_ms)}.`),
+      line("Commands", count(t.commands), `${cmdParts.join(", ")}. Time in commands that ran: ${dur(t.command_ms)}. Proof lookups: ${dur(t.lookup_ms)}, shown beside the totals and not subtracted from them.`),
     );
   }
 
   function loadControls() {
+    if (single) return [];
     const parts = [];
-    if (single) {
-      parts.push("This page shows one run attempt.");
-      if (base) parts.push(el("a", { href: base, text: "See every run attempt" }));
-      return parts;
-    }
     const button = (label, action) => el("button", { type: "button", class: "quiet strong", disabled: loading || null, on: { click: action } }, label);
     const problem = loadError && loadError !== "signin" ? el("span", { role: "status", text: loadError }) : null;
     parts.push(`${plural(store.size, "run attempt")} loaded, newest first.`);
@@ -326,7 +511,7 @@
       parts.push("That is every attempt the report keeps (90 days).");
       parts.push(problem);
     } else {
-      parts.push("Older attempts are kept but not loaded yet.");
+      parts.push("Older attempts are kept but not loaded yet, so every total here leaves them out.");
       parts.push(problem);
       if (base) parts.push(button(loading ? "Loading older runs…" : problem ? "Try again" : "Load older runs", loadOlder));
     }
@@ -336,11 +521,9 @@
     if (base) parts.push(el("a", { href: `${base}/data.json`, download: `${slug}-history.json`, text: "Newest page as JSON" }));
     return parts.filter(Boolean);
   }
-  // The parts sit in a flex row; the spaces between them only matter to readers of the text.
-  const spaced = (parts) => parts.flatMap((part, i) => (i ? [" ", part] : [part]));
   function renderCoverage() {
     byId("coverage").replaceChildren(...spaced(loadControls()));
-    byId("more").replaceChildren(...(single ? [] : spaced(loadControls())));
+    byId("more").replaceChildren(...spaced(loadControls()));
   }
 
   // One page of history from the service. Returns the page, or "refused" for a 400, or null with
@@ -403,6 +586,88 @@
       renderFilterOptions();
     }
     renderAll();
+  }
+
+  // ---------- where the time was avoided ----------
+  function tallyOf(rows) {
+    const g = { runs: 0, realized: 0, planner: 0, projected: 0, unknown: 0, last: 0, queue: 0 };
+    for (const r of rows) {
+      g.runs += 1;
+      g.realized += r.savings.realized_ms;
+      g.planner += r.savings.planner_ms;
+      g.projected += r.savings.projected_ms;
+      g.unknown += r.savings.unknown;
+      g.last = Math.max(g.last, r.run.started_at);
+      if (r.run.ref_kind === "merge_queue") g.queue += 1;
+    }
+    return g;
+  }
+  function groupBy(rows, keyFn) {
+    const groups = new Map();
+    for (const r of rows) {
+      const k = keyFn(r);
+      if (k === undefined) continue;
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(r);
+    }
+    return [...groups.entries()].map(([key, list]) => ({ key, ...tallyOf(list) }))
+      .sort((a, b) => b.realized - a.realized || b.runs - a.runs || b.last - a.last);
+  }
+  // One breakdown: each line a way into the runs behind it, its share of the time avoided in view, and
+  // any shadow estimate beside it, never added.
+  function splitTable(caption, head, groups, total, label) {
+    const shown = groups.slice(0, TOP);
+    const max = shown.reduce((m, g) => Math.max(m, g.realized), 0);
+    const table = el("table", { class: "split-table" },
+      el("caption", { text: caption }),
+      el("thead", null, el("tr", null,
+        el("th", { scope: "col", text: head }),
+        el("th", { scope: "col", class: "n", text: "Attempts" }),
+        el("th", { scope: "col", class: "n", text: "Avoided" }))),
+      el("tbody", null, shown.map((g) => {
+        const part = share(g.realized, total);
+        return el("tr", null,
+          el("th", { scope: "row" }, label(g)),
+          el("td", { class: "n num", text: count(g.runs) }),
+          el("td", { class: "n" },
+            el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
+            part ? el("span", { class: "share", text: ` ${part}` }) : null,
+            el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
+            g.projected ? el("span", { class: "sub shadowed", title: `Shadow estimate, ${exact(g.projected)}: not added to the time avoided.` }, "shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
+            g.unknown ? el("span", { class: "sub", text: `+ ${count(g.unknown)} untimed` }) : null));
+      })));
+    const rest = groups.length - shown.length;
+    return [table, rest > 0 ? el("p", { class: "more-note", text: `${count(rest)} more in view, with less time avoided.` }) : null];
+  }
+  function renderWhere(rows, t) {
+    const section = byId("where");
+    section.hidden = Boolean(single) || store.size === 0;
+    if (section.hidden) return;
+    const names = workflowNames();
+    byId("where-note").textContent = rows.length
+      ? `How the ${dur(t.realized)} avoided across the ${plural(rows.length, "run attempt")} in view splits up. Shadow estimates sit apart and are never added. Select a name to show only its runs.`
+      : "No loaded run attempt matches the filters, so there is nothing to split.";
+    const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat().filter(Boolean));
+    if (!rows.length) {
+      for (const id of ["by-source", "by-workflow", "by-pr", "by-branch"]) fill(id, []);
+      return;
+    }
+    const sourceText = Object.fromEntries(SOURCES);
+    fill("by-source", splitTable("By source", "Source", groupBy(rows, (r) => r.run.ref_kind), t.realized,
+      (g) => drill({ source: g.key }, sourceText[g.key])));
+    fill("by-workflow", splitTable("By workflow", "Workflow", groupBy(rows, (r) => r.run.workflow_id), t.realized,
+      (g) => {
+        const name = names.get(g.key) ?? null;
+        return drill({ workflow: String(g.key) }, name !== null ? clip(name) : na(`Workflow ${g.key}, name not available`));
+      }));
+    const prs = groupBy(rows.filter((r) => r.run.pr_number !== null), (r) => r.run.pr_number);
+    fill("by-pr", prs.length ? splitTable("Pull requests, with their merge queue runs", "Pull request", prs, t.realized, (g) => [
+      drill({ query: `#${g.key}` }, `#${g.key}`), " ", external(gh(`pull/${g.key}`), el("span", { class: "vh", text: `Pull request #${g.key} on GitHub` })),
+      el("span", { class: "sub", text: g.queue ? `${plural(g.runs - g.queue, "pull request run")}, ${plural(g.queue, "merge queue run")}` : plural(g.runs, "pull request run") }),
+    ]) : []);
+    const pushes = groupBy(rows.filter((r) => r.run.ref_kind === "branch"), (r) => r.branch ?? "");
+    fill("by-branch", pushes.length ? splitTable("Branches, from pushes", "Branch", pushes, t.realized,
+      (g) => (g.key === "" ? na("Branch name not available") : drill({ source: "branch", query: g.key }, el("span", { class: "mono", text: clip(g.key) })))) : []);
   }
 
   // ---------- charts ----------
@@ -564,8 +829,8 @@
     const bar = Math.max(1, slot > 8 ? slot * 0.68 : slot > 3 ? slot - 1 : slot);
     const baseY = y(0);
     const resting = list.length > shown.length
-      ? `The latest ${count(shown.length)} of ${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the ledger.`
-      : `${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the ledger.`;
+      ? `The latest ${count(shown.length)} of ${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the run list.`
+      : `${plural(list.length, "run attempt")} in view, oldest on the left. Select a bar to open it in the run list.`;
     readout.textContent = resting;
     shown.forEach((r, i) => {
       const s = r.savings;
@@ -593,7 +858,7 @@
     ]);
     host.replaceChildren(sv("svg", {
       viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
-      "aria-label": `Command time avoided per run attempt, ${resting} Every bar is also a row in the run ledger.`,
+      "aria-label": `Command time avoided per run attempt, ${resting} Every bar is also a row in the run list.`,
     }, g));
   }
 
@@ -629,7 +894,7 @@
   }
   function renderWorth(t) {
     const section = byId("worth");
-    section.hidden = store.size === 0;
+    section.hidden = Boolean(single) || store.size === 0;
     if (section.hidden) return;
     const price = reading("s-price");
     const watts = reading("s-watts");
@@ -667,7 +932,7 @@
     sums.replaceChildren(...lines);
   }
 
-  // ---------- the ledger ----------
+  // ---------- one run attempt: in the run list, and on its own page ----------
   function sourceCell(r, names) {
     const u = r.run;
     const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `PR #${u.pr_number}`) : null;
@@ -714,9 +979,12 @@
     }, chevron(), stamp(u.started_at));
     const width = max > 0 ? (s.realized_ms / max) * 100 : 0;
     const split = s.realized_ms > 0 ? (s.planner_ms / s.realized_ms) * 100 : 0;
+    const github = external(gh(`actions/runs/${u.id}/attempts/${u.attempt}`), "GitHub");
     return el("tr", { class: `run${isOpen ? " open" : ""}`, id: rowId(k), data: { key: k } },
       el("td", { class: "c-when" }, toggle),
-      el("td", { class: "c-run" }, el("span", { class: "m-label", text: "Run " }), external(gh(`actions/runs/${u.id}/attempts/${u.attempt}`), el("span", { class: "mono", text: String(u.id) })), el("span", { class: "sub", text: `attempt ${u.attempt}` })),
+      el("td", { class: "c-run" }, el("span", { class: "m-label", text: "Run " }),
+        base ? el("a", { class: "mono", href: pageOf(u), title: `The page for run ${u.id}, attempt ${u.attempt}`, text: String(u.id) }) : el("span", { class: "mono", text: String(u.id) }),
+        el("span", { class: "sub" }, `attempt ${u.attempt} · `, github)),
       el("td", { class: "c-source" }, sourceCell(r, names)),
       el("td", { class: "c-result" }, el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })),
       el("td", { class: "c-cmds" }, commandsCell(r.totals)),
@@ -729,8 +997,24 @@
       el("td", { class: "c-gaps" }, gapsCell(r)));
   }
 
-  function facts(title, rows) {
-    return el("section", null, el("h4", { text: title }), el("dl", null, rows.map(([label, value, cls]) => el("div", { class: cls ?? null }, el("dt", { text: label }), el("dd", { text: value })))));
+  function facts(title, rows, cls = null) {
+    return el("section", { class: cls }, el("h4", { text: title }), el("dl", null, rows.map(([label, value, rowCls]) => el("div", { class: rowCls ?? null }, el("dt", { text: label }), el("dd", null, value)))));
+  }
+  function avoidedFacts(s) {
+    return facts("Command time avoided", [
+      ["Before jobs started", dur(s.planner_ms)],
+      ["After jobs started", dur(s.post_launch_ms)],
+      ["Total avoided", dur(s.realized_ms), "sum"],
+      ["Shadow estimate, not added", dur(s.projected_ms), "aside"],
+      ["Counted once, as skips", count(s.overlap_commands)],
+    ]);
+  }
+  function evidenceFacts(s) {
+    return facts("Evidence", [
+      ["Without a recorded duration", count(s.unknown)],
+      ["Unverified planner receipts", count(s.unverified)],
+      ["Conflicting receipts", count(s.conflicts)],
+    ]);
   }
   function jobsFacts(t) {
     const kinds = [["tracked", "Read in full"], ["partial", "Partly read"], ["unavailable", "No readable record"], ["untracked", "Without Stoop"], ["not_run", "Did not run"], ["pending", "Still running when reported"]];
@@ -739,14 +1023,48 @@
     return el("section", null, el("h4", { text: `Jobs (${count(t.jobs)})` }), bar,
       el("dl", null, kinds.map(([k, label]) => el("div", null, el("dt", { text: label }), el("dd", { text: count(t[k]) })))));
   }
-  function commandTable(r) {
+  function commandFacts(t) {
+    return facts(`Commands (${count(t.commands)})`, [
+      ["Skipped", count(t.skipped)],
+      ["Ran", count(t.ran)],
+      ["Exited early", count(t.exited_early)],
+      ["Failed", count(t.failed)],
+      ["Time in commands that ran", dur(t.command_ms)],
+      ["Proof lookups", dur(t.lookup_ms)],
+      ["Recorded job time", dur(t.runner_ms)],
+    ]);
+  }
+  // Where the attempt came from: its source, branch, workflow and commit, as GitHub reported them when
+  // this page was read.
+  function contextFacts(r) {
+    const u = r.run;
+    const wf = workflowOf(r, workflowNames());
+    const pr = u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `#${u.pr_number}`) : null;
+    let source;
+    if (u.ref_kind === "pull_request") source = pr ? ["Pull request ", pr] : ["Pull request ", na("(number not available)")];
+    else if (u.ref_kind === "merge_queue") source = pr ? ["Merge queue, for pull request ", pr] : "Merge queue";
+    else if (u.ref_kind === "branch") source = "Branch push";
+    else if (u.ref_kind === "tag") source = "Tag";
+    else source = "Other";
+    return facts("Where it came from", [
+      ["Source", source],
+      [u.ref_kind === "tag" ? "Tag" : "Branch", r.branch !== null ? el("span", { class: "mono", text: clip(r.branch) }) : na("not available")],
+      ["Workflow", wf !== null ? clip(wf) : na(`${u.workflow_id}, name not available`)],
+      ["Event", EVENT_TEXT[u.event]],
+      ["Result", el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })],
+      ["Commit", external(gh(`commit/${u.head_sha}`), el("span", { class: "mono", text: u.head_sha.slice(0, 7) }))],
+      ["Started (UTC)", stamp(u.started_at, true)],
+      ["Last updated (UTC)", stamp(u.updated_at, true)],
+    ], "origin");
+  }
+  function commandTable(r, heading) {
     if (r.commands === null) return el("p", { class: "cmd-note", text: "Command detail was not published for this run attempt." });
     if (!r.commands.length) return el("p", { class: "cmd-note", text: "This run attempt published command detail, and it listed no commands." });
     const weight = (c) => Math.max(c.ms ?? 0, c.prior_ms ?? 0);
     const list = r.commands.slice().sort((a, b) => weight(b) - weight(a) || a.cmd.localeCompare(b.cmd));
     const time = (v) => (v === null ? el("span", { class: "soft", text: "not recorded" }) : el("span", { title: exact(v), text: dur(v) }));
     return el("div", { class: "cmd-table" },
-      el("h4", { text: `Command timing (${plural(r.commands.length, "command")})` }),
+      el(heading, { text: `Command timing (${plural(r.commands.length, "command")})` }),
       el("p", { class: "cmd-note", text: `Commands appear as digests: the report never receives their names. A skipped command's recorded duration is the time its proof says it took when it last ran.${r.truncated ? " Only the first 1,024 commands were published for this attempt." : ""}` }),
       el("div", { class: "scroll" }, el("table", null,
         el("thead", null, el("tr", null, ["Command digest", "Outcome", "Ran for", "Lookup", "Recorded duration"].map((h) => el("th", { scope: "col", text: h })))),
@@ -757,47 +1075,65 @@
           el("td", { class: "num" }, time(c.lookup_ms)),
           el("td", { class: "num" }, time(c.prior_ms))))))));
   }
-  function detailFor(r) {
+  function attemptLinks(r, onPage) {
     const u = r.run;
-    const s = r.savings;
-    const t = r.totals;
-    const k = keyOf(r);
-    const links = [
+    return [
+      !onPage && base ? el("a", { class: "page-link", href: pageOf(u), text: "Open this attempt's page" }) : null,
       external(gh(`actions/runs/${u.id}/attempts/${u.attempt}`), "Run on GitHub"),
       external(gh(`commit/${u.head_sha}`), "Commit ", el("span", { class: "mono", text: u.head_sha.slice(0, 7) })),
       u.pr_number !== null ? external(gh(`pull/${u.pr_number}`), `Pull request #${u.pr_number}`) : null,
-      base && !single ? el("a", { href: `${base}/runs/${u.id}/attempts/${u.attempt}`, text: "Page for this attempt" }) : null,
-      base ? el("a", { href: `${base}/runs/${u.id}/attempts/${u.attempt}/data.json`, download: `${slug}-run-${u.id}-attempt-${u.attempt}.json`, text: "This attempt as JSON" }) : null,
+      base ? el("a", { href: `${pageOf(u)}/data.json`, download: `${slug}-run-${u.id}-attempt-${u.attempt}.json`, text: "This attempt as JSON" }) : null,
+      onPage && base && u.pr_number !== null ? el("a", { href: fromHistory({ query: `#${u.pr_number}` }), text: `Runs for pull request #${u.pr_number}` }) : null,
+      onPage && base ? el("a", { href: fromHistory({ workflow: String(u.workflow_id) }), text: "Runs of this workflow" }) : null,
     ].filter(Boolean);
+  }
+  // What else is loaded beside an attempt: the run's other attempts, and the rest of its pull
+  // request, merge queue runs included.
+  function related(r) {
+    const u = r.run;
+    const held = [...store.values()];
+    const parts = [];
+    const others = held.filter((x) => x.run.id === u.id && x.run.attempt !== u.attempt).sort((a, b) => a.run.attempt - b.run.attempt);
+    if (others.length && base) {
+      parts.push(el("p", null, `Also loaded from run ${u.id}: `, spaced(others.map((x) => el("a", { href: pageOf(x.run), text: `attempt ${x.run.attempt}` }))), "."));
+    }
+    if (u.pr_number !== null) {
+      const g = tallyOf(held.filter((x) => x.run.pr_number === u.pr_number));
+      parts.push(g.runs > 1
+        ? el("p", null,
+          `Pull request #${u.pr_number} has ${plural(g.runs, "run attempt")} loaded${g.queue ? `, ${count(g.queue)} of them in the merge queue` : ""}, ${dur(g.realized)} avoided between them. `,
+          drill({ query: `#${u.pr_number}` }, `Show only pull request #${u.pr_number}`))
+        : el("p", { text: `This is the only run attempt loaded for pull request #${u.pr_number}.` }));
+    }
+    return parts.length ? el("div", { class: "related" }, el("h4", { text: "Related runs loaded" }), parts) : null;
+  }
+  function detailFor(r) {
+    const u = r.run;
+    const k = keyOf(r);
     const panel = el("div", { class: "panel" },
       el("h3", { text: `Run ${u.id}, attempt ${u.attempt}` }),
       el("p", { class: "when", text: `${RESULT_TEXT[u.conclusion]} · ${EVENT_TEXT[u.event]} · started ${stamp(u.started_at, true)} UTC · last updated ${stamp(u.updated_at, true)} UTC` }),
-      el("ul", { class: "links" }, links.map((a) => el("li", null, a))),
-      el("div", { class: "facts" },
-        facts("Command time avoided", [
-          ["Before jobs started", dur(s.planner_ms)],
-          ["After jobs started", dur(s.post_launch_ms)],
-          ["Total avoided", dur(s.realized_ms), "sum"],
-          ["Shadow estimate, not added", dur(s.projected_ms), "aside"],
-          ["Counted once, as skips", count(s.overlap_commands)],
-        ]),
-        facts("Evidence", [
-          ["Without a recorded duration", count(s.unknown)],
-          ["Unverified planner receipts", count(s.unverified)],
-          ["Conflicting receipts", count(s.conflicts)],
-        ]),
-        jobsFacts(t),
-        facts(`Commands (${count(t.commands)})`, [
-          ["Skipped", count(t.skipped)],
-          ["Ran", count(t.ran)],
-          ["Exited early", count(t.exited_early)],
-          ["Failed", count(t.failed)],
-          ["Time in commands that ran", dur(t.command_ms)],
-          ["Proof lookups", dur(t.lookup_ms)],
-          ["Recorded job time", dur(t.runner_ms)],
-        ])),
-      commandTable(r));
+      el("ul", { class: "links" }, attemptLinks(r, false).map((a) => el("li", null, a))),
+      el("div", { class: "facts" }, avoidedFacts(r.savings), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
+      related(r),
+      commandTable(r, "h4"));
     return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: "8" }, panel));
+  }
+  function renderAttempt() {
+    const section = byId("attempt");
+    const r = single ? store.get(single) ?? null : null;
+    section.hidden = r === null;
+    const body = byId("attempt-body");
+    if (r === null || body.childElementCount) return;
+    body.replaceChildren(
+      el("div", { class: "block", id: "attempt-summary" },
+        el("h3", { text: "Summary" }),
+        el("ul", { class: "links" }, attemptLinks(r, true).map((a) => el("li", null, a))),
+        el("div", { class: "facts" }, avoidedFacts(r.savings), evidenceFacts(r.savings), contextFacts(r))),
+      el("div", { class: "block", id: "attempt-jobs" },
+        el("h3", { text: "Jobs and commands" }),
+        el("div", { class: "facts" }, jobsFacts(r.totals), commandFacts(r.totals))),
+      el("div", { class: "block", id: "attempt-commands" }, commandTable(r, "h3")));
   }
 
   function sorter(a, b) {
@@ -806,7 +1142,7 @@
   }
   function renderLedger(rows) {
     const section = byId("ledger");
-    section.hidden = store.size === 0;
+    section.hidden = Boolean(single) || store.size === 0;
     if (section.hidden) return;
     const names = workflowNames();
     const sorted = rows.slice().sort(sorter);
@@ -824,10 +1160,11 @@
     }
     const empty = byId("empty");
     empty.hidden = rows.length > 0;
-    empty.textContent = rows.length ? "" : "No loaded run attempt matches the filters.";
-    byId("ledger-note").textContent = single
-      ? "The run attempt this page is about, opened."
-      : `${plural(rows.length, "run attempt")}${filtering() ? ` of ${count(store.size)} loaded` : ""}. Open a row for its jobs, commands and links.`;
+    empty.replaceChildren(...(rows.length ? [] : [
+      el("p", null, "No loaded run attempt matches the filters.", next !== null && !stale ? " Older attempts are kept but not loaded yet, so they were not searched." : ""),
+      el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"),
+    ]));
+    byId("ledger-note").textContent = `${plural(rows.length, "run attempt")}${filtering() ? ` of ${count(store.size)} loaded` : ""}, newest first unless sorted. Open a row for its jobs and commands, or a run number for the attempt's own page.`;
   }
 
   function choose(k, { focus = null, scroll = false } = {}) {
@@ -848,32 +1185,33 @@
     const t = sum(rows);
     current = { rows, t };
     const has = store.size > 0;
+    byId("nothing").hidden = Boolean(single) || has || next !== null;
+    byId("overview").hidden = Boolean(single) || (!has && next === null);
     byId("filters").hidden = !has || Boolean(single);
     byId("f-clear").disabled = !filtering();
-    byId("statement").hidden = !has && next === null;
+    byId("statement").hidden = !has;
     renderBand(t, rows);
     renderTally(t);
     renderCoverage();
+    renderFiltered(rows);
+    renderWhere(rows, t);
     renderCharts(rows, t);
     renderWorth(t);
     renderLedger(rows);
+    renderAttempt();
+    renderSections();
   }
 
   const form = byId("filters");
   form.addEventListener("submit", (event) => event.preventDefault());
   form.addEventListener("reset", (event) => {
     event.preventDefault();
-    Object.assign(filter, { source: "all", workflow: "all", query: "", gaps: false });
-    byId("f-source").value = "all";
-    byId("f-workflow").value = "all";
-    byId("f-query").value = "";
-    byId("f-gaps").checked = false;
-    renderAll();
+    clearFilters();
   });
-  byId("f-source").addEventListener("change", (event) => { filter.source = event.target.value; renderAll(); });
-  byId("f-workflow").addEventListener("change", (event) => { filter.workflow = event.target.value; renderAll(); });
-  byId("f-query").addEventListener("input", (event) => { filter.query = event.target.value; renderAll(); });
-  byId("f-gaps").addEventListener("change", (event) => { filter.gaps = event.target.checked; renderAll(); });
+  byId("f-source").addEventListener("change", (event) => { filter.source = event.target.value; changed(); });
+  byId("f-workflow").addEventListener("change", (event) => { filter.workflow = event.target.value; changed(); });
+  byId("f-query").addEventListener("input", (event) => { filter.query = event.target.value.slice(0, 200); changed(); });
+  byId("f-gaps").addEventListener("change", (event) => { filter.gaps = event.target.checked; changed(); });
   for (const id of ["s-price", "s-watts", "s-grid"]) byId(id).addEventListener("input", () => renderWorth(current.t));
   for (const button of document.querySelectorAll("#runs .sort")) {
     button.addEventListener("click", () => {
@@ -896,9 +1234,14 @@
         done = false;
       }
       if (done) {
+        gone = true;
         watch.disconnect();
+        spy.disconnect();
+        fit.disconnect();
         store.clear();
-        byId("main").replaceChildren(el("p", { class: "fatal", role: "status", text: "You are signed out. Reload the page to sign in again." }));
+        byId("stoop-data")?.remove();
+        byId("main").replaceChildren(el("p", { class: "fatal notice", role: "status" }, "You are signed out, and this page no longer holds the report. ",
+          el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
         out.hidden = true;
         return;
       }
@@ -906,6 +1249,9 @@
       byId("coverage").append(el("span", { role: "status", text: "Signing out did not work. Try again." }));
     });
   }
+
+  const fit = new ResizeObserver(measureStrip);
+  fit.observe(byId("sections"));
 
   let width = 0;
   const watch = new ResizeObserver(() => {
@@ -918,8 +1264,16 @@
   });
   watch.observe(byId("plot-days"));
 
+  const start = readHash();
+  if (start.filter && !single) Object.assign(filter, start.filter);
+  renderHeading();
   renderFilterOptions();
+  byId("f-query").value = filter.query;
+  byId("f-gaps").checked = filter.gaps;
   renderAll();
   width = byId("plot-days").clientWidth;
-  if (single) byId(rowId(single))?.querySelector(".toggle")?.setAttribute("aria-current", "page");
+  keep();
+  window.addEventListener("popstate", arrive);
+  window.addEventListener("hashchange", arrive);
+  if (start.section) requestAnimationFrame(() => show(start.section));
 })();

@@ -1,0 +1,119 @@
+/* stoop reports, the way in. The hosted dashboard's palette and type, one column of words beside
+   the site's city plate: the falcon on its ledge, looking out over everything it could report on.
+   Nothing here loads: the fonts fall back to the system, the plate and the lockup are inline. */
+:root {
+  color-scheme: light dark;
+  --sky: #eef2f5;
+  --sheet: #f8fafb;
+  --pale: #e3e9ee;
+  --line: #cbd5de;
+  --rule: #93a5b6;
+  --ink: #15181c;
+  --soft: #4a5562;
+  --slate: #4b5868;
+  --deep: #26313d;
+  --link: #1f3a57;
+  --cere: #f0c419;
+  --focus: #7a5e00;
+  --photo: none;
+  --display: "Bodoni Moda", "Bodoni 72", "Didot", "Bodoni MT", serif;
+  --text: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --gut: clamp(1rem, 4vw, 3rem);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --sky: #0d1216;
+    --sheet: #121a21;
+    --pale: #18222b;
+    --line: #26323c;
+    --rule: #4a5b6b;
+    --ink: #e6ebef;
+    --soft: #a9b5c0;
+    --slate: #9fb0c1;
+    --deep: #c7d3de;
+    --link: #b9d0e6;
+    --focus: #f0c419;
+    --photo: brightness(0.62) saturate(0.85) hue-rotate(-6deg);
+  }
+}
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+.entry {
+  margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+  background: var(--sky); color: var(--ink); font: 400 1rem/1.55 var(--text); text-rendering: optimizeLegibility;
+}
+.entry a { color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 0.2em; }
+.entry a:hover { text-decoration-color: var(--cere); text-decoration-thickness: 2px; }
+.entry :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* The bar: the lockup, the product, and the two ways out. */
+.entry-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 0.6rem 1.25rem;
+  min-height: 3.75rem; padding: 0.6rem var(--gut); border-bottom: 1px solid var(--line);
+}
+.entry-lockup { display: inline-flex; height: 1.7rem; color: var(--ink); }
+.entry-lockup svg { display: block; height: 100%; width: auto; }
+.entry-product { font: italic 500 1.35rem/1 var(--display); color: var(--slate); margin-left: -0.4rem; }
+.entry-links { margin-left: auto; display: flex; flex-wrap: wrap; gap: 0.3rem 1.25rem; font-size: 0.9375rem; }
+.entry-links a { color: var(--ink); text-decoration: none; }
+.entry-links a:hover { text-decoration: underline; text-decoration-color: var(--cere); }
+
+/* The words on the left, the plate on the right, both as tall as the window allows. */
+#report-entry {
+  flex: 1; display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); align-items: stretch;
+  width: 100%; max-width: 1240px; margin: 0 auto;
+}
+.entry-nav { align-self: center; padding: clamp(2rem, 6vw, 4.5rem) var(--gut); max-width: 38rem; }
+.entry-nav h1 { margin: 0 0 1rem; font: 600 clamp(2rem, 4.4vw, 3.1rem)/1.05 var(--display); letter-spacing: -0.005em; }
+.entry-nav h1::after { content: ""; display: block; width: 2.5rem; height: 3px; margin-top: 1rem; background: var(--cere); }
+.entry-nav p { margin: 0 0 0.9rem; color: var(--soft); max-width: 34em; }
+.entry-nav > a {
+  display: inline-flex; align-items: center; min-height: 2.75rem; margin-top: 0.6rem; padding: 0.5rem 1rem;
+  background: var(--deep); color: var(--sky); border-radius: 2px; font-weight: 500; text-decoration: none;
+}
+.entry-nav > a:hover { background: var(--ink); color: var(--sky); }
+.entry-nav form {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "label label" "field go"; gap: 0.4rem 0.6rem;
+  margin-top: 1.6rem; padding-top: 1.2rem; border-top: 1px solid var(--line);
+}
+.entry-nav label { grid-area: label; font-size: 0.875rem; font-weight: 500; }
+.entry-nav input[type="text"] {
+  grid-area: field; width: 100%; min-width: 0; min-height: 2.75rem; padding: 0.45rem 0.7rem;
+  background: var(--sheet); color: var(--ink); border: 1px solid var(--rule); border-radius: 2px;
+  font: 1rem var(--mono);
+}
+.entry-nav input[type="text"]::placeholder { color: var(--soft); opacity: 1; }
+.entry-nav button {
+  grid-area: go; min-height: 2.75rem; padding: 0.45rem 1.1rem;
+  background: var(--deep); color: var(--sky); border: 1px solid var(--deep); border-radius: 2px;
+  font: 500 0.9375rem var(--text); cursor: pointer;
+}
+.entry-nav button:hover { background: var(--ink); border-color: var(--ink); }
+
+.entry-art { margin: 0; position: relative; min-height: 24rem; overflow: hidden; background: #8e9cb0; }
+.entry-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 19% 38%; filter: var(--photo); }
+
+/* Narrow screens: the plate becomes a band above the words. */
+@media (max-width: 760px) {
+  .entry-links { margin-left: 0; width: 100%; }
+  #report-entry { grid-template-columns: minmax(0, 1fr); align-content: start; }
+  .entry-art { order: -1; min-height: 0; aspect-ratio: 16 / 9; }
+  .entry-nav { padding-top: 1.6rem; }
+}
+@media (max-width: 380px) {
+  .entry-nav form { grid-template-columns: minmax(0, 1fr); grid-template-areas: "label" "field" "go"; }
+}
+
+/* On paper: the words and where the links go, without the plate or the bar's links. */
+@media print {
+  .entry { min-height: 0; background: #fff; color: #000; }
+  .entry-links, .entry-art, .entry-nav form { display: none; }
+  .entry-bar { border-bottom-color: #000; }
+  #report-entry { display: block; }
+  .entry-nav { padding: 1.5rem 0; max-width: none; }
+  .entry-nav p { color: #000; }
+  .entry-nav > a { display: inline; padding: 0; background: none; color: #000; text-decoration: underline; }
+  .entry-nav > a::after { content: " (" attr(href) ")"; font-size: 0.875em; }
+}
