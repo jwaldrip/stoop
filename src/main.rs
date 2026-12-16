@@ -2057,11 +2057,7 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
         set_panic_intent(PanicIntent::Run);
         return run::plain(&o.argv, &o.pass_env);
     }
-    let remote = if o.always {
-        None
-    } else {
-        sync_for(o).ok()
-    };
+    let remote = if o.always { None } else { sync_for(o).ok() };
     let publishing = run::env_switch("GITHUB_ACTIONS", true)
         && !o.no_record
         && !run::env_switch("STOOP_NO_RECORD", true)

@@ -190,8 +190,11 @@ pub(crate) fn note_job(contribution: Option<Counters>) {
         }
     }
     #[cfg(not(unix))]
-    if mode != Mode::Disabled {
-        eligible(mode);
+    {
+        let _ = contribution;
+        if mode != Mode::Disabled {
+            eligible(mode);
+        }
     }
 }
 
