@@ -20,6 +20,7 @@ func (c *fakeClock) Now() time.Time { return c.now }
 func report(id int, source string) schema.Report {
 	return schema.Report{V: 1, Source: source, Report: fmt.Sprintf("%032x", id), Seq: 1, Project: strings.Repeat("a", 64), Counters: schema.Counters{Checks: 1}}
 }
+
 func get(t *testing.T, s store.Store, id string) store.Job {
 	t.Helper()
 	var j store.Job
@@ -40,9 +41,10 @@ func get(t *testing.T, s store.Store, id string) store.Job {
 	}
 	return j
 }
+
 func accept(t *testing.T, s *Service, r schema.Report, want bool) {
 	t.Helper()
-	got, err := s.Accept(context.Background(), r, r.Project)
+	got, err := s.Accept(context.Background(), r, r.Project, "1")
 	if err != nil || got != want {
 		t.Fatalf("changed=%v err=%v", got, err)
 	}
@@ -149,10 +151,41 @@ func TestDeveloperSequentialCapIsExact(t *testing.T) {
 	}
 	accept(t, s, base, true)
 	next := report(20_002, schema.Developer)
-	if _, err := s.Accept(context.Background(), next, next.Project); !errors.Is(err, ErrCap) {
+	if _, err := s.Accept(context.Background(), next, next.Project, "1"); !errors.Is(err, ErrCap) {
 		t.Fatalf("cap error=%v", err)
 	}
 	accept(t, s, base, false)
+}
+
+func TestNewProjectCapsResetAndOwnersAreIndependent(t *testing.T) {
+	clock := &fakeClock{time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)}
+	s := New(memory.New(), make([]byte, 32), clock)
+	ctx := context.Background()
+	for i := range 50 {
+		r := report(i+1, schema.GitHubActions)
+		r.Project = fmt.Sprintf("%064x", i+1)
+		if changed, err := s.Accept(ctx, r, r.Project, "1"); err != nil || !changed {
+			t.Fatalf("project %d: changed=%v err=%v", i, changed, err)
+		}
+	}
+	r := report(51, schema.GitHubActions)
+	r.Project = fmt.Sprintf("%064x", 51)
+	if _, err := s.Accept(ctx, r, r.Project, "1"); !errors.Is(err, ErrCap) {
+		t.Fatalf("owner cap: %v", err)
+	}
+	if changed, err := s.Accept(ctx, r, r.Project, "2"); err != nil || !changed {
+		t.Fatalf("other owner: changed=%v err=%v", changed, err)
+	}
+	s.newProjects = 1000
+	r = report(52, schema.GitHubActions)
+	r.Project = fmt.Sprintf("%064x", 52)
+	if _, err := s.Accept(ctx, r, r.Project, "2"); !errors.Is(err, ErrCap) {
+		t.Fatalf("global cap: %v", err)
+	}
+	clock.now = clock.now.AddDate(0, 0, 1)
+	if changed, err := s.Accept(ctx, r, r.Project, "1"); err != nil || !changed {
+		t.Fatalf("next day: changed=%v err=%v", changed, err)
+	}
 }
 
 func TestCISequentialCapIsExact(t *testing.T) {
@@ -180,7 +213,7 @@ func TestCISequentialCapIsExact(t *testing.T) {
 	}
 	accept(t, s, base, true)
 	next := report(30_002, schema.GitHubActions)
-	if _, err := s.Accept(context.Background(), next, next.Project); !errors.Is(err, ErrCap) {
+	if _, err := s.Accept(context.Background(), next, next.Project, "1"); !errors.Is(err, ErrCap) {
 		t.Fatalf("cap error=%v", err)
 	}
 	accept(t, s, base, false)

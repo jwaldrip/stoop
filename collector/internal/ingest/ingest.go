@@ -13,17 +13,23 @@ import (
 
 var ErrCap = errors.New("project daily cap reached")
 
-type Clock interface{ Now() time.Time }
-type realClock struct{}
+type (
+	Clock     interface{ Now() time.Time }
+	realClock struct{}
+)
 
 func (realClock) Now() time.Time { return time.Now() }
 
 type Service struct {
-	Store  store.Store
-	Key    []byte
-	Clock  Clock
-	mu     sync.Mutex
-	capped map[string]struct{}
+	Store         store.Store
+	Key           []byte
+	Clock         Clock
+	mu            sync.Mutex
+	capped        map[string]struct{}
+	admissionMu   sync.Mutex
+	admissionDay  string
+	newProjects   int
+	ownerProjects map[string]int
 }
 
 func New(s store.Store, key []byte, clock Clock) *Service {
@@ -33,7 +39,7 @@ func New(s store.Store, key []byte, clock Clock) *Service {
 	return &Service{Store: s, Key: append([]byte(nil), key...), Clock: clock, capped: map[string]struct{}{}}
 }
 
-func (s *Service) Accept(ctx context.Context, r schema.Report, project string) (bool, error) {
+func (s *Service) Accept(ctx context.Context, r schema.Report, project, owner string) (bool, error) {
 	if !r.Valid() {
 		return false, schema.ErrInvalid
 	}
@@ -44,10 +50,10 @@ func (s *Service) Accept(ctx context.Context, r schema.Report, project string) (
 	now := s.Clock.Now().UTC()
 	day := now.Format("2006-01-02")
 	source := store.Source(r.Source)
-	var absent, changed bool
+	var absent, changed, createdProject bool
 	update := func(admitted bool) error {
 		return s.Store.Update(ctx, func(tx store.Tx) error {
-			absent, changed = false, false
+			absent, changed, createdProject = false, false, false
 			job, exists, err := tx.Job(r.Report)
 			if err != nil {
 				return err
@@ -73,6 +79,10 @@ func (s *Service) Accept(ctx context.Context, r schema.Report, project string) (
 				return err
 			}
 			if !found {
+				if s.newProjects >= 1000 || s.ownerProjects[owner] >= 50 {
+					return ErrCap
+				}
+				createdProject = true
 				project = store.Project{ID: pkey}
 			}
 			ciLaunch, devLaunch, err := tx.Launch()
@@ -165,8 +175,19 @@ func (s *Service) Accept(ctx context.Context, r schema.Report, project string) (
 			s.mu.Unlock()
 			return false, ErrCap
 		}
+		s.admissionMu.Lock()
+		defer s.admissionMu.Unlock()
+		if s.admissionDay != day {
+			s.admissionDay = day
+			s.newProjects = 0
+			s.ownerProjects = make(map[string]int)
+		}
 		if err := update(true); err != nil {
 			return false, err
+		}
+		if createdProject {
+			s.newProjects++
+			s.ownerProjects[owner]++
 		}
 	}
 	return changed, nil

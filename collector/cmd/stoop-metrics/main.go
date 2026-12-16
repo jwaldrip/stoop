@@ -18,7 +18,6 @@ import (
 
 	"cloud.google.com/go/firestore"
 	"github.com/jwaldrip/stoop/collector/internal/httpapi"
-	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
 	"github.com/jwaldrip/stoop/collector/internal/logx"
@@ -31,7 +30,7 @@ type config struct {
 	key                                                             []byte
 	project, database, origin, port, deleteAudience, reportAudience string
 	reports, developer, reads, badgeReads, authRoutes, claimRoute   bool
-	admissions                                                      []httpapi.Admission
+	policy                                                          *httpapi.ReportPolicy
 }
 
 func configBool(name string) (bool, error) {
@@ -50,7 +49,7 @@ func readConfig() (config, error) {
 	if _, exists := os.LookupEnv("FIRESTORE_EMULATOR_HOST"); exists {
 		return c, errors.New("emulator configuration is forbidden")
 	}
-	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "CLAIM_ROUTE_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_ADMISSIONS", "PORT"} {
+	for _, name := range []string{"PKEY_SECRET", "GOOGLE_CLOUD_PROJECT", "FIRESTORE_DATABASE", "REPORTS_ACCEPTED", "DEVELOPER_REPORTS_ACCEPTED", "READS_ACCEPTED", "BADGE_READS_ACCEPTED", "AUTH_ROUTES_ACCEPTED", "CLAIM_ROUTE_ACCEPTED", "PUBLIC_ORIGIN", "DELETE_AUDIENCE", "REPORT_AUDIENCE", "REPORT_DENIED", "PORT"} {
 		if os.Getenv(name) == "" {
 			return c, errors.New("required configuration missing")
 		}
@@ -65,7 +64,7 @@ func readConfig() (config, error) {
 	c.origin = os.Getenv("PUBLIC_ORIGIN")
 	c.deleteAudience = os.Getenv("DELETE_AUDIENCE")
 	c.reportAudience = os.Getenv("REPORT_AUDIENCE")
-	c.admissions, err = httpapi.ParseAdmissions(os.Getenv("REPORT_ADMISSIONS"))
+	c.policy, err = httpapi.ParseDenied(os.Getenv("REPORT_DENIED"))
 	if err != nil {
 		return config{}, err
 	}
@@ -132,19 +131,11 @@ func run() error {
 	defer client.Close()
 	counters := &logx.Counters{}
 	db := firestorestore.New(client)
-	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), ReportVerifier: oidc.New(cfg.reportAudience), ReportPolicy: &httpapi.ReportPolicy{Admissions: cfg.admissions}, Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, BadgeReadsAccepted: cfg.badgeReads, AuthRoutesAccepted: cfg.authRoutes, ClaimRouteAccepted: cfg.claimRoute}
+	handler := &httpapi.Handler{Ingest: ingest.New(db, cfg.key, nil), ClaimVerifier: oidc.New(cfg.origin), DeleteVerifier: oidc.New(cfg.deleteAudience), ReportVerifier: oidc.New(cfg.reportAudience), ReportPolicy: cfg.policy, Store: db, Key: cfg.key, Limits: limits.New(nil), Logs: counters, ReportsAccepted: cfg.reports, DeveloperReportsAccepted: cfg.developer, ReadsAccepted: cfg.reads, BadgeReadsAccepted: cfg.badgeReads, AuthRoutesAccepted: cfg.authRoutes, ClaimRouteAccepted: cfg.claimRoute}
 	server := newServer(net.JoinHostPort("", cfg.port), handler)
-	handles := make([]string, 0, len(cfg.admissions))
-	for _, admission := range cfg.admissions {
-		project, err := identity.RepositoryIDProject(admission.RepositoryID)
-		if err != nil {
-			return errors.New("invalid report admissions")
-		}
-		handle, err := identity.PKey(cfg.key, project)
-		if err != nil {
-			return errors.New("invalid report admissions")
-		}
-		handles = append(handles, handle)
+	handles, err := cfg.policy.DeniedHandles(cfg.key)
+	if err != nil {
+		return errors.New("invalid report deny list")
 	}
 	handler.Reads = totals.New(db, nil, handles)
 	ticker := time.NewTicker(time.Minute)
