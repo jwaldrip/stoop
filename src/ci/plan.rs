@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--budget SECS] [--what-if] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. --what-if keeps every job.";
+const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--what-if] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. --what-if keeps every job. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
 const PREFIX: &str = "stoop: ci-pass-v1 ";
 const PREFIX_V2: &str = "stoop: ci-pass-v2 ";
 const MAX_OUTPUT: usize = 450 * 1024;
@@ -92,9 +92,7 @@ fn receipts(
             continue;
         };
         let receipt = if let Some(receipt) = text.strip_prefix(PREFIX_V2) {
-            if leg_digest.is_none() {
-                return None;
-            }
+            leg_digest?;
             receipt
         } else if let Some(receipt) = text.strip_prefix(PREFIX) {
             if leg_digest.is_some() {
@@ -147,6 +145,7 @@ struct Options {
     budget: u64,
     runners: BTreeMap<String, String>,
     neutral: BTreeSet<String>,
+    setup_inputs: BTreeSet<String>,
     argv: Vec<String>,
 }
 
@@ -189,6 +188,12 @@ fn options(args: &[OsString]) -> Result<Options, String> {
                     return Err("invalid or duplicate neutral setup job".into());
                 }
             }
+            Some("--setup-input") => {
+                let path = next()?;
+                if !valid_setup_input(path) || !opts.setup_inputs.insert(path.to_owned()) {
+                    return Err("expected a unique repository-relative setup path".into());
+                }
+            }
             Some("--matrix") => {
                 model::add_matrix(&mut opts.matrices, next()?)?;
             }
@@ -223,6 +228,54 @@ fn valid_path(path: &str) -> bool {
             && s.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
     })
+}
+
+fn valid_setup_input(path: &str) -> bool {
+    path.split('/').all(|part| {
+        !matches!(part, "" | "." | ".." | ".git")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
+}
+
+// A setup script can change the result without the traced command opening it.
+// Compare the committed paths, modes and blob/tree IDs. Missing entries or
+// objects in a partial checkout must never look like an unchanged setup.
+fn setup_tree(rev: &str, paths: &BTreeSet<String>) -> Option<Vec<u8>> {
+    if paths.is_empty() || !hex(rev, 40) {
+        return None;
+    }
+    let out = Command::new("git")
+        .args([
+            "--no-replace-objects",
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            rev,
+            "--",
+        ])
+        .args(paths)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut found = BTreeSet::new();
+    for row in out.stdout.strip_suffix(&[0])?.split(|b| *b == 0) {
+        let (entry, path) = std::str::from_utf8(row).ok()?.split_once('\t')?;
+        if !(entry.starts_with("100644 blob ")
+            || entry.starts_with("100755 blob ")
+            || entry.starts_with("040000 tree "))
+            || !paths.contains(path)
+            || !found.insert(path)
+        {
+            return None;
+        }
+    }
+    (found.len() == paths.len()).then_some(out.stdout)
 }
 
 fn same_workflow(path: &str, current: &str, earlier: &str) -> bool {
@@ -279,6 +332,7 @@ fn wired(w: &Workflow, entries: &[Entry], plan: &str, argv: &[String]) -> bool {
                     .next()
                     .is_some_and(|v| v.bytes().all(|c| c.is_ascii_digit())) => {}
             "--neutral-setup" if iter.next().is_some_and(model::valid_id) => {}
+            "--setup-input" if iter.next().is_some_and(valid_setup_input) => {}
             "--runner"
                 if iter.next().is_some_and(|v| {
                     v.split_once('=').is_some_and(|(label, platform)| {
@@ -339,6 +393,10 @@ struct Sources<'a> {
     scope: String,
     deadline: Instant,
     workflow_matches: BTreeMap<String, bool>,
+    neutral: &'a BTreeSet<String>,
+    setup_inputs: &'a BTreeSet<String>,
+    current_setup: Option<Vec<u8>>,
+    setup_matches: BTreeMap<String, bool>,
     ctx: PlanCtx<'a>,
 }
 
@@ -368,6 +426,21 @@ impl Sources<'_> {
                 })
             {
                 return Err("workflow changed or source unavailable".into());
+            }
+            if self.neutral.contains(id) {
+                let current = self
+                    .current_setup
+                    .as_deref()
+                    .ok_or("setup inputs unavailable")?;
+                if !*self
+                    .setup_matches
+                    .entry(job.sha.clone())
+                    .or_insert_with(|| {
+                        setup_tree(&job.sha, self.setup_inputs).as_deref() == Some(current)
+                    })
+                {
+                    return Err("setup changed or source unavailable".into());
+                }
             }
             let log = history::job_log(self.repo, job.job_id, self.deadline)
                 .ok_or("original log unavailable")?;
@@ -459,8 +532,8 @@ impl Sources<'_> {
                 .map(|(i, key)| StepSpec::Traced {
                     index: i + 1,
                     key: key.clone(),
-                    max_age: None,
-                    ignore: Vec::new(),
+                    max_age: leg.max_ages[i],
+                    ignore: leg.ignores[i].clone(),
                 })
                 .collect(),
             blocked: None,
@@ -582,6 +655,16 @@ fn select(
     }
 }
 
+// Preserve per-scope Action overrides. A nontrivial mode can change which
+// checks are forced or observed, so the runner must make that decision.
+fn mode_allows_planning(bound: bool, mode: Result<String, std::env::VarError>) -> bool {
+    match mode {
+        Ok(value) => matches!(value.trim(), "" | "on"),
+        Err(std::env::VarError::NotPresent) => !bound,
+        Err(std::env::VarError::NotUnicode(_)) => false,
+    }
+}
+
 fn execute(o: &Options) -> Result<Plan, String> {
     let repo = run::env_str("GITHUB_REPOSITORY").unwrap_or_default();
     let running = workflow_path(&repo);
@@ -607,6 +690,17 @@ fn execute(o: &Options) -> Result<Plan, String> {
     )?;
     let run_all = |reason: &str| select(&entries, o.what_if, |_, _| Err(reason.to_owned()));
     let result = (|| -> Result<Plan, String> {
+        let mode_bound = workflow.root["jobs"][&o.plan]["steps"]
+            .as_array()
+            .is_some_and(|steps| {
+                steps.iter().any(|step| {
+                    step["id"] == "plan"
+                        && step["env"]["STOOP_PLANNER_MODE"] == "${{ vars.STOOP_MODE }}"
+                })
+            });
+        if !mode_allows_planning(mode_bound, std::env::var("STOOP_PLANNER_MODE")) {
+            return Ok(run_all("runner mode override"));
+        }
         if ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"]
             .iter()
             .any(|k| run::env_switch(k, true))
@@ -658,6 +752,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
         let gh = GhCtx::from_env()?;
         let proofs = Store::new(dir.clone());
         let jobs = JobStore::new(dir);
+        let current_setup = setup_tree(sha, &o.setup_inputs);
         let ctx = PlanCtx {
             tree: &mut tree,
             proofs: &proofs,
@@ -680,6 +775,10 @@ fn execute(o: &Options) -> Result<Plan, String> {
             scope,
             deadline,
             workflow_matches: BTreeMap::new(),
+            neutral: &o.neutral,
+            setup_inputs: &o.setup_inputs,
+            current_setup,
+            setup_matches: BTreeMap::new(),
             ctx,
         };
         Ok(select(&entries, o.what_if, |id, leg| {
@@ -766,10 +865,7 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
     let plan = match execute(&o) {
         Ok(plan) => plan,
         Err(message) => {
-            eprintln!(
-                "stoop plan --ci: {}; running every job",
-                run::safe(&message)
-            );
+            eprintln!("stoop plan --ci: {}; no plan emitted", run::safe(&message));
             return 1;
         }
     };
@@ -789,6 +885,19 @@ mod tests {
     use super::*;
     use crate::stepkey;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn mode_overrides_never_hide_a_runner_decision() {
+        use std::env::VarError::NotPresent;
+        assert!(mode_allows_planning(false, Err(NotPresent)));
+        assert!(!mode_allows_planning(true, Err(NotPresent)));
+        for mode in ["", "on"] {
+            assert!(mode_allows_planning(true, Ok(mode.into())));
+        }
+        for mode in ["off", "shadow", "on, lint=shadow", "invalid"] {
+            assert!(!mode_allows_planning(true, Ok(mode.into())));
+        }
+    }
 
     fn inventory() -> Vec<Entry> {
         let text = r#"name: CI

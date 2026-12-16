@@ -82,6 +82,10 @@ fn env(name: &str) -> Result<String, String> {
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("missing {name}"))
 }
+fn valid_attempt(report_attempt: Option<u64>, current_attempt: u64) -> bool {
+    report_attempt.is_some_and(|attempt| attempt > 0 && attempt <= current_attempt)
+}
+
 fn positive(s: &str) -> Option<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -242,7 +246,7 @@ fn run(o: &Options) -> Result<Report, String> {
         || report["workflow"] != path
         || report["plan_job"] != plan
         || report["run_id"].as_u64() != Some(run_id)
-        || report["run_attempt"].as_u64() != Some(attempt)
+        || !valid_attempt(report["run_attempt"].as_u64(), attempt)
     {
         out.problems
             .push("plan report scope or schema mismatch".into());
@@ -532,5 +536,59 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
         0
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_emitted, model, original_log, valid_attempt, Job};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn retries_accept_only_positive_prior_or_current_attempts() {
+        assert!(valid_attempt(Some(1), 2));
+        assert!(valid_attempt(Some(2), 2));
+        assert!(!valid_attempt(Some(0), 2));
+        assert!(!valid_attempt(Some(3), 2));
+        assert!(!valid_attempt(None, 2));
+    }
+
+    #[test]
+    fn emitted_matrix_must_match_exact_run_membership() {
+        let first = json!({"part":"a"});
+        let second = json!({"part":"b"});
+        let expected = BTreeSet::from([model::leg_digest(&first), model::leg_digest(&second)]);
+        let emitted = json!({"include":[first]}).to_string();
+        let report = json!({"emitted_digest":model::emitted_digest(&emitted)});
+        let mut job = Job {
+            id: "test".into(),
+            result: "success".into(),
+            universe: 2,
+            ran: 2,
+            omitted: 0,
+            problems: Vec::new(),
+        };
+        check_emitted(&mut job, &report, Some(&emitted), &expected, true);
+        assert!(job.problems.iter().any(|p| p.contains("does not match")));
+    }
+
+    #[test]
+    fn skipped_log_must_name_another_run_in_the_same_repository() {
+        assert!(original_log(
+            "https://github.com/example/project/actions/runs/9/job/12",
+            "example/project",
+            10
+        ));
+        assert!(!original_log(
+            "https://github.com/example/project/actions/runs/10/job/12",
+            "example/project",
+            10
+        ));
+        assert!(!original_log(
+            "https://github.com/example/other/actions/runs/9/job/12",
+            "example/project",
+            10
+        ));
     }
 }

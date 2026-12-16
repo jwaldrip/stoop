@@ -343,7 +343,7 @@ jobs:
     steps:
       - id: plan
         shell: bash
-        run: stoop plan --ci --format github --matrix test=matrix.json --budget 180
+        run: stoop plan --ci --format github --matrix test=matrix.json --budget 180 --neutral-setup test --setup-input setup.sh
   test:
     name: Part ${{{{ matrix.leg.id }}}}
     needs: [stoop-plan]
@@ -368,6 +368,7 @@ jobs:
     );
     fs::write(root.join(workflow), text).unwrap();
     fs::write(root.join("input"), "first").unwrap();
+    fs::write(root.join("setup.sh"), "echo prepare\n").unwrap();
     fs::write(dir.0.join("script"), "test -s input\nprintf 'checked\\n'\n").unwrap();
     fs::write(dir.0.join("event"), "{}").unwrap();
     git(&["add", "."]);
@@ -502,11 +503,11 @@ exec cat "$HOME/$name"
     fs::write(root.join("unrelated"), "another revision").unwrap();
     git(&["add", "."]);
     git(&["commit", "-qm", "later"]);
-    let current = git(&["rev-parse", "HEAD"]);
     let matrix = root.join("matrix.json");
     let output = dir.0.join("output");
     let summary = dir.0.join("summary");
     let plan = |universe: &[Value], what_if: bool| {
+        let current = git(&["rev-parse", "HEAD"]);
         fs::write(&matrix, json!({"include":universe}).to_string()).unwrap();
         fs::write(&output, "").unwrap();
         fs::write(&summary, "").unwrap();
@@ -529,6 +530,10 @@ exec cat "$HOME/$name"
                 "test=matrix.json",
                 "--budget",
                 "180",
+                "--neutral-setup",
+                "test",
+                "--setup-input",
+                "setup.sh",
             ]);
         if what_if {
             cmd.arg("--what-if");
@@ -579,6 +584,20 @@ exec cat "$HOME/$name"
         "leg value changed"
     );
     assert_eq!(changed_plan["jobs"][0]["legs"][1]["decision"], "skip");
+    // The primary check never reads setup.sh. Its committed change still
+    // invalidates every leg that relied on the old setup.
+    fs::write(root.join("setup.sh"), "echo different\n").unwrap();
+    git(&["add", "setup.sh"]);
+    git(&["commit", "-qm", "change only setup"]);
+    let (setup_change, emitted) = plan(&legs, false);
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    assert_eq!(
+        setup_change["jobs"][0]["legs"][0]["reason"],
+        "setup changed or source unavailable"
+    );
+    fs::write(root.join("setup.sh"), "echo prepare\n").unwrap();
+    git(&["add", "setup.sh"]);
+    git(&["commit", "-qm", "restore setup bytes"]);
     // Reusing the same successful logs under a different source run must not
     // authenticate proofs recorded by the original run.
     for file in ["run", "runs", "jobs"] {

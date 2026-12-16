@@ -44,6 +44,10 @@ pub(crate) struct Leg {
     pub identities: Vec<Option<String>>,
     #[serde(skip)]
     pub directories: Vec<String>,
+    #[serde(skip)]
+    pub max_ages: Vec<Option<u64>>,
+    #[serde(skip)]
+    pub ignores: Vec<Vec<String>>,
 }
 
 pub(crate) fn add_matrix(matrices: &mut BTreeMap<String, Value>, arg: &str) -> Result<(), String> {
@@ -348,16 +352,34 @@ fn checkout_cwd(path: &str) -> Result<String, String> {
     Ok(cwd)
 }
 
-fn leg_model(
-    w: &Workflow,
-    id: &str,
-    job: &Value,
-    value: Value,
-    declared: &[String],
+struct InventoryContext<'a> {
+    w: &'a Workflow,
+    plan: &'a str,
+    identity_env: &'a [String],
+    supplied: &'a BTreeMap<String, Value>,
+    scope: Option<&'a str>,
+    optional_matrices: &'a BTreeSet<String>,
+    runners: &'a BTreeMap<String, String>,
+    neutral: &'a BTreeSet<String>,
+    planning: bool,
+}
+
+struct JobContext<'a> {
+    inventory: &'a InventoryContext<'a>,
+    id: &'a str,
+    job: &'a Value,
+    gated: bool,
     dynamic: bool,
-    scope: Option<&str>,
-    runners: &BTreeMap<String, String>,
-) -> Result<Leg, String> {
+}
+
+fn leg_model(context: &JobContext<'_>, value: Value) -> Result<Leg, String> {
+    let w = context.inventory.w;
+    let id = context.id;
+    let job = context.job;
+    let declared = context.inventory.identity_env;
+    let dynamic = context.dynamic;
+    let scope = context.inventory.scope;
+    let runners = context.inventory.runners;
     let steps = job["steps"].as_array().ok_or("no steps")?;
     let installed = action(steps);
     let with = installed.map(|a| &a["with"]);
@@ -377,7 +399,9 @@ fn leg_model(
             }
             Some("${{ toJSON(matrix) }}") => Some(value.to_string()),
             None if input.is_none() && !dynamic => Some(value.to_string()),
-            None if input.is_none() => None,
+            // Setup previews the identity it will insert. Planning must still
+            // require an actual producer binding before using that identity.
+            None if input.is_none() => Some(matrix::dimension(&value)?),
             _ => return Err("matrix input does not identify the full leg".into()),
         }
     };
@@ -408,7 +432,9 @@ fn leg_model(
     };
     let platform = runner_platform(&runner, runners);
     let mut commands = Vec::new();
-    let mut unresolved = if platform.is_none() {
+    let mut unresolved = if context.inventory.planning && dynamic && input.is_none() {
+        Some("matrix identity is missing".to_owned())
+    } else if platform.is_none() {
         Some("runner platform undeclared".to_owned())
     } else {
         None
@@ -426,6 +452,8 @@ fn leg_model(
     let mut primary = Vec::new();
     let mut identities = Vec::new();
     let mut directories = Vec::new();
+    let mut max_ages = Vec::new();
+    let mut ignores = Vec::new();
     let mut seen = BTreeSet::new();
     for step in steps {
         let Some(body) = step.get("run") else {
@@ -463,6 +491,10 @@ fn leg_model(
                 unresolved = Some("command arguments must be expanded on the runner".to_owned());
                 continue;
             };
+            if context.inventory.planning {
+                unresolved
+                    .get_or_insert_with(|| "ordinary Stoop command has no planning receipt".into());
+            }
             Some(parsed)
         } else {
             None
@@ -472,6 +504,7 @@ fn leg_model(
             .transpose()?
             .unwrap_or_default();
         let cwd = checkout_cwd(&wd)?;
+        let mut shell_options = None;
         if !ordinary && !shell.is_empty() {
             let words: Vec<_> = shell.split_ascii_whitespace().collect();
             if words.last() != Some(&"{0}")
@@ -486,6 +519,40 @@ fn leg_model(
                 })
             {
                 return Err("shell arguments cannot be resolved before launch".into());
+            }
+            let index = words
+                .windows(2)
+                .position(|pair| pair == ["stoop", "sh"])
+                .unwrap();
+            let args: Vec<std::ffi::OsString> = words[index + 2..words.len() - 1]
+                .iter()
+                .map(|word| std::ffi::OsString::from(*word))
+                .collect();
+            let supported = words[index + 2..words.len() - 1]
+                .iter()
+                .filter(|word| word.starts_with("--"))
+                .all(|word| {
+                    matches!(
+                        *word,
+                        "--allow-network" | "--ignore" | "--max-age" | "--identity-env"
+                    )
+                });
+            match crate::parse(&args) {
+                Ok((opts, rest))
+                    if supported
+                        && rest.is_empty()
+                        && !opts.no_record
+                        && !opts.allow_id_token
+                        && opts.probes.is_empty() =>
+                {
+                    shell_options = Some(opts)
+                }
+                _ if context.inventory.planning => {
+                    unresolved.get_or_insert_with(|| {
+                        "shell options cannot be evaluated before launch".into()
+                    });
+                }
+                _ => {}
             }
         }
         let mut step_names = names.clone();
@@ -536,6 +603,8 @@ fn leg_model(
         commands.push(key);
         identities.push(identity);
         directories.push(cwd);
+        max_ages.push(shell_options.as_ref().and_then(|o| o.max_age));
+        ignores.push(shell_options.map(|o| o.ignore).unwrap_or_default());
     }
     if commands.is_empty() && unresolved.is_none() {
         unresolved = Some("no Stoop command".into());
@@ -583,6 +652,8 @@ fn leg_model(
         steps: primary,
         identities,
         directories,
+        max_ages,
+        ignores,
     })
 }
 
@@ -735,7 +806,8 @@ fn safe_setup_expression(expr: &str) -> bool {
                 }
             } else if !matches!(
                 word.as_str(),
-                "true"
+                "matrix"
+                    | "true"
                     | "false"
                     | "null"
                     | "always"
@@ -924,12 +996,13 @@ fn optional_lookup_step(job: &Value, step: &Value) -> bool {
 }
 
 fn neutral_steps(
-    w: &Workflow,
-    job: &Value,
+    context: &JobContext<'_>,
     steps: &[Value],
     legs: &mut [Leg],
-    gated: bool,
 ) -> Result<(), String> {
+    let w = context.inventory.w;
+    let job = context.job;
+    let gated = context.gated;
     let mut checkout = false;
     let mut stoop = false;
     for step in steps {
@@ -1020,9 +1093,23 @@ fn neutral_steps(
                                 | "github-token"
                         )
                     })
-                    || step["with"]
-                        .get("mode")
-                        .is_some_and(|m| m != "on" && m != "")
+                    || step["with"].get("mode").is_some_and(|m| {
+                        if m == "on" || m == "" {
+                            return false;
+                        }
+                        if m != "${{ vars.STOOP_MODE }}" || !context.inventory.planning {
+                            return true;
+                        }
+                        let plan_steps = w.root["jobs"][context.inventory.plan]["steps"].as_array();
+                        let matches: Vec<_> = plan_steps
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| s["id"] == "plan")
+                            .collect();
+                        matches.len() != 1
+                            || matches[0].pointer("/env/STOOP_PLANNER_MODE")
+                                != Some(&json!("${{ vars.STOOP_MODE }}"))
+                    })
                 {
                     return Err("unsupported Stoop configuration".into());
                 }
@@ -1038,7 +1125,7 @@ fn neutral_steps(
     // A Stoop shell that cannot be resolved is not safe to infer.
     for step in steps.iter().filter(|s| s.get("run").is_some()) {
         if let Some(shell) = default(w, job, step, "shell") {
-            for leg in legs.iter() {
+            for leg in legs.iter_mut() {
                 if let Ok(shell) = scalar(shell, &leg.value) {
                     if shell.split_ascii_whitespace().any(|s| s == "stoop") {
                         let words: Vec<_> = shell.split_ascii_whitespace().collect();
@@ -1053,9 +1140,15 @@ fn neutral_steps(
                                     })
                             })
                         {
-                            return Err("command uses an unsupported shell or options".into());
+                            leg.unresolved.get_or_insert_with(|| {
+                                "command uses an unsupported shell or options".into()
+                            });
                         }
                     }
+                } else {
+                    leg.unresolved.get_or_insert_with(|| {
+                        "command uses an unsupported shell or options".into()
+                    });
                 }
             }
         }
@@ -1063,17 +1156,15 @@ fn neutral_steps(
     Ok(())
 }
 
-fn eligible(
-    w: &Workflow,
-    id: &str,
-    job: &Value,
-    plan: &str,
-    gated: bool,
-    legs: &mut [Leg],
-    planning: bool,
-    neutral: bool,
-    dynamic: bool,
-) -> Result<(), String> {
+fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
+    let w = context.inventory.w;
+    let id = context.id;
+    let job = context.job;
+    let plan = context.inventory.plan;
+    let gated = context.gated;
+    let planning = context.inventory.planning;
+    let neutral = context.inventory.neutral.contains(id);
+    let dynamic = context.dynamic;
     if !planning && legs.iter().any(|leg| leg.unresolved.is_some()) {
         return Err("one or more commands require runtime expansion".into());
     }
@@ -1109,9 +1200,12 @@ fn eligible(
         }
         for dependent in jobs.values().filter(|j| needs(j, id)) {
             let condition = dependent["if"].as_str().unwrap_or("").trim();
+            let condition = condition
+                .strip_prefix("${{")
+                .map(str::trim_start)
+                .unwrap_or(condition);
             if !needs(dependent, plan)
-                || !(condition.starts_with("${{ always()")
-                    || condition.starts_with("${{ !cancelled()"))
+                || !(condition.starts_with("always()") || condition.starts_with("!cancelled()"))
             {
                 return Err("dependent does not account for the planner".into());
             }
@@ -1197,15 +1291,12 @@ fn eligible(
     let installed = action(steps).is_some();
     if planning
         && dynamic
-        && gated
         && job.pointer("/env/STOOP_MATRIX_CONTEXT") != Some(&json!("${{ toJSON(matrix) }}"))
-        && action(steps).and_then(|s| s.pointer("/with/matrix"))
-            != Some(&json!("${{ toJSON(matrix) }}"))
     {
         return Err("matrix context binding is missing".into());
     }
     if neutral {
-        return neutral_steps(w, job, steps, legs, gated);
+        return neutral_steps(context, steps, legs);
     }
     let (mut checkout, mut stoop, mut runs) = (false, false, 0);
     for step in steps {
@@ -1332,17 +1423,17 @@ pub(crate) fn inventory_with(
     scope: Option<&str>,
     optional_matrices: &BTreeSet<String>,
 ) -> Result<Vec<Entry>, String> {
-    inventory_impl(
+    inventory_impl(&InventoryContext {
         w,
         plan,
         identity_env,
         supplied,
         scope,
         optional_matrices,
-        &BTreeMap::new(),
-        &BTreeSet::new(),
-        false,
-    )
+        runners: &BTreeMap::new(),
+        neutral: &BTreeSet::new(),
+        planning: false,
+    })
 }
 
 pub(crate) fn planning_inventory(
@@ -1353,30 +1444,26 @@ pub(crate) fn planning_inventory(
     runners: &BTreeMap<String, String>,
     neutral: &BTreeSet<String>,
 ) -> Result<Vec<Entry>, String> {
-    inventory_impl(
+    inventory_impl(&InventoryContext {
         w,
         plan,
-        &[],
+        identity_env: &[],
         supplied,
         scope,
-        &BTreeSet::new(),
+        optional_matrices: &BTreeSet::new(),
         runners,
         neutral,
-        true,
-    )
+        planning: true,
+    })
 }
 
-fn inventory_impl(
-    w: &Workflow,
-    plan: &str,
-    identity_env: &[String],
-    supplied: &BTreeMap<String, Value>,
-    scope: Option<&str>,
-    optional_matrices: &BTreeSet<String>,
-    runners: &BTreeMap<String, String>,
-    neutral: &BTreeSet<String>,
-    planning: bool,
-) -> Result<Vec<Entry>, String> {
+fn inventory_impl(context: &InventoryContext<'_>) -> Result<Vec<Entry>, String> {
+    let w = context.w;
+    let plan = context.plan;
+    let identity_env = context.identity_env;
+    let supplied = context.supplied;
+    let optional_matrices = context.optional_matrices;
+    let planning = context.planning;
     if !valid_id(plan) {
         return Err("invalid plan job id".into());
     }
@@ -1424,6 +1511,21 @@ fn inventory_impl(
             matrix: None,
         };
         let dynamic = supplied.contains_key(id);
+        let expected_dynamic = format!("${{{{ fromJSON(needs.{plan}.outputs.matrix-{id}) }}}}");
+        if gated
+            && !dynamic
+            && job.pointer("/strategy/matrix").and_then(Value::as_str)
+                == Some(expected_dynamic.as_str())
+        {
+            return Err(format!("{id}: dynamic matrix needs --matrix JOB=FILE"));
+        }
+        let job_context = JobContext {
+            inventory: context,
+            id,
+            job,
+            gated,
+            dynamic,
+        };
         let expected_matrix = format!("${{{{ fromJSON(needs.{plan}.outputs.matrix-{id}) }}}}");
         if dynamic
             && ((!planning && gated)
@@ -1453,16 +1555,7 @@ fn inventory_impl(
                 }
             };
             for value in values {
-                let leg = match leg_model(
-                    w,
-                    id,
-                    job,
-                    value.clone(),
-                    identity_env,
-                    dynamic,
-                    scope,
-                    runners,
-                ) {
+                let leg = match leg_model(&job_context, value.clone()) {
                     Ok(leg) => leg,
                     Err(reason)
                         if reason.contains("duplicate") || reason.contains("ambiguous primary") =>
@@ -1483,6 +1576,8 @@ fn inventory_impl(
                         steps: Vec::new(),
                         identities: Vec::new(),
                         directories: Vec::new(),
+                        max_ages: Vec::new(),
+                        ignores: Vec::new(),
                     },
                 };
                 entry.legs.push(leg);
@@ -1504,17 +1599,7 @@ fn inventory_impl(
                     );
                 }
             }
-            eligible(
-                w,
-                id,
-                job,
-                plan,
-                gated,
-                &mut entry.legs,
-                planning,
-                neutral.contains(id),
-                dynamic,
-            )
+            eligible(&job_context, &mut entry.legs)
         })();
         if let Err(reason) = result {
             if reason.contains("duplicate")
@@ -1681,7 +1766,8 @@ jobs:
             {"leg":{"name":"unknown","runner":"other","timeout":20,"shell":"ci-sandbox stoop sh {0}","setup":false,"run":"cargo check"}},
             {"leg":{"name":"expanded","runner":"pool-x","timeout":20,"shell":"bash","setup":true,"run":"stoop run -- cargo test $FLAGS"}},
             {"leg":{"name":"timeout","runner":"pool-x","timeout":"invalid","shell":"ci-sandbox stoop sh {0}","setup":false,"run":"cargo lint"}},
-            {"leg":{"name":"inactive","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh {0}","setup":false,"run":"cargo clippy"}}
+            {"leg":{"name":"inactive","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh {0}","setup":false,"run":"cargo clippy"}},
+            {"leg":{"name":"bad shell","runner":"pool-x","timeout":20,"shell":"bad; stoop sh {0}","setup":false,"run":"cargo build"}}
         ]});
         let supplied = BTreeMap::from([("unit".to_owned(), values.clone())]);
         let runners = BTreeMap::from([("pool-x".to_owned(), "linux/x86_64".to_owned())]);
@@ -1691,8 +1777,15 @@ jobs:
         let unit = entries.iter().find(|entry| entry.id == "unit").unwrap();
         assert!(unit.gated && unit.reason.is_none());
         assert_eq!(unit.transport, "dynamic");
-        assert_eq!(unit.legs.len(), 5);
-        assert!(unit.legs[0].unresolved.is_none());
+        assert_eq!(unit.legs.len(), 6);
+        assert_eq!(unit.legs[0].max_ages, [None]);
+        assert_eq!(unit.legs[0].ignores, [Vec::<String>::new()]);
+        assert!(
+            unit.legs[0].unresolved.is_none(),
+            "{:?}",
+            unit.legs[0].unresolved
+        );
+        assert!(unit.legs[5].unresolved.is_some());
         assert_eq!(unit.legs[0].platform.as_deref(), Some("linux/x86_64"));
         assert_eq!(
             unit.legs[0].digest.as_deref(),
@@ -1745,6 +1838,169 @@ jobs:
                 .reason
                 .is_some()
         );
+        let option_values = json!({"include":[
+            {"leg":{"name":"options","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh --ignore .cache-file --max-age 2h {0}","setup":false,"run":"cargo test"}}
+        ]});
+        let option_supplied = BTreeMap::from([("unit".to_owned(), option_values)]);
+        let option_entries = planning_inventory(
+            &workflow,
+            "planner",
+            &option_supplied,
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        let option_leg = &option_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap()
+            .legs[0];
+        assert!(option_leg.unresolved.is_none());
+        assert_eq!(option_leg.max_ages, [Some(7200)]);
+        assert_eq!(option_leg.ignores, [vec![".cache-file".to_owned()]]);
+        let keyed_text = text.replace(
+            "          matrix: ${{ toJSON(matrix) }}",
+            "          matrix: ${{ toJSON(matrix.leg.id) }}",
+        );
+        let keyed_workflow =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &keyed_text).unwrap();
+        let input = |shell: &str| {
+            BTreeMap::from([(
+                "unit".to_owned(),
+                json!({"include":[
+                    {"leg":{"id":"one","name":"keyed","runner":"pool-x","timeout":20,"shell":shell,"setup":false,"run":"cargo test"}}
+                ]}),
+            )])
+        };
+        let keyed_a = planning_inventory(
+            &keyed_workflow,
+            "planner",
+            &input("stoop sh {0}"),
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        let keyed_b = planning_inventory(
+            &keyed_workflow,
+            "planner",
+            &input("stoop sh --ignore .cache-file --max-age 2h {0}"),
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        assert_eq!(
+            keyed_a
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .commands,
+            keyed_b
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .commands,
+        );
+        for flag in ["--no-record", "--allow-id-token", "--unknown"] {
+            let values = input(&format!("stoop sh {flag} {{0}}"));
+            let entries = planning_inventory(
+                &keyed_workflow,
+                "planner",
+                &values,
+                None,
+                &runners,
+                &neutral,
+            )
+            .unwrap();
+            assert!(entries
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .unresolved
+                .is_some());
+        }
+        let probe_values = json!({"include":[
+            {"leg":{"name":"probe","runner":"pool-x","timeout":20,"shell":"ci-sandbox stoop sh --probe verify {0}","setup":false,"run":"cargo test"}}
+        ]});
+        let probe_supplied = BTreeMap::from([("unit".to_owned(), probe_values)]);
+        let probe_entries = planning_inventory(
+            &workflow,
+            "planner",
+            &probe_supplied,
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        assert!(probe_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap()
+            .legs[0]
+            .unresolved
+            .is_some());
+        let ordinary_values = json!({"include":[
+            {"leg":{"name":"ordinary","runner":"pool-x","timeout":20,"shell":"bash","setup":false,"run":"stoop run -- cargo test"}}
+        ]});
+        let ordinary_supplied = BTreeMap::from([("unit".to_owned(), ordinary_values)]);
+        let ordinary_entries = planning_inventory(
+            &workflow,
+            "planner",
+            &ordinary_supplied,
+            None,
+            &runners,
+            &neutral,
+        )
+        .unwrap();
+        assert_eq!(
+            ordinary_entries
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .legs[0]
+                .unresolved
+                .as_deref(),
+            Some("ordinary Stoop command has no planning receipt")
+        );
+        assert!(planning_inventory(
+            &workflow,
+            "planner",
+            &BTreeMap::new(),
+            None,
+            &runners,
+            &neutral
+        )
+        .is_err());
+        for bare in ["always()", "!cancelled()"] {
+            let changed = text.replace("if: ${{ always() }}", &format!("if: '{bare}'"));
+            let changed =
+                crate::gha::workflow::parse(".github/workflows/test.yml", &changed).unwrap();
+            let entries =
+                planning_inventory(&changed, "planner", &supplied, None, &runners, &neutral)
+                    .unwrap();
+            assert!(entries
+                .iter()
+                .find(|entry| entry.id == "unit")
+                .unwrap()
+                .reason
+                .is_none());
+        }
+        let implicit = text.replace("if: ${{ always() }}", "if: success()");
+        let implicit =
+            crate::gha::workflow::parse(".github/workflows/test.yml", &implicit).unwrap();
+        let entries =
+            planning_inventory(&implicit, "planner", &supplied, None, &runners, &neutral).unwrap();
+        assert!(entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap()
+            .reason
+            .is_some());
         let no_neutral = planning_inventory(
             &workflow,
             "planner",
@@ -1760,15 +2016,10 @@ jobs:
             .unwrap()
             .reason
             .is_some());
-        let bad_context = text
-            .replace(
-                "      STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}",
-                "      OTHER: ok",
-            )
-            .replace(
-                "          matrix: ${{ toJSON(matrix) }}",
-                "          matrix: ${{ toJSON(matrix.leg.id) }}",
-            );
+        let bad_context = text.replace(
+            "      STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}",
+            "      OTHER: ok",
+        );
         let bad = crate::gha::workflow::parse(".github/workflows/test.yml", &bad_context).unwrap();
         assert!(
             planning_inventory(&bad, "planner", &supplied, None, &runners, &neutral)
@@ -1875,6 +2126,41 @@ jobs:
         let bad_mode = text.replace(
             "          scope: unit",
             "          scope: unit\n          mode: ${{ vars.STOOP_MODE }}",
+        );
+        let bound_mode = bad_mode.replace(
+            "  planner:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ready",
+            "  planner:\n    runs-on: ubuntu-latest\n    steps:\n      - id: plan\n        env:\n          STOOP_PLANNER_MODE: ${{ vars.STOOP_MODE }}\n        run: echo ready",
+        );
+        let bound = crate::gha::workflow::parse(".github/workflows/test.yml", &bound_mode).unwrap();
+        let bound_entries =
+            planning_inventory(&bound, "planner", &supplied, None, &runners, &neutral).unwrap();
+        let bound_unit = bound_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap();
+        assert!(
+            bound_unit.gated
+                && bound_unit.reason.is_none()
+                && bound_unit.legs[0].unresolved.is_none()
+        );
+        let shadow = bound_mode.replace(
+            "if: ${{ !cancelled() && (needs.prepare.result == 'success') && needs.planner.result == 'success' && !contains(needs.planner.outputs.skip, ',unit,') }}",
+            "if: ${{ needs.prepare.result == 'success' }}",
+        ).replace(
+            "${{ fromJSON(needs.planner.outputs.matrix-unit) }}",
+            "${{ fromJSON(needs.prepare.outputs.matrix) }}",
+        );
+        let shadow = crate::gha::workflow::parse(".github/workflows/test.yml", &shadow).unwrap();
+        let shadow_entries =
+            planning_inventory(&shadow, "planner", &supplied, None, &runners, &neutral).unwrap();
+        let shadow_unit = shadow_entries
+            .iter()
+            .find(|entry| entry.id == "unit")
+            .unwrap();
+        assert!(
+            !shadow_unit.gated
+                && shadow_unit.reason.is_none()
+                && shadow_unit.legs[0].unresolved.is_none()
         );
         let bad_mode =
             crate::gha::workflow::parse(".github/workflows/test.yml", &bad_mode).unwrap();

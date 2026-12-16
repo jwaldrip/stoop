@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -254,7 +256,7 @@ fn rejects_unaccounted_or_forged_omissions() {
         "duplicate leg",
         "missing reason",
         "wrong attempt",
-        "prior attempt",
+        "zero attempt",
         "wrong repository",
         "wrong workflow",
         "wrong plan",
@@ -307,7 +309,7 @@ fn rejects_unaccounted_or_forged_omissions() {
             }
             "missing reason" => report["jobs"][job_index]["legs"][0]["reason"] = Value::Null,
             "wrong attempt" => report["run_attempt"] = json!(3),
-            "prior attempt" => report["run_attempt"] = json!(1),
+            "zero attempt" => report["run_attempt"] = json!(0),
             "wrong repository" => report["repository"] = json!("example/other"),
             "wrong workflow" => report["workflow"] = json!(".github/workflows/other.yml"),
             "wrong plan" => report["plan_job"] = json!("other"),
@@ -326,6 +328,17 @@ fn rejects_unaccounted_or_forged_omissions() {
         let output = f.verify();
         assert_eq!(code(&output), 1, "{scenario}: {}", message(&output));
     }
+}
+
+#[test]
+fn accepts_prior_successful_planner_attempt_on_retry() {
+    let mut f = Fixture::new();
+    f.state(1);
+    let mut report = f.report();
+    report["run_attempt"] = json!(1);
+    f.set_report(report);
+    let output = f.verify();
+    assert_eq!(code(&output), 0, "{}", message(&output));
 }
 
 #[test]
