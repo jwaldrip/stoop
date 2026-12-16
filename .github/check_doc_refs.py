@@ -25,7 +25,9 @@ def check(paths, published_release, release_commit=None):
             if subaction and not ref:
                 continue
             count += 1
-            if subaction and re.fullmatch(r"[0-9a-f]{40}", ref) and version:
+            if ref == "v0":
+                continue
+            if re.fullmatch(r"[0-9a-f]{40}", ref) and version:
                 if not published_release(version) or release_commit is None or release_commit(version) != ref:
                     errors.append(f"{path}: {subaction} pin does not match published {version}")
             elif not VERSION.fullmatch(ref):

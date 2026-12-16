@@ -82,7 +82,8 @@ test('retries transient collector responses and masks the claim before uploading
   let posts = 0;
   const artifact = {async uploadArtifact(name, files, root, options) {
     assert.equal(name, 'stoop-badge'); assert.equal(options.retentionDays, 1);
-    assert.equal(JSON.parse(await readFile(files[0])).badge, 'a'.repeat(26));
+    const badge = 'a'.repeat(26);
+    assert.deepEqual(JSON.parse(await readFile(files[0])), {badge, svg: `https://metrics.stoop.build/b/${badge}.svg`});
     assert.deepEqual(calls.at(-1), ['secret', 'a'.repeat(26)]);
   }};
   const fetcher = async (url) => {

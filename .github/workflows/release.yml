@@ -243,3 +243,63 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "v$VERSION" --draft=false
+  move-major-tag:
+    name: Advance v0
+    needs: [plan, publish]
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      attestations: read
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Verify published release and advance tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          [[ "$VERSION" =~ ^0\.[0-9]+\.[0-9]+$ ]]
+          gh release view "$tag" --json isDraft,isPrerelease,tagName \
+            --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName' | grep -Fx "$tag"
+          mkdir release
+          gh release download "$tag" --dir release
+          (cd release && sha256sum -c SHA256SUMS)
+          git fetch origin "refs/tags/$tag:refs/tags/$tag"
+          target="$(git rev-parse "refs/tags/$tag^{commit}")"
+          git show "$target:action/release.json" > release/manifest.json
+          python3 - "$VERSION" <<'PY'
+          import hashlib, json, pathlib, sys
+          version = sys.argv[1]
+          manifest = json.loads(pathlib.Path("release/manifest.json").read_text())
+          targets = {"x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+                     "x86_64-apple-darwin", "aarch64-apple-darwin"}
+          if manifest["version"] != version or set(manifest["assets"]) != targets:
+              raise SystemExit("release manifest version or targets do not match")
+          for target in targets:
+              archive = pathlib.Path("release") / f"stoop-{version}-{target}.tar.gz"
+              if hashlib.sha256(archive.read_bytes()).hexdigest() != manifest["assets"][target]:
+                  raise SystemExit(f"release archive digest mismatch: {archive}")
+          PY
+          for archive in release/stoop-*.tar.gz; do
+            gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY"
+          done
+          old="$(git ls-remote --refs origin refs/tags/v0 | cut -f1)"
+          if [[ -n "$old" ]]; then
+            git fetch origin refs/tags/v0:refs/tags/v0
+            old_version="$(git show "$old:action/release.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+            python3 - "$old_version" "$VERSION" <<'PY'
+          import re, sys
+          def parse(value):
+              if not re.fullmatch(r"0\.(0|[1-9]\d*)\.(0|[1-9]\d*)", value):
+                  raise SystemExit(f"invalid v0 release version: {value}")
+              return tuple(map(int, value.split(".")))
+          if parse(sys.argv[1]) > parse(sys.argv[2]):
+              raise SystemExit("refusing to move v0 backwards")
+          PY
+          fi
+          git push --force-with-lease="refs/tags/v0:$old" origin "$target:refs/tags/v0"

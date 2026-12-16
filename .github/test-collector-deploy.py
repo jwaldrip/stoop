@@ -1271,11 +1271,14 @@ if [[ "$url" == *"$BAD_PATH" && -n "$BAD_PATH" ]]; then printf 200; else printf 
         result = run()
         self.assertEqual(result.returncode, 0, result.stderr)
         requested = urls.read_text().splitlines()
-        self.assertEqual(len(requested), 4)
-        self.assertTrue(any(url.startswith("https://stoop-example-reports.web.app/") for url in requested))
+        origins = ("https://stoop-reports-test.a.run.app", "https://stoop-example-reports.web.app")
+        paths = ("/v1/runs", "/", "/example/example", "/github/example/example")
+        self.assertCountEqual(requested, [origin + path for origin in origins for path in paths])
         self.assertFalse(any("reports.stoop.build" in url for url in requested))
-        for path in ("/v1/runs", "/github/example/example"):
-            self.assertNotEqual(run(BAD_PATH=path).returncode, 0)
+        for origin in origins:
+            for path in paths:
+                with self.subTest(origin=origin, path=path):
+                    self.assertNotEqual(run(BAD_PATH=origin + path).returncode, 0)
 
     def test_domain_readiness_tests_detect_a_weakened_gate(self):
         source = (ROOT / "collector/scripts/check-domain-ready.sh").read_text()

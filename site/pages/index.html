@@ -52,7 +52,7 @@
     <span class="k">shell</span>: stoop sh {0}
 <span class="k">steps</span>:
   - <span class="k">uses</span>: actions/checkout@v4
-  - <span class="k">uses</span>: jwaldrip/stoop@v0.5.1
+  - <span class="k">uses</span>: jwaldrip/stoop@v0
     <span class="k">with</span>:
       <span class="k">scope</span>: test
   - <span class="k">run</span>: cargo test</code></pre>
@@ -201,7 +201,7 @@ proof 1 (0s ago):
     <div class="badges">
       <div>
         <h3>A badge for a README.</h3>
-        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied. Anyone with the address can also read that repository's 30 days of counters as JSON.</p>
+        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied. Anyone with the image link can see that figure, even for a private repository. The link grants no access to run history.</p>
       </div>
       <figure>
         <ul class="samples">

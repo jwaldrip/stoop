@@ -106554,7 +106554,7 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
       const dir = await (0, import_promises4.mkdtemp)(import_node_path.default.join(import_node_os3.default.tmpdir(), "stoop-badge-"));
       try {
         const file = import_node_path.default.join(dir, "badge.json");
-        await (0, import_promises4.writeFile)(file, JSON.stringify({ badge: claim.badge, svg: `${origin}/b/${claim.badge}.svg`, json: `${origin}/b/${claim.badge}.json` }));
+        await (0, import_promises4.writeFile)(file, JSON.stringify({ badge: claim.badge, svg: `${origin}/b/${claim.badge}.svg` }));
         await artifact.uploadArtifact("stoop-badge", [file], dir, { retentionDays: 1 });
       } finally {
         await (0, import_promises4.rm)(dir, { recursive: true, force: true });

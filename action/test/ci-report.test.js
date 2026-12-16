@@ -119,13 +119,25 @@ test('workflow_run reports the source attempt but links the artifact on the repo
     await run();
     assert.equal(state.calls[0].args[state.calls[0].args.indexOf('--run') + 1], '123:2');
     assert.match(state.summary, /actions\/runs\/900\/artifacts\/87/);
-    assert.match(state.summary, /reports\.stoop\.build\/github\/owner\/repo\/runs\/123\/attempts\/2/);
+    assert.ok(state.summary.includes('[Hosted history](https://reports.stoop.build/owner/repo)'));
+    assert.ok(state.summary.includes('[Hosted run](https://reports.stoop.build/owner/repo/runs/123/attempts/2)'));
     assert.doesNotMatch(state.summary, /including this one/);
     assert.equal(called.mode, 'private');
     assert.equal(called.includeCommands, true);
     assert.equal(called.source.id, '123');
     assert.equal(state.uploads[0].name, 'stoop-ci-report-2-reporter-9');
   } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('report links preserve repositories whose owners collide with service routes', async () => {
+  for (const repo of ['github/docs', 'Auth/login', 'v1/runs']) {
+    const {state, run} = harness({env: {GITHUB_REPOSITORY: repo}, report: {...fixture(), repo},
+      inputs: {publish: 'public'}, publisher: async () => true});
+    await run();
+    const base = `https://reports.stoop.build/github/${repo}`;
+    assert.ok(state.summary.includes(`[Hosted history](${base})`));
+    assert.ok(state.summary.includes(`[Hosted run](${base}/runs/123/attempts/2)`));
+  }
 });
 
 test('publisher failure keeps artifact output and base summary while failing safely', async () => {

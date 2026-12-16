@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"github.com/jwaldrip/stoop/collector/badge"
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/ingest"
 	"github.com/jwaldrip/stoop/collector/internal/limits"
@@ -94,22 +95,31 @@ func runFreshContract(t *testing.T, db store.Store) {
 	base := "/b/" + handle
 	check := func(h *Handler, jobs, checks, net int64) string {
 		t.Helper()
-		var all, badge totals.Response
+		var all totals.Response
 		if err := json.Unmarshal([]byte(get(h, "/v1/totals")), &all); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal([]byte(get(h, base+".json")), &badge); err != nil {
 			t.Fatal(err)
 		}
 		if all.Last30.Projects == nil || *all.Last30.Projects != jobs || !all.Since.Complete {
 			t.Fatalf("wrong project count or missing history: %+v", all)
 		}
-		for _, w := range []totals.Window{all.Last30, all.Since.Window, badge.Last30} {
+		for _, w := range []totals.Window{all.Last30, all.Since.Window} {
 			if w.Jobs != jobs || w.JobsSkipping != jobs || w.Checks != checks || w.Skipped != checks || w.NetSavedMS != net {
 				t.Fatalf("want %d jobs, %d checks and %d ms net, got %+v", jobs, checks, net, w)
 			}
 		}
-		return get(h, base+".svg")
+		var value *int64
+		if jobs > 0 {
+			value = &net
+		}
+		want, err := badge.SVG("ci", value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := get(h, base+".svg")
+		if got != string(want) {
+			t.Fatalf("badge mismatch: got %q want %q", got, want)
+		}
+		return got
 	}
 	var report schema.Report
 	if err := json.Unmarshal(sample(schema.GitHubActions), &report); err != nil {
@@ -214,11 +224,8 @@ func runReadContract(t *testing.T, db store.Store) {
 		t.Fatal("empty SVG differs")
 	}
 	j1, j2 := get("/b/"+empty+".json"), get("/b/"+unknown+".json")
-	if j1.Code != 200 || j1.Body.String() != j2.Body.String() {
-		t.Fatal("empty JSON differs")
-	}
-	if badge := get("/b/" + b + ".json"); badge.Code != 200 || strings.Contains(badge.Body.String(), `"timed"`) {
-		t.Fatalf("timed subset must stay out of badge JSON: %d %s", badge.Code, badge.Body)
+	if j1.Code != http.StatusGone || j2.Code != http.StatusGone || j1.Body.Len() != 0 || j2.Body.Len() != 0 {
+		t.Fatal("retired JSON responses differ")
 	}
 	if got := get("/b/invalid.svg"); got.Code != 404 {
 		t.Fatalf("invalid badge=%d", got.Code)
@@ -340,7 +347,7 @@ func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 	if db.launches.Load() != 0 || db.aggregates.Load() != 0 || db.lookups.Load() != 0 {
 		t.Fatal("disabled cold reads reached backend")
 	}
-	for _, path := range []string{"/v1/totals", badge + ".svg", badge + ".json"} {
+	for _, path := range []string{"/v1/totals", badge + ".svg"} {
 		got := request(enabled, http.MethodGet, path)
 		if got.status != http.StatusOK || got.header.Get("Cache-Control") != "no-store" || len(got.body) == 0 {
 			t.Fatalf("enabled %s: status=%d cache=%q", path, got.status, got.header.Get("Cache-Control"))
@@ -372,7 +379,7 @@ func TestHTTPReadSwitchTakesEffectAfterSuccessfulReads(t *testing.T) {
 func TestPublicReadCORS(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 	badge := "/b/" + strings.Repeat("a", 26)
-	paths := []string{"/v1/totals", badge + ".svg", badge + ".json"}
+	paths := []string{"/v1/totals", badge + ".svg"}
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -421,7 +428,7 @@ func TestPublicReadCORS(t *testing.T) {
 
 func TestTotalsAndBadgesHaveSeparateSwitches(t *testing.T) {
 	h := &Handler{Reads: totals.New(memory.New(), nil, nil), ReadsAccepted: true, BadgeReadsAccepted: false, Limits: limits.New(nil), Logs: &logx.Counters{}}
-	for path, want := range map[string]int{"/v1/totals": http.StatusOK, "/b/" + strings.Repeat("a", 26) + ".json": http.StatusGone} {
+	for path, want := range map[string]int{"/v1/totals": http.StatusOK, "/b/" + strings.Repeat("a", 26) + ".svg": http.StatusGone} {
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
 		if w.Code != want {
@@ -440,7 +447,7 @@ func TestBadgeRefreshQuotaDoesNotDrainTotals(t *testing.T) {
 	}
 	h := &Handler{Reads: totals.New(memory.New(), func() time.Time { return now }, nil), ReadsAccepted: true, BadgeReadsAccepted: true, Limits: limiter, Logs: &logx.Counters{}}
 	w := httptest.NewRecorder()
-	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".json", nil))
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/b/"+strings.Repeat("a", 26)+".svg", nil))
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("badge status=%d", w.Code)
 	}

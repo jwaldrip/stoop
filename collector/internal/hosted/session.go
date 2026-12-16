@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"regexp"
 	"time"
 )
 
@@ -25,8 +24,6 @@ type sessionData struct {
 type sessions struct {
 	aead cipher.AEAD
 }
-
-var returnPath = regexp.MustCompile(`^/github/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/runs/[0-9]+/attempts/[0-9]+)?$`)
 
 func newSessions(key []byte) (*sessions, error) {
 	if len(key) != 32 {

@@ -90,6 +90,9 @@ func Dashboard(w http.ResponseWriter, data any) error {
 			page.WriteString(map[string]string{"public": "Public report", "private": "Private report"}[view.Mode])
 		case "MODEKEY":
 			page.WriteString(view.Mode)
+		case "BASE":
+			owner, repo, _ := strings.Cut(view.Repo, "/")
+			page.WriteString(html.EscapeString(reportPath(owner, repo, 0, 0)))
 		case "DATA":
 			page.WriteString(`<script type="application/json" id="stoop-data">`)
 			page.Write(island)
@@ -245,7 +248,7 @@ func dashboardCursor(s string) bool {
 }
 
 // dashboardBuild fills the page's fixed tokens once: the stylesheet and script, the inlined lockup,
-// and the fog plate. The tokens left are the per-request REPO, MODE, MODEKEY and DATA.
+// and the fog plate. The tokens left are the per-request REPO, MODE, MODEKEY, BASE and DATA.
 func dashboardBuild() (dashboardPage, error) {
 	read := func(name string) (string, error) {
 		b, err := dashboardFiles.ReadFile(name)
@@ -283,7 +286,7 @@ func dashboardBuild() (dashboardPage, error) {
 		"LOGO":   dashboardInlineLogo(logo),
 		"FOG":    base64.StdEncoding.EncodeToString(fog),
 	}
-	perRequest := map[string]bool{"REPO": true, "MODE": true, "MODEKEY": true, "DATA": true}
+	perRequest := map[string]bool{"REPO": true, "MODE": true, "MODEKEY": true, "BASE": true, "DATA": true}
 	used := map[string]int{}
 	var page dashboardPage
 	var literal strings.Builder
