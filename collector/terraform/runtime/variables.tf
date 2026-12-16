@@ -96,6 +96,58 @@ variable "project_number" {
   default     = ""
 }
 
+variable "reports_provisioned" {
+  description = "Whether the owner has provisioned the isolated hosted reports resources."
+  type        = bool
+  default     = false
+}
+
+variable "reports_publish_accepted" {
+  description = "Whether the isolated hosted reports service accepts publications."
+  type        = bool
+  default     = false
+}
+
+variable "reports_views_accepted" {
+  description = "Whether the isolated hosted reports service serves views."
+  type        = bool
+  default     = false
+}
+
+variable "reports_github_app_id" {
+  description = "GitHub App ID for the isolated hosted reports service."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.reports_github_app_id == "" || can(regex("^[1-9][0-9]*$", var.reports_github_app_id))
+    error_message = "The reports GitHub App ID must be empty or a positive integer."
+  }
+}
+
+variable "reports_github_client_id" {
+  description = "GitHub OAuth client ID for the isolated hosted reports service."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.reports_github_client_id == "" || can(regex("^[A-Za-z0-9_]+$", var.reports_github_client_id))
+    error_message = "The reports GitHub client ID must be empty or an alphanumeric identifier."
+  }
+}
+
+variable "reports_repositories" {
+  description = "Two numeric repository IDs in public,private order for hosted reports."
+  type        = string
+  sensitive   = true
+  default     = ""
+  validation {
+    condition = var.reports_repositories == "" || (
+      can(regex("^[1-9][0-9]*,[1-9][0-9]*$", var.reports_repositories)) &&
+      length(distinct(split(",", var.reports_repositories))) == 2
+    )
+    error_message = "Hosted reports requires two distinct positive numeric repository IDs."
+  }
+}
+
 variable "passes_provisioned" {
   description = "The owner has provisioned and verified the passes bucket and runtime identity."
   type        = bool

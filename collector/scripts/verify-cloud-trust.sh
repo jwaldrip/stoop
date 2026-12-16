@@ -7,6 +7,11 @@ if [[ $# -lt 5 || $# -gt 6 || ! $1 =~ ^(preflight|gcp)$ || ! $2 =~ ^[a-z][a-z0-9
 fi
 mode=$1 project=$2 number=$3 bucket=$4 owner_sha256=$5
 owner_report=${6-}
+reports_provisioned=${TF_VAR_reports_provisioned:-false}
+[[ $reports_provisioned == true || $reports_provisioned == false ]] || {
+  echo 'Invalid reports provisioning switch.' >&2
+  exit 1
+}
 script_dir=$(cd -- "${0%/*}" && pwd -P)
 checker=$script_dir/../terraform/check-trust.py
 pool_resource="projects/$number/locations/global/workloadIdentityPools/stoop-github"
@@ -192,6 +197,17 @@ else
   capture "$dir/proof-role.json" gcloud iam roles describe stoopMetricsProofReader --project="$project" --format=json
   capture "$dir/secret-policy.json" gcloud secrets get-iam-policy stoop-metrics-pkey --project="$project" --format=json
   args+=(--proof-role "$dir/proof-role.json" --secret-policy "$dir/secret-policy.json")
+fi
+
+if [[ $reports_provisioned == true ]]; then
+  args+=(--reports-provisioned)
+  for name in stoop-reports-app-key stoop-reports-oauth-secret stoop-reports-session-key; do
+    capture "$dir/$name.json" gcloud secrets get-iam-policy "$name" --project="$project" --format=json
+    capture "$dir/$name-version.json" gcloud secrets versions describe 1 --secret="$name" --project="$project" --format=json
+    valid --arg p "$project" --arg n "$number" --arg s "$name" \
+      '(.name == ("projects/" + $p + "/secrets/" + $s + "/versions/1") or .name == ("projects/" + $n + "/secrets/" + $s + "/versions/1")) and .state == "ENABLED"' "$dir/$name-version.json"
+    args+=(--reports-secret-policy "$name=$dir/$name.json")
+  done
 fi
 
 if [[ $pool_present == true ]]; then

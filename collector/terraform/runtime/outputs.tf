@@ -48,6 +48,21 @@ output "claim_route_accepted" {
   value       = var.claim_route_accepted
 }
 
+output "hosted_reports_uri" {
+  description = "Reports service URI, or empty until the owner provisions its resources."
+  value       = var.reports_provisioned ? module.hosted_reports[0].uri : ""
+}
+
+output "hosted_reports_publish_accepted" {
+  description = "Whether hosted reports publication is enabled."
+  value       = var.reports_provisioned && var.reports_publish_accepted
+}
+
+output "hosted_reports_views_accepted" {
+  description = "Whether hosted reports views are enabled."
+  value       = var.reports_provisioned && var.reports_views_accepted
+}
+
 output "passes_origin" {
   description = "Canonical passes origin, or empty until the owner provisions its resources."
   value       = var.passes_provisioned ? module.passes[0].origin : ""

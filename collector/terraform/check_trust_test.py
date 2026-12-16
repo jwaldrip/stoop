@@ -219,6 +219,84 @@ class EnvironmentTest(unittest.TestCase):
             self.assertIn("fail: environment must prohibit admin bypass", result.stderr)
 
 
+class HostedReportsTrustTest(unittest.TestCase):
+    def candidate(self):
+        data = fixture()
+        email = trust.account(P, trust.REPORTS_IDENTITY)
+        data["accounts"].append({"email": email})
+        data["keys"][email] = []
+        data["account_policies"][email] = policy({
+            ("roles/iam.serviceAccountUser", f"serviceAccount:{trust.account(P, 'deploy-apply')}", None),
+        })
+        project_policy = policy(trust.expected_project_bindings(P, include_reports=True) | {("roles/owner", OWNER, None)})
+        data["project_policy"] = project_policy
+        data["ancestors"][0]["policy"] = project_policy
+        data["reports_provisioned"] = True
+        data["reports_policies"] = {
+            name: policy({("roles/secretmanager.secretAccessor", f"serviceAccount:{email}", None)})
+            for name in trust.REPORTS_SECRETS
+        }
+        return data
+
+    def test_exact_reports_identity_and_secret_grants(self):
+        trust.check_gcp(**self.candidate())
+        data = self.candidate()
+        data["reports_provisioned"] = False
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**data)
+
+    def test_rejects_cross_secret_and_ci_access(self):
+        for identity in ("run", "deploy-apply", "plan"):
+            with self.subTest(identity=identity):
+                data = self.candidate()
+                name = "stoop-reports-app-key"
+                data["reports_policies"][name]["bindings"].append({
+                    "role": "roles/secretmanager.secretAccessor",
+                    "members": [f"serviceAccount:{trust.account(P, identity)}"],
+                })
+                with self.assertRaises(trust.Invalid):
+                    trust.check_gcp(**data)
+        data = self.candidate()
+        data["secret_policy"]["bindings"].append({
+            "role": "roles/secretmanager.secretAccessor",
+            "members": [f"serviceAccount:{trust.account(P, trust.REPORTS_IDENTITY)}"],
+        })
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**data)
+
+    def test_rejects_unrelated_inherited_secret_access(self):
+        data = self.candidate()
+        data["project_policy"]["bindings"].append({
+            "role": "roles/secretmanager.secretAccessor", "members": ["user:other@example.invalid"],
+        })
+        data["role_definitions"].append(role("roles/secretmanager.secretAccessor", {"secretmanager.versions.access"}))
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**data)
+
+    def test_rejects_ci_project_role_that_can_read_secrets(self):
+        data = self.candidate()
+        role = next(item for item in data["role_definitions"] if item["name"] == "roles/run.admin")
+        role["includedPermissions"].append("secretmanager.versions.access")
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**data)
+
+    def test_rejects_broad_database_role_missing_secret_and_actas_drift(self):
+        data = self.candidate()
+        binding = next(b for b in data["project_policy"]["bindings"] if
+                       f"serviceAccount:{trust.account(P, trust.REPORTS_IDENTITY)}" in b["members"])
+        binding.pop("condition")
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**data)
+        data = self.candidate()
+        data["reports_policies"].pop("stoop-reports-app-key")
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**data)
+        data = self.candidate()
+        data["account_policies"][trust.account(P, trust.REPORTS_IDENTITY)] = policy(set())
+        with self.assertRaises(trust.Invalid):
+            trust.check_gcp(**data)
+
+
 class GcpTrustTest(unittest.TestCase):
     def test_exact_project_roles_and_wif_mapping(self):
         self.assertEqual(trust.PROJECT_ROLES, {

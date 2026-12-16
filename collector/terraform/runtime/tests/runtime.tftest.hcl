@@ -200,6 +200,58 @@ run "reject_invalid_repository_id" {
   expect_failures = [var.passes_repositories]
 }
 
+run "hosted_reports_isolated" {
+  command = apply
+  variables {
+    reports_provisioned      = true
+    reports_github_app_id    = "123"
+    reports_github_client_id = "client123"
+    reports_repositories     = "1,2"
+  }
+
+  assert {
+    condition     = module.hosted_reports[0].uri != null
+    error_message = "The provisioned reports module must expose its service URI."
+  }
+  assert {
+    condition     = !output.hosted_reports_publish_accepted && !output.hosted_reports_views_accepted
+    error_message = "Both hosted reports switches must default off."
+  }
+}
+
+run "hosted_reports_module_contract" {
+  command = plan
+  module {
+    source = "../reports"
+  }
+  variables {
+    project_id       = "stoop-ci-test"
+    image            = "us-central1-docker.pkg.dev/stoop-ci-test/collector/stoop-metrics@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    commit_sha       = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    publish_accepted = false
+    views_accepted   = false
+    github_app_id    = "123"
+    github_client_id = "client123"
+    repositories     = "1,2"
+  }
+  assert {
+    condition     = google_cloud_run_v2_service.reports.deletion_protection && google_cloud_run_v2_service.reports.name == "stoop-reports" && one(google_cloud_run_v2_service.reports.template).service_account == "stoop-metrics-reports-run@stoop-ci-test.iam.gserviceaccount.com" && one(one(google_cloud_run_v2_service.reports.template).scaling).max_instance_count == 1
+    error_message = "Reports must use its protected, bounded, separate service identity."
+  }
+  assert {
+    condition     = one(one(google_cloud_run_v2_service.reports.template).containers).image == var.image && one(one(one(google_cloud_run_v2_service.reports.template).containers).command) == "/stoop-reports" && one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "FIRESTORE_DATABASE"]) == "reports"
+    error_message = "Reports must use the reviewed image, reports entrypoint, and isolated database."
+  }
+  assert {
+    condition     = alltrue([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value == "false" if contains(["PUBLISH_ACCEPTED", "VIEWS_ACCEPTED"], e.name)])
+    error_message = "Both switches must be off."
+  }
+  assert {
+    condition     = alltrue([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : one(one(e.value_source).secret_key_ref).version == "1" if contains(["APP_KEY", "OAUTH_SECRET", "SESSION_KEY"], e.name)])
+    error_message = "Every secret must use version 1."
+  }
+}
+
 run "reject_nonpositive_repository_quota" {
   command = plan
   variables {

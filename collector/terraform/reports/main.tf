@@ -1,0 +1,105 @@
+terraform {
+  required_providers {
+    google      = { source = "hashicorp/google" }
+    google-beta = { source = "hashicorp/google-beta" }
+  }
+}
+
+variable "project_id" { type = string }
+variable "image" { type = string }
+variable "commit_sha" { type = string }
+variable "publish_accepted" { type = bool }
+variable "views_accepted" { type = bool }
+variable "github_app_id" { type = string }
+variable "github_client_id" { type = string }
+variable "repositories" {
+  type      = string
+  sensitive = true
+}
+
+resource "google_cloud_run_v2_service" "reports" {
+  project              = var.project_id
+  name                 = "stoop-reports"
+  location             = "us-central1"
+  ingress              = "INGRESS_TRAFFIC_ALL"
+  invoker_iam_disabled = true
+  default_uri_disabled = false
+  deletion_protection  = true
+  labels               = { stoop-commit = var.commit_sha }
+
+  template {
+    service_account                  = "stoop-metrics-reports-run@${var.project_id}.iam.gserviceaccount.com"
+    timeout                          = "30s"
+    max_instance_request_concurrency = 80
+    scaling {
+      min_instance_count = 0
+      max_instance_count = 1
+    }
+    containers {
+      image   = var.image
+      command = ["/stoop-reports"]
+      resources {
+        limits   = { cpu = "1", memory = "512Mi" }
+        cpu_idle = true
+      }
+      dynamic "env" {
+        for_each = {
+          GOOGLE_CLOUD_PROJECT = var.project_id
+          FIRESTORE_DATABASE   = "reports"
+          PUBLIC_ORIGIN        = "https://reports.stoop.build"
+          PUBLISH_AUDIENCE     = "https://reports.stoop.build/v1/runs"
+          PUBLISH_ACCEPTED     = tostring(var.publish_accepted)
+          VIEWS_ACCEPTED       = tostring(var.views_accepted)
+          GITHUB_APP_ID        = var.github_app_id
+          GITHUB_CLIENT_ID     = var.github_client_id
+        }
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      env {
+        name  = "REPORTS_REPOSITORIES"
+        value = var.repositories
+      }
+      dynamic "env" {
+        for_each = {
+          APP_KEY      = "stoop-reports-app-key"
+          OAUTH_SECRET = "stoop-reports-oauth-secret"
+          SESSION_KEY  = "stoop-reports-session-key"
+        }
+        content {
+          name = env.key
+          value_source {
+            secret_key_ref {
+              secret  = env.value
+              version = "1"
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+resource "google_firebase_hosting_version" "reports" {
+  provider = google-beta
+  site_id  = "${var.project_id}-reports"
+  config {
+    rewrites {
+      glob = "**"
+      run {
+        service_id = google_cloud_run_v2_service.reports.name
+        region     = google_cloud_run_v2_service.reports.location
+      }
+    }
+  }
+}
+
+resource "google_firebase_hosting_release" "reports" {
+  provider     = google-beta
+  site_id      = "${var.project_id}-reports"
+  version_name = google_firebase_hosting_version.reports.name
+}
+
+output "uri" { value = google_cloud_run_v2_service.reports.uri }
