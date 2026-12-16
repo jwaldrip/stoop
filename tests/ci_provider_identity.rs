@@ -51,8 +51,10 @@ fn key(dir: &Path, provider: &str, run: &str, shard: &str, locked: bool) -> Stri
 
 #[test]
 fn runner_metadata_and_absolute_checkout_location_do_not_partition_default_store_keys() {
-    let root =
-        Root(std::env::temp_dir().join(format!("stoop-provider-identity-{}", std::process::id())));
+    // Windows runners can give TEMP an 8.3 alias. Start the two checkouts
+    // under the same physical path spelling used to resolve --root.
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let root = Root(temp.join(format!("stoop-provider-identity-{}", std::process::id())));
     std::fs::create_dir(&root.0).unwrap();
     let a = root.0.join("first/src");
     let b = root.0.join("elsewhere/src");
