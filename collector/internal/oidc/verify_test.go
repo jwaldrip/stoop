@@ -31,6 +31,7 @@ func sign(t *testing.T, key *rsa.PrivateKey, header, claims any) string {
 	}
 	return data + "." + enc.EncodeToString(sig)
 }
+
 func TestVerifyClaimsAndSignature(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -66,15 +67,31 @@ func TestVerifyClaimsAndSignature(t *testing.T) {
 	if err != nil || directSubject.WorkflowRef != direct["workflow_ref"] || directSubject.JobWorkflowRef != "" || directSubject.Ref != "refs/heads/main" || directSubject.EventName != "push" || directSubject.RunID != "1234" || directSubject.RunAttempt != "2" || directSubject.WorkflowSHA != "workflowsha" || directSubject.SHA != "commitsha" || directSubject.Actor != "runner" {
 		t.Fatalf("direct workflow claims=%+v err=%v", directSubject, err)
 	}
+	withVisibility := base()
+	withVisibility["repository_visibility"] = "private"
+	visible, err := v.Verify(t.Context(), sign(t, key, header(), withVisibility))
+	if err != nil || visible.Visibility != "private" {
+		t.Fatalf("visibility=%q err=%v", visible.Visibility, err)
+	}
 	cases := []struct {
 		name   string
 		mutate func(map[string]any, map[string]any)
 	}{
-		{"none", func(h, c map[string]any) { h["alg"] = "none" }}, {"HS256", func(h, c map[string]any) { h["alg"] = "HS256" }}, {"RS512", func(h, c map[string]any) { h["alg"] = "RS512" }},
-		{"issuer", func(h, c map[string]any) { c["iss"] = "https://invalid.example" }}, {"audience", func(h, c map[string]any) { c["aud"] = "wrong" }}, {"aud-array", func(h, c map[string]any) { c["aud"] = []string{"https://metrics.stoop.build"} }},
-		{"exp", func(h, c map[string]any) { c["exp"] = now.Unix() - 61 }}, {"nbf", func(h, c map[string]any) { c["nbf"] = now.Unix() + 61 }}, {"iat", func(h, c map[string]any) { c["iat"] = now.Unix() + 61 }},
-		{"missing-exp", func(h, c map[string]any) { delete(c, "exp") }}, {"missing-nbf", func(h, c map[string]any) { delete(c, "nbf") }}, {"missing-iat", func(h, c map[string]any) { delete(c, "iat") }}, {"null-time", func(h, c map[string]any) { c["iat"] = nil }},
-		{"three-parts", func(h, c map[string]any) { c["repository"] = "a/b/c" }}, {"dot", func(h, c map[string]any) { c["repository"] = "../repo" }},
+		{"none", func(h, c map[string]any) { h["alg"] = "none" }},
+		{"HS256", func(h, c map[string]any) { h["alg"] = "HS256" }},
+		{"RS512", func(h, c map[string]any) { h["alg"] = "RS512" }},
+		{"issuer", func(h, c map[string]any) { c["iss"] = "https://invalid.example" }},
+		{"audience", func(h, c map[string]any) { c["aud"] = "wrong" }},
+		{"aud-array", func(h, c map[string]any) { c["aud"] = []string{"https://metrics.stoop.build"} }},
+		{"exp", func(h, c map[string]any) { c["exp"] = now.Unix() - 61 }},
+		{"nbf", func(h, c map[string]any) { c["nbf"] = now.Unix() + 61 }},
+		{"iat", func(h, c map[string]any) { c["iat"] = now.Unix() + 61 }},
+		{"missing-exp", func(h, c map[string]any) { delete(c, "exp") }},
+		{"missing-nbf", func(h, c map[string]any) { delete(c, "nbf") }},
+		{"missing-iat", func(h, c map[string]any) { delete(c, "iat") }},
+		{"null-time", func(h, c map[string]any) { c["iat"] = nil }},
+		{"three-parts", func(h, c map[string]any) { c["repository"] = "a/b/c" }},
+		{"dot", func(h, c map[string]any) { c["repository"] = "../repo" }},
 		{"missing-repo-id", func(h, c map[string]any) { delete(c, "repository_id") }},
 		{"numeric-repo-id", func(h, c map[string]any) { c["repository_id"] = 123 }},
 		{"zero-owner-id", func(h, c map[string]any) { c["repository_owner_id"] = "0" }},
@@ -83,6 +100,7 @@ func TestVerifyClaimsAndSignature(t *testing.T) {
 		{"invalid-job-workflow-ref", func(h, c map[string]any) { c["job_workflow_ref"] = nil }},
 		{"invalid-ref", func(h, c map[string]any) { c["ref"] = "" }},
 		{"invalid-event", func(h, c map[string]any) { c["event_name"] = 1 }},
+		{"invalid-visibility", func(h, c map[string]any) { c["repository_visibility"] = 1 }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

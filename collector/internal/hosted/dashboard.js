@@ -333,7 +333,7 @@
     if (loadError === "signin") {
       parts.push(el("span", { role: "status" }, "Your session ended. ", el("a", { href: `/auth/login?return=${encodeURIComponent(location.pathname)}`, text: "Sign in again" })));
     }
-    if (base) parts.push(el("a", { href: `${base}/data.json`, download: `${slug}-history.json`, text: "Newest 100 as JSON" }));
+    if (base) parts.push(el("a", { href: `${base}/data.json`, download: `${slug}-history.json`, text: "Newest page as JSON" }));
     return parts.filter(Boolean);
   }
   // The parts sit in a flex row; the spaces between them only matter to readers of the text.

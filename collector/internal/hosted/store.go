@@ -20,7 +20,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-var ErrNotFound = errors.New("hosted record not found")
+var (
+	ErrNotFound      = errors.New("hosted record not found")
+	ErrInvalidCursor = errors.New("invalid history cursor")
+)
 
 type (
 	Repository struct{ ID, OwnerID, InstallationID, Mode, Visibility string }
@@ -30,6 +33,8 @@ type (
 		List(context.Context, Repository, string, int) ([]RunRecord, string, error)
 		Get(context.Context, Repository, int64, int64) (RunRecord, error)
 		Withdraw(context.Context, Repository) error
+		RememberLogin(context.Context, string, time.Time) error
+		ConsumeLogin(context.Context, string) (bool, error)
 	}
 )
 
@@ -76,6 +81,48 @@ func nameHash(name string) string {
 
 func validRepo(r Repository) bool {
 	return numericID.MatchString(r.ID) && numericID.MatchString(r.OwnerID) && numericID.MatchString(r.InstallationID) && (r.Mode == "public" || r.Mode == "private") && (r.Visibility == "public" || r.Visibility == "private" || r.Visibility == "internal") && (r.Mode != "public" || r.Visibility == "public")
+}
+
+// Login states use only a digest as their document key. Expiry is checked on
+// consumption; Firestore TTL is the cleanup backstop.
+func (s *firestoreStore) loginRef(nonce string) *firestore.DocumentRef {
+	sum := sha256.Sum256([]byte("stoop reports login state v1\n" + nonce))
+	return s.client.Collection("login_states").Doc(hex.EncodeToString(sum[:]))
+}
+
+func (s *firestoreStore) RememberLogin(ctx context.Context, nonce string, expiry time.Time) error {
+	if len(nonce) != 43 || !expiry.After(time.Now()) || expiry.After(time.Now().Add(10*time.Minute)) {
+		return errors.New("invalid login state")
+	}
+	_, err := s.loginRef(nonce).Create(ctx, map[string]any{"expire_at": expiry})
+	return err
+}
+
+func (s *firestoreStore) ConsumeLogin(ctx context.Context, nonce string) (bool, error) {
+	if len(nonce) != 43 {
+		return false, nil
+	}
+	ref := s.loginRef(nonce)
+	consumed := false
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		consumed = false
+		snap, err := tx.Get(ref)
+		if missing(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var state struct {
+			ExpireAt time.Time `firestore:"expire_at"`
+		}
+		if err := snap.DataTo(&state); err != nil {
+			return err
+		}
+		consumed = state.ExpireAt.After(time.Now())
+		return tx.Delete(ref)
+	})
+	return consumed, err
 }
 
 func (s *firestoreStore) repoRef(id string) *firestore.DocumentRef {
@@ -248,14 +295,14 @@ func encodeCursor(c pageCursor) string {
 func decodeCursor(value string) (pageCursor, error) {
 	var c pageCursor
 	if len(value) > 256 {
-		return c, ErrNotFound
+		return c, ErrInvalidCursor
 	}
 	b, err := base64.RawURLEncoding.DecodeString(value)
 	if err != nil {
-		return c, ErrNotFound
+		return c, ErrInvalidCursor
 	}
 	if json.Unmarshal(b, &c) != nil || !generationPattern.MatchString(c.Generation) || !sortPattern.MatchString(c.Key) {
-		return c, ErrNotFound
+		return c, ErrInvalidCursor
 	}
 	return c, nil
 }
@@ -283,7 +330,7 @@ func (s *firestoreStore) List(ctx context.Context, repo Repository, before strin
 			return err
 		}
 		if before != "" && cursor.Generation != d.Generation {
-			return ErrNotFound
+			return ErrInvalidCursor
 		}
 		q := s.runs(repo.ID, d.Generation).OrderBy("sort_key", firestore.Desc)
 		if before != "" {

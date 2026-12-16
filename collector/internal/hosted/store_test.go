@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +34,50 @@ func TestHostedFirestoreLifecycle(t *testing.T) {
 	}
 	defer db.Close()
 	s := NewStore(db)
+	nonce := strings.Repeat("a", 43)
+	expiry := time.Now().Add(5 * time.Minute)
+	if err := s.RememberLogin(ctx, nonce, expiry); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RememberLogin(ctx, nonce, expiry); err == nil {
+		t.Fatal("duplicate nonce accepted")
+	}
+	loginRef := s.(*firestoreStore).loginRef(nonce)
+	if loginRef.ID == nonce {
+		t.Fatal("raw nonce used as document ID")
+	}
+	loginDoc, err := loginRef.Get(ctx)
+	if err != nil || len(loginDoc.Data()) != 1 || loginDoc.Data()["expire_at"] == nil {
+		t.Fatal("unexpected login state fields")
+	}
+	restarted := NewStore(db)
+	var consumed atomic.Int64
+	var group sync.WaitGroup
+	for range 2 {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			ok, err := restarted.ConsumeLogin(ctx, nonce)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			if ok {
+				consumed.Add(1)
+			}
+		}()
+	}
+	group.Wait()
+	if consumed.Load() != 1 {
+		t.Fatalf("concurrent consumption count: %d", consumed.Load())
+	}
+	expired := strings.Repeat("b", 43)
+	if _, err := s.(*firestoreStore).loginRef(expired).Create(ctx, map[string]any{"expire_at": time.Now().Add(-time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := restarted.ConsumeLogin(ctx, expired); err != nil || ok {
+		t.Fatalf("expired nonce consumed: %t %v", ok, err)
+	}
 	repo := Repository{ID: "10", OwnerID: "20", InstallationID: "30", Mode: "private", Visibility: "private"}
 	record, err := DecodeRun(sample(t))
 	if err != nil {
@@ -81,6 +128,9 @@ func TestHostedFirestoreLifecycle(t *testing.T) {
 	if fmt.Sprint(seen) != "[124/2 124/1 123/1 125/1]" {
 		t.Fatalf("chronological pages: %v", seen)
 	}
+	if _, _, err := s.List(ctx, repo, "invalid!", 1); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("malformed cursor: %v", err)
+	}
 	rows, cursor, err := s.List(ctx, repo, "", 1)
 	if err != nil || len(rows) != 1 || cursor == "" {
 		t.Fatalf("first page: %v %q %v", rows, cursor, err)
@@ -108,7 +158,7 @@ func TestHostedFirestoreLifecycle(t *testing.T) {
 	publish(changed, record)
 	getMissing(repo, 123, 1)
 	getMissing(changed, 124, 1)
-	if _, _, err = s.List(ctx, changed, cursor, 1); !errors.Is(err, ErrNotFound) {
+	if _, _, err = s.List(ctx, changed, cursor, 1); !errors.Is(err, ErrInvalidCursor) {
 		t.Fatalf("stale cursor: %v", err)
 	}
 	reinstalled := changed
