@@ -20,12 +20,14 @@ type (
 		ExpireAt time.Time `firestore:"expire_at"`
 	}
 )
+
 type storedPass struct {
-	Pass       Pass      `firestore:"pass"`
-	Pathset    string    `firestore:"pathset"`
-	Content    string    `firestore:"content"`
-	DurationMS *int64    `firestore:"duration_ms"`
-	ExpireAt   time.Time `firestore:"expire_at"`
+	Pass        Pass      `firestore:"pass"`
+	Pathset     string    `firestore:"pathset"`
+	Content     string    `firestore:"content"`
+	DurationMS  *int64    `firestore:"duration_ms"`
+	ExpireAt    time.Time `firestore:"expire_at"`
+	LogVerified *bool     `firestore:"log_verified,omitempty"`
 }
 type quota struct {
 	Days map[string]int64 `firestore:"days"`
@@ -227,6 +229,21 @@ func requireStoredFields(data map[string]interface{}) error {
 }
 
 func notFound(err error) bool { return status.Code(err) == codes.NotFound }
+
+// duplicateUpdates may upgrade a legacy record only after the handler verified
+// the replacement log. Expiry, pathset, content, and any veto are unchanged.
+func duplicateUpdates(old storedPass, env Envelope, origin Origin, duration *int64) []firestore.Update {
+	updates := []firestore.Update{{Path: "duration_ms", Value: duration}}
+	if env.RepairLogless && env.logConfirmed && old.LogVerified == nil && old.Pass.ContestedBy == nil &&
+		old.Pathset == env.Pathset.ID && old.Content == env.Content {
+		updates = append(updates,
+			firestore.Update{Path: "pass.proof_hash", Value: env.ProofHash},
+			firestore.Update{Path: "pass.origin", Value: origin},
+			firestore.Update{Path: "log_verified", Value: true})
+	}
+	return updates
+}
+
 func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, origin Origin, now time.Time) error {
 	var duration *int64
 	if env.DurationMS != nil {
@@ -251,8 +268,10 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 				return err
 			}
 			if old.ExpireAt.After(now) {
-				// A duplicate changes duration alone, never proof, provenance or TTL.
-				return tx.Update(passRef, []firestore.Update{{Path: "duration_ms", Value: duration}})
+				if err := requireStoredFields(passSnap.Data()); err != nil {
+					return err
+				}
+				return tx.Update(passRef, duplicateUpdates(old, env, origin, duration))
 			}
 		}
 		if setErr == nil {
@@ -267,7 +286,8 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 		if err := tx.Set(setRef, storedPathset{Pathset: env.Pathset, ExpireAt: now.Add(Retention)}); err != nil {
 			return err
 		}
-		return tx.Set(passRef, storedPass{Pass: Pass{Signature: env.Signature, ProofHash: env.ProofHash, Origin: origin}, Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, ExpireAt: now.Add(Retention)})
+		confirmed := env.logConfirmed
+		return tx.Set(passRef, storedPass{Pass: Pass{Signature: env.Signature, ProofHash: env.ProofHash, Origin: origin}, Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, ExpireAt: now.Add(Retention), LogVerified: &confirmed})
 	})
 }
 

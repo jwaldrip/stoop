@@ -223,6 +223,63 @@ func TestSharedPassEmulators(t *testing.T) {
 	}
 	a := makeEnv("a-command", "A", "100", "11")
 	put("100", "11", a)
+	// A pre-upgrade row has no verification marker. A later verified log can
+	// replace that row's proof once without extending its retention or veto.
+	for _, contested := range []bool{false, true} {
+		key := "legacy-repair"
+		if contested {
+			key = "legacy-contested"
+		}
+		legacy := makeEnv(key, "legacy", "100", "11")
+		put("100", "11", legacy)
+		legacyRef := db.Collection("repos").Doc("100").Collection("keys").Doc(key).Collection("passes").Doc(legacy.Signature)
+		if _, err := legacyRef.Update(ctx, []firestore.Update{{Path: "log_verified", Value: firestore.Delete}}); err != nil {
+			t.Fatal(err)
+		}
+		before, err := legacyRef.Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prior storedPass
+		if err := before.DataTo(&prior); err != nil {
+			t.Fatal(err)
+		}
+		if contested {
+			if w := call("100", "33", "POST", "/v1/contradictions", map[string]any{"key": key, "signature": legacy.Signature}); w.Code != http.StatusNoContent {
+				t.Fatalf("legacy contradiction: %d", w.Code)
+			}
+		}
+		logBytes := []byte("verified log bytes")
+		logHash := fmt.Sprintf("%x", blake3.Sum256(logBytes))
+		upload("100", "44", logHash, logBytes)
+		finish("100", "44", logHash)
+		newProof := []byte(fmt.Sprintf(`{"v":9,"proof":{"created":%d,"log":{"v":1,"object":%q,"size":%d,"bytes":4}}}`, now.Unix(), logHash, len(logBytes)))
+		newHash := fmt.Sprintf("%x", blake3.Sum256(newProof))
+		upload("100", "44", newHash, newProof)
+		finish("100", "44", newHash)
+		replacement := legacy
+		replacement.ProofHash = newHash
+		replacement.RepairLogless = true
+		put("100", "44", replacement)
+		after, err := legacyRef.Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got storedPass
+		if err := after.DataTo(&got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.ExpireAt.Equal(prior.ExpireAt) {
+			t.Fatal("legacy repair extended retention")
+		}
+		if contested {
+			if got.Pass.ProofHash != legacy.ProofHash || got.Pass.ContestedBy == nil || got.LogVerified != nil {
+				t.Fatalf("legacy veto was overwritten: %+v", got)
+			}
+		} else if got.Pass.ProofHash != newHash || got.Pass.Origin.RunID != "44" || got.Pass.ContestedBy != nil || got.LogVerified == nil || !*got.LogVerified {
+			t.Fatalf("legacy proof not repaired: %+v", got)
+		}
+	}
 	raceA := makeEnv("race-command", "race-a", "100", "51")
 	raceB := makeEnv("race-command", "race-b", "100", "52")
 	results := make(chan int, 2)

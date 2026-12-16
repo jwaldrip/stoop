@@ -154,7 +154,7 @@ func validPathset(p Pathset) bool {
 
 // Verify one proof at a time so 64 MiB objects cannot multiply the service's
 // memory use by its HTTP concurrency. A timed-out caller fails wide.
-func (h *Handler) verifyProof(ctx context.Context, repo string, env Envelope) error {
+func (h *Handler) verifyProof(ctx context.Context, repo string, env *Envelope) error {
 	h.mu.Lock()
 	if h.proofSlots == nil {
 		h.proofSlots = make(chan struct{}, 1)
@@ -182,10 +182,40 @@ func (h *Handler) verifyProof(ctx context.Context, repo string, env Envelope) er
 		Version uint64 `json:"v"`
 		Proof   struct {
 			Created uint64 `json:"created"`
+			Log     *struct {
+				Version uint64  `json:"v"`
+				Object  *string `json:"object"`
+				Size    uint64  `json:"size"`
+				Bytes   uint64  `json:"bytes"`
+				Elided  uint64  `json:"elided"`
+			} `json:"log"`
 		} `json:"proof"`
 	}
 	if json.Unmarshal(proof, &info) != nil || info.Version == 0 || info.Proof.Created != env.Created {
 		return ErrInvalid
+	}
+	if env.RepairLogless {
+		log := info.Proof.Log
+		if log == nil || log.Version != 1 || log.Size > 8<<20 || log.Bytes > 4<<20 {
+			return ErrInvalid
+		}
+		if log.Object == nil {
+			if log.Size != 0 || log.Bytes != 0 || log.Elided != 0 {
+				return ErrInvalid
+			}
+		} else {
+			if !hashPattern.MatchString(*log.Object) || log.Size == 0 || log.Bytes == 0 {
+				return ErrInvalid
+			}
+			data, err := h.Blobs.Read(ctx, repo, *log.Object, 8<<20)
+			if err != nil {
+				return err
+			}
+			if uint64(len(data)) != log.Size {
+				return ErrInvalid
+			}
+		}
+		env.logConfirmed = true
 	}
 	return nil
 }
@@ -270,7 +300,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			bad(w)
 			return
 		}
-		if err := h.verifyProof(ctx, repo, env); err != nil {
+		if err := h.verifyProof(ctx, repo, &env); err != nil {
 			replyError(w, err)
 			return
 		}

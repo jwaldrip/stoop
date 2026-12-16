@@ -52,13 +52,15 @@ type Origin struct {
 	ConfigRef      string          `json:"-" firestore:"config_ref"`
 }
 type Envelope struct {
-	Key        string  `json:"key"`
-	Signature  string  `json:"signature"`
-	Pathset    Pathset `json:"pathset"`
-	Content    string  `json:"content"`
-	ProofHash  string  `json:"proof_hash"`
-	Created    uint64  `json:"created"`
-	DurationMS *uint64 `json:"duration_ms"`
+	Key           string  `json:"key"`
+	Signature     string  `json:"signature"`
+	Pathset       Pathset `json:"pathset"`
+	Content       string  `json:"content"`
+	ProofHash     string  `json:"proof_hash"`
+	Created       uint64  `json:"created"`
+	DurationMS    *uint64 `json:"duration_ms"`
+	RepairLogless bool    `json:"repair_logless,omitempty"`
+	logConfirmed  bool
 }
 type Pass struct {
 	Signature   string  `json:"signature" firestore:"signature"`
