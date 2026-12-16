@@ -793,6 +793,19 @@ fn safe_setup_expression(expr: &str) -> bool {
                 word.push(chars.next().unwrap());
             }
             let word = word.to_ascii_lowercase();
+            // A literal array index selects data already covered by the leg
+            // digest. Dynamic indexing can introduce another context.
+            if word.starts_with("matrix.") {
+                while chars.next_if_eq(&'[').is_some() {
+                    if !chars.peek().is_some_and(char::is_ascii_digit) {
+                        return false;
+                    }
+                    while chars.next_if(char::is_ascii_digit).is_some() {}
+                    if chars.next() != Some(']') {
+                        return false;
+                    }
+                }
+            }
             if let Some((root, _)) = word.split_once('.') {
                 if root == "github" {
                     if word != "github.token" {
@@ -1715,6 +1728,22 @@ mod tests {
     }
 
     #[test]
+    fn setup_may_test_a_matrix_list_without_admitting_run_context() {
+        assert!(safe_setup_expression("matrix.leg.tools[0] != null"));
+        assert!(safe_setup_expression("matrix.leg.tools[12] == 'node'"));
+        for expr in [
+            "matrix.leg.tools[github.run_number]",
+            "matrix.leg.tools[0] && github.ref",
+            "matrix.leg.tools[]",
+            "matrix.leg.tools[2",
+            "github['event']",
+            "steps.setup.outputs.files[0]",
+        ] {
+            assert!(!safe_setup_expression(expr), "{expr}");
+        }
+    }
+
+    #[test]
     fn dynamic_legs_keep_individual_reasons_and_context() {
         let text = r#"
 on: pull_request
@@ -1751,6 +1780,12 @@ jobs:
         if: ${{ matrix.leg.setup }}
         shell: bash
         run: echo setup
+      - name: Prepare tools
+        if: ${{ matrix.leg.tools[0] != null }}
+        shell: bash
+        env:
+          TOOLS: ${{ join(matrix.leg.tools, ' ') }}
+        run: echo "$TOOLS"
       - name: Run
         run: ${{ matrix.leg.run }}
   result:
