@@ -415,6 +415,7 @@ jobs:
       - uses: ./
         with:
           binary: target/release/stoop
+          scope: e1-report-line
       - run: stoop run --key report-line -- true
 
   e1_report_send:
@@ -438,6 +439,7 @@ jobs:
       - uses: ./
         with:
           binary: target/release/stoop
+          scope: e1-report-send
       - run: stoop run --key report-send -- true
 
   e1_report_check:
@@ -455,7 +457,7 @@ jobs:
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100")
           for name in "E1 report line" "E1 report send"; do
             id=$(jq -r --arg name "$name" '.jobs[] | select(.name == $name) | .id' <<< "$jobs")
-            gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$name.log"
+            gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$name.log"
           done
           test "$(grep -c 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report line.log")" -eq 1
           project=$(printf 'stoop metrics project v1\ngithub.com/%s' "${GITHUB_REPOSITORY,,}" | sha256sum | cut -d' ' -f1)
