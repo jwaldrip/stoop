@@ -76,6 +76,7 @@ test('partial reports succeed, warn, and do not turn missing counts into exact t
   assert.equal(state.uploads.length, 1);
   assert.equal(state.warnings.length, 1);
   assert.match(state.summary, /incomplete counts/);
+  assert.match(state.summary, /2 total, 1 ran/);
   assert.match(state.summary, /At least saved/);
   assert.doesNotMatch(state.summary, /malicious|script/);
 });
@@ -123,7 +124,16 @@ test('workflow_run reports the source attempt but links the artifact on the repo
     assert.equal(called.mode, 'private');
     assert.equal(called.includeCommands, true);
     assert.equal(called.source.id, '123');
+    assert.equal(state.uploads[0].name, 'stoop-ci-report-2-reporter-9');
   } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('publisher failure keeps artifact output and base summary while failing safely', async () => {
+  const {state, run} = harness({publisher: async () => { throw new Error('sensitive service response'); }});
+  await assert.rejects(run(), {message: 'hosted publication failed'});
+  assert.equal(state.outputs['artifact-id'], '87');
+  assert.match(state.summary, /actions\/runs\/123\/artifacts\/87/);
+  assert.doesNotMatch(state.summary, /sensitive|Hosted history/);
 });
 
 test('upload failure fails the action without a summary', async () => {

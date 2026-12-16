@@ -26,6 +26,22 @@ function timestamp(value) {
 function add(a, b, max) { return number(a + b, max); }
 function nullableTime(value) { return value == null ? null : number(value, MAX_TIME); }
 
+// The local summary and the hosted ledger must agree on older, incomplete logs.
+// `failed` overlaps these decisions, so it cannot be added to their count.
+const executed = ['ran', 'recorded', 'unrecorded', 'would_skip', 'would_skip_failed', 'untraced', 'plain', 'off'];
+export function executions(t) {
+  if (t.commands == null) return 0;
+  const remaining = number(t.commands) - number(t.skipped ?? 0) - number(t.exited_early ?? 0);
+  if (remaining < 0) throw new Error('invalid execution counts');
+  if (t.skipped != null && t.exited_early != null) return remaining;
+  let known = 0;
+  for (const key of executed) {
+    known += number(t[key] ?? 0);
+    if (known > remaining) throw new Error('invalid execution counts');
+  }
+  return known;
+}
+
 // Both ref namespaces must be readable; an error is not evidence that a ref is absent.
 export async function resolvePushRef(metadata, repo, api) {
   if (metadata.event !== 'push' || typeof metadata.head_branch !== 'string' ||
@@ -41,7 +57,14 @@ export async function resolvePushRef(metadata, repo, api) {
     if (heads.length + tags.length !== 1) return 'other';
     const ref = (heads[0] || tags[0]).object;
     if (!ref || typeof ref.sha !== 'string' || !/^[a-f0-9]{40}$/.test(ref.sha)) return 'other';
-    if (heads.length) return ref.type === 'commit' && ref.sha === metadata.head_sha ? 'branch' : 'other';
+    if (heads.length) {
+      if (ref.type !== 'commit') return 'other';
+      if (ref.sha === metadata.head_sha) return 'branch';
+      if (!/^[a-f0-9]{40}$/.test(metadata.head_sha)) return 'other';
+      const comparison = await api(`repos/${repo}/compare/${metadata.head_sha}...${ref.sha}`);
+      return comparison?.status === 'ahead' && comparison.base_commit?.sha === metadata.head_sha &&
+        comparison.merge_base_commit?.sha === metadata.head_sha ? 'branch' : 'other';
+    }
     if (ref.type === 'commit') return ref.sha === metadata.head_sha ? 'tag' : 'other';
     if (ref.type !== 'tag') return 'other';
     const tag = await api(`repos/${repo}/git/tags/${ref.sha}`);
@@ -66,10 +89,14 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
       report.id !== run.id || report.attempt !== run.attempt || report.sha !== run.head_sha) throw new Error('run identity mismatch');
   const pr = Array.isArray(metadata.pull_requests) && metadata.pull_requests.length === 1 ? metadata.pull_requests[0]?.number : null;
   const branch = typeof metadata.head_branch === 'string' ? metadata.head_branch : '';
-  const queue = /^gh-readonly-queue\/[^/]+\/pr-([1-9]\d*)-[A-Za-z0-9]+$/.exec(branch);
-  if (queue) { run.ref_kind = 'merge_queue'; run.pr_number = positive(Number(queue[1])); }
-  else if (pr != null) { run.ref_kind = 'pull_request'; run.pr_number = positive(pr); }
-  else if (metadata.event === 'push' && ['branch', 'tag'].includes(pushRefKind)) run.ref_kind = pushRefKind;
+  const queue = /^gh-readonly-queue\/.+\/pr-([1-9]\d*)-[A-Za-z0-9]+$/.exec(branch);
+  if (metadata.event === 'merge_group') {
+    run.ref_kind = 'merge_queue';
+    if (queue && Number.isSafeInteger(Number(queue[1]))) run.pr_number = positive(Number(queue[1]));
+  } else if (metadata.event === 'pull_request' || metadata.event === 'pull_request_target') {
+    run.ref_kind = 'pull_request';
+    if (Number.isSafeInteger(pr) && pr > 0) run.pr_number = pr;
+  } else if (metadata.event === 'push' && ['branch', 'tag'].includes(pushRefKind)) run.ref_kind = pushRefKind;
   if (!Array.isArray(report.jobs) || report.jobs.length > 10000) throw new Error('invalid job count');
   const totals = {jobs: report.jobs.length, tracked: 0, partial: 0, unavailable: 0, untracked: 0, not_run: 0, pending: 0,
     commands: 0, skipped: 0, ran: 0, exited_early: 0, failed: 0, command_ms: 0, lookup_ms: 0, runner_ms: 0};
@@ -87,11 +114,10 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
         const n = number(t.commands, MAX_COUNT);
         const skipped = t.skipped == null ? 0 : number(t.skipped, MAX_COUNT);
         const early = t.exited_early == null ? 0 : number(t.exited_early, MAX_COUNT);
-        if (skipped + early > n) throw new Error('invalid execution counts');
         totals.commands = add(totals.commands, n, MAX_COUNT);
         totals.skipped = add(totals.skipped, skipped, MAX_COUNT);
         totals.exited_early = add(totals.exited_early, early, MAX_COUNT);
-        if (t.skipped != null && t.exited_early != null) totals.ran = add(totals.ran, n - skipped - early, MAX_COUNT);
+        totals.ran = add(totals.ran, executions(t), MAX_COUNT);
         totals.failed = add(totals.failed, t.failed == null ? 0 : number(t.failed, MAX_COUNT), MAX_COUNT);
       }
       for (const key of ['command_ms', 'lookup_ms']) {

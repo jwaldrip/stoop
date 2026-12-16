@@ -106708,6 +106708,19 @@ function add(a, b, max) {
 function nullableTime(value) {
   return value == null ? null : number(value, MAX_TIME);
 }
+var executed = ["ran", "recorded", "unrecorded", "would_skip", "would_skip_failed", "untraced", "plain", "off"];
+function executions(t) {
+  if (t.commands == null) return 0;
+  const remaining = number(t.commands) - number(t.skipped ?? 0) - number(t.exited_early ?? 0);
+  if (remaining < 0) throw new Error("invalid execution counts");
+  if (t.skipped != null && t.exited_early != null) return remaining;
+  let known = 0;
+  for (const key of executed) {
+    known += number(t[key] ?? 0);
+    if (known > remaining) throw new Error("invalid execution counts");
+  }
+  return known;
+}
 async function resolvePushRef(metadata2, repo, api) {
   if (metadata2.event !== "push" || typeof metadata2.head_branch !== "string" || !metadata2.head_branch || metadata2.head_branch.length > 1024 || /[\u0000-\u001f\u007f]/.test(metadata2.head_branch)) return "other";
   const name = metadata2.head_branch;
@@ -106721,7 +106734,13 @@ async function resolvePushRef(metadata2, repo, api) {
     if (heads.length + tags2.length !== 1) return "other";
     const ref = (heads[0] || tags2[0]).object;
     if (!ref || typeof ref.sha !== "string" || !/^[a-f0-9]{40}$/.test(ref.sha)) return "other";
-    if (heads.length) return ref.type === "commit" && ref.sha === metadata2.head_sha ? "branch" : "other";
+    if (heads.length) {
+      if (ref.type !== "commit") return "other";
+      if (ref.sha === metadata2.head_sha) return "branch";
+      if (!/^[a-f0-9]{40}$/.test(metadata2.head_sha)) return "other";
+      const comparison = await api(`repos/${repo}/compare/${metadata2.head_sha}...${ref.sha}`);
+      return comparison?.status === "ahead" && comparison.base_commit?.sha === metadata2.head_sha && comparison.merge_base_commit?.sha === metadata2.head_sha ? "branch" : "other";
+    }
     if (ref.type === "commit") return ref.sha === metadata2.head_sha ? "tag" : "other";
     if (ref.type !== "tag") return "other";
     const tag = await api(`repos/${repo}/git/tags/${ref.sha}`);
@@ -106748,13 +106767,13 @@ function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, 
   if (!/^[a-f0-9]{40}$/.test(run.head_sha) || run.updated_at < run.started_at || report.id !== run.id || report.attempt !== run.attempt || report.sha !== run.head_sha) throw new Error("run identity mismatch");
   const pr = Array.isArray(metadata2.pull_requests) && metadata2.pull_requests.length === 1 ? metadata2.pull_requests[0]?.number : null;
   const branch = typeof metadata2.head_branch === "string" ? metadata2.head_branch : "";
-  const queue = /^gh-readonly-queue\/[^/]+\/pr-([1-9]\d*)-[A-Za-z0-9]+$/.exec(branch);
-  if (queue) {
+  const queue = /^gh-readonly-queue\/.+\/pr-([1-9]\d*)-[A-Za-z0-9]+$/.exec(branch);
+  if (metadata2.event === "merge_group") {
     run.ref_kind = "merge_queue";
-    run.pr_number = positive(Number(queue[1]));
-  } else if (pr != null) {
+    if (queue && Number.isSafeInteger(Number(queue[1]))) run.pr_number = positive(Number(queue[1]));
+  } else if (metadata2.event === "pull_request" || metadata2.event === "pull_request_target") {
     run.ref_kind = "pull_request";
-    run.pr_number = positive(pr);
+    if (Number.isSafeInteger(pr) && pr > 0) run.pr_number = pr;
   } else if (metadata2.event === "push" && ["branch", "tag"].includes(pushRefKind)) run.ref_kind = pushRefKind;
   if (!Array.isArray(report.jobs) || report.jobs.length > 1e4) throw new Error("invalid job count");
   const totals = {
@@ -106787,11 +106806,10 @@ function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, 
         const n = number(t.commands, MAX_COUNT);
         const skipped = t.skipped == null ? 0 : number(t.skipped, MAX_COUNT);
         const early = t.exited_early == null ? 0 : number(t.exited_early, MAX_COUNT);
-        if (skipped + early > n) throw new Error("invalid execution counts");
         totals.commands = add(totals.commands, n, MAX_COUNT);
         totals.skipped = add(totals.skipped, skipped, MAX_COUNT);
         totals.exited_early = add(totals.exited_early, early, MAX_COUNT);
-        if (t.skipped != null && t.exited_early != null) totals.ran = add(totals.ran, n - skipped - early, MAX_COUNT);
+        totals.ran = add(totals.ran, executions(t), MAX_COUNT);
         totals.failed = add(totals.failed, t.failed == null ? 0 : number(t.failed, MAX_COUNT), MAX_COUNT);
       }
       for (const key of ["command_ms", "lookup_ms"]) {
@@ -106884,10 +106902,8 @@ function summaryFor(document2, repo, runId, attempt, artifactId, artifactRunId =
       }
       const { commands, skipped, exited_early: early } = job.totals;
       if (commands == null || skipped == null || early == null) missingTotals = true;
-      else {
-        if (count(early) === null || skipped + early > commands || !Number.isSafeInteger(totals.ran + commands - skipped - early)) throw new Error("invalid job totals");
-        totals.ran += commands - skipped - early;
-      }
+      totals.ran += executions(job.totals);
+      if (!Number.isSafeInteger(totals.ran)) throw new Error("invalid job totals");
     }
   }
   if (coverage.pending !== run.pending) throw new Error("invalid pending count");
@@ -106910,8 +106926,9 @@ function summaryFor(document2, repo, runId, attempt, artifactId, artifactRunId =
 async function ciReport({ env, coreApi, artifact, installer = install, execute = runBinary, publisher = publishHosted, fetcher = fetch }) {
   const repo = env.GITHUB_REPOSITORY || "";
   const artifactRunId = env.GITHUB_RUN_ID || "";
+  const reporterAttempt = env.GITHUB_RUN_ATTEMPT || "";
   let runId = artifactRunId;
-  let attempt = env.GITHUB_RUN_ATTEMPT || "";
+  let attempt = reporterAttempt;
   let event = null;
   if (env.GITHUB_EVENT_NAME === "workflow_run") {
     const eventInfo = await (0, import_promises5.stat)(env.GITHUB_EVENT_PATH);
@@ -106921,7 +106938,7 @@ async function ciReport({ env, coreApi, artifact, installer = install, execute =
     runId = String(event.workflow_run.id);
     attempt = String(event.workflow_run.run_attempt);
   }
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo.split("/").some((part) => part === "." || part === "..") || !/^[1-9]\d*$/.test(artifactRunId) || !Number.isSafeInteger(Number(artifactRunId)) || !/^[1-9]\d*$/.test(runId) || !/^[1-9]\d*$/.test(attempt) || !Number.isSafeInteger(Number(runId)) || !Number.isSafeInteger(Number(attempt))) throw new Error("invalid GitHub run identity");
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo.split("/").some((part) => part === "." || part === "..") || !/^[1-9]\d*$/.test(artifactRunId) || !Number.isSafeInteger(Number(artifactRunId)) || !/^[1-9]\d*$/.test(reporterAttempt) || !Number.isSafeInteger(Number(reporterAttempt)) || !/^[1-9]\d*$/.test(runId) || !/^[1-9]\d*$/.test(attempt) || !Number.isSafeInteger(Number(runId)) || !Number.isSafeInteger(Number(attempt))) throw new Error("invalid GitHub run identity");
   const mode = coreApi.getInput("publish") || "off";
   const commandChoice = coreApi.getInput("publish-commands") || "false";
   if (!["off", "private", "public"].includes(mode) || !["true", "false"].includes(commandChoice)) throw new Error("invalid publish setting");
@@ -106948,27 +106965,34 @@ async function ciReport({ env, coreApi, artifact, installer = install, execute =
     await execute(binary.file, ["report", "ci", "--input", json, "--format", "html", "--output", html], { env: safeEnv, windowsHide: true });
     const htmlInfo = await (0, import_promises5.stat)(html);
     if (!htmlInfo.isFile() || htmlInfo.size === 0) throw new Error("invalid HTML report");
-    const uploaded = await artifact.uploadArtifact(`stoop-ci-report-${attempt}`, [html, json], dir, { retentionDays: Number(retention) });
+    const artifactName = `stoop-ci-report-${attempt}${event ? `-reporter-${reporterAttempt}` : ""}`;
+    const uploaded = await artifact.uploadArtifact(artifactName, [html, json], dir, { retentionDays: Number(retention) });
     if (!Number.isSafeInteger(uploaded?.id) || uploaded.id <= 0) throw new Error("artifact upload returned no ID");
     const summary2 = summaryFor(document2, repo, runId, attempt, uploaded.id, artifactRunId, event === null);
     if (summary2.partial) coreApi.warning("Stoop CI report contains partial or unavailable evidence.");
-    const published = await publisher({
-      env: { ...safeEnv, GITHUB_REPOSITORY_ID: env.GITHUB_REPOSITORY_ID },
-      coreApi,
-      execute,
-      fetcher,
-      token,
-      repo,
-      source: { id: runId, attempt, event },
-      document: document2,
-      mode,
-      includeCommands: commandChoice === "true"
-    });
+    coreApi.setOutput("artifact-id", String(uploaded.id));
+    let published;
+    try {
+      published = await publisher({
+        env: { ...safeEnv, GITHUB_REPOSITORY_ID: env.GITHUB_REPOSITORY_ID },
+        coreApi,
+        execute,
+        fetcher,
+        token,
+        repo,
+        source: { id: runId, attempt, event },
+        document: document2,
+        mode,
+        includeCommands: commandChoice === "true"
+      });
+    } catch {
+      await coreApi.summary.addRaw(summary2.text).write();
+      throw new Error("hosted publication failed");
+    }
     const hosted = published ? `
 [Hosted history](https://reports.stoop.build/github/${repo}) | [Hosted run](https://reports.stoop.build/github/${repo}/runs/${runId}/attempts/${attempt})
 ` : "";
     await coreApi.summary.addRaw(summary2.text + hosted).write();
-    coreApi.setOutput("artifact-id", String(uploaded.id));
   } finally {
     await (0, import_promises5.rm)(dir, { recursive: true, force: true });
   }

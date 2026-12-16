@@ -67,6 +67,38 @@ test('projection has the shared service vector shape and permitted enum values',
   assert.ok(schema.fields.commands.items.fields.decision.values.includes(record.commands[0].decision));
 });
 
+test('PR and merge queue kinds follow event without requiring an associated PR', () => {
+  const {metadata, document} = example();
+  const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: false};
+  metadata.pull_requests = [];
+  assert.equal(hostedRecord(args).run.ref_kind, 'pull_request');
+  assert.equal(hostedRecord(args).run.pr_number, null);
+  metadata.event = 'pull_request_target';
+  assert.equal(hostedRecord(args).run.ref_kind, 'pull_request');
+  metadata.event = 'merge_group';
+  metadata.head_branch = 'gh-readonly-queue/feature/nested/pr-42-abcdef';
+  assert.equal(hostedRecord(args).run.ref_kind, 'merge_queue');
+  assert.equal(hostedRecord(args).run.pr_number, 42);
+  metadata.head_branch = 'unrecognized';
+  assert.equal(hostedRecord(args).run.ref_kind, 'merge_queue');
+  assert.equal(hostedRecord(args).run.pr_number, null);
+  metadata.event = 'push';
+  metadata.pull_requests = [{number: 33}];
+  assert.equal(hostedRecord({...args, pushRefKind: 'branch'}).run.ref_kind, 'branch');
+  assert.equal(hostedRecord({...args, pushRefKind: 'branch'}).run.pr_number, null);
+});
+
+test('partial evidence counts known disjoint executions without counting failures twice', () => {
+  const {metadata, document} = example();
+  const job = document.runs[0].jobs[0];
+  job.coverage = 'partial';
+  Object.assign(job.totals, {commands: 4, skipped: 1, exited_early: null, ran: 1, recorded: 1, failed: 1});
+  const record = hostedRecord({document, metadata, repoId: 77, mode: 'private', includeCommands: false});
+  assert.equal(record.totals.ran, 2);
+  assert.equal(record.totals.failed, 1);
+  assert.equal(record.totals.partial, 1);
+});
+
 test('early exits are excluded from executions and support saved time', () => {
   const {metadata, document} = example();
   const t = document.runs[0].jobs[0].totals;
@@ -115,6 +147,21 @@ test('push labels require one readable, matching ref, including annotated tags',
   assert.equal(await resolvePushRef(metadata, 'owner/repo', lookup([{...head, object: {type: 'commit', sha: 'c'.repeat(40)}}], [])), 'other');
   assert.equal(await resolvePushRef(metadata, 'owner/repo', lookup([], [annotated], {object: {type: 'tag', sha}})), 'other');
   assert.equal(await resolvePushRef(metadata, 'owner/repo', lookup([], [], null, true)), 'other');
+});
+
+test('a moved branch remains a branch only when the source commit is an ancestor', async () => {
+  const next = 'c'.repeat(40);
+  const metadata = {event: 'push', head_branch: 'main', head_sha: sha};
+  const api = (comparison) => async (endpoint) => {
+    if (endpoint.includes('/matching-refs/heads/')) return [[{ref: 'refs/heads/main', object: {type: 'commit', sha: next}}]];
+    if (endpoint.includes('/matching-refs/tags/')) return [[]];
+    assert.equal(endpoint, `repos/owner/repo/compare/${sha}...${next}`);
+    if (comparison instanceof Error) throw comparison;
+    return comparison;
+  };
+  assert.equal(await resolvePushRef(metadata, 'owner/repo', api({status: 'ahead', base_commit: {sha}, merge_base_commit: {sha}})), 'branch');
+  assert.equal(await resolvePushRef(metadata, 'owner/repo', api({status: 'diverged', base_commit: {sha}, merge_base_commit: {sha: next}})), 'other');
+  assert.equal(await resolvePushRef(metadata, 'owner/repo', api(new Error('not allowed'))), 'other');
 });
 
 test('optional push ref lookup failure preserves publishing without leaking the name', async () => {

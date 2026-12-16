@@ -6,7 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {install, runBinary} from './lib/install.js';
 import {childEnv} from './lib/child-env.js';
-import {publishHosted} from './lib/hosted-publish.js';
+import {executions, publishHosted} from './lib/hosted-publish.js';
 
 const integer = (value) => Number.isSafeInteger(value) && value >= 0;
 const count = (value) => integer(value) ? value : null;
@@ -37,11 +37,8 @@ export function summaryFor(document, repo, runId, attempt, artifactId, artifactR
       }
       const {commands, skipped, exited_early: early} = job.totals;
       if (commands == null || skipped == null || early == null) missingTotals = true;
-      else {
-        if (count(early) === null || skipped + early > commands ||
-            !Number.isSafeInteger(totals.ran + commands - skipped - early)) throw new Error('invalid job totals');
-        totals.ran += commands - skipped - early;
-      }
+      totals.ran += executions(job.totals);
+      if (!Number.isSafeInteger(totals.ran)) throw new Error('invalid job totals');
     }
   }
   if (coverage.pending !== run.pending) throw new Error('invalid pending count');
@@ -62,8 +59,9 @@ export function summaryFor(document, repo, runId, attempt, artifactId, artifactR
 export async function ciReport({env, coreApi, artifact, installer = install, execute = runBinary, publisher = publishHosted, fetcher = fetch}) {
   const repo = env.GITHUB_REPOSITORY || '';
   const artifactRunId = env.GITHUB_RUN_ID || '';
+  const reporterAttempt = env.GITHUB_RUN_ATTEMPT || '';
   let runId = artifactRunId;
-  let attempt = env.GITHUB_RUN_ATTEMPT || '';
+  let attempt = reporterAttempt;
   let event = null;
   if (env.GITHUB_EVENT_NAME === 'workflow_run') {
     const eventInfo = await stat(env.GITHUB_EVENT_PATH);
@@ -75,6 +73,7 @@ export async function ciReport({env, coreApi, artifact, installer = install, exe
   }
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || repo.split('/').some((part) => part === '.' || part === '..') ||
       !/^[1-9]\d*$/.test(artifactRunId) || !Number.isSafeInteger(Number(artifactRunId)) ||
+      !/^[1-9]\d*$/.test(reporterAttempt) || !Number.isSafeInteger(Number(reporterAttempt)) ||
       !/^[1-9]\d*$/.test(runId) || !/^[1-9]\d*$/.test(attempt) || !Number.isSafeInteger(Number(runId)) || !Number.isSafeInteger(Number(attempt))) throw new Error('invalid GitHub run identity');
   const mode = coreApi.getInput('publish') || 'off';
   const commandChoice = coreApi.getInput('publish-commands') || 'false';
@@ -104,15 +103,22 @@ export async function ciReport({env, coreApi, artifact, installer = install, exe
     await execute(binary.file, ['report', 'ci', '--input', json, '--format', 'html', '--output', html], {env: safeEnv, windowsHide: true});
     const htmlInfo = await stat(html);
     if (!htmlInfo.isFile() || htmlInfo.size === 0) throw new Error('invalid HTML report');
-    const uploaded = await artifact.uploadArtifact(`stoop-ci-report-${attempt}`, [html, json], dir, {retentionDays: Number(retention)});
+    const artifactName = `stoop-ci-report-${attempt}${event ? `-reporter-${reporterAttempt}` : ''}`;
+    const uploaded = await artifact.uploadArtifact(artifactName, [html, json], dir, {retentionDays: Number(retention)});
     if (!Number.isSafeInteger(uploaded?.id) || uploaded.id <= 0) throw new Error('artifact upload returned no ID');
     const summary = summaryFor(document, repo, runId, attempt, uploaded.id, artifactRunId, event === null);
     if (summary.partial) coreApi.warning('Stoop CI report contains partial or unavailable evidence.');
-    const published = await publisher({env: {...safeEnv, GITHUB_REPOSITORY_ID: env.GITHUB_REPOSITORY_ID}, coreApi,
-      execute, fetcher, token, repo, source: {id: runId, attempt, event}, document, mode, includeCommands: commandChoice === 'true'});
+    coreApi.setOutput('artifact-id', String(uploaded.id));
+    let published;
+    try {
+      published = await publisher({env: {...safeEnv, GITHUB_REPOSITORY_ID: env.GITHUB_REPOSITORY_ID}, coreApi,
+        execute, fetcher, token, repo, source: {id: runId, attempt, event}, document, mode, includeCommands: commandChoice === 'true'});
+    } catch {
+      await coreApi.summary.addRaw(summary.text).write();
+      throw new Error('hosted publication failed');
+    }
     const hosted = published ? `\n[Hosted history](https://reports.stoop.build/github/${repo}) | [Hosted run](https://reports.stoop.build/github/${repo}/runs/${runId}/attempts/${attempt})\n` : '';
     await coreApi.summary.addRaw(summary.text + hosted).write();
-    coreApi.setOutput('artifact-id', String(uploaded.id));
   } finally {
     await rm(dir, {recursive: true, force: true});
   }
