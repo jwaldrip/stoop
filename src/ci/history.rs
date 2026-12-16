@@ -1,6 +1,6 @@
 //! Read-only GitHub Actions history. A truncated or inconsistent listing is an error, never an
 //! empty history. Workflow runs are ordered by creation time; at most five pages are examined,
-//! and at most eight eligible source runs are retained. Each run's jobs must fit in three pages.
+//! and at most eight eligible source runs are retained. Each run's jobs must fit in five pages.
 //! Older runs end the search only after that order has been checked. API bodies and diagnostic
 //! output are never displayed.
 
@@ -26,9 +26,8 @@ pub(crate) struct PastJob {
 const MAX_BODY: usize = 4 * 1024 * 1024;
 const PER_PAGE: usize = 100;
 const MAX_RUN_PAGES: usize = 5;
-const MAX_JOB_PAGES: usize = 3;
+const MAX_JOB_PAGES: usize = 5;
 const MAX_SOURCE_RUNS: usize = 8;
-const DEADLINE: Duration = Duration::from_secs(45);
 
 struct GhChild(Child);
 impl Drop for GhChild {
@@ -226,12 +225,12 @@ pub(crate) fn recent(
     workflow: &str,
     current_run: u64,
     max_age: u64,
+    deadline: Instant,
 ) -> Result<Vec<PastJob>, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Invalid system clock")?
         .as_secs();
-    let deadline = Instant::now() + DEADLINE;
     recent_with(repo, workflow, current_run, max_age, now, |endpoint| {
         json(endpoint, deadline)
     })
@@ -567,6 +566,31 @@ mod tests {
             "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=1"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn retrieves_jobs_beyond_the_first_page_without_truncation() {
+        let mut f = fixtures();
+        let make_job = |id: u64| {
+            json!({
+                "id": id, "run_id": 10, "run_attempt": 2,
+                "name": format!("check {id}"), "status": "completed", "conclusion": "success",
+                "steps": [{"number": 1, "name": "test", "status": "completed", "conclusion": "success"}]
+            })
+        };
+        *jobs(&mut f) =
+            json!({"total_count": 101, "jobs": (1..=100).map(make_job).collect::<Vec<_>>()});
+        f.insert(
+            format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=2"),
+            json!({"total_count": 101, "jobs": [make_job(101)]}),
+        );
+        let all = run(&f, 100_000).unwrap();
+        assert_eq!(all.len(), 101);
+        assert_eq!(all[100].job_id, 101);
+        f.remove(&format!(
+            "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=2"
+        ));
+        assert!(run(&f, 100_000).is_err());
     }
 
     #[test]
