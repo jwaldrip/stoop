@@ -1940,7 +1940,7 @@ jobs:
                 .legs[0]
                 .commands,
         );
-        for flag in ["--no-record", "--allow-id-token", "--unknown"] {
+        for flag in ["--always", "--no-record", "--allow-id-token", "--unknown"] {
             let values = input(&format!("stoop sh {flag} {{0}}"));
             let entries = planning_inventory(
                 &keyed_workflow,

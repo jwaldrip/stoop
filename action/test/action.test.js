@@ -231,6 +231,17 @@ test('invalid or empty explicit identities force plain execution without logging
   }
 });
 
+test('both shims forward an always command with an explicit key', {skip: process.platform === 'win32'}, async () => {
+  const ctx = await context();
+  const fallback = path.join(actionDir, 'fallback', 'stoop');
+  const marker = path.join(ctx.env.RUNNER_TEMP, 'always-command');
+  const code = "require('node:fs').appendFileSync(process.argv[1], 'x')";
+  const args = ['run', '--always', '--key', 'k', '--', process.execPath, '-e', code, marker];
+  assert.equal(runShim(args, ctx.env), 0);
+  await execFile(fallback, args, {env: ctx.env});
+  assert.equal(await readFile(marker, 'utf8'), 'xx');
+});
+ 
 test('both shims consume identity-env values and leave CI planning to run all work', {skip: process.platform === 'win32'}, async () => {
   const ctx = await context();
   const fallback = path.join(actionDir, 'fallback', 'stoop');

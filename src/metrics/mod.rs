@@ -162,6 +162,10 @@ fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<C
 
 pub(crate) fn note(store: &Path, contribution: Option<Counters>) {
     stats::note(store, contribution);
+    note_job(contribution);
+}
+
+pub(crate) fn note_job(contribution: Option<Counters>) {
     let mode = mode(true);
     #[cfg(unix)]
     {

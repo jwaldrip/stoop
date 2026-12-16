@@ -167,6 +167,7 @@ OPTIONS
   --sync-write      publish proofs to the remote (trusted runs only)
   --ignore PATTERN  paths whose reads do not count (also .stoopignore)
   --no-record       check and run, but never write a proof (untrusted jobs)
+  --always          run without lookup or proof capture, and measure the command
   --caller-skips    count an explain decision when its caller skips on success
   --allow-id-token  allow names in STOOP_PASS_ENV; runs untraced and unrecorded
   --status-fd N    write launch and outcome JSON lines to descriptor N (Unix)
@@ -667,6 +668,21 @@ fn real_main(mut args: Vec<OsString>, started: std::time::Instant) -> i32 {
             }
         }
     }
+    if o.always {
+        if !matches!(cmd.as_str(), "run" | "sh") {
+            eprintln!("stoop: --always is for stoop run and stoop sh only");
+            return 2;
+        }
+        if !o.restore.is_empty()
+            || !o.probes.is_empty()
+            || o.sync.is_some()
+            || o.sync_write
+            || o.quiet
+        {
+            eprintln!("stoop: --always cannot be combined with --restore, --probe, --sync, --sync-write or --quiet");
+            return 2;
+        }
+    }
     match cmd.as_str() {
         "ls" => {
             let store = store_for(&o);
@@ -1007,6 +1023,7 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
     let store = run::store_for(&o, &cwd, &root);
     let argv = o.argv.clone();
     let quiet = o.quiet;
+    let always = o.always && !run::env_switch("STOOP_OFF", true);
     #[cfg(unix)]
     let shell = o.shell_key;
     let outcome = if enable_hooks {
@@ -1022,7 +1039,11 @@ fn run_and_record(o: Opts, enable_hooks: bool, started: std::time::Instant) -> i
     }
     let contribution = metrics::settle(&outcome, started, quiet);
     ledger::append(&outcome, &argv, &root, &cwd, contribution.as_ref());
-    metrics::note(&store, contribution);
+    if always {
+        metrics::note_job(contribution);
+    } else {
+        metrics::note(&store, contribution);
+    }
     outcome.status
 }
 
@@ -1930,6 +1951,10 @@ fn parse(args: &[OsString]) -> Result<(Opts, Vec<OsString>), String> {
             "--enable-ci-env" => o.enable_ci_env = true,
             "--ignore" => o.ignore.push(val("--ignore")?),
             "--no-record" => o.no_record = true,
+            "--always" => {
+                o.always = true;
+                o.no_record = true;
+            }
             "--allow-id-token" => o.allow_id_token = true,
             "--literal" => o.literal = true,
             "--observer" => {
@@ -2032,7 +2057,11 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
         set_panic_intent(PanicIntent::Run);
         return run::plain(&o.argv, &o.pass_env);
     }
-    let remote = sync_for(o).ok();
+    let remote = if o.always {
+        None
+    } else {
+        sync_for(o).ok()
+    };
     let publishing = run::env_switch("GITHUB_ACTIONS", true)
         && !o.no_record
         && !run::env_switch("STOOP_NO_RECORD", true)
@@ -2380,6 +2409,7 @@ fn status_launch_announced() -> bool {
 /// `stoop run` for the MCP server. The decision goes to the status descriptor as one JSON line.
 /// The command's stdout and stderr stay its own, and nothing parses them for a decision.
 fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
+    let always = o.always && !run::env_switch("STOOP_OFF", true);
     if let Err(error) = check_status_fd(fd) {
         eprintln!("stoop: {error}");
         return 2;
@@ -2407,7 +2437,10 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
     let precheck_hook = std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on");
     #[cfg(not(unix))]
     let precheck_hook = true;
-    if let Some(error) = precheck_hook.then(|| run::hook_refusal(&o)).flatten() {
+    if let Some(error) = (precheck_hook && !always)
+        .then(|| run::hook_refusal(&o))
+        .flatten()
+    {
         eprintln!("stoop: {error}");
         emit_decision(
             fd,
@@ -2445,7 +2478,11 @@ fn report_run(o: Opts, fd: i32, started: std::time::Instant) -> i32 {
         status["restored"] = serde_json::json!(restored);
     }
     emit_decision(fd, status);
-    metrics::note(&metric_store, contribution);
+    if always {
+        metrics::note_job(contribution);
+    } else {
+        metrics::note(&metric_store, contribution);
+    }
     outcome.status
 }
 

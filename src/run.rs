@@ -113,6 +113,7 @@ pub struct Opts {
     /// exclude like any other pattern, but a proof never stores them.
     pub transient: Vec<String>,
     pub no_record: bool,
+    pub always: bool,
     pub quiet: bool,
     /// Count an explain decision as a check when the caller will skip on success.
     pub caller_skips: bool,
@@ -2517,7 +2518,8 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     #[cfg(unix)]
     let shareable_key = o.key.is_none() || o.shell_key;
     let may_record = record && !off && o.pass_env.is_empty() && !explain;
-    let measure_allowed = !env_switch("STOOP_OFF", true) && o.pass_env.is_empty();
+    let always = o.always && !off && !explain;
+    let measure_allowed = !env_switch("STOOP_OFF", true) && (o.pass_env.is_empty() || always);
     let caller_skips = o.caller_skips;
     initialize_runtime(&o, record, shadow, full);
     #[cfg(unix)]
@@ -2687,7 +2689,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     } else {
         set_launch_state(LaunchState::Idle);
     }
-    if measure_allowed && runtime.compared {
+    if measure_allowed && (runtime.compared || always) {
         outcome.measure = if explain && !caller_skips {
             Measure::Overhead
         } else {
@@ -2787,6 +2789,86 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let root = root_for(&o, &cwd);
     let rel_cwd = cwd_key(&root, &cwd);
+    if o.always && !explain && !env_switch("STOOP_OFF", true) {
+        let store_path = store_for(&o, &cwd, &root);
+        let scope = shared_scope(&root, &store_path);
+        let literal = o.literal || !enable_hooks;
+        let (warning, prepared) = hook::config::prepare(&root, &rel_cwd, &o.argv, literal);
+        if let Some(warning) = warning {
+            eprintln!("{warning}");
+        }
+        let hook::config::Prepared {
+            hook,
+            config,
+            invalid,
+        } = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                eprintln!("stoop: {error}");
+                return Outcome {
+                    status: 2,
+                    key: initial_key,
+                    measure: Default::default(),
+                    report: Report::default(),
+                    how: How::Untraced,
+                };
+            }
+        };
+        let key = hook
+            .as_ref()
+            .map(|hook| {
+                hook_key_with_config(
+                    hook,
+                    o.key.as_deref(),
+                    &rel_cwd,
+                    scope.as_deref(),
+                    config.key_source(),
+                    invalid,
+                )
+            })
+            .unwrap_or_else(|| {
+                o.key
+                    .as_deref()
+                    .map(|key| {
+                        if o.shell_key {
+                            crate::stepkey::scoped(key, scope.as_deref())
+                        } else {
+                            sanitize(key)
+                        }
+                    })
+                    .unwrap_or_else(|| default_key(&o.argv, &rel_cwd, scope.as_deref()))
+            });
+        let key = if o.shell_key {
+            key
+        } else {
+            crate::stepkey::partition_key(&key, o.identity.as_deref())
+        };
+        if let Some(hook) = &hook {
+            o.argv.clone_from(&hook.argv);
+        }
+        if !literal {
+            clear_hook_env(hook.is_some(), false);
+        }
+        RUNTIME.with(|runtime| {
+            let mut runtime = runtime.borrow_mut();
+            runtime.key.clone_from(&key);
+            runtime.plain_argv.clone_from(&o.argv);
+            runtime.report.reason = "always".into();
+            runtime.report.reason_code = "forced";
+            runtime.report.full = true;
+        });
+        set_launch_state(LaunchState::Deciding {
+            plain_argv: o.argv.clone(),
+        });
+        eprintln!("stoop: run full {} (always)", safe(&key));
+        return Outcome {
+            status: plain(&o.argv, &o.pass_env),
+            key,
+            measure: Default::default(),
+            report: Report::default(),
+            how: How::Untraced,
+        };
+    }
     let mut store_path = store_for(&o, &cwd, &root);
     #[cfg(unix)]
     if !explain
