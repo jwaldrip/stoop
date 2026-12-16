@@ -221,6 +221,46 @@ func TestSharedPassEmulators(t *testing.T) {
 			t.Fatalf("publish: %d proof=%s read=%v store=%v", w.Code, proof, readErr, storeErr)
 		}
 	}
+	// Exercise identical keys, pathsets and signatures through both real
+	// emulator stores. A provider mix-up would return another job's proof.
+	org := "12345678-1234-1234-1234-123456789abc"
+	projectID := "abcdef01-1234-1234-1234-123456789abc"
+	providers := []ciauth.Identity{
+		{Provider: ciauth.GitHub, Tenant: "42", RunID: "101"},
+		{Provider: ciauth.GitLab, Tenant: "gitlab:gitlab.example:42", RunID: "102"},
+		{Provider: ciauth.CircleCI, Tenant: "circleci:" + org + ":" + projectID, RunID: "a11ce000-1234-4567-89ab-0123456789ab"},
+		{Provider: ciauth.Buildkite, Tenant: "buildkite:" + org + ":" + projectID, RunID: "103"},
+	}
+	original := h.Verifier
+	identities := tenantVerifier{}
+	h.Verifier = identities
+	proofs := make(map[string]Envelope)
+	for _, id := range providers {
+		id.RunAttempt, id.ExpiresAt = 1, now.Add(time.Hour).Unix()
+		identities[id.Tenant+":"+id.RunID] = id
+		h.Allowlist[id.Tenant] = RepoQuota
+		env := makeEnv("shared-key", string(id.Provider), id.Tenant, id.RunID)
+		put(id.Tenant, id.RunID, env)
+		proofs[id.Tenant] = env
+	}
+	for i, id := range providers {
+		env := proofs[id.Tenant]
+		query := map[string]any{"key": env.Key, "probes": []Probe{{Pathset: env.Pathset.ID, Content: env.Content}}}
+		res := call(id.Tenant, id.RunID, "POST", "/v1/passes:find", query)
+		var result struct {
+			Passes []Pass `json:"passes"`
+		}
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &result) != nil || len(result.Passes) != 1 ||
+			result.Passes[0].ProofHash != env.ProofHash || result.Passes[0].Origin.RunID != id.RunID {
+			t.Fatalf("%s: wrong proof for shared key: %d %+v", id.Provider, res.Code, result)
+		}
+		other := proofs[providers[(i+1)%len(providers)].Tenant]
+		if w := call(id.Tenant, id.RunID, "POST", "/v1/blobs:get", map[string]any{"hash": other.ProofHash}); w.Code != http.StatusNotFound {
+			t.Fatalf("%s: other provider's proof returned %d", id.Provider, w.Code)
+		}
+	}
+	h.Verifier = original
+
 	a := makeEnv("a-command", "A", "100", "11")
 	put("100", "11", a)
 	// A pre-upgrade row has no verification marker. A later verified log can
