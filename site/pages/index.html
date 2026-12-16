@@ -192,16 +192,16 @@ proof 1 (0s ago):
 
     <div class="facts">
       <h3>How a number gets here.</h3>
-      <div class="fact"><h4>Sent only where CI sets it</h4><p>stoop sends nothing unless a job sets <code>STOOP_REPORT</code>, and never from a developer machine. CI in the admitted repositories is set up to report. <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on a job, or on a step that runs stoop, stops stoop sending that job's report.</p></div>
-      <div class="fact"><h4>Signed by GitHub</h4><p>The collector takes a report only with a GitHub Actions OIDC token from a repository it admits; stoop has sent one since 0.5.1. The token identifies the job, not the truth of its counts. Each job's own GitHub log and summary still show those counts.</p></div>
+      <div class="fact"><h4>Reported at job end</h4><p>On github.com Actions, stoop reports counts by default at the end of the job. <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> stops reporting when set on the job and its reporter. Developer machines do not report by default.</p></div>
+      <div class="fact"><h4>Signed by GitHub</h4><p>The collector takes reports with a GitHub Actions OIDC token from repositories unless their repository or owner is denied. The token identifies the job, not the truth of its counts. Each job's own GitHub log and summary still show those counts.</p></div>
       <div class="fact"><h4>No raw token kept</h4><p>The collector keeps hashed repository and job identifiers under expiry policies, never the token or its claims. A report one workflow sends for another job names that job's check-run ID, hashed the same way.</p></div>
-      <div class="fact"><h4>What is on</h4><p>Reports and badge claims from admitted repositories are on, and so are these totals and badge reads. Developer reports, deletion and reports from anyone else are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
+      <div class="fact"><h4>What is on</h4><p>Authenticated GitHub Actions reports, badge claims, totals and badge reads are on. Developer reports and deletion are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
     </div>
 
     <div class="badges">
       <div>
         <h3>A badge for a README.</h3>
-        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. Only an admitted repository's CI can claim the unlisted address. Anyone with the address can also read that repository's 30 days of counters as JSON.</p>
+        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied. Anyone with the address can also read that repository's 30 days of counters as JSON.</p>
       </div>
       <figure>
         <ul class="samples">
