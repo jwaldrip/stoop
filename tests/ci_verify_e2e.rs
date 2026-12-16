@@ -194,7 +194,7 @@ jobs:
                 .unwrap()["emitted_digest"] = Value::Null;
         } else {
             let include = (skipped..3)
-                .map(|i| json!({"part": ["a", "b", "c"][i]}))
+                .map(|i| json!({"part": (["a", "b", "c"][i])}))
                 .collect::<Vec<_>>();
             let emitted = json!({"include":include}).to_string();
             let digest = format!("e-{}", &blake3::hash(emitted.as_bytes()).to_hex()[..32]);

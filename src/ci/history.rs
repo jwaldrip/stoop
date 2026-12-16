@@ -354,16 +354,18 @@ where
                     {
                         return Err("Inconsistent GitHub job".into());
                     }
-                    let name = text(job, "name")?.to_owned();
-                    if !names.insert(name.clone()) {
-                        return Err("Ambiguous GitHub job names".into());
-                    }
+                    let name = text(job, "name")?;
                     let status = text(job, "status")?;
                     let job_conclusion =
                         job.get("conclusion").and_then(Value::as_str).unwrap_or("");
-                    // A skipped job is not evidence of either execution or failure.
+                    // Skipped matrices can share an unevaluated name. Their IDs still
+                    // count for pagination, but none can supply execution evidence.
                     if status == "completed" && job_conclusion == "skipped" {
                         continue;
+                    }
+                    let name = name.to_owned();
+                    if !names.insert(name.clone()) {
+                        return Err("Ambiguous GitHub job names".into());
                     }
                     let steps = job
                         .get("steps")
@@ -718,6 +720,32 @@ mod tests {
         let result = run(&f, 100_000).unwrap();
         assert!(result[0].success);
         assert_eq!(result[0].steps, ["test"]);
+    }
+
+    #[test]
+    fn skipped_matrix_placeholders_do_not_hide_a_completed_job() {
+        let mut f = fixtures();
+        let page = jobs(&mut f);
+        let mut placeholder = page["jobs"][0].clone();
+        placeholder["name"] = json!("matrix.check.name");
+        placeholder["conclusion"] = json!("skipped");
+        for id in [21, 22] {
+            placeholder["id"] = json!(id);
+            page["jobs"]
+                .as_array_mut()
+                .unwrap()
+                .push(placeholder.clone());
+        }
+        page["total_count"] = json!(3);
+        let recorded = run(&f, 100_000).unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].success);
+
+        let page = jobs(&mut f);
+        for index in [1, 2] {
+            page["jobs"][index]["conclusion"] = json!("success");
+        }
+        assert!(run(&f, 100_000).is_err());
     }
 
     #[test]
