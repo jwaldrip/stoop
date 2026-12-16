@@ -179,6 +179,34 @@ func TestDashboardRendersTheServiceHistoryAndRunPages(t *testing.T) {
 	}
 }
 
+// The page's own links (the breadcrumb, the way back from a run page and the no-script JSON) take
+// the repository's canonical path, with the /github prefix only for an owner the service reserves.
+func TestDashboardLinksUseTheCanonicalPath(t *testing.T) {
+	for repo, base := range map[string]string{
+		"example/widgets": "/example/widgets",
+		"github/widgets":  "/github/github/widgets",
+		"Auth/widgets":    "/github/Auth/widgets",
+		"v1/widgets":      "/github/v1/widgets",
+		"authors/widgets": "/authors/widgets",
+	} {
+		data := dashboardTestHistory(historyRow{RunRecord: dashboardTestRecord(9001, "public")})
+		data.Repo = repo
+		_, page := dashboardRender(t, data)
+		for _, s := range []string{
+			`<a href="` + base + `" id="crumb-repo">` + repo + `</a>`,
+			`<a class="back" id="back" href="` + base + `" hidden>All runs</a>`,
+			`<a href="` + base + `/data.json">JSON</a>`,
+		} {
+			if !strings.Contains(page, s) {
+				t.Errorf("%s: page lacks %s", repo, s)
+			}
+		}
+		if base[:8] != "/github/" && strings.Contains(page, `"/github/`) {
+			t.Errorf("%s: a link takes the /github prefix the owner does not need", repo)
+		}
+	}
+}
+
 // Every refusal happens before a header or a byte goes out, so the service can still answer.
 func TestDashboardRefusesWithoutWriting(t *testing.T) {
 	good, _ := json.Marshal(dashboardTestHistory(historyRow{RunRecord: dashboardTestRecord(9001, "public"), Branch: new("main"), Workflow: nil}))

@@ -499,7 +499,7 @@ gcloud artifacts docker tags list "us-central1-docker.pkg.dev/$project/collector
 curl --silent --show-error --include -H 'Origin: https://stoop.build' https://metrics.stoop.build/v1/totals
 ```
 
-Record the run, merge OID, serving revision, image digest and traffic split. Confirm the deployed digest and 100% traffic to that revision. The runtime check covers the direct, Hosting and public origins. It uses a fresh Firebase Hosting `__session` cache key without logging it. The canonical URL can still serve an older response until its cache entry expires. Track that expiry separately.
+Record the run, merge OID, serving revision, image digest and traffic split. Confirm the digest matches the successful deploy's image output and 100% of traffic serves the revision. The runtime check covers the direct, Hosting and public origins. It uses a fresh Firebase Hosting `__session` cache key without logging it. The canonical URL can still serve an older response until its cache entry expires. Track that expiry separately.
 
 Check `no-store` and advancing timestamps on totals. Use the authenticated GitHub claim to verify a real project's SVG. The SVG has no timestamp or detailed counters. Both claimed and unknown handles must return an empty 410 for JSON and the same data-free entry page for HTML. Deletion must still return 410.
 

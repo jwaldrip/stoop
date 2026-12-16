@@ -18,6 +18,7 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/httpapi"
 	"github.com/jwaldrip/stoop/collector/internal/identity"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
+	"github.com/jwaldrip/stoop/collector/internal/reportentry"
 )
 
 type verifier interface {
@@ -73,6 +74,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
+	case "/":
+		if r.Method == "GET" {
+			h.entry(w, r)
+			return
+		}
 	case "/auth/login":
 		if r.Method == "GET" {
 			h.login(w, r)
@@ -90,11 +96,51 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	default:
 		if r.Method == "GET" {
-			h.view(w, r)
+			route, ok := parseReport(r.URL.Path)
+			if !ok {
+				break
+			}
+			if route.Redirect != "" {
+				target := route.Redirect
+				if r.URL.RawQuery != "" {
+					target += "?" + r.URL.RawQuery
+				}
+				w.Header().Set("Location", target)
+				w.WriteHeader(http.StatusPermanentRedirect)
+				return
+			}
+			h.view(w, r, route)
 			return
 		}
 	}
 	fail(w, 404)
+}
+
+func (h *Handler) entry(w http.ResponseWriter, r *http.Request) {
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		fail(w, http.StatusBadRequest)
+		return
+	}
+	if values, present := query["repo"]; present {
+		if len(values) != 1 {
+			fail(w, http.StatusBadRequest)
+			return
+		}
+		owner, repo, ok := strings.Cut(values[0], "/")
+		if !ok {
+			fail(w, http.StatusBadRequest)
+			return
+		}
+		if _, err := identity.RepositoryProject(values[0]); err != nil {
+			fail(w, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Location", reportPath(owner, repo, 0, 0))
+		w.WriteHeader(http.StatusSeeOther)
+		return
+	}
+	reportentry.Serve(w, true)
 }
 
 func (h *Handler) permit(id string, max int) bool {
@@ -212,7 +258,8 @@ func unauth(w http.ResponseWriter, r *http.Request, jsonRoute bool, path string)
 		fail(w, 401)
 		return
 	}
-	http.Redirect(w, r, "/auth/login?return="+url.QueryEscape(path), http.StatusFound)
+	w.Header().Set("Location", "/auth/login?return="+url.QueryEscape(path))
+	w.WriteHeader(http.StatusFound)
 }
 
 func (h *Handler) missingHistory(w http.ResponseWriter, r *http.Request, jsonRoute bool, path string) {
@@ -283,41 +330,10 @@ func (h *Handler) historyLabels(ctx context.Context, repo, token string, records
 	return out, nil
 }
 
-func parsePath(path string) (repo, base string, id, attempt int64, jsonRoute, ok bool) {
-	if strings.HasSuffix(path, "/data.json") {
-		jsonRoute = true
-		path = strings.TrimSuffix(path, "/data.json")
-	}
-	if !returnPath.MatchString(path) {
-		return
-	}
-	parts := strings.Split(strings.TrimPrefix(path, "/github/"), "/")
-	repo = parts[0] + "/" + parts[1]
-	if _, err := identity.RepositoryProject(repo); err != nil {
-		return "", "", 0, 0, false, false
-	}
-	base = path
-	if len(parts) > 2 {
-		var e error
-		id, e = strconv.ParseInt(parts[3], 10, 64)
-		if e != nil || id <= 0 {
-			return "", "", 0, 0, false, false
-		}
-		attempt, e = strconv.ParseInt(parts[5], 10, 64)
-		if e != nil || attempt <= 0 {
-			return "", "", 0, 0, false, false
-		}
-	}
-	ok = true
-	return
-}
-
-func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
-	name, base, id, attempt, isJSON, ok := parsePath(r.URL.Path)
-	if !ok {
-		fail(w, 404)
-		return
-	}
+func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute) {
+	name := route.Owner + "/" + route.Repo
+	base := reportPath(route.Owner, route.Repo, route.Run, route.Attempt)
+	id, attempt, isJSON := route.Run, route.Attempt, route.JSON
 	repo, err := h.Store.Lookup(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -332,10 +348,6 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 		h.missingHistory(w, r, isJSON, base)
 		return
 	}
-	if repo.Mode != pilotMode || repo.Visibility != pilotMode {
-		fail(w, 404)
-		return
-	}
 	var userSession sessionData
 	if repo.Mode == "private" {
 		userSession, err = h.Sessions.read(r, "session")
@@ -343,6 +355,10 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 			unauth(w, r, isJSON, base)
 			return
 		}
+	}
+	if repo.Mode != pilotMode || repo.Visibility != pilotMode {
+		fail(w, 404)
+		return
 	}
 	if !h.permit("v:"+repo.ID, 200) {
 		fail(w, 429)
@@ -473,7 +489,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Query().Get("return")
-	if !returnPath.MatchString(path) {
+	if !validReturn(path) {
 		fail(w, 400)
 		return
 	}
@@ -504,7 +520,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
 	s, err := h.Sessions.read(r, "state")
 	clearSession(w)
-	if err != nil || !returnPath.MatchString(s.Return) || r.URL.Query().Get("state") != s.Nonce || r.URL.Query().Get("code") == "" {
+	if err != nil || !validReturn(s.Return) || r.URL.Query().Get("state") != s.Nonce || r.URL.Query().Get("code") == "" {
 		fail(w, 400)
 		return
 	}
