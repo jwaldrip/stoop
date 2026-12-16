@@ -109,13 +109,19 @@ jobs:
       matrix:
         runner: [macos-latest, macos-15-intel]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # Intel Homebrew builds coreutils and OpenSSL from source. Setup alone hit the old 30-minute limit.
+    timeout-minutes: ${{ matrix.runner == 'macos-15-intel' && 45 || 30 }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install coreutils for timeouts
-        run: brew install coreutils
+      - name: Ensure the launch tests have a timeout command
+        run: |
+          if ! command -v timeout && ! command -v gtimeout; then
+            brew install coreutils
+          fi
+          limiter=$(command -v timeout || command -v gtimeout)
+          "$limiter" -k 5 10 true
       - name: Build fault-injection stoop
         # stoop: unwrapped, the job needs the binary this build produces and a skipped build leaves none.
         run: cargo build --locked --features fault-injection --bin stoop
