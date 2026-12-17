@@ -464,10 +464,21 @@ jobs:
           image="us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics"
           builder="stoop-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           metadata="$RUNNER_TEMP/stoop-image-metadata.json"
-          trap 'docker buildx rm "$builder" >/dev/null 2>&1 || true; rm -f "$metadata"' EXIT
+          buildkit_config="$RUNNER_TEMP/stoop-buildkit.toml"
+          trap 'docker buildx rm "$builder" >/dev/null 2>&1 || true; rm -f "$metadata" "$buildkit_config"' EXIT
           gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
+          buildkit_digest="sha256:b2498ea62630c147e98f96145c2988a74720700b250e4cf7a4328e14f5b99fc3"
+          buildkit_image="mirror.gcr.io/moby/buildkit:v0.17.3@$buildkit_digest"
+          if ! docker pull "$buildkit_image"; then
+            buildkit_image="moby/buildkit:v0.17.3@$buildkit_digest"
+            docker pull "$buildkit_image"
+          fi
+          cat > "$buildkit_config" <<'EOF'
+          [registry."docker.io"]
+            mirrors = ["mirror.gcr.io"]
+          EOF
           docker buildx create --name "$builder" --driver docker-container \
-            --driver-opt 'image=moby/buildkit:v0.17.3@sha256:b2498ea62630c147e98f96145c2988a74720700b250e4cf7a4328e14f5b99fc3' --use
+            --driver-opt "image=$buildkit_image" --buildkitd-config "$buildkit_config" --use
           docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
             --output "type=image,name=$image,push-by-digest=true,name-canonical=true,push=true" \
             --metadata-file "$metadata" collector

@@ -128,10 +128,9 @@ jobs:
     if: needs.plan.outputs.build == 'true'
     name: Installer (dash and bash)
     runs-on: ubuntu-24.04
-    container: rust:1-slim-bookworm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: apt-get update && apt-get install -y python3 curl shellcheck
+      - run: sudo apt-get update && sudo apt-get install -y dash shellcheck
       - run: shellcheck -s sh site/install.sh
       - run: python3 tests/installer.py
   preview:

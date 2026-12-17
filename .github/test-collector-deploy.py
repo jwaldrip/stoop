@@ -917,6 +917,100 @@ printf '%s\n' "$*" >> "$PROOF_CALLS"
         self.assertIn("100% of traffic serves the revision", document)
         self.assertIn("Track that expiry separately", document)
 
+    def test_build_image_uses_pinned_mirror_and_fails_closed(self):
+        calls = self.directory / "docker-calls"
+        config = self.directory / "buildkit-config"
+        digest = "sha256:" + "c" * 64
+        pinned = "sha256:b2498ea62630c147e98f96145c2988a74720700b250e4cf7a4328e14f5b99fc3"
+        image = "us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics"
+        self._fake(
+            "docker",
+            r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+with open(os.environ["DOCKER_CALLS"], "a") as log:
+    log.write(json.dumps(args) + "\n")
+if args[0] == "pull":
+    if os.environ.get("FAIL_MIRROR") and args[1].startswith("mirror.gcr.io/"):
+        sys.exit(1)
+    if os.environ.get("FAIL_HUB") and not args[1].startswith("mirror.gcr.io/"):
+        sys.exit(1)
+elif args[:2] == ["buildx", "create"]:
+    pathlib.Path(os.environ["CONFIG_CAPTURE"]).write_text(
+        pathlib.Path(args[args.index("--buildkitd-config") + 1]).read_text())
+    if os.environ.get("FAIL_CREATE"):
+        sys.exit(1)
+elif args[:2] == ["buildx", "build"]:
+    if os.environ.get("FAIL_BUILD"):
+        sys.exit(1)
+    metadata = pathlib.Path(args[args.index("--metadata-file") + 1])
+    metadata.write_text(json.dumps({"containerimage.digest": os.environ.get("BUILD_DIGEST", os.environ["DIGEST"])}))
+elif args[:2] != ["buildx", "rm"]:
+    sys.exit(90)
+''',
+        )
+        self._fake(
+            "gcloud",
+            r'''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if args[:2] == ["auth", "configure-docker"]:
+    pass
+elif args[:4] == ["artifacts", "docker", "images", "describe"]:
+    print(os.environ.get("REMOTE_DIGEST", os.environ["DIGEST"]))
+elif args[:4] == ["artifacts", "docker", "tags", "list"]:
+    if os.environ.get("FAIL_TAG_LIST"):
+        sys.exit(1)
+    digest = os.environ["DIGEST"]
+    print(json.dumps([{"tag": "packages/p/tags/candidate-" + digest[7:],
+                       "version": "packages/p/versions/" + digest}]))
+else:
+    sys.exit(90)
+''',
+        )
+        variables = dict(
+            DOCKER_CALLS=str(calls), CONFIG_CAPTURE=str(config), DIGEST=digest,
+            RUNNER_TEMP=str(self.directory), GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1",
+        )
+
+        def run(**extra):
+            calls.unlink(missing_ok=True)
+            config.unlink(missing_ok=True)
+            self.output.unlink(missing_ok=True)
+            result = self.run_step("Build and push image", **(variables | extra))
+            entries = [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+            return result, entries
+
+        for fallback in (False, True):
+            with self.subTest(fallback=fallback):
+                result, entries = run(**({"FAIL_MIRROR": "1"} if fallback else {}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                pulls = [entry[1] for entry in entries if entry[0] == "pull"]
+                mirror = f"mirror.gcr.io/moby/buildkit:v0.17.3@{pinned}"
+                hub = f"moby/buildkit:v0.17.3@{pinned}"
+                self.assertEqual(pulls, [mirror, hub] if fallback else [mirror])
+                create = next(entry for entry in entries if entry[:2] == ["buildx", "create"])
+                self.assertIn(f"image={hub if fallback else mirror}", create)
+                self.assertEqual(config.read_text(), '[registry."docker.io"]\n  mirrors = ["mirror.gcr.io"]\n')
+                build = next(entry for entry in entries if entry[:2] == ["buildx", "build"])
+                self.assertIn(f"type=image,name={image},push-by-digest=true,name-canonical=true,push=true", build)
+                self.assertIn(f"image={image}@{digest}\n", self.output_text())
+
+        for failure in (
+            {"FAIL_MIRROR": "1", "FAIL_HUB": "1"},
+            {"FAIL_CREATE": "1"},
+            {"FAIL_BUILD": "1"},
+            {"BUILD_DIGEST": "sha256:short"},
+            {"REMOTE_DIGEST": "sha256:" + "d" * 64},
+            {"FAIL_TAG_LIST": "1"},
+        ):
+            with self.subTest(failure=failure):
+                result, entries = run(**failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.output_text(), "")
+                if "FAIL_HUB" in failure:
+                    self.assertFalse(any(entry[:2] == ["buildx", "create"] for entry in entries))
+
     def test_registry_protection_tag_is_created_once_and_never_moved(self):
         package = "projects/stoop-example/locations/us-central1/repositories/collector/packages/stoop-metrics"
         state = self.directory / "tags.json"
