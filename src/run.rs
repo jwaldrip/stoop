@@ -2686,7 +2686,8 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     } else {
         set_launch_state(LaunchState::Idle);
     }
-    if measure_allowed && (runtime.compared || always) {
+    // A failed relay preflight still runs the command, before comparison.
+    if measure_allowed && (runtime.compared || always || runtime.pass_unauthenticated) {
         outcome.measure = if explain && !caller_skips {
             Measure::Overhead
         } else {

@@ -2,6 +2,27 @@
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+fn normalize_class(obj: &mut serde_json::Map<String, Value>) -> Result<(), String> {
+    for key in ["labels", "runs_on"] {
+        super::price::labels(obj.remove(key).as_ref())?;
+    }
+    for key in ["runner_group", "runner_group_name"] {
+        if let Some(v) = obj.remove(key).filter(|v| !v.is_null()) {
+            super::price::labels(Some(&json!([v])))?;
+        }
+    }
+    let class = obj.get("runner_class").unwrap_or(&Value::Null);
+    if !class.is_null()
+        && class
+            .as_str()
+            .is_none_or(|s| super::price::info(s, Some("private")).is_none())
+    {
+        return Err("invalid runner class".into());
+    }
+    obj.entry("runner_class").or_insert(Value::Null);
+    Ok(())
+}
+
 fn valid_key(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
@@ -56,6 +77,17 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
         obj.entry("github_pr").or_insert(Value::Null);
         obj.entry("ref").or_insert(Value::Null);
         obj.entry("workflow_id").or_insert(Value::Null);
+        let visibility = obj.entry("visibility").or_insert(Value::Null);
+        if !visibility.is_null() && !matches!(visibility.as_str(), Some("public" | "private")) {
+            return Err("invalid visibility".into());
+        }
+        for job in obj
+            .get_mut("jobs")
+            .and_then(Value::as_array_mut)
+            .ok_or("invalid jobs")?
+        {
+            normalize_class(job.as_object_mut().ok_or("invalid job")?)?;
+        }
         let plan = obj
             .get_mut("plan")
             .and_then(Value::as_object_mut)
@@ -67,6 +99,7 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
             .ok_or("invalid planner entries")?;
         for entry in entries {
             let entry = entry.as_object_mut().ok_or("invalid planner entry")?;
+            normalize_class(entry)?;
             let would_skip = entry
                 .get("would_skip")
                 .and_then(Value::as_bool)
@@ -136,6 +169,21 @@ fn reconcile(run: &Value, repo: &str) -> Value {
     let mut unknown = 0u64;
     let mut unverified = 0u64;
     let mut conflicts = 0u64;
+    let visibility = run["visibility"].as_str();
+    let mut classes: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for item in run["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(run["plan"]["entries"].as_array().into_iter().flatten())
+    {
+        if let Some(class) = item["runner_class"]
+            .as_str()
+            .filter(|c| super::price::info(c, visibility).is_some())
+        {
+            classes.entry(class.to_owned()).or_default();
+        }
+    }
     let jobs = run["jobs"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     let mut job_ids = BTreeMap::new();
     for job in jobs {
@@ -156,7 +204,17 @@ fn reconcile(run: &Value, repo: &str) -> Value {
         }
         if let Some(t) = job.get("totals").filter(|x| x.is_object()) {
             match t["saved_ms"].as_u64() {
-                Some(ms) => post = post.saturating_add(ms),
+                Some(ms) => {
+                    post = post.saturating_add(ms);
+                    if started(job) {
+                        if let Some(class) = job["runner_class"]
+                            .as_str()
+                            .and_then(|c| classes.get_mut(c))
+                        {
+                            class.0 = class.0.saturating_add(ms);
+                        }
+                    }
+                }
                 None if t["skipped"].as_u64().is_some_and(|n| n > 0)
                     || job["commands"].as_array().is_some_and(|commands| {
                         commands.iter().any(|c| c["decision"] == "skip")
@@ -315,6 +373,17 @@ fn reconcile(run: &Value, repo: &str) -> Value {
                 for c in commands {
                     if let Some(ms) = c["ms"].as_u64() {
                         planner_ms = planner_ms.saturating_add(ms);
+                        if copies
+                            .iter()
+                            .all(|e| e["runner_class"] == first["runner_class"])
+                        {
+                            if let Some(class) = first["runner_class"]
+                                .as_str()
+                                .and_then(|c| classes.get_mut(c))
+                            {
+                                class.0 = class.0.saturating_add(ms);
+                            }
+                        }
                     } else {
                         unknown += 1;
                     }
@@ -360,13 +429,35 @@ fn reconcile(run: &Value, repo: &str) -> Value {
                     overlap += 1;
                 } else if let Some(ms) = c["ms"].as_u64() {
                     projected = projected.saturating_add(ms);
+                    if let Some(class) = matched[0]["runner_class"]
+                        .as_str()
+                        .and_then(|c| classes.get_mut(c))
+                    {
+                        class.1 = class.1.saturating_add(ms);
+                    }
                 } else {
                     unknown += 1;
                 }
             }
         }
     }
-    json!({"realized_ms":planner_ms.saturating_add(post),"planner_ms":planner_ms,"post_launch_ms":post,"projected_ms":projected,"overlap_commands":overlap,"unknown":unknown,"unverified":unverified,"conflicts":conflicts})
+    let mut priced_ms = 0u64;
+    let mut projected_priced_ms = 0u64;
+    let mut usd_micros = 0u64;
+    let mut projected_usd_micros = 0u64;
+    let rows: Vec<Value> = classes.into_iter().map(|(class, (realized, projection))| {
+        let (name, rate) = super::price::info(&class, visibility).unwrap();
+        let cost = ((realized as u128 * rate as u128) / 60000).min(u64::MAX as u128) as u64;
+        let projected_cost = ((projection as u128 * rate as u128) / 60000).min(u64::MAX as u128) as u64;
+        priced_ms = priced_ms.saturating_add(realized);
+        projected_priced_ms = projected_priced_ms.saturating_add(projection);
+        usd_micros = usd_micros.saturating_add(cost);
+        projected_usd_micros = projected_usd_micros.saturating_add(projected_cost);
+        json!({"class":class,"name":name,"usd_micros_per_minute":rate,"realized_ms":realized,"usd_micros":cost,"projected_ms":projection,"projected_usd_micros":projected_cost})
+    }).collect();
+    let realized = planner_ms.saturating_add(post);
+    let cost = json!({"rates":super::price::RATES,"usd_micros":usd_micros,"priced_ms":priced_ms,"unpriced_ms":realized.saturating_sub(priced_ms),"projected_usd_micros":projected_usd_micros,"projected_priced_ms":projected_priced_ms,"projected_unpriced_ms":projected.saturating_sub(projected_priced_ms),"classes":rows});
+    json!({"realized_ms":realized,"planner_ms":planner_ms,"post_launch_ms":post,"projected_ms":projected,"overlap_commands":overlap,"unknown":unknown,"unverified":unverified,"conflicts":conflicts,"cost":cost})
 }
 
 #[cfg(test)]
@@ -387,6 +478,45 @@ mod tests {
     fn calc(data: &mut Value) -> Value {
         normalize(data).unwrap();
         data["runs"][0]["savings"].clone()
+    }
+    #[test]
+    fn mixed_costs_and_disagreeing_receipts() {
+        let mut r = report();
+        r["runs"][0]["visibility"] = json!("private");
+        r["runs"][0]["plan"]["entries"][0]["runner_class"] = json!("namespace-linux-amd64-2x4");
+        r["runs"][0]["plan"]["entries"][0]["commands"] = json!([{"key":"cmd-a","ms":60000}]);
+        r["runs"][0]["jobs"].as_array_mut().unwrap().extend([
+            json!({"id":11,"name":"Linux","family":"linux","conclusion":"success","coverage":"complete","commands":[],"totals":{"saved_ms":90000},"runner_class":"github-linux-x64"}),
+            json!({"id":12,"name":"Other","family":"other","conclusion":"success","coverage":"complete","commands":[],"totals":{"saved_ms":30000}})
+        ]);
+        let s = calc(&mut r);
+        assert_eq!(s["cost"]["usd_micros"], 11000);
+        assert_eq!(s["cost"]["priced_ms"], 150000);
+        assert_eq!(s["cost"]["unpriced_ms"], 30000);
+        let mut copy = r["runs"][0]["plan"]["entries"][0].clone();
+        copy["runner_class"] = json!("github-linux-x64");
+        r["runs"][0]["plan"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(copy);
+        let s = calc(&mut r);
+        assert_eq!(s["planner_ms"], 60000);
+        assert_eq!(s["conflicts"], 0);
+        assert_eq!(s["cost"]["unpriced_ms"], 90000);
+        r["runs"][0]["visibility"] = json!("public");
+        let s = calc(&mut r);
+        assert_eq!(s["cost"]["usd_micros"], 0);
+        assert_eq!(s["cost"]["priced_ms"], 90000);
+    }
+    #[test]
+    fn malformed_runner_fields_are_rejected_and_old_reports_unpriced() {
+        let mut r = report();
+        assert_eq!(calc(&mut r)["cost"]["unpriced_ms"], 50);
+        r["runs"][0]["jobs"][0]["labels"] = json!([]);
+        assert!(normalize(&mut r).is_err());
+        r["runs"][0]["jobs"][0]["labels"] = json!(["valid"]);
+        r["runs"][0]["visibility"] = json!("internal");
+        assert!(normalize(&mut r).is_err());
     }
     #[test]
     fn active_omissions_and_duplicate_receipts() {

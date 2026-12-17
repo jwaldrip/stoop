@@ -644,7 +644,9 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
                 None
             };
             rows.push(json!({"name":leg.name,"key":leg.key,"digest":leg.digest,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}));
-            logs.push(json!({"what_if":false,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements}}));
+            let runner_class = model::runner_labels(&leg.runner)
+                .and_then(|labels| crate::report::price::classify(&labels, None, false));
+            logs.push(json!({"what_if":false,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements,"runner_class":runner_class}}));
         }
         let mut emitted = None;
         if job.gated && !job.legs.is_empty() {
@@ -1043,6 +1045,8 @@ jobs:
         assert!(!active.summary.contains(", recorded "));
         assert!(!active.outputs.contains("\"ms\""));
         assert_eq!(active.log[0]["entry"]["decision"], "skip");
+        assert_eq!(active.log[0]["entry"]["runner_class"], "github-linux-x64");
+        assert!(active.log[0]["entry"].get("runs_on").is_none());
         assert_eq!(active.report["what_if"], false);
         assert_eq!(active.log[0]["what_if"], false);
     }

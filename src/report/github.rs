@@ -407,7 +407,7 @@ fn plan_entry(v: &Value, repo: &str) -> Option<Value> {
         .and_then(Value::as_str)
         .filter(|s| valid_log(repo, s));
     Some(
-        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands}),
+        json!({"job":job,"name":name,"key":k,"decision":decision,"would_skip":would_skip,"reason":why,"log":log,"commands":commands,"runner_class":v.get("runner_class").and_then(Value::as_str).filter(|s| super::price::info(s, Some("private")).is_some())}),
     )
 }
 
@@ -1052,6 +1052,19 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
                 .filter(|numbers| numbers.len() == 1)
                 .and_then(|numbers| numbers.into_iter().next())
         });
+    let visibility = meta
+        .pointer("/repository/visibility")
+        .and_then(Value::as_str)
+        .and_then(|v| match v {
+            "public" => Some("public"),
+            "private" | "internal" => Some("private"),
+            _ => None,
+        })
+        .or_else(|| {
+            meta.pointer("/repository/private")
+                .and_then(Value::as_bool)
+                .map(|v| if v { "private" } else { "public" })
+        });
     let jobs = jobs_with(run.0, attempt, &base, get_json)?;
     let next = AtomicUsize::new(0);
     let evidence = Mutex::new(
@@ -1107,7 +1120,14 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
         if log.is_none() && !pending(j) && field(j, "conclusion") != Some("skipped") {
             incomplete = true;
         }
-        let (row, e) = build_job(j, log, checkout.as_deref(), wf.as_ref().map(|x| &x.0));
+        let (mut row, e) = build_job(j, log, checkout.as_deref(), wf.as_ref().map(|x| &x.0));
+        let runner_class = super::price::labels(j.get("labels"))
+            .ok()
+            .flatten()
+            .and_then(|labels| {
+                super::price::classify(&labels, field(j, "runner_group_name"), true)
+            });
+        row["runner_class"] = json!(runner_class);
         if e.malformed {
             incomplete = true;
             if !e.modes.is_empty() {
@@ -1179,7 +1199,7 @@ fn one(repo: &str, run: (u64, Option<u64>)) -> Result<Value, String> {
         }
     }
     Ok(
-        json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"workflow_id":id(&meta,"workflow_id"),"github_pr":github_pr,"ref":field(&meta,"head_branch"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").or_else(|| field(&meta,"status")).unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":if field(&meta,"status")==Some("completed") || field(&meta,"conclusion").is_some() {stamp(&meta,"updated_at")} else {None}, "observed":observed_now(),"pending":pending_count,"jobs":rendered,"plan":{"state":state,"jobs":planner_jobs,"entries":decisions,"warnings":[]},"warnings":warnings}),
+        json!({"id":run.0,"attempt":attempt,"event":field(&meta,"event").unwrap_or("unknown"),"workflow":field(&meta,"name").unwrap_or("unknown"),"workflow_id":id(&meta,"workflow_id"),"github_pr":github_pr,"ref":field(&meta,"head_branch"),"sha":sha,"checkout":checkout,"conclusion":field(&meta,"conclusion").or_else(|| field(&meta,"status")).unwrap_or("unknown"),"started":stamp(&meta,"run_started_at"),"completed":if field(&meta,"status")==Some("completed") || field(&meta,"conclusion").is_some() {stamp(&meta,"updated_at")} else {None}, "observed":observed_now(),"pending":pending_count,"visibility":visibility,"jobs":rendered,"plan":{"state":state,"jobs":planner_jobs,"entries":decisions,"warnings":[]},"warnings":warnings}),
     )
 }
 

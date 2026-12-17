@@ -791,6 +791,40 @@ mod traced {
     }
 
     #[test]
+    fn unavailable_pass_service_still_reports_executions_only() {
+        let collector = Capture::new(204);
+        let fixture = Fixture::new();
+        for status in [0, 17] {
+            let output = fixture
+                .command(&collector.url)
+                .env("STOOP_REPORT", "end")
+                .env("STOOP_PASS_MODE", "on")
+                .env("STOOP_PASS", fixture.temp.join("unavailable.sock"))
+                .args([
+                    "run",
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("printf ran; exit {status}"),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(status), "{}", stderr(&output));
+            assert_eq!(output.stdout, b"ran");
+            assert!(stderr(&output).contains("pass store unavailable"));
+        }
+        success(&fixture.cli(&collector, &["report"]));
+        let requests = collector.requests();
+        assert_eq!(requests.len(), 1);
+        let counters: Value = serde_json::from_str(body(&requests[0])).unwrap();
+        assert_eq!(counters["checks"], 2);
+        assert_eq!(counters["skipped"], 0);
+        assert_eq!(counters["saved_ms"], 0);
+        assert!(counters["baseline_ms"].is_u64());
+        assert!(!body(&requests[0]).contains("unavailable.sock"));
+    }
+
+    #[test]
     fn on_reports_record_and_skip_with_project_hash() {
         let server = Capture::new(204);
         let fixture = Fixture::new();

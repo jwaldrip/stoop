@@ -483,10 +483,20 @@ impl Fixture {
         (pathset_hash, proof_hash, content)
     }
 
+    fn reporting_cli(&self) -> Command {
+        let mut cmd = self.cli();
+        cmd.env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("STOOP_REPORT", "end")
+            .env("STOOP_REPORT_URL", "http://127.0.0.1:1/v1/reports");
+        cmd
+    }
+
     fn run(&self, root: &Path) -> Output {
-        self.cli()
+        self.reporting_cli()
             .current_dir(root)
-            // About the pass crossing the relay, not about a log: a pass carries none yet.
+            // This case checks the pass and counters independently of output replay.
             .env("STOOP_NO_OUTPUTS", "1")
             .args([
                 "run",
@@ -785,4 +795,19 @@ fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
         String::from_utf8_lossy(&changed.stderr)
     );
     assert_eq!(changed.stdout, b"ran");
+
+    // No metrics OIDC token: the reporter gets a single line, not pass data.
+    let report = fixture
+        .reporting_cli()
+        .args(["report", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(report.status.success());
+    let line = std::str::from_utf8(&report.stdout).unwrap().trim();
+    let body: Value =
+        serde_json::from_str(line.strip_prefix("stoop: metrics-v1 ").unwrap()).unwrap();
+    assert_eq!(body["checks"], 3);
+    assert_eq!(body["skipped"], 1);
+    assert!(!line.contains(&service.origin));
+    assert!(!line.contains("input/"));
 }
