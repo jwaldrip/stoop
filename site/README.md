@@ -27,9 +27,22 @@ The browser tests use Node's built-in WebSocket client, which needs Node 22. The
 
 ## Pages
 
-Each page starts with a `<!--meta {...}-->` header: `title`, `description`, and for docs `lede`, `image` and `alt`. To add a docs page, write `pages/docs/<slug>.html`, add it to `DOCS` in `build.mjs` and to `DOCS` in `src/mcp/content.rs` in the same order (`tests/mcp_drift.rs` checks they agree), and give it a one-line summary in `SUMMARY` (the build fails without one). Give every `h2` an `id`: the docs layout lists them beside the page on wide screens.
+Each page starts with a `<!--meta {...}-->` header: `title`, `description`, and for docs `lede`, `image` and `alt`. To add a docs page, write `pages/docs/<slug>.html`, add it to `DOCS` in `build.mjs` and to `DOCS` in `src/mcp/content.rs` in the same order (`tests/mcp_drift.rs` checks they agree), and give it a one-line summary in `SUMMARY` (the build fails without one). Keep summaries short: `list_pages` returns all of them in one result capped at 1,500 characters, and the WebMCP tests fail when the list is cut. Give every `h2` and `h3` an `id`: the docs layout lists each `h2` with its `h3`s in the page contents, beside the text from 1200px wide and folded into an "On this page" disclosure above it on narrower screens.
 
-The build also prepares markup for reading: each table cell gets a `data-label` with its column name, so a table stacked on a narrow screen keeps its headings, and short flags or bracketed options in inline code (`[--store DIR]`) are kept from breaking across lines.
+The build also prepares markup for reading: each table cell gets a `data-label` with its column name, so when a table stacks on a narrow column, a row of three or more cells still names each later cell, and short flags or bracketed options in inline code (`[--store DIR]`) are kept from breaking across lines.
+
+Docs pages share a few reading components, styled under `.prose` in `static/styles.css`. Running prose, step text and reference descriptions keep a 34em measure; tables, code, notes, facts and the rules between entries take the full column, and each `h2` below the top of the page opens on a rule.
+
+- `<ol class="steps">`: a sequence. Each `li` starts with a bold step and may hold `p`, `pre` or `ul`. Code in a step reaches the column's edge.
+- `<div class="note">` or `<p class="note">`: one caveat. `<div class="note warn">`: a trust or safety limit, marked in the cere yellow.
+- `<dl class="facts">`: short term and value pairs on a ruled card.
+- `<dl>` with no class: reference entries such as options and messages, set like a manual page. A `dt` may carry an `id`.
+- `<dl class="plain">`: headed paragraphs, as on the roadmap.
+- `<table>`: always with a `<thead>`, and at most four columns.
+
+A link to a heading or a `dt` by its `id` marks where it lands with the cere yellow.
+
+A docs page opens on its title, its lede, its contents and its first task. Its photograph (`image` and `alt` in the meta header) is set across the whole column just before one `h2`, at the turn between the page's topics, so a link to that heading lands on its words with the photograph above. `BREAKS` in `build.mjs` names that heading for each page, for example `github-actions` on the CI recipes. The build fails when a page with an image has no entry or no `h2` with that id. Pick a heading that starts below the first screen at 1440 by 900, so the photograph never sits above the first task.
 
 `.github/workflows/pages.yml` builds the site and runs the tests on pull requests that touch it, and deploys it to GitHub Pages from `main`.
 

@@ -12,7 +12,7 @@ pub(crate) mod send;
 pub(crate) mod stats;
 
 use crate::run::{Decision, Outcome};
-use measure::{Counters, Measure};
+use measure::{Contribution, Measure};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
@@ -115,8 +115,9 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
 }
 
 // Stop after restore and replay, before any sink can add its own lock or I/O time.
-pub(crate) fn settle(outcome: &Outcome, started: Instant, quiet: bool) -> Option<Counters> {
-    let counters = settle_at(outcome, elapsed_ms(started), (!quiet).then(std::io::stderr));
+pub(crate) fn settle(outcome: &Outcome, started: Instant, quiet: bool) -> Option<Contribution> {
+    let spent = elapsed_ms(started);
+    let contribution = settle_at(outcome, spent, (!quiet).then(std::io::stderr));
     // The job total alone can't tell a report how long each command took.
     // Use the ledger clock and never emit the command line or a skip as a run.
     if !quiet
@@ -130,11 +131,11 @@ pub(crate) fn settle(outcome: &Outcome, started: Instant, quiet: bool) -> Option
         });
         let _ = writeln!(std::io::stderr(), "stoop: ci-time-v1 {timing}");
     }
-    counters
+    contribution
 }
 
-fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<Counters> {
-    let counters = outcome.measure.contribution(spent)?;
+fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<Contribution> {
+    let contribution = outcome.measure.timed_contribution(spent)?;
     if let (
         Some(mut log),
         Some(Decision::Skipped | Decision::ExitedEarly),
@@ -148,7 +149,7 @@ fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<C
             Some(ms) => writeln!(
                 log,
                 "stoop: saved {} for {key} ({} recorded, {spent} spent)",
-                format::Clock(counters.saved_ms),
+                format::Clock(contribution.counters.saved_ms),
                 format::Clock(ms)
             ),
             None => writeln!(
@@ -157,15 +158,15 @@ fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<C
             ),
         };
     }
-    Some(counters)
+    Some(contribution)
 }
 
-pub(crate) fn note(store: &Path, contribution: Option<Counters>) {
-    stats::note(store, contribution);
+pub(crate) fn note(store: &Path, contribution: Option<Contribution>) {
+    stats::note(store, contribution.map(|c| c.counters));
     note_job(contribution);
 }
 
-pub(crate) fn note_job(contribution: Option<Counters>) {
+pub(crate) fn note_job(contribution: Option<Contribution>) {
     let mode = mode(true);
     #[cfg(unix)]
     {
@@ -265,7 +266,7 @@ fn set_off() {
 }
 
 #[cfg(unix)]
-fn update(contribution: measure::Counters) -> Result<(), &'static str> {
+fn update(contribution: Contribution) -> Result<(), &'static str> {
     let directory = job::Directory::open(true)?.ok_or("missing metrics directory")?;
     let _lock = directory.update_lock()?;
     if directory.is_off()? {
@@ -287,12 +288,17 @@ fn update(contribution: measure::Counters) -> Result<(), &'static str> {
             return directory.write(&state);
         }
     }
+    let baseline = contribution.combined_baseline(directory.baseline(&state));
     let before = state.counters;
-    state.counters.add(contribution);
+    state.counters.add(contribution.counters);
     if state.counters != before {
         state.seq = state.seq.saturating_add(1);
     }
-    directory.write(&state)
+    directory.write(&state)?;
+    if let Some(baseline) = baseline {
+        let _ = directory.write_timing(&state, baseline);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -303,6 +309,7 @@ const HINT: &str =
 
 #[cfg(unix)]
 fn preview(quiet: bool) {
+    let endpoint = send::url();
     let body = (|| {
         let directory = job::Directory::open(false)?.ok_or("no metrics")?;
         let _lock = directory.lock()?;
@@ -313,9 +320,13 @@ fn preview(quiet: bool) {
         if state.off || state.seq <= state.acked {
             return Err("no pending metrics");
         }
-        state.body().ok_or("invalid metrics")
+        let baseline = endpoint
+            .as_ref()
+            .filter(|(url, loopback)| url == send::DEFAULT_URL || *loopback)
+            .and_then(|_| directory.baseline(&state));
+        state.body(baseline).ok_or("invalid metrics")
     })();
-    match (body, send::url()) {
+    match (body, endpoint) {
         (Ok(body), Some((url, _))) => match send::credentials() {
             Some(credentials) => match credentials.validate() {
                 Ok(()) => eprintln!(
@@ -373,7 +384,10 @@ fn transmit(explicit: bool, quiet: bool) -> bool {
                 {
                     break;
                 }
-                let Some(body) = state.body() else {
+                let baseline = (url == send::DEFAULT_URL || loopback)
+                    .then(|| directory.baseline(&state))
+                    .flatten();
+                let Some(body) = state.body(baseline) else {
                     break;
                 };
                 let Some(credentials) = send::credentials() else {
@@ -471,7 +485,7 @@ fn print_pending() {
         if state.off || state.seq <= state.acked {
             return Ok(());
         }
-        let body = state.body().ok_or("invalid metrics")?;
+        let body = state.body(None).ok_or("invalid metrics")?;
         state.off = true;
         directory.mark_off()?;
         directory.write(&state)?;
@@ -547,12 +561,17 @@ mod tests {
             };
             outcome.report.decision = Some(decision);
             log.clear();
-            let c = settle_at(&outcome, spent, Some(&mut log)).unwrap();
+            let contribution = settle_at(&outcome, spent, Some(&mut log)).unwrap();
+            let c = contribution.counters;
+            assert_eq!(contribution.baseline_ms, recorded);
             assert_eq!(log, expected.as_bytes());
             assert_eq!((c.saved_ms, c.largest_saved_ms), (saved, saved));
             assert_eq!(c.overhead_ms, overhead);
             assert_eq!(c.skipped_unknown, u64::from(recorded.is_none()));
-            assert_eq!(settle_at(&outcome, spent, None::<std::io::Sink>), Some(c));
+            assert_eq!(
+                settle_at(&outcome, spent, None::<std::io::Sink>),
+                Some(contribution)
+            );
         }
     }
 }

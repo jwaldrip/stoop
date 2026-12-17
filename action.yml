@@ -2,7 +2,7 @@ name: Set up stoop
 description: Install stoop and restore its proof store
 inputs:
   mode:
-    description: on, shadow, off, and optional per-scope overrides
+    description: on, off, and optional per-scope overrides
     required: false
     default: ''
   scope:

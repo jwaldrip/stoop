@@ -73,13 +73,11 @@ impl Totals {
             event: crate::safe_workflow(&run::env_str("GITHUB_EVENT_NAME").unwrap_or_default()),
             mode: if run::env_switch("STOOP_OFF", true) {
                 "off"
-            } else if run::env_switch("STOOP_SHADOW", true) {
-                "shadow"
             } else {
                 "on"
             },
             record: !run::env_switch("STOOP_NO_RECORD", true),
-            full: run::env_switch("STOOP_FULL", true),
+            full: run::env_switch("STOOP_FULL", true) || run::env_switch("STOOP_SHADOW", true),
             attempt: run::env_str("GITHUB_RUN_ATTEMPT")
                 .and_then(|value| value.parse().ok())
                 .filter(|attempt| *attempt > 0)

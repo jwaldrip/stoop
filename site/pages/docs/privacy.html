@@ -1,31 +1,93 @@
-<!--meta {"title": "Metrics privacy", "description": "What stoop CI reports contain, which ones the collector accepts, and how its public totals and badges are counted.", "lede": "On github.com Actions, stoop reports job counts by default. Here is what a report holds and how to turn reporting off.", "image": "07-dusk", "alt": "A lone peregrine high over a limestone escarpment at dusk."}-->
-<h2 id="status">Current status</h2>
-<p>The collector at <code>https://metrics.stoop.build</code> accepts authenticated GitHub Actions reports from repositories unless their repository or owner is denied. Anyone can read the <a href="../#totals">CI totals</a>. Repositories can claim an unlisted badge address. Developer reports and deletion are off.</p>
-<h2 id="hosted-history">Optional repository history</h2>
-<p>The <a href="ci.html#ci-report-action">CI report Action</a> attaches HTML and JSON to the GitHub run. Those artifacts contain repository and job names, timings and links. The Action does not send them to the metrics collector or to the history service.</p>
-<p>Hosted history requires a separate opt-in. The default is <code>publish: 'off'</code>. Enrolled repositories that select <code>public</code> or <code>private</code> send one summary per attempt to <code>reports.stoop.build</code>. It contains numeric repository, owner, installation, workflow and run identifiers, commit SHA, event and ref categories, PR number when known, timestamps, outcome, counts and durations. GitHub authenticates the publisher. The service stores a lookup hash of the repository name. It looks up branch and workflow labels from GitHub when you view the report.</p>
-<p>Only <code>publish-commands: 'true'</code> adds individual command decisions, timings and a truncated hash of each command key scoped to the repository. These hashes can link repeated commands. Someone who guesses a key and knows the repository ID can check the guess. The payload excludes raw command keys, scripts, file paths, logs and command output. Set <code>DO_NOT_TRACK=1</code> on the reporter to block publication. <code>STOOP_REPORT=off</code> controls job metrics separately.</p>
-<p>Public reports require a public repository. Private pages and JSON require GitHub sign-in and current read access to Actions. Removing the App cuts off access. Stopping publication prevents new uploads but does not retract previously shared data. Reports expire after 90 days. Physical deletion by Firestore can lag expiry. The cost and carbon inputs stay in the viewer.</p>
-<h2 id="reports">Who reports</h2>
-<p>On github.com Actions, stoop defaults to reporting at the end of the job. The action's post step runs <code>stoop report --quiet</code> when <code>STOOP_REPORT</code> is unset. Jobs with a GitHub OIDC token can send their counts directly. If counts remain unsent because a token is unavailable or sending failed, stoop prints one <code>stoop: metrics-v1</code> line for a <a href="#reporter">reporter workflow</a> to send. A rejected report can disable further reporting for the job.</p>
-<p>Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> to stop reporting. Apply the setting to the job and its reporter workflow. Prefer <code>STOOP_REPORT=off</code>: setting or clearing <code>DO_NOT_TRACK</code> re-records proofs. An explicit <code>STOOP_REPORT=end</code> retains end-of-job reporting, but the action does not run its automatic post report when <code>STOOP_REPORT</code> is set.</p>
-<p>By default, stoop sends nothing from other CI providers, GitHub Enterprise Server, GHE.com, <code>act</code>, or developer machines. Explicit reporting settings retain their documented behavior.</p>
-<h2 id="reporter">Reporting jobs without a token</h2>
-<p>A repository can add a <a href="ci.html#report-action">stoop report workflow</a> to read completed CI job logs through the Actions API and send their metrics lines. The workflow runs from the default branch after a <code>workflow_run</code> event, checks that the source run belongs to the same repository, and runs no repository code. It sends each accepted line with that job's numeric check-run ID in the <code>X-Stoop-Source-Check-Run-Id</code> header. The collector permits that header only from the repository's own <code>stoop-report.yml</code> workflow on its default branch. The workflow must have <code>actions: read</code> and <code>id-token: write</code>; source jobs do not need a token.</p>
-<p>The reporter accepts exactly one canonical metrics line per job and validates its project identifier before sending it. Its <code>claim: true</code> option obtains a badge address and uploads it as the <code>stoop-badge</code> artifact with one-day retention. The address is masked in logs. Remove that option after placing the badge in your README. Delete the reporter workflow to stop it sending log lines.</p>
-<h2 id="contents">What a report holds</h2>
-<p>A report holds usage counters and a project identifier. The counters cover only the commands stoop wraps: checks, skips, the time skips saved, stoop's own time, the largest single skip, the oldest proof a skip used and the inputs skips compared. Runner setup, checkout, installing stoop and restoring its cache are not measured. The project identifier is an unsalted hash of the repository's host, owner and name, which anyone who can guess them can reproduce.</p>
-<p>When a direct report cannot be sent, its canonical body can appear in the job log as a metrics line. The action's summary of each job stays on GitHub with that job, so its counts are visible to anyone who can read the repository's Actions logs, for as long as GitHub keeps them.</p>
-<p>The GitHub Actions OIDC token can contain repository, workflow, branch, commit and actor claims. The collector verifies the token and checks the project identifier against it. It does not store the token, its claims or that identifier. Authentication identifies the job; it does not verify the reported numbers, which can be exaggerated.</p>
-<p>The collector stores a repository under a keyed hash of its numeric repository ID, so a renamed or transferred repository keeps its records. It stores each job under a hash of the repository ID and the job's check-run ID, taken from the token or from the header above. Job records expire 35 days after their UTC day, and repository records 35 days after the repository's last report. Daily sums and the totals hold no identifiers and are kept indefinitely. Deletion is off, so no route removes a record before it expires.</p>
-<h2 id="totals">Public totals and badges</h2>
-<p>The home page asks the collector for <code>/v1/totals</code> when it loads, 15 seconds after each response while visible, and when it becomes visible again. Requests carry no cookies or credentials and ask the browser not to cache the response. The totals add up accepted CI jobs, including each repository's first day, for the last 30 UTC days and since launch. The repository count includes every repository reporting during the 30-day window. The page shows when the totals were counted and marks a failed refresh as stale. Intermediary proxies outside the collector's control may cache responses despite its no-store directive.</p>
+<!--meta {"title": "Metrics privacy", "description": "See what leaves a GitHub Actions job, who can read it and how to stop reporting.", "lede": "Job totals, badges and run history have different audiences. You control each separately.", "image": "07-dusk", "alt": "A lone peregrine high over a limestone escarpment at dusk."}-->
+<h2 id="status">What other people can see</h2>
+<table>
+  <thead><tr><th>Where</th><th>Who can read it</th><th>What they see</th></tr></thead>
+  <tbody>
+    <tr><td><a href="../#totals">CI totals</a></td><td>Anyone</td><td>Combined figures from participating jobs, including jobs in private repositories.</td></tr>
+    <tr><td><a href="#badge-access">README badge</a></td><td>Anyone with the image link</td><td>One repository's net time saved over the last 30 UTC days.</td></tr>
+    <tr><td><a href="ci.html#ci-report-action">Run artifact</a></td><td>Readers GitHub allows to download the artifact</td><td>An HTML report and JSON evidence, including repository and job names, links and timings.</td></tr>
+    <tr><td><a href="#hosted-history">Hosted history</a></td><td>Public for published public reports. Private reports require current GitHub Actions access.</td><td>Published runs, their totals and any command details the repository chose to share.</td></tr>
+  </tbody>
+</table>
+<p>The collector at <code>https://metrics.stoop.build</code> accepts authenticated GitHub Actions reports unless it denies the repository or its owner. Developer reports and deletion are off.</p>
+
+<h2 id="reports">Turn job reporting off</h2>
+<div class="note">
+  <p>Set <code>STOOP_REPORT=off</code> on the job and on any reporter workflow. You can also use <code>DO_NOT_TRACK=1</code>. Setting or clearing <code>DO_NOT_TRACK</code> makes Stoop record proofs again.</p>
+</div>
+<h3 id="defaults">What happens by default</h3>
+<dl class="facts">
+  <dt>GitHub Actions on github.com</dt>
+  <dd>The Action runs <code>stoop report --quiet</code> at the end of the job if <code>STOOP_REPORT</code> is unset. A job with a GitHub OIDC token sends its counts directly. The collector can reject a report and disable further attempts for that job.</dd>
+  <dt>Explicit end-of-job reporting</dt>
+  <dd>With <code>STOOP_REPORT=end</code>, run <code>stoop report</code> yourself. Setting the variable disables the Action's automatic post step for reporting.</dd>
+  <dt>Everywhere else</dt>
+  <dd>Stoop sends nothing by default from developer machines, other CI providers, GitHub Enterprise Server, GHE.com or <code>act</code>. Explicit settings still apply.</dd>
+</dl>
+
+<h2 id="reporter">Jobs without a token</h2>
+<p>If a job can't send its counts, it can leave one <code>stoop: metrics-v1</code> line in its log. The line omits the command-time baseline so older reporters can read it. GitHub controls who can see the log and job summary and how long they stay available.</p>
+<ol class="steps">
+  <li>The optional <a href="ci.html#report-action">reporter workflow</a> runs on the default branch after a <code>workflow_run</code> event. It checks the source repository and reads completed job logs through the Actions API. It runs no code from the source run.</li>
+  <li>It accepts exactly one canonical metrics line per job and checks the project identifier. It sends that job's numeric check-run ID in <code>X-Stoop-Source-Check-Run-Id</code>.</li>
+  <li>The collector accepts this header only from the repository's own <code>stoop-report.yml</code> workflow on its default branch. The reporter needs <code>actions: read</code> and <code>id-token: write</code>. Source jobs need neither permission to leave the line.</li>
+</ol>
+<p>Remove the reporter workflow to stop it forwarding log lines. That leaves direct reporting unchanged.</p>
+
+<h2 id="contents">What a job sends</h2>
+<p>Stoop counts only commands it wraps. Runner setup, checkout, installation and cache restoration fall outside the measurement.</p>
+<ul>
+  <li>Checks, skips, skips without a recorded duration, time saved and Stoop's overhead.</li>
+  <li>The largest single saving, the age of the oldest proof used for a skip and the number of inputs checked.</li>
+  <li>A random report ID, an update sequence and a project identifier. The identifier is an unsalted hash of the host, owner and repository name. Someone who guesses the name can reproduce it.</li>
+  <li>When every check has timing, a direct report to the Stoop collector can include <code>baseline_ms</code>. This single number adds the measured durations of commands that ran and the recorded durations of commands that skipped.</li>
+</ul>
+<p>Job counts include no command names, paths or output. GitHub's OIDC token can identify the repository, workflow, branch, commit and actor. The collector verifies the token and checks the project identifier. It keeps neither the token, its claims nor the submitted project identifier. A valid token identifies the sender; the sender can still exaggerate a saving.</p>
+<h3 id="retention">What the collector keeps</h3>
+<dl class="facts">
+  <dt>Job records</dt>
+  <dd>35 days after the job's UTC day. A hash of the repository ID and check-run ID identifies the job. The check-run ID comes from the token or the verified reporter header.</dd>
+  <dt>Repository records</dt>
+  <dd>35 days after the last report. A keyed hash of the numeric repository ID survives a rename or transfer.</dd>
+  <dt>Daily sums and totals</dt>
+  <dd>Kept indefinitely without job or repository identifiers. No deletion route removes a record before it expires.</dd>
+</dl>
+
+<h2 id="totals">How the homepage counts savings</h2>
+<p>The <a href="../#totals">homepage</a> shows the last 30 UTC days and the period since launch. Every accepted job counts toward net hours and checks, including the repository's first day. The repository count covers everyone who reported during the 30-day window.</p>
+<ol class="steps">
+  <li><strong>Match the jobs.</strong> For the percentage, use only jobs that supplied complete timings. Each period shows how many qualified.</li>
+  <li><strong>Subtract overhead.</strong> Take the time skips saved in those jobs and subtract Stoop's own time. A negative result means Stoop cost more time than it saved.</li>
+  <li><strong>Divide by the baseline.</strong> Use the sum of those same jobs' <code>baseline_ms</code> values. Longer commands carry more weight. With no positive baseline the page shows no percentage.</li>
+</ol>
+<p>Parallel commands each contribute their own time. A workflow with two jobs running side by side can save more command time than the clock on the workflow shows.</p>
+<h3 id="refresh">When the figures change</h3>
+<p>The page reads <code>/v1/totals</code> on load, 15 seconds after each response while visible, and when you return. It shows when the collector counted the results and marks the last reading stale if a refresh fails.</p>
+<p>The request carries no cookies or credentials. The collector sends <code>no-store</code> for totals and badges, but an intermediary can ignore that directive.</p>
 <h3 id="badge-access">Who can read a badge?</h3>
-<p>Anyone with the unlisted SVG address can see net time saved over the last 30 UTC days, including today and the repository's first day. This applies to private repositories too. The image shows savings after overhead.</p>
-<p>CI claims the address with a token for <code>https://metrics.stoop.build</code>, unless the repository or owner is denied. The address uses a keyed hash of the repository ID. An unknown address returns the same image as a repository with no reports.</p>
-<p>The badge link grants no access to run history. Old <code>/r/</code> links show the same instructions to everyone. The old badge JSON endpoint returns HTTP 410. Copies that someone saved earlier may still exist.</p>
-<p>For an <a href="#hosted-history">enrolled repository</a>, use the report link from its workflow. Private pages and their JSON require a GitHub account with current Actions access. Published public reports open without sign-in.</p>
+<p>Anyone with the unlisted <code>/b/&lt;address&gt;.svg</code> link can see net time saved, even for a private repository. The image includes today. An unknown address gives the same image as a repository with no reports.</p>
+<p>Eligible CI jobs claim a badge with a token for <code>https://metrics.stoop.build</code>. With <code>claim: true</code>, the reporter masks the address in logs and uploads the <code>stoop-badge</code> artifact for one day. Remove that setting once the image is in your README.</p>
+<p>The image link grants no access to history. Old <code>/r/</code> links show the same instructions to everyone. The old JSON address returns HTTP 410. Anyone who saved a copy earlier may still have it.</p>
+
+<h2 id="hosted-history">Optional repository history</h2>
+<p>The <a href="ci.html#ci-report-action">CI report Action</a> keeps the HTML and JSON artifacts on GitHub. Hosted history defaults to <code>publish: 'off'</code>. An App installation alone publishes nothing.</p>
+<dl class="facts">
+  <dt>Public</dt>
+  <dd>Only an enrolled public repository can choose <code>publish: public</code>. Anyone can read a published public report.</dd>
+  <dt>Private</dt>
+  <dd>With <code>publish: private</code>, report pages and JSON require GitHub sign-in and current read access to the repository's Actions runs. Removing the App cuts off access.</dd>
+</dl>
+<h3 id="history-fields">What an enrolled repository publishes</h3>
+<p>Each publication sends one summary per attempt to <code>reports.stoop.build</code>. The report address uses <code>OWNER/REPO</code>. The service stores a hash for name lookup and gets branch and workflow labels from GitHub when you view the report.</p>
+<ul>
+  <li>Numeric repository, owner, installation, workflow and run identifiers, commit SHA, event and ref categories, and PR number when known.</li>
+  <li>Timestamps, outcome, counts and durations. The cost and carbon inputs stay in your browser.</li>
+  <li>Only with <code>publish-commands: 'true'</code>: individual decisions, timings and a truncated, repository-specific hash of each command key. These hashes link repeated commands. Anyone who guesses a key and knows the repository ID can check the guess.</li>
+</ul>
+<p>The payload excludes raw command keys, scripts, file paths, logs and output. Set <code>DO_NOT_TRACK=1</code> on the reporter to block publication. <code>STOOP_REPORT=off</code> controls job metrics separately.</p>
+<p>Reports expire after 90 days. Physical deletion by Firestore can lag expiry. Stopping publication leaves earlier reports in place.</p>
+
 <h2 id="passes">Shared passes</h2>
-<p>Stoop does not host shared passes. Proofs, lists of file paths and captured output files go only to a pass service you deploy yourself. The relay refuses to start against a stoop-owned address. Neither metrics nor hosted history accepts pass uploads.</p>
+<p>Stoop doesn't host shared passes. Proofs, lists of file paths and captured output files go only to a pass service you deploy. The relay refuses to start against a Stoop-owned address. Neither metrics nor hosted history accepts pass uploads.</p>
 <h2 id="provider">Hosting and request metadata</h2>
-<p>Firebase Hosting, Cloud Run and Google infrastructure receive ordinary request metadata. Cloud Run can sample request traces. A project logging exclusion applies to Cloud Run request logs in one sink, not necessarily to other sinks, traces or hosting logs. An empty log sample alone does not prove logging is disabled.</p>
+<p>Firebase Hosting, Cloud Run and Google infrastructure receive ordinary request metadata. Cloud Run can sample request traces. The project excludes Cloud Run request logs from one sink. Other sinks, traces and hosting logs may still contain request metadata, even if a log sample is empty.</p>

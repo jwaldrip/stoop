@@ -91,8 +91,8 @@ const DOCS = [
 // metadata: they do not appear on the pages, whose own descriptions stay in <meta> tags.
 const SUMMARY = {
   home: "Observe a command's tracked inputs and skip it when its proof matches.",
-  "getting-started": "Install stoop and wrap a first command.",
-  "how-it-works": "Overlay observations, proofs, comparisons and recording refusals.",
+  "getting-started": "Install stoop, wrap a command, and ask what would run.",
+  "how-it-works": "The overlay, the Linux tracer fallback, proofs, comparisons and recording refusals.",
   environment: "How environment names count and how to declare them.",
   ci: "CI recipes and proof sharing.",
   cli: "Every command, option, environment variable and exit code.",
@@ -102,6 +102,23 @@ const SUMMARY = {
   faq: "Short answers on safety, speed, caches, monorepos, Node, macOS and prior art.",
   privacy: "What CI reports contain, which ones the collector accepts, and how its public totals and badges count.",
   roadmap: "Where stoop is going and what has shipped.",
+};
+
+// Where each chapter's photograph sits: before the h2 that turns the page to its second
+// topic, so a page opens on its title, contents and first task, and the photograph marks
+// the turn. A docs page with an image must name its heading here; the build fails if the
+// name is missing or no h2 on the page has that id.
+const BREAKS = {
+  "getting-started": "manage",
+  "how-it-works": "compare",
+  environment: "stored",
+  ci: "github-actions",
+  cli: "options",
+  stoopignore: "defaults",
+  "blind-spots": "platform",
+  faq: "node",
+  privacy: "totals",
+  roadmap: "shipped",
 };
 
 // The agent guide is written and owned separately (site/static/AGENTS.md). It is copied
@@ -204,19 +221,39 @@ function docsPage(slug, meta, body) {
   const next = DOCS[i + 1];
   const rail = DOCS.map(([s, t]) =>
     `<li><a href="${s}.html"${s === slug ? ' aria-current="page"' : ""}>${t}</a></li>`).join("\n        ");
-  const img = meta.image
-    ? `<figure><img src="${root}images/${meta.image}.webp" srcset="${root}images/${meta.image}-800.webp 800w, ${root}images/${meta.image}.webp 1536w" sizes="(max-width: 900px) 100vw, 40vw" alt="${meta.alt}" width="1536" height="1024" data-chrome-lightbox></figure>`
-    : "";
-  const sections = [...body.matchAll(/<h2 id="([^"]+)">([\s\S]*?)<\/h2>/g)];
-  const toc = sections.length > 1
-    ? `<div class="toc">
+  let content = body.trim();
+  if (meta.image) {
+    const name = BREAKS[slug];
+    const at = name ? content.indexOf(`<h2 id="${name}">`) : -1;
+    if (at < 0) throw new Error(`docs/${slug}.html has a photograph, so BREAKS must name an h2 on the page to place it before${name ? `; there is no <h2 id="${name}">` : ""}`);
+    const figure = `<figure class="break"><img src="${root}images/${meta.image}.webp" srcset="${root}images/${meta.image}-800.webp 800w, ${root}images/${meta.image}.webp 1536w" sizes="(max-width: 900px) 100vw, (max-width: 1199px) calc(100vw - 17rem), 52rem" alt="${meta.alt}" width="1536" height="1024" loading="lazy" decoding="async" data-chrome-lightbox></figure>`;
+    content = `${content.slice(0, at)}${figure}\n${content.slice(at)}`;
+  }
+  // The page's contents: each h2 with the h3s under it. Wide screens show the list beside
+  // the text; narrower ones fold it into a disclosure above the text, closed until opened.
+  const sections = [];
+  for (const [, level, id, t] of body.matchAll(/<h([23]) id="([^"]+)">([\s\S]*?)<\/h\1>/g)) {
+    if (level === "2" || !sections.length) sections.push({ id, t, level, subs: [] });
+    else sections.at(-1).subs.push({ id, t });
+  }
+  const entry = ({ id, t, subs = [] }) => subs.length
+    ? `<li><a href="#${id}">${t}</a>
+            <ol>
+              ${subs.map((s) => `<li><a href="#${s.id}">${s.t}</a></li>`).join("\n              ")}
+            </ol>
+          </li>`
+    : `<li><a href="#${id}">${t}</a></li>`;
+  const toc = sections.filter((s) => s.level === "2").length > 1
+    ? `<details class="toc" open>
+      <summary>On this page</summary>
       <a class="toc-top" href="#main">${meta.title}</a>
       <nav aria-label="On this page" data-chrome-toc>
         <ol>
-          ${sections.map(([, id, t]) => `<li><a href="#${id}">${t}</a></li>`).join("\n          ")}
+          ${sections.map(entry).join("\n          ")}
         </ol>
       </nav>
-    </div>`
+    </details>
+    <script>{const d=document.currentScript.previousElementSibling,m=matchMedia("(max-width: 1199px)"),f=()=>{d.open=!m.matches};f();m.addEventListener("change",f)}</script>`
     : "";
   return `${head({ title: `${meta.title} · stoop`, description: meta.description, root, canonical: `docs/${slug}.html`, markdown: `${SITE}/docs/${slug}.md` })}
 <body>
@@ -246,17 +283,16 @@ function docsPage(slug, meta, body) {
         <h1>${meta.title}</h1>
         <p class="lede">${meta.lede}</p>
       </div>
-      ${img}
     </header>
     <div class="leaf">
+      ${toc}
       <article class="prose">
-${body.trim()}
+${content}
         <nav class="next" aria-label="Pages">
           ${prev ? `<a class="prev-page" rel="prev" href="${prev[0]}.html"><span aria-hidden="true">←</span> ${prev[1]}</a>` : `<a class="prev-page" href="${root}index.html"><span aria-hidden="true">←</span> stoop</a>`}
           ${next ? `<a class="next-page" rel="next" href="${next[0]}.html">${next[1]} <span aria-hidden="true">→</span></a>` : ""}
         </nav>
       </article>
-      ${toc}
     </div>
     <footer class="made"><a class="maker" href="https://withbushido.ai" aria-label="The Bushido Collective" title="The Bushido Collective"><span class="seal" aria-hidden="true"></span></a></footer>
   </main>

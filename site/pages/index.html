@@ -30,7 +30,7 @@
   <div class="hero">
     <div class="pitch">
       <h1>Run only what <em>matters.</em></h1>
-      <p class="lede"><strong>stoop</strong> wraps a command and observes the tracked files it uses. The next time, if its proof still matches, it skips the command. Otherwise it runs and records again when it can.</p>
+      <p class="lede"><strong>stoop</strong> records which tracked files a command reads. The next time you run it, Stoop checks whether a previous pass still holds. If it does, Stoop skips the command.</p>
       <div class="install" data-tabs>
         <div role="tablist" aria-label="Install">
           <button role="tab" id="i1" aria-controls="ip1" aria-selected="true">Linux and macOS</button>
@@ -95,7 +95,7 @@ proof 1 (0s ago):
 <section class="bench" id="numbers">
   <div>
     <h2>The same command, twice.</h2>
-    <p>The transcript above reads a tracked file through the overlay. The <a href="https://github.com/jwaldrip/stoop/blob/main/docs/overlay-measurements.md">overlay measurements</a> show the measured workloads.</p>
+    <p>Here <code>cat</code> reads one tracked file through the overlay. See <a href="https://github.com/jwaldrip/stoop/blob/main/docs/overlay-measurements.md">how the overlay performs on other workloads</a>.</p>
   </div>
   <div class="runs">
     <div class="measure"><p class="t">Run</p><p>The first command reads the file and records a proof.</p></div>
@@ -107,10 +107,9 @@ proof 1 (0s ago):
 <section class="flock" id="why">
   <img src="images/02-murmuration.webp" srcset="images/02-murmuration-800.webp 800w, images/02-murmuration.webp 1536w" sizes="100vw" width="1536" height="1024" loading="lazy" alt="A murmuration of thousands of starlings over a frosted marsh, and one peregrine diving at a single bird at its edge." data-chrome-lightbox>
   <div class="over">
-    <h2>Most of a pipeline has nothing new to say.</h2>
+    <h2>Run the checks that changed.</h2>
     <div>
-      <p>CI reruns every step on every push. Most of those steps read the same files they read last time and reach the same answer. When agents push all day, that waste compounds.</p>
-      <p>stoop picks out the step whose inputs moved and lets the rest stay folded.</p>
+      <p>Edit a file that only the linter reads. Stoop reruns the lint command. The test command can reuse its pass if its own inputs and outputs still match.</p>
     </div>
   </div>
 </section>
@@ -119,8 +118,8 @@ proof 1 (0s ago):
   <div class="top">
     <img src="images/03-ledge-800.webp" srcset="images/03-ledge-800.webp 800w, images/03-ledge.webp 1536w" sizes="(max-width: 900px) 100vw, 55vw" width="1536" height="1024" loading="lazy" alt="A peregrine on a limestone ledge, eye fixed on the valley far below." data-chrome-lightbox>
     <div>
-      <h2>It watches what commands read.</h2>
-      <p>Declared inputs drift. Someone adds a config file or a script reads an environment variable, and the cache key never hears about it. stoop observes the tracked files a command reads through its mount.</p>
+      <h2>See what a command reads.</h2>
+      <p>A cache key can miss a new config file or an environment variable. stoop observes tracked files a command reads through its mount and checks relevant environment values.</p>
     </div>
   </div>
   <div class="beats" data-tabs>
@@ -128,7 +127,7 @@ proof 1 (0s ago):
       <button role="tab" id="b1" aria-controls="q1" aria-selected="true"><span class="n">01</span><span><b>Watch</b><span class="d">Repository requests through a filesystem overlay.</span></span></button>
       <button role="tab" id="b2" aria-controls="q2" aria-selected="false" tabindex="-1"><span class="n">02</span><span><b>Record</b><span class="d">A proof of the passing run's tracked inputs.</span></span></button>
       <button role="tab" id="b3" aria-controls="q3" aria-selected="false" tabindex="-1"><span class="n">03</span><span><b>Compare</b><span class="d">Check recorded inputs; skip only on a match.</span></span></button>
-      <button role="tab" id="b4" aria-controls="q4" aria-selected="false" tabindex="-1"><span class="n">04</span><span><b>When unsure, run</b><span class="d">A rerun is cheap. A missed failure is not.</span></span></button>
+      <button role="tab" id="b4" aria-controls="q4" aria-selected="false" tabindex="-1"><span class="n">04</span><span><b>When unsure, run</b><span class="d">Run when a proof cannot support a skip.</span></span></button>
     </div>
     <div class="panels">
       <div class="panel" role="tabpanel" id="q1" aria-labelledby="b1">
@@ -156,7 +155,7 @@ proof 1 (0s ago):
       </div>
       <div class="panel" role="tabpanel" id="q3" aria-labelledby="b3">
         <h3 class="vh">Compare</h3>
-        <p>Next time it hashes the same paths. If inputs and environment match and outputs are in place or eligible for restore, the command is skipped. <code>stoop explain</code> says what would happen without running anything, and exits 1 when it would run.</p>
+        <p>Stoop skips when inputs and environment match and outputs are in place or restorable. <code>stoop explain</code> checks local proofs without launching the command. It can run configured probes and exits 1 when the command would run.</p>
         <div class="term" data-title="overlay on Linux, exit 1" role="img" aria-label="After an edit to sample.txt, stoop explain names the changed file and says the command would run.">
           <div class="cmd">printf "changed\n" &gt; sample.txt</div>
           <div class="cmd">stoop explain --key demo -- cat sample.txt</div>
@@ -170,8 +169,8 @@ proof 1 (0s ago):
       </div>
       <div class="panel" role="tabpanel" id="q4" aria-labelledby="b4">
         <h3 class="vh">When unsure, run</h3>
-        <p>A missing or expired proof makes the command run. A clean pre-mount refusal runs the command once without a proof, unsafe observations prevent recording, and an uncertain launch or teardown failure does not retry and can return 1 without a proof.</p>
-        <p>Network activity is outside the overlay. A network-dependent command can still be recorded and skipped, so use a probe when its result depends on external state.</p>
+        <p>A missing or expired proof makes the command run. If the overlay cannot start before launch, Linux x86-64 and arm64 try a tracer. If no observer starts, the command runs once without a proof. An uncertain launch or teardown is never retried and can return 1.</p>
+        <p>The overlay doesn't track network traffic. If the tracer sees a network or local service connection, it won't record a proof unless you allow it or supply a probe. Use a probe to check external state.</p>
         <p><a href="docs/blind-spots.html">Blind spots and how to cover them</a></p>
       </div>
     </div>
@@ -184,24 +183,25 @@ proof 1 (0s ago):
     <div class="head">
       <h2>CI totals</h2>
       <div>
-        <p>Stoop reads the latest totals from participating GitHub Actions workflows when this page loads and refreshes them every 15 seconds while it is visible. Every accepted job counts, including a repository's first day.</p>
-        <p class="self">Jobs report their own counts and timings for wrapped commands. Runner setup and checkout are excluded. GitHub verifies the sender, not the measurements.</p>
+        <p>These totals come from participating GitHub Actions workflows. Every accepted job counts, including a repository's first day. The percentage compares net savings with estimated command time without Stoop, using only jobs with complete timings.</p>
+        <p class="self">Jobs report their own timings. Runner setup and checkout are excluded. GitHub verifies the sender, not the measurements. Totals refresh every 15 seconds while the page is visible.</p>
       </div>
     </div>
     <div class="board" data-live="totals"{{collector}}><noscript><p>These totals are read with JavaScript.</p></noscript></div>
 
     <div class="facts">
-      <h3>How a number gets here.</h3>
-      <div class="fact"><h4>Reported at job end</h4><p>On github.com Actions, stoop reports counts by default at the end of the job. <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> stops reporting when set on the job and its reporter. Developer machines do not report by default.</p></div>
-      <div class="fact"><h4>Signed by GitHub</h4><p>The collector takes reports with a GitHub Actions OIDC token from repositories unless their repository or owner is denied. The token identifies the job, not the truth of its counts. Each job's own GitHub log and summary still show those counts.</p></div>
-      <div class="fact"><h4>No raw token kept</h4><p>The collector keeps hashed repository and job identifiers under expiry policies, never the token or its claims. A report one workflow sends for another job names that job's check-run ID, hashed the same way.</p></div>
-      <div class="fact"><h4>What is on</h4><p>Authenticated GitHub Actions reports, badge claims, totals and badge reads are on. Developer reports and deletion are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
+      <h3>How reporting works.</h3>
+      <div class="fact"><h4>Reporting controls</h4><p>On GitHub.com, Actions jobs report counts at the end by default. <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> stops reporting when set on the job and its reporter. Developer machines don't report by default.</p></div>
+      <div class="fact"><h4>Who can report</h4><p>The collector accepts a GitHub Actions OIDC token unless it denies the repository or owner. You can check each job's counts in its GitHub log and summary.</p></div>
+      <div class="fact"><h4>What Stoop keeps</h4><p>Stoop keeps hashes of repository and job IDs until they expire. It hashes the source job's check-run ID the same way when another workflow sends the report. It discards the token and its claims.</p></div>
+      <div class="fact"><h4>Available today</h4><p>Actions jobs can submit counts and claim badges. Anyone can read the totals or a linked badge. Developer reports and deletion are off. <a href="docs/privacy.html">Metrics privacy</a></p></div>
     </div>
 
     <div class="badges">
       <div>
-        <h3>A badge for a README.</h3>
-        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied. Anyone with the image link can see that figure, even for a private repository. The link grants no access to run history.</p>
+        <h3>README badges.</h3>
+        <p>A badge shows one repository's net time saved over the last 30 UTC days, its first day included. A repository's CI can claim its unlisted address unless the repository or owner is denied.</p>
+        <p>Anyone with the image link can see that figure, even for a private repository. The link grants no access to run history.</p>
       </div>
       <figure>
         <ul class="samples">
@@ -209,7 +209,7 @@ proof 1 (0s ago):
           <li><img src="images/badges/sample-ci-none.svg" width="140" height="20" alt="Sample badge: stoop, no reports yet"></li>
           <li><img src="images/badges/sample-local-saving.svg" width="158" height="20" alt="Sample badge: stoop local, 42m saved, 30d"></li>
         </ul>
-        <figcaption>Samples: the collector's badge code drew these from made-up values. They are not any project's numbers.</figcaption>
+        <figcaption>The badge renderer uses sample data here, not any project's numbers.</figcaption>
       </figure>
     </div>
   </div>
@@ -274,7 +274,7 @@ proof 1 (0s ago):
     </figure>
     <dl class="blind">
       <dt>The network</dt>
-      <dd>A network-dependent run can be recorded and skipped. Use a probe to check the external state it depends on.</dd>
+      <dd>The overlay does not track network activity, so a network-dependent run can be recorded and skipped. Use a probe to check the external state it depends on.</dd>
       <dt>The clock and randomness</dt>
       <dd>Invisible to the overlay. Proofs expire after 7 days, and <code>STOOP_FULL=1</code> re-proves everything.</dd>
       <dt>Files outside the repository</dt>
@@ -287,7 +287,7 @@ proof 1 (0s ago):
 <section class="against" id="compared">
   <div class="intro">
     <h2>Declared inputs, observed inputs.</h2>
-    <p>Build caches have to know what a task depends on. Most are told. stoop finds out. Other tools offer task graphs and, in Bazel's case, remote execution. stoop restores the outputs a command creates. It is one binary around one command, and it sits happily inside any of them.</p>
+    <p>Build caches need to know a task's dependencies. stoop observes them through the overlay and restores outputs a command creates. Other tools offer task graphs and, in Bazel's case, remote execution. stoop wraps a command and can run alongside them.</p>
   </div>
   <table>
     <thead><tr><th scope="col">Tool</th><th scope="col">How it learns what a task depends on</th><th scope="col">What you keep current</th></tr></thead>
@@ -296,7 +296,7 @@ proof 1 (0s ago):
       <tr><th scope="row">Nx</th><td>Hashes a target's inputs: file sets, runtime values and environment variables named in <code>nx.json</code> or project config. <a class="src" href="https://nx.dev/docs/reference/inputs">nx.dev</a></td><td><code>inputs</code> and <code>namedInputs</code></td></tr>
       <tr><th scope="row">Turborepo</th><td>By default hashes every git-tracked file in the package; the <code>inputs</code> key narrows it. <a class="src" href="https://turborepo.dev/docs/crafting-your-repository/configuring-tasks">turborepo.dev</a></td><td><code>inputs</code> globs</td></tr>
       <tr><th scope="row">actions/cache</th><td>You compose the key, usually from <code>hashFiles()</code> over globs you choose. <a class="src" href="https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching">docs.github.com</a></td><td>The key expression</td></tr>
-      <tr class="us"><th scope="row">stoop</th><td>Observes tracked files and names accessed through its overlay.</td><td>Nothing. A <code>.stoopignore</code> for noise, if you want one.</td></tr>
+      <tr class="us"><th scope="row">stoop</th><td>Observes tracked files and names accessed through its overlay.</td><td>Use <code>.stoopignore</code> for noise when needed.</td></tr>
     </tbody>
   </table>
 </section>
@@ -326,8 +326,8 @@ proof 1 (0s ago):
 
 <section class="ahead" id="ahead">
   <div>
-    <h2>Still learning to fly.</h2>
-    <p>Today a skip needs byte-equal inputs. The roadmap loosens that one careful step at a time.</p>
+    <h2>On the roadmap.</h2>
+    <p>Skips currently require byte-equal inputs. The roadmap explores ways to recognize changes that don't affect a result.</p>
     <ol>
       <li><strong>Executable hashing.</strong> Hash executables by what loads, ignoring build ids, timestamps and debug sections.</li>
       <li><strong>Normalized source.</strong> Ignore comment and whitespace edits, per language, keeping directives that change behavior.</li>

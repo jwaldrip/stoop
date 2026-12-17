@@ -22,17 +22,17 @@ Proofs are specific to their operating system, architecture, overlay version and
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
-Failed recording runs normally retain prior proofs. A failed forced run with a matching proof drops the key's local proofs; `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated. The action sets the switch for record-role jobs using the binary in on or shadow mode.
+Failed recording runs normally retain prior proofs. A failed forced run with a matching proof drops the key's local proofs; `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated. The action sets the switch for record-role jobs using the binary in on mode.
 
 ## Workflow setup and shard identity
 
 `stoop ci setup` previews a diff and lists job and command keys. `--write` applies the edit. `--check` exits 1 if setup would change the file and 2 for invalid input. Restrict it with `--workflow .github/workflows/ci.yml`, select an existing release commit with `--action-ref SHA`, or let `gh` resolve the installed release. Use `--format json` for the inventory. `--plan-job` and `--plan-runner` select the planner job ID and runner. The default planner needs read access to contents and Actions.
 
-The Action accepts `matrix: ${{ toJSON(matrix) }}` and `identity-env:` (one name per line). For a dynamic matrix containing changing metadata, use a stable unique dimension like `matrix: ${{ toJSON(matrix.leg.id) }}`. Pass `--matrix JOB=FILE` to inspect a supplied universe, for example `{"include":[{"leg":{"id":"test-1-of-5"}}]}`. Setup never executes a matrix producer. It only rewrites the scheduling of simple, independent checks with immutable action pins. By default it keeps every existing matrix check context. Only specify `--optional-matrix JOB` when none of the legs are required. Review exclusions and the shell change before committing. Do not use automatic job skips on required checks.
+The Action accepts `matrix: ${{ toJSON(matrix) }}` and `identity-env:` (one name per line). For a dynamic matrix containing changing metadata, use a stable unique dimension like `matrix: ${{ toJSON(matrix.leg.id) }}`. Pass `--matrix JOB=FILE` to inspect a supplied universe, for example `{"include":[{"leg":{"id":"test-1-of-5"}}]}`. Setup never executes a matrix producer. It only rewrites the scheduling of simple, independent checks with immutable action pins. By default it keeps every existing matrix check context. Only specify `--optional-matrix JOB` when none of the legs are required. Review exclusions and the shell change before committing. Require a separate aggregate that verifies the plan and every scheduled check.
 
 `stoop run`, `stoop explain` and `stoop sh` accept repeated `--identity-env NAME` and the newline list `STOOP_IDENTITY_ENV`. Values enter the key as a digest, with missing and empty distinct. Use stable, non-secret names. `STOOP_MATRIX` is JSON. These dimensions partition even an explicit key and leave input validation in place. Setup infers the standard Actions checkout URL from a GitHub origin or `--repository OWNER/REPO`. Without one it reports unscoped base keys. A runtime glob or variable in `stoop run` arguments can prevent a preview. The report marks those keys unresolved.
 
-`stoop plan --ci --format github` emits `skip` and a plan `report`. A literal matrix uses its original expression unless Stoop supplies a filtered `matrix-JOB`. For a generated matrix, pass `--matrix JOB=FILE` with every entry in `include`. Stoop emits the remaining entries, or puts the whole job in `skip` when none remain. A missing universe fails the plan before it writes any outputs. `--what-if` keeps all work and reports what could skip.
+`stoop plan --ci --format github` emits `skip` and a plan `report`. A literal matrix uses its original expression unless Stoop supplies a filtered `matrix-JOB`. For a generated matrix, pass `--matrix JOB=FILE` with every entry in `include`. Stoop emits the remaining entries, or puts the whole job in `skip` when none remain. A missing universe fails the plan before it writes any outputs.
 
 Set `STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}` on each dynamic job so its recording binds the complete entry, independently of the command key. Use `--neutral-setup JOB` only if it is safe to omit setup and reporting with the check. List their tracked inputs with `--setup-input PATH` for each file or directory. Stoop compares committed paths, modes and contents. Missing or changed inputs keep the work. Declare a custom runner with `--runner LABEL=linux/x86_64` only for a pool with a single platform.
 
@@ -52,7 +52,7 @@ The savings total combines verified omissions and skips inside jobs. Missing evi
 
 ## Experimental job planning
 
-`stoop plan` can evaluate recorded job proofs before other runners start. **Do not enable plan-skips in workflow gates yet.** At recording, stoop compares each downloaded action tree with the runner's copy and follows nested composite refs. At planning, it resolves refs and downloads the trees again; a moved ref, changed content, or failed verification makes the job run. `STOOP_STRICT_ACTIONS=1` also makes floating remote refs unplannable.
+`stoop plan` can evaluate recorded job proofs before other runners start. At recording, stoop compares each downloaded action tree with the runner's copy and follows nested composite refs. At planning, it resolves refs and downloads the trees again; a moved ref, changed content, or failed verification makes the job run. `STOOP_STRICT_ACTIONS=1` also makes floating remote refs unplannable.
 
 The action check is a snapshot. It covers committed files, including committed `node_modules`, but not dependencies installed or modified later, the runner's tool cache, preinstalled actions, or tools downloaded by actions. Reusable-workflow jobs remain unplannable.
 
@@ -88,17 +88,22 @@ Without a pinned version, the installer finds the latest GitHub release. It plac
 
 The SHA-256 check detects corruption and a tampered mirror, but a compromised release could replace both the archive and its checksum. When `gh` is installed, the installer verifies GitHub build provenance; otherwise it reports that the check was skipped. Provenance identifies the build, not whether its source is safe. `curl | sh` trusts the domain and TLS to deliver the installer.
 
-## Observers
+## How Stoop records a run
 
-stoop records through the overlay and, on Linux x86-64 and arm64, falls back to the ptrace tracer when the overlay cannot start: no user namespaces, no `/dev/fuse`, a masked `/proc`, or a mount that still refuses writes for the command's user. The tracer needs no mount and no privilege. stoop says on stderr when it used the tracer. It does not try the tracer for a command that does not exist, and a command that is already running is never restarted under it.
+Run `stoop run -- COMMAND`. Stoop mounts the checkout through a filesystem overlay so it can see which files the command reads. Use `stoop doctor` if the overlay won't start.
 
-A proof names the observer that made it, and is read only by that observer: a tracer proof is `provenance changed` to the overlay and the reverse. `--observer overlay` turns the fallback off, `--observer ptrace` forces it, and `stoop doctor` reports whether each is available. The tracer observes system calls, not the overlay's view of the checkout, so it follows the same input rules but has its own blind spots, including network connections, which stop it recording unless `--allow-network` is set. A command sees its signals untouched under the tracer: a SIGSTOP stops it, a SIGCONT resumes it, and a SIGTRAP it raises kills it, as they do untraced. The one difference visible from outside is that `ps` shows a stopped process as `t`, stopped by a tracer, instead of `T`.
+On Linux x86-64 and arm64, a container might lack user namespaces or `/dev/fuse`, mask `/proc`, or refuse writes through the mount. If no overlay tier can start, Stoop can record system calls with ptrace instead. This fallback needs no mount. Stoop reports it on stderr unless you use `--quiet`.
+
+- A missing executable doesn't trigger fallback. Stoop never restarts a command that already ran.
+- The overlay doesn't observe network traffic. With ptrace, network and local-service connections prevent recording unless you supply a `--probe` or `--allow-network`.
+- A proof identifies what recorded it. The planner needs an overlay proof to leave work out before a job starts. See [diagnostic overrides](https://stoop.build/docs/cli.html#opt-observer).
+- Under ptrace, SIGSTOP stops the command, SIGCONT resumes it and SIGTRAP has its usual effect. A stopped process appears in `ps` as `t` (traced) rather than `T`.
 
 ## Sharing proofs across refs
 
 The GitHub Action shares successful commands between runs of the same repository through workflow artifacts (see the [CI recipes](https://stoop.build/docs/ci.html#relay)). The publishing branch, workflow and job are not command inputs unless the command depends on their names. The receiver compares the actual invocation and proof, including the working directory, matrix, observed reads, environment, probes and required results. No minimum duration applies.
 
-On Linux a command in an overlay PID namespace can finish early if another run publishes a matching pass. The launcher only stops its own command, before any observed mutation or forwarded output. A command that could consume stdin or another inherited stream finishes normally, as do forced runs, shadow runs and unsupported launchers. The receiver checks the pass again after it confirms teardown, restores required outputs and replays the log. The ledger records `exited-early` separately from `skipped`. Keep commands with external side effects outside stoop.
+On Linux a command in an overlay PID namespace can finish early if another run publishes a matching pass. The launcher only stops its own command, before any observed mutation or forwarded output. A command that could consume stdin or another inherited stream finishes normally, as do forced runs and unsupported launchers. The receiver checks the pass again after it confirms teardown, restores required outputs and replays the log. The ledger records `exited-early` separately from `skipped`. Keep commands with external side effects outside stoop.
 
 Other integrations can use the same commands:
 

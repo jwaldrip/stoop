@@ -49,28 +49,39 @@
 
     if (targets.length === 0) return;
 
-    const observer = new IntersectionObserver(
-      entries => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) {
-            for (const item of targets) {
-              if (item.el === entry.target) {
-                item.link.classList.add("active");
-                item.link.setAttribute("aria-current", "true");
-              } else {
-                item.link.classList.remove("active");
-                item.link.removeAttribute("aria-current");
-              }
-            }
-          }
-        }
-      },
-      { rootMargin: "-15% 0px -75% 0px" }
-    );
+    // A direct link can land between headings, e.g. on an option in a long list.
+    // Find the last heading above the reading line even if none is in view.
+    let current;
+    function update() {
+      const line = window.innerHeight * 0.15;
+      let lo = 0;
+      let hi = targets.length;
+      while (lo + 1 < hi) {
+        const mid = (lo + hi) >> 1;
+        if (targets[mid].el.getBoundingClientRect().top <= line) lo = mid;
+        else hi = mid;
+      }
+      const next = targets[lo].link;
+      if (next === current) return;
+      current?.classList.remove("active");
+      current?.removeAttribute("aria-current");
+      current = next;
+      current.classList.add("active");
+      current.setAttribute("aria-current", "true");
 
-    for (const item of targets) {
-      observer.observe(item.el);
+      // Only scroll the sidebar. Scrolling the document would steal the anchor.
+      const panel = toc.closest("details");
+      if (panel?.open && panel.scrollHeight > panel.clientHeight) {
+        const top = current.getBoundingClientRect().top - panel.getBoundingClientRect().top;
+        if (top < 0 || top + current.offsetHeight > panel.clientHeight) {
+          panel.scrollTop += top - panel.clientHeight / 2;
+        }
+      }
     }
+    window.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    window.addEventListener("pageshow", update);
+    update();
   }
 
   function initLightbox() {

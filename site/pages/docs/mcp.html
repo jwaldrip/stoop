@@ -71,10 +71,15 @@ omp plugin install stoop@stoop</code></pre>
   <li><code>timed_out</code>, which is set when the command was killed at <code>timeout_s</code> seconds (default 600, at most 3600);</li>
   <li><code>stdout</code> and <code>stderr</code>, each the last 32 KiB of output with the true byte total and a <code>truncated</code> flag.</li>
 </ul>
-<p>The decision comes from stoop itself, over a status descriptor that stoop closes before the command starts, so the command does not inherit it. The command cannot forge a skip by printing one, and its output is never parsed for a decision. On Linux, a command that deliberately opens stoop's descriptor through <code>/proc</code> can still write a line. Closing that path needs a per-run secret, which this version does not have. A command that exits non-zero keeps its output in the result, and the call is a tool error, so the model sees the failure with its data attached. The command runs with your permissions and environment, as <code>stoop run</code> would run it. Its stdin is empty, so it cannot read the protocol stream. The argument list is passed as argv and never through a shell.</p>
-<p>Stopping works in three ways. A cancelled request kills the command's whole process group and sends no reply. Closing the server's stdin cancels the call in flight, drops what is queued, and exits 0. SIGTERM, SIGINT and SIGHUP kill the command's process group and exit. If the server is killed with SIGKILL, a watchdog shell that holds a heartbeat pipe kills the group when the pipe closes. The watchdog covers the cases a signal handler cannot. One gap remains: the server records a command's process group just after it starts the command, so a SIGKILL in that instant leaves that one command running.</p>
-<p>The underlying <code>stoop run --status-fd</code> report includes <code>restored: {"entries": N, "bytes": B}</code> after a restore. The MCP server clears <code>STOOP_RESTORE</code>, <code>STOOP_OUTPUTS_STORE</code> and <code>STOOP_OUTPUTS_RELAY</code> when starting its child, declares no restore roots and sets <code>STOOP_NO_OUTPUTS=1</code>, so its run tool does not request this behavior.</p>
-<p>The MCP run tool sets <code>STOOP_NO_OUTPUTS=1</code>, so it records and replays no log.</p>
+<p>Stoop reports the decision over a status descriptor it closes before starting the command. Output is never parsed for a decision, so printing a skip cannot forge one. On Linux, a command that deliberately opens the descriptor through <code>/proc</code> can still write a line. Closing that path needs a per-run secret, which this version does not have.</p>
+<p>A non-zero exit keeps the output in the result and returns a tool error. The command runs with your permissions and environment. Its stdin is empty, and arguments pass as argv, never through a shell.</p>
+<p>Stopping a command:</p>
+<ul>
+  <li>A cancelled request kills the process group and sends no reply. Closing server stdin cancels the active call, drops queued calls and exits 0.</li>
+  <li>SIGTERM, SIGINT and SIGHUP kill the process group and exit. After SIGKILL, a watchdog shell kills the group when its heartbeat pipe closes.</li>
+  <li>The server records the process group just after starting the command. A SIGKILL in that instant leaves that command running.</li>
+</ul>
+<p>The underlying <code>stoop run --status-fd</code> report includes <code>restored: {"entries": N, "bytes": B}</code> after a restore. The MCP server clears <code>STOOP_RESTORE</code>, <code>STOOP_OUTPUTS_STORE</code> and <code>STOOP_OUTPUTS_RELAY</code>, declares no restore roots and sets <code>STOOP_NO_OUTPUTS=1</code>. Its run tool does not request a restore or record and replay a log.</p>
 
 <h2 id="safety">Scope and safety</h2>
 <ul>
@@ -100,8 +105,14 @@ omp plugin install stoop@stoop</code></pre>
 
 <h2 id="protocol">Protocol versions and errors</h2>
 <p>In <code>2026-07-28</code> responses, Stoop sets <code>ttlMs: 0</code> and <code>cacheScope: "private"</code> on discovery, lists and resource reads. These responses depend on the session and local proofs, which can change at any time.</p>
-<p>The server speaks the newest revision of the Model Context Protocol, <code>2026-07-28</code>, where every request carries its protocol version and capabilities in <code>_meta</code>, and results carry a <code>resultType</code>. It also answers the legacy <code>2025-11-25</code> and <code>2025-06-18</code> revisions after an <code>initialize</code> handshake. A client that sends <code>initialize</code> with a version it does not know is answered with the latest legacy version. Probes with <code>server/discover</code> work with or without <code>_meta</code>.</p>
-<p>A request for a version the server does not support gets error <code>-32022</code> with the list it does support. Unknown methods get <code>-32601</code>. Malformed parameters get <code>-32602</code>, and so do a <code>params</code> value that is not an object, an unknown tool, and an argument name a tool does not take. Malformed JSON gets <code>-32700</code>. The protocol no longer defines JSON-RPC batches, so an array gets <code>-32600</code>. A missing argument, or a value that is the wrong type or out of range, is a tool error, which the model can correct.</p>
+<p>The server supports MCP revision <code>2026-07-28</code>, where requests carry protocol version and capabilities in <code>_meta</code> and results carry a <code>resultType</code>. It also answers legacy <code>2025-11-25</code> and <code>2025-06-18</code> requests after an <code>initialize</code> handshake. Unknown initialization versions receive the latest legacy version. <code>server/discover</code> works with or without <code>_meta</code>.</p>
+<ul>
+  <li><code>-32022</code>: unsupported version, with the supported versions listed.</li>
+  <li><code>-32601</code>: unknown method.</li>
+  <li><code>-32602</code>: malformed parameters, a non-object <code>params</code>, an unknown tool or an unrecognized argument name.</li>
+  <li><code>-32700</code>: malformed JSON. <code>-32600</code>: an array, since the protocol no longer defines JSON-RPC batches.</li>
+  <li>A missing argument or a value of the wrong type or outside its range returns a tool error that the model can correct.</li>
+</ul>
 
 <h2 id="flags">Flags</h2>
 <dl>

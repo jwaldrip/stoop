@@ -535,8 +535,8 @@ fn a_failing_step_publishes_a_failed_record() {
 }
 
 #[test]
-fn shadow_shell_never_opens_or_publishes_a_job_journal() {
-    let w = Ws::new("shadow-no-journal", &["true\n"]);
+fn stale_shadow_shell_records_the_forced_run() {
+    let w = Ws::new("stale-shadow-journal", &["true\n"]);
     let output = w
         .command("true\n", "1")
         .env("STOOP_SHADOW", "1")
@@ -547,16 +547,9 @@ fn shadow_shell_never_opens_or_publishes_a_job_journal() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    for name in ["journal.json", "journal.lock", "journal.blocked"] {
-        assert!(
-            !w.temp.join("stoop").join(name).exists(),
-            "shadow shell created journal state: {name}"
-        );
-    }
-    assert!(
-        w.records().is_empty(),
-        "shadow shell published a job record"
-    );
+    let records = w.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["records"][0]["status"], "passed");
 }
 #[test]
 fn an_empty_sync_write_publishes_nothing() {

@@ -106325,7 +106325,7 @@ function resolveMode(input, scope) {
     warning: `invalid mode "${input}": ${reason}; stoop is off for this job`
   });
   if (input.trim() === "") return { mode: "on" };
-  const valid = /* @__PURE__ */ new Set(["on", "shadow", "off"]);
+  const valid = /* @__PURE__ */ new Set(["on", "off"]);
   const overrides = /* @__PURE__ */ new Map();
   let defaultMode;
   for (const raw of input.split(",")) {
@@ -115138,7 +115138,6 @@ function exportEnvironment(coreApi, env, state3) {
   set("STOOP_LOOKUP_TIMEOUT", `${state3.lookupTimeout}s`);
   set("STOOP_LEARN_VOLATILE", "0");
   if (state3.role === "check") set("STOOP_NO_RECORD", "1");
-  if (state3.mode === "shadow") set("STOOP_SHADOW", "1");
   if (state3.mode === "off") set("STOOP_OFF", "1");
   if (state3.full) set("STOOP_FULL", "1");
   if (state3.role === "record" && state3.mode !== "off" && !state3.shim) set("STOOP_DROP_ON_FAILURE", "1");

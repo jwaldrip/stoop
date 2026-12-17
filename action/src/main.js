@@ -320,7 +320,6 @@ function exportEnvironment(coreApi, env, state) {
   set('STOOP_LOOKUP_TIMEOUT', `${state.lookupTimeout}s`);
   set('STOOP_LEARN_VOLATILE', '0');
   if (state.role === 'check') set('STOOP_NO_RECORD', '1');
-  if (state.mode === 'shadow') set('STOOP_SHADOW', '1');
   if (state.mode === 'off') set('STOOP_OFF', '1');
   if (state.full) set('STOOP_FULL', '1');
   if (state.role === 'record' && state.mode !== 'off' && !state.shim) set('STOOP_DROP_ON_FAILURE', '1');
