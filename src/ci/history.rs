@@ -5,6 +5,7 @@
 //! output are never displayed.
 
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
@@ -17,6 +18,7 @@ pub(crate) struct PastJob {
     pub attempt: u64,
     pub job_id: u64,
     pub sha: String,
+    pub pr_head: Option<String>,
     pub name: String,
     pub url: String,
     pub success: bool,
@@ -29,6 +31,85 @@ const PER_PAGE: usize = 100;
 const MAX_RUN_PAGES: usize = 5;
 const MAX_JOB_PAGES: usize = 5;
 const MAX_SOURCE_RUNS: usize = 8;
+const BUDGET_EXHAUSTED: &str = "GitHub request budget exhausted";
+
+/// Shared across all history, source-tree and log requests in one plan.
+pub(crate) struct Budget {
+    managed: bool,
+    remaining: Cell<u64>,
+}
+
+impl Budget {
+    pub(crate) fn new(managed: bool, deadline: Instant) -> Result<Self, String> {
+        Self::new_with(managed, || {
+            let bytes = get("/rate_limit", deadline, true)?;
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid GitHub rate limit".into())
+        })
+    }
+
+    fn new_with<F>(managed: bool, fetch: F) -> Result<Self, String>
+    where
+        F: FnOnce() -> Result<Value, String>,
+    {
+        if !managed {
+            return Ok(Self {
+                managed,
+                remaining: Cell::new(0),
+            });
+        }
+        let response = fetch().map_err(|err| {
+            if err.contains("rate limited") {
+                BUDGET_EXHAUSTED.to_owned()
+            } else {
+                err
+            }
+        })?;
+        let core = response
+            .get("resources")
+            .and_then(|v| v.get("core"))
+            .ok_or("Invalid GitHub rate limit")?;
+        let limit = core
+            .get("limit")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .ok_or("Invalid GitHub rate limit")?;
+        let remaining = core
+            .get("remaining")
+            .and_then(Value::as_u64)
+            .filter(|n| *n <= limit)
+            .ok_or("Invalid GitHub rate limit")?;
+        let reserve = limit / 2 + limit % 2;
+        Ok(Self {
+            managed,
+            remaining: Cell::new(remaining.saturating_sub(reserve).min(400)),
+        })
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.managed && self.remaining.get() == 0
+    }
+
+    fn request<T>(&self, fetch: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        if self.managed {
+            let left = self.remaining.get();
+            if left == 0 {
+                return Err(BUDGET_EXHAUSTED.into());
+            }
+            self.remaining.set(left - 1);
+        }
+        let result = fetch();
+        if self.managed
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("rate limited"))
+        {
+            self.remaining.set(0);
+            return Err(BUDGET_EXHAUSTED.into());
+        }
+        result
+    }
+}
 
 struct GhChild(Child);
 impl Drop for GhChild {
@@ -83,7 +164,10 @@ fn request_failure(endpoint: &str, bytes: &[u8]) -> String {
     };
     let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
     let message = body["message"].as_str().unwrap_or_default();
-    let cause = if message.contains("rate limit") || body["status"] == "429" {
+    let cause = if message.to_ascii_lowercase().contains("rate limit")
+        || body["status"] == "429"
+        || body["status"].as_u64() == Some(429)
+    {
         "rate limited"
     } else {
         match body["status"].as_str() {
@@ -102,7 +186,7 @@ fn request_failure(endpoint: &str, bytes: &[u8]) -> String {
 // job logs. The hostname is pinned, no shell or checkout executable is invoked, and no stderr or
 // response content is copied into errors. The reader drains concurrently so a full pipe cannot
 // prevent the deadline from killing the child.
-fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
+fn get(endpoint: &str, deadline: Instant, detect_rate_limit: bool) -> Result<Vec<u8>, String> {
     if Instant::now() >= deadline {
         return Err("GitHub request timed out".into());
     }
@@ -131,11 +215,20 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
             .env("GH_PAGER", "cat")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|_| "could not start GitHub CLI".to_string())?,
     );
     let mut stdout = child.0.stdout.take().ok_or("GitHub request failed")?;
+    let mut stderr = child.0.stderr.take().ok_or("GitHub request failed")?;
+    let (err_tx, err_rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = (&mut stderr)
+            .take((MAX_BODY + 1) as u64)
+            .read_to_end(&mut bytes);
+        let _ = err_tx.send(bytes);
+    });
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -164,7 +257,20 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
     loop {
         match child.0.try_wait() {
             Ok(Some(status)) if status.success() && bytes.len() <= MAX_BODY => return Ok(bytes),
-            Ok(Some(_)) | Err(_) => return Err(request_failure(endpoint, &bytes)),
+            Ok(Some(_)) | Err(_) => {
+                let diagnostic = err_rx
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_default();
+                let diagnostic = String::from_utf8_lossy(&diagnostic).to_ascii_lowercase();
+                if detect_rate_limit
+                    && (diagnostic.contains("rate limit")
+                        || diagnostic.contains("http 429")
+                        || diagnostic.contains("status 429"))
+                {
+                    return Err("GitHub request: rate limited".into());
+                }
+                return Err(request_failure(endpoint, &bytes));
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 let _ = child.0.kill();
@@ -175,8 +281,9 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
     }
 }
 
-fn json(endpoint: &str, deadline: Instant) -> Result<Value, String> {
-    serde_json::from_slice(&get(endpoint, deadline)?).map_err(|_| "Invalid GitHub response".into())
+fn json(endpoint: &str, deadline: Instant, detect_rate_limit: bool) -> Result<Value, String> {
+    serde_json::from_slice(&get(endpoint, deadline, detect_rate_limit)?)
+        .map_err(|_| "Invalid GitHub response".into())
 }
 
 fn object_id(value: &str) -> bool {
@@ -264,6 +371,7 @@ pub(crate) fn source_matches(
     setup: &BTreeSet<String>,
     current: &str,
     deadline: Instant,
+    budget: &Budget,
 ) -> bool {
     if !valid_repo(repo)
         || !object_id(sha)
@@ -279,7 +387,7 @@ pub(crate) fn source_matches(
         return false;
     };
     source_matches_with(repo, sha, workflow, setup, &local, |endpoint| {
-        json(endpoint, deadline)
+        budget.request(|| json(endpoint, deadline, budget.managed))
     })
 }
 
@@ -456,6 +564,15 @@ fn sha(v: &Value) -> Result<String, String> {
     Ok(s.to_ascii_lowercase())
 }
 
+fn trusted_pr_actor(run: &Value) -> bool {
+    let eligible = |actor: &Value| {
+        text(actor, "login")
+            .ok()
+            .is_some_and(|login| !login.to_ascii_lowercase().starts_with("dependabot"))
+    };
+    run.get("actor").is_some_and(eligible) && run.get("triggering_actor").is_none_or(eligible)
+}
+
 // GitHub returns UTC timestamps. Reject alternate or malformed forms rather than guessing.
 fn timestamp(s: &str) -> Option<u64> {
     let b = s.as_bytes();
@@ -520,14 +637,21 @@ pub(crate) fn recent(
     current_run: u64,
     max_age: u64,
     deadline: Instant,
+    budget: &Budget,
 ) -> Result<Vec<PastJob>, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| "Invalid system clock")?
         .as_secs();
-    recent_with(repo, workflow, current_run, max_age, now, |endpoint| {
-        json(endpoint, deadline)
-    })
+    recent_with(
+        repo,
+        workflow,
+        current_run,
+        max_age,
+        now,
+        budget.managed,
+        |endpoint| budget.request(|| json(endpoint, deadline, budget.managed)),
+    )
 }
 
 fn recent_with<F>(
@@ -536,6 +660,7 @@ fn recent_with<F>(
     current_run: u64,
     max_age: u64,
     now: u64,
+    managed: bool,
     mut fetch: F,
 ) -> Result<Vec<PastJob>, String>
 where
@@ -602,9 +727,18 @@ where
             if id == current_run {
                 continue;
             }
-            // Unknown events cannot establish a reusable checkout. Pull requests are intentionally
-            // excluded because their API head SHA is not necessarily the merge checkout SHA.
-            if !matches!(text(run, "event")?, "push" | "merge_group") {
+            let event = text(run, "event")?;
+            let is_pr = event == "pull_request";
+            if !matches!(event, "push" | "merge_group") && !(managed && is_pr) {
+                continue;
+            }
+            // PR heads do not establish the merge checkout. Only same-repository runs
+            // by a known, non-Dependabot actor may be considered for receipt binding.
+            if is_pr
+                && (repository_id(run, "repository").ok() != Some(repo_id)
+                    || repository_id(run, "head_repository").ok() != Some(repo_id)
+                    || !trusted_pr_actor(run))
+            {
                 continue;
             }
             if num(run, "workflow_id")? != workflow_id
@@ -687,7 +821,8 @@ where
                         run_id: id,
                         attempt,
                         job_id,
-                        sha: commit.clone(),
+                        sha: if is_pr { String::new() } else { commit.clone() },
+                        pr_head: is_pr.then(|| commit.clone()),
                         name: name.to_owned(),
                         url: format!("https://github.com/{repo}/actions/runs/{id}/job/{job_id}"),
                         success,
@@ -720,6 +855,7 @@ where
                 || text(&final_run, "status")? != "completed"
                 || text(&final_run, "conclusion")? != conclusion
                 || sha(&final_run)? != commit
+                || (is_pr && (text(&final_run, "event")? != event || !trusted_pr_actor(&final_run)))
             {
                 return Err("GitHub run changed during lookup".into());
             }
@@ -772,8 +908,15 @@ fn is_log(bytes: &[u8]) -> bool {
     })
 }
 
-pub(crate) fn job_log(repo: &str, job_id: u64, deadline: Instant) -> Result<String, &'static str> {
-    job_log_with(repo, job_id, |endpoint| get(endpoint, deadline))
+pub(crate) fn job_log(
+    repo: &str,
+    job_id: u64,
+    deadline: Instant,
+    budget: &Budget,
+) -> Result<String, &'static str> {
+    job_log_with(repo, job_id, |endpoint| {
+        budget.request(|| get(endpoint, deadline, budget.managed))
+    })
 }
 
 fn job_log_with<F>(repo: &str, job_id: u64, fetch: F) -> Result<String, &'static str>
@@ -786,6 +929,7 @@ where
     let bytes =
         fetch(&format!("/repos/{repo}/actions/jobs/{job_id}/logs")).map_err(|err| {
             match err.as_str() {
+                "GitHub request budget exhausted" => "GitHub request budget exhausted",
                 "GitHub job log: rate limited" => "GitHub job log: rate limited",
                 "GitHub job log: authentication failed" => "GitHub job log: authentication failed",
                 "GitHub job log: access denied" => "GitHub job log: access denied",
@@ -1091,11 +1235,28 @@ mod tests {
     }
 
     fn run(f: &HashMap<String, Value>, age: u64) -> Result<Vec<PastJob>, String> {
-        recent_with(REPO, WORKFLOW, 99, age, NOW, |path| {
+        run_managed(f, age, false)
+    }
+
+    fn run_managed(
+        f: &HashMap<String, Value>,
+        age: u64,
+        managed: bool,
+    ) -> Result<Vec<PastJob>, String> {
+        recent_with(REPO, WORKFLOW, 99, age, NOW, managed, |path| {
             f.get(path)
                 .cloned()
                 .ok_or_else(|| "fixture missing".to_owned())
         })
+    }
+
+    fn pr_fixture() -> HashMap<String, Value> {
+        let mut f = fixtures();
+        run_list(&mut f)["workflow_runs"][0]["event"] = json!("pull_request");
+        run_list(&mut f)["workflow_runs"][0]["actor"] = json!({"login": "fixture-user"});
+        let row = run_list(&mut f)["workflow_runs"][0].clone();
+        f.insert(format!("/repos/{REPO}/actions/runs/10"), row);
+        f
     }
 
     fn run_list(f: &mut HashMap<String, Value>) -> &mut Value {
@@ -1110,6 +1271,170 @@ mod tests {
             "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=1"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn managed_pr_head_is_pending_until_checkout_receipt_binds_it() {
+        let f = pr_fixture();
+        assert!(run(&f, 100_000).unwrap().is_empty());
+        let jobs = run_managed(&f, 100_000, true).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs[0].sha.is_empty());
+        assert_eq!(
+            jobs[0].pr_head.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(jobs[0].job_id, 20);
+    }
+
+    #[test]
+    fn managed_pr_rejects_forks_unknown_actors_and_dependabot() {
+        for (field, value) in [
+            ("head_repository", json!({"id": 2})),
+            ("head_repository", Value::Null),
+            ("repository", Value::Null),
+            ("actor", Value::Null),
+            ("actor", json!({"login": ""})),
+            ("actor", json!({"login": "dependabot[bot]"})),
+            ("triggering_actor", Value::Null),
+            ("triggering_actor", json!({"login": "Dependabot[bot]"})),
+            ("event", json!("pull_request_target")),
+        ] {
+            let mut f = pr_fixture();
+            run_list(&mut f)["workflow_runs"][0][field] = value;
+            assert!(
+                run_managed(&f, 100_000, true).unwrap().is_empty(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn managed_pr_final_identity_and_head_must_stay_unchanged() {
+        for (field, value) in [
+            (
+                "head_sha",
+                json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+            ("head_repository", json!({"id": 2})),
+            ("event", json!("push")),
+            ("actor", json!({"login": "dependabot[bot]"})),
+        ] {
+            let mut f = pr_fixture();
+            f.get_mut(&format!("/repos/{REPO}/actions/runs/10"))
+                .unwrap()[field] = value;
+            assert!(run_managed(&f, 100_000, true).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn managed_pr_ranking_skips_forks_before_eight_eligible_runs() {
+        let mut f = pr_fixture();
+        let mut fork = run_list(&mut f)["workflow_runs"][0].clone();
+        fork["head_repository"]["id"] = json!(2);
+        let template = run_list(&mut f)["workflow_runs"][0].clone();
+        let job = jobs(&mut f)["jobs"][0].clone();
+        let mut runs = vec![fork];
+        for id in 100..109 {
+            let mut row = template.clone();
+            row["id"] = json!(id);
+            let mut entry = job.clone();
+            entry["run_id"] = json!(id);
+            entry["id"] = json!(id + 1000);
+            f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
+            f.insert(
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=100&page=1"),
+                json!({"total_count": 1, "jobs": [entry]}),
+            );
+            runs.push(row);
+        }
+        *run_list(&mut f) = json!({"total_count": runs.len(), "workflow_runs": runs});
+        let result = run_managed(&f, 100_000, true).unwrap();
+        assert_eq!(
+            result.iter().map(|j| j.run_id).collect::<Vec<_>>(),
+            (100..108).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn budget_is_shared_by_history_and_log_requests() {
+        let budget = Budget::new_with(true, || {
+            Ok(json!({"resources":{"core":{"limit": 8,"remaining": 7}}}))
+        })
+        .unwrap();
+        let calls = Cell::new(0);
+        let f = pr_fixture();
+        let result = recent_with(REPO, WORKFLOW, 99, 100_000, NOW, true, |endpoint| {
+            budget.request(|| {
+                calls.set(calls.get() + 1);
+                f.get(endpoint)
+                    .cloned()
+                    .ok_or_else(|| "fixture missing".into())
+            })
+        });
+        assert_eq!(result.unwrap_err(), BUDGET_EXHAUSTED);
+        assert_eq!(calls.get(), 3);
+        assert_eq!(
+            job_log_with(REPO, 20, |_| budget.request(|| {
+                calls.set(calls.get() + 1);
+                Ok(Vec::new())
+            })),
+            Err(BUDGET_EXHAUSTED)
+        );
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn managed_budget_reserves_half_and_stops_fetches() {
+        let budget = Budget::new_with(true, || {
+            Ok(json!({"resources":{"core":{"limit": 7,"remaining": 6}}}))
+        })
+        .unwrap();
+        let calls = Cell::new(0);
+        for _ in 0..2 {
+            assert!(budget
+                .request(|| {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                })
+                .is_ok());
+        }
+        assert!(budget.exhausted());
+        assert_eq!(
+            budget.request(|| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            }),
+            Err(BUDGET_EXHAUSTED.into())
+        );
+        assert_eq!(calls.get(), 2);
+
+        let budget = Budget::new_with(true, || {
+            Ok(json!({"resources":{"core":{"limit": 1000,"remaining": 1000}}}))
+        })
+        .unwrap();
+        assert_eq!(budget.remaining.get(), 400);
+        assert_eq!(
+            budget.request::<()>(|| Err("GitHub request: rate limited".into())),
+            Err(BUDGET_EXHAUSTED.into())
+        );
+        assert!(budget.exhausted());
+        assert_eq!(
+            budget.request::<()>(|| panic!("request after rate limit")),
+            Err(BUDGET_EXHAUSTED.into())
+        );
+        let plain =
+            Budget::new_with(false, || panic!("plain mode must not fetch rate limit")).unwrap();
+        assert!(!plain.exhausted());
+        assert!(plain.request(|| Ok(())).is_ok());
+        for malformed in [
+            json!({}),
+            json!({"resources":{"core":{"limit":0,"remaining":0}}}),
+            json!({"resources":{"core":{"limit":10,"remaining":11}}}),
+            json!({"resources":{"core":{"limit":"10","remaining":4}}}),
+        ] {
+            assert!(Budget::new_with(true, || Ok(malformed)).is_err());
+        }
     }
 
     #[test]

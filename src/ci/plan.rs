@@ -21,6 +21,7 @@ use crate::{
 };
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs,
@@ -390,7 +391,8 @@ struct Sources<'a> {
     relay: Option<Client>,
     managed: Option<crate::pass::Client>,
     managed_candidates: BTreeMap<String, Vec<crate::pass::Candidate>>,
-    managed_candidate_errors: BTreeSet<String>,
+    candidate_failures: CandidateFailures,
+    github: history::Budget,
     managed_blobs: BTreeMap<String, Option<proof::Proof>>,
     source_matches: BTreeMap<(String, bool), bool>,
     scope: String,
@@ -399,6 +401,28 @@ struct Sources<'a> {
     setup_inputs: &'a BTreeSet<String>,
     current_setup: Option<Vec<u8>>,
     ctx: PlanCtx<'a>,
+}
+
+// A malformed page or an overfull index concerns one command. Only an
+// explicit service throttle stops requests for other keys.
+#[derive(Default)]
+struct CandidateFailures {
+    throttled: bool,
+    refused: BTreeSet<String>,
+}
+
+impl CandidateFailures {
+    fn blocks(&self, key: &str) -> bool {
+        self.throttled || self.refused.contains(key)
+    }
+
+    fn record(&mut self, key: &str, error: &crate::pass::CallError) {
+        if error.code == "rate_limited" {
+            self.throttled = true;
+        } else {
+            self.refused.insert(key.to_owned());
+        }
+    }
 }
 
 struct Proven {
@@ -413,6 +437,7 @@ struct ManagedSelection {
     key: String,
     run_id: String,
     attempt: u64,
+    checkout: Option<crate::pass::PrCheckout>,
     signature: String,
     pathset: crate::pass::PathsetRef,
     content: String,
@@ -427,6 +452,8 @@ enum LaterOutcome {
     Passed(String),
     Failed(String),
 }
+
+type LaterJob<'a> = (Cow<'a, PastJob>, BTreeMap<String, Vec<LaterOutcome>>);
 
 fn failure_block(signature: &str, expected: &str, changed_input: bool) -> Option<&'static str> {
     if signature == expected {
@@ -547,7 +574,69 @@ fn later_outcomes(
     Ok(outcomes)
 }
 
+// A GitHub PR run lists the contributor's HEAD, but Actions normally tested
+// a synthetic merge. Only the service's authenticated check can identify it.
+// A log line, even a valid receipt, is never the source of this SHA.
+fn checked_merge<'a>(
+    candidates: &'a [crate::pass::Candidate],
+    run: &'a str,
+    attempt: u64,
+    job_id: &str,
+) -> Option<&'a str> {
+    let mut sha = None;
+    for candidate in candidates {
+        if candidates.iter().any(|other| {
+            other.pass.signature == candidate.pass.signature && other.pass.contested_by.is_some()
+        }) {
+            continue;
+        }
+        for (_, checkout) in candidate.evidence_for(run, attempt) {
+            let Some(checkout) = checkout.filter(|c| c.job_id == job_id) else {
+                continue;
+            };
+            if sha.is_some_and(|previous| previous != checkout.sha) {
+                return None;
+            }
+            sha = Some(checkout.sha.as_str());
+        }
+    }
+    sha
+}
+
 impl Sources<'_> {
+    // A cache hit has no new producer. An intervening job can therefore
+    // have receipts for only part of the leg. The selected source still
+    // needs an exact producer and a verified proof for every command.
+    fn bound_job<'a>(
+        job: &'a PastJob,
+        commands: &[String],
+        candidates: &BTreeMap<String, Vec<crate::pass::Candidate>>,
+    ) -> Cow<'a, PastJob> {
+        let Some(head) = &job.pr_head else {
+            return Cow::Borrowed(job);
+        };
+        let run = job.run_id.to_string();
+        let check = job.job_id.to_string();
+        let mut sha = None;
+        for key in commands {
+            let Some(commit) = candidates
+                .get(key)
+                .and_then(|rows| checked_merge(rows, &run, job.attempt, &check))
+            else {
+                continue;
+            };
+            if commit == head || sha.is_some_and(|previous| previous != commit) {
+                return Cow::Borrowed(job);
+            }
+            sha = Some(commit);
+        }
+        let mut bound = Cow::Borrowed(job);
+        if let Some(commit) = sha {
+            bound.to_mut().sha = commit.to_owned();
+        }
+        bound
+    }
+
     fn source_matches(&mut self, id: &str, job: &PastJob) -> bool {
         let neutral = self.neutral.contains(id);
         let cache_key = (job.sha.clone(), neutral);
@@ -583,6 +672,7 @@ impl Sources<'_> {
                 if neutral { self.setup_inputs } else { &empty },
                 current,
                 self.deadline,
+                &self.github,
             )
         } else {
             false
@@ -612,6 +702,10 @@ impl Sources<'_> {
             .ok_or("no hosted candidate")?;
         let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
         let run_id = job.run_id.to_string();
+        let expected = job.pr_head.as_ref().map(|_| crate::pass::PrCheckout {
+            sha: job.sha.clone(),
+            job_id: job.job_id.to_string(),
+        });
         for candidate in candidates {
             if candidate.pass.contested_by.is_some()
                 || candidates.iter().any(|other| {
@@ -621,7 +715,10 @@ impl Sources<'_> {
             {
                 continue;
             }
-            for hash in candidate.proofs_for(&run_id, job.attempt) {
+            for (hash, checkout) in candidate.evidence_for(&run_id, job.attempt) {
+                if checkout != expected.as_ref() {
+                    continue;
+                }
                 if !self.managed_blobs.contains_key(hash) {
                     let mut bytes = Vec::new();
                     let decoded = if client
@@ -666,6 +763,7 @@ impl Sources<'_> {
                     key: key.clone(),
                     run_id: run_id.clone(),
                     attempt: job.attempt,
+                    checkout: checkout.cloned(),
                     signature: candidate.pass.signature.clone(),
                     pathset: candidate.pathset.clone(),
                     content: candidate.content.clone(),
@@ -688,18 +786,20 @@ impl Sources<'_> {
             if Instant::now() >= self.deadline {
                 return Err("budget exhausted".into());
             }
-            if self.managed_candidate_errors.contains(key) {
+            if self.candidate_failures.blocks(key) {
                 return Err("hosted pass service unavailable".into());
             }
             if !self.managed_candidates.contains_key(key) {
-                let candidates = client.candidates(key, Some(self.deadline)).map_err(|_| {
-                    self.managed_candidate_errors.insert(key.clone());
-                    if Instant::now() >= self.deadline {
-                        "budget exhausted"
-                    } else {
-                        "hosted pass service unavailable"
-                    }
-                })?;
+                let candidates = client
+                    .candidates(key, Some(self.deadline))
+                    .map_err(|error| {
+                        self.candidate_failures.record(key, &error);
+                        if Instant::now() >= self.deadline {
+                            "budget exhausted"
+                        } else {
+                            "hosted pass service unavailable"
+                        }
+                    })?;
                 self.managed_candidates.insert(key.clone(), candidates);
             }
             let candidates = &self.managed_candidates[key];
@@ -714,7 +814,10 @@ impl Sources<'_> {
                     return false;
                 }
                 usable = true;
-                candidate.proofs_for(&run_id, job.attempt).next().is_some()
+                candidate
+                    .evidence_for(&run_id, job.attempt)
+                    .next()
+                    .is_some()
             });
             if !usable {
                 return Err("no candidate: no usable hosted pass".into());
@@ -727,6 +830,9 @@ impl Sources<'_> {
     }
 
     fn check(&mut self, id: &str, leg: &Leg) -> Result<Proven, String> {
+        if self.github.exhausted() {
+            return Err("GitHub request budget exhausted".into());
+        }
         let mut jobs = self
             .history
             .iter()
@@ -762,7 +868,21 @@ impl Sources<'_> {
                 reason = "primary step missing or ambiguous".into();
                 continue;
             }
-            if !self.source_matches(id, job) {
+            // PRs need the service first. Push and queue commits can still
+            // rule out incompatible workflows before a network lookup.
+            if job.pr_head.is_some() && !self.has_producer(leg, job)? {
+                reason = "pull request checkout unattested".into();
+                continue;
+            }
+            let source = Self::bound_job(job, &leg.commands, &self.managed_candidates);
+            if source.sha.is_empty() {
+                reason = "pull request checkout unattested".into();
+                continue;
+            }
+            if !self.source_matches(id, &source) {
+                if self.github.exhausted() {
+                    return Err("GitHub request budget exhausted".into());
+                }
                 reason = if self.neutral.contains(id) {
                     "setup changed or source unavailable"
                 } else {
@@ -771,7 +891,7 @@ impl Sources<'_> {
                 .into();
                 continue;
             }
-            if !self.has_producer(leg, job)? {
+            if job.pr_head.is_none() && !self.has_producer(leg, job)? {
                 reason = "no candidate: no hosted pass from a prior run of this job".into();
                 continue;
             }
@@ -782,11 +902,12 @@ impl Sources<'_> {
                 if Instant::now() >= self.deadline {
                     return Err("budget exhausted".into());
                 }
-                let log = history::job_log(self.repo, current.job_id, self.deadline)
+                let log = history::job_log(self.repo, current.job_id, self.deadline, &self.github)
                     .map_err(str::to_owned)?;
-                let outcomes = later_outcomes(&log, current, id, &leg.commands)?;
+                let current = Self::bound_job(current, &leg.commands, &self.managed_candidates);
+                let outcomes = later_outcomes(&log, &current, id, &leg.commands)?;
                 if current.job_id == job.job_id && current.run_id == job.run_id {
-                    match self.check_recording(id, leg, job, &log, &later) {
+                    match self.check_recording(id, leg, &source, &log, &later) {
                         Ok(proven) => return Ok(proven),
                         Err(err)
                             if matches!(
@@ -880,7 +1001,7 @@ impl Sources<'_> {
         leg: &Leg,
         job: &PastJob,
         log: &str,
-        later: &[(&PastJob, BTreeMap<String, Vec<LaterOutcome>>)],
+        later: &[LaterJob<'_>],
     ) -> Result<Proven, String> {
         let keys = &leg.commands;
         let steps = receipts(job, id, keys, log, leg.digest.as_deref()).ok_or_else(|| {
@@ -1018,7 +1139,7 @@ impl Sources<'_> {
 
     // Read the service only after every job's input and later-outcome checks.
     fn revalidate_managed(
-        &self,
+        &mut self,
         proven: &Proven,
         refreshed: &mut BTreeMap<String, Result<Vec<crate::pass::Candidate>, String>>,
     ) -> Result<(), String> {
@@ -1028,23 +1149,42 @@ impl Sources<'_> {
             .ok_or("hosted pass service unavailable")?;
         for selection in &proven.managed {
             let key = &selection.key;
+            if self.candidate_failures.blocks(key) {
+                return Err("hosted pass service unavailable".into());
+            }
             let candidates = refreshed
                 .entry(key.clone())
                 .or_insert_with(|| {
                     client
                         .candidates(key, Some(self.deadline))
-                        .map_err(|_| "hosted pass service unavailable".to_owned())
+                        .map_err(|error| {
+                            self.candidate_failures.record(key, &error);
+                            "hosted pass service unavailable".to_owned()
+                        })
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
+            if let Some(checkout) = &selection.checkout {
+                if checked_merge(
+                    candidates,
+                    &selection.run_id,
+                    selection.attempt,
+                    &checkout.job_id,
+                ) != Some(checkout.sha.as_str())
+                {
+                    return Err("pull request checkout unattested".into());
+                }
+            }
             if !candidates.iter().any(|candidate| {
                 candidate.pass.signature == selection.signature
                     && candidate.pathset == selection.pathset
                     && candidate.content == selection.content
                     && candidate.pass.contested_by.is_none()
                     && candidate
-                        .proofs_for(&selection.run_id, selection.attempt)
-                        .any(|found| found == selection.hash)
+                        .evidence_for(&selection.run_id, selection.attempt)
+                        .any(|(found, checkout)| {
+                            found == selection.hash && checkout == selection.checkout.as_ref()
+                        })
             }) || candidates.iter().any(|candidate| {
                 candidate.pass.signature == selection.signature
                     && candidate.pass.contested_by.is_some()
@@ -1061,7 +1201,9 @@ impl Sources<'_> {
     // A content-hashed regular-file read from the verified pass must differ
     // at the failed checkout. An unequal failure signature alone proves nothing.
     fn changed_tracked_input(&mut self, id: &str, job: &PastJob, pass: &proof::Proof) -> bool {
-        if !same_workflow(&self.workflow.path, self.ctx.tree.commit(), &job.sha) {
+        if job.sha.is_empty()
+            || !same_workflow(&self.workflow.path, self.ctx.tree.commit(), &job.sha)
+        {
             return false;
         }
         if self.neutral.contains(id) {
@@ -1311,7 +1453,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
             .filter(|attempt| *attempt > 0)
             .ok_or("invalid run attempt")?;
         let deadline = Instant::now() + Duration::from_secs(o.budget);
-        let history = match history::recent(&repo, path, current, o.max_age, deadline) {
+        let github = history::Budget::new(managed.is_some(), deadline)?;
+        let history = match history::recent(&repo, path, current, o.max_age, deadline, &github) {
             Ok(history) => history,
             Err(reason) => return Ok(run_all(&reason)),
         };
@@ -1340,7 +1483,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
             relay,
             managed,
             managed_candidates: BTreeMap::new(),
-            managed_candidate_errors: BTreeSet::new(),
+            candidate_failures: CandidateFailures::default(),
+            github,
             managed_blobs: BTreeMap::new(),
             source_matches: BTreeMap::new(),
             scope,
@@ -1641,11 +1785,88 @@ jobs:
     }
 
     #[test]
+    fn candidate_refusals_are_per_command_except_explicit_throttles() {
+        let mut failures = CandidateFailures::default();
+        for code in ["too_large", "unavailable", "invalid"] {
+            failures.record(
+                "busy",
+                &crate::pass::CallError {
+                    code: code.into(),
+                    message: String::new(),
+                },
+            );
+            assert!(failures.blocks("busy"));
+            assert!(!failures.blocks("independent"));
+        }
+        failures.record(
+            "third",
+            &crate::pass::CallError {
+                code: "rate_limited".into(),
+                message: String::new(),
+            },
+        );
+        assert!(failures.blocks("independent"));
+    }
+
+    #[test]
+    fn pr_checkout_requires_agreement_for_the_exact_attempt_and_check() {
+        let row = |sha: &str, job_id: &str| {
+            serde_json::from_value::<crate::pass::Candidate>(json!({
+                "signature": format!("s-{}", "1".repeat(64)),
+                "origin": {"run_id":"10", "run_attempt":1},
+                "proof_hash": "2".repeat(64),
+                "contested_by": null,
+                "pathset": {"id":format!("ps-{}", "3".repeat(64)), "blob_hash":"3".repeat(64)},
+                "content": format!("c-{}", "4".repeat(64)),
+                "pr_checkout":{"sha":sha,"job_id":job_id}
+            }))
+            .unwrap()
+        };
+        let merge = "a".repeat(40);
+        let other = "b".repeat(40);
+        let mut rows = vec![row(&merge, "20"), row(&other, "21")];
+        let job = PastJob {
+            run_id: 10,
+            attempt: 1,
+            job_id: 20,
+            sha: String::new(),
+            pr_head: Some("c".repeat(40)),
+            name: "mixed".into(),
+            url: String::new(),
+            success: true,
+            inert: false,
+            steps: Vec::new(),
+        };
+        let keys = ["sh-first".to_owned(), "sh-cached".to_owned()];
+        let mut index = BTreeMap::from([(keys[0].clone(), rows.clone())]);
+        let bound = Sources::bound_job(&job, &keys, &index);
+        let digest = format!("p-{}", "d".repeat(32));
+        let log = format!(
+            "2026-01-01T00:00:00Z {PREFIX}test {merge} sh-first {digest}\n2026-01-01T00:00:01Z stoop: skip sh-cached: unchanged\n"
+        );
+        let outcomes = later_outcomes(&log, &bound, "test", &keys).unwrap();
+        assert_eq!(outcomes["sh-first"], [LaterOutcome::Passed(digest)]);
+        assert_eq!(outcomes["sh-cached"], [LaterOutcome::Skipped]);
+        assert!(receipts(&bound, "test", &keys, &log, None).is_none());
+        index.insert(keys[1].clone(), vec![row(&other, "20")]);
+        assert!(Sources::bound_job(&job, &keys, &index).sha.is_empty());
+        assert_eq!(checked_merge(&rows, "10", 1, "20"), Some(merge.as_str()));
+        assert_eq!(checked_merge(&rows, "10", 2, "20"), None);
+        assert_eq!(checked_merge(&rows, "11", 1, "20"), None);
+        rows.push(row(&other, "20"));
+        assert_eq!(checked_merge(&rows, "10", 1, "20"), None);
+        rows.pop();
+        rows[0].pass.contested_by = Some(rows[1].pass.origin.clone());
+        assert_eq!(checked_merge(&rows, "10", 1, "20"), None);
+    }
+
+    #[test]
     fn later_failures_are_scoped_to_the_command_and_signature() {
         let job = PastJob {
             run_id: 11,
             attempt: 1,
             job_id: 21,
+            pr_head: None,
             sha: "a".repeat(40),
             name: "test".into(),
             url: String::new(),
@@ -1711,6 +1932,7 @@ jobs:
             run_id: 10,
             attempt: 1,
             job_id: 20,
+            pr_head: None,
             sha: "a".repeat(40),
             name: "Check".into(),
             url: String::new(),

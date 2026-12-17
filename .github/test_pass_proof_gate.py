@@ -122,6 +122,21 @@ class AdmissionTest(unittest.TestCase):
              self.assertRaisesRegex(gate.EvidenceError, "still pending"):
             gate.wait_for_release(sha)
 
+    def test_pages_rechecks_publication_after_the_matching_release(self):
+        sha = "d" * 40
+        release = {"draft": False, "prerelease": False, "tag_name": "v1.2.3"}
+        old = json.dumps({**release, "tag_name": "v1.2.2"}).encode()
+        current = json.dumps(release).encode()
+        with patch.object(gate, "api", return_value=current), patch.object(gate, "wait_for_release") as wait:
+            gate.check_pages_release(sha, "1.2.3")
+            wait.assert_not_called()
+        with patch.object(gate, "api", side_effect=[old, current]), patch.object(gate, "wait_for_release") as wait:
+            gate.check_pages_release(sha, "1.2.3")
+            wait.assert_called_once_with(sha)
+        for stale in [old, json.dumps({**release, "draft": True}).encode(), json.dumps({**release, "prerelease": True}).encode()]:
+            with patch.object(gate, "api", return_value=stale), patch.object(gate, "wait_for_release"), self.assertRaises(gate.EvidenceError):
+                gate.check_pages_release(sha, "1.2.3")
+
     def test_entrypoint_refusals_write_summary(self):
         event = copy.deepcopy(self.event)
         event["workflow_run"]["event"] = "pull_request"

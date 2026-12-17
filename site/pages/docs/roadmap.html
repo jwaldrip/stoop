@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.2</h2>
+<h2 id="shipped">Released in 0.21.3</h2>
+<ul>
+  <li>With managed sharing, <a href="ci.html#preview-planning">the planner</a> can use a passing check from a pull request in the same repository before it starts another runner. GitHub must confirm which commit the check tested.</li>
+</ul>
+
+<h2 id="release-0-21-2">Released in 0.21.2</h2>
 <ul>
   <li>Stoop groups small output files into <a href="ci.html#service-limits">packs</a> so a build with hundreds of files can share a pass without queuing a separate upload for each file.</li>
 </ul>

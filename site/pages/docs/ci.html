@@ -335,7 +335,8 @@ stoop ci setup --workflow .github/workflows/ci.yml --check</code></pre>
 <p>Setup keeps matrix check names present by default. Pass <code>--optional-matrix test</code> only when no leg of <code>test</code> is a required check. This lets Stoop omit proven legs and keeps the original matrix as the fallback. Use <code>--matrix test=legs.json</code> to inspect a dynamic job's keys without executing a repository script. The identity input does not itself change a job's gate.</p>
 <h3 id="preview-planning">Plan Actions jobs</h3>
 <p>Use <code>stoop plan --ci</code> to schedule checks from verified evidence. Public repositories must opt in to peer sharing.</p>
-<p>A failed workflow can still contain passing checks. The planner looks for a successful job in retained push and merge queue history. It checks every required command against the current inputs and links the original job log. It needs the Actions peer relay and read access to jobs and logs through <code>gh</code>.</p>
+<p>A failed workflow can still contain passing checks. The planner looks for successful jobs in push and merge queue history. With managed sharing it can also use jobs from pull requests in the same repository. It checks every required command against the current inputs and links the original job log. Give <code>gh</code> read access to Actions jobs, logs and repository contents.</p>
+<p>GitHub usually tests a temporary merge commit on a pull request. The managed service identifies that commit and check from GitHub's signed job identity. The planner requires a matching recording and log from that check. If it can't verify the checkout or runs out of GitHub requests, it schedules the affected job.</p>
 <p>If one required command lacks a verified match, the job starts. Other commands in it can still reuse their own passes and replay their output.</p>
 
 <h3 id="dynamic-planning">Plan a generated matrix</h3>

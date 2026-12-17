@@ -1503,7 +1503,7 @@ fn candidates(server: &Server, key: String, cursor: Option<String>) -> Response 
             }
             _ => failure("unavailable", "invalid service response"),
         },
-        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
+        Ok((429, _)) => failure("rate_limited", "pass service rate limit exceeded"),
         _ => failure("unavailable", "pass service unavailable"),
     }
 }
@@ -2471,6 +2471,31 @@ mod tests {
     }
 
     #[test]
+    fn candidates_preserve_independent_checkout_bindings_through_relay_frames() {
+        let mut candidate = candidate_json(1);
+        candidate["pr_checkout"] = json!({"sha":"a".repeat(40),"job_id":"1"});
+        candidate["producers"] = json!([
+            {"origin":{"run_id":"43","run_attempt":2},"proof_hash":"b".repeat(64),
+             "pr_checkout":{"sha":"b".repeat(40),"job_id":"2"}},
+            {"origin":{"run_id":"44","run_attempt":1},"proof_hash":"c".repeat(64)}
+        ]);
+        let (origin, service) = fake_body(
+            200,
+            json!({"candidates":[candidate.clone()],"next_cursor":null}).to_string(),
+        );
+        let server = fixture(origin);
+        let response = candidates(&server, "key".into(), None);
+        let mut frame = Vec::new();
+        pass::write_frame(&mut frame, &response).unwrap();
+        let decoded: Response = pass::read_frame(&mut frame.as_slice()).unwrap();
+        assert_eq!(
+            serde_json::to_value(decoded).unwrap(),
+            json!({"type":"candidates","candidates":[candidate],"next_cursor":null})
+        );
+        service.join().unwrap();
+    }
+
+    #[test]
     fn candidates_reject_malformed_or_unordered_service_pages() {
         let mut missing_contest = candidate_json(2);
         missing_contest
@@ -2483,6 +2508,13 @@ mod tests {
         invalid_content["content"] = json!("c-invalid");
         let mut invalid_origin = candidate_json(2);
         invalid_origin["origin"]["run_id"] = json!("0");
+        let mut invalid_checkout = candidate_json(2);
+        invalid_checkout["pr_checkout"] = json!({"sha":"a".repeat(40),"job_id":"01"});
+        let mut invalid_producer_checkout = candidate_json(2);
+        invalid_producer_checkout["producers"] = json!([
+            {"origin":{"run_id":"43","run_attempt":1},"proof_hash":"b".repeat(64),
+             "pr_checkout":{"sha":"A".repeat(40),"job_id":"1"}}
+        ]);
         let previous = format!("s-{:064x}", 2);
         let invalid_pages = vec![
             (json!({"candidates":[]}), None),
@@ -2505,6 +2537,14 @@ mod tests {
             ),
             (
                 json!({"candidates":[invalid_origin],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_checkout],"next_cursor":null}),
+                None,
+            ),
+            (
+                json!({"candidates":[invalid_producer_checkout],"next_cursor":null}),
                 None,
             ),
             (

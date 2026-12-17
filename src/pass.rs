@@ -114,9 +114,36 @@ impl Pass {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PrCheckout {
+    pub sha: String,
+    pub job_id: String,
+}
+
+#[cfg(unix)]
+impl PrCheckout {
+    fn valid(&self) -> bool {
+        self.sha.len() == 40
+            && self
+                .sha
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            && !self.job_id.starts_with('0')
+            && self.job_id.bytes().all(|byte| byte.is_ascii_digit())
+            && self.job_id.parse::<u64>().is_ok_and(|id| id > 0)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Producer {
     origin: Origin,
     proof_hash: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pr_checkout: Option<PrCheckout>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -125,6 +152,12 @@ pub(crate) struct Candidate {
     pub pass: Pass,
     pub pathset: PathsetRef,
     pub content: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    pub pr_checkout: Option<PrCheckout>,
     // A planner receipt must match the producer, even when it finished after
     // another runner published the same signature. All share the same veto.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -133,23 +166,27 @@ pub(crate) struct Candidate {
 
 #[cfg(unix)]
 impl Candidate {
-    pub(crate) fn proofs_for<'a>(
+    pub(crate) fn evidence_for<'a>(
         &'a self,
         run_id: &'a str,
         run_attempt: u64,
-    ) -> impl Iterator<Item = &'a str> {
-        std::iter::once((&self.pass.origin, self.pass.proof_hash.as_str()))
-            .chain(
-                self.producers
-                    .iter()
-                    .map(|p| (&p.origin, p.proof_hash.as_str())),
-            )
-            .filter_map(move |(origin, hash)| {
-                (self.pass.contested_by.is_none()
-                    && origin.run_id == run_id
-                    && origin.run_attempt == run_attempt)
-                    .then_some(hash)
-            })
+    ) -> impl Iterator<Item = (&'a str, Option<&'a PrCheckout>)> {
+        std::iter::once((
+            &self.pass.origin,
+            self.pass.proof_hash.as_str(),
+            self.pr_checkout.as_ref(),
+        ))
+        .chain(
+            self.producers
+                .iter()
+                .map(|p| (&p.origin, p.proof_hash.as_str(), p.pr_checkout.as_ref())),
+        )
+        .filter_map(move |(origin, hash, checkout)| {
+            (self.pass.contested_by.is_none()
+                && origin.run_id == run_id
+                && origin.run_attempt == run_attempt)
+                .then_some((hash, checkout))
+        })
     }
 }
 
@@ -158,6 +195,14 @@ pub(crate) struct CandidatePage {
     pub candidates: Vec<Candidate>,
     #[serde(deserialize_with = "deserialize_required_option")]
     pub next_cursor: Option<String>,
+}
+
+fn deserialize_present_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_required_option<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -183,11 +228,13 @@ pub(crate) fn valid_candidate_page(
         && cursor.is_none_or(valid_candidate_cursor)
         && candidates.iter().all(|candidate| {
             candidate.pass.valid()
+                && candidate.pr_checkout.as_ref().is_none_or(PrCheckout::valid)
                 && candidate.producers.len() <= 7
-                && candidate
-                    .producers
-                    .iter()
-                    .all(|p| p.origin.valid() && valid_hash(&p.proof_hash))
+                && candidate.producers.iter().all(|p| {
+                    p.origin.valid()
+                        && valid_hash(&p.proof_hash)
+                        && p.pr_checkout.as_ref().is_none_or(PrCheckout::valid)
+                })
                 && candidate.pathset.valid()
                 && candidate.content.strip_prefix("c-").is_some_and(valid_hash)
                 && cursor.is_none_or(|before| candidate.pass.signature.as_str() > before)
@@ -1120,26 +1167,114 @@ mod tests {
     fn receipt_selects_only_its_own_producers_under_one_contest() {
         let mut value = candidate_json(1);
         let hash = "b".repeat(64);
+        value["pr_checkout"] = serde_json::json!({"sha":"a".repeat(40),"job_id":"1"});
         value["producers"] = serde_json::json!([
+            {"origin":{"run_id":"43","run_attempt":2},"proof_hash":hash,
+             "pr_checkout":{"sha":"b".repeat(40),"job_id":"2"}},
             {"origin":{"run_id":"43","run_attempt":2},"proof_hash":hash}
         ]);
         let mut row: Candidate = serde_json::from_value(value).unwrap();
         let valid = |row: &Candidate| valid_candidate_page(std::slice::from_ref(row), None, None);
         assert!(valid(&row));
-        assert_eq!(
-            row.proofs_for("42", 1).next(),
-            Some(row.pass.proof_hash.as_str())
-        );
-        assert_eq!(row.proofs_for("43", 2).next(), Some(hash.as_str()));
-        assert_eq!(row.proofs_for("43", 1).next(), None);
+        let primary = row.evidence_for("42", 1).next().unwrap();
+        assert_eq!(primary.0, row.pass.proof_hash);
+        assert_eq!(primary.1.unwrap().sha, "a".repeat(40));
+        let alternate: Vec<_> = row.evidence_for("43", 2).collect();
+        assert_eq!(alternate.len(), 2);
+        assert_eq!(alternate[0].0, hash);
+        assert_eq!(alternate[0].1.unwrap().job_id, "2");
+        assert_eq!(alternate[1], (hash.as_str(), None));
+        assert_eq!(row.evidence_for("43", 1).next(), None);
         row.pass.contested_by = Some(row.pass.origin.clone());
-        assert_eq!(row.proofs_for("42", 1).next(), None);
-        assert_eq!(row.proofs_for("43", 2).next(), None);
+        assert_eq!(row.evidence_for("42", 1).next(), None);
+        assert_eq!(row.evidence_for("43", 2).next(), None);
         row.producers[0].origin.run_attempt = 0;
         assert!(!valid(&row));
         row.producers[0].origin.run_attempt = 2;
         row.producers = vec![row.producers[0].clone(); 8];
         assert!(!valid(&row));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkout_metadata_requires_canonical_sha_and_job_id_on_each_producer() {
+        let checkout = serde_json::json!({"sha":"a".repeat(40),"job_id":"18446744073709551615"});
+        let mut row = candidate_json(1);
+        row["pr_checkout"] = checkout.clone();
+        row["producers"] = serde_json::json!([
+            {"origin":{"run_id":"43","run_attempt":2},"proof_hash":"b".repeat(64),"pr_checkout":checkout}
+        ]);
+        let parse = |value| serde_json::from_value::<Candidate>(value);
+        let candidate = parse(row.clone()).unwrap();
+        assert!(valid_candidate_page(
+            std::slice::from_ref(&candidate),
+            None,
+            None
+        ));
+        assert_eq!(serde_json::to_value(candidate).unwrap(), row);
+
+        for invalid in [
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!({"sha":"A".repeat(40),"job_id":"1"}),
+            serde_json::json!({"sha":"a".repeat(39),"job_id":"1"}),
+            serde_json::json!({"sha":"g".repeat(40),"job_id":"1"}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":1}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":""}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":"0"}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":"01"}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":"+1"}),
+            serde_json::json!({"sha":"a".repeat(40),"job_id":"18446744073709551616"}),
+        ] {
+            for alternate in [false, true] {
+                let mut value = row.clone();
+                if alternate {
+                    value["producers"][0]["pr_checkout"] = invalid.clone();
+                } else {
+                    value["pr_checkout"] = invalid.clone();
+                }
+                assert!(
+                    parse(value).map_or(true, |candidate| !valid_candidate_page(
+                        &[candidate],
+                        None,
+                        None
+                    )),
+                    "accepted {invalid} on alternate={alternate}"
+                );
+            }
+        }
+        let legacy = parse(candidate_json(1)).unwrap();
+        assert!(valid_candidate_page(
+            std::slice::from_ref(&legacy),
+            None,
+            None
+        ));
+        assert_eq!(legacy.evidence_for("42", 1).next().unwrap().1, None);
+        assert!(serde_json::to_value(legacy)
+            .unwrap()
+            .get("pr_checkout")
+            .is_none());
+    }
+
+    #[test]
+    fn publish_request_does_not_carry_client_checkout_metadata() {
+        let checkout = serde_json::json!({"sha":"a".repeat(40),"job_id":"1"});
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "op":"publish",
+            "publication_id":"id",
+            "envelope":{
+                "key":"key", "signature":"signature",
+                "pathset":{"id":"id","blob_hash":"hash"},
+                "content":"content", "proof_hash":"proof", "created":1,
+                "duration_ms":null, "pr_checkout":checkout
+            },
+            "offset":0, "total":0, "required_blobs":[],
+            "pr_checkout":checkout
+        }))
+        .unwrap();
+        let serialized = serde_json::to_value(request).unwrap();
+        assert!(serialized.get("pr_checkout").is_none());
+        assert!(serialized["envelope"].get("pr_checkout").is_none());
     }
 
     #[cfg(unix)]
