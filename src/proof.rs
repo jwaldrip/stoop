@@ -97,16 +97,25 @@ pub struct Proof {
     pub log: Option<crate::log::LogRef>,
 }
 
+/// Transport details travel with this particular shared recording. They do
+/// not change the command signature, the local proof or its manifest.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SharedProof<P = Proof> {
+    v: u32,
+    pub proof: P,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoded_argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_packs: Option<crate::outputs::OutputPacks>,
+}
+
 impl Proof {
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn shared_bytes(&self, argv: &[std::ffi::OsString]) -> Vec<u8> {
-        #[derive(Serialize)]
-        struct SharedProof<'a> {
-            v: u32,
-            proof: &'a Proof,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            encoded_argv: Option<Vec<String>>,
-        }
+    pub(crate) fn shared_bytes(
+        &self,
+        argv: &[std::ffi::OsString],
+        output_packs: Option<crate::outputs::OutputPacks>,
+    ) -> Vec<u8> {
         let encoded_argv = (self.shell_identity.is_none()
             && argv.iter().any(|arg| arg.to_str().is_none()))
         .then(|| {
@@ -118,22 +127,20 @@ impl Proof {
             v: PROOF_VERSION,
             proof: self,
             encoded_argv,
+            output_packs,
         })
         .expect("proof serializes")
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn from_shared(bytes: &[u8]) -> Option<(Self, Option<Vec<String>>)> {
-        #[derive(Deserialize)]
-        struct SharedProof {
-            v: u32,
-            proof: Proof,
-            #[serde(default)]
-            encoded_argv: Option<Vec<String>>,
-        }
+    pub(crate) fn from_shared(bytes: &[u8]) -> Option<SharedProof> {
         let shared: SharedProof = serde_json::from_slice(bytes).ok()?;
-        (shared.v == PROOF_VERSION && !shared.proof.has_unverifiable_evidence())
-            .then_some((shared.proof, shared.encoded_argv))
+        if let Some(packs) = &shared.output_packs {
+            if !packs.valid_for(shared.proof.restore.as_ref()?) {
+                return None;
+            }
+        }
+        (shared.v == PROOF_VERSION && !shared.proof.has_unverifiable_evidence()).then_some(shared)
     }
 
     /// A legacy Git marker can stand for a real untracked read. It cannot
@@ -2548,9 +2555,15 @@ mod tests {
     #[test]
     fn shared_blob_requires_the_current_proof_version() {
         let original = proof("a");
-        let bytes = original.shared_bytes(&[std::ffi::OsString::from("x")]);
+        let bytes = original.shared_bytes(&[std::ffi::OsString::from("x")], None);
         assert!(Proof::from_shared(&bytes).is_some());
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(value.get("output_packs").is_none());
+        let mut no_restore = value.clone();
+        no_restore["output_packs"] = serde_json::json!({
+            "limit": 32, "packs": [{"members": 1, "hash": "a".repeat(64)}]
+        });
+        assert!(Proof::from_shared(&serde_json::to_vec(&no_restore).unwrap()).is_none());
         value["v"] = (PROOF_VERSION + 1).into();
         assert!(Proof::from_shared(&serde_json::to_vec(&value).unwrap()).is_none());
     }

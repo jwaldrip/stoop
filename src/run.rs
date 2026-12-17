@@ -4398,6 +4398,7 @@ impl LookupControl {
 struct SharedSource {
     origin: crate::pass::Origin,
     proof_hash: String,
+    output_packs: Option<crate::outputs::OutputPacks>,
 }
 
 struct LookupResult {
@@ -4800,48 +4801,47 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
         if let Some(proof) = result.pending_restore.take() {
             let plan = restore_candidate(cx, key, &proof, deadline);
             #[cfg(unix)]
-            let plan = match plan {
-                Err(crate::outputs::RestoreError::MissingCas(_))
-                    if result.shared_origins.contains_key(&proof.digest()) =>
-                {
-                    (|| {
-                        let client = crate::pass::Client::configured().ok_or_else(|| {
-                            crate::outputs::RestoreError::Invalid("pass store unavailable".into())
-                        })?;
-                        let output_store =
-                            cx.o.resolved_outputs
-                                .as_ref()
-                                .expect("restore paths selected");
-                        crate::outputs::transfer_shared(
-                            crate::outputs::RestoreRequest {
-                                root: cx.root,
-                                proof_store: cx.store.path(),
-                                outputs: &output_store.read_path,
-                                explicit: output_store.explicit,
-                                key,
-                                proof: &proof,
-                            },
-                            &client,
-                            false,
-                            deadline,
-                        )
-                        .map_err(|error| match error {
-                            crate::outputs::SharedTransferError::Expired => {
-                                crate::outputs::RestoreError::Expired
-                            }
-                            other => crate::outputs::RestoreError::Invalid(other.to_string()),
-                        })?;
-                        restore_candidate(cx, key, &proof, deadline)
-                    })()
-                }
-                Err(crate::outputs::RestoreError::MissingCas(message)) if !cx.explain => {
+            let source = result.shared_origins.get(&proof.digest());
+            #[cfg(unix)]
+            let plan = match (plan, source) {
+                (Err(crate::outputs::RestoreError::MissingCas(_)), Some(source)) => (|| {
+                    let client = crate::pass::Client::configured().ok_or_else(|| {
+                        crate::outputs::RestoreError::Invalid("pass store unavailable".into())
+                    })?;
+                    let output_store =
+                        cx.o.resolved_outputs
+                            .as_ref()
+                            .expect("restore paths selected");
+                    crate::outputs::transfer_shared(
+                        crate::outputs::RestoreRequest {
+                            root: cx.root,
+                            proof_store: cx.store.path(),
+                            outputs: &output_store.read_path,
+                            explicit: output_store.explicit,
+                            key,
+                            proof: &proof,
+                        },
+                        &client,
+                        crate::outputs::SharedTransfer::Download(source.output_packs.as_ref()),
+                        deadline,
+                    )
+                    .map_err(|error| match error {
+                        crate::outputs::SharedTransferError::Expired => {
+                            crate::outputs::RestoreError::Expired
+                        }
+                        other => crate::outputs::RestoreError::Invalid(other.to_string()),
+                    })?;
+                    restore_candidate(cx, key, &proof, deadline)
+                })(
+                ),
+                (Err(crate::outputs::RestoreError::MissingCas(message)), None) if !cx.explain => {
                     match crate::outputs_relay::Client::configured() {
                         Some(relay) => fetch_outputs_bundle(cx, key, &proof, &relay, deadline)
                             .and_then(|()| restore_candidate(cx, key, &proof, deadline)),
                         None => Err(crate::outputs::RestoreError::MissingCas(message)),
                     }
                 }
-                other => other,
+                (other, _) => other,
             };
             if deadline.is_some_and(|end| Instant::now() >= end) {
                 return None;
@@ -5104,17 +5104,28 @@ fn publish_shared(
     let (pathset, content) = proof
         .shared_index()
         .ok_or_else(|| SharedPublishError::LocalOnly("proof has an unshareable pathset".into()))?;
-    let bytes = proof.shared_bytes(&cx.o.argv);
     let paths = serde_json::to_vec(&pathset.paths)
         .map_err(|error| SharedPublishError::LocalOnly(error.to_string()))?;
-    if bytes.len() as u64 > crate::pass::MAX_BLOB_SIZE
-        || paths.len() as u64 > crate::pass::MAX_BLOB_SIZE
-    {
-        return Err(SharedPublishError::LocalOnly(
-            "shared object exceeds 64 MiB and is not shared yet".into(),
-        ));
+    let too_large = || {
+        SharedPublishError::LocalOnly("shared object exceeds 64 MiB and is not shared yet".into())
+    };
+    let limit = if env_str("STOOP_PASS_SEALED").as_deref() == Some("1") {
+        crate::pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD
+    } else {
+        crate::pass::MAX_BLOB_SIZE
+    };
+    if paths.len() as u64 > limit {
+        return Err(too_large());
     }
-    let mut required_blobs = if proof.restore.is_some() {
+    let mut bytes = proof.shared_bytes(&cx.o.argv, None);
+    let index_budget = proof
+        .restore
+        .as_ref()
+        .map_or(0, crate::outputs::pack_index_budget);
+    if bytes.len() as u64 + index_budget > limit {
+        return Err(too_large());
+    }
+    let outputs = if proof.restore.is_some() {
         let output_store =
             cx.o.resolved_outputs
                 .as_ref()
@@ -5129,7 +5140,7 @@ fn publish_shared(
                 proof,
             },
             client,
-            true,
+            crate::outputs::SharedTransfer::Upload,
             deadline,
         )
         .map_err(|error| match error {
@@ -5139,8 +5150,16 @@ fn publish_shared(
             other => SharedPublishError::Failed(other.to_string()),
         })?
     } else {
-        Vec::new()
+        crate::outputs::SharedUpload::default()
     };
+    if let Some(packs) = outputs.packs {
+        drop(bytes);
+        bytes = proof.shared_bytes(&cx.o.argv, Some(packs));
+        if bytes.len() as u64 > limit {
+            return Err(too_large());
+        }
+    }
+    let mut required_blobs = outputs.required;
     if let Some(reference) = proof.log.as_ref() {
         let output_store =
             cx.o.resolved_outputs
@@ -5267,13 +5286,14 @@ fn shared_candidates(
             remaining: &mut remaining,
         };
         client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
-        let Some((proof, encoded_argv)) = Proof::from_shared(&blob.bytes) else {
+        let Some(recording) = Proof::from_shared(&blob.bytes) else {
             continue;
         };
+        let proof = recording.proof;
         if proof.created > now().saturating_add(600) {
             continue;
         }
-        let Some(argv) = decode_shared_argv(&proof, encoded_argv) else {
+        let Some(argv) = decode_shared_argv(&proof, recording.encoded_argv) else {
             continue;
         };
         if !shared_invocation_matches(o, key, &proof, &argv)
@@ -5295,6 +5315,7 @@ fn shared_candidates(
             SharedSource {
                 origin: pass.origin,
                 proof_hash: pass.proof_hash,
+                output_packs: recording.output_packs,
             },
         );
         shared.proofs.push(proof);
@@ -9452,9 +9473,10 @@ mod tests {
             "created": 1, "argv": [argv[0].to_string_lossy()], "cwd":"", "env": {}, "inputs":[]
         }))
         .unwrap();
-        let bytes = proof.shared_bytes(&argv);
-        let (decoded, encoded) = Proof::from_shared(&bytes).unwrap();
-        let recovered = decode_shared_argv(&decoded, encoded).unwrap();
+        let bytes = proof.shared_bytes(&argv, None);
+        let recording = Proof::from_shared(&bytes).unwrap();
+        let decoded = recording.proof;
+        let recovered = decode_shared_argv(&decoded, recording.encoded_argv).unwrap();
         assert_eq!(recovered, argv);
         assert!(shared_key_matches(&key, &decoded, &recovered));
         let mut opts = Opts {
@@ -9578,7 +9600,7 @@ mod tests {
                 shell_key: proof.shell_identity.is_some(),
                 ..Opts::default()
             };
-            let proof_bytes = proof.shared_bytes(&argv);
+            let proof_bytes = proof.shared_bytes(&argv, None);
             let proof_hash = blake3::hash(&proof_bytes).to_hex().to_string();
             let pass = crate::pass::Pass {
                 signature: proof.signature(key),
