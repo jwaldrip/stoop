@@ -205,7 +205,6 @@ func TestEmulatorContract(t *testing.T) {
 		t.Fatalf("legacy checkpoint must be ignored: exists=%v err=%v", exists, err)
 	}
 	storetest.Run(t, db)
-	storetest.WorkContract(t, db)
 	for _, legacy := range []struct {
 		ref  *firestore.DocumentRef
 		want map[string]interface{}
@@ -241,6 +240,8 @@ func TestEmulatorContract(t *testing.T) {
 	if err != nil || globalLegacy.Timed != (store.Timed{}) {
 		t.Fatalf("legacy global timing=%+v err=%v", globalLegacy.Timed, err)
 	}
+	// The mixed reports fall inside the same window as the legacy-only read.
+	storetest.WorkContract(t, db)
 	filter := store.Filter{PKey: "proof", Source: store.CI, Days: days}
 	aggregate, err := db.Aggregate(ctx, filter)
 	if err != nil || aggregate.Jobs != 1 || aggregate.Counters.Checks != 1 {

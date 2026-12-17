@@ -528,7 +528,7 @@ impl Fixture {
     }
 
     fn cli(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")

@@ -824,7 +824,7 @@ impl Sources<'_> {
                 continue;
             };
             if !hex(expected, 64)
-                || !valid_path(&input.path)
+                || !eval::valid_path(&input.path)
                 || self.ctx.tree.conversion_local(&input.path).ok() != Some(None)
                 || failed.conversion_local(&input.path).ok() != Some(None)
             {
