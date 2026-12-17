@@ -18,7 +18,13 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.20.0</h2>
+<h2 id="shipped">Released in 0.20.1</h2>
+<ul>
+  <li><a href="ci.html#hosted-history">Run reports</a> estimate the cost of time saved from published runner rates. Unknown runners stay unpriced.</li>
+  <li>Job metrics include commands that ran when a pass service was unavailable. The reporter also finds counters in jobs with custom step names.</li>
+</ul>
+
+<h2 id="release-0-20-0">Released in 0.20.0</h2>
 <ul>
   <li><a href="../#totals">CI totals</a> show the percentage of estimated command time saved after overhead and how many jobs supplied complete timings. Check counts and net hours still include older jobs. See <a href="privacy.html#contents">what the job reports</a>.</li>
   <li><a href="ci.html#dynamic-planning">Actions planning</a> schedules checks directly. The Action accepts <code>on</code> or <code>off</code>. Stoop no longer offers a shadow mode.</li>

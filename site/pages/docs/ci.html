@@ -226,9 +226,10 @@
   <li>Use <code>publish: private</code> to require GitHub sign-in and current Actions access. Use <code>publish: public</code> only for a public repository. Leave <code>publish-commands</code> off unless you want <a href="privacy.html#hosted-history">per-command measurements</a>.</li>
 </ol>
 <p>After publication, the job summary links to <code>reports.stoop.build/OWNER/REPO</code> and the specific run attempt. For owners named <code>auth</code>, <code>v1</code> or <code>github</code>, the path starts with <code>/github/</code>.</p>
-<p>Open a run to inspect its savings. Publishing the same attempt again replaces it. A new attempt counts separately. The cost and carbon charts use the prices, power and grid intensity you enter.</p>
+<p>Publishing the same attempt again replaces it. A new attempt counts separately. The report estimates the value of time saved from the runner's published rate. It leaves time unpriced when it can't identify the runner.</p>
+<p><a href="https://docs.github.com/en/billing/reference/actions-runner-pricing">GitHub's standard rates</a> apply to private repositories. Standard GitHub runners are free for public repositories. For supported <a href="https://namespace.so/pricing#shape-unit-minutes">Namespace shapes</a>, the estimate uses prepaid rates. The estimate excludes billing increments, included minutes and discounts.</p>
 <h3 id="metrics-privacy">Control job metrics</h3>
-<p>On github.com, the Action reports counts at the end of each job by default. See <a href="privacy.html#reports">what each job sends</a>.</p>
+<p>On github.com, the Action reports counts at the end of each job by default. Using your own pass service changes where passes go, not where Stoop sends <a href="privacy.html#reports">job counts</a> or publishes an opted-in history.</p>
 <dl class="facts">
   <dt>Opt out</dt>
   <dd>Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on both the job and its reporter. Setting or clearing <code>DO_NOT_TRACK</code> makes Stoop record proofs again.</dd>

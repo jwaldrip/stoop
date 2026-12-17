@@ -81,7 +81,7 @@
 <p>Each publication sends one summary per attempt to <code>reports.stoop.build</code>. The report address uses <code>OWNER/REPO</code>. The service stores a hash for name lookup and gets branch and workflow labels from GitHub when you view the report.</p>
 <ul>
   <li>Numeric repository, owner, installation, workflow and run identifiers, commit SHA, event and ref categories, and PR number when known.</li>
-  <li>Timestamps, outcome, counts and durations. The cost and carbon inputs stay in your browser.</li>
+  <li>Timestamps, outcome, counts and durations. New reports also send the estimated value of time saved, the rate table version and the time Stoop could and couldn't price. Runner names, labels and groups stay out of the upload. Power and grid inputs stay in your browser.</li>
   <li>Only with <code>publish-commands: 'true'</code>: individual decisions, timings and a truncated, repository-specific hash of each command key. These hashes link repeated commands. Anyone who guesses a key and knows the repository ID can check the guess.</li>
 </ul>
 <p>The payload excludes raw command keys, scripts, file paths, logs and output. Set <code>DO_NOT_TRACK=1</code> on the reporter to block publication. <code>STOOP_REPORT=off</code> controls job metrics separately.</p>
