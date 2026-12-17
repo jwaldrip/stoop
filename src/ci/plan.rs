@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--what-if] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. --what-if keeps every job. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
+const HELP: &str = "stoop plan --ci [--workflow PATH] [--plan-job ID] [--matrix JOB=FILE]... [--runner LABEL=PLATFORM]... [--neutral-setup ID]... [--setup-input PATH]... [--budget SECS] [--max-age DUR] [--format text|json|github] [--output FILE]\nOnly a verified prior run with matching command proofs and an available job log can skip. Declare tracked setup files or directories with --setup-input for jobs using --neutral-setup.";
 const PREFIX: &str = "stoop: ci-pass-v1 ";
 const PREFIX_V2: &str = "stoop: ci-pass-v2 ";
 const MAX_OUTPUT: usize = 450 * 1024;
@@ -138,7 +138,6 @@ struct Options {
     workflow: Option<String>,
     plan: String,
     matrices: BTreeMap<String, Value>,
-    what_if: bool,
     format: String,
     output: Option<PathBuf>,
     max_age: u64,
@@ -176,7 +175,6 @@ fn options(args: &[OsString]) -> Result<Options, String> {
         match arg.to_str() {
             Some("--workflow") => opts.workflow = Some(next()?.into()),
             Some("--plan-job") => opts.plan = next()?.into(),
-            Some("--what-if") => opts.what_if = true,
             Some("--format") => opts.format = next()?.into(),
             Some("--output") => opts.output = Some(next()?.into()),
             Some("--max-age") => opts.max_age = run::parse_age(next()?)?,
@@ -325,7 +323,6 @@ fn wired(w: &Workflow, entries: &[Entry], plan: &str, argv: &[String]) -> bool {
     let mut iter = argv.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
         match arg {
-            "--what-if" => {}
             "--format" if iter.next() == Some("github") => {}
             "--budget"
                 if iter
@@ -590,11 +587,7 @@ struct Plan {
 
 // Keep the original literal universe unless at least one leg has a positive
 // decision. GitHub evaluates the job condition before evaluating its matrix.
-fn select(
-    entries: &[Entry],
-    what_if: bool,
-    mut check: impl FnMut(&str, &Leg) -> Result<Proven, String>,
-) -> Plan {
+fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven, String>) -> Plan {
     let mut jobs = Vec::new();
     let mut logs = Vec::new();
     let mut skip = String::from(",");
@@ -608,10 +601,10 @@ fn select(
         for leg in &job.legs {
             let result = match (&job.reason, &leg.unresolved) {
                 (Some(reason), _) | (_, Some(reason)) => Err(reason.clone()),
-                _ if !job.gated && !what_if => Err("not gated".into()),
+                _ if !job.gated => Err("not gated".into()),
                 _ => check(&job.id, leg),
             };
-            let omit = result.is_ok() && !what_if && job.gated;
+            let omit = result.is_ok() && job.gated;
             if !omit {
                 run.push(&leg.value);
             }
@@ -619,7 +612,6 @@ fn select(
             let reason = result.as_ref().err().map_or("proved", String::as_str);
             let source = result.as_ref().ok().map(|pass| pass.url.as_str());
             let measurements = if let Ok(pass) = &result {
-                let verb = if omit { "skip" } else { "would skip" };
                 let total = pass
                     .durations
                     .iter()
@@ -630,7 +622,7 @@ fn select(
                     .map(|ms| format!(", recorded {}", crate::metrics::format::fmt_duration(ms)))
                     .unwrap_or_default();
                 summary.push_str(&format!(
-                    "* `{}` `{}`: {verb}, [original job log]({}){recorded}\n",
+                    "* `{}` `{}`: skip, [original job log]({}){recorded}\n",
                     job.id, leg.key, pass.url
                 ));
                 // The log is evidence for the final report, not an addition
@@ -652,15 +644,15 @@ fn select(
                 None
             };
             rows.push(json!({"name":leg.name,"key":leg.key,"digest":leg.digest,"commands":leg.commands,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source}));
-            logs.push(json!({"what_if":what_if,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements}}));
+            logs.push(json!({"what_if":false,"entry":{"job":job.id,"name":leg.name,"key":leg.key,"decision":action,"would_skip":result.is_ok(),"reason":reason,"log":source,"commands":measurements}}));
         }
         let mut emitted = None;
         if job.gated && !job.legs.is_empty() {
-            if run.is_empty() && !what_if {
+            if run.is_empty() {
                 skip.push_str(&job.id);
                 skip.push(',');
             } else if job.matrix.is_some()
-                && (job.transport == "dynamic" || (!what_if && run.len() < job.legs.len()))
+                && (job.transport == "dynamic" || run.len() < job.legs.len())
             {
                 let matrix = json!({"include":run}).to_string();
                 emitted = Some(model::emitted_digest(&matrix));
@@ -676,24 +668,19 @@ fn select(
         } else {
             None
         };
-        jobs.push(json!({"id":job.id,"gated":job.gated,"transport":job.transport,"transport_ready":job.gated && !what_if,"reason":job.reason,"universe_digest":universe,"emitted_digest":emitted,"legs":rows}));
+        jobs.push(json!({"id":job.id,"gated":job.gated,"transport":job.transport,"transport_ready":job.gated,"reason":job.reason,"universe_digest":universe,"emitted_digest":emitted,"legs":rows}));
     }
     outputs.push_str(&format!("skip={skip}\n"));
     if planned_commands > 0 {
-        let label = if what_if {
-            "Shadow estimate"
-        } else {
-            "Planned savings"
-        };
         let estimate = potential_ms
             .map(crate::metrics::format::fmt_duration)
             .unwrap_or_else(|| "unknown (missing recorded durations)".into());
         summary.push_str(&format!(
-            "\n{label}: **{estimate}** across {planned_commands} commands. The final CI report checks which commands actually ran before counting savings.\n"
+            "\nPlanned savings: **{estimate}** across {planned_commands} commands. The final CI report checks which commands actually ran before counting savings.\n"
         ));
     }
     Plan {
-        report: json!({"schema":"stoop.ci.plan/2", "what_if":what_if, "skip":skip, "jobs":jobs}),
+        report: json!({"schema":"stoop.ci.plan/2", "what_if":false, "skip":skip, "jobs":jobs}),
         outputs,
         summary,
         log: logs,
@@ -733,7 +720,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
         &o.runners,
         &o.neutral,
     )?;
-    let run_all = |reason: &str| select(&entries, o.what_if, |_, _| Err(reason.to_owned()));
+    let run_all = |reason: &str| select(&entries, |_, _| Err(reason.to_owned()));
     let result = (|| -> Result<Plan, String> {
         let mode_bound = workflow.root["jobs"][&o.plan]["steps"]
             .as_array()
@@ -757,7 +744,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
             || running.as_ref() != Some(path)
             || run::env_str("GITHUB_JOB").as_deref() != Some(&o.plan)
             || run::env_str("GITHUB_SERVER_URL").as_deref() != Some("https://github.com")
-            || (!o.what_if && !wired(&workflow, &entries, &o.plan, &o.argv))
+            || !wired(&workflow, &entries, &o.plan, &o.argv)
         {
             return Ok(run_all("not the running planner workflow"));
         }
@@ -826,9 +813,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
             setup_matches: BTreeMap::new(),
             ctx,
         };
-        Ok(select(&entries, o.what_if, |id, leg| {
-            sources.check(id, leg)
-        }))
+        Ok(select(&entries, |id, leg| sources.check(id, leg)))
     })();
     let mut plan = result.unwrap_or_else(|reason| run_all(&reason));
     plan.report["repository"] = json!(repo);
@@ -930,6 +915,11 @@ mod tests {
     use super::*;
     use crate::stepkey;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn removed_what_if_option_is_rejected() {
+        assert!(options(&[OsString::from("--what-if")]).is_err());
+    }
 
     #[test]
     fn mode_overrides_never_hide_a_runner_decision() {
@@ -1038,9 +1028,8 @@ jobs:
                 Err("budget exhausted".into())
             }
         };
-        let active = select(&entries, false, evidence);
-        let shadow = select(&entries, true, evidence);
-        for plan in [&active, &shadow] {
+        let active = select(&entries, evidence);
+        for plan in [&active] {
             assert_eq!(
                 plan.log[0]["entry"]["commands"],
                 json!([
@@ -1056,15 +1045,15 @@ jobs:
             assert!(!plan.outputs.contains("\"ms\""));
         }
         assert_eq!(active.log[0]["entry"]["decision"], "skip");
-        assert_eq!(shadow.log[0]["entry"]["decision"], "run");
-        assert!(shadow.summary.contains("Shadow estimate"));
+        assert_eq!(active.report["what_if"], false);
+        assert_eq!(active.log[0]["what_if"], false);
     }
 
     #[test]
     fn a_partial_plan_preserves_only_unproven_legs_and_links_each_proof() {
         let entries = inventory();
         let url = "https://github.com/example/project/actions/runs/10/job/20";
-        let partial = select(&entries, false, |_, leg| {
+        let partial = select(&entries, |_, leg| {
             if leg.value["n"] == 2 || leg.value["n"] == 4 {
                 Err("original log unavailable".into())
             } else {
@@ -1082,12 +1071,9 @@ jobs:
         assert_eq!(partial.log[0]["entry"]["commands"][0]["ms"], 1200);
         assert_eq!(partial.report["jobs"][0]["legs"][1]["decision"], "run");
         assert_eq!(partial.report["jobs"][0]["legs"][0]["log"], url);
-        let all = select(&entries, false, |_, leg| Ok(timed(url, leg)));
+        let all = select(&entries, |_, leg| Ok(timed(url, leg)));
         assert_eq!(all.outputs, "skip=,test,\n");
-        let shadow = select(&entries, true, |_, leg| Ok(timed(url, leg)));
-        assert_eq!(shadow.outputs, "skip=,\n");
-        assert_eq!(shadow.report["jobs"][0]["legs"][0]["would_skip"], true);
-        let none = select(&entries, false, |_, _| Err("inputs changed".into()));
+        let none = select(&entries, |_, _| Err("inputs changed".into()));
         assert_eq!(none.outputs, "skip=,\n");
         assert!(!none.summary.contains(url));
     }
@@ -1149,7 +1135,7 @@ jobs:
         }
         entry.legs[1].unresolved = Some("command arguments must be expanded on the runner".into());
         let url = "https://github.com/example/project/actions/runs/10/job/20";
-        let partial = select(&entries, false, |_, leg| {
+        let partial = select(&entries, |_, leg| {
             if leg.value["n"] == 3 {
                 Err("original log unavailable".into())
             } else {
@@ -1173,7 +1159,7 @@ jobs:
             partial.report["jobs"][0]["emitted_digest"],
             model::emitted_digest(matrix_line.split_once('=').unwrap().1)
         );
-        let fallback = select(&entries, false, |_, _| Err("history unavailable".into()));
+        let fallback = select(&entries, |_, _| Err("history unavailable".into()));
         let matrix_line = fallback
             .outputs
             .lines()
@@ -1182,12 +1168,8 @@ jobs:
         let matrix: Value = serde_json::from_str(matrix_line.split_once('=').unwrap().1).unwrap();
         assert_eq!(matrix["include"].as_array().unwrap().len(), 5);
         assert_eq!(fallback.report["skip"], ",");
-        let shadow = select(&entries, true, |_, leg| Ok(timed(url, leg)));
-        assert_eq!(shadow.report["jobs"][0]["transport_ready"], false);
-        assert_eq!(shadow.report["jobs"][0]["legs"][0]["would_skip"], true);
-        assert_eq!(shadow.report["jobs"][0]["legs"][0]["decision"], "run");
         entries[0].legs[1].unresolved = None;
-        let all = select(&entries, false, |_, leg| Ok(timed(url, leg)));
+        let all = select(&entries, |_, leg| Ok(timed(url, leg)));
         assert_eq!(all.report["skip"], ",test,");
         assert!(!all.outputs.contains("matrix-test="));
     }

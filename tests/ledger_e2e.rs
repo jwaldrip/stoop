@@ -252,7 +252,7 @@ fn ledger_one_row_for_run_sh_and_default_no_rows_for_explain_or_non_actions() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn ledger_records_real_record_skip_shadow_and_shadow_failure() {
+fn ledger_records_real_run_for_stale_shadow_setting() {
     let fixture = Fixture::new();
     let root = fixture.0.join("root");
     let store = fixture.0.join("store");
@@ -303,13 +303,15 @@ fn ledger_records_real_record_skip_shadow_and_shadow_failure() {
         .iter()
         .map(|row| row["decision"].as_str().unwrap())
         .collect();
-    assert_eq!(
-        decisions,
-        ["recorded", "skipped", "would-skip", "would-skip-failed"]
-    );
+    assert_eq!(&decisions[..2], ["recorded", "skipped"]);
+    assert!(!decisions[2].starts_with("would-skip"));
+    assert!(!decisions[3].starts_with("would-skip"));
     assert_eq!(rows[3]["status"], 17);
     assert_eq!(rows[3]["record"], false);
-    assert_eq!(rows[3]["shadow"], true);
+    assert_eq!(rows[2]["shadow"], false);
+    assert_eq!(rows[3]["shadow"], false);
+    assert_eq!(rows[2]["full"], true);
+    assert_eq!(rows[3]["full"], true);
 }
 
 #[cfg(target_os = "linux")]
@@ -863,7 +865,8 @@ fn summary_counts_every_decision_and_sums_timings() {
     assert_eq!(totals["scope"], "quality");
     assert_eq!(totals["event"], "pull_request");
     assert_eq!(totals["dropped"], 45);
-    assert_eq!(totals["mode"], "shadow");
+    assert_eq!(totals["mode"], "on");
+    assert_eq!(totals["full"], true);
     assert_eq!(totals["attempt"], 2);
     assert_eq!(totals["store"], "verified");
     let body = fs::read_to_string(summary).unwrap();

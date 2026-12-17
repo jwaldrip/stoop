@@ -130,7 +130,7 @@ Grant the job `id-token: write` so the action can attest the store it saves. The
 
 GitHub scopes each cache to the ref that saved it, so a pull request reads the default branch's cache and its own, not another pull request's. The cache alone does not carry proofs between pull requests or into the merge queue; [Proofs across refs](#proofs-across-refs) covers how commands share a pass.
 
-See [CI recipes](https://stoop.build/docs/ci.html) for trust limits, shadow mode and other providers.
+See [CI recipes](https://stoop.build/docs/ci.html) for planning, trust limits and other providers.
 
 ### Proofs across refs
 
@@ -186,7 +186,7 @@ Captured commands see pipes even when their original destination was a file or `
 
 ## Experimental job planning
 
-`stoop plan` can evaluate recorded job proofs before other runners start. **Do not enable plan-skips in workflow gates yet.** The trust model, the inputs it compares and the JSON output are in the [reference](docs/reference.md#experimental-job-planning).
+`stoop plan --ci` evaluates recorded job proofs before other runners start. A separate required aggregate verifies the plan and every scheduled check. The trust model, inputs and JSON output are in the [reference](docs/reference.md#experimental-job-planning).
 
 ## Declared inputs, observed inputs
 

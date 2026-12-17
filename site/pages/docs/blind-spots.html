@@ -44,7 +44,7 @@
 <p>stoop trusts a probe not to change the repository or the route to it. A probe that does can invalidate the checks made before it ran.</p>
 <h3 id="restore-fidelity">What a restore reproduces</h3>
 <p>Restore reproduces file bytes, executable state, directories and safe relative links. It does not reproduce owners, other mode bits, timestamps, ACLs, extended attributes or hard links. Captured outputs are stored in plaintext. Anyone who can read the store can read them.</p>
-<p>A shadow or forced restore plan checks stored objects for existence and size, not content, so shadow can report a would-skip that an on-mode restore rejects when it hashes the objects while staging; the command then runs.</p>
+<p>A forced restore plan checks stored objects for existence and size, not content. An ordinary restore hashes the objects while staging and runs the command if they fail verification.</p>
 <p>Restore creates every missing directory on the way to a restored root, including directories that the recorded command did not create.</p>
 <h3 id="restore-parents">Missing parent directories</h3>
 <p>If the recorded command never looked at an existing parent of a declared root (plain <code>mkdir build/out</code> does not; <code>mkdir -p build/out</code> does), the proof does not record that the parent existed. On a checkout without that parent, a skip creates it and restores the root, even where running the command would have failed.</p>

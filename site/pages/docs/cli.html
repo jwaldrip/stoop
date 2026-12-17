@@ -27,7 +27,7 @@
     <tr><td><code>stoop relay stop</code></td><td>Stop the relay. Flush first if you want confirmation of pending uploads.</td></tr>
     <tr><td><code>stoop pull [--sync git[:remote]]</code></td><td>Fetch proof refs from a <a href="ci.html#sync">Git-backed store</a>. The pass service does not use this command.</td></tr>
     <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
-    <tr><td><code>stoop plan --ci</code></td><td>Check prior Actions jobs against command proofs. <code>--what-if</code> keeps every job. Experimental, on Unix only.</td></tr>
+    <tr><td><code>stoop plan --ci</code></td><td>Plan Actions jobs against prior command proofs. On Unix only.</td></tr>
     <tr><td><code>stoop ci verify --needs FILE</code></td><td>Check the plan, matrix outputs and dependency results against the original <a href="ci.html#dynamic-planning">inventory</a>. Repeat <code>--matrix JOB=FILE</code> for each generated matrix. <code>--format json</code> lists the omitted checks and their source logs.</td></tr>
     <tr><td><code>stoop plan [options]</code></td><td>Evaluate experimental GitHub Actions job skips. See <a href="ci.html#experimental-planning">the planner contract</a>.</td></tr>
     <tr><td><code>stoop mcp [--allow-run] [--root DIR]</code></td><td>Serve the MCP tools to an agent. See <a href="mcp.html">the MCP reference</a>.</td></tr>
@@ -295,10 +295,9 @@ stoop report ci --input ci.json --output run.html</code></pre>
     <tr><td><code>STOOP_JOB_TEMP</code></td><td>A private temporary directory for this job when <code>RUNNER_TEMP</code> is absent. Use the same directory for start, flush and stop.</td></tr>
     <tr><td><code>STOOP_PASS_TOKEN</code></td><td>A provider-issued OIDC token for the service origin. Supply it to <code>stoop relay start</code> outside GitHub Actions, then unset it. Never put the token on the command line.</td></tr>
     <tr><td><code>STOOP_NO_RECORD=1</code></td><td>Same check role as <code>--no-record</code>: check for a skip, then run a miss without recording.</td></tr>
-    <tr><td><code>STOOP_SHADOW=1</code></td><td>Run even when a proof matches. A failing would-skip is reported; in GitHub Actions it also produces a warning.</td></tr>
     <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>On a failed run that may record, drop the key's previous local proofs. Without the switch, a failed forced run that matched a proof also drops them; other failed runs retain them.</td></tr>
-    <tr><td>Forced runs</td><td><code>STOOP_FULL</code> forces a run, as does <code>STOOP_SHADOW</code> in the record role. A matching proof that would restore outputs counts as a match.</td></tr>
-    <tr><td>Dropping proofs</td><td>The action sets the switch in the record role when the binary is in on or shadow mode. The check role and off mode keep proofs.</td></tr>
+    <tr><td>Forced runs</td><td><code>STOOP_FULL</code> forces a run. A matching proof that would restore outputs counts as a match.</td></tr>
+    <tr><td>Dropping proofs</td><td>The action sets the switch in the record role when the binary is in on mode. The check role and off mode keep proofs.</td></tr>
     <tr><td>Cleanup refusal</td><td>After a lookup timeout, cleanup still waits for the key lock with a bound. If cleanup cannot remove a proof, stoop reports that it marked the key refused; <code>stoop forget KEY</code> clears the refusal in the same store.</td></tr>
     <tr><td>Marker failure</td><td>If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.</td></tr>
     <tr><td><code>STOOP_STORE_STATE</code></td><td>Label the summary's store state: <code>restored</code>, <code>verified</code>, <code>untrusted</code>, <code>cold</code> or <code>none</code>. The action sets it.</td></tr>

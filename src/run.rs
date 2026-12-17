@@ -2467,12 +2467,11 @@ pub(crate) struct Lookup {
     t0: Instant,
 }
 
-fn initialize_runtime(o: &Opts, record: bool, shadow: bool, full: bool) {
+fn initialize_runtime(o: &Opts, record: bool, full: bool) {
     RUNTIME.with(|runtime| {
         *runtime.borrow_mut() = Runtime {
             report: Report {
                 record,
-                shadow,
                 full,
                 ..Report::default()
             },
@@ -2511,8 +2510,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     o.no_record |= env_switch("STOOP_NO_RECORD", true) || o.identity_error.is_some();
     let off = env_switch("STOOP_OFF", true) && !explain;
     let record = !o.no_record;
-    let shadow = env_switch("STOOP_SHADOW", true);
-    let full = env_switch("STOOP_FULL", true);
+    let full = env_switch("STOOP_FULL", true) || env_switch("STOOP_SHADOW", true);
     let drop_on_failure = env_switch("STOOP_DROP_ON_FAILURE", true);
     let sync_configured = o.sync.is_some() || env_str("STOOP_SYNC").is_some();
     #[cfg(unix)]
@@ -2521,7 +2519,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     let always = o.always && !off && !explain;
     let measure_allowed = !env_switch("STOOP_OFF", true) && (o.pass_env.is_empty() || always);
     let caller_skips = o.caller_skips;
-    initialize_runtime(&o, record, shadow, full);
+    initialize_runtime(&o, record, full);
     #[cfg(unix)]
     let quiet = o.quiet;
     let mut outcome = run_core(o, explain, enable_hooks);
@@ -2571,7 +2569,7 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             }
         }
     }
-    let matched_failure = runtime.matched_proof && (full || shadow);
+    let matched_failure = runtime.matched_proof && full;
     if may_record
         && !runtime.pass_unauthenticated
         && runtime.launched
@@ -2652,35 +2650,34 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         }
     }
     if !explain {
-        runtime.report.decision =
-            if runtime.matched.is_some() && (!full || shadow || outcome.status != 0) {
-                if outcome.status != 0 {
-                    Some(Decision::WouldSkipFailed)
-                } else {
-                    Some(Decision::WouldSkip)
-                }
-            } else if off && runtime.launched {
-                Some(Decision::Off)
-            } else if runtime.launched && !record && matches!(outcome.how, How::Untraced) {
-                Some(Decision::Ran)
-            } else if runtime.launched && outcome.status != 0 {
-                Some(Decision::Failed)
+        runtime.report.decision = if runtime.matched.is_some() && (!full || outcome.status != 0) {
+            if outcome.status != 0 {
+                Some(Decision::WouldSkipFailed)
             } else {
-                match &outcome.how {
-                    How::Skipped { .. } if runtime.peer_stopped => Some(Decision::ExitedEarly),
-                    How::Skipped { .. } => Some(Decision::Skipped),
-                    How::Recorded { .. } => Some(Decision::Recorded),
-                    How::Unrecorded(_) if !runtime.launched => None,
-                    How::Unrecorded(_) if !record => Some(Decision::Ran),
-                    How::Unrecorded(reason) if reason == "OIDC request credentials passed" => {
-                        Some(Decision::Plain)
-                    }
-                    How::Unrecorded(_) => Some(Decision::Unrecorded),
-                    How::Failed => Some(Decision::Failed),
-                    How::Untraced if runtime.launched => Some(Decision::Untraced),
-                    How::Untraced => None,
+                Some(Decision::WouldSkip)
+            }
+        } else if off && runtime.launched {
+            Some(Decision::Off)
+        } else if runtime.launched && !record && matches!(outcome.how, How::Untraced) {
+            Some(Decision::Ran)
+        } else if runtime.launched && outcome.status != 0 {
+            Some(Decision::Failed)
+        } else {
+            match &outcome.how {
+                How::Skipped { .. } if runtime.peer_stopped => Some(Decision::ExitedEarly),
+                How::Skipped { .. } => Some(Decision::Skipped),
+                How::Recorded { .. } => Some(Decision::Recorded),
+                How::Unrecorded(_) if !runtime.launched => None,
+                How::Unrecorded(_) if !record => Some(Decision::Ran),
+                How::Unrecorded(reason) if reason == "OIDC request credentials passed" => {
+                    Some(Decision::Plain)
                 }
-            };
+                How::Unrecorded(_) => Some(Decision::Unrecorded),
+                How::Failed => Some(Decision::Failed),
+                How::Untraced if runtime.launched => Some(Decision::Untraced),
+                How::Untraced => None,
+            }
+        };
     }
     if runtime.launched || matches!(runtime.report.decision, Some(Decision::Skipped)) {
         set_launch_state(LaunchState::Finished {
@@ -6088,21 +6085,10 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
             RUNTIME.with(|runtime| {
                 let mut runtime = runtime.borrow_mut();
                 runtime.matched_proof = true;
-                if env_switch("STOOP_FULL", true) {
+                if env_switch("STOOP_FULL", true) && !env_switch("STOOP_SHADOW", true) {
                     runtime.matched = Some(p.created);
                 }
             });
-        }
-        if env_switch("STOOP_SHADOW", true) && !explain {
-            if !o.quiet {
-                eprintln!(
-                    "stoop: would skip {key}: {} inputs unchanged since {} ({}ms)",
-                    p.inputs.len(),
-                    ago(p.created),
-                    t0.elapsed().as_millis()
-                );
-            }
-            RUNTIME.with(|runtime| runtime.borrow_mut().matched = Some(p.created));
         }
         if full_reason.is_none() {
             let mut restored = None;
@@ -10843,7 +10829,7 @@ mod restored_lookup_tests {
             .join(&hash[..2])
             .join(&hash[2..]);
         fs::write(&object, b"ho").unwrap();
-        initialize_runtime(&o, false, false, false);
+        initialize_runtime(&o, false, false);
         RUNTIME.with(|runtime| runtime.borrow_mut().matched_signature = Some("s-test".into()));
         let failed = legacy_finish(&cx, "k".into(), &mut hit);
         assert_eq!(failed.status, 0);
@@ -11007,7 +10993,7 @@ mod reason_override_tests {
             lookup.why
         );
         assert_eq!(lookup.reason_code, "no-proof");
-        initialize_runtime(&opts, false, false, true);
+        initialize_runtime(&opts, false, true);
         let outcome = legacy_finish(&cx, "k".into(), &mut lookup);
         assert_eq!(outcome.status, 0);
         assert!(matches!(outcome.how, How::Untraced));
@@ -11168,7 +11154,7 @@ mod launch_state_tests {
             argv: vec!["runner".into(), "{changed}".into()],
             ..Opts::default()
         };
-        initialize_runtime(&opts, true, false, false);
+        initialize_runtime(&opts, true, false);
         assert!(matches!(launch_state(), LaunchState::Idle));
         set_launch_state(LaunchState::Deciding {
             plain_argv: vec!["runner".into()],

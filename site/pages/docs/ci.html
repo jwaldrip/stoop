@@ -113,7 +113,7 @@
   </tbody>
 </table>
 <p>A workflow can set <code>cache-mode</code> to <code>read</code> or <code>none</code>. GitHub defaults to <code>read</code> for the low-trust triggers <code>pull_request_target</code>, <code>issue_comment</code> and <code>workflow_run</code>.</p>
-<p>Use <code>mode: shadow</code> to run commands even on a match; the summary counts matches and failures. <code>mode: off</code> runs plainly. Scope overrides are supported, for example <code>on, test=shadow, lint=off</code>. Invalid input switches the job off with a warning.</p>
+<p><code>mode: off</code> runs plainly. Scope overrides are supported, for example <code>on, lint=off</code>. Invalid input switches the job off with a warning.</p>
 <h3 id="store-attestation">Attest the store</h3>
 <p>A job needs <code>id-token: write</code> to attest the store it saves. A record-role job can still use an unattested store without that permission; a check-role job rejects one and runs cold.</p>
 <p>Verification uses GitHub's public keys, so a job without an OIDC token can verify and use an attested store. The workflow-wide permission above gives every job a token; it can instead be limited to recording jobs.</p>
@@ -177,7 +177,7 @@
 </ul>
 <p>Counts do not change the guard's decisions. <code>STOOP_CAPTURE_ALLOW</code> still exempts a path, and a count that cannot be matched to the fixed lists is dropped.</p>
 <p>If two copies run at once, the Linux namespace launcher checks for a matching pass before the command writes or prints anything. After a confirmed stop, stoop checks the proof again, including reads already made, before restoring outputs and replaying the winner's log. The summary counts this as <code>exited_early</code>.</p>
-<p>Commands with consumable stdin or other shared I/O finish normally, as do forced runs, shadow runs and launches outside the Linux namespace. Keep commands with external effects, such as sending a message, outside stoop.</p>
+<p>Commands with consumable stdin or other shared I/O finish normally, as do forced runs and launches outside the Linux namespace. Keep commands with external effects, such as sending a message, outside stoop.</p>
 <h3 id="selective-wrapping">Wrap selected commands</h3>
 <p>Use the action once and put <code>stoop run --</code> in front of each selected command instead of changing the job shell:</p>
 <pre><code><span class="k">jobs</span>:
@@ -191,7 +191,6 @@
       - <span class="k">uses</span>: jwaldrip/stoop@v0
         <span class="k">with</span>:
           <span class="k">scope</span>: checks
-          <span class="k">mode</span>: shadow
       - <span class="k">run</span>: stoop run -- cargo fmt --check
       - <span class="k">run</span>: stoop run -- cargo test
       - <span class="k">run</span>: cargo --version</code></pre>
@@ -277,25 +276,8 @@ jobs:
         with:
           claim: true</code></pre>
 <p>Download the <code>stoop-badge</code> artifact, copy its SVG address into the README, then remove <code>claim: true</code>. Anyone with the image link can see the net time saved, even for a private repository. It grants no access to run history.</p>
-<h3 id="shadow-trial">Counting a shadow trial</h3>
-<p>Each available post-step <code>stoop: totals</code> line reports mode, role, store state and decisions. Count trial jobs only when <code>mode</code> is <code>shadow</code> and <code>store</code> is <code>verified</code> or <code>restored</code>. Cold and untrusted stores cannot demonstrate a matching proof.</p>
-<p>For a sample gate, require:</p>
-<ul>
-  <li>At least 30 such runs with no <code>would_skip_failed</code>.</li>
-  <li>A default-branch push with <code>recorded</code> above zero and <code>failed</code> zero.</li>
-  <li>A scheduled full run with both failure counts zero.</li>
-</ul>
-<p>These ledger totals are advisory, not an authorization boundary.</p>
-<p>To count the named job's available totals from the latest 100 completed pull request runs of a workflow, replace <code>OWNER/REPO</code>, <code>ci.yml</code>, and the job name:</p>
-<pre><code>repo=OWNER/REPO; job='test'
-gh run list -R "$repo" --workflow ci.yml --event pull_request --status completed --limit 100 \
-  --json databaseId --jq '.[].databaseId' |
-while read -r run; do
-  for id in $(gh run view "$run" -R "$repo" --json jobs --jq ".jobs[] | select(.name == \"$job\") | .databaseId"); do
-    gh api "repos/$repo/actions/jobs/$id/logs" | awk -F'stoop: totals ' 'NF &gt; 1 { print $2; exit }'
-  done
-done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store == "verified")]
-  | {runs: length, would_skip: (map(.would_skip) | add // 0), would_skip_failed: (map(.would_skip_failed) | add // 0)}'</code></pre>
+<h3 id="shadow-trial">Job totals</h3>
+<p>Each available post-step <code>stoop: totals</code> line reports the role, store state and decisions. Ledger totals are advisory; use the required aggregate to verify scheduled checks and planned omissions.</p>
 <h3 id="prune-action">Pruning Actions caches</h3>
 <p>The <code>jwaldrip/stoop/prune</code> action needs <code>actions: write</code>, <code>contents: read</code>, and <code>pull-requests: read</code>. Its <code>token</code> defaults to the workflow token, <code>keep</code> defaults to two, <code>keep-refs</code> defaults to one, and <code>dry-run</code> defaults to false. Review the selected IDs with <code>dry-run: 'true'</code> before enabling deletion.</p>
 <pre><code><span class="k">permissions</span>:
@@ -325,17 +307,17 @@ done | jq -s '[.[] | select(.mode == "shadow" and .record == false and .store ==
 <pre><code>stoop ci setup --workflow .github/workflows/ci.yml
 stoop ci setup --workflow .github/workflows/ci.yml --write
 stoop ci setup --workflow .github/workflows/ci.yml --check</code></pre>
-<p>Review the diff before committing. Setup adds an experimental planner and job conditions to simple Linux checks with pinned actions. It leaves existing dependencies, conditions, output producers and unfamiliar commands ungated. Use <code>--format json</code> to list the keys and exclusions. Give commands that collide a distinct, stable dimension.</p>
+<p>Review the diff before committing. Setup adds a planner and job conditions to simple Linux checks with pinned actions. It leaves existing dependencies, conditions, output producers and unfamiliar commands ungated. Use <code>--format json</code> to list the keys and exclusions. Give commands that collide a distinct, stable dimension.</p>
 <p>Setup keeps matrix check names present by default. Pass <code>--optional-matrix test</code> only when no leg of <code>test</code> is a required check. This lets Stoop omit proven legs and keeps the original matrix as the fallback. Use <code>--matrix test=legs.json</code> to inspect a dynamic job's keys without executing a repository script. The identity input does not itself change a job's gate.</p>
-<h3 id="preview-planning">Preview job planning</h3>
-<p><code>stoop plan --ci --what-if</code> previews decisions without dropping work. Evaluate planning in a non-required workflow. Public repositories must opt in to peer sharing.</p>
+<h3 id="preview-planning">Plan Actions jobs</h3>
+<p>Use <code>stoop plan --ci</code> to schedule checks from verified evidence. Public repositories must opt in to peer sharing.</p>
 <p>For a skip, the planner needs the Actions peer relay, read access to jobs and logs through <code>gh</code>, a successful job from the same workflow, and the exact recorded command proofs. It checks the current commit's inputs and links the original job log in the summary.</p>
 <p>Missing evidence runs the job. A command skipped inside a running job still replays its output.</p>
 
 <h3 id="dynamic-planning">Plan a generated matrix</h3>
 <p>Give the planner the complete list of checks, before any filtering. For a <code>test</code> job, write a JSON file with an <code>include</code> array of unique matrix entries. Name each leg so you can find its exact log. Run the planner in a top-level job called <code>stoop-plan</code> with the Action, a checkout that includes history, and read access to Actions:</p>
-<pre><code>stoop plan --ci --format github --what-if --matrix test=legs.json</code></pre>
-<p>Start with <code>--what-if</code> and leave scheduling unchanged. Compare the proposed skips with actual results. A first run needs to record the commands on the same committed workflow. Use <code>STOOP_FULL=1</code> on the checks to refresh the evidence after a workflow change. If you use the Action's <code>mode: ${{ vars.STOOP_MODE }}</code>, set <code>STOOP_PLANNER_MODE: ${{ vars.STOOP_MODE }}</code> on the plan step too.</p>
+<pre><code>stoop plan --ci --format github --matrix test=legs.json</code></pre>
+<p>A first run needs to record the commands on the same committed workflow. Use <code>STOOP_FULL=1</code> on the checks to refresh the evidence after a workflow change.</p>
 <p>The job's <code>STOOP_MATRIX_CONTEXT: ${{ toJSON(matrix) }}</code> binds a receipt to the whole entry. Keep the Action's <code>matrix</code> input stable for the command key. An unsupported command or changed input keeps that leg in the run; other legs can still qualify.</p>
 <p>Use <code>--neutral-setup test</code> only for setup that can be omitted with the test. Declare each tracked setup file or directory with a separate <code>--setup-input PATH</code>. Leave the job ungated when setup depends on changing external state.</p>
 <h3 id="schedule-planned-matrix">Schedule a planned matrix</h3>
@@ -513,7 +495,7 @@ env:
   <li>Set <code>STOOP_ENV_SALT</code> from a repository secret on every job that records or checks proofs. The keyed hashes start with <code>s:</code>; stoop warns when it publishes without a salt. A run without the secret, such as a fork pull request, cannot match a salted proof and runs the command.</li>
   <li>Previously published proofs retain their unsalted hashes until they expire or you remove them with <code>stoop prune --max-age 0</code>.</li>
 </ul>
-<p>On Unix, a GitHub Actions <code>stoop sh</code> shell that can publish through git sync keeps a job journal in <code>RUNNER_TEMP</code>. Check, off and shadow roles do not publish job records. The action uses its cache rather than git sync, and its jobs are unplannable. The separate experimental planner checks a sync-published record's attestation, step proofs and action-content witness before allowing a skip.</p>
+<p>On Unix, a GitHub Actions <code>stoop sh</code> shell that can publish through git sync keeps a job journal in <code>RUNNER_TEMP</code>. Check and off roles do not publish job records. The action uses its cache rather than git sync, so its jobs cannot use the Git journal planner. The separate experimental Git journal planner checks a sync-published record's attestation, step proofs and action-content witness before allowing a skip. Use <code>stoop plan --ci</code> for the action's peer relay.</p>
 <p>The publishing shell serializes journal admission, blocking and publication with a per-job lock. It blocks the record before an unrecorded plain path or refuses to launch when the block cannot be made safely. It re-reads the script after admission; a changed script blocks the record and runs plainly. The script can still change after that witness and before Bash opens it.</p>
 <h3 id="journal-limits">Journal limits</h3>
 <p>The record covers declared workflow steps. An undeclared shell queued behind final publication or started afterward is outside it. If stoop is killed during the final push, its Git child can still publish after the journal lock is released.</p>

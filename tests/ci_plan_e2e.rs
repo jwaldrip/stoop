@@ -208,7 +208,7 @@ exec cat "$HOME/$name"
             connection.write_all(response).unwrap();
         }
     });
-    let plan = |sha: &str, what_if: bool| {
+    let plan = |sha: &str, stale_shadow: bool| {
         let output_file = dir.0.join("outputs");
         let summary_file = dir.0.join("summary");
         fs::write(&output_file, "").unwrap();
@@ -224,8 +224,8 @@ exec cat "$HOME/$name"
             .env("STOOP_PEER_RELAY", "1")
             .env("STOOP_OUTPUTS_RELAY", &socket)
             .args(["plan", "--ci", "--format", "github"]);
-        if what_if {
-            cmd.arg("--what-if");
+        if stale_shadow {
+            cmd.env("STOOP_SHADOW", "1");
         }
         let output = cmd.output().unwrap();
         assert!(
@@ -506,7 +506,7 @@ exec cat "$HOME/$name"
     let matrix = root.join("matrix.json");
     let output = dir.0.join("output");
     let summary = dir.0.join("summary");
-    let plan = |universe: &[Value], what_if: bool| {
+    let plan = |universe: &[Value], stale_shadow: bool| {
         let current = git(&["rev-parse", "HEAD"]);
         fs::write(&matrix, json!({"include":universe}).to_string()).unwrap();
         fs::write(&output, "").unwrap();
@@ -535,8 +535,8 @@ exec cat "$HOME/$name"
                 "--setup-input",
                 "setup.sh",
             ]);
-        if what_if {
-            cmd.arg("--what-if");
+        if stale_shadow {
+            cmd.env("STOOP_SHADOW", "1");
         }
         let process = cmd.output().unwrap();
         assert!(
@@ -565,7 +565,7 @@ exec cat "$HOME/$name"
             assert!(row.get("commands").is_none());
             let leg = &receipt["entry"];
             assert_eq!(leg["key"], row["key"]);
-            assert_eq!(receipt["what_if"], what_if);
+            assert_eq!(receipt["what_if"], false);
             if row["would_skip"] == true {
                 assert!(leg["commands"][0]["ms"].is_u64(), "{leg}");
                 assert!(leg["commands"][0]["key"]
@@ -592,11 +592,12 @@ exec cat "$HOME/$name"
         partial["jobs"][0]["legs"][0]["log"],
         "https://github.com/example/project/actions/runs/10/job/20"
     );
-    let (shadow, shadow_matrix) = plan(&legs, true);
-    assert_eq!(shadow["skip"], ",");
-    assert_eq!(shadow["jobs"][0]["legs"][0]["would_skip"], true);
-    assert_eq!(shadow["jobs"][0]["legs"][0]["decision"], "run");
-    assert_eq!(shadow_matrix.unwrap()["include"], json!(legs));
+    let (forced, forced_matrix) = plan(&legs, true);
+    assert_eq!(forced["skip"], ",");
+    assert_eq!(forced["what_if"], false);
+    assert_eq!(forced["jobs"][0]["legs"][0]["would_skip"], false);
+    assert_eq!(forced["jobs"][0]["legs"][0]["decision"], "run");
+    assert_eq!(forced_matrix.unwrap()["include"], json!(legs));
     write_jobs(3);
     let (all, emitted) = plan(&legs, false);
     assert_eq!(all["skip"], ",test,", "{all}");

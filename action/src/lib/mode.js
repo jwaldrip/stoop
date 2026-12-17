@@ -3,7 +3,7 @@ import {validScope} from './key.js';
 /**
  * @param {string} input
  * @param {string} scope
- * @returns {{mode: 'on'|'shadow'|'off', warning?: string}}
+ * @returns {{mode: 'on'|'off', warning?: string}}
  */
 export function resolveMode(input, scope) {
   const invalid = (reason) => ({
@@ -12,7 +12,7 @@ export function resolveMode(input, scope) {
   });
   if (input.trim() === '') return {mode: 'on'};
 
-  const valid = new Set(['on', 'shadow', 'off']);
+  const valid = new Set(['on', 'off']);
   const overrides = new Map();
   let defaultMode;
   for (const raw of input.split(',')) {

@@ -114,7 +114,7 @@ USAGE
     --matrix JOB=FILE                           inspect a supplied matrix without running its producer
     --optional-matrix JOB                       allow pruning only when no leg is required
   stoop ci verify --needs FILE                 verify the plan and required job coverage
-  stoop plan --ci [--what-if] [--format github] select checks before runner allocation
+  stoop plan --ci [--format github] select checks before runner allocation
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
@@ -183,7 +183,6 @@ LEGACY PLACEHOLDERS
 ENVIRONMENT
   STOOP_FULL=1      never skip; still record (nightly runs)
   STOOP_NO_RECORD=1 check proofs without recording or tracing a miss
-  STOOP_SHADOW=1    run even when a proof matches
   STOOP_LOOKUP_TIMEOUT=300s  Limit proof loading, hashing, sync fetch and probes
                     (0 disables). A timeout runs plainly without recording.
                     Output restore planning and sync import run outside this
@@ -2071,7 +2070,6 @@ fn shell_mode(o: &mut Opts, script: &OsStr, rest: &[OsString], started: std::tim
         && !o.no_record
         && !run::env_switch("STOOP_NO_RECORD", true)
         && !run::env_switch("STOOP_OFF", true)
-        && !run::env_switch("STOOP_SHADOW", true)
         && remote.as_ref().is_some_and(|remote| remote.write);
     if !publishing {
         set_panic_intent(PanicIntent::Run);
@@ -2240,8 +2238,8 @@ fn shell_publishing(
                 report: run::Report {
                     decision: Some(run::Decision::Plain),
                     record: false,
-                    shadow: run::env_switch("STOOP_SHADOW", true),
-                    full: run::env_switch("STOOP_FULL", true),
+                    full: run::env_switch("STOOP_FULL", true)
+                        || run::env_switch("STOOP_SHADOW", true),
                     command_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                     reason: reason.into(),
                     reason_code: "other",

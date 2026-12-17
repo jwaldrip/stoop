@@ -1,4 +1,4 @@
-//! Check roles, shadow runs, and failed proof invalidation through the real binary.
+//! Check roles, forced runs, and failed proof invalidation through the real binary.
 #![cfg(unix)]
 
 mod common;
@@ -249,14 +249,14 @@ fn no_record_hit_skips_and_restores_outputs() {
 }
 
 #[test]
-fn shadow_hit_runs_and_prints_would_skip() {
+fn stale_shadow_forces_a_recorded_run_without_projection() {
     let work = Workspace::new();
     work.record();
     let output = work.run(&[], SCRIPT, &[("STOOP_SHADOW", "1")]);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(work.root.join("marker").exists());
     assert!(
-        stderr(&output).contains("stoop: would skip role: "),
+        !stderr(&output).contains("stoop: would skip "),
         "{}",
         stderr(&output)
     );
@@ -273,7 +273,7 @@ fn shadow_hit_runs_and_prints_would_skip() {
 }
 
 #[test]
-fn shadow_failure_warns_only_in_github_actions() {
+fn stale_shadow_failure_has_no_projection() {
     for github in [false, true] {
         let work = Workspace::new();
         work.record();
@@ -284,12 +284,7 @@ fn shadow_failure_warns_only_in_github_actions() {
         let output = work.run(&["--no-record"], SCRIPT, &env);
         let err = stderr(&output);
         assert_eq!(output.status.code(), Some(17), "{err}");
-        assert!(err.contains("stoop: would-skip-failed role: the command exited 17 although its inputs matched a proof from "), "{err}");
-        assert_eq!(
-            err.contains("::warning title=stoop would-skip-failed::role: the command exited 17"),
-            github,
-            "{err}"
-        );
+        assert!(!err.contains("would-skip"), "{err}");
     }
 }
 
