@@ -1503,7 +1503,7 @@ fn candidates(server: &Server, key: String, cursor: Option<String>) -> Response 
             }
             _ => failure("unavailable", "invalid service response"),
         },
-        Ok((429, _)) => failure("unavailable", "pass service rate limit exceeded"),
+        Ok((429, _)) => failure("rate_limited", "pass service rate limit exceeded"),
         _ => failure("unavailable", "pass service unavailable"),
     }
 }

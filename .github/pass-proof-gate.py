@@ -140,8 +140,8 @@ def evidence(read):
 
 
 def wait_for_release(sha):
-    # A version bump starts Release and Collector independently. Wait only
-    # in the read-only observer, never in either deployment workflow.
+    # Release and its consumers start independently. Only observe the
+    # main-branch release for this commit, never a PR or an older build.
     path = f"repos/{REPOSITORY}/actions/workflows/release.yml/runs?event=push&branch=main&head_sha={sha}&per_page=2"
     deadline = time.monotonic() + 1500
     run_id = None
@@ -167,6 +167,21 @@ def wait_for_release(sha):
         if remaining <= 0:
             raise EvidenceError(f"Release run {run_id} is still pending; client read not verified")
         time.sleep(min(30, remaining))
+
+
+def check_pages_release(sha, version):
+    if not SHA.fullmatch(sha) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise EvidenceError("invalid commit or documented version")
+
+    def published():
+        latest = json.loads(api(f"repos/{REPOSITORY}/releases/latest"))
+        return latest.get("tag_name") == f"v{version}" and latest.get("draft") is False and latest.get("prerelease") is False
+
+    if published():
+        return
+    wait_for_release(sha)
+    if not published():
+        raise EvidenceError(f"documentation requires published v{version}")
 
 
 def output(deploy, reason, sha=None, mode=None):
@@ -217,4 +232,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:2] == ["--pages"]:
+        check_pages_release(os.environ["GITHUB_SHA"], sys.argv[2])
+    else:
+        sys.exit(main())

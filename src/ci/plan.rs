@@ -391,7 +391,7 @@ struct Sources<'a> {
     relay: Option<Client>,
     managed: Option<crate::pass::Client>,
     managed_candidates: BTreeMap<String, Vec<crate::pass::Candidate>>,
-    managed_unavailable: bool,
+    candidate_failures: CandidateFailures,
     github: history::Budget,
     managed_blobs: BTreeMap<String, Option<proof::Proof>>,
     source_matches: BTreeMap<(String, bool), bool>,
@@ -401,6 +401,28 @@ struct Sources<'a> {
     setup_inputs: &'a BTreeSet<String>,
     current_setup: Option<Vec<u8>>,
     ctx: PlanCtx<'a>,
+}
+
+// A malformed page or an overfull index concerns one command. Only an
+// explicit service throttle stops requests for other keys.
+#[derive(Default)]
+struct CandidateFailures {
+    throttled: bool,
+    refused: BTreeSet<String>,
+}
+
+impl CandidateFailures {
+    fn blocks(&self, key: &str) -> bool {
+        self.throttled || self.refused.contains(key)
+    }
+
+    fn record(&mut self, key: &str, error: &crate::pass::CallError) {
+        if error.code == "rate_limited" {
+            self.throttled = true;
+        } else {
+            self.refused.insert(key.to_owned());
+        }
+    }
 }
 
 struct Proven {
@@ -582,22 +604,26 @@ fn checked_merge<'a>(
 }
 
 impl Sources<'_> {
-    // Bind all commands to the same checkout. An unbound intervening job
-    // still contributes failure and unknown-outcome evidence.
-    fn bound_job<'a>(&self, job: &'a PastJob, leg: &Leg) -> Cow<'a, PastJob> {
+    // A cache hit has no new producer. An intervening job can therefore
+    // have receipts for only part of the leg. The selected source still
+    // needs an exact producer and a verified proof for every command.
+    fn bound_job<'a>(
+        job: &'a PastJob,
+        commands: &[String],
+        candidates: &BTreeMap<String, Vec<crate::pass::Candidate>>,
+    ) -> Cow<'a, PastJob> {
         let Some(head) = &job.pr_head else {
             return Cow::Borrowed(job);
         };
         let run = job.run_id.to_string();
         let check = job.job_id.to_string();
         let mut sha = None;
-        for key in &leg.commands {
-            let Some(commit) = self
-                .managed_candidates
+        for key in commands {
+            let Some(commit) = candidates
                 .get(key)
                 .and_then(|rows| checked_merge(rows, &run, job.attempt, &check))
             else {
-                return Cow::Borrowed(job);
+                continue;
             };
             if commit == head || sha.is_some_and(|previous| previous != commit) {
                 return Cow::Borrowed(job);
@@ -760,18 +786,20 @@ impl Sources<'_> {
             if Instant::now() >= self.deadline {
                 return Err("budget exhausted".into());
             }
-            if self.managed_unavailable {
+            if self.candidate_failures.blocks(key) {
                 return Err("hosted pass service unavailable".into());
             }
             if !self.managed_candidates.contains_key(key) {
-                let candidates = client.candidates(key, Some(self.deadline)).map_err(|_| {
-                    self.managed_unavailable = true;
-                    if Instant::now() >= self.deadline {
-                        "budget exhausted"
-                    } else {
-                        "hosted pass service unavailable"
-                    }
-                })?;
+                let candidates = client
+                    .candidates(key, Some(self.deadline))
+                    .map_err(|error| {
+                        self.candidate_failures.record(key, &error);
+                        if Instant::now() >= self.deadline {
+                            "budget exhausted"
+                        } else {
+                            "hosted pass service unavailable"
+                        }
+                    })?;
                 self.managed_candidates.insert(key.clone(), candidates);
             }
             let candidates = &self.managed_candidates[key];
@@ -846,7 +874,7 @@ impl Sources<'_> {
                 reason = "pull request checkout unattested".into();
                 continue;
             }
-            let source = self.bound_job(job, leg);
+            let source = Self::bound_job(job, &leg.commands, &self.managed_candidates);
             if source.sha.is_empty() {
                 reason = "pull request checkout unattested".into();
                 continue;
@@ -876,7 +904,7 @@ impl Sources<'_> {
                 }
                 let log = history::job_log(self.repo, current.job_id, self.deadline, &self.github)
                     .map_err(str::to_owned)?;
-                let current = self.bound_job(current, leg);
+                let current = Self::bound_job(current, &leg.commands, &self.managed_candidates);
                 let outcomes = later_outcomes(&log, &current, id, &leg.commands)?;
                 if current.job_id == job.job_id && current.run_id == job.run_id {
                     match self.check_recording(id, leg, &source, &log, &later) {
@@ -1120,17 +1148,19 @@ impl Sources<'_> {
             .as_ref()
             .ok_or("hosted pass service unavailable")?;
         for selection in &proven.managed {
-            if self.managed_unavailable {
+            let key = &selection.key;
+            if self.candidate_failures.blocks(key) {
                 return Err("hosted pass service unavailable".into());
             }
-            let key = &selection.key;
             let candidates = refreshed
                 .entry(key.clone())
                 .or_insert_with(|| {
-                    client.candidates(key, Some(self.deadline)).map_err(|_| {
-                        self.managed_unavailable = true;
-                        "hosted pass service unavailable".to_owned()
-                    })
+                    client
+                        .candidates(key, Some(self.deadline))
+                        .map_err(|error| {
+                            self.candidate_failures.record(key, &error);
+                            "hosted pass service unavailable".to_owned()
+                        })
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
@@ -1453,7 +1483,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
             relay,
             managed,
             managed_candidates: BTreeMap::new(),
-            managed_unavailable: false,
+            candidate_failures: CandidateFailures::default(),
             github,
             managed_blobs: BTreeMap::new(),
             source_matches: BTreeMap::new(),
@@ -1755,6 +1785,30 @@ jobs:
     }
 
     #[test]
+    fn candidate_refusals_are_per_command_except_explicit_throttles() {
+        let mut failures = CandidateFailures::default();
+        for code in ["too_large", "unavailable", "invalid"] {
+            failures.record(
+                "busy",
+                &crate::pass::CallError {
+                    code: code.into(),
+                    message: String::new(),
+                },
+            );
+            assert!(failures.blocks("busy"));
+            assert!(!failures.blocks("independent"));
+        }
+        failures.record(
+            "third",
+            &crate::pass::CallError {
+                code: "rate_limited".into(),
+                message: String::new(),
+            },
+        );
+        assert!(failures.blocks("independent"));
+    }
+
+    #[test]
     fn pr_checkout_requires_agreement_for_the_exact_attempt_and_check() {
         let row = |sha: &str, job_id: &str| {
             serde_json::from_value::<crate::pass::Candidate>(json!({
@@ -1771,6 +1825,31 @@ jobs:
         let merge = "a".repeat(40);
         let other = "b".repeat(40);
         let mut rows = vec![row(&merge, "20"), row(&other, "21")];
+        let job = PastJob {
+            run_id: 10,
+            attempt: 1,
+            job_id: 20,
+            sha: String::new(),
+            pr_head: Some("c".repeat(40)),
+            name: "mixed".into(),
+            url: String::new(),
+            success: true,
+            inert: false,
+            steps: Vec::new(),
+        };
+        let keys = ["sh-first".to_owned(), "sh-cached".to_owned()];
+        let mut index = BTreeMap::from([(keys[0].clone(), rows.clone())]);
+        let bound = Sources::bound_job(&job, &keys, &index);
+        let digest = format!("p-{}", "d".repeat(32));
+        let log = format!(
+            "2026-01-01T00:00:00Z {PREFIX}test {merge} sh-first {digest}\n2026-01-01T00:00:01Z stoop: skip sh-cached: unchanged\n"
+        );
+        let outcomes = later_outcomes(&log, &bound, "test", &keys).unwrap();
+        assert_eq!(outcomes["sh-first"], [LaterOutcome::Passed(digest)]);
+        assert_eq!(outcomes["sh-cached"], [LaterOutcome::Skipped]);
+        assert!(receipts(&bound, "test", &keys, &log, None).is_none());
+        index.insert(keys[1].clone(), vec![row(&other, "20")]);
+        assert!(Sources::bound_job(&job, &keys, &index).sha.is_empty());
         assert_eq!(checked_merge(&rows, "10", 1, "20"), Some(merge.as_str()));
         assert_eq!(checked_merge(&rows, "10", 2, "20"), None);
         assert_eq!(checked_merge(&rows, "11", 1, "20"), None);

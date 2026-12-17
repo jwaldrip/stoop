@@ -119,7 +119,7 @@ fn managed_relay(
                                     checkout["sha"] = json!("NOT-A-SHA");
                                     candidate["pr_checkout"] = checkout;
                                 }
-                                "pr-receipt-mismatch" => {
+                                "pr-head-instead-of-checkout" => {
                                     checkout["sha"] = json!("b".repeat(40));
                                     candidate["pr_checkout"] = checkout;
                                 }
@@ -600,7 +600,7 @@ exec cat "$HOME/$name"
         "pr-missing",
         "pr-wrong-job",
         "pr-malformed",
-        "pr-receipt-mismatch",
+        "pr-head-instead-of-checkout",
         "pr-removed-after-fetch",
         "pr-changed-after-fetch",
     ] {
@@ -611,6 +611,20 @@ exec cat "$HOME/$name"
             assert!(state.proof_read && state.candidate_reads >= 2, "{scenario}");
         }
     }
+
+    let wrong = pr_receipt.replacen(&old, &head, 1);
+    assert_ne!(wrong, pr_receipt);
+    fs::write(&log, format!("2026-01-01T00:00:00.001Z {wrong}\n")).unwrap();
+    fs::write(dir.0.join("gh-calls"), "").unwrap();
+    let mismatch = managed_plan("pr-receipt-mismatch", &next);
+    assert_eq!(mismatch["skip"], ",", "{mismatch}");
+    assert_eq!(
+        mismatch["jobs"][0]["legs"][0]["reason"],
+        "no exact recorded step receipts"
+    );
+    assert!(fs::read_to_string(dir.0.join("gh-calls"))
+        .unwrap()
+        .contains("/actions/jobs/20/logs"));
 
     fs::remove_file(&log).unwrap();
     let missing_log = managed_plan("pr-missing-log", &next);

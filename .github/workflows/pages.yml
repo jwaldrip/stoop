@@ -11,6 +11,7 @@ on:
       - "collector/internal/hosted/schema.go"
       - "assets/**"
       - "Cargo.toml"
+      - ".github/pass-proof-gate.py"
       - ".github/workflows/pages.yml"
   push:
     branches: [main]
@@ -18,6 +19,7 @@ on:
       - "site/**"
       - "assets/**"
       - "Cargo.toml"
+      - ".github/pass-proof-gate.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -32,6 +34,9 @@ jobs:
   build:
     name: build site
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       published: ${{ steps.release.outputs.published }}
     steps:
@@ -45,8 +50,8 @@ jobs:
         env:
           STOOP_SITE_CHROME: /usr/bin/google-chrome
         run: node --test --test-concurrency=1 site/test/*.test.mjs
-      # A version bump also starts Release. The subsequent pin update publishes
-      # these pages once the releases API actually serves that CLI version.
+      # The moving action tag no longer produces a subsequent pin-update push.
+      # Only publish docs once the matching CLI is available to visitors.
       - name: Check the documented version is published
         id: release
         if: github.event_name != 'pull_request'
@@ -55,13 +60,8 @@ jobs:
         run: |
           set -euo pipefail
           version=$(node -p 'require("fs").readFileSync("Cargo.toml","utf8").match(/^version = "([^"]+)"/m)[1]')
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          if [[ "$tag" == "v$version" ]]; then
-            echo "published=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Holding docs for v$version until publication. Latest release: $tag."
-          fi
+          python3 .github/pass-proof-gate.py --pages "$version"
+          echo "published=true" >> "$GITHUB_OUTPUT"
       - uses: actions/configure-pages@v5
         if: steps.release.outputs.published == 'true'
       - uses: actions/upload-pages-artifact@v3
