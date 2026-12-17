@@ -214,8 +214,11 @@ const NEWER = record({
 });
 const FRESH = page([NEWER, ...PAGE1.slice(0, 83)], "c3-fresh");
 const PRIVATE = ALL.slice(118, 121).map((r) => ({ ...r, mode: "private", branch: r.branch === HOSTILE ? "feature/private" : r.branch, workflow: "CI" }));
+// A current history: the shadow setting is gone, so no record in view carries an estimate.
+const CURRENT = PAGE1.slice(0, 30).map((r) => ({ ...r, savings: { ...r.savings, projected_ms: 0, overlap_commands: 0 } }));
 const FIXTURES = {
   history: page(PAGE1, NEXT),
+  current: page(CURRENT, null),
   single: page([SINGLE], null),
   private: page(PRIVATE, null, { mode: "private" }),
   empty: page([], null),
@@ -778,7 +781,7 @@ test("the worth scenario starts empty, keeps zero apart from missing, and stores
   const fmt = (v, d) => new Intl.NumberFormat("en-US", { maximumFractionDigits: d }).format(v);
   assert.ok(s.Energy.startsWith(`${fmt(kwh, kwh < 1 ? 4 : 2)} kWh${hours} h × 45 W ÷ 1,000`), s.Energy);
   assert.ok(s.Carbon.startsWith(grams >= 1000 ? `${fmt(grams / 1000, 2)} kg CO2e` : `${fmt(grams, 0)} g CO2e`), s.Carbon);
-  assert.ok("Shadow estimate" in s, "the shadow estimate is priced apart, when there is one");
+  assert.ok("Historical shadow estimate" in s, "an older record's shadow estimate is priced apart, when there is one");
   await setField(cdp, "#s-price", "abc");
   s = await sums();
   assert.equal(s.Cost, "Not estimated: the price per runner-minute is not a number of 0 or more.");
@@ -868,6 +871,34 @@ test("a private page signs out with its real origin and leaves nothing on screen
   assert.ok(origin === undefined || origin === ORIGIN, `sign-out carried Origin ${origin}`);
   assert.equal(await run(cdp, () => document.querySelectorAll("#rows tr").length), 0);
   await clean(cdp, problems, logged, requests, [`${ORIGIN}/auth/logout`]);
+});
+
+test("a history with no shadow estimate shows no shadow label, key, column, line or prose", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.current);
+  await clean(cdp, problems, logged, requests);
+  await press(cdp, "#rows .toggle");
+  await setField(cdp, "#s-price", "0.008");
+  await setField(cdp, "#s-watts", "45");
+  await setField(cdp, "#s-grid", "400");
+  const seen = await run(cdp, () => ({
+    text: document.body.innerText,
+    days: document.getElementById("table-days").textContent,
+    labels: [...document.querySelectorAll("[aria-label], [title]")].map((n) => `${n.getAttribute("aria-label") ?? ""} ${n.getAttribute("title") ?? ""}`).join(" "),
+    drawn: document.querySelectorAll(".l-shadow, .b-shadow, .shadowed, td.c-shadow, .sw.shadow:not([hidden] *)").length,
+    headers: document.querySelectorAll("#runs thead th:not([hidden])").length,
+    span: document.querySelector("#rows tr.detail td")?.getAttribute("colspan"),
+    shown: document.querySelectorAll("[data-shadow]:not([hidden])").length,
+  }));
+  assert.doesNotMatch(seen.text, /shadow/i);
+  assert.doesNotMatch(seen.days, /shadow/i);
+  assert.doesNotMatch(seen.labels, /shadow/i);
+  assert.deepEqual([seen.drawn, seen.headers, seen.span, seen.shown], [0, 7, "7", 0]);
+  // The same page with older records that hold one shows it, marked historical and apart.
+  const old = await open(pages.history);
+  await clean(old.cdp, old.problems, old.logged, old.requests);
+  assert.equal(await run(old.cdp, () => document.querySelector("#runs th.c-shadow").hidden), false);
+  assert.match(await run(old.cdp, () => document.getElementById("tally").textContent), /Historical shadow estimate/);
+  assert.equal(await exactOf(old.cdp, "#saved"), realized(PAGE1), "the estimate stays out of the total");
 });
 
 test("an empty history says so and draws nothing else", async () => {

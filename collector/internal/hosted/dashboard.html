@@ -88,7 +88,7 @@
     <h2 id="trend-h">Over time</h2>
     <div class="charts">
       <figure class="chart" id="chart-days">
-        <figcaption><span class="cap">Command time avoided to date, by day</span> <span class="key"><span class="sw planner"></span>before jobs started <span class="sw post"></span>after jobs started <span class="sw shadow"></span>shadow estimate, not added</span></figcaption>
+        <figcaption><span class="cap">Command time avoided to date, by day</span> <span class="key"><span class="sw planner"></span>before jobs started <span class="sw post"></span>after jobs started<span data-shadow hidden> <span class="sw shadow"></span>historical shadow estimate, not added</span></span></figcaption>
         <div class="plot" id="plot-days"></div>
         <p class="readout" id="readout-days"></p>
         <details class="data">
@@ -97,7 +97,7 @@
         </details>
       </figure>
       <figure class="chart" id="chart-runs">
-        <figcaption><span class="cap">Command time avoided per run attempt</span> <span class="key"><span class="sw planner"></span>before <span class="sw post"></span>after <span class="sw shadow"></span>shadow <span class="sw gap"></span>evidence gap</span></figcaption>
+        <figcaption><span class="cap">Command time avoided per run attempt</span> <span class="key"><span class="sw planner"></span>before <span class="sw post"></span>after <span data-shadow hidden><span class="sw shadow"></span>historical shadow </span><span class="sw gap"></span>evidence gap</span></figcaption>
         <div class="plot" id="plot-runs"></div>
         <p class="readout" id="readout-runs"></p>
       </figure>
@@ -117,7 +117,7 @@
             <th scope="col" class="c-result">Result</th>
             <th scope="col" class="c-cmds">Commands</th>
             <th scope="col" class="c-saved"><button type="button" class="sort" data-sort="saved">Avoided</button></th>
-            <th scope="col" class="c-shadow">Shadow</th>
+            <th scope="col" class="c-shadow" data-shadow hidden>Historical shadow</th>
             <th scope="col" class="c-gaps">Evidence</th>
           </tr>
         </thead>
@@ -164,7 +164,7 @@
       <h2 id="method-h">How these numbers are made</h2>
       <dl>
         <div><dt>Command time avoided</dt><dd>An estimate of how long the work that did not run would have taken: commands Stoop skipped after their jobs launched, each counted as its recorded duration less what the skip itself took, plus jobs or commands its planner left out before launch, timed by their recorded durations. It is not runner time and not elapsed workflow time: jobs run side by side and wait on each other, so no workflow is claimed to have finished sooner by this much.</dd></div>
-        <div><dt>Shadow estimate</dt><dd>In shadow mode the planner reports what it would have left out, and those jobs run anyway. That estimate is shown on its own and never added to the time avoided. A command the planner would omit that was also skipped inside its job is counted once, as a skip.</dd></div>
+        <div data-shadow hidden><dt>Historical shadow estimate</dt><dd>Some older records hold an estimate from a planner setting Stoop no longer has: what it would have left out of runs whose jobs ran anyway. It appears only when such records are in view, on its own, and is never added to the time avoided. A command it would have left out that was also skipped inside its job is counted once, as a skip.</dd></div>
         <div><dt>Zero and unknown</dt><dd>A run shows 0 s when its timed avoidance came to nothing. Skips or omissions without a recorded duration are counted as gaps beside that figure: their time is unknown, so it is left out of every total rather than counted as zero. Planner receipts that could not be matched to a job (unverified) or that disagreed (conflicts) are left out the same way.</dd></div>
         <div><dt>No net figure</dt><dd>What each skip cost (its lookup, restore and replay) is already taken out of that skip's figure, which never goes below zero. Proof lookups for commands that then ran are a cost these records do not separate from the rest, so lookup time is shown beside the totals and nothing is subtracted from them.</dd></div>
         <div><dt>Jobs read in full</dt><dd>Jobs whose Stoop records were complete. Partial, unavailable and untracked jobs contribute only what could be read, and jobs that did not run or were still running contribute nothing measured. What was not read is unknown, not zero.</dd></div>

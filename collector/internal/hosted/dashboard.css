@@ -419,9 +419,10 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   #runs thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #runs tr.run {
     display: grid; grid-template-columns: minmax(0, 1fr) max-content; column-gap: 1rem;
-    grid-template-areas: "when saved" "source shadow" "run result" "cmds gaps";
+    grid-template-areas: "when saved" "source source" "run result" "cmds gaps";
     padding: 0.7rem 0; border-bottom: 1px solid var(--line);
   }
+  #runs.with-shadow tr.run { grid-template-areas: "when saved" "source shadow" "run result" "cmds gaps"; }
   #runs tr.run td { display: block; padding: 0.1rem 0; border: 0; background: none; }
   #runs tr.run.open { background: var(--sheet); box-shadow: inset 3px 0 0 var(--cere); padding-left: 0.6rem; }
   #runs tr.run.open td:first-child { box-shadow: none; }

@@ -196,6 +196,9 @@
   const blank = () => ({ source: "all", workflow: "all", query: "", gaps: false });
   const filter = blank();
   let current = { rows: [], t: null };
+  // shadow: a run in view carries a shadow estimate. That planner setting is gone, so the estimate
+  // is shown only for older records that hold one, apart from every total, and never offered.
+  let shadow = false;
 
   function add(rows) {
     for (const r of rows) {
@@ -484,17 +487,17 @@
     ].filter(([n]) => n > 0).map(([n, what]) => `${count(n)} ${what}`);
     const cmdParts = [`${count(t.skipped)} skipped`, `${count(t.ran)} ran${t.failed ? ` (${count(t.failed)} failed)` : ""}`];
     if (t.exited_early) cmdParts.push(`${count(t.exited_early)} exited early`);
-    tally.replaceChildren(
+    tally.replaceChildren(...[
       line("Command time avoided", dur(t.realized), "Before jobs started plus after jobs started. An estimate from recorded durations, not runner or elapsed time.", { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` } }),
       line("Before jobs started", dur(t.planner), "Jobs or commands the planner left out before launch, timed by their recorded durations.", { title: exact(t.planner) }),
       line("After jobs started", dur(t.post), "Commands Stoop skipped inside running jobs, each its recorded duration less what the skip itself took.", { title: exact(t.post) }),
-      line("Shadow estimate", dur(t.projected), "What the planner in shadow mode would have left out. Those jobs ran, so it is not added.", { class: "muted", title: exact(t.projected) }),
+      shadow ? line("Historical shadow estimate", dur(t.projected), "From older records: what a planner setting Stoop no longer has would have left out. Those jobs ran, so it is not added.", { class: "muted", title: exact(t.projected) }) : null,
       line("Evidence gaps", count(gaps), gaps
         ? `${plural(t.unknown, "skip or omission", "skips or omissions")} without a recorded duration, ${plural(t.unverified, "planner receipt")} that could not be matched to a job, ${plural(t.conflicts, "receipt")} that disagreed. Their time is unknown or unverified, so it is left out of every total rather than counted as zero.`
         : "Every skip, omission and planner receipt in view was timed and matched."),
       line("Jobs read in full", `${count(t.tracked)} of ${count(t.jobs)}`, `${others.length ? `Also ${others.join(", ")}. ` : ""}Recorded job time in view: ${dur(t.runner_ms)}.`),
       line("Commands", count(t.commands), `${cmdParts.join(", ")}. Time in commands that ran: ${dur(t.command_ms)}. Proof lookups: ${dur(t.lookup_ms)}, shown beside the totals and not subtracted from them.`),
-    );
+    ].filter(Boolean));
   }
 
   function loadControls() {
@@ -633,7 +636,7 @@
             el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
             part ? el("span", { class: "share", text: ` ${part}` }) : null,
             el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
-            g.projected ? el("span", { class: "sub shadowed", title: `Shadow estimate, ${exact(g.projected)}: not added to the time avoided.` }, "shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
+            g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to the time avoided.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
             g.unknown ? el("span", { class: "sub", text: `+ ${count(g.unknown)} untimed` }) : null));
       })));
     const rest = groups.length - shown.length;
@@ -645,7 +648,7 @@
     if (section.hidden) return;
     const names = workflowNames();
     byId("where-note").textContent = rows.length
-      ? `How the ${dur(t.realized)} avoided across the ${plural(rows.length, "run attempt")} in view splits up. Shadow estimates sit apart and are never added. Select a name to show only its runs.`
+      ? `How the ${dur(t.realized)} avoided across the ${plural(rows.length, "run attempt")} in view splits up.${shadow ? " Historical shadow estimates sit apart and are never added." : ""} Select a name to show only its runs.`
       : "No loaded run attempt matches the filters, so there is nothing to split.";
     const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat().filter(Boolean));
     if (!rows.length) {
@@ -750,7 +753,7 @@
     kids(g, [
       area(() => 0, (p) => p.planner, "a-planner"),
       area((p) => p.planner, (p) => p.planner + p.post, "a-post"),
-      sv("polyline", { class: "l-shadow", points: points.map((p) => `${x(p.d).toFixed(1)},${y(p.shadow).toFixed(1)}`).join(" ") }),
+      shadow ? sv("polyline", { class: "l-shadow", points: points.map((p) => `${x(p.d).toFixed(1)},${y(p.shadow).toFixed(1)}`).join(" ") }) : null,
     ]);
     const labels = [[lo, "start"], [hi + 1, "end"]];
     if (hi - lo >= 6) labels.splice(1, 0, [Math.round((lo + hi + 1) / 2), "middle"]);
@@ -761,7 +764,7 @@
     const guide = sv("line", { class: "guide", y1: f.top, y2: f.height - f.bottom, visibility: "hidden" });
     const dot = sv("circle", { class: "dot", r: 3.5, visibility: "hidden" });
     const end = points[points.length - 1];
-    const resting = `${span(t.first, t.last)[0].toUpperCase()}${span(t.first, t.last).slice(1)}: ${dur(end.planner + end.post)} avoided, ${dur(end.planner)} before jobs started and ${dur(end.post)} after. Shadow estimate ${dur(end.shadow)}, not added.`;
+    const resting = `${span(t.first, t.last)[0].toUpperCase()}${span(t.first, t.last).slice(1)}: ${dur(end.planner + end.post)} avoided, ${dur(end.planner)} before jobs started and ${dur(end.post)} after.${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
     readout.textContent = resting;
     const hit = sv("rect", { class: "hit", x: f.left, y: f.top, width: f.width - f.left - f.right, height: f.height - f.top - f.bottom });
     const show = (event) => {
@@ -776,7 +779,7 @@
       guide.setAttribute("visibility", "visible");
       dot.setAttribute("visibility", "visible");
       const that = p.day ? `That day: ${plural(p.day.runs, "run attempt")}, ${dur(p.day.planner + p.day.post)} avoided.` : "No run attempts that day.";
-      readout.textContent = `By the end of ${dayText(d, true)}: ${dur(p.planner + p.post)} avoided (${dur(p.planner)} before, ${dur(p.post)} after); shadow estimate ${dur(p.shadow)}. ${that}`;
+      readout.textContent = `By the end of ${dayText(d, true)}: ${dur(p.planner + p.post)} avoided (${dur(p.planner)} before, ${dur(p.post)} after)${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
     };
     hit.addEventListener("pointermove", show);
     hit.addEventListener("pointerdown", show);
@@ -793,13 +796,13 @@
     host.replaceChildren(svg);
     const days = points.filter((p) => p.day);
     table.replaceChildren(
-      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Avoided that day", "Avoided to date", "Shadow that day"].map((h) => el("th", { scope: "col", text: h })))),
+      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Avoided that day", "Avoided to date", shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
       el("tbody", null, days.map((p) => el("tr", null,
         el("td", { text: dayText(p.at, true) }),
         el("td", { class: "num", text: count(p.day.runs) }),
         el("td", { class: "num", text: dur(p.day.planner + p.day.post) }),
         el("td", { class: "num", text: dur(p.planner + p.post) }),
-        el("td", { class: "num", text: dur(p.day.projected) })))));
+        shadow ? el("td", { class: "num", text: dur(p.day.projected) }) : null))));
   }
 
   function runSummary(r) {
@@ -807,7 +810,7 @@
     const s = r.savings;
     const ref = u.pr_number !== null ? ` · PR #${u.pr_number}` : r.branch !== null ? ` · ${clip(r.branch)}` : "";
     const untimed = s.unknown ? `; ${plural(s.unknown, "skip")} untimed` : "";
-    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: ${dur(s.realized_ms)} avoided (${dur(s.planner_ms)} before, ${dur(s.post_launch_ms)} after); shadow ${dur(s.projected_ms)}${untimed}.`;
+    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: ${dur(s.realized_ms)} avoided (${dur(s.planner_ms)} before, ${dur(s.post_launch_ms)} after)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
   }
 
   function renderRuns(rows) {
@@ -927,7 +930,7 @@
         parts.push(kwh((hs * watts.value) / 1000));
         if (grid.state === "ok") parts.push(grams(((hs * watts.value) / 1000) * grid.value));
       }
-      lines.push(sumLine("Shadow estimate", parts.join(" · "), `The same figures applied to ${hoursOf(t.projected)} h of shadow estimate. Not included above.`, { cls: "aside" }));
+      lines.push(sumLine("Historical shadow estimate", parts.join(" · "), `The same figures applied to ${hoursOf(t.projected)} h of historical shadow estimate. Not included above.`, { cls: "aside" }));
     }
     sums.replaceChildren(...lines);
   }
@@ -993,7 +996,7 @@
         el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} before jobs started, ${dur(s.post_launch_ms)} after`, text: dur(s.realized_ms) }),
         el("span", { class: `mini${s.realized_ms ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${width}%`, "--split": `${split}%` } }),
         s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "skip or omission", "skips or omissions")} with no recorded duration: their time is unknown and not included.`, text: `+ ${count(s.unknown)} untimed` }) : null),
-      el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })),
+      shadow ? el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Historical shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })) : null,
       el("td", { class: "c-gaps" }, gapsCell(r)));
   }
 
@@ -1005,9 +1008,9 @@
       ["Before jobs started", dur(s.planner_ms)],
       ["After jobs started", dur(s.post_launch_ms)],
       ["Total avoided", dur(s.realized_ms), "sum"],
-      ["Shadow estimate, not added", dur(s.projected_ms), "aside"],
-      ["Counted once, as skips", count(s.overlap_commands)],
-    ]);
+      s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
+      s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
+    ].filter(Boolean));
   }
   function evidenceFacts(s) {
     return facts("Evidence", [
@@ -1117,7 +1120,7 @@
       el("div", { class: "facts" }, avoidedFacts(r.savings), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
       related(r),
       commandTable(r, "h4"));
-    return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: "8" }, panel));
+    return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: shadow ? "8" : "7" }, panel));
   }
   function renderAttempt() {
     const section = byId("attempt");
@@ -1184,6 +1187,9 @@
     const rows = [...store.values()].filter(matches);
     const t = sum(rows);
     current = { rows, t };
+    shadow = t.projected > 0;
+    for (const node of document.querySelectorAll("[data-shadow]")) node.hidden = !shadow;
+    byId("runs").classList.toggle("with-shadow", shadow);
     const has = store.size > 0;
     byId("nothing").hidden = Boolean(single) || has || next !== null;
     byId("overview").hidden = Boolean(single) || (!has && next === null);
