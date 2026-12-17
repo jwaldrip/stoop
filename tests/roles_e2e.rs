@@ -374,14 +374,13 @@ fn failed_forced_matching_runs_drop_refuted_proofs() {
         let dropped = err
             .find("stoop: dropped 1 proofs for role because the command failed although its inputs matched a proof")
             .expect("refuted proof drop line missing");
-        if switch == "STOOP_SHADOW" {
+        if switch == "STOOP_FULL" {
             let failed = err
                 .find("stoop: would-skip-failed role:")
-                .expect("shadow failure line missing");
-            assert!(
-                failed < dropped,
-                "shadow failure must precede proof removal: {err}"
-            );
+                .expect("matched forced failure line missing");
+            assert!(failed < dropped, "failure must precede removal: {err}");
+        } else {
+            assert!(!err.contains("would-skip"), "{err}");
         }
     }
 }
@@ -411,10 +410,11 @@ fn forced_restore_hits_run_without_restoring_and_drop_on_failure() {
             err.contains("stoop: dropped 1 proofs for role because the command failed although its inputs matched a proof"),
             "{switch}: {err}"
         );
-        if switch == "STOOP_SHADOW" {
-            assert!(err.contains("stoop: would skip role:"), "{err}");
-            assert!(err.contains("stoop: would-skip-failed role:"), "{err}");
-        }
+        assert!(
+            err.contains(&format!("stoop: run role: {switch} is set")),
+            "{err}"
+        );
+        assert!(!err.contains("stoop: would skip "), "{err}");
     }
 }
 
@@ -507,7 +507,8 @@ fn unreadable_new_switches_are_on() {
                 );
             }
             "STOOP_SHADOW" => {
-                assert!(err.contains("stoop: would skip role:"), "{err}");
+                assert!(output.status.success(), "{err}");
+                assert!(!err.contains("stoop: would skip "), "{err}");
                 assert!(
                     work.root.join("marker").exists(),
                     "unreadable STOOP_SHADOW skipped execution: {err}"
@@ -543,18 +544,6 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
     let proofs = snapshot(&work.store.join("proofs"));
     assert!(!proofs.is_empty(), "{first_err}");
     fs::remove_file(work.root.join("marker")).unwrap();
-    let shadow = work
-        .command("run", &["--no-record"], SCRIPT)
-        .args(["stoop-shell", "{changed}"])
-        .env("STOOP_SHADOW", "1")
-        .output()
-        .unwrap();
-    assert!(
-        stderr(&shadow).contains("stoop: would skip"),
-        "{}",
-        stderr(&shadow)
-    );
-    fs::remove_file(work.root.join("marker")).unwrap();
     let failed = work
         .command("run", &[], SCRIPT)
         .args(["stoop-shell", "{changed}"])
@@ -564,6 +553,7 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
     let err = stderr(&failed);
     assert_eq!(failed.status.code(), Some(17), "{err}");
     assert!(err.contains("invalid hook configuration"), "{err}");
+    assert!(work.root.join("marker").exists(), "{err}");
     assert!(
         !err.contains("stoop: dropped "),
         "hook-forced failure dropped a proof: {err}"
@@ -572,49 +562,37 @@ fn hook_forced_failure_does_not_drop_a_matching_proof() {
 }
 
 #[test]
-fn hook_shadow_reuses_the_old_full_environment_guard() {
+fn hook_reuses_pass_across_runner_changes_but_counts_ordinary_inputs() {
     let work = Workspace::new();
-    fs::write(work.root.join(".stoop.toml"), "[invalid").unwrap();
-    let first = work
-        .command("run", &[], SCRIPT)
-        .args(["stoop-shell", "{changed}"])
-        .env("STOOP_SHADOW", "1")
-        .env("RUNNER_EPHEMERAL", "old")
-        .env("CI_JOB_ID", "100")
-        .env("ORDINARY_INPUT", "stable")
-        .output()
-        .unwrap();
-    assert!(
-        first.status.success() && stderr(&first).contains("stoop: recorded "),
-        "{}",
-        stderr(&first)
-    );
-    let shadow = |stoop: &str, runner: &str, job: &str, ordinary: &str| {
-        work.command("run", &["--no-record"], SCRIPT)
+    let run = |opts: &[&str], runner: &str, job: &str, ordinary: &str| {
+        work.command("run", opts, SCRIPT)
             .args(["stoop-shell", "{changed}"])
-            .env("STOOP_SHADOW", stoop)
             .env("RUNNER_EPHEMERAL", runner)
             .env("CI_JOB_ID", job)
             .env("ORDINARY_INPUT", ordinary)
             .output()
             .unwrap()
     };
-    let mut decisions = Vec::new();
-    let mut details = String::new();
-    for (stoop, runner, job) in [
-        ("2", "old", "100"),
-        ("1", "new", "100"),
-        ("1", "old", "101"),
-    ] {
-        let unchanged = shadow(stoop, runner, job, "stable");
-        let text = stderr(&unchanged);
-        decisions.push(text.contains("stoop: would skip"));
-        details.push_str(&text);
-    }
-    assert_eq!(decisions, [true, true, true], "{details}");
-    let changed = shadow("1", "old", "100", "changed");
+    let first = run(&[], "old", "100", "stable");
     assert!(
-        !stderr(&changed).contains("stoop: would skip"),
+        first.status.success() && stderr(&first).contains("stoop: recorded "),
+        "{}",
+        stderr(&first)
+    );
+    let marker = work.root.join("marker");
+    fs::remove_file(&marker).unwrap();
+    for (runner, job) in [("old", "100"), ("new", "100"), ("old", "101")] {
+        let unchanged = run(&["--no-record"], runner, job, "stable");
+        let text = stderr(&unchanged);
+        assert!(
+            unchanged.status.success() && text.contains("stoop: skip "),
+            "{text}"
+        );
+        assert!(!marker.exists(), "{text}");
+    }
+    let changed = run(&["--no-record"], "old", "100", "changed");
+    assert!(
+        changed.status.success() && marker.exists(),
         "{}",
         stderr(&changed)
     );
@@ -623,11 +601,9 @@ fn hook_shadow_reuses_the_old_full_environment_guard() {
 #[test]
 fn hook_force_includes_a_noisy_environment_name() {
     let work = Workspace::new();
-    fs::write(work.root.join(".stoop.toml"), "[invalid").unwrap();
     let first = work
         .command("run", &["--env", "RUNNER_EPHEMERAL"], SCRIPT)
         .args(["stoop-shell", "{changed}"])
-        .env("STOOP_SHADOW", "1")
         .env("RUNNER_EPHEMERAL", "old")
         .output()
         .unwrap();
@@ -636,23 +612,25 @@ fn hook_force_includes_a_noisy_environment_name() {
         "{}",
         stderr(&first)
     );
-    let shadow = |value: &str| {
+    let marker = work.root.join("marker");
+    fs::remove_file(&marker).unwrap();
+    let run = |value: &str| {
         work.command("run", &["--no-record", "--env", "RUNNER_EPHEMERAL"], SCRIPT)
             .args(["stoop-shell", "{changed}"])
-            .env("STOOP_SHADOW", "1")
             .env("RUNNER_EPHEMERAL", value)
             .output()
             .unwrap()
     };
-    let unchanged = shadow("old");
+    let unchanged = run("old");
     assert!(
-        stderr(&unchanged).contains("stoop: would skip"),
+        unchanged.status.success() && stderr(&unchanged).contains("stoop: skip "),
         "{}",
         stderr(&unchanged)
     );
-    let changed = shadow("new");
+    assert!(!marker.exists());
+    let changed = run("new");
     assert!(
-        !stderr(&changed).contains("stoop: would skip"),
+        changed.status.success() && marker.exists(),
         "{}",
         stderr(&changed)
     );
@@ -1065,7 +1043,7 @@ fn passing_record_run_keeps_the_previous_seven_proofs() {
 }
 
 #[test]
-fn shadow_check_hit_runs_without_overlay_and_keeps_proof_bytes() {
+fn stale_shadow_on_check_runs_without_overlay_and_keeps_proof_bytes() {
     let work = Workspace::new();
     let script = "cat input >/dev/null; printf x > marker; printf role-probe";
     let first = work.run(&[], script, &[("STOOP_DEBUG", "1")]);
@@ -1080,7 +1058,7 @@ fn shadow_check_hit_runs_without_overlay_and_keeps_proof_bytes() {
     );
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("stoop: would skip role:"),
+        !stderr(&output).contains("stoop: would skip "),
         "{}",
         stderr(&output)
     );
