@@ -25,7 +25,27 @@ struct FakeService {
     corrupt: Arc<Mutex<Option<String>>>,
     reservation_status: Arc<AtomicU16>,
     find_status: Arc<AtomicU16>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    candidate_status: Arc<AtomicU16>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    blob_get_status: Arc<AtomicU16>,
     candidate_requests: Arc<Mutex<Vec<Value>>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    blob_get_requests: Arc<AtomicU64>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pass_publish_requests: Arc<AtomicU64>,
     candidate_contested: Arc<AtomicBool>,
     contradiction_requests: Arc<Mutex<Vec<Value>>>,
     log_hash: Arc<Mutex<Option<String>>>,
@@ -47,8 +67,16 @@ impl FakeService {
         let server_reservation_status = Arc::clone(&reservation_status);
         let find_status = Arc::new(AtomicU16::new(0));
         let server_find_status = Arc::clone(&find_status);
+        let candidate_status = Arc::new(AtomicU16::new(0));
+        let server_candidate_status = Arc::clone(&candidate_status);
+        let blob_get_status = Arc::new(AtomicU16::new(0));
+        let server_blob_get_status = Arc::clone(&blob_get_status);
         let candidate_requests = Arc::new(Mutex::new(Vec::new()));
         let server_candidate_requests = Arc::clone(&candidate_requests);
+        let blob_get_requests = Arc::new(AtomicU64::new(0));
+        let server_blob_get_requests = Arc::clone(&blob_get_requests);
+        let pass_publish_requests = Arc::new(AtomicU64::new(0));
+        let server_pass_publish_requests = Arc::clone(&pass_publish_requests);
         let candidate_contested = Arc::new(AtomicBool::new(false));
         let server_candidate_contested = Arc::clone(&candidate_contested);
         let contradiction_requests = Arc::new(Mutex::new(Vec::new()));
@@ -114,9 +142,13 @@ impl FakeService {
                         }
                     }
                     ("POST", "/v1/blobs:get") => {
+                        server_blob_get_requests.fetch_add(1, Ordering::AcqRel);
                         let request = parsed();
                         let hash = request["hash"].as_str().unwrap();
-                        if blobs.contains_key(hash) {
+                        let status = server_blob_get_status.load(Ordering::Acquire);
+                        if status != 0 {
+                            (status, Vec::new())
+                        } else if blobs.contains_key(hash) {
                             (
                                 200,
                                 serde_json::to_vec(
@@ -153,6 +185,11 @@ impl FakeService {
                             .lock()
                             .unwrap()
                             .push(request.clone());
+                        let status = server_candidate_status.load(Ordering::Acquire);
+                        if status != 0 {
+                            reply(&mut stream, status, b"");
+                            continue;
+                        }
                         let key = request["key"].as_str().unwrap();
                         let after = request["cursor"].as_str();
                         let mut rows: Vec<Value> = passes.iter()
@@ -221,6 +258,7 @@ impl FakeService {
                         }
                     }
                     ("PUT", "/v1/passes") => {
+                        server_pass_publish_requests.fetch_add(1, Ordering::AcqRel);
                         let envelope = parsed();
                         let proof = envelope["proof_hash"].as_str().unwrap();
                         let pathset = envelope["pathset"]["blob_hash"].as_str().unwrap();
@@ -277,7 +315,27 @@ impl FakeService {
             corrupt,
             reservation_status,
             find_status,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            candidate_status,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            blob_get_status,
             candidate_requests,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            blob_get_requests,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            pass_publish_requests,
             candidate_contested,
             contradiction_requests,
             log_hash,
@@ -747,6 +805,172 @@ fn fixed_token_replays_logs_and_outputs_in_cold_stores() {
     assert!(!String::from_utf8_lossy(&unavailable.stderr).contains("stoop: skip"));
     assert_eq!(unavailable.stdout, b"captured stdout\n");
     assert_eq!(fs::read(roots[3].join("output/file")).unwrap(), b"payload");
+}
+
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::{Child, Stdio};
+    use std::time::Instant;
+
+    const SCRIPT: &str = "cat input >/dev/null; read -r -t 60 gate < ../gate || exit 73; if test \"$gate\" = fail; then exit 7; fi; mkdir -p out; cat input > out/value; printf 'winner stdout\\n'; printf 'winner stderr\\n' >&2";
+
+    struct Job<'a> {
+        fixture: &'a Fixture,
+        root: PathBuf,
+        script: PathBuf,
+    }
+    impl<'a> Job<'a> {
+        fn new(fixture: &'a Fixture, input: &str) -> Self {
+            let root = fixture.root.join("checkout");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("input"), input).unwrap();
+            let script = fixture.root.join("step.sh");
+            fs::write(&script, SCRIPT).unwrap();
+            let gate =
+                std::ffi::CString::new(fixture.root.join("gate").as_os_str().as_encoded_bytes())
+                    .unwrap();
+            assert_eq!(unsafe { libc::mkfifo(gate.as_ptr(), 0o600) }, 0);
+            Self {
+                fixture,
+                root,
+                script,
+            }
+        }
+
+        fn start(&self) -> (Child, fs::File) {
+            let mut child = self
+                .fixture
+                .cli()
+                .current_dir(&self.root)
+                .args(["sh", "--root", ".", "--restore", "out"])
+                .arg(&self.script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(self.fixture.root.join("gate"))
+                {
+                    Ok(gate) => return (child, gate),
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                    Err(error) => panic!("open gate: {error}"),
+                }
+                if child.try_wait().unwrap().is_some() || Instant::now() >= end {
+                    let _ = child.kill();
+                    panic!("command did not reach gate: {:?}", child.wait_with_output());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !condition() {
+            assert!(Instant::now() < end, "timed out waiting for relay event");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    let service = FakeService::start();
+    let a = Fixture::start_with(&service.origin, true);
+    let b = Fixture::start_with(&service.origin, true);
+    let c = Fixture::start_with(&service.origin, true);
+    let d = Fixture::start_with(&service.origin, true);
+    let failed = Job::new(&a, "failure");
+    let loser = Job::new(&b, "same");
+    let different = Job::new(&c, "different");
+    let winner = Job::new(&d, "same");
+
+    // Both watchers begin with an empty index. A failed producer with different
+    // inputs cannot stop either peer, even though it ran the same command.
+    let (mut losing, hold_loser) = loser.start();
+    let (mut mismatching, mut release_different) = different.start();
+    let (failing, mut release_failure) = failed.start();
+    release_failure.write_all(b"fail\n").unwrap();
+    let failure = failing.wait_with_output().unwrap();
+    assert!(!failure.status.success(), "{failure:?}");
+    thread::sleep(Duration::from_secs(2));
+    assert!(losing.try_wait().unwrap().is_none());
+    assert!(mismatching.try_wait().unwrap().is_none());
+
+    // A metadata outage must not be mistaken for an empty or unchanged index.
+    let (winning, mut release_winner) = winner.start();
+    service.candidate_status.store(503, Ordering::Release);
+    release_winner.write_all(b"go\n").unwrap();
+    let recorded = winning.wait_with_output().unwrap();
+    assert!(recorded.status.success(), "{recorded:?}");
+    assert!(
+        String::from_utf8_lossy(&recorded.stderr).contains("stoop: recorded"),
+        "{recorded:?}"
+    );
+    let flushed = d
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(flushed.status.success(), "{flushed:?}");
+    assert!(
+        String::from_utf8_lossy(&flushed.stdout).contains("published 1"),
+        "{flushed:?}"
+    );
+    assert!(losing.try_wait().unwrap().is_none());
+    assert!(mismatching.try_wait().unwrap().is_none());
+
+    // Once metadata returns, fail the proof download transiently. A failed
+    // lookup must retry even when the candidate digest does not change.
+    let before_get = service.blob_get_requests.load(Ordering::Acquire);
+    service.blob_get_status.store(503, Ordering::Release);
+    service.candidate_status.store(0, Ordering::Release);
+    wait_for(|| service.blob_get_requests.load(Ordering::Acquire) >= before_get + 2);
+    assert!(losing.try_wait().unwrap().is_none());
+    service.blob_get_status.store(0, Ordering::Release);
+    let result = losing.wait_with_output().unwrap();
+    drop(hold_loser);
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("stoop: exited early"), "{stderr}");
+    assert!(!stderr.contains("stoop: recorded"), "{stderr}");
+    assert_eq!(result.stdout, b"winner stdout\n");
+    assert!(stderr.contains("winner stderr"), "{stderr}");
+    assert_eq!(fs::read(loser.root.join("out/value")).unwrap(), b"same");
+    let flushed = b
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(flushed.status.success(), "{flushed:?}");
+    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 1);
+
+    // The mismatching workspace remains running and an unchanged candidate
+    // index does not repeatedly fetch old proof blobs.
+    assert!(mismatching.try_wait().unwrap().is_none());
+    thread::sleep(Duration::from_secs(6));
+    let gets = service.blob_get_requests.load(Ordering::Acquire);
+    thread::sleep(Duration::from_secs(6));
+    assert_eq!(service.blob_get_requests.load(Ordering::Acquire), gets);
+    assert!(mismatching.try_wait().unwrap().is_none());
+    release_different.write_all(b"go\n").unwrap();
+    let result = mismatching.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        !String::from_utf8_lossy(&result.stderr).contains("stoop: exited early"),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(different.root.join("out/value")).unwrap(),
+        b"different"
+    );
 }
 
 #[test]

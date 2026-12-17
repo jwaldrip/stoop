@@ -324,7 +324,6 @@ where
             let attempt = num(run, "run_attempt")?;
             let commit = sha(run)?;
             let conclusion = text(run, "conclusion")?;
-            let run_success = conclusion == "success";
             let mut ids = HashSet::new();
             let mut names = HashSet::new();
             let mut fetched = 0usize;
@@ -391,8 +390,7 @@ where
                             step_names.push(step_name.to_owned());
                         }
                     }
-                    let success = run_success
-                        && status == "completed"
+                    let success = status == "completed"
                         && job_conclusion == "success"
                         && steps_success
                         && !step_names.is_empty();
@@ -658,7 +656,7 @@ mod tests {
     }
 
     #[test]
-    fn unsuccessful_run_job_and_steps_never_prove_success() {
+    fn job_success_is_independent_of_workflow_conclusion() {
         let mut f = fixtures();
         jobs(&mut f)["jobs"][0]["conclusion"] = json!("failure");
         assert!(!run(&f, 100_000).unwrap()[0].success);
@@ -675,7 +673,7 @@ mod tests {
         run_list(&mut f)["workflow_runs"][0]["conclusion"] = json!("failure");
         f.get_mut(&format!("/repos/{REPO}/actions/runs/10"))
             .unwrap()["conclusion"] = json!("failure");
-        assert!(!run(&f, 100_000).unwrap()[0].success);
+        assert!(run(&f, 100_000).unwrap()[0].success);
     }
 
     #[test]
@@ -755,7 +753,7 @@ mod tests {
         for id in 10..110 {
             let mut item = f[&format!("/repos/{REPO}/actions/runs/10")].clone();
             item["id"] = json!(id);
-            if id == 11 {
+            if matches!(id, 11 | 12) {
                 item["conclusion"] = json!("failure");
             }
             runs.push(item.clone());
@@ -766,6 +764,9 @@ mod tests {
                     .clone();
                 job["jobs"][0]["run_id"] = json!(id);
                 job["jobs"][0]["id"] = json!(id + 100);
+                if id == 12 {
+                    job["jobs"][0]["conclusion"] = json!("failure");
+                }
                 f.insert(
                     format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=100&page=1"),
                     job,
@@ -777,7 +778,8 @@ mod tests {
         let result = run(&f, 100_000).unwrap();
         assert_eq!(result.len(), 8);
         assert!(result[0].success);
-        assert!(!result[1].success);
+        assert!(result[1].success);
+        assert!(!result[2].success);
     }
 
     #[test]

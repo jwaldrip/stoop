@@ -318,6 +318,26 @@ fn shadow_miss_has_no_would_skip_line() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_different_input_preserves_prior_passing_variant() {
+    let work = Workspace::new();
+    work.record();
+    fs::write(work.root.join("input"), b"changed input").unwrap();
+    let failed = work.run(&[], SCRIPT, &[("STOOP_FULL", "1"), ("CONTROL", "fail")]);
+    assert_eq!(failed.status.code(), Some(17), "{}", stderr(&failed));
+    assert!(work.proof_path().exists(), "{}", stderr(&failed));
+
+    fs::write(work.root.join("input"), b"first").unwrap();
+    let replay = work.run(&[], SCRIPT, &[]);
+    assert!(replay.status.success(), "{}", stderr(&replay));
+    assert!(
+        stderr(&replay).contains("stoop: skip role:"),
+        "{}",
+        stderr(&replay)
+    );
+}
+
 #[test]
 fn opted_in_failure_with_changed_inputs_drops_proofs() {
     let work = Workspace::new();
