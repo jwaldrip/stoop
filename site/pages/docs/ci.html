@@ -237,14 +237,14 @@ steps:
       actions: read
       contents: read
     steps:
-      - uses: jwaldrip/stoop/ci-report@693eaf374bf1d0f9f5a8ad78bb7f83ef196282c1 # v0.20.0
+      - uses: jwaldrip/stoop/ci-report@v0
         with:
           retention-days: '7'</code></pre>
 <p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
 <h3 id="hosted-history">Publish a run history (opt-in pilot)</h3>
 <p>Hosted history is off by default, including for public repositories. The pilot requires an enrolled repository and the Stoop Reports GitHub App with read access to metadata and Actions. An installation alone publishes nothing.</p>
 <ol class="steps">
-  <li>In the enrolled repository's default branch, add the pinned <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
+  <li>In the enrolled repository's default branch, add the <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
   <li>Grant <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Never check out or run code from the source workflow.</li>
   <li>Use <code>publish: private</code> to require GitHub sign-in and current Actions access. Use <code>publish: public</code> only for a public repository. Leave <code>publish-commands</code> off unless you want <a href="privacy.html#hosted-history">per-command measurements</a>.</li>
 </ol>
@@ -312,7 +312,7 @@ jobs:
   <span class="k">prune</span>:
     <span class="k">runs-on</span>: ubuntu-latest
     <span class="k">steps</span>:
-      - <span class="k">uses</span>: jwaldrip/stoop/prune@&lt;release-commit-sha&gt;
+      - <span class="k">uses</span>: jwaldrip/stoop/prune@v0
         <span class="k">with</span>:
           <span class="k">keep</span>: '2'
           <span class="k">keep-refs</span>: '1'
@@ -331,7 +331,7 @@ jobs:
 <pre><code>stoop ci setup --workflow .github/workflows/ci.yml
 stoop ci setup --workflow .github/workflows/ci.yml --write
 stoop ci setup --workflow .github/workflows/ci.yml --check</code></pre>
-<p>Review the diff before committing. Setup adds a planner and job conditions to simple Linux checks with pinned actions. It leaves existing dependencies, conditions, output producers and unfamiliar commands ungated. Use <code>--format json</code> to list the keys and exclusions. Give commands that collide a distinct, stable dimension.</p>
+<p>Setup uses <code>jwaldrip/stoop@v0</code>. It adds a planner and job conditions to independent Linux checks. Other actions still need immutable pins. Jobs with existing dependencies, conditions, output producers or unfamiliar commands keep running. Review the diff and use <code>--format json</code> to inspect keys and exclusions.</p>
 <p>Setup keeps matrix check names present by default. Pass <code>--optional-matrix test</code> only when no leg of <code>test</code> is a required check. This lets Stoop omit proven legs and keeps the original matrix as the fallback. Use <code>--matrix test=legs.json</code> to inspect a dynamic job's keys without executing a repository script. The identity input does not itself change a job's gate.</p>
 <h3 id="preview-planning">Plan Actions jobs</h3>
 <p>Use <code>stoop plan --ci</code> to schedule checks from verified evidence. Public repositories must opt in to peer sharing.</p>

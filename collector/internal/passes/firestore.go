@@ -22,12 +22,13 @@ type (
 )
 
 type storedPass struct {
-	Pass        Pass      `firestore:"pass"`
-	Pathset     string    `firestore:"pathset"`
-	Content     string    `firestore:"content"`
-	DurationMS  *int64    `firestore:"duration_ms"`
-	ExpireAt    time.Time `firestore:"expire_at"`
-	LogVerified *bool     `firestore:"log_verified,omitempty"`
+	Pass        Pass       `firestore:"pass"`
+	Pathset     string     `firestore:"pathset"`
+	Content     string     `firestore:"content"`
+	DurationMS  *int64     `firestore:"duration_ms"`
+	ExpireAt    time.Time  `firestore:"expire_at"`
+	LogVerified *bool      `firestore:"log_verified,omitempty"`
+	Producers   []Producer `firestore:"producers,omitempty"`
 }
 
 // A veto occupies the same document as the eventual pass so Firestore retries
@@ -168,18 +169,78 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 		if !item.ExpireAt.After(now) {
 			continue
 		}
-		if !sigPattern.MatchString(last) || item.Pass.Signature != last ||
-			!hashPattern.MatchString(item.Pass.ProofHash) || !pathsetPattern.MatchString(item.Pathset) ||
-			!contentPattern.MatchString(item.Content) || item.Pass.Origin.RunID == "" || item.Pass.Origin.RunAttempt <= 0 ||
-			(item.Pass.ContestedBy != nil && (item.Pass.ContestedBy.RunID == "" || item.Pass.ContestedBy.RunAttempt <= 0)) {
-			return CandidatePage{}, ErrInvalid
+		candidate, err := candidateFromStored(last, item)
+		if err != nil {
+			return CandidatePage{}, err
 		}
-		page.Candidates = append(page.Candidates, Candidate{
-			Pass:    item.Pass,
-			Pathset: Pathset{ID: item.Pathset, BlobHash: item.Pathset[3:]},
-			Content: item.Content,
-		})
+		page.Candidates = append(page.Candidates, candidate)
 	}
+}
+
+func candidateFromStored(signature string, item storedPass) (Candidate, error) {
+	if !sigPattern.MatchString(signature) || item.Pass.Signature != signature ||
+		!hashPattern.MatchString(item.Pass.ProofHash) || !pathsetPattern.MatchString(item.Pathset) ||
+		!contentPattern.MatchString(item.Content) || item.Pass.Origin.RunID == "" || item.Pass.Origin.RunAttempt <= 0 ||
+		(item.Pass.ContestedBy != nil && (item.Pass.ContestedBy.RunID == "" || item.Pass.ContestedBy.RunAttempt <= 0)) ||
+		!validProducers(item) {
+		return Candidate{}, ErrInvalid
+	}
+	return Candidate{
+		Pass:      item.Pass,
+		Pathset:   Pathset{ID: item.Pathset, BlobHash: item.Pathset[3:]},
+		Content:   item.Content,
+		Producers: item.Producers,
+	}, nil
+}
+
+func sameProducer(a, b Producer) bool {
+	return a.ProofHash == b.ProofHash && a.Origin.RunID == b.Origin.RunID && a.Origin.RunAttempt == b.Origin.RunAttempt
+}
+
+func validProducers(item storedPass) bool {
+	if len(item.Producers) > 7 {
+		return false
+	}
+	primary := Producer{Origin: item.Pass.Origin, ProofHash: item.Pass.ProofHash}
+	for i, producer := range item.Producers {
+		if producer.Origin.RunID == "" || producer.Origin.RunAttempt <= 0 || !hashPattern.MatchString(producer.ProofHash) || sameProducer(producer, primary) {
+			return false
+		}
+		for _, prior := range item.Producers[:i] {
+			if sameProducer(producer, prior) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// mergeProducers leaves the first winner and its expiration untouched.
+func mergeProducers(old storedPass, env Envelope, origin Origin) ([]Producer, bool, error) {
+	if !validProducers(old) {
+		return nil, false, ErrInvalid
+	}
+	if old.Pass.ContestedBy != nil || old.Pathset != env.Pathset.ID || old.Content != env.Content {
+		return nil, false, nil
+	}
+	next := Producer{Origin: origin, ProofHash: env.ProofHash}
+	if sameProducer(next, Producer{Origin: old.Pass.Origin, ProofHash: old.Pass.ProofHash}) {
+		return nil, false, nil
+	}
+	for _, prior := range old.Producers {
+		if sameProducer(next, prior) {
+			return nil, false, nil
+		}
+	}
+	producers := make([]Producer, 1, 7)
+	producers[0] = next
+	for _, prior := range old.Producers {
+		if len(producers) == 7 {
+			break
+		}
+		producers = append(producers, prior)
+	}
+	return producers, true, nil
 }
 
 func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, now time.Time) ([]Pass, error) {
@@ -292,6 +353,20 @@ func duplicateUpdates(old storedPass, env Envelope, origin Origin, duration *int
 	return updates
 }
 
+func publishDuplicateUpdates(old storedPass, env Envelope, origin Origin, duration *int64) ([]firestore.Update, error) {
+	updates := duplicateUpdates(old, env, origin, duration)
+	if env.sealed {
+		producers, changed, err := mergeProducers(old, env, origin)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			updates = append(updates, firestore.Update{Path: "producers", Value: producers})
+		}
+	}
+	return updates, nil
+}
+
 func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, origin Origin, now time.Time) error {
 	var duration *int64
 	if env.DurationMS != nil {
@@ -333,7 +408,11 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 					return err
 				}
 				if old.ExpireAt.After(now) {
-					return tx.Update(passRef, duplicateUpdates(old, env, origin, duration))
+					updates, err := publishDuplicateUpdates(old, env, origin, duration)
+					if err != nil {
+						return err
+					}
+					return tx.Update(passRef, updates)
 				}
 			}
 		}

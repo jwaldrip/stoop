@@ -404,6 +404,13 @@ struct Proven {
     url: String,
     // In command order. Missing duration is different from a measured zero.
     durations: Vec<Option<u64>>,
+    managed: Option<ManagedSelection>,
+}
+
+struct ManagedSelection {
+    run_id: String,
+    attempt: u64,
+    candidates: Vec<(String, crate::pass::Candidate, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -599,10 +606,9 @@ impl Sources<'_> {
         }
         let candidates = &self.managed_candidates[key];
         let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
+        let run_id = job.run_id.to_string();
         for candidate in candidates {
-            if candidate.pass.origin.run_id != job.run_id.to_string()
-                || candidate.pass.origin.run_attempt != job.attempt
-                || candidate.pass.contested_by.is_some()
+            if candidate.pass.contested_by.is_some()
                 || candidates.iter().any(|other| {
                     other.pass.signature == candidate.pass.signature
                         && other.pass.contested_by.is_some()
@@ -610,47 +616,48 @@ impl Sources<'_> {
             {
                 continue;
             }
-            if !self.managed_blobs.contains_key(&candidate.pass.proof_hash) {
-                let mut bytes = Vec::new();
-                let decoded = if client
-                    .get_blob(&candidate.pass.proof_hash, &mut bytes, Some(self.deadline))
-                    .is_ok()
-                {
-                    proof::Proof::from_shared(&bytes)
-                        .and_then(|(proof, encoded)| encoded.is_none().then_some(proof))
-                } else {
-                    None
+            for hash in candidate.proofs_for(&run_id, job.attempt) {
+                if !self.managed_blobs.contains_key(hash) {
+                    let mut bytes = Vec::new();
+                    let decoded = if client
+                        .get_blob(hash, &mut bytes, Some(self.deadline))
+                        .is_ok()
+                    {
+                        proof::Proof::from_shared(&bytes)
+                            .and_then(|(proof, encoded)| encoded.is_none().then_some(proof))
+                    } else {
+                        None
+                    };
+                    self.managed_blobs.insert(hash.to_owned(), decoded);
+                }
+                let Some(p) = self.managed_blobs[hash].as_ref() else {
+                    continue;
                 };
-                self.managed_blobs
-                    .insert(candidate.pass.proof_hash.clone(), decoded);
+                let Some(identity) = p.shell_identity.as_ref() else {
+                    continue;
+                };
+                if p.digest() != digest
+                    || p.signature(key) != candidate.pass.signature
+                    || p.actions_source.as_ref() != Some(&producer)
+                    || p.scope.as_deref() != Some(&self.scope)
+                    || p.cwd.as_ref() != Some(&leg.directories[i])
+                    || identity.matrix != leg.identities[i]
+                    || !identity.matches(key, &leg.directories[i], Some(&self.scope), &p.argv)
+                    || p.command_identity.is_some()
+                    || p.view.is_none()
+                    || p.shared_index().is_none_or(|(pathset, content)| {
+                        pathset.id != candidate.pathset.id || content != candidate.content
+                    })
+                    || self.ctx.proofs.is_refused(key).unwrap_or(true)
+                {
+                    continue;
+                }
+                self.ctx
+                    .proofs
+                    .import_verified(key, p.clone())
+                    .map_err(|_| "unreadable proof")?;
+                return Ok(p.clone());
             }
-            let Some(p) = self.managed_blobs[&candidate.pass.proof_hash].as_ref() else {
-                continue;
-            };
-            let Some(identity) = p.shell_identity.as_ref() else {
-                continue;
-            };
-            if p.digest() != digest
-                || p.signature(key) != candidate.pass.signature
-                || p.actions_source.as_ref() != Some(&producer)
-                || p.scope.as_deref() != Some(&self.scope)
-                || p.cwd.as_ref() != Some(&leg.directories[i])
-                || identity.matrix != leg.identities[i]
-                || !identity.matches(key, &leg.directories[i], Some(&self.scope), &p.argv)
-                || p.command_identity.is_some()
-                || p.view.is_none()
-                || p.shared_index().is_none_or(|(pathset, content)| {
-                    pathset.id != candidate.pathset.id || content != candidate.content
-                })
-                || self.ctx.proofs.is_refused(key).unwrap_or(true)
-            {
-                continue;
-            }
-            self.ctx
-                .proofs
-                .import_verified(key, p.clone())
-                .map_err(|_| "unreadable proof")?;
-            return Ok(p.clone());
         }
         Err("recorded proof unavailable".into())
     }
@@ -794,11 +801,41 @@ impl Sources<'_> {
         let mut durations = Vec::with_capacity(steps.len());
         let mut signatures = Vec::with_capacity(steps.len());
         let mut passes = Vec::with_capacity(steps.len());
+        let mut managed_selected = Vec::with_capacity(steps.len());
         for (i, step) in steps.iter().enumerate() {
             let p = self.load_pass(id, leg, job, i, &step.proof)?;
+            let signature = p.signature(&step.key);
+            if self.managed.is_some() {
+                let run_id = job.run_id.to_string();
+                let selected = self
+                    .managed_candidates
+                    .get(&step.key)
+                    .and_then(|candidates| {
+                        candidates.iter().find_map(|candidate| {
+                            if candidate.pass.signature != signature
+                                || candidate.pass.contested_by.is_some()
+                            {
+                                return None;
+                            }
+                            candidate
+                                .proofs_for(&run_id, job.attempt)
+                                .find(|hash| {
+                                    self.managed_blobs
+                                        .get(*hash)
+                                        .and_then(Option::as_ref)
+                                        .is_some_and(|candidate_proof| {
+                                            candidate_proof.digest() == step.proof
+                                        })
+                                })
+                                .map(|hash| (candidate.clone(), hash.to_owned()))
+                        })
+                    })
+                    .ok_or("hosted pass unavailable or contested")?;
+                managed_selected.push(selected);
+            }
             created = created.min(p.created);
             durations.push(p.duration_ms);
-            signatures.push(p.signature(&step.key));
+            signatures.push(signature);
             passes.push(p);
         }
         let spec = JobSpec {
@@ -851,7 +888,7 @@ impl Sources<'_> {
                 .unwrap_or("proof refused")
                 .to_owned());
         }
-        if std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
+        if self.managed.is_none() && std::env::var("STOOP_PASS_MODE").as_deref() == Ok("on") {
             let client =
                 crate::pass::Client::configured().ok_or("hosted pass service unavailable")?;
             for (i, key) in keys.iter().enumerate() {
@@ -906,7 +943,61 @@ impl Sources<'_> {
         Ok(Proven {
             url: job.url.clone(),
             durations,
+            managed: self.managed.as_ref().map(|_| ManagedSelection {
+                run_id: job.run_id.to_string(),
+                attempt: job.attempt,
+                candidates: keys
+                    .iter()
+                    .cloned()
+                    .zip(managed_selected)
+                    .map(|(key, (candidate, hash))| (key, candidate, hash))
+                    .collect(),
+            }),
         })
+    }
+
+    // Read the service only after every job's input and later-outcome checks.
+    fn revalidate_managed(
+        &self,
+        proven: &Proven,
+        refreshed: &mut BTreeMap<String, Result<Vec<crate::pass::Candidate>, String>>,
+    ) -> Result<(), String> {
+        let Some(selection) = &proven.managed else {
+            return Ok(());
+        };
+        let client = self
+            .managed
+            .as_ref()
+            .ok_or("hosted pass service unavailable")?;
+        for (key, expected, hash) in &selection.candidates {
+            let candidates = refreshed
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    client
+                        .candidates(key, Some(self.deadline))
+                        .map_err(|_| "hosted pass service unavailable".to_owned())
+                })
+                .as_ref()
+                .map_err(Clone::clone)?;
+            if !candidates.iter().any(|candidate| {
+                candidate.pass.signature == expected.pass.signature
+                    && candidate.pathset == expected.pathset
+                    && candidate.content == expected.content
+                    && candidate.pass.contested_by.is_none()
+                    && candidate
+                        .proofs_for(&selection.run_id, selection.attempt)
+                        .any(|found| found == hash)
+            }) || candidates.iter().any(|candidate| {
+                candidate.pass.signature == expected.pass.signature
+                    && candidate.pass.contested_by.is_some()
+            }) {
+                return Err("hosted pass unavailable or contested".into());
+            }
+        }
+        if Instant::now() >= self.deadline {
+            return Err("budget exhausted".into());
+        }
+        Ok(())
     }
 
     // A content-hashed regular-file read from the verified pass must differ
@@ -1200,7 +1291,29 @@ fn execute(o: &Options) -> Result<Plan, String> {
             current_setup,
             ctx,
         };
-        Ok(select(&entries, |id, leg| sources.check(id, leg)))
+        if sources.managed.is_none() {
+            return Ok(select(&entries, |id, leg| sources.check(id, leg)));
+        }
+        let mut decisions = Vec::new();
+        for job in &entries {
+            for leg in &job.legs {
+                if job.reason.is_none() && leg.unresolved.is_none() && job.gated {
+                    decisions.push(sources.check(&job.id, leg));
+                }
+            }
+        }
+        let mut refreshed = BTreeMap::new();
+        for decision in &mut decisions {
+            if let Ok(proven) = decision {
+                if let Err(reason) = sources.revalidate_managed(proven, &mut refreshed) {
+                    *decision = Err(reason);
+                }
+            }
+        }
+        let mut decisions = decisions.into_iter();
+        Ok(select(&entries, |_, _| {
+            decisions.next().expect("one decision per eligible leg")
+        }))
     })();
     let mut plan = result.unwrap_or_else(|reason| run_all(&reason));
     plan.report["repository"] = json!(repo);
@@ -1398,6 +1511,7 @@ jobs:
         Proven {
             url: url.to_owned(),
             durations: vec![Some(1_200); leg.commands.len()],
+            managed: None,
         }
     }
 
@@ -1411,6 +1525,7 @@ jobs:
                 Ok(Proven {
                     url: url.into(),
                     durations: vec![Some(0), None],
+                    managed: None,
                 })
             } else {
                 Err("budget exhausted".into())

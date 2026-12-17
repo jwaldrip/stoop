@@ -40,70 +40,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/pass-proof-gate.py
 
-  build:
-    needs: gate
-    if: needs.gate.outputs.deploy == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    outputs:
-      artifact: ${{ steps.binary.outputs.artifact }}
-      sha256: ${{ steps.binary.outputs.sha256 }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          ref: ${{ needs.gate.outputs.sha }}
-          persist-credentials: false
-      - name: Build the admitted client
-        shell: bash
-        env:
-          PROJECT_NUMBER: ${{ vars.METRICS_GCP_PROJECT_NUMBER }}
-        run: |
-          set -euo pipefail
-          [[ "$PROJECT_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid managed passes project number.' >&2; exit 1; }
-          export STOOP_MANAGED_PASSES_ORIGIN="https://stoop-passes-${PROJECT_NUMBER}.us-central1.run.app"
-          cargo build --release --locked
-      - name: Identify the binary
-        id: binary
-        run: |
-          echo "artifact=stoop-pass-proof-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
-          echo "sha256=$(sha256sum target/release/stoop | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: ${{ steps.binary.outputs.artifact }}
-          path: target/release/stoop
-          if-no-files-found: error
-          retention-days: 1
-
   route:
-    needs: [gate, build]
+    needs: gate
     if: needs.gate.outputs.deploy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: read
+      attestations: read
       id-token: write
     env:
       PROOF_ORIGIN: https://stoop-passes-${{ vars.METRICS_GCP_PROJECT_NUMBER }}.us-central1.run.app
-      PROOF_SHA256: ${{ needs.build.outputs.sha256 }}
       PROOF_MODE: ${{ needs.gate.outputs.mode }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.gate.outputs.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: ${{ needs.build.outputs.artifact }}
-          path: ${{ runner.temp }}/pass-proof-bin
-      - name: Check admitted client and route
+      - name: Check admission route
         shell: bash
         run: |
           set -euo pipefail
-          stoop="$RUNNER_TEMP/pass-proof-bin/stoop"
-          chmod +x "$stoop"
-          printf '%s  %s\n' "$PROOF_SHA256" "$stoop" | sha256sum -c -
           [[ "$PROOF_ORIGIN" =~ ^https://stoop-passes-[1-9][0-9]*\.us-central1\.run\.app$ ]]
           headers="$(mktemp "$RUNNER_TEMP/pass-headers.XXXXXXXX")"
           trap 'rm -f "$headers"' EXIT
@@ -114,13 +71,13 @@ jobs:
             *) echo 'Unexpected shared-pass admission response.' >&2; exit 1 ;;
           esac
           echo "Unauthenticated route: HTTP $status"
-      - name: Verify authenticated read admission
+      - name: Verify authenticated disabled admission
+        if: needs.gate.outputs.mode == 'off'
         shell: bash
         run: |
           python3 - <<'PY'
           import json
           import os
-          import secrets
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -131,28 +88,121 @@ jobs:
           req = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
           with urllib.request.urlopen(req, timeout=20) as response:
               token = json.load(response)['value']
-          mode = os.environ['PROOF_MODE']
-          if mode == 'off':
-              path, body = '/v1/pathsets', b'{}'
-          elif mode == 'on':
-              path = '/v1/passes:candidates'
-              body = json.dumps({'key': 'sk1-' + secrets.token_hex(32), 'cursor': None}).encode()
-          else:
-              raise SystemExit('Invalid shared-pass mode')
-          req = urllib.request.Request(origin + path, data=body, method='POST',
+          req = urllib.request.Request(origin + '/v1/pathsets', data=b'{}', method='POST',
                                        headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
           try:
-              with urllib.request.urlopen(req, timeout=20) as response:
-                  if mode != 'on' or response.status != 200:
-                      raise SystemExit('Unexpected authenticated lookup response')
-                  page = json.load(response)
-                  if (not isinstance(page, dict) or not isinstance(page.get('candidates'), list)
-                          or 'next_cursor' not in page
-                          or (page['next_cursor'] is not None and not isinstance(page['next_cursor'], str))):
-                      raise SystemExit('Malformed candidates response')
-                  print('Authenticated sealed lookup: HTTP 200')
+              with urllib.request.urlopen(req, timeout=20):
+                  raise SystemExit('Authenticated lookup unexpectedly succeeded')
           except urllib.error.HTTPError as error:
-              if mode != 'off' or error.code != 410:
+              if error.code != 410:
                   raise
               print('Authenticated lookup: HTTP 410')
+          PY
+      - name: Fetch and verify the published client
+        if: needs.gate.outputs.mode == 'on'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          import re
+          import tomllib
+          with open('Cargo.toml', 'rb') as source:
+              version = tomllib.load(source)['package']['version']
+          if not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+              raise SystemExit('Invalid Cargo package version')
+          print(version)
+          PY
+          )"
+          tag="v$version"
+          archive="stoop-$version-x86_64-unknown-linux-musl.tar.gz"
+          gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName \
+            --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName' | grep -Fx "$tag" >/dev/null
+          mkdir -m 700 "$RUNNER_TEMP/pass-release"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/pass-release" \
+            --pattern "$archive" --pattern SHA256SUMS
+          for asset in "$RUNNER_TEMP/pass-release/$archive" "$RUNNER_TEMP/pass-release/SHA256SUMS"; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" >/dev/null
+          done
+          python3 - "$RUNNER_TEMP/pass-release" "$archive" <<'PY'
+          import hashlib
+          import pathlib
+          import re
+          import sys
+          import tarfile
+
+          directory, name = pathlib.Path(sys.argv[1]), sys.argv[2]
+          lines = (directory / 'SHA256SUMS').read_text().splitlines()
+          expected = [match.group(1) for line in lines
+                      if (match := re.fullmatch(r'([0-9a-f]{64})  ' + re.escape(name), line))]
+          if len(expected) != 1 or hashlib.sha256((directory / name).read_bytes()).hexdigest() != expected[0]:
+              raise SystemExit('Published release checksum mismatch')
+          with tarfile.open(directory / name, 'r:gz') as archive:
+              members = archive.getmembers()
+              if len(members) != 1 or members[0].name != 'stoop' or not members[0].isfile():
+                  raise SystemExit('Unexpected release archive')
+              binary = archive.extractfile(members[0])
+              if binary is None:
+                  raise SystemExit('Missing release binary')
+              output = directory / 'stoop'
+              output.write_bytes(binary.read())
+              output.chmod(0o700)
+          PY
+      - name: Verify published managed relay read
+        if: needs.gate.outputs.mode == 'on'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          from pathlib import Path
+          import secrets
+          import socket
+          import struct
+          import subprocess
+
+          binary = str(Path(os.environ['RUNNER_TEMP']) / 'pass-release' / 'stoop')
+          sockpath = str(Path(os.environ['RUNNER_TEMP']) / 'stoop' / 'relay.sock')
+          child_env = os.environ.copy()
+          child_env.pop('STOOP_SECRET_KEY', None)
+          child_env['STOOP_SECRET_KEY'] = 'stoopsk1_' + base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b'=').decode('ascii')
+          started = False
+          try:
+              result = subprocess.run([binary, 'relay', 'start', '--managed'], env=child_env,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+              child_env.pop('STOOP_SECRET_KEY', None)
+              if result.returncode != 0:
+                  raise RuntimeError('Published managed relay did not start')
+              started = True
+              request = json.dumps({'op': 'candidates', 'key': 'sh-' + secrets.token_hex(8)},
+                                   separators=(',', ':')).encode()
+              with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                  client.settimeout(60)
+                  client.connect(sockpath)
+                  client.sendall(struct.pack('>I', len(request)) + request)
+                  def read_exact(length):
+                      result = bytearray()
+                      while len(result) < length:
+                          chunk = client.recv(length - len(result))
+                          if not chunk:
+                              raise RuntimeError('Truncated relay response')
+                          result.extend(chunk)
+                      return bytes(result)
+                  length = struct.unpack('>I', read_exact(4))[0]
+                  if not 0 < length <= 1048576:
+                      raise RuntimeError('Invalid relay response length')
+                  response = json.loads(read_exact(length))
+              if response != {'type': 'candidates', 'candidates': [], 'next_cursor': None}:
+                  raise RuntimeError('Published managed relay did not return an empty candidate page')
+              print('Published managed relay authenticated read succeeded')
+          finally:
+              child_env.pop('STOOP_SECRET_KEY', None)
+              if started:
+                  stopped = subprocess.run([binary, 'relay', 'stop'], env=child_env,
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                  if stopped.returncode != 0:
+                      raise RuntimeError('Published managed relay did not stop')
           PY

@@ -76,10 +76,11 @@ const CHECKOUT: &str = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af68
 
 fn pinned_action(s: &str) -> bool {
     s.strip_prefix("jwaldrip/stoop@").is_some_and(|sha| {
-        sha.len() == 40
-            && sha
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        sha == "v0"
+            || sha.len() == 40
+                && sha
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     })
 }
 

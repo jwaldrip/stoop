@@ -122,6 +122,22 @@ esac
     let repeated = run(&["--write"]);
     assert!(repeated.status.success(), "{}", output(&repeated));
     assert_eq!(read(&f.workflow()), workflow);
+
+    let upgrade = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .current_dir(&f.0)
+        .args(["ci", "setup", "--write"])
+        .output()
+        .unwrap();
+    assert!(upgrade.status.success(), "{}", output(&upgrade));
+    let upgraded = read(&f.workflow());
+    assert_eq!(upgraded.matches("jwaldrip/stoop@v0").count(), 2);
+    assert_eq!(upgraded.matches("shared-passes: managed").count(), 2);
+    assert_eq!(
+        upgraded
+            .matches("STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}")
+            .count(),
+        2
+    );
 }
 
 #[cfg(unix)]
@@ -220,7 +236,7 @@ fn managed_setup_refuses_indeterminate_secret_state_without_writing() {
 fn managed_action_inventory_accepts_only_the_exact_secret_environment() {
     let source = SIMPLE.replace(
         "      - run: cargo test",
-        &format!("      - uses: jwaldrip/stoop@{PIN}\n        with:\n          scope: checks\n          shared-passes: managed\n        env:\n          STOOP_SECRET_KEY: ${{{{ secrets.STOOP_SECRET_KEY }}}}\n      - run: cargo test\n        shell: stoop sh {{0}}"),
+        "      - uses: jwaldrip/stoop@v0\n        with:\n          scope: checks\n          shared-passes: managed\n        env:\n          STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}\n      - run: cargo test\n        shell: stoop sh {0}",
     );
     for (workflow, eligible) in [
         (source.clone(), true),
@@ -403,34 +419,40 @@ fn matrix_fallback_keeps_original_axis_order_and_survives_rerun() {
     assert_eq!(first, read(&f.workflow()));
 }
 
-#[cfg(unix)]
 #[test]
-fn default_pin_uses_installed_release_from_github_not_existing_pin() {
-    use std::os::unix::fs::PermissionsExt;
+fn default_ref_upgrades_sha_to_v0_without_github() {
     let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let source = SIMPLE.replace("      - run: cargo test", &format!("      - uses: jwaldrip/stoop@{old} # v0.1.0\n        with:\n          scope: checks\n      - run: cargo test\n        shell: stoop sh {{0}}"));
     let f = Fixture::new(&source);
-    let bin = f.0.join("bin");
-    fs::create_dir(&bin).unwrap();
-    let gh = bin.join("gh");
-    fs::write(&gh, format!("#!/bin/sh\n[ \"$1\" = api ] && [ \"$2\" = --hostname ] && [ \"$3\" = github.com ] || exit 3\nprintf '%s' '{{\"object\":{{\"type\":\"commit\",\"sha\":\"{PIN}\"}}}}'\n")).unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_stoop"))
-        .current_dir(&f.0)
-        .env("PATH", path)
-        .args(["ci", "setup", "--write"])
-        .output()
-        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_stoop"))
+            .current_dir(&f.0)
+            .env("PATH", &f.0)
+            .args(["ci", "setup"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = run(&["--write"]);
     assert!(result.status.success(), "{}", output(&result));
     let text = read(&f.workflow());
     assert!(!text.contains(old));
-    assert_eq!(text.matches(&format!("jwaldrip/stoop@{PIN}")).count(), 2);
-    assert!(text.contains(&format!("# v{}", env!("CARGO_PKG_VERSION"))));
+    assert_eq!(text.matches("jwaldrip/stoop@v0").count(), 2);
     assert!(!text.contains("# v0.1.0"));
+    let check = run(&["--check"]);
+    assert!(check.status.success(), "{}", output(&check));
+    assert_eq!(read(&f.workflow()), text);
+    let explicit = run(&["--write", "--action-ref", PIN]);
+    assert!(explicit.status.success(), "{}", output(&explicit));
+    assert_eq!(
+        read(&f.workflow())
+            .matches(&format!("jwaldrip/stoop@{PIN}"))
+            .count(),
+        2
+    );
+    let restored = run(&["--write", "--action-ref", "v0"]);
+    assert!(restored.status.success(), "{}", output(&restored));
+    assert_eq!(read(&f.workflow()).matches("jwaldrip/stoop@v0").count(), 2);
 }
 
 #[test]

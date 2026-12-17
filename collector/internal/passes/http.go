@@ -325,6 +325,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		env := wire.Envelope
+		env.sealed = h.Sealed
 		var sealedProof, sealedPathset string
 		if h.Sealed {
 			if wire.RepairLogless != nil || json.Unmarshal(wire.SealedProof, &sealedProof) != nil || json.Unmarshal(wire.SealedPathset, &sealedPathset) != nil || !hashPattern.MatchString(sealedProof) || !hashPattern.MatchString(sealedPathset) {

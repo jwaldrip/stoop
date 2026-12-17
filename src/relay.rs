@@ -134,9 +134,17 @@ fn operated_host(url: &str) -> bool {
         .unwrap_or("")
         .trim_end_matches('.')
         .to_ascii_lowercase();
-    option_env!("STOOP_MANAGED_PASSES_ORIGIN")
-        .and_then(|origin| origin.strip_prefix("https://"))
-        .is_some_and(|expected| host == expected)
+    // Identify the already operated host without embedding its project number.
+    const OPERATED_HOST_SHA256: [u8; 32] = [
+        0x52, 0x92, 0x94, 0x52, 0xd3, 0x56, 0xf7, 0x16, 0x8b, 0x0c, 0x56, 0x6e, 0x88, 0xde, 0x2b,
+        0xfe, 0xc6, 0x4b, 0x7a, 0x96, 0x1e, 0xb5, 0x5c, 0x2a, 0xe3, 0x17, 0x77, 0xf5, 0xbc, 0xf5,
+        0xe7, 0x37,
+    ];
+    ring::digest::digest(&ring::digest::SHA256, host.as_bytes()).as_ref()
+        == &OPERATED_HOST_SHA256[..]
+        || option_env!("STOOP_MANAGED_PASSES_ORIGIN")
+            .and_then(|origin| origin.strip_prefix("https://"))
+            .is_some_and(|expected| host == expected)
 }
 
 fn checked_sealed_origin(url: &str) -> Result<&str, String> {
@@ -818,7 +826,10 @@ impl Service {
             &mut std::io::sink(),
         )
         .map_err(|_| "unavailable")?;
-        if !(200..300).contains(&status) && (status != 412 || self.sealed.is_some()) {
+        if status == 412 && self.sealed.is_some() {
+            return self.confirm_promoted_blob(&address, deadline);
+        }
+        if !(200..300).contains(&status) && status != 412 {
             return Err(status_reason(status));
         }
         let finalize = match digest {
@@ -830,6 +841,41 @@ impl Service {
             Ok(())
         } else {
             Err(status_reason(status))
+        }
+    }
+
+    // A competing uploader may have claimed the same staging reservation.
+    // Only the verified-object lookup can confirm it was promoted.
+    fn confirm_promoted_blob(&self, address: &str, deadline: Instant) -> Result<(), &'static str> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err("unavailable");
+            }
+            match self.api(
+                "POST",
+                "/v1/blobs:get",
+                &json!({"hash": address, "sealed": true}),
+                deadline,
+            ) {
+                Ok((200, answer))
+                    if answer
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .is_some_and(|url| !url.is_empty())
+                        && signed_headers(&answer).is_ok() =>
+                {
+                    return Ok(())
+                }
+                Ok((404, _)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("unavailable");
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                Ok((status, _)) => return Err(status_reason(status)),
+                Err(reason) => return Err(reason),
+            }
         }
     }
 
@@ -1880,6 +1926,76 @@ mod tests {
     }
 
     #[test]
+    fn collision_requires_a_promoted_object() {
+        for (responses, expected) in [
+            (
+                vec![
+                    (404, ""),
+                    (
+                        200,
+                        r#"{"url":"https://example.invalid/blob","headers":{}}"#,
+                    ),
+                ],
+                true,
+            ),
+            (vec![(404, ""), (503, "")], false),
+            (vec![(200, r#"{"url":"","headers":{}}"#)], false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let mut requests = Vec::new();
+                for (status, body) in responses {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    requests.push(read_request(&mut stream));
+                    write!(
+                        stream,
+                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ).unwrap();
+                }
+                requests
+            });
+            let service = Service {
+                sealed: None,
+                origin,
+                curl: resolve_curl().unwrap(),
+                credentials: Some(Auth::Fixed("header.payload.signature".into())),
+                token: Mutex::new(None),
+            };
+            let address = "a".repeat(64);
+            assert_eq!(
+                service
+                    .confirm_promoted_blob(&address, Instant::now() + Duration::from_secs(3))
+                    .is_ok(),
+                expected
+            );
+            for request in server.join().unwrap() {
+                let request = String::from_utf8(request).unwrap();
+                assert!(request.starts_with("POST /v1/blobs:get "));
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body, json!({"hash": address, "sealed": true}));
+            }
+        }
+    }
+
+    #[test]
+    fn collision_confirmation_honors_the_existing_deadline() {
+        let service = Service {
+            sealed: None,
+            origin: "http://127.0.0.1:1".into(),
+            curl: resolve_curl().unwrap(),
+            credentials: Some(Auth::Fixed("header.payload.signature".into())),
+            token: Mutex::new(None),
+        };
+        assert_eq!(
+            service.confirm_promoted_blob(&"a".repeat(64), Instant::now()),
+            Err("unavailable")
+        );
+    }
+
+    #[test]
     fn fixed_bearer_is_validated_and_never_refreshed() {
         assert!(valid_fixed_token("header.payload.signature"));
         for value in ["", "a.b", "a..c", "a.b.c.d", "a.b.c=", "a.b c.d"] {
@@ -2860,6 +2976,30 @@ mod tests {
             "https://stoop-passes-123.us-central1.run.app.example.org",
         ] {
             assert!(!managed_origin(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn source_build_recognizes_only_the_operated_cloud_run_host() {
+        let operations = include_str!("../collector/OPERATIONS.md");
+        let number = operations
+            .lines()
+            .find(|line| line.contains(" passes-print "))
+            .and_then(|line| line.split_whitespace().nth(3))
+            .expect("operations names the operated project number");
+        let host = format!("stoop-passes-{number}.us-central1.run.app");
+        assert!(operated_host(&format!("https://{host}")));
+        assert!(operated_host(&format!(
+            "https://{}.:443",
+            host.to_ascii_uppercase()
+        )));
+        assert_eq!(
+            checked_origin(&format!("https://{host}")),
+            Err(HOSTED_REFUSAL.into())
+        );
+        let another = "https://stoop-passes-123.us-central1.run.app";
+        if option_env!("STOOP_MANAGED_PASSES_ORIGIN") != Some(another) {
+            assert_eq!(checked_origin(another), Ok(another));
         }
     }
 

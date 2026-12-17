@@ -26,9 +26,10 @@ struct Options {
 }
 
 fn valid_ref(s: &str) -> bool {
-    s.len() == 40
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s == "v0"
+        || s.len() == 40
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn options(args: &[OsString]) -> Result<Options, String> {
@@ -103,37 +104,10 @@ fn options(args: &[OsString]) -> Result<Options, String> {
         return Err("--key-only requires --shared-passes managed --write --repository OWNER/REPO and no workflow options".into());
     }
     if o.action_ref.as_deref().is_some_and(|s| !valid_ref(s)) {
-        return Err("--action-ref must be a full lowercase commit SHA".into());
+        return Err("--action-ref must be v0 or a full lowercase commit SHA".into());
     }
     o.identity_env.sort();
     Ok(o)
-}
-
-fn resolve_pin() -> Result<String, String> {
-    let tag = format!(
-        "repos/jwaldrip/stoop/git/ref/tags/v{}",
-        env!("CARGO_PKG_VERSION")
-    );
-    let result = Command::new("gh")
-        .args(["api", "--hostname", "github.com", &tag])
-        .output()
-        .map_err(|_| {
-            "could not run gh to resolve the installed Stoop release; provide --action-ref"
-        })?;
-    if !result.status.success() {
-        return Err("could not resolve installed Stoop release; provide --action-ref".into());
-    }
-    let json: serde_json::Value =
-        serde_json::from_slice(&result.stdout).map_err(|_| "invalid GitHub tag response")?;
-    if json.pointer("/object/type").and_then(|v| v.as_str()) != Some("commit") {
-        return Err("release tag is not a lightweight commit tag; provide --action-ref".into());
-    }
-    let sha = json
-        .pointer("/object/sha")
-        .and_then(|v| v.as_str())
-        .filter(|s| valid_ref(s))
-        .ok_or("release tag did not resolve to a full commit SHA")?;
-    Ok(sha.to_owned())
 }
 
 fn workflow_paths(root: &Path, explicit: &[String]) -> Result<Vec<PathBuf>, String> {
@@ -395,12 +369,7 @@ fn run(args: &[OsString]) -> Result<i32, String> {
     });
     let plan = opts.plan_job.as_deref().unwrap_or("stoop-plan");
     let runner = opts.runner.as_deref().unwrap_or("ubuntu-latest");
-    let mut resolved = opts.action_ref.clone();
-    let version = if opts.action_ref.is_none() {
-        Some(format!("v{}", env!("CARGO_PKG_VERSION")))
-    } else {
-        None
-    };
+    let resolved = opts.action_ref.as_deref().unwrap_or("v0");
     let mut selected = Vec::new();
     let mut owners = std::collections::BTreeMap::<String, usize>::new();
     for path in paths {
@@ -467,18 +436,11 @@ fn run(args: &[OsString]) -> Result<i32, String> {
         let needs_edit = entries.iter().any(|e| e.reason.is_none())
             || edit::needs_identity(&workflow.root, &entries, &opts.identity_env);
         let (after, rendered_entries) = if needs_edit {
-            let pin = if let Some(pin) = &resolved {
-                pin.clone()
-            } else {
-                let pin = resolve_pin()?;
-                resolved = Some(pin.clone());
-                pin
-            };
             let config = edit::Config {
                 plan,
                 runner,
-                pin: &pin,
-                version: version.as_deref(),
+                pin: resolved,
+                version: None,
                 identity_env: &opts.identity_env,
                 supplied: &supplied,
                 managed: opts.managed,

@@ -250,6 +250,7 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
             let candidates = records
                 .into_iter()
                 .map(|record| wire::Candidate {
+                    producers: Vec::new(),
                     pass: wire::Pass {
                         signature: record.envelope.signature.clone(),
                         proof_hash: record.envelope.proof_hash.clone(),

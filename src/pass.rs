@@ -114,11 +114,43 @@ impl Pass {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Producer {
+    origin: Origin,
+    proof_hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Candidate {
     #[serde(flatten)]
     pub pass: Pass,
     pub pathset: PathsetRef,
     pub content: String,
+    // A planner receipt must match the producer, even when it finished after
+    // another runner published the same signature. All share the same veto.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub producers: Vec<Producer>,
+}
+
+#[cfg(unix)]
+impl Candidate {
+    pub(crate) fn proofs_for<'a>(
+        &'a self,
+        run_id: &'a str,
+        run_attempt: u64,
+    ) -> impl Iterator<Item = &'a str> {
+        std::iter::once((&self.pass.origin, self.pass.proof_hash.as_str()))
+            .chain(
+                self.producers
+                    .iter()
+                    .map(|p| (&p.origin, p.proof_hash.as_str())),
+            )
+            .filter_map(move |(origin, hash)| {
+                (self.pass.contested_by.is_none()
+                    && origin.run_id == run_id
+                    && origin.run_attempt == run_attempt)
+                    .then_some(hash)
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -151,6 +183,11 @@ pub(crate) fn valid_candidate_page(
         && cursor.is_none_or(valid_candidate_cursor)
         && candidates.iter().all(|candidate| {
             candidate.pass.valid()
+                && candidate.producers.len() <= 7
+                && candidate
+                    .producers
+                    .iter()
+                    .all(|p| p.origin.valid() && valid_hash(&p.proof_hash))
                 && candidate.pathset.valid()
                 && candidate.content.strip_prefix("c-").is_some_and(valid_hash)
                 && cursor.is_none_or(|before| candidate.pass.signature.as_str() > before)
@@ -1076,6 +1113,33 @@ mod tests {
             "pathset": {"id": format!("ps-{hash}"), "blob_hash": hash},
             "content": format!("c-{hash}")
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receipt_selects_only_its_own_producers_under_one_contest() {
+        let mut value = candidate_json(1);
+        let hash = "b".repeat(64);
+        value["producers"] = serde_json::json!([
+            {"origin":{"run_id":"43","run_attempt":2},"proof_hash":hash}
+        ]);
+        let mut row: Candidate = serde_json::from_value(value).unwrap();
+        let valid = |row: &Candidate| valid_candidate_page(std::slice::from_ref(row), None, None);
+        assert!(valid(&row));
+        assert_eq!(
+            row.proofs_for("42", 1).next(),
+            Some(row.pass.proof_hash.as_str())
+        );
+        assert_eq!(row.proofs_for("43", 2).next(), Some(hash.as_str()));
+        assert_eq!(row.proofs_for("43", 1).next(), None);
+        row.pass.contested_by = Some(row.pass.origin.clone());
+        assert_eq!(row.proofs_for("42", 1).next(), None);
+        assert_eq!(row.proofs_for("43", 2).next(), None);
+        row.producers[0].origin.run_attempt = 0;
+        assert!(!valid(&row));
+        row.producers[0].origin.run_attempt = 2;
+        row.producers = vec![row.producers[0].clone(); 8];
+        assert!(!valid(&row));
     }
 
     #[cfg(unix)]

@@ -221,8 +221,9 @@ export async function finish(options) {
       if (!state.managed) await finishShim(state, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
-    // The outputs store this job chose is not the one an environment file may have named since.
-    if (state.outputs) env = {...env, STOOP_OUTPUTS_STORE: state.outputs.store};
+    // Later setup steps cannot redirect this action's post commands into their stores.
+    env = {...env, STOOP_STORE: state.store,
+      STOOP_OUTPUTS_STORE: state.outputs?.store ?? state.postOutputsStore ?? ''};
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
     if (env.STOOP_REPORT === undefined && env.RUNNER_OS !== 'Windows') {
       await attempt(coreApi, 'report', async () => {

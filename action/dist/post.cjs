@@ -114320,7 +114320,11 @@ async function finish(options) {
       if (!state3.managed) await finishShim(state3, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
-    if (state3.outputs) env = { ...env, STOOP_OUTPUTS_STORE: state3.outputs.store };
+    env = {
+      ...env,
+      STOOP_STORE: state3.store,
+      STOOP_OUTPUTS_STORE: state3.outputs?.store ?? state3.postOutputsStore ?? ""
+    };
     await attempt(coreApi, "summary", () => summarize(state3, env, coreApi));
     if (env.STOOP_REPORT === void 0 && env.RUNNER_OS !== "Windows") {
       await attempt(coreApi, "report", async () => {

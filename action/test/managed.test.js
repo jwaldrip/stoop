@@ -22,7 +22,7 @@ async function fixture(t, extra = {}) {
   await writeFile(binary, `#!${process.execPath}\n${String.raw`
 const fs = require('node:fs');
 const args = process.argv.slice(2);
-fs.appendFileSync(process.env.TRACE_FILE, JSON.stringify({args, key: !!process.env.STOOP_SECRET_KEY}) + String.fromCharCode(10));
+fs.appendFileSync(process.env.TRACE_FILE, JSON.stringify({args, key: !!process.env.STOOP_SECRET_KEY, store: process.env.STOOP_STORE, outputs: process.env.STOOP_OUTPUTS_STORE}) + String.fromCharCode(10));
 if (args[0] === '--version') console.log('stoop 1.2.3');
 if (args[0] === 'summary') console.log('stoop: totals ' + JSON.stringify({failed: 0}));
 if (args[0] === 'report') console.log('stoop: metrics-v1 {}');
@@ -83,7 +83,7 @@ test('managed action keeps credentials in the sealed relay and unsupported runne
   assert.equal(f.vars.STOOP_PASS, path.join(f.env.RUNNER_TEMP, 'stoop', 'relay.sock'));
   assert.equal(f.vars.STOOP_OUTPUTS_RELAY, '');
   assert.equal(f.vars.STOOP_PEER_RELAY, '');
-  assert.equal(f.vars.STOOP_OUTPUTS_STORE, path.join(f.env.RUNNER_TEMP, 'stoop', 'outputs'));
+  assert.equal(f.vars.STOOP_OUTPUTS_STORE, path.join(f.env.RUNNER_TEMP, 'stoop', 'managed', 'outputs'));
   assert.equal(f.env.STOOP_SECRET_KEY, undefined);
   assert.equal(JSON.stringify(f.saved).includes(key), false);
   await finish({env: {...f.env, ...f.vars, STOOP_SECRET_KEY: key}, coreApi: f.options.coreApi, cacheApi: f.options.cacheApi});
@@ -121,7 +121,13 @@ test('failed managed startup and ineligible jobs never access cache or peer shar
 test('trusted requests reject missing and malformed keys; unknown events cannot share', async (t) => {
   for (const bad of ['', 'stoopsk1_wrong', `stoopsk1_${'A'.repeat(42)}B`]) {
     const f = await fixture(t, {STOOP_SECRET_KEY: bad});
-    await assert.rejects(setup(f.options), /valid STOOP_SECRET_KEY/);
+    if (process.platform !== 'win32') {
+      await assert.rejects(setup(f.options), /valid STOOP_SECRET_KEY/);
+    } else {
+      f.options.binary = path.join(f.env.RUNNER_TEMP, 'unused.cmd');
+      const state = await setup(f.options);
+      assert.equal(state.managedStarted, false);
+    }
     assert.equal(f.env.STOOP_SECRET_KEY, undefined);
   }
   const base = {GITHUB_EVENT_NAME: 'push', GITHUB_REPOSITORY: repo.full_name, GITHUB_REPOSITORY_ID: '123', GITHUB_ACTOR: 'developer'};

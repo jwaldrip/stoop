@@ -5,7 +5,7 @@ description: Set up or inspect Stoop in GitHub Actions, preview workflow changes
 
 # Stoop in CI
 
-Read the existing workflow and request `guide` with `{"topic":"github-actions"}` for the current integration and trust limits. Run `stoop ci setup` to preview changes and keys. Review the proposed diff, inputs, runner compatibility, and proof trust before writing. When workflow changes are authorized, use `stoop ci setup --write`, then `stoop ci setup --check`. If setup cannot resolve the installed release, obtain a verified action commit SHA and pass it with `--action-ref`; do not guess a pin.
+Read the existing workflow and request `guide` with `{"topic":"github-actions"}` for the current integration and trust limits. Run `stoop ci setup` to preview changes and keys. Review the proposed diff, inputs, runner compatibility, and proof trust before writing. When workflow changes are authorized, use `stoop ci setup --write`, then `stoop ci setup --check`. Use the default `jwaldrip/stoop@v0` unless the user explicitly requests an immutable release commit.
 
 Keep commands intact. Use the Stoop action after checkout, then `shell: stoop sh {0}` for eligible steps. Leave deploys and publishing unwrapped. Verify a stable key for each variant and shard (`--matrix JOB=FILE` supplies a matrix to setup). Preserve required checks and restrict proof writers to trusted jobs.
 

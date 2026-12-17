@@ -60,6 +60,7 @@ struct FakeService {
     contradiction_requests: Arc<Mutex<Vec<Value>>>,
     log_hash: Arc<Mutex<Option<String>>>,
     sealed_uploads: Arc<AtomicU64>,
+    collide: Arc<AtomicBool>,
     run_id: Arc<Mutex<String>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -72,6 +73,8 @@ impl FakeService {
     fn with_sealing(sealed: bool) -> Self {
         let sealed_uploads = Arc::new(AtomicU64::new(0));
         let server_uploads = Arc::clone(&sealed_uploads);
+        let collide = Arc::new(AtomicBool::new(false));
+        let server_collide = Arc::clone(&collide);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -363,8 +366,14 @@ impl FakeService {
                                 );
                                 server_uploads.fetch_add(1, Ordering::Release);
                             }
-                            staged.insert(hash.into(), body);
-                            (200, Vec::new())
+                            if server_collide.swap(false, Ordering::AcqRel) {
+                                // Another upload completed between reservation and PUT.
+                                blobs.insert(hash.into(), body);
+                                (412, Vec::new())
+                            } else {
+                                staged.insert(hash.into(), body);
+                                (200, Vec::new())
+                            }
                         }
                     }
                     ("GET", path) if path.starts_with("/object/") => {
@@ -432,6 +441,7 @@ impl FakeService {
             contradiction_requests,
             log_hash,
             sealed_uploads,
+            collide,
             run_id,
             thread: Some(thread),
         }
@@ -837,6 +847,7 @@ fn encrypted_objects_cross_only_between_relays_with_the_same_key() {
     let service = FakeService::with_sealing(true);
     let key = format!("stoopsk1_{}", "A".repeat(43));
     let writer = Fixture::configured(&service.origin, true, Some(&key));
+    service.collide.store(true, Ordering::Release);
     let (_, hash, _) = writer.queue_pass();
     let flush = writer
         .cli()

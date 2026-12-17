@@ -392,18 +392,22 @@ export async function setup(options) {
   }
   const payload = managed ? (options.payload ?? await eventPayload(env)) : undefined;
   const trusted = managed && trustedManagedJob(env, payload);
-  if (trusted && !validManagedKey(key)) {
-    const error = new Error('managed shared passes require a valid STOOP_SECRET_KEY');
-    error.managedConfiguration = true;
-    throw error;
-  }
+  const supported = env.RUNNER_OS !== 'Windows' && process.platform !== 'win32';
   const base = path.join(env.RUNNER_TEMP || os.tmpdir(), 'stoop');
-  const binDir = path.join(base, 'bin');
-  const store = path.join(base, 'store');
+  const managedDir = path.join(base, 'managed');
+  const binDir = path.join(managed ? managedDir : base, 'bin');
+  const store = path.join(managed ? managedDir : base, 'store');
+  if (!managed && env.STOOP_OUTPUTS_STORE) {
+    const relative = path.relative(managedDir, path.resolve(env.STOOP_OUTPUTS_STORE));
+    if (relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) {
+      delete env.STOOP_OUTPUTS_STORE;
+      coreApi.exportVariable('STOOP_OUTPUTS_STORE', '');
+    }
+  }
   if (managed) {
     // Publish the fail-closed settings before installation or any other operation can fail.
     for (const [name, value] of Object.entries({
-      STOOP_STORE: store, STOOP_OUTPUTS_STORE: path.join(base, 'outputs'),
+      STOOP_STORE: store, STOOP_OUTPUTS_STORE: path.join(managedDir, 'outputs'),
       STOOP_OUTPUTS_RELAY: '', STOOP_PEER_RELAY: '', STOOP_PASS: '',
       STOOP_PASS_MODE: 'off', STOOP_PASS_SEALED: '1', STOOP_PASS_TOKEN: '', STOOP_PASS_ENV: '',
     })) {
@@ -433,9 +437,15 @@ export async function setup(options) {
     warn(coreApi, 'invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job');
     resolved.mode = 'off';
   }
+  if (trusted && supported && resolved.mode !== 'off' && !validManagedKey(key)) {
+    const error = new Error('managed shared passes require a valid STOOP_SECRET_KEY');
+    error.managedConfiguration = true;
+    throw error;
+  }
   const role = resolveRole(env);
+  if (managed && trusted && supported && resolved.mode !== 'off') role.role = 'record';
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
-    managed, managedStarted: false, matrix, identityEnv,
+    managed, managedStarted: false, matrix, identityEnv, postOutputsStore: env.STOOP_OUTPUTS_STORE || '',
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
   if (env.RUNNER_OS !== 'Windows' && process.platform !== 'win32') {
     await mkdir(base, {mode: 0o700}).catch((error) => {
@@ -449,6 +459,19 @@ export async function setup(options) {
     if (env.STOOP_REPORT === undefined && !env.DO_NOT_TRACK && resolved.mode !== 'off' &&
         /^https:\/\/github\.com\/?$/i.test(env.GITHUB_SERVER_URL ?? '')) {
       console.log("stoop: this job's counts go to https://metrics.stoop.build when the job ends; STOOP_REPORT=off or DO_NOT_TRACK=1 stops it (https://stoop.build/docs/privacy.html)");
+    }
+  }
+  if (managed) {
+    if (!supported) await mkdir(base, {recursive: true});
+    await mkdir(managedDir, {mode: 0o700}).catch((error) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    if (supported) {
+      const stat = await lstat(managedDir);
+      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid()) {
+        throw new Error('stoop managed directory is not owned by the runner');
+      }
+      await chmod(managedDir, 0o700);
     }
   }
   // No prior step's files may be exposed through STOOP_STORE, even if no restore is attempted.
@@ -477,11 +500,10 @@ export async function setup(options) {
     }
     let cacheFingerprint;
     if (managed) {
-      const outputStore = path.join(base, 'outputs');
+      const outputStore = path.join(managedDir, 'outputs');
       await rm(outputStore, {recursive: true, force: true});
       state.outputs = {store: outputStore};
-      if (trusted && !installed.shim && resolved.mode !== 'off' && validScope(keys.scope) &&
-          env.RUNNER_OS !== 'Windows' && process.platform !== 'win32') {
+      if (trusted && !installed.shim && resolved.mode !== 'off' && validScope(keys.scope) && supported) {
         // Save cleanup state before startup in case the action is interrupted.
         state.managedStarted = true;
         saveState(coreApi, state);
