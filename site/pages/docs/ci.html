@@ -266,14 +266,13 @@ steps:
 <div class="note warn"><p>Keep tokens private. Anyone holding one can reuse it while the collector accepts it, including up to 60 seconds after expiry.</p></div>
 <p>Since-launch totals flag days still being recovered and days that expired before the collector could count them. The last 30 days have their own total.</p>
 <h3 id="report-action">Report jobs without an OIDC token</h3>
-<p>Jobs without <code>id-token: write</code> print their unsent counts as a metrics line. A <a href="privacy.html#reporter">reporter workflow</a> on the default branch can forward that line without running pull request code.</p>
+<p>Jobs without <code>id-token: write</code> can leave their counts and command time in the job log. A <a href="privacy.html#reporter">reporter workflow</a> on the default branch forwards the totals without running pull request code. Use 0.21.1 or later for both the source and reporter to include Full and Stooped time. The <strong>With timing</strong> column counts accepted reports with both durations.</p>
 <p>Save this example as <code>.github/workflows/stoop-report.yml</code>. Replace the workflow names and runner label with yours. For an immutable version, pin the Action to a published release commit.</p>
 <pre><code>name: stoop report
 
 # Sends the stoop counts of this repository's CI jobs to https://metrics.stoop.build after each CI run.
-# Jobs without id-token: write print their counts as one `stoop: metrics-v1` line; this job reads those
-# lines through the Actions API and sends them. GitHub runs it from the default branch's copy of this file,
-# never a pull request's, and it runs no repository code. Delete this file to stop it.
+# This job reads counts and optional timing from Actions logs. GitHub runs the default branch's
+# copy of this file without running any pull request code. Delete this file to stop forwarding.
 # What is sent: https://stoop.build/docs/privacy.html#reporter
 on:
   workflow_run:
