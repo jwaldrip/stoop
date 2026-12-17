@@ -390,6 +390,7 @@ struct Sources<'a> {
     relay: Option<Client>,
     managed: Option<crate::pass::Client>,
     managed_candidates: BTreeMap<String, Vec<crate::pass::Candidate>>,
+    managed_candidate_errors: BTreeSet<String>,
     managed_blobs: BTreeMap<String, Option<proof::Proof>>,
     source_matches: BTreeMap<(String, bool), bool>,
     scope: String,
@@ -404,13 +405,18 @@ struct Proven {
     url: String,
     // In command order. Missing duration is different from a measured zero.
     durations: Vec<Option<u64>>,
-    managed: Option<ManagedSelection>,
+    managed: Vec<ManagedSelection>,
 }
 
+// Includes later receipts used to rule out a conflicting result.
 struct ManagedSelection {
+    key: String,
     run_id: String,
     attempt: u64,
-    candidates: Vec<(String, crate::pass::Candidate, String)>,
+    signature: String,
+    pathset: crate::pass::PathsetRef,
+    content: String,
+    hash: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -592,19 +598,18 @@ impl Sources<'_> {
         job: &PastJob,
         i: usize,
         digest: &str,
+        selected: &mut Vec<ManagedSelection>,
     ) -> Result<proof::Proof, String> {
         let key = &leg.commands[i];
         let client = self
             .managed
             .as_ref()
             .ok_or("hosted pass service unavailable")?;
-        if !self.managed_candidates.contains_key(key) {
-            let candidates = client
-                .candidates(key, Some(self.deadline))
-                .map_err(|_| "hosted pass service unavailable")?;
-            self.managed_candidates.insert(key.clone(), candidates);
-        }
-        let candidates = &self.managed_candidates[key];
+        // The source precheck loaded every command in this leg into the index.
+        let candidates = self
+            .managed_candidates
+            .get(key)
+            .ok_or("no hosted candidate")?;
         let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
         let run_id = job.run_id.to_string();
         for candidate in candidates {
@@ -656,52 +661,150 @@ impl Sources<'_> {
                     .proofs
                     .import_verified(key, p.clone())
                     .map_err(|_| "unreadable proof")?;
+                selected.push(ManagedSelection {
+                    key: key.clone(),
+                    run_id: run_id.clone(),
+                    attempt: job.attempt,
+                    signature: candidate.pass.signature.clone(),
+                    pathset: candidate.pathset.clone(),
+                    content: candidate.content.clone(),
+                    hash: hash.to_owned(),
+                });
                 return Ok(p.clone());
             }
         }
         Err("recorded proof unavailable".into())
     }
 
+    // A command with no usable candidate rules out the whole search. A
+    // producer mismatch only rules out this particular run.
+    fn has_producer(&mut self, leg: &Leg, job: &PastJob) -> Result<bool, String> {
+        let Some(client) = self.managed.as_ref() else {
+            return Ok(true);
+        };
+        let run_id = job.run_id.to_string();
+        for key in &leg.commands {
+            if Instant::now() >= self.deadline {
+                return Err("budget exhausted".into());
+            }
+            if self.managed_candidate_errors.contains(key) {
+                return Err("hosted pass service unavailable".into());
+            }
+            if !self.managed_candidates.contains_key(key) {
+                let candidates = client.candidates(key, Some(self.deadline)).map_err(|_| {
+                    self.managed_candidate_errors.insert(key.clone());
+                    if Instant::now() >= self.deadline {
+                        "budget exhausted"
+                    } else {
+                        "hosted pass service unavailable"
+                    }
+                })?;
+                self.managed_candidates.insert(key.clone(), candidates);
+            }
+            let candidates = &self.managed_candidates[key];
+            let mut usable = false;
+            let found = candidates.iter().any(|candidate| {
+                if candidate.pass.contested_by.is_some()
+                    || candidates.iter().any(|other| {
+                        other.pass.signature == candidate.pass.signature
+                            && other.pass.contested_by.is_some()
+                    })
+                {
+                    return false;
+                }
+                usable = true;
+                candidate.proofs_for(&run_id, job.attempt).next().is_some()
+            });
+            if !usable {
+                return Err("no candidate: no usable hosted pass".into());
+            }
+            if !found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn check(&mut self, id: &str, leg: &Leg) -> Result<Proven, String> {
         let mut jobs = self
             .history
             .iter()
-            .filter(|j| j.name == leg.name)
+            .filter(|job| job.name == leg.name)
             .peekable();
         let mut later = Vec::new();
+        let mut pending = Vec::new();
         let mut reason = "no matching recording".to_owned();
         while let Some(job) = jobs.next() {
             if Instant::now() >= self.deadline {
                 return Err("budget exhausted".into());
             }
-            // History groups each run's current attempt together. Cancelled
-            // matrices can repeat an unexpanded name unrelated to this leg.
+            // Rows in each attempt are contiguous. Never look past a proven
+            // recording to an older collision, even for the same job name.
             if jobs.peek().is_some_and(|next| next.run_id == job.run_id) {
                 return Err("Ambiguous GitHub job names".into());
             }
-            let log = history::job_log(self.repo, job.job_id, self.deadline)
-                .ok_or("original log unavailable")?;
-            let outcomes = later_outcomes(&log, job, id, &leg.commands)?;
-            if job.success {
-                match self.check_recording(id, leg, job, &log, &later) {
-                    Ok(proven) => return Ok(proven),
-                    Err(err) => {
-                        if matches!(
-                            err.as_str(),
-                            "budget exhausted"
-                                | "command pass refused"
-                                | "unreadable proof"
-                                | "proof relay unavailable"
-                                | "pass-contradicted"
-                                | "later-outcome-unknown"
-                        ) {
-                            return Err(err);
+            if reason == "no matching recording" {
+                reason = "no candidate: no successful prior job".into();
+            }
+            if job.inert {
+                continue;
+            }
+            pending.push(job);
+            if !job.success {
+                continue;
+            }
+            if leg
+                .steps
+                .iter()
+                .any(|name| job.steps.iter().filter(|n| *n == name).count() != 1)
+            {
+                reason = "primary step missing or ambiguous".into();
+                continue;
+            }
+            if !self.source_matches(id, job) {
+                reason = if self.neutral.contains(id) {
+                    "setup changed or source unavailable"
+                } else {
+                    "workflow changed or source unavailable"
+                }
+                .into();
+                continue;
+            }
+            if !self.has_producer(leg, job)? {
+                reason = "no candidate: no hosted pass from a prior run of this job".into();
+                continue;
+            }
+
+            // Only a possible recording needs logs. Before accepting it, read
+            // every intervening outcome, including failed or changed jobs.
+            for current in pending.drain(..) {
+                if Instant::now() >= self.deadline {
+                    return Err("budget exhausted".into());
+                }
+                let log = history::job_log(self.repo, current.job_id, self.deadline)
+                    .map_err(str::to_owned)?;
+                let outcomes = later_outcomes(&log, current, id, &leg.commands)?;
+                if current.job_id == job.job_id && current.run_id == job.run_id {
+                    match self.check_recording(id, leg, job, &log, &later) {
+                        Ok(proven) => return Ok(proven),
+                        Err(err)
+                            if matches!(
+                                err.as_str(),
+                                "budget exhausted"
+                                    | "command pass refused"
+                                    | "unreadable proof"
+                                    | "proof relay unavailable"
+                                    | "pass-contradicted"
+                                    | "later-outcome-unknown"
+                            ) =>
+                        {
+                            return Err(err)
                         }
-                        reason = err;
+                        Err(err) => reason = err,
                     }
                 }
+                later.push((current, outcomes));
             }
-            later.push((job, outcomes));
         }
         Err(reason)
     }
@@ -713,13 +816,14 @@ impl Sources<'_> {
         job: &PastJob,
         i: usize,
         digest: &str,
+        selected: &mut Vec<ManagedSelection>,
     ) -> Result<proof::Proof, String> {
         let key = &leg.commands[i];
         if self.ctx.proofs.is_refused(key).unwrap_or(true) {
             return Err("command pass refused".into());
         }
         if self.managed.is_some() {
-            return self.load_managed_pass(id, leg, job, i, digest);
+            return self.load_managed_pass(id, leg, job, i, digest, selected);
         }
         let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
         let arch =
@@ -778,21 +882,6 @@ impl Sources<'_> {
         later: &[(&PastJob, BTreeMap<String, Vec<LaterOutcome>>)],
     ) -> Result<Proven, String> {
         let keys = &leg.commands;
-        if leg
-            .steps
-            .iter()
-            .any(|name| job.steps.iter().filter(|n| *n == name).count() != 1)
-        {
-            return Err("primary step missing or ambiguous".into());
-        }
-        if !self.source_matches(id, job) {
-            return Err(if self.neutral.contains(id) {
-                "setup changed or source unavailable"
-            } else {
-                "workflow changed or source unavailable"
-            }
-            .into());
-        }
         let steps = receipts(job, id, keys, log, leg.digest.as_deref()).ok_or_else(|| {
             if leg.digest.is_some() {
                 "leg value changed"
@@ -805,38 +894,10 @@ impl Sources<'_> {
         let mut durations = Vec::with_capacity(steps.len());
         let mut signatures = Vec::with_capacity(steps.len());
         let mut passes = Vec::with_capacity(steps.len());
-        let mut managed_selected = Vec::with_capacity(steps.len());
+        let mut managed_selected = Vec::new();
         for (i, step) in steps.iter().enumerate() {
-            let p = self.load_pass(id, leg, job, i, &step.proof)?;
+            let p = self.load_pass(id, leg, job, i, &step.proof, &mut managed_selected)?;
             let signature = p.signature(&step.key);
-            if self.managed.is_some() {
-                let run_id = job.run_id.to_string();
-                let selected = self
-                    .managed_candidates
-                    .get(&step.key)
-                    .and_then(|candidates| {
-                        candidates.iter().find_map(|candidate| {
-                            if candidate.pass.signature != signature
-                                || candidate.pass.contested_by.is_some()
-                            {
-                                return None;
-                            }
-                            candidate
-                                .proofs_for(&run_id, job.attempt)
-                                .find(|hash| {
-                                    self.managed_blobs
-                                        .get(*hash)
-                                        .and_then(Option::as_ref)
-                                        .is_some_and(|candidate_proof| {
-                                            candidate_proof.digest() == step.proof
-                                        })
-                                })
-                                .map(|hash| (candidate.clone(), hash.to_owned()))
-                        })
-                    })
-                    .ok_or("hosted pass unavailable or contested")?;
-                managed_selected.push(selected);
-            }
             created = created.min(p.created);
             durations.push(p.duration_ms);
             signatures.push(signature);
@@ -932,7 +993,10 @@ impl Sources<'_> {
                             }
                         }
                         LaterOutcome::Passed(digest) => {
-                            if self.load_pass(id, leg, newer, i, digest).is_err() {
+                            if self
+                                .load_pass(id, leg, newer, i, digest, &mut managed_selected)
+                                .is_err()
+                            {
                                 return Err("later-outcome-unknown".into());
                             }
                         }
@@ -947,16 +1011,7 @@ impl Sources<'_> {
         Ok(Proven {
             url: job.url.clone(),
             durations,
-            managed: self.managed.as_ref().map(|_| ManagedSelection {
-                run_id: job.run_id.to_string(),
-                attempt: job.attempt,
-                candidates: keys
-                    .iter()
-                    .cloned()
-                    .zip(managed_selected)
-                    .map(|(key, (candidate, hash))| (key, candidate, hash))
-                    .collect(),
-            }),
+            managed: managed_selected,
         })
     }
 
@@ -966,14 +1021,12 @@ impl Sources<'_> {
         proven: &Proven,
         refreshed: &mut BTreeMap<String, Result<Vec<crate::pass::Candidate>, String>>,
     ) -> Result<(), String> {
-        let Some(selection) = &proven.managed else {
-            return Ok(());
-        };
         let client = self
             .managed
             .as_ref()
             .ok_or("hosted pass service unavailable")?;
-        for (key, expected, hash) in &selection.candidates {
+        for selection in &proven.managed {
+            let key = &selection.key;
             let candidates = refreshed
                 .entry(key.clone())
                 .or_insert_with(|| {
@@ -984,15 +1037,15 @@ impl Sources<'_> {
                 .as_ref()
                 .map_err(Clone::clone)?;
             if !candidates.iter().any(|candidate| {
-                candidate.pass.signature == expected.pass.signature
-                    && candidate.pathset == expected.pathset
-                    && candidate.content == expected.content
+                candidate.pass.signature == selection.signature
+                    && candidate.pathset == selection.pathset
+                    && candidate.content == selection.content
                     && candidate.pass.contested_by.is_none()
                     && candidate
                         .proofs_for(&selection.run_id, selection.attempt)
-                        .any(|found| found == hash)
+                        .any(|found| found == selection.hash)
             }) || candidates.iter().any(|candidate| {
-                candidate.pass.signature == expected.pass.signature
+                candidate.pass.signature == selection.signature
                     && candidate.pass.contested_by.is_some()
             }) {
                 return Err("hosted pass unavailable or contested".into());
@@ -1286,6 +1339,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
             relay,
             managed,
             managed_candidates: BTreeMap::new(),
+            managed_candidate_errors: BTreeSet::new(),
             managed_blobs: BTreeMap::new(),
             source_matches: BTreeMap::new(),
             scope,
@@ -1515,7 +1569,7 @@ jobs:
         Proven {
             url: url.to_owned(),
             durations: vec![Some(1_200); leg.commands.len()],
-            managed: None,
+            managed: Vec::new(),
         }
     }
 
@@ -1529,7 +1583,7 @@ jobs:
                 Ok(Proven {
                     url: url.into(),
                     durations: vec![Some(0), None],
-                    managed: None,
+                    managed: Vec::new(),
                 })
             } else {
                 Err("budget exhausted".into())
@@ -1595,6 +1649,7 @@ jobs:
             name: "test".into(),
             url: String::new(),
             success: false,
+            inert: false,
             steps: Vec::new(),
         };
         let key = format!("sh-{}", "1".repeat(20));
@@ -1659,6 +1714,7 @@ jobs:
             name: "Check".into(),
             url: String::new(),
             success: true,
+            inert: false,
             steps: vec!["test".into()],
         };
         let keys = vec!["sh-one".into(), "sh-two".into()];

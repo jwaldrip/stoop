@@ -61,7 +61,8 @@ fn managed_relay(
                         if state.scenario == "force-miss" || (changed && state.scenario == "missing-after-fetch") {
                             return None;
                         }
-                        let repeated = matches!(state.scenario.as_str(), "repeated-producer" | "producer-removed");
+                        let repeated = matches!(state.scenario.as_str(), "repeated-producer" | "producer-removed")
+                            || (state.scenario == "later-producer-removed" && !changed);
                         let primary = if repeated { state.second_envelope.as_ref().unwrap() } else { envelope };
                         let mut origin = json!({"run_id":"10","run_attempt":1});
                         if state.scenario == "wrong-origin" || repeated {
@@ -334,9 +335,15 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
     fs::write(
         &gh,
         r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/gh-calls"
+if [ "$1" = --version ]; then
+  [ -f "$HOME/old-gh" ] || exit 1
+  printf 'gh version 2.96.0\n'
+  exit 0
+fi
 case "$6" in
-  */actions/jobs/20/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log;;
-  */actions/jobs/21/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log11;;
+  */actions/jobs/20/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log;;
+  */actions/jobs/21/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log11;;
   */actions/runs/11/attempts/1/jobs\?*) name=jobs11;;
   */actions/runs/10/attempts/[12]/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
@@ -347,6 +354,7 @@ case "$6" in
   /repos/example/project) name=repo;;
   *) exit 1;;
 esac
+if [ ! -f "$HOME/$name" ]; then printf '{"message":"Not Found","status":"404"}\n'; exit 1; fi
 exec cat "$HOME/$name"
 "#,
     )
@@ -472,6 +480,26 @@ exec cat "$HOME/$name"
     assert_eq!(managed_hit["skip"], ",test,", "{managed_hit}");
     assert!(managed_state.lock().unwrap().candidate_reads >= 2);
 
+    fs::write(dir.0.join("old-gh"), "").unwrap();
+    assert_eq!(plan(&next, false)["skip"], ",test,");
+    fs::remove_file(dir.0.join("old-gh")).unwrap();
+
+    for (scenario, reason) in [
+        ("force-miss", "no candidate: no usable hosted pass"),
+        (
+            "wrong-origin",
+            "no candidate: no hosted pass from a prior run of this job",
+        ),
+    ] {
+        fs::write(dir.0.join("gh-calls"), "").unwrap();
+        let report = managed_plan(scenario, &next);
+        assert_eq!(report["skip"], ",", "{report}");
+        assert_eq!(report["jobs"][0]["legs"][0]["reason"], reason);
+        assert!(!fs::read_to_string(dir.0.join("gh-calls"))
+            .unwrap()
+            .contains("/logs"));
+    }
+
     // The unrelated cancelled jobs above don't veto the pass. A second
     // "test" in that attempt must veto it, even with a good first receipt.
     let jobs_path = dir.0.join("jobs");
@@ -585,6 +613,64 @@ exec cat "$HOME/$name"
     .unwrap();
     fs::write(root.join("input"), first).unwrap();
     let restored = commit();
+
+    // A later job can fail for another command. Its passing receipt must
+    // still exist at the final read, even if the older producer survives.
+    let second_stderr = String::from_utf8(second.stderr).unwrap();
+    let later_receipt = second_stderr
+        .lines()
+        .find(|l| l.starts_with("stoop: ci-pass-v1 "))
+        .unwrap();
+    let mut later_run = newer_run.clone();
+    later_run["head_sha"] = json!(old);
+    later_run["conclusion"] = json!("failure");
+    fs::write(dir.0.join("run11"), later_run.to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[later_run, old_run]}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.0.join("jobs11"), json!({"total_count":1,"jobs":[{"id":21,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"failure","steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]}]}).to_string()).unwrap();
+    fs::write(
+        dir.0.join("log11"),
+        format!("2026-01-01T00:00:00.000Z {later_receipt}\n"),
+    )
+    .unwrap();
+    let retained = managed_plan("repeated-producer", &restored);
+    assert_eq!(retained["skip"], ",test,", "{retained}");
+    let removed = managed_plan("later-producer-removed", &restored);
+    assert_eq!(removed["skip"], ",", "{removed}");
+    assert_eq!(
+        removed["jobs"][0]["legs"][0]["reason"],
+        "hosted pass unavailable or contested"
+    );
+    assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+    fs::write(dir.0.join("run11"), newer_run.to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[newer_run, old_run]}).to_string(),
+    )
+    .unwrap();
+
+    // Only a cancelled job with an explicit empty steps list and a confirmed
+    // unassigned runner can be ignored.
+    fs::write(dir.0.join("jobs11"), json!({"total_count":1,"jobs":[{"id":21,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"cancelled","runner_id":null,"steps":[]}]}).to_string()).unwrap();
+    fs::write(dir.0.join("gh-calls"), "").unwrap();
+    assert_eq!(plan(&restored, false)["skip"], ",test,");
+    assert!(!fs::read_to_string(dir.0.join("gh-calls"))
+        .unwrap()
+        .contains("/actions/jobs/21/logs"));
+    fs::write(dir.0.join("jobs11"), json!({"total_count":1,"jobs":[{"id":21,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"cancelled","runner_id":42,"steps":[]}]}).to_string()).unwrap();
+    fs::remove_file(dir.0.join("log11")).unwrap();
+    let missing = plan(&restored, false);
+    assert_eq!(missing["skip"], ",", "{missing}");
+    assert_eq!(
+        missing["jobs"][0]["legs"][0]["reason"],
+        "GitHub job log: not found"
+    );
+    fs::write(dir.0.join("jobs11"), json!({"total_count":1,"jobs":[{"id":21,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"success","steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]}]}).to_string()).unwrap();
+    fs::write(dir.0.join("log11"), &newer_log).unwrap();
+
     let selected = plan(&restored, false);
     assert_eq!(selected["skip"], ",test,", "{selected}");
     assert_eq!(
@@ -685,6 +771,78 @@ exec cat "$HOME/$name"
     fs::write(root.join("input"), "").unwrap();
     let changed = plan(&commit(), false);
     assert_eq!(changed["skip"], ",", "{changed}");
+
+    // A workflow change rules out all recordings before hosted lookups or logs.
+    fs::write(
+        root.join(path),
+        fs::read_to_string(root.join(path))
+            .unwrap()
+            .replace("name: Check\n", "name: Changed\n"),
+    )
+    .unwrap();
+    let changed_workflow = commit();
+    fs::write(dir.0.join("gh-calls"), "").unwrap();
+    let changed = managed_plan("good", &changed_workflow);
+    assert_eq!(changed["skip"], ",", "{changed}");
+    assert_eq!(
+        changed["jobs"][0]["legs"][0]["reason"],
+        "workflow changed or source unavailable"
+    );
+    assert_eq!(managed_state.lock().unwrap().candidate_reads, 0);
+    assert!(!fs::read_to_string(dir.0.join("gh-calls"))
+        .unwrap()
+        .contains("/logs"));
+
+    // A changed newer workflow cannot supply a pass, but its failed job
+    // remains a veto when an older workflow can supply one.
+    fs::write(
+        root.join(path),
+        fs::read_to_string(root.join(path))
+            .unwrap()
+            .replace("name: Changed\n", "name: Check\n"),
+    )
+    .unwrap();
+    fs::write(root.join("input"), first).unwrap();
+    let restored_workflow = commit();
+    let eligible = plan(&restored_workflow, false);
+    assert_eq!(eligible["skip"], ",test,", "{eligible}");
+    newer_run["head_sha"] = json!(changed_workflow);
+    fs::write(dir.0.join("run11"), newer_run.to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[newer_run, old_run]}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.0.join("jobs11"), json!({"total_count":1,"jobs":[{"id":21,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"failure","steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"failure"}]}]}).to_string()).unwrap();
+    fs::write(
+        dir.0.join("log11"),
+        format!("2026-01-01T00:00:00.000Z stoop: run {key}: no pass\n"),
+    )
+    .unwrap();
+    let veto = plan(&restored_workflow, false);
+    assert_eq!(veto["skip"], ",", "{veto}");
+    assert_eq!(
+        veto["jobs"][0]["legs"][0]["reason"],
+        "later-outcome-unknown"
+    );
+
+    // Once a newer recording proves the leg, an older ambiguity is irrelevant.
+    fs::write(dir.0.join("jobs11"), json!({"total_count":2,"jobs":[
+        {"id":21,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"cancelled","steps":[]},
+        {"id":24,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"cancelled","steps":[]}
+    ]}).to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[old_run, newer_run]}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.0.join("gh-calls"), "").unwrap();
+    let newest = plan(&restored_workflow, false);
+    assert_eq!(newest["skip"], ",test,", "{newest}");
+    let calls = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
+    assert!(!calls.contains("/actions/jobs/21/logs"));
+    assert!(!calls.contains("/actions/jobs/24/logs"));
+
     drop(UnixStream::connect(&socket).unwrap());
     worker.join().unwrap();
     drop(UnixStream::connect(&managed_socket).unwrap());

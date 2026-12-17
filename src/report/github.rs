@@ -114,8 +114,9 @@ fn get(endpoint: &str, raw: bool) -> Result<Vec<u8>, String> {
     if raw {
         command.args(["-H", "Accept: application/vnd.github.raw+json"]);
     }
+    let deadline = Instant::now() + Duration::from_secs(20);
     if endpoint.ends_with("/logs") {
-        command.arg("--allow-escape-sequences");
+        command.args(crate::gh::log_escape_flag(deadline));
     }
     let mut child = command
         .arg(endpoint)
@@ -138,8 +139,7 @@ fn get(endpoint: &str, raw: bool) -> Result<Vec<u8>, String> {
             .map(|_| b);
         let _ = tx.send(r);
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let data = match rx.recv_timeout(Duration::from_secs(20)) {
+    let data = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok(Ok(v)) if v.len() <= MAX_BODY => v,
         _ => {
             let _ = child.kill();

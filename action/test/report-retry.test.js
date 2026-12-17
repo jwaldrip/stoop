@@ -52,7 +52,10 @@ test('stops after five consecutive report refusals', () => fixture(async ({env, 
   const fetcher = async (url) => {
     url = String(url);
     if (url.includes('/attempts/')) return Response.json({jobs});
-    if (url.endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    if (url.endsWith('/logs')) {
+      const id = url.split('/').at(-2);
+      return new Response(`stoop: metrics-v1 ${JSON.stringify({...JSON.parse(body), report: id.padStart(32, '0')})}`);
+    }
     posts++;
     return new Response(null, {status: 403});
   };

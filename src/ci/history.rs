@@ -20,6 +20,7 @@ pub(crate) struct PastJob {
     pub name: String,
     pub url: String,
     pub success: bool,
+    pub inert: bool,
     pub steps: Vec<String>,
 }
 
@@ -89,6 +90,7 @@ fn request_failure(endpoint: &str, bytes: &[u8]) -> String {
             Some("401") => "authentication failed",
             Some("403") => "access denied",
             Some("404") => "not found",
+            Some("410") => "gone",
             Some("500" | "502" | "503" | "504") => "service unavailable",
             _ => "request failed",
         }
@@ -101,9 +103,16 @@ fn request_failure(endpoint: &str, bytes: &[u8]) -> String {
 // response content is copied into errors. The reader drains concurrently so a full pipe cannot
 // prevent the deadline from killing the child.
 fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
-    let remaining = deadline
-        .checked_duration_since(Instant::now())
-        .ok_or("GitHub request timed out")?;
+    if Instant::now() >= deadline {
+        return Err("GitHub request timed out".into());
+    }
+    let flag = endpoint
+        .ends_with("/logs")
+        .then(|| crate::gh::log_escape_flag(deadline))
+        .flatten();
+    if Instant::now() >= deadline {
+        return Err("GitHub request timed out".into());
+    }
     let mut child = GhChild(
         Command::new("gh")
             .args([
@@ -116,11 +125,7 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
             ])
             // gh refuses ANSI-bearing responses even on a pipe. Job logs
             // stay in memory; none of their contents go to a terminal.
-            .args(
-                endpoint
-                    .ends_with("/logs")
-                    .then_some("--allow-escape-sequences"),
-            )
+            .args(flag)
             .current_dir("/")
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_PAGER", "cat")
@@ -139,7 +144,11 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
             .read_to_end(&mut bytes);
         let _ = tx.send(result.map(|_| bytes));
     });
-    let output = rx.recv_timeout(remaining.min(Duration::from_secs(15)));
+    let output = rx.recv_timeout(
+        deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(15)),
+    );
     if output.is_err() {
         let _ = child.0.kill();
         let _ = child.0.wait();
@@ -682,6 +691,10 @@ where
                         name: name.to_owned(),
                         url: format!("https://github.com/{repo}/actions/runs/{id}/job/{job_id}"),
                         success,
+                        inert: status == "completed"
+                            && job_conclusion == "cancelled"
+                            && steps.is_empty()
+                            && job.get("runner_id").is_some_and(Value::is_null),
                         steps: step_names,
                     });
                 }
@@ -759,22 +772,36 @@ fn is_log(bytes: &[u8]) -> bool {
     })
 }
 
-pub(crate) fn job_log(repo: &str, job_id: u64, deadline: Instant) -> Option<String> {
+pub(crate) fn job_log(repo: &str, job_id: u64, deadline: Instant) -> Result<String, &'static str> {
     job_log_with(repo, job_id, |endpoint| get(endpoint, deadline))
 }
 
-fn job_log_with<F>(repo: &str, job_id: u64, fetch: F) -> Option<String>
+fn job_log_with<F>(repo: &str, job_id: u64, fetch: F) -> Result<String, &'static str>
 where
     F: FnOnce(&str) -> Result<Vec<u8>, String>,
 {
     if !valid_repo(repo) || job_id == 0 {
-        return None;
+        return Err("GitHub job log: request failed");
     }
-    let bytes = fetch(&format!("/repos/{repo}/actions/jobs/{job_id}/logs")).ok()?;
+    let bytes =
+        fetch(&format!("/repos/{repo}/actions/jobs/{job_id}/logs")).map_err(|err| {
+            match err.as_str() {
+                "GitHub job log: rate limited" => "GitHub job log: rate limited",
+                "GitHub job log: authentication failed" => "GitHub job log: authentication failed",
+                "GitHub job log: access denied" => "GitHub job log: access denied",
+                "GitHub job log: not found" => "GitHub job log: not found",
+                "GitHub job log: gone" => "GitHub job log: gone",
+                "GitHub job log: service unavailable" => "GitHub job log: service unavailable",
+                "GitHub request timed out" => "GitHub job log: timed out",
+                "GitHub response exceeds limit" => "GitHub job log: too large",
+                "could not start GitHub CLI" => "GitHub job log: GitHub CLI unavailable",
+                _ => "GitHub job log: request failed",
+            }
+        })?;
     if !is_log(&bytes) {
-        return None;
+        return Err("GitHub job log: invalid content");
     }
-    String::from_utf8(bytes).ok()
+    String::from_utf8(bytes).map_err(|_| "GitHub job log: invalid content")
 }
 
 #[cfg(test)]
@@ -1216,25 +1243,82 @@ mod tests {
     }
 
     #[test]
+    fn only_confirmed_unassigned_cancelled_jobs_are_inert() {
+        let mut f = fixtures();
+        jobs(&mut f)["jobs"][0]["conclusion"] = json!("cancelled");
+        jobs(&mut f)["jobs"][0]["steps"] = json!([]);
+        jobs(&mut f)["jobs"][0]["runner_id"] = Value::Null;
+        assert!(run(&f, 100_000).unwrap()[0].inert);
+        jobs(&mut f)["jobs"][0]["runner_id"] = json!(123);
+        assert!(!run(&f, 100_000).unwrap()[0].inert);
+        jobs(&mut f)["jobs"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("runner_id");
+        assert!(!run(&f, 100_000).unwrap()[0].inert);
+        jobs(&mut f)["jobs"][0]["runner_id"] = Value::Null;
+        jobs(&mut f)["jobs"][0]["conclusion"] = json!("failure");
+        assert!(!run(&f, 100_000).unwrap()[0].inert);
+    }
+
+    #[test]
     fn logs_must_be_fetched_and_have_timestamped_content() {
-        assert!(job_log_with(REPO, 20, |_| Err("404".into())).is_none());
-        assert!(job_log_with(REPO, 20, |_| Ok(vec![])).is_none());
-        assert!(job_log_with(REPO, 20, |_| Ok(b"<html>not found</html>".to_vec())).is_none());
-        assert!(job_log_with(REPO, 20, |_| Ok(br#"{"message":"Not Found"}"#.to_vec())).is_none());
-        assert!(job_log_with(REPO, 20, |_| Ok(b"not a real log".to_vec())).is_none());
+        assert_eq!(
+            job_log_with(REPO, 20, |_| Err("private diagnostic".into())),
+            Err("GitHub job log: request failed")
+        );
+        for bytes in [
+            b"".as_slice(),
+            b"<html>not found</html>",
+            br#"{"message":"Not Found"}"#,
+            b"not a real log",
+        ] {
+            assert_eq!(
+                job_log_with(REPO, 20, |_| Ok(bytes.to_vec())),
+                Err("GitHub job log: invalid content")
+            );
+        }
+        for (input, output) in [
+            (
+                "GitHub job log: rate limited",
+                "GitHub job log: rate limited",
+            ),
+            (
+                "GitHub job log: authentication failed",
+                "GitHub job log: authentication failed",
+            ),
+            (
+                "GitHub job log: access denied",
+                "GitHub job log: access denied",
+            ),
+            ("GitHub job log: not found", "GitHub job log: not found"),
+            ("GitHub job log: gone", "GitHub job log: gone"),
+            (
+                "GitHub job log: service unavailable",
+                "GitHub job log: service unavailable",
+            ),
+            ("GitHub request timed out", "GitHub job log: timed out"),
+            ("GitHub response exceeds limit", "GitHub job log: too large"),
+            (
+                "could not start GitHub CLI",
+                "GitHub job log: GitHub CLI unavailable",
+            ),
+        ] {
+            assert_eq!(job_log_with(REPO, 20, |_| Err(input.into())), Err(output));
+        }
         assert_eq!(
             job_log_with(REPO, 20, |path| {
                 assert_eq!(path, "/repos/example/project/actions/jobs/20/logs");
                 Ok(b"2024-01-01T00:00:00.0000000Z step started\n".to_vec())
             })
             .as_deref(),
-            Some("2024-01-01T00:00:00.0000000Z step started\n")
+            Ok("2024-01-01T00:00:00.0000000Z step started\n")
         );
         assert!(job_log_with("example/project/else", 20, |_| panic!(
             "invalid repo must not fetch"
         ))
-        .is_none());
-        assert!(job_log_with(REPO, 0, |_| panic!("invalid id must not fetch")).is_none());
+        .is_err());
+        assert!(job_log_with(REPO, 0, |_| panic!("invalid id must not fetch")).is_err());
     }
 
     #[test]

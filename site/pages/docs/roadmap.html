@@ -16,7 +16,13 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.0</h2>
+<h2 id="shipped">Released in 0.21.1</h2>
+<ul>
+  <li>The planner avoids downloading job logs when no prior job can supply a matching pass. When a required log is missing, the affected job runs.</li>
+  <li>The <a href="ci.html#report-action">job reporter</a> can forward Full and Stooped command time to the public totals. Older reporters still receive the original counts.</li>
+</ul>
+
+<h2 id="release-0-21-0">Released in 0.21.0</h2>
 <ul>
   <li>Repositories admitted to <a href="ci.html#managed-passes">managed sharing</a> can reuse passes across trusted Actions jobs without running their own service. Runners encrypt saved files and logs before upload.</li>
   <li><a href="ci.html#preview-planning">The planner</a> can reuse a passing job even when another job failed. It checks each command against its recorded inputs.</li>

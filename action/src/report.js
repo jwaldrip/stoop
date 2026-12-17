@@ -3,7 +3,7 @@ import {DefaultArtifactClient} from '@actions/artifact';
 import {readFile, writeFile, mkdtemp, rm} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import {extractBody} from './lib/metrics-line.js';
+import {extractMetrics} from './lib/metrics-line.js';
 
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -21,7 +21,7 @@ export function collectorOrigin(value) {
 }
 
 export async function report({env, coreApi, fetcher = fetch, artifact = new DefaultArtifactClient(), sleep = pause}) {
-  const counts = {reported: 0, skipped: 0, refused: 0, failed: 0};
+  const counts = {reported: 0, timed: 0, skipped: 0, refused: 0, failed: 0};
   const request = async (url, token, options = {}) => fetcher(url, {...options, signal: AbortSignal.timeout(30000), headers: {
     accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', authorization: `Bearer ${token}`, ...options.headers,
   }});
@@ -43,6 +43,9 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
     const max = integer('max-jobs', '256');
     const token = input('github-token', env.GITHUB_TOKEN || '');
     const origin = collectorOrigin(input('collector-origin', 'https://metrics.stoop.build'));
+    const target = new URL(origin);
+    const timingAllowed = origin === 'https://metrics.stoop.build' ||
+      (target.protocol === 'http:' && ['127.0.0.1', '[::1]'].includes(target.hostname));
     const base = `${env.GITHUB_API_URL || 'https://api.github.com'}/repos/${repo}`;
     const run = event.workflow_run;
     if (!Number.isSafeInteger(run.id) || !Number.isSafeInteger(run.run_attempt)) throw new Error('invalid run identity');
@@ -66,6 +69,7 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
     }
     const completed = jobs.filter((job) => job.status === 'completed' && ['success', 'failure'].includes(job.conclusion));
     // A custom step name says nothing about whether its log has a metrics line.
+    const seen = new Set();
     let oidc;
     let consecutive = 0;
     for (const job of completed.slice(0, max)) {
@@ -83,10 +87,15 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
           if (!redirected.ok) throw new Error(`log HTTP ${redirected.status}`);
           log = await redirected.text();
         } else log = await response.text();
-        const body = extractBody(log, repo);
-        if (!body) { counts.skipped++; continue; }
+        const report = extractMetrics(log, repo);
+        if (!report) { counts.skipped++; continue; }
         const id = /\/check-runs\/(\d+)$/.exec(job.check_run_url ?? '')?.[1];
         if (!id) { counts.refused++; continue; }
+        const body = timingAllowed && report.timed ? report.timed : report.base;
+        const {baseline_ms, work_ms, ...counters} = JSON.parse(body);
+        const identity = JSON.stringify(counters);
+        if (seen.has(identity)) { counts.skipped++; continue; }
+        seen.add(identity);
         let sent = false, refused = false, refreshed = false;
         for (let attempt = 0; attempt < 4; attempt++) {
           try {
@@ -99,7 +108,11 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
             if (attempt < 3) await sleep(retryDelay(result.headers.get('retry-after')));
           } catch { if (attempt < 3) await sleep(1000); }
         }
-        if (sent) { counts.reported++; consecutive = 0; }
+        if (sent) {
+          counts.reported++;
+          if (baseline_ms !== undefined && work_ms !== undefined) counts.timed++;
+          consecutive = 0;
+        }
         else { if (refused) counts.refused++; else counts.failed++; consecutive++; }
       } catch { counts.failed++; consecutive++; }
     }
@@ -119,7 +132,7 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
     }
   } catch { counts.failed++; coreApi.warning('stoop report: unable to finish reporting'); }
   finally {
-    try { await coreApi.summary.addTable([['Reported', 'Skipped', 'Refused', 'Failed'], [String(counts.reported), String(counts.skipped), String(counts.refused), String(counts.failed)]]).write(); }
+    try { await coreApi.summary.addTable([['Reported', 'With timing', 'Skipped', 'Refused', 'Failed'], [String(counts.reported), String(counts.timed), String(counts.skipped), String(counts.refused), String(counts.failed)]]).write(); }
     catch { coreApi.warning('stoop report: summary unavailable'); }
   }
   return counts;

@@ -527,6 +527,24 @@ fn transmit(explicit: bool, quiet: bool) -> bool {
 }
 
 #[cfg(unix)]
+fn pending_lines(
+    state: &job::State,
+    timing: (Option<u64>, Option<u64>),
+    timing_allowed: bool,
+) -> Option<String> {
+    let body = state.body(None, None)?;
+    let mut lines = format!("stoop: metrics-v1 {body}\n");
+    if let (true, (Some(baseline), Some(work))) = (timing_allowed, timing) {
+        if let Some(timed) = state.body(Some(baseline), Some(work)) {
+            if timed.ends_with(&format!(",\"baseline_ms\":{baseline},\"work_ms\":{work}}}")) {
+                lines.push_str(&format!("stoop: metrics-v1-timed {timed}\n"));
+            }
+        }
+    }
+    Some(lines)
+}
+
+#[cfg(unix)]
 fn print_pending() {
     let _ = (|| {
         let directory = job::Directory::open(false)?.ok_or("no metrics")?;
@@ -539,17 +557,66 @@ fn print_pending() {
         if state.off || state.seq <= state.acked {
             return Ok(());
         }
-        let body = state.body(None, None).ok_or("invalid metrics")?;
+        let timing_allowed =
+            send::url().is_some_and(|(url, loopback)| url == send::DEFAULT_URL || loopback);
+        let timing = if timing_allowed {
+            directory.timing(&state)
+        } else {
+            (None, None)
+        };
+        let lines = pending_lines(&state, timing, timing_allowed).ok_or("invalid metrics")?;
         state.off = true;
         directory.mark_off()?;
         directory.write(&state)?;
-        println!("stoop: metrics-v1 {body}");
+        print!("{lines}");
         Ok::<(), &'static str>(())
     })();
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn pending_lines_keep_the_canonical_body_and_require_complete_valid_timing() {
+        let mut state: super::job::State = serde_json::from_value(serde_json::json!({
+            "v": 1, "report": "0123456789abcdef0123456789abcdef",
+            "project": "0".repeat(64), "seq": 1, "acked": 0, "off": false,
+            "attempts": 0, "failures": 0, "last_attempt": 0,
+            "counters": {"checks": 2, "skipped": 1, "skipped_unknown": 0,
+                "saved_ms": 200, "overhead_ms": 5, "largest_saved_ms": 200,
+                "longest_unchanged_s": 3, "inputs_checked": 4}
+        }))
+        .unwrap();
+        let body = state.body(None, None).unwrap();
+        let base = format!("stoop: metrics-v1 {body}\n");
+        let timed = super::pending_lines(&state, (Some(300), Some(100)), true).unwrap();
+        assert_eq!(
+            timed,
+            format!(
+                "{base}stoop: metrics-v1-timed {},\"baseline_ms\":300,\"work_ms\":100}}\n",
+                body.strip_suffix('}').unwrap()
+            )
+        );
+        for (timing, allowed) in [
+            ((None, None), true),
+            ((Some(300), None), true),
+            ((Some(300), Some(101)), true),
+            ((Some(300), Some(100)), false),
+        ] {
+            assert_eq!(super::pending_lines(&state, timing, allowed).unwrap(), base);
+        }
+        state.counters.skipped_unknown = 1;
+        state.counters.saved_ms = 0;
+        state.counters.largest_saved_ms = 0;
+        assert_eq!(
+            super::pending_lines(&state, (Some(300), Some(100)), true)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
     use super::*;
     use crate::run::{How, Report};
 

@@ -31,6 +31,74 @@ test('forwards the timed job unchanged with the correct attempt and check run id
   } finally { await rm(dir, {recursive: true, force: true}); }
 });
 
+test('forwards only matched complete timing to the default collector or HTTP loopback', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-timing-'));
+  try {
+    const eventFile = path.join(dir, 'event.json');
+    await writeFile(eventFile, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {id: 12, run_attempt: 3, head_repository: {full_name: 'owner/repo'}}}));
+    const base = body();
+    const timed = JSON.stringify({...JSON.parse(base), baseline_ms: 100, work_ms: 100});
+    const canonical = `stoop: metrics-v1 ${base}`;
+    const companion = `stoop: metrics-v1-timed ${timed}`;
+    const cases = [
+      ['', `${canonical}\n${companion}`, timed, 1, 0],
+      ['', `stoop: metrics-v1 ${timed}`, timed, 1, 0],
+      ['http://127.0.0.1:3000', `${canonical}\n${companion}`, timed, 1, 0],
+      ['http://[::1]:3000', `${canonical}\n${companion}`, timed, 1, 0],
+      ['http://localhost:3000', `${canonical}\n${companion}`, base, 0, 0],
+      ['https://custom.example', `${canonical}\n${companion}`, base, 0, 0],
+      ['', canonical, base, 0, 0],
+      ['', `${canonical}\n${companion}\n${companion}`, base, 0, 0],
+      ['', `${canonical}\n${companion}\nstoop: metrics-v1-timed malformed`, base, 0, 0],
+      ['', `${canonical}\nstoop: metrics-v1-timed {bad}`, base, 0, 0],
+      ['', `${canonical}\nstoop: metrics-v1-timed ${JSON.stringify({...JSON.parse(timed), seq: 2})}`, base, 0, 0],
+      ['', `${canonical}\nstoop: metrics-v1-timed ${JSON.stringify({...JSON.parse(timed), work_ms: 99})}`, base, 0, 0],
+      ['', companion, null, 0, 1],
+    ];
+    for (const [origin, log, expected, timedCount, skipped] of cases) {
+      const sent = [];
+      const coreApi = {getInput: (name) => name === 'collector-origin' ? origin : '', warning() {},
+        summary: {addTable() { return this; }, async write() {}}, async getIDToken() { return 'oidc'; }};
+      const fetcher = async (url, options) => {
+        url = String(url);
+        if (url.includes('/attempts/3/jobs')) return Response.json({jobs: [{id: 22, status: 'completed', conclusion: 'success', check_run_url: 'https://api.github.com/check-runs/42'}]});
+        if (url.endsWith('/jobs/22/logs')) return new Response(log);
+        sent.push(options.body);
+        return new Response(null, {status: 204});
+      };
+      const result = await report({env: {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile, GITHUB_REPOSITORY: 'owner/repo'}, coreApi, fetcher});
+      assert.deepEqual(sent, expected === null ? [] : [expected], `${origin} ${log}`);
+      assert.equal(result.timed, timedCount);
+      assert.equal(result.skipped, skipped);
+    }
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('repeated job counters with and without timing are submitted once per attempt', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-repeat-'));
+  try {
+    const event = path.join(dir, 'event');
+    await writeFile(event, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {
+      id: 12, run_attempt: 3, head_repository: {full_name: 'owner/repo'}}}));
+    const coreApi = {getInput: () => '', warning() {}, async getIDToken() { return 'oidc'; },
+      summary: {addTable() { return this; }, async write() {}}};
+    const timed = JSON.stringify({...JSON.parse(body()), baseline_ms: 100, work_ms: 100});
+    const posted = [];
+    const fetcher = async (url, options) => {
+      if (String(url).includes('/attempts/')) return Response.json({jobs: [1, 2].map(id => ({
+        id, status: 'completed', conclusion: 'success', check_run_url: `https://api.github.com/check-runs/${id}`}))});
+      if (String(url).endsWith('/logs')) return new Response(`stoop: metrics-v1 ${body()}\n` +
+        (String(url).endsWith('/1/logs') ? `stoop: metrics-v1-timed ${timed}` : ''));
+      posted.push(options.body);
+      return new Response(null, {status: 204});
+    };
+    const result = await report({env: {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: event,
+      GITHUB_REPOSITORY: 'owner/repo'}, coreApi, fetcher});
+    assert.equal(result.timed, 1);
+    assert.deepEqual(posted, [timed]);
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
 test('fetches redirected job logs without GitHub authorization', async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-redirect-'));
   try {
@@ -82,7 +150,7 @@ test('metrics reporter forwards the same job record across transport configurati
       };
       const result = await report({env: {...transport, GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile,
         GITHUB_REPOSITORY: 'owner/repo'}, coreApi, fetcher});
-      assert.deepEqual(result, {reported: 1, skipped: 1, refused: 0, failed: 0});
+      assert.deepEqual(result, {reported: 1, timed: 0, skipped: 1, refused: 0, failed: 0});
       assert.equal(requests.some(({url}) => url.endsWith('/jobs/23/logs')), false);
       assert.deepEqual(audiences, ['https://metrics.stoop.build/v1/reports']);
       const sent = requests.filter((request) => request.options.method === 'POST');
@@ -102,7 +170,7 @@ test('metrics opt-outs suppress GitHub and collector requests', async () => {
       async getIDToken() { calls++; return 'fixture-oidc'; }};
     const result = await report({env: {...optOut, GITHUB_EVENT_NAME: 'workflow_run'},
       coreApi, fetcher: async () => { calls++; throw new Error('unexpected network'); }});
-    assert.deepEqual(result, {reported: 0, skipped: 0, refused: 0, failed: 0});
+    assert.deepEqual(result, {reported: 0, timed: 0, skipped: 0, refused: 0, failed: 0});
     assert.equal(calls, 0);
   }
 });

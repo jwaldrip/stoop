@@ -503,6 +503,8 @@ jobs:
           binary: target/release/stoop
           scope: e1-report-line
       - run: stoop run --key report-line -- true
+        env:
+          STOOP_FULL: "1"
 
   e1_report_send:
     name: E1 report send
@@ -592,9 +594,17 @@ jobs:
             id=$(jq -r --arg name "$name" '.jobs[] | select(.name == $name) | .id' <<< "$jobs")
             gh api --allow-escape-sequences "repos/$GITHUB_REPOSITORY/actions/jobs/$id/logs" > "$RUNNER_TEMP/$name.log"
           done
-          test "$(grep -c 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report line.log")" -eq 1
           project=$(printf 'stoop metrics project v1\ngithub.com/%s' "${GITHUB_REPOSITORY,,}" | sha256sum | cut -d' ' -f1)
-          grep 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report line.log" | grep -F "\"project\":\"$project\""
-          grep -F 'a stoop-report workflow can send' "$RUNNER_TEMP/E1 report line.log"
-          grep -F 'stoop: metrics: sent to http://127.0.0.1:' "$RUNNER_TEMP/E1 report send.log"
-          ! grep -F 'stoop: metrics-v1 {' "$RUNNER_TEMP/E1 report send.log"
+          line="$RUNNER_TEMP/E1 report line.log"
+          base=$(sed -n 's/^[^ ]*Z stoop: metrics-v1 //p' "$line")
+          timed=$(sed -n 's/^[^ ]*Z stoop: metrics-v1-timed //p' "$line")
+          [[ -n "$base" && -n "$timed" && "$base$timed" != *$'\n'* ]]
+          jq -e -s --arg project "$project" '
+            length == 2 and .[0].project == $project and .[0].checks == 1 and
+            (.[1].baseline_ms | type == "number") and .[1].baseline_ms == .[1].work_ms and
+            (.[1] | del(.baseline_ms, .work_ms)) == .[0]
+          ' <<< "$base"$'\n'"$timed"
+          grep -F 'a stoop-report workflow can send' "$line"
+          sent="$RUNNER_TEMP/E1 report send.log"
+          grep -F 'stoop: metrics: sent to http://127.0.0.1:' "$sent"
+          if grep -E 'stoop: metrics-v1(-timed)? ' "$sent"; then exit 1; fi
