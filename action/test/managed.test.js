@@ -49,6 +49,10 @@ if (args[0] === 'relay' && args[1] === 'start' && process.env.FAIL_START) proces
     inputSharedPasses: 'managed', outputsRelay: true, outputsPublish: true, payload,
     startRelay: () => { throw Error('peer relay called'); },
     shareApi: {upload: () => { throw Error('peer upload called'); }, download: () => { throw Error('peer download called'); }}};
+  if (process.platform === 'win32') {
+    env.RUNNER_OS = 'Windows';
+    options.binary = '';
+  }
   return {options, env, vars, saved, trace};
 }
 
@@ -56,9 +60,23 @@ async function records(trace) {
   return (await readFile(trace, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
 }
 
-test('managed action starts only the sealed relay with the key and retains metrics', async (t) => {
+test('managed action keeps credentials in the sealed relay and unsupported runners local', async (t) => {
   const f = await fixture(t, {STOOP_OUTPUTS_RELAY: '/inherited', STOOP_PEER_RELAY: '1', STOOP_OUTPUTS_STORE: '/inherited'});
   const state = await setup(f.options);
+  if (process.platform === 'win32') {
+    assert.equal(state.shim, true);
+    assert.equal(state.managedStarted, false);
+    assert.equal(f.vars.STOOP_PASS_MODE, 'off');
+    assert.equal(f.vars.STOOP_PASS, '');
+    assert.equal(f.vars.STOOP_PEER_RELAY, '');
+    assert.equal(f.vars.STOOP_OUTPUTS_RELAY, '');
+    assert.equal(f.vars.STOOP_PASS_SEALED, '1');
+    assert.equal(f.env.STOOP_SECRET_KEY, undefined);
+    assert.equal(JSON.stringify(f.saved).includes(key), false);
+    await finish({env: f.env, coreApi: f.options.coreApi, cacheApi: f.options.cacheApi});
+    await assert.rejects(readFile(f.trace), {code: 'ENOENT'});
+    return;
+  }
   assert.equal(state.managedStarted, true);
   assert.equal(f.vars.STOOP_PASS_SEALED, '1');
   assert.equal(f.vars.STOOP_PASS_MODE, 'on');
@@ -89,6 +107,11 @@ test('failed managed startup and ineligible jobs never access cache or peer shar
     assert.equal(f.vars.STOOP_PASS_MODE, 'off');
     assert.equal(f.vars.STOOP_PASS_SEALED, '1');
     await finish({env: {...f.env, ...f.vars}, coreApi: f.options.coreApi, cacheApi: f.options.cacheApi});
+    if (process.platform === 'win32') {
+      assert.equal(state.shim, true);
+      await assert.rejects(readFile(f.trace), {code: 'ENOENT'});
+      continue;
+    }
     const calls = await records(f.trace);
     assert.equal(calls.filter((call) => call.key).length, scenario === 'failed' ? 1 : 0);
     assert.equal(calls.some((call) => call.args[1] === 'flush'), false);

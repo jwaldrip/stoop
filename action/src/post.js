@@ -248,7 +248,7 @@ export async function finish(options) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);
   } finally {
     if (state?.managedStarted && state.file) {
-      await attempt(coreApi, 'managed relay flush', () => run(state.file, ['relay', 'flush', '--deadline-ms', '60000'], env, {timeout: 65000, quiet: true}));
+      await attempt(coreApi, 'managed relay flush', () => run(state.file, ['relay', 'flush', '--deadline-ms', '60000'], env, {timeout: 65000}));
       await attempt(coreApi, 'managed relay stop', () => run(state.file, ['relay', 'stop'], env, {quiet: true}));
     }
     await stopRelay(state?.relay);

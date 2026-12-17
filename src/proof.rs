@@ -1552,6 +1552,7 @@ impl Store {
 
     /// The caller has checked the managed object's digest, signature and source.
     /// A remote read never clears a local failure, even if it raced the import.
+    #[cfg(any(unix, test))]
     pub(crate) fn import_verified(&self, key: &str, proof: Proof) -> io::Result<()> {
         if proof.has_unverifiable_evidence() {
             return Err(io::Error::new(
