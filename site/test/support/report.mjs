@@ -291,18 +291,23 @@ export function pricedReport() {
   b.savings.cost = costOf([classRow("github-linux-x64", 6000, 157740)], b.savings.realized_ms, b.savings.projected_ms);
   return report;
 }
-// The priced runs with command time without and with stoop, as stoop now records it. Only commands
-// with both times carry a pair; the run totals sum the pairs, planner omissions included.
-// - PR run pairs (without, with): lint key 1 (4,000, 25) and key 2 (1,534, 13), typecheck key 3
-//   ran (812, 812), build key 4 ran (41,250, 41,250) and key 5 skipped but slower than running
-//   (900, 1,600). Key 6 exited early with no prior, so it carries no pair. The two commands of
-//   the omitted planner leg leg-5 add (31,000, 0) and (21,000, 0). Totals: without 100,496,
-//   with 43,700, 7 matched; 12 other known commands unpaired.
-// - Queue run: command detail off, so only its totals: without 170,000, with 13,200, 9 of 17.
-export const COMPARE_PAIRS = { 1: [4000, 25], 2: [1534, 13], 3: [812, 812], 4: [41250, 41250], 5: [900, 1600] };
+// The priced runs with Full and Stooped command work, as stoop now records it (keys without_ms and
+// with_ms). A command that ran does the same work either way, (d, d); a skip with prior D is (D, 0);
+// an early exit is (max(D, p), p). Stoop's own lookup, restore and replay time is on neither side.
+// - PR run: lint skips key 1 (4,000, 0) and key 2 (1,534, 0); typecheck key 3 ran (812, 812);
+//   build key 4 ran (41,250, 41,250), key 5 skipped (900, 0), and key 6 exited late, after 2,500
+//   ms against a 1,800 ms prior, so (2,500, 2,500). The omitted leg leg-5 adds (31,000, 0) and
+//   (21,000, 0). Full 102,996, Stooped 44,562, 8 paired, 11 other known commands unpaired.
+//   Saved 58,434 = planner 52,000 + in-job 6,434, which the savings record and its cost carry:
+//   GitHub Linux x64 6,434 ms (643) and Namespace 4x8 52,000 ms (3,466), nothing unpriced.
+// - Queue run: command detail off, so only its totals: Full 170,940, Stooped 13,200, 9 of 17,
+//   Saved 157,740, its recorded savings.
+export const COMPARE_PAIRS = { 1: [4000, 0], 2: [1534, 0], 3: [812, 812], 4: [41250, 41250], 5: [900, 0], 6: [2500, 2500] };
 export function comparedReport() {
   const report = pricedReport();
   const [a, b] = report.runs;
+  Object.assign(a.savings, { realized_ms: 58434, planner_ms: 52000, post_launch_ms: 6434 });
+  a.savings.cost = costOf([classRow("github-linux-arm64", 5000, 0), classRow("github-linux-x64", 6000, 6434), classRow("namespace-linux-amd64-4x8", 4000, 52000)], a.savings.realized_ms, a.savings.projected_ms);
   a.jobs = a.jobs.map((j) => ({
     ...j,
     commands: j.commands.map((c) => {
@@ -310,8 +315,8 @@ export function comparedReport() {
       return p ? { ...c, without_ms: p[0], with_ms: p[1] } : c;
     }),
   }));
-  a.comparison = { without_ms: 100496, with_ms: 43700, matched: 7, unmatched: 12 };
-  b.comparison = { without_ms: 170000, with_ms: 13200, matched: 9, unmatched: 8 };
+  a.comparison = { without_ms: 102996, with_ms: 44562, matched: 8, unmatched: 11 };
+  b.comparison = { without_ms: 170940, with_ms: 13200, matched: 9, unmatched: 8 };
   return report;
 }
 

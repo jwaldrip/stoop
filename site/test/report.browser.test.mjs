@@ -209,7 +209,7 @@ test("a single run loads nothing, keeps hostile text as text and links only to t
   assert.match(text, /Runner time, the sum of 14 job durations/);
   const notes = await heroNotes(cdp);
   assert.ok(notes.closed && notes.summary, "the reading notes wait behind a visible summary");
-  assert.match(notes.text, /not wall-clock time, and it does not include runner start-up/);
+  assert.match(notes.text, /not wall-clock time, and they do not include runner start-up/);
   assert.match(notes.text, /This run was collected before stoop recorded planner time/);
   cdp.close();
 });
@@ -417,7 +417,7 @@ test("a savings record splits time saved, keeps the shadow projection apart and 
   const text = await run(cdp, () => document.body.innerText);
   assert.doesNotMatch(text, /\bfaster\b|\bslower\b|speed-?up of|\b\d+(\.\d+)?\s?[x\u00d7]\b|\bdifference of\b|[+\u2212]\s?\d/i);
   const notes = await heroNotes(cdp);
-  assert.match(notes.text, /Would-save is a projection and is never added to time saved/);
+  assert.match(notes.text, /Would-save is a projection and is never added to Saved/);
   assert.doesNotMatch(notes.text, /collected before stoop recorded planner time/);
   assert.deepEqual(problems, []);
   cdp.close();
@@ -498,42 +498,58 @@ const vsRows = (cdp, selector) => run(cdp, (s) => [...document.querySelectorAll(
 }), selector);
 const seenOf = (cdp, selector) => cdp.evaluate(`(() => { const seen = ${SEEN}; return [...document.querySelectorAll(${JSON.stringify(selector)})].map(seen); })()`);
 
-test("without Stoop and with Stoop lead the report on one scale, per attempt, across attempts and per command", async () => {
-  // PR run: 100,496 ms without and 43,700 ms with over 7 of 19 commands; Queue run: 170,000 and
-  // 13,200 over 9 of 17. Every glance bar shares the largest figure, 170,000 ms.
+test("Full, Stooped and Saved lead the report on one scale, per attempt, across attempts and per command", async () => {
+  // PR run: Full 102,996 ms and Stooped 44,562 ms over 8 of 19 commands, Saved 58,434; Queue run:
+  // 170,940 and 13,200 over 9 of 17, Saved 157,740. Every glance bar shares the largest, 170,940.
   for (const view of [DESKTOP, MOBILE]) {
     const { cdp, problems } = await open(renderReport(comparedReport()).html, view);
     const glance = await glanceOf(cdp);
-    assert.deepEqual([glance["compare:0"], glance["compare:1"]], [{ value: "56796", text: "57 s less" }, { value: "156800", text: "2 m 37 s less" }]);
-    assert.deepEqual(await seenOf(cdp, '#glance [data-glance="compare"] .gl-q'), ["57% less than without \u00b7 7 of 19 commands paired", "92% less than without \u00b7 9 of 17 commands paired"]);
+    assert.deepEqual([glance["compare:0"], glance["compare:1"]], [{ value: "58434", text: "58 s saved" }, { value: "157740", text: "2 m 38 s saved" }]);
+    assert.deepEqual(await seenOf(cdp, '#glance [data-glance="compare"] .gl-q'), ["57% of Full \u00b7 8 of 19 commands paired", "92% of Full \u00b7 9 of 17 commands paired"]);
+    assert.deepEqual(await seenOf(cdp, "#glance .gl-compare .vs-l"), ["Full", "Stooped", "Full", "Stooped"]);
     const bars = await vsRows(cdp, "#glance");
-    assert.deepEqual(bars.map((b) => `${b.side} ${b.value}`), ["without 100496", "with 43700", "without 170000", "with 13200"]);
-    for (const b of bars) assert.ok(Math.abs(b.ratio - Number(b.value) / 170000) < 0.01, `${view.width}: ${b.side} ${b.value} is drawn to the shared scale (${b.ratio})`);
-    // Across the two attempts, each counted once; it leads the across block.
-    const across = await run(cdp, () => { const a = document.querySelector("#across .across-vs"); return { ...a.dataset, first: a === document.querySelector("#across .across-total").firstElementChild }; });
-    assert.deepEqual(across, { metric: "across-compare", value: "213596", attempts: "2", of: "2", without: "270496", with: "56900", first: true });
-    assert.deepEqual(await seenOf(cdp, "#across .across-vs .gl-q"), ["79% less than without \u00b7 16 of 36 commands paired"]);
-    // The PR run's planner was active with nothing projected: no shadow row. The Queue run had a
-    // shadow planner, and its projection is still shown.
-    assert.deepEqual(await run(cdp, () => [...document.querySelectorAll('#score .tc g.tc-r[data-kind="projected"]')].map((g) => g.dataset.run)), ["1"]);
+    assert.deepEqual(bars.map((b) => `${b.side} ${b.value}`), ["without 102996", "with 44562", "without 170940", "with 13200"]);
+    for (const b of bars) assert.ok(Math.abs(b.ratio - Number(b.value) / 170940) < 0.01, `${view.width}: ${b.side} ${b.value} is drawn to the shared scale (${b.ratio})`);
+    // One basis only: no earlier without/with wording, and the reading note says why a command that ran saves nothing.
+    const scorecard = await run(cdp, () => document.getElementById("score").innerText + document.getElementById("costs").innerText);
+    assert.doesNotMatch(scorecard, /without stoop|with stoop|time saved by skips/i);
+    const how = await run(cdp, () => { const d = document.querySelector("#glance .gl-compare details.how"); const closed = !d.open; d.open = true; return { closed, text: d.innerText }; });
+    assert.ok(how.closed);
+    assert.match(how.text, /A command that ran does the same work either way, so its Full and Stooped match and it saves nothing/);
+    assert.match(how.text, /lookup, restore and replay time is on neither side/);
+    // Across the two attempts, each counted once. It leads, and no second recorded total repeats it.
+    const across = await run(cdp, () => { const a = document.querySelector("#across .across-vs"); return { ...a.dataset, first: a === document.querySelector("#across .across-total").firstElementChild, sum: document.querySelectorAll("#across .across-sum").length }; });
+    assert.deepEqual(across, { metric: "across-compare", value: "216174", attempts: "2", of: "2", without: "273936", with: "57762", first: true, sum: 0 });
+    assert.deepEqual(await seenOf(cdp, "#across .across-vs .gl-q"), ["79% of Full \u00b7 17 of 36 commands paired"]);
+    // Below, Saved is split by mechanism only: no repeated headline figure, no command-time row,
+    // no shadow row for the active PR planner, and the Queue run's older shadow projection kept apart.
+    assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#score .hero-num")].map((n) => `${n.dataset.source} ${n.dataset.value} ${n.querySelectorAll(".big").length}`)), ["pairs 58434 0", "pairs 157740 0"]);
+    assert.deepEqual((await chartRows(cdp, "#score .tc")).map((b) => `${b.run} ${b.kind} ${b.value}`), ["0 post 6434", "0 planner 52000", "1 post 157740", "1 planner 0", "1 projected 61000"]);
     // Every command in the PR run: its pair, or that it has none. Unknown is never zero.
     await click(cdp, '[data-filter="cmd-all"]');
     const report = comparedReport();
     const expected = report.runs[0].jobs.flatMap((j) => j.commands.map((c) => `${j.id} ${c.key} ${c.without_ms ?? "unpaired"} ${c.with_ms ?? "unpaired"}`)).sort();
     assert.deepEqual(await rowSet(cdp, "#rows tr.cmdrow", ["job", "key", "without", "with"]), expected);
     assert.equal(expected.filter((r) => !r.endsWith("unpaired")).length, Object.keys(COMPARE_PAIRS).length);
-    const change = [];
-    for (const n of [1, 3, 5, 6]) change.push(...(await seenOf(cdp, `#rows tr.cmdrow[data-key="${key(n)}"] .c-change`)));
-    assert.deepEqual(change, ["saves 4.0 s", "no change", "adds 700 ms", "unknown"]);
+    assert.deepEqual(await seenOf(cdp, "#rows table.commands thead th"), ["Job", "Key", "Decision", "Reason", "Time", "Prior", "Full", "Stooped", "Saved", "Replay", "Published", "Path guard"]);
+    // A skip is its prior on the Full side and nothing Stooped; a command that ran, and one that
+    // exited after its prior, are the same on both sides; an unpaired command is unknown.
+    const cells = [];
+    for (const n of [1, 3, 6, 7]) cells.push((await seenOf(cdp, `#rows tr.cmdrow[data-key="${key(n)}"] .c-without, #rows tr.cmdrow[data-key="${key(n)}"] .c-with, #rows tr.cmdrow[data-key="${key(n)}"] .c-change`)).join(" / "));
+    assert.deepEqual(cells, ["4.00 s / 0 ms / 4.00 s", "812 ms / 812 ms / 0 ms", "2.50 s / 2.50 s / 0 ms", "not paired / not paired / unknown"]);
     assert.deepEqual(await seenOf(cdp, `#rows tr.cmdrow[data-key="${key(4)}"] .c-without, #rows tr.cmdrow[data-key="${key(4)}"] .c-time`), ["41.25 s", "41.25 s"], "a command's pair reads at its own time's precision");
-    // A job record compares its own paired commands: build saved one and lost 700 ms on another.
+    // Each job's Saved comes from its paired commands only, and a job without a pair is unknown.
     await click(cdp, '[data-filter="job-all"]');
+    assert.deepEqual(await run(cdp, () => [102, 103, 104, 105].map((id) => document.querySelector(`#rows tr.jobrow[data-job="${id}"] .c-saved data`)?.value ?? "none")), ["5534", "0", "900", "none"]);
+    assert.equal(await run(cdp, () => document.querySelector("#rows table.jobs thead th:nth-child(4)").textContent), "Saved");
+    // A job record compares its own paired commands, out of the larger of its keys and its ledger.
     await click(cdp, '#explorer tr.jobrow[data-job="104"] button.open');
     await click(cdp, '#explorer tr.jobrow[data-job="105"] button.open');
     const jobs = await run(cdp, () => [...document.querySelectorAll("tr.detail .jobvs")].map((s) => ({ ...s.dataset })));
-    assert.deepEqual(jobs, [{ paired: "2", of: "3", without: "42150", with: "42850" }, { paired: "0", of: "2" }]);
-    assert.deepEqual(await seenOf(cdp, "tr.detail .jobvs .vs-net, tr.detail .jobvs p"), ["700 ms more", "2% more than without \u00b7 2 of 3 commands paired", "No command in this job has both times."]);
-    assert.deepEqual(await rowSet(cdp, 'tr.detail[data-job="104"] tr.reccmd', ["key", "without", "with"]), [`${key(4)} 41250 41250`, `${key(5)} 900 1600`, `${key(6)} unpaired unpaired`]);
+    assert.deepEqual(jobs, [{ paired: "3", of: "3", without: "44650", with: "43750" }, { paired: "0", of: "2" }]);
+    assert.deepEqual(await seenOf(cdp, "tr.detail .jobvs .vs-net, tr.detail .jobvs p"), ["900 ms saved", "2% of Full \u00b7 3 of 3 commands paired", "No command in this job has both times."]);
+    assert.deepEqual(await rowSet(cdp, 'tr.detail[data-job="104"] tr.reccmd', ["key", "without", "with"]), [`${key(4)} 41250 41250`, `${key(5)} 900 0`, `${key(6)} 2500 2500`]);
+    assert.equal(await run(cdp, () => [...document.querySelectorAll('tr.detail[data-job="104"] .counters dt')].map((d) => d.textContent).includes("Legacy saved time (net)")), true);
     const m = await run(cdp, measure);
     assert.ok(m.scrollWidth <= m.vw && !m.offenders.length && !m.clipped.length && !m.contrast.length, `${view.width}: ${JSON.stringify(m)}`);
     assert.deepEqual(problems, []);
@@ -541,27 +557,68 @@ test("without Stoop and with Stoop lead the report on one scale, per attempt, ac
   }
 });
 
-test("a run with no paired command reads as not compared, and an attempt given twice is compared once", async () => {
-  // matched 0: comparison unavailable, never a zero difference; the across total says what it covers.
-  const none = await open(renderReport(withRun(comparedReport(), 0, (r) => { r.comparison = { without_ms: 0, with_ms: 0, matched: 0, unmatched: 12 }; r.jobs.forEach((j) => j.commands.forEach((c) => { delete c.without_ms; delete c.with_ms; })); })).html);
+test("an early exit saves only the work it did not do, a job's coverage counts its ledger, and Saved reconciles with its cost", async () => {
+  // An early exit 2,500 ms into a 6,000 ms command: Full 6,000, Stooped 2,500, Saved 3.5 s.
+  const early = await open(renderReport(withRun(comparedReport(), 0, (r) => { Object.assign(r.jobs.find((j) => j.id === 104).commands[2], { without_ms: 6000, with_ms: 2500 }); })).html, MOBILE);
+  await click(early.cdp, '[data-filter="cmd-all"]');
+  assert.deepEqual(await seenOf(early.cdp, `#rows tr.cmdrow[data-key="${key(6)}"] .c-without, #rows tr.cmdrow[data-key="${key(6)}"] .c-with, #rows tr.cmdrow[data-key="${key(6)}"] .c-change`), ["6.00 s", "2.50 s", "3.50 s"]);
+  assert.deepEqual(early.problems, []);
+  early.cdp.close();
+  // A ledger that counts more commands than were itemized: the rest are unpaired, and a repeated key counts once.
+  const ledger = await open(renderReport(withRun(comparedReport(), 0, (r) => {
+    const build = r.jobs.find((j) => j.id === 104);
+    build.totals.commands = 5;
+    build.commands.push({ ...build.commands[1] });
+  })).html);
+  await click(ledger.cdp, '#explorer tr.jobrow[data-job="104"] button.open');
+  assert.deepEqual(await run(ledger.cdp, () => ({ ...document.querySelector('tr.detail[data-job="104"] .jobvs').dataset })), { paired: "3", of: "5", without: "44650", with: "43750" });
+  assert.deepEqual(ledger.problems, []);
+  ledger.cdp.close();
+  // Full minus Stooped, the savings record and the priced plus unpriced time are one figure.
+  const { cdp, problems } = await open(renderReport(comparedReport()).html);
+  const tie = await run(cdp, () => [...document.querySelectorAll("#costs .cost-num")].map((n, i) => {
+    const g = document.querySelector(`#glance [data-glance="compare"][data-run="${i}"]`);
+    const ms = (sel) => Number(n.querySelector(`${sel} data`).value);
+    return [Number(g.dataset.value), ms(".cc:nth-child(1)") + ms(".cc:nth-child(2)")];
+  }));
+  assert.deepEqual(tie, [[58434, 58434], [157740, 157740]]);
+  assert.deepEqual((await costsOf(cdp)).map((c) => [c.value, c.unpriced, c.classes]), [["4109", "0", ["github-linux-x64 643 6434", "namespace-linux-amd64-4x8 3466 52000"]], ["15774", "0", ["github-linux-x64 15774 157740"]]]);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+test("a run with no paired command reads as not compared, a legacy figure stays apart, and an attempt given twice is compared once", async () => {
+  // matched 0: comparison unavailable and its savings record carries nothing; never a zero difference.
+  const none = await open(renderReport(withRun(comparedReport(), 0, (r) => {
+    r.comparison = { without_ms: 0, with_ms: 0, matched: 0, unmatched: 19 };
+    Object.assign(r.savings, { realized_ms: 0, planner_ms: 0, post_launch_ms: 0 });
+    r.savings.cost = costOf([], 0, 0);
+    r.jobs.forEach((j) => j.commands.forEach((c) => { delete c.without_ms; delete c.with_ms; }));
+  })).html);
   assert.deepEqual((await glanceOf(none.cdp))["compare:0"], { value: "unavailable", text: "Not compared" });
-  assert.deepEqual(await seenOf(none.cdp, '#glance [data-glance="compare"][data-run="0"] .gl-q'), ["No command had both times; 12 commands unpaired. Time saved by skips: at least 1 m 59 s."]);
-  assert.deepEqual(await run(none.cdp, () => ({ ...document.querySelector("#across .across-vs").dataset })), { metric: "across-compare", value: "156800", attempts: "1", of: "2", without: "170000", with: "13200" });
-  assert.deepEqual(await seenOf(none.cdp, "#across .across-vs .who"), ["Without and with Stoop, 1 of 2 attempts compared"]);
+  assert.deepEqual(await seenOf(none.cdp, '#glance [data-glance="compare"][data-run="0"] .gl-q'), ["No command had both times; 19 commands unpaired."]);
+  assert.deepEqual(await run(none.cdp, () => ({ ...document.querySelector("#across .across-vs").dataset })), { metric: "across-compare", value: "157740", attempts: "1", of: "2", without: "170940", with: "13200" });
+  assert.deepEqual(await seenOf(none.cdp, "#across .across-vs .who"), ["Full and Stooped, 1 of 2 attempts compared"]);
   assert.deepEqual(none.problems, []);
   none.cdp.close();
   // The same attempt twice: compared once, from the record collected last.
   const twice = await open(renderReport(withRun(comparedReport(), 1, (r) => { r.id = 9100000002; r.attempt = 1; })).html);
-  assert.deepEqual(await run(twice.cdp, () => ({ ...document.querySelector("#across .across-vs").dataset })), { metric: "across-compare", value: "156800", attempts: "1", of: "1", without: "170000", with: "13200" });
+  assert.deepEqual(await run(twice.cdp, () => ({ ...document.querySelector("#across .across-vs").dataset })), { metric: "across-compare", value: "157740", attempts: "1", of: "1", without: "170940", with: "13200" });
   assert.deepEqual(twice.problems, []);
   twice.cdp.close();
-  // A file from before paired times: no bars at all, and the observed time saved still stands.
+  // A file without pairs: no bars, and its recorded figure is labelled with its own scope.
   const old = await open(renderReport(savingsReport()).html, MOBILE);
   await click(old.cdp, '[data-filter="cmd-all"]');
   assert.equal(await run(old.cdp, () => document.querySelectorAll(".vs, .jobvs, td.c-without").length), 0);
-  assert.deepEqual(await seenOf(old.cdp, '#glance [data-glance="compare"] .gl-q'), ["This report has no paired command times. Time saved by skips: at least 1 m 59 s.", "This report has no paired command times. Time saved by skips: 2 m 38 s."]);
+  assert.deepEqual(await seenOf(old.cdp, '#glance [data-glance="compare"] .gl-q'), ["No Full and Stooped times in this report. Time saved, not paired: at least 1 m 59 s.", "No Full and Stooped times in this report. Time saved, not paired: 2 m 38 s."]);
   assert.deepEqual(old.problems, []);
   old.cdp.close();
+  // A legacy v1 CLI report: its saved_ms is kept apart, labelled legacy, never Saved.
+  const legacy = await open(renderReport(singleReport()).html);
+  assert.deepEqual(await seenOf(legacy.cdp, '#glance [data-glance="compare"] .gl-q, #score .hero-num .scope'), ["No Full and Stooped times in this report. Legacy CLI time saved, kept separate: at least 1 m 07 s.", "Legacy CLI time saved, net of skip overhead. Kept apart from Full and Stooped."]);
+  assert.equal(await run(legacy.cdp, () => document.querySelector("#rows table.jobs thead th:nth-child(4)").textContent), "Legacy saved");
+  assert.deepEqual(legacy.problems, []);
+  legacy.cdp.close();
 });
 
 test("small paid estimates stay visible, free needs rate evidence, and missing savings is not a zero", async () => {
@@ -1019,15 +1076,24 @@ test("a file that cannot be read says so and shows nothing else", async () => {
       (c) => ({ ...c, without_ms: "100496" }),
       (c) => ({ ...c, without_ms: 4320000000001 }),
       (c) => ({ ...c, unmatched: 1000001 }),
+      (c) => ({ ...c, with_ms: c.without_ms + 1 }),
       () => [1],
     ].map((edit) => [{}, withRun(comparedReport(), 0, (r) => { r.comparison = edit(r.comparison); }), /comparison stoop would not write/]),
+    // Saved must be Full minus Stooped: a savings record that disagrees is refused, not reconciled here.
+    [{}, withRun(comparedReport(), 0, (r) => { r.comparison.with_ms -= 1; }), /savings record that is not Full minus Stooped/],
+    // Full and Stooped under stoop's rule, by command: job 102 key 1 skipped, job 103 key 3 ran,
+    // job 104 key 6 exited. A skip with wrapper time on the Stooped side is the earlier meaning.
     ...[
-      (c) => { delete c.with_ms; },
-      (c) => { c.with_ms = null; },
-      (c) => { c.without_ms = -5; },
-      (c) => { c.with_ms = 1.5; },
-      (c) => { c.without_ms = 4320000000001; },
-    ].map((edit) => [{}, withRun(comparedReport(), 0, (r) => { edit(r.jobs.find((j) => j.id === 102).commands[0]); }), /times with and without stoop that stoop would not write/]),
+      [102, 0, (c) => { delete c.with_ms; }],
+      [102, 0, (c) => { c.with_ms = null; }],
+      [102, 0, (c) => { c.without_ms = -5; }],
+      [102, 0, (c) => { c.with_ms = 1.5; }],
+      [102, 0, (c) => { c.without_ms = 4320000000001; }],
+      [102, 0, (c) => { c.with_ms = 25; }],
+      [103, 0, (c) => { c.with_ms = 800; }],
+      [104, 2, (c) => { c.with_ms = 3000; }],
+      [102, 0, (c) => { c.decision = "unknown"; }],
+    ].map(([job, i, edit]) => [{}, withRun(comparedReport(), 0, (r) => { edit(r.jobs.find((j) => j.id === job).commands[i]); }), /Full and Stooped times stoop would not write/]),
   ];
   for (const [options, data, message] of cases) {
     const { cdp, problems } = await open(renderReport(data, options).html);

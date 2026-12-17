@@ -181,7 +181,8 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .gl.bad .gl-v { color: var(--fail); }
 .gl .sb { height: 0.45rem; }
 .gl-q { font-size: 0.8rem; color: var(--soft); }
-/* Without Stoop and with Stoop: two bars from one zero on one scale, each with its time. */
+/* Full and Stooped: two bars from one zero on one scale, each with its time. */
+.hero-num .scope { font-size: 0.8rem; color: var(--soft); margin-top: 0.2rem; max-width: 34rem; }
 .vs { display: grid; gap: 0.2rem; max-width: 40rem; }
 .vs-r { display: grid; grid-template-columns: 6.4rem minmax(0, 1fr) auto; gap: 0.6rem; align-items: center; min-width: 0; }
 .vs-l { font-size: 0.76rem; color: var(--soft); white-space: nowrap; }
@@ -198,7 +199,6 @@ h1.repo { font-size: clamp(1.9rem, 3.1vw, 2.85rem); line-height: 1.06; letter-sp
 .across-vs .gl-q { font-size: 0.8rem; color: var(--soft); }
 .jobvs { display: grid; gap: 0.35rem; }
 .jobvs .say { margin-top: 0; font-size: 0.84rem; }
-td.c-change.adds { color: var(--fail); }
 .cost-priced { background: var(--cost); }
 .cost-unpriced { background: transparent; outline: 1px dashed var(--rule); outline-offset: -1px; }
 /* The estimated runner cost: each run's figure, then the runner classes behind it on one scale. */
@@ -809,7 +809,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     would_exit_early: 'Would exit early (shadow)', untraced: 'Untraced', plain: 'Ran plain', off: 'Off', skipped_shared: 'Skipped from a shared pass',
     queued: 'Queued to publish', published: 'Published', publish_failed: 'Publish failed', queue_failed: 'Queue failed', unconfirmed: 'Unconfirmed',
     contested: 'Contested', dropped: 'Dropped', guard_refused_commands: 'Kept out by the path guard',
-    command_ms: 'Command time', lookup_ms: 'Proof lookup time', saved_ms: 'Time saved inside the job', attempt: 'Attempt',
+    command_ms: 'Command time', lookup_ms: 'Proof lookup time', saved_ms: 'Legacy saved time (net)', attempt: 'Attempt',
   };
   const COUNTER_ORDER = ['commands', 'skipped', 'ran', 'recorded', 'unrecorded', 'failed', 'exited_early', 'would_skip', 'would_skip_failed', 'would_exit_early', 'untraced', 'plain', 'off', 'skipped_shared', 'queued', 'published', 'publish_failed', 'queue_failed', 'unconfirmed', 'contested', 'dropped', 'guard_refused_commands', 'command_ms', 'lookup_ms', 'saved_ms', 'attempt'];
   const MS_COUNTERS = new Set(['command_ms', 'lookup_ms', 'saved_ms']);
@@ -1005,6 +1005,10 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     if (r.savings !== undefined && r.savings !== null) run.savings = validSavings(r.savings, what);
     // A file without paired command times reads as not compared, never as no difference.
     run.comparison = r.comparison === undefined || r.comparison === null ? null : validComparison(r.comparison, what);
+    // Saved is Full minus Stooped over the paired commands, and the savings record carries it.
+    if (run.comparison && run.savings && run.savings.realized_ms !== run.comparison.without_ms - run.comparison.with_ms) {
+      throw new Fatal(`The ${what} carries a savings record that is not Full minus Stooped from its comparison.`);
+    }
     const seen = new Set();
     const jobs = Array.isArray(r.jobs) ? r.jobs : [];
     if (!Array.isArray(r.jobs)) problem(`${where} has no job list.`);
@@ -1044,6 +1048,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       out[k] = c[k];
     }
     if (out.matched === 0 && (out.without_ms || out.with_ms)) throw bad('it has times but no paired command');
+    if (out.with_ms > out.without_ms) throw bad('Stooped is more than Full');
     return out;
   }
   function validCost(c, s, bad) {
@@ -1164,13 +1169,16 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     let ms = count(c.ms);
     if (ms !== null && source === 'unknown') { problem(`${at} has a command time without a source; treated as unknown.`); ms = null; }
     if (ms === null) source = 'unknown';
-    // A command's time with and without stoop comes as a pair or not at all.
+    // A command's Full and Stooped times come as a pair or not at all, under stoop's rule: a command
+    // that ran does the same work either way, a skip does none, and an early exit does no more than
+    // Full. A pair written under the earlier meaning, with stoop's own time inside it, is refused.
     let pair = null;
     const w = c.without_ms === undefined ? null : c.without_ms;
     const wi = c.with_ms === undefined ? null : c.with_ms;
     if (w !== null || wi !== null) {
       const ok = (v) => Number.isSafeInteger(v) && v >= 0 && v <= MAX_PAIR_MS;
-      if (!ok(w) || !ok(wi)) throw new Fatal(`${at}: a command carries times with and without stoop that stoop would not write.`);
+      const fits = { run: () => wi === w, skip: () => wi === 0, early: () => wi <= w }[c.decision];
+      if (!ok(w) || !ok(wi) || !fits || !fits()) throw new Fatal(`${at}: a command carries Full and Stooped times stoop would not write.`);
       pair = { without: w, with: wi };
     }
     return {
@@ -1273,6 +1281,13 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       // stoop's saved_ms for the job: each skipped command's recorded duration minus what the skip
       // took, never below zero. Absent from a totals line means unknown, not zero.
       job.saved = job.totals && job.totals.nums.saved_ms !== undefined ? job.totals.nums.saved_ms : null;
+      // A compared run counts a job's Saved from its paired commands only, each key once; the
+      // legacy saved_ms is never mixed in, and a job without a pair is unknown, not zero.
+      if (run.comparison) {
+        const once = new Set();
+        const pairs = job.commands.filter((x) => x.pair && !once.has(x.key) && once.add(x.key));
+        job.saved = pairs.length ? sum(pairs, (x) => x.pair.without - x.pair.with) : null;
+      }
       job.ranMs = job.totals && job.totals.nums.command_ms !== undefined ? job.totals.nums.command_ms : null;
       const total = job.totals && job.totals.nums.command_ms !== undefined ? job.totals.nums.command_ms : null;
       const measured = sum(job.commands, (x) => (x.source === 'measured' ? x.ms : 0));
@@ -1810,16 +1825,16 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
   }
   // A disclosure for the reading notes behind a figure: closed until asked for.
   const more = (label, cls, ...kids) => h('details', { class: cls || 'how' }, h('summary', null, label), h('div', { class: 'how-in' }, kids));
-  // ---------- without stoop and with stoop
-  // Paired command time only: commands with both times, summed. Never job or wall-clock time, and
-  // a run without pairs is not compared rather than unchanged.
+  // ---------- Full, Stooped, Saved
+  // Full is the command work a run would do without stoop; Stooped is the command work that ran;
+  // Saved is the difference. Only commands with both times count, summed, never job or wall-clock
+  // time. Stoop's own lookup, restore and replay time is on neither side. A run without pairs is
+  // not compared rather than unchanged.
   const compareOf = (run) => (run.comparison && run.comparison.matched > 0 ? run.comparison : null);
-  function netWords(w, wi) {
-    const d = w - wi;
-    return d > 0 ? [durEl(d), h('span', { class: 'u' }, ' less')] : d < 0 ? [durEl(-d), h('span', { class: 'u' }, ' more')] : h('b', { class: 'word' }, 'No change');
-  }
-  const netPct = (w, wi) => (w > 0 && w !== wi ? `${pct(Math.abs(w - wi) / w)} ${w > wi ? 'less' : 'more'} than without` : null);
-  const changeText = (p) => { const d = p.without - p.with; return d > 0 ? `saves ${dur(d)}` : d < 0 ? `adds ${dur(-d)}` : 'no change'; };
+  // The validators keep Stooped at or below Full, so Saved is never negative.
+  const savedWords = (w, wi) => [durEl(w - wi), h('span', { class: 'u' }, ' saved')];
+  const savedPct = (w, wi) => (w > 0 ? `${pct((w - wi) / w)} of Full` : null);
+  const savedText = (p) => dur(p.without - p.with);
   const pairedText = (matched, of) => `${int(matched)} of ${plural(of, 'command')} paired`;
   // Two bars from a common zero on the scale given, each with its time.
   function vsBars(w, wi, max, label) {
@@ -1827,10 +1842,13 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       h('span', { class: 'vs-l' }, name),
       h('span', { class: 'vs-t', 'aria-hidden': 'true' }, v > 0 && max > 0 ? h('i', { class: 'vs-f', style: { width: `${Math.max(0.6, (v / max) * 100).toFixed(2)}%` } }) : null),
       h('span', { class: 'vs-v' }, durEl(v)));
-    return h('div', { class: 'vs', role: 'group', 'aria-label': label || `Without Stoop ${dur(w)}, with Stoop ${dur(wi)}` }, row('without', 'Without Stoop', w), row('with', 'With Stoop', wi));
+    return h('div', { class: 'vs', role: 'group', 'aria-label': label || `Full ${dur(w)}, Stooped ${dur(wi)}, saved ${dur(w - wi)}` }, row('without', 'Full', w), row('with', 'Stooped', wi));
   }
-  // The three answers first, one row per run attempt: command time without and with stoop, what
-  // the time saved would have cost, and how much needs a human. Attempts are shown apart here.
+  const fullHow = () => more('How Full and Stooped are figured', 'how',
+    h('p', null, 'Full counts each command\u2019s work without stoop: a skipped command at its recorded time from the run that proved it, a command that ran at its own time, and a leg the planner omitted at its verified prior time, once. Stooped counts the command work that ran: nothing for a skip, the partial run for an early exit.'),
+    h('p', null, 'A command that ran does the same work either way, so its Full and Stooped match and it saves nothing. Stoop\u2019s own lookup, restore and replay time is on neither side. A command without both times is counted as unpaired, never as zero.'));
+  // The three answers first, one row per run attempt: Full, Stooped and Saved, what Saved would
+  // have cost, and how much needs a human. Attempts are shown apart here.
   function glanceBlock() {
     const two = R.runs.length === 2;
     const cell = (kind, title, rows, cls) => h('section', { class: `gl gl-${kind}${cls ? ` ${cls}` : ''}`, 'aria-label': title },
@@ -1841,17 +1859,19 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     const compare = R.runs.map((run, i) => {
       const c = compareOf(run);
       if (!c) {
-        // Not compared: the observed time saved by skips still stands, labelled as that.
+        // Not compared. A legacy figure, or a time saved recorded without pairs, stays apart.
         const v = savingsOf(run);
-        const seen = v.realized === null ? null : `Time saved by skips: ${v.least ? 'at least ' : ''}${dur(v.realized)}.`;
+        // With a comparison and no pair, the savings record carries nothing to show beside it.
+        const amount = v.realized === null || run.comparison ? null : `${v.least ? 'at least ' : ''}${dur(v.realized)}`;
+        const seen = amount === null ? null : v.source === 'totals' ? `Legacy CLI time saved, kept separate: ${amount}.` : `Time saved, not paired: ${amount}.`;
         return row(i, 'compare', run.comparison ? 'unavailable' : 'not-in-report', [
           h('p', { class: 'gl-v' }, h('b', { class: 'word' }, 'Not compared')),
-          h('p', { class: 'gl-q' }, run.comparison ? `No command had both times; ${plural(run.comparison.unmatched, 'command')} unpaired. ` : 'This report has no paired command times. ', seen)]);
+          h('p', { class: 'gl-q' }, run.comparison ? `No command had both times; ${plural(run.comparison.unmatched, 'command')} unpaired. ` : 'No Full and Stooped times in this report. ', seen)]);
       }
       return row(i, 'compare', c.without_ms - c.with_ms, [
-        h('p', { class: 'gl-v' }, netWords(c.without_ms, c.with_ms)),
+        h('p', { class: 'gl-v' }, savedWords(c.without_ms, c.with_ms)),
         vsBars(c.without_ms, c.with_ms, vsMax),
-        h('p', { class: 'gl-q' }, [netPct(c.without_ms, c.with_ms), pairedText(c.matched, c.matched + c.unmatched)].filter(Boolean).join(' \u00b7 '))]);
+        h('p', { class: 'gl-q' }, [savedPct(c.without_ms, c.with_ms), pairedText(c.matched, c.matched + c.unmatched)].filter(Boolean).join(' \u00b7 '))]);
     });
     const cost = R.runs.map((run, i) => {
       const c = run.savings ? run.savings.cost : null;
@@ -1874,7 +1894,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       h('p', { class: 'gl-q' }, items.length ? `${plural(notes, 'note')} besides. ` : 'Nothing in the collected evidence is flagged. ',
         items.length ? h('button', { type: 'button', class: 'reasonbtn', onclick: () => $('attention').scrollIntoView({ block: 'start', behavior: reduced ? 'auto' : 'smooth' }) }, 'Review them') : null));
     return h('div', { class: 'glance', id: 'glance' },
-      cell('compare', 'Without Stoop and with Stoop', compare),
+      cell('compare', 'Full, Stooped, Saved', [compare, R.runs.some((run) => run.comparison) ? fullHow() : null]),
       cell('cost', 'Runner cost avoided, estimated', cost),
       cell('attention', 'Needs a look', [look], bad ? 'bad' : null));
   }
@@ -1918,7 +1938,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       h('h3', { id: 'costs-h' }, 'Runner cost avoided, estimated'),
       h('div', { class: 'hero-nums', style: { '--n': R.runs.length } }, cols),
       more('How this is figured', 'how',
-        h('p', null, 'Each runner class\u2019s time saved by skips times its published per-minute price, rounded down to a millionth of a dollar per class, then added up. It prices time saved by skips, not the paired comparison above. The figure is an estimate, not a bill or wall-clock time: included minutes, discounts and per-job rounding are not applied.'),
+        h('p', null, 'Each runner class\u2019s Saved time, Full minus Stooped, times its published per-minute price, rounded down to a millionth of a dollar per class, then added up. The figure is an estimate, not a bill or wall-clock time: included minutes, discounts and per-job rounding are not applied.'),
         h('p', null, 'GitHub-hosted runners are priced at GitHub\u2019s list rates for private repositories (docs.github.com, Actions runner pricing); public repositories run standard GitHub-hosted runners free. Namespace runners are priced at Namespace\u2019s prepaid rate (namespace.so/pricing).'),
         h('p', null, 'A runner stoop could not identify, such as a self-hosted or larger runner, is left out and counted as not priced. Its cost is never guessed.'),
         rates.length ? h('p', null, `Rate table: ${rates.join(', ')}.`) : null));
@@ -1987,11 +2007,16 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
             ? 'No planner ran in shadow mode, so nothing is projected.'
             : [h('span', { data: { metric: 'overlap', run: i, value: v.overlap } }, plural(v.overlap, 'command')),
               ` the planner would have skipped ${v.overlap === 1 ? 'was' : 'were'} skipped inside ${v.overlap === 1 ? 'its job' : 'their jobs'} anyway, so ${v.overlap === 1 ? 'it counts' : 'they count'} once, inside jobs. Never added to time saved.`]));
-      return h('div', { class: 'hero-num', data: { metric: 'saved-ms', run: i, value: v.realized === null ? 'unknown' : Math.round(v.realized), source: v.source, ...(v.source === 'totals' ? { jobs: s.savedJobs, of: s.stoopJobs } : {}) } },
+      // A compared run's Saved figure leads the glance strip, so here it is only split by mechanism.
+      // A run without pairs keeps its own figure, labelled with the scope it comes from.
+      const compared = Boolean(compareOf(run));
+      const scope = compared ? null : v.source === 'totals' ? 'Legacy CLI time saved, net of skip overhead. Kept apart from Full and Stooped.' : 'Time saved recorded without Full and Stooped pairs.';
+      return h('div', { class: 'hero-num', data: { metric: 'saved-ms', run: i, value: v.realized === null ? 'unknown' : Math.round(v.realized), source: compared ? 'pairs' : v.source, ...(v.source === 'totals' ? { jobs: s.savedJobs, of: s.stoopJobs } : {}) } },
         R.runs.length === 2 ? h('p', { class: 'who' }, `${run.role}: ${runTitle(run)}`) : null,
-        h('p', { class: 'big' }, v.least ? h('span', { class: 'qual' }, 'at least') : null, big),
+        compared ? null : h('p', { class: 'big' }, v.least ? h('span', { class: 'qual' }, 'at least') : null, big),
+        scope ? h('p', { class: 'scope' }, scope) : null,
         ev(v.state[0], v.state[1]),
-        timeChart(run, i, max),
+        timeChart(run, i, max, compared),
         more(would ? 'Coverage and shadow projection' : 'Coverage', 'how',
           h('ul', { class: 'split' },
             line('planner-ms', 'k-omitted', 'Planner omissions, legs never started:', v.planner, 'not in this report', v.leastPlanner),
@@ -2001,11 +2026,11 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
           would));
     });
     return h('section', { class: 'hero', 'aria-labelledby': 'hero-h' },
-      h('h3', { id: 'hero-h' }, 'Time saved by skips'),
+      h('h3', { id: 'hero-h' }, 'Where Saved came from'),
       h('div', { class: 'hero-nums', style: { '--n': R.runs.length } }, cols),
-      more('How time saved is figured', 'how def-box',
-        h('p', { class: 'def' }, 'Time saved is recorded command time from the earlier runs that proved each pass. It is not wall-clock time, and it does not include runner start-up. The planner figure counts the legs it kept from starting; the inside-jobs figure is each skipped command\u2019s recorded time minus what the skip took. Would-save is a projection and is never added to time saved.'),
-        h('p', { class: 'def' }, 'This counts skipped work only. The without and with Stoop comparison also counts commands that ran and what Stoop itself took, on the commands that carry both times, so the two figures differ.'),
+      more('How Saved is figured', 'how def-box',
+        h('p', { class: 'def' }, 'Saved is Full minus Stooped on the commands that carry both times: planner omissions count each omitted command\u2019s verified prior time once, and in-job skips count each skipped command\u2019s recorded time. A command that ran saves nothing. These are summed command times, not wall-clock time, and they do not include runner start-up. Would-save is a projection and is never added to Saved.'),
+        legacy ? h('p', { class: 'def' }, 'A legacy report records stoop\u2019s older figure: each skip\u2019s recorded time minus what the skip took. It is kept apart and never added to Saved.') : null,
         legacy ? h('p', { class: 'def' }, R.runs.length === 1 ? 'This run was collected before stoop recorded planner time, so only time saved inside jobs is counted for it.'
           : legacy === 2 ? 'Both runs were collected before stoop recorded planner time, so only time saved inside jobs is counted for them.'
             : `The ${runTitle(R.runs.find((run) => !run.savings))} was collected before stoop recorded planner time, so only time saved inside jobs is counted for it.`) : null));
@@ -2070,10 +2095,12 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     const pm = sum(paired, (p) => p.run.comparison.matched);
     const pof = sum(paired, (p) => p.run.comparison.matched + p.run.comparison.unmatched);
     const vsAcross = paired.length ? h('div', { class: 'across-vs', data: { metric: 'across-compare', value: pw - pwi, attempts: paired.length, of: parts.length, without: pw, with: pwi } },
-      h('p', { class: 'who' }, paired.length < parts.length ? `Without and with Stoop, ${int(paired.length)} of ${plural(parts.length, 'attempt')} compared` : `Without and with Stoop, ${plural(parts.length, 'attempt')} counted once each`),
-      h('p', { class: 'vs-net' }, netWords(pw, pwi)),
+      h('p', { class: 'who' }, paired.length < parts.length ? `Full and Stooped, ${int(paired.length)} of ${plural(parts.length, 'attempt')} compared` : `Full and Stooped, ${plural(parts.length, 'attempt')} counted once each`),
+      h('p', { class: 'vs-net' }, savedWords(pw, pwi)),
       vsBars(pw, pwi, Math.max(pw, pwi)),
-      h('p', { class: 'gl-q' }, [netPct(pw, pwi), pairedText(pm, pof)].filter(Boolean).join(' \u00b7 '))) : null;
+      h('p', { class: 'gl-q' }, [savedPct(pw, pwi), pairedText(pm, pof)].filter(Boolean).join(' \u00b7 '))) : null;
+    // When every attempt is compared, Saved above is the total; the recorded total would repeat it.
+    const allPaired = paired.length === parts.length;
     const nameOf = (p) => runTitle(p.run);
     const roleOf = (p) => (twice ? 'Baseline and comparison' : p.run.role);
     const amount = (f, missing) => (f.value === null ? h('span', { class: 'unknown' }, missing) : [f.least ? h('span', { class: 'qual' }, 'at least ') : null, durEl(f.value)]);
@@ -2128,8 +2155,8 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       h('h3', { id: 'across-h' }, twice ? 'The run attempt in this file' : 'Across both run attempts'),
       h('div', { class: 'across-total' },
         vsAcross,
-        h('div', { class: 'across-sum', data: { metric: 'across-saved', value: total.value === null ? 'unknown' : Math.round(total.value), attempts: parts.length, least: total.least ? 'yes' : 'no' } },
-          h('p', { class: 'who' }, twice ? 'Time saved by skips, counted once' : `Time saved by skips, ${plural(parts.length, 'attempt')} counted once each`),
+        allPaired ? null : h('div', { class: 'across-sum', data: { metric: 'across-saved', value: total.value === null ? 'unknown' : Math.round(total.value), attempts: parts.length, least: total.least ? 'yes' : 'no' } },
+          h('p', { class: 'who' }, twice ? 'Recorded time saved, counted once' : `Recorded time saved, ${plural(parts.length, 'attempt')} counted once each`),
           h('p', { class: 'big' }, total.least ? h('span', { class: 'qual' }, 'at least') : null, big)),
         h('ul', { class: 'split' },
           h('li', { data: { metric: 'across-planner', value: planner.value === null ? 'not-in-report' : Math.round(planner.value) } }, swatch('k-omitted'), h('span', { class: 'sl' }, 'Planner omissions, legs never started:'), ' ', amount(planner, 'not in this report')),
@@ -2143,10 +2170,10 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
 
   // Per run: command time that ran against time saved after launch and by the planner, and,
   // apart, the shadow projection. One scale for every bar in both runs; nothing is summed.
-  function timeChart(run, i, max) {
+  function timeChart(run, i, max, compared) {
     const v = savingsOf(run);
     const rows = [
-      { kind: 'ran', label: 'Commands that ran', value: run.sum.ranMs, cls: 'c-ran', missing: 'unknown', least: false },
+      compared ? null : { kind: 'ran', label: 'Commands that ran', value: run.sum.ranMs, cls: 'c-ran', missing: 'unknown', least: false },
       { kind: 'post', label: 'Saved by in-job skips', value: v.post, cls: 'c-post', missing: 'unknown', least: v.leastPost },
       { kind: 'planner', label: 'Saved by planner omissions', value: v.planner, cls: 'c-plan', missing: 'not in this report', least: v.leastPlanner },
       showProjection(run, v) ? { kind: 'projected', label: 'Would save, in shadow', value: v.projected, cls: 'c-proj', missing: 'not in this report', least: v.leastProjected, apart: true } : null,
@@ -3010,7 +3037,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
           h('span', { class: 'meta' }, `${j.family || 'no workflow job'} \u00b7 ${j.coverage === 'pending' ? `still running${j.reporter ? ', writing this report' : ''}` : `${COVERAGE_SHORT[j.coverage].toLowerCase()} coverage`} \u00b7 ${j.conclusion}`))),
         h('td', { class: 'c-out' }, h('span', { class: 'outcome', title: CAT[j.cat] }, swatch(`k-${j.cat}`), CAT_SHORT[j.cat]), h('span', { class: 'tl2' }, mini(j), tallyText(j))),
         h('td', { class: 'c-time n' }, j.seconds === null ? unknownSpan() : secEl(j.seconds)),
-        h('td', { class: 'c-saved n', 'data-label': 'Saved' }, j.saved !== null ? durEl(j.saved) : j.coverage === 'untracked' ? h('span', { class: 'muted' }, 'no stoop') : j.coverage === 'not-run' ? h('span', { class: 'muted' }, 'not run') : unknownSpan()),
+        h('td', { class: 'c-saved n', 'data-label': run.comparison ? 'Saved' : 'Legacy saved' }, j.saved !== null ? durEl(j.saved) : j.coverage === 'untracked' ? h('span', { class: 'muted' }, 'no stoop') : j.coverage === 'not-run' ? h('span', { class: 'muted' }, 'not run') : unknownSpan()),
         h('td', { class: 'c-cov' }, COVERAGE_SHORT[j.coverage]),
         h('td', { class: `c-concl${j.fail ? ' bad' : ''}` }, j.conclusion),
         h('td', { class: 'c-src' }, link(jobHref(R.repo, run.id, j.id), 'Actions')));
@@ -3019,25 +3046,26 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     }
     return h('table', { class: 'rows jobs' },
       h('caption', { class: 'sr' }, `Jobs in the ${runTitle(run)}`),
-      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Job'), h('th', { scope: 'col' }, 'Outcome and commands'), h('th', { scope: 'col', class: 'n' }, 'Runner time'), h('th', { scope: 'col', class: 'n', title: 'Time saved inside the job, from its totals' }, 'Saved'), h('th', { scope: 'col' }, 'Coverage'), h('th', { scope: 'col' }, 'Conclusion'), h('th', { scope: 'col' }, h('span', { class: 'sr' }, 'Source')))),
+      h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Job'), h('th', { scope: 'col' }, 'Outcome and commands'), h('th', { scope: 'col', class: 'n' }, 'Runner time'), run.comparison ? h('th', { scope: 'col', class: 'n', title: 'Full minus Stooped on this job\u2019s paired commands' }, 'Saved') : h('th', { scope: 'col', class: 'n', title: 'stoop\u2019s older figure from job totals, kept apart from Saved' }, 'Legacy saved'), h('th', { scope: 'col' }, 'Coverage'), h('th', { scope: 'col' }, 'Conclusion'), h('th', { scope: 'col' }, h('span', { class: 'sr' }, 'Source')))),
       body);
   }
   const blank = (v) => v === null || v === undefined;
-  // A command's time without and with stoop, or that it carries no pair. Unknown is never zero.
+  // A command's Full, Stooped and Saved times, or that it carries no pair. Unknown is never zero.
   // Per command, at the same precision as its own time column.
   const pairEl = (ms) => h('data', { class: 'dur', value: String(ms), title: `${int(ms)} ms` }, msText(ms));
   const pairCells = (c) => [
-    h('td', { 'data-label': 'Without Stoop', class: `c-without n${c.pair ? '' : ' empty'}` }, c.pair ? pairEl(c.pair.without) : unknownSpan('not paired')),
-    h('td', { 'data-label': 'With Stoop', class: `c-with n${c.pair ? '' : ' empty'}` }, c.pair ? pairEl(c.pair.with) : unknownSpan('not paired')),
-    h('td', { 'data-label': 'Change', class: `c-change${c.pair ? (c.pair.with > c.pair.without ? ' adds' : '') : ' empty'}` }, c.pair ? changeText(c.pair) : unknownSpan()),
+    h('td', { 'data-label': 'Full', class: `c-without n${c.pair ? '' : ' empty'}` }, c.pair ? pairEl(c.pair.without) : unknownSpan('not paired')),
+    h('td', { 'data-label': 'Stooped', class: `c-with n${c.pair ? '' : ' empty'}` }, c.pair ? pairEl(c.pair.with) : unknownSpan('not paired')),
+    h('td', { 'data-label': 'Saved', class: `c-change n${c.pair ? '' : ' empty'}` }, c.pair ? pairEl(c.pair.without - c.pair.with) : unknownSpan()),
   ];
+  const PAIR_HEADS = ['Full', 'Stooped', 'Saved'];
   const pairData = (c) => (c.pair ? { without: c.pair.without, with: c.pair.with } : { without: 'unpaired', with: 'unpaired' });
   const runPaired = (run) => Boolean(run.comparison) || run.cmds.some((x) => x.c.pair);
   function commandsTable(run, refs) {
     const paired = runPaired(run);
     return h('div', { class: 'hscroll' }, h('table', { class: 'rows commands' },
       h('caption', { class: 'sr' }, `Commands in the ${runTitle(run)}`),
-      h('thead', null, h('tr', null, ['Job', 'Key', 'Decision', 'Reason', 'Time', 'Prior', ...(paired ? ['Without Stoop', 'With Stoop', 'Change'] : []), 'Replay', 'Published', 'Path guard'].map((t, k) => h('th', { scope: 'col', class: k === 4 || k === 5 || (paired && (k === 6 || k === 7)) ? 'n' : null }, t)))),
+      h('thead', null, h('tr', null, ['Job', 'Key', 'Decision', 'Reason', 'Time', 'Prior', ...(paired ? PAIR_HEADS : []), 'Replay', 'Published', 'Path guard'].map((t, k) => h('th', { scope: 'col', class: k === 4 || k === 5 || (paired && k >= 6 && k <= 8) ? 'n' : null }, t)))),
       h('tbody', null, refs.map((x) => h('tr', { class: 'cmdrow', data: { job: x.job.id, key: x.c.key, decision: x.c.decision, ...(paired ? pairData(x.c) : {}) } },
         h('td', { class: 'c-job' }, h('button', { type: 'button', class: 'linkbtn', onclick: () => openJob(x.job.id) }, x.job.name)),
         h('td', { class: 'c-key key' }, x.c.key),
@@ -3078,19 +3106,22 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     const right = h('div', null, compareSection(run, j), countersSection(j), timingSection(j), guardsSection(j));
     return h('div', { class: 'rec' }, left, right, commandsSection(j, runPaired(run)));
   }
-  // The job's commands that carry both times, summed, on their own common-zero scale.
+  // The job's commands that carry both times, summed, on their own common-zero scale. The job's
+  // command count is the larger of its distinct itemized keys and its ledger total, so commands the
+  // log did not itemize count as unpaired and a repeated key counts once.
   function compareSection(run, j) {
-    const total = Math.max(j.commands.length, j.totals?.nums.commands ?? 0);
+    const total = Math.max(new Set(j.commands.map((c) => c.key)).size, j.totals?.nums.commands ?? 0);
     if (!runPaired(run) || !total) return null;
-    const pairs = j.commands.filter((c) => c.pair);
-    const out = h('section', { class: 'jobvs', data: { paired: pairs.length, of: total } }, h('h4', null, 'Without and with Stoop'));
+    const once = new Set();
+    const pairs = j.commands.filter((c) => c.pair && !once.has(c.key) && once.add(c.key));
+    const out = h('section', { class: 'jobvs', data: { paired: pairs.length, of: total } }, h('h4', null, 'Full and Stooped'));
     if (!pairs.length) return add(out, [h('p', { class: 'muted' }, 'No command in this job has both times.')]);
     const w = sum(pairs, (c) => c.pair.without);
     const wi = sum(pairs, (c) => c.pair.with);
     out.dataset.without = String(w);
     out.dataset.with = String(wi);
-    return add(out, [vsBars(w, wi, Math.max(w, wi)), h('p', { class: 'vs-net' }, netWords(w, wi)),
-      h('p', { class: 'say' }, [netPct(w, wi), pairedText(pairs.length, total)].filter(Boolean).join(' \u00b7 '))]);
+    return add(out, [vsBars(w, wi, Math.max(w, wi)), h('p', { class: 'vs-net' }, savedWords(w, wi)),
+      h('p', { class: 'say' }, [savedPct(w, wi), pairedText(pairs.length, total)].filter(Boolean).join(' \u00b7 '))]);
   }
   function countersSection(j) {
     if (!j.totals) return h('section', null, h('h4', null, 'stoop totals'), h('p', { class: 'muted' }, j.coverage === 'untracked' ? 'This job ran without stoop.' : j.coverage === 'not-run' ? 'This job did not run.' : 'No totals line was available for this job.'));
@@ -3101,7 +3132,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     return h('section', null, h('h4', null, 'stoop totals'),
       h('dl', { class: 'counters' }, [...known, ...other].map((k) => h('div', { data: { counter: k } }, h('dt', null, COUNTER_LABEL[k] || k), h('dd', null, MS_COUNTERS.has(k) ? msText(j.totals.nums[k]) : int(j.totals.nums[k]))))),
       missing.length ? h('p', { class: 'say' }, `Not in this job\u2019s totals: ${missing.join(', ')}. Older totals lines lack some counters.`) : null,
-      j.totals.nums.saved_ms !== undefined ? h('p', { class: 'say' }, 'Time saved inside the job is each skipped command\u2019s recorded duration minus what the skip took (lookup, restore and replay), never below zero. It is command time, not wall-clock time.') : null);
+      j.totals.nums.saved_ms !== undefined ? h('p', { class: 'say' }, 'Legacy saved time is stoop\u2019s older figure: each skipped command\u2019s recorded duration minus what the skip took, never below zero. It is kept apart from Full, Stooped and Saved.') : null);
   }
   function timingSection(j) {
     const t = j.timing;
@@ -3131,7 +3162,7 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
     if (!j.commands.length) return h('section', { class: 'cmdsec' }, h('h4', null, 'Commands'), h('p', { class: 'muted' }, j.totals && j.totals.nums.commands > 0 ? 'Totals count commands, but no per-command lines were available.' : 'No tracked commands.'));
     return h('section', { class: 'cmdsec' }, h('h4', null, `Commands (${int(j.commands.length)})`), h('div', { class: 'hscroll' },
       h('table', { class: 'rows cmds' },
-        h('thead', null, h('tr', null, ['Key', 'Decision', 'Reason', 'Time', 'Lookup', 'Prior', ...(paired ? ['Without Stoop', 'With Stoop', 'Change'] : []), 'Replay', 'Published', 'Path guard'].map((t, k) => h('th', { scope: 'col', class: (k >= 3 && k <= 5) || (paired && (k === 6 || k === 7)) ? 'n' : null }, t)))),
+        h('thead', null, h('tr', null, ['Key', 'Decision', 'Reason', 'Time', 'Lookup', 'Prior', ...(paired ? PAIR_HEADS : []), 'Replay', 'Published', 'Path guard'].map((t, k) => h('th', { scope: 'col', class: (k >= 3 && k <= 5) || (paired && k >= 6 && k <= 8) ? 'n' : null }, t)))),
         h('tbody', null, j.commands.map((c) => h('tr', { class: 'reccmd', data: { key: c.key, ...(paired ? pairData(c) : {}) } },
           h('td', { class: 'c-key key' }, c.key),
           h('td', { class: 'c-dec' }, h('span', { class: 'dec' }, swatch(`d-${c.decision}`), DECISION_LABEL[c.decision])),
@@ -3254,11 +3285,11 @@ table.cmds td, table.cmds th { padding: 0.35rem 0.5rem; }
       ['Every tracked command skipped', 'A runner started and each command stoop tracked skipped. This is not a planner omission.'],
       ['Elapsed and runner time', 'Elapsed is one run\u2019s wall clock. Runner time adds the duration of each job, setup and teardown included, queue time excluded.'],
       ['Command time', 'Measured for a command that ran, or derived as the one unambiguous remainder of the job\u2019s total. A total is never split evenly; the rest stays unallocated.'],
-      ['Time saved', 'Recorded command time from the earlier runs that proved each pass, each command counted once: by the planner for the legs it kept from starting, and inside jobs for the commands they skipped. It is not wall-clock time and does not include runner start-up.'],
-      ['By the planner, legs never started', 'The recorded time of each command in a leg the planner left out, counted only when the job that planned concluded success and no job ran that leg. A leg that cannot be matched with certainty is unverified, and copies of a receipt that disagree are conflicting; neither adds time.'],
-      ['Inside jobs, commands skipped', 'stoop\u2019s saved_ms from job totals: for each skipped command, its recorded duration minus what the skip took (lookup, restore and replay), never below zero.'],
-      ['Would save, from shadow decisions', 'What a planner in shadow mode would have kept from starting: the recorded time of the commands its matched job then ran. A command the job skipped itself overlaps and is counted once, inside jobs. Never added to time saved.'],
-      ['Unknown figures', 'Commands or jobs with a skip but no recorded time. When any figure is unknown, time saved reads as at least the amount shown.'],
+      ['Full, Stooped and Saved', 'Full is each command\u2019s work without stoop: a skip at its recorded time from the run that proved it, a command that ran at its own time, an omitted leg at its verified prior time. Stooped is the command work that ran: none for a skip, the partial run for an early exit. Saved is Full minus Stooped. Stoop\u2019s own lookup, restore and replay time is on neither side. Summed command time, not wall-clock time, without runner start-up.'],
+      ['Planner omissions, legs never started', 'The recorded time of each command in a leg the planner left out, counted only when the job that planned concluded success and no job ran that leg. A leg that cannot be matched with certainty is unverified, and copies of a receipt that disagree are conflicting; neither adds time.'],
+      ['In-job skips', 'Each skipped command\u2019s Full time, its recorded duration, with nothing on the Stooped side. Legacy reports carry stoop\u2019s older saved_ms instead, which subtracted what the skip took; it is kept apart.'],
+      ['Would save, from shadow decisions', 'What a planner in shadow mode would have kept from starting: the recorded time of the commands its matched job then ran. A command the job skipped itself overlaps and is counted once, inside jobs. Only on older records, and never added to Saved.'],
+      ['Unknown figures', 'Commands without both times are unpaired and left out of Full, Stooped and Saved, never counted as zero. On older records an unknown figure makes time saved read as at least the amount shown.'],
       ['Share of tracked command time skipped', 'Time saved inside jobs divided by the sum of that and the time of commands that ran, over jobs that carry both. It describes skipped work, not how much sooner a run finished.'],
       ['Still running', 'A job that had not finished when stoop collected the report. It counts as started, but nothing it did is counted yet.'],
       ['Runner starts that skipped everything', 'Runner time of jobs where every tracked command skipped. It is time spent, not saved; only a planner omission avoids the runner start.'],
