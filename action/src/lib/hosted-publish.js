@@ -42,6 +42,17 @@ export function executions(t) {
   return known;
 }
 
+const comparisonKeys = ['without_ms', 'with_ms', 'matched', 'unmatched'];
+export function comparisonOf(report) {
+  if (!Object.hasOwn(report, 'comparison')) return undefined;
+  const pair = report.comparison;
+  if (pair === null || typeof pair !== 'object' || Array.isArray(pair) ||
+      Object.keys(pair).length !== comparisonKeys.length || !comparisonKeys.every((key) => Object.hasOwn(pair, key))) throw new Error('invalid hosted comparison');
+  for (const key of comparisonKeys) number(pair[key], key.endsWith('_ms') ? MAX_TIME : MAX_COUNT);
+  if (pair.matched === 0 && (pair.without_ms !== 0 || pair.with_ms !== 0)) throw new Error('inconsistent hosted comparison');
+  return pair;
+}
+
 // Both ref namespaces must be readable; an error is not evidence that a ref is absent.
 export async function resolvePushRef(metadata, repo, api) {
   if (metadata.event !== 'push' || typeof metadata.head_branch !== 'string' ||
@@ -167,16 +178,8 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
     record.v = 2;
     record.cost = cost;
   }
-  if (Object.hasOwn(report, 'comparison')) {
-    const source = report.comparison;
-    const keys = ['without_ms', 'with_ms', 'matched', 'unmatched'];
-    if (source === null || typeof source !== 'object' || Array.isArray(source) ||
-        Object.keys(source).length !== keys.length || !keys.every((key) => Object.hasOwn(source, key))) throw new Error('invalid hosted comparison');
-    const comparison = {};
-    for (const key of keys) comparison[key] = number(source[key], key.endsWith('_ms') ? MAX_TIME : MAX_COUNT);
-    if (comparison.matched === 0 && (comparison.without_ms !== 0 || comparison.with_ms !== 0)) throw new Error('inconsistent hosted comparison');
-    record.comparison = comparison;
-  }
+  const comparison = comparisonOf(report);
+  if (comparison) record.comparison = comparison;
   if (record.v !== 2 && (record.comparison || hasPairs)) throw new Error('comparison requires hosted v2 cost');
   if (Buffer.byteLength(JSON.stringify(record)) > 256 * 1024) throw new Error('hosted record too large');
   return record;

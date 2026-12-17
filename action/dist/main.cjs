@@ -115140,7 +115140,6 @@ function exportEnvironment(coreApi, env, state3) {
   if (state3.role === "check") set("STOOP_NO_RECORD", "1");
   if (state3.mode === "off") set("STOOP_OFF", "1");
   if (state3.full) set("STOOP_FULL", "1");
-  if (state3.role === "record" && state3.mode !== "off" && !state3.shim) set("STOOP_DROP_ON_FAILURE", "1");
   if (state3.outputs) set("STOOP_OUTPUTS_STORE", state3.outputs.store);
   if (state3.relay) set("STOOP_OUTPUTS_RELAY", state3.relay.socket);
   if (state3.peerRelay) set("STOOP_PEER_RELAY", "1");

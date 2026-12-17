@@ -59,12 +59,27 @@ test('uploads exactly HTML and JSON for this attempt, and summarizes only fixed 
     !call.env.GITHUB_TOKEN && !call.args.join(' ').includes('a-secret-token')));
   assert.ok(!state.summary.includes('https://evil'));
   assert.match(state.summary, /2 total, 1 ran, 1 skipped, 1 recorded/);
-  assert.match(state.summary, /saved: 30 ms \(10 ms planner, 20 ms after launch\)/);
-  assert.match(state.summary, /would save: 40 ms/);
-  assert.match(state.summary, /1 jobs still running, including this one/);
+  assert.match(state.summary, /Time saved: 30 ms \(10 ms in omitted jobs, 20 ms from reuse inside jobs\)/);
+  assert.match(state.summary, /Historical projection: 40 ms/);
+  assert.match(state.summary, /1 job still running, including this one/);
   assert.match(state.summary, /https:\/\/github.com\/owner\/repo\/actions\/runs\/123\/artifacts\/87/);
   assert.equal(state.outputs['artifact-id'], '87');
   assert.deepEqual(state.secrets, ['a-secret-token']);
+});
+
+test('compares only paired command time, including added time and missing evidence', async () => {
+  for (const [without, spent, expected] of [[12000, 2000, '10 s saved'], [0, 42, '42 ms added'], [7, 7, 'No change']]) {
+    const report = fixture();
+    report.runs[0].comparison = {without_ms: without, with_ms: spent, matched: 2, unmatched: 1};
+    report.runs[0].savings.projected_ms = 0;
+    const {state, run} = harness({report});
+    await run();
+    assert.match(state.summary, /Without Stoop \(estimate\) \| With Stoop \| Difference/);
+    assert.ok(state.summary.includes(`| ${expected} |`));
+    assert.match(state.summary, /2 commands with both timings\. Missing pairs: 1/);
+    assert.doesNotMatch(state.summary, /Historical projection|after launch|would skip/);
+    assert.equal(state.warnings.length, 1);
+  }
 });
 
 test('partial reports succeed, warn, and do not turn missing counts into exact totals', async () => {
@@ -79,7 +94,7 @@ test('partial reports succeed, warn, and do not turn missing counts into exact t
   assert.equal(state.warnings.length, 1);
   assert.match(state.summary, /incomplete counts/);
   assert.match(state.summary, /2 total, 1 ran/);
-  assert.match(state.summary, /At least saved/);
+  assert.match(state.summary, /Time saved: at least 30 ms/);
   assert.doesNotMatch(state.summary, /malicious|script/);
 });
 
@@ -98,6 +113,8 @@ test('rejects untrusted invalid report fields and mismatched attempts', async ()
     (r) => { r.runs[0].attempt = 1; },
     (r) => { r.runs[0].savings.realized_ms = 31; },
     (r) => { r.runs[0].savings.unknown = '<script>'; },
+    (r) => { r.runs[0].comparison = {matched: 1, unmatched: 0, without_ms: 'bad', with_ms: 2}; },
+    (r) => { r.runs[0].comparison = {matched: 0, unmatched: 1, without_ms: 2, with_ms: 2}; },
     (r) => { r.runs[0].jobs[0].coverage = '__proto__'; },
     (r) => { r.runs[0].jobs[0].totals.exited_early = -1; },
   ]) {

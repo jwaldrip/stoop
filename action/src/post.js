@@ -82,7 +82,7 @@ async function summarize(state, env, coreApi) {
   if (!line) throw new Error('summary printed no totals');
   const totals = JSON.parse(line.slice('stoop: totals '.length));
   if (state.role === 'record' && Number.isSafeInteger(totals.failed) && totals.failed > 0) {
-    coreApi.notice(`${totals.failed} commands failed on this recording run. Their earlier proofs were dropped, so re-running the failed jobs runs them again.`, {title: 'stoop'});
+    coreApi.notice(`${totals.failed} ${totals.failed === 1 ? 'command' : 'commands'} failed. Stoop checks each command's inputs separately on the next run.`, {title: 'stoop'});
   }
 }
 
