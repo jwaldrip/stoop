@@ -5109,7 +5109,20 @@ fn publish_shared(
     let too_large = || {
         SharedPublishError::LocalOnly("shared object exceeds 64 MiB and is not shared yet".into())
     };
-    if paths.len() as u64 > crate::pass::MAX_BLOB_SIZE {
+    let limit = if env_str("STOOP_PASS_SEALED").as_deref() == Some("1") {
+        crate::pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD
+    } else {
+        crate::pass::MAX_BLOB_SIZE
+    };
+    if paths.len() as u64 > limit {
+        return Err(too_large());
+    }
+    let mut bytes = proof.shared_bytes(&cx.o.argv, None);
+    let index_budget = proof
+        .restore
+        .as_ref()
+        .map_or(0, crate::outputs::pack_index_budget);
+    if bytes.len() as u64 + index_budget > limit {
         return Err(too_large());
     }
     let outputs = if proof.restore.is_some() {
@@ -5139,9 +5152,12 @@ fn publish_shared(
     } else {
         crate::outputs::SharedUpload::default()
     };
-    let bytes = proof.shared_bytes(&cx.o.argv, outputs.packs);
-    if bytes.len() as u64 > crate::pass::MAX_BLOB_SIZE {
-        return Err(too_large());
+    if let Some(packs) = outputs.packs {
+        drop(bytes);
+        bytes = proof.shared_bytes(&cx.o.argv, Some(packs));
+        if bytes.len() as u64 > limit {
+            return Err(too_large());
+        }
     }
     let mut required_blobs = outputs.required;
     if let Some(reference) = proof.log.as_ref() {

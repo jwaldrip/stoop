@@ -541,29 +541,87 @@ pub fn restore_plan(
     }
 }
 
+const MAX_ENTRIES: u64 = 262_144;
+const MAX_BYTES: u64 = 4_294_967_296;
+const PACK_MEMBER_LIMIT: u64 = 1024 * 1024;
+const PACK_TARGET: u64 = 8 * 1024 * 1024;
+#[cfg(unix)]
+const MIN_PACK_MEMBERS: usize = 16;
+// Every non-final pack holds more than PACK_TARGET - PACK_MEMBER_LIMIT bytes.
+const MAX_PACKS: u64 = 1 + MAX_BYTES / (PACK_TARGET - PACK_MEMBER_LIMIT);
+
 /// The verified manifest supplies every object hash and length. A pack is
 /// consecutive file bodies, in ascending order of unique content hash.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct OutputPacks {
     limit: u64,
+    #[serde(deserialize_with = "read_packs")]
     packs: Vec<OutputPack>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 struct OutputPack {
     hash: String,
     members: usize,
+}
+
+fn read_packs<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<OutputPack>, D::Error> {
+    #[derive(Deserialize)]
+    struct Descriptor<'a> {
+        hash: &'a str,
+        members: usize,
+    }
+    struct Packs;
+    impl<'de> serde::de::Visitor<'de> for Packs {
+        type Value = Vec<OutputPack>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a bounded list of output packs")
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            use serde::de::Error;
+            let mut packs = Vec::new();
+            let mut remaining = MAX_ENTRIES;
+            while let Some(item) = seq.next_element::<Descriptor<'_>>()? {
+                if packs.len() as u64 >= MAX_PACKS
+                    || item.members == 0
+                    || item.members as u64 > remaining
+                    || !hash_text(item.hash)
+                {
+                    return Err(A::Error::custom("invalid shared output pack"));
+                }
+                remaining -= item.members as u64;
+                packs.push(OutputPack {
+                    hash: item.hash.to_owned(),
+                    members: item.members,
+                });
+            }
+            Ok(packs)
+        }
+    }
+    de.deserialize_seq(Packs)
 }
 
 impl OutputPacks {
     pub(crate) fn valid_for(&self, restore: &Restore) -> bool {
         self.limit <= crate::pass::MAX_BLOB_SIZE
             && !self.packs.is_empty()
-            && self.packs.len() as u64 <= restore.entries
-            && self.packs.iter().all(|pack| {
-                pack.members != 0 && pack.members as u64 <= restore.entries && hash_text(&pack.hash)
-            })
+            && self.packs.iter().map(|p| p.members as u64).sum::<u64>() <= restore.entries
     }
+}
+
+#[cfg(unix)]
+pub(crate) fn pack_index_budget(restore: &Restore) -> u64 {
+    if restore.entries < MIN_PACK_MEMBERS as u64 {
+        return 0;
+    }
+    // JSON field + limit and list delimiters, then a 64-digit digest and
+    // at most six digits of member count per group. No output is queued
+    // until even the largest possible index fits alongside the proof.
+    let groups = 1 + restore.bytes.min(MAX_BYTES) / (PACK_TARGET - PACK_MEMBER_LIMIT);
+    64 + 96 * groups
 }
 
 fn hash_text(value: &str) -> bool {
@@ -1003,8 +1061,6 @@ mod unix {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    const MAX_ENTRIES: u64 = 262_144;
-    const MAX_BYTES: u64 = 4_294_967_296;
     const MAX_MANIFEST: usize = 67_108_864;
     const MAX_PROOF_FILE: usize = 1_073_741_824;
     const MAX_LINK: usize = 4096;
@@ -4533,7 +4589,6 @@ mod unix {
 
         // Keep the per-object wire format for small trees and older recordings.
         // Large files stay independently addressable and deduplicated.
-        const MIN_PACK_MEMBERS: usize = 16;
         let limit = match transfer {
             SharedTransfer::Upload
                 if objects
@@ -4549,14 +4604,11 @@ mod unix {
             _ => None,
         };
         let mut members = Vec::new();
-        for (id, size) in objects {
-            check_deadline(deadline)?;
-            if limit.is_some_and(|max| size <= max) {
-                members.push((id, size as usize));
-            } else if !upload || id != hash {
-                transfer_member(&store, client, id, false, upload, deadline)?;
-                if upload {
-                    result.required.push(id.to_owned());
+        if let Some(limit) = limit {
+            for (&id, &size) in &objects {
+                check_deadline(deadline)?;
+                if size <= limit {
+                    members.push((id, size as usize));
                 }
             }
         }
@@ -4574,11 +4626,19 @@ mod unix {
             }
             _ => {}
         }
+        for (id, size) in objects {
+            if limit.is_some_and(|max| size <= max) || (upload && id == hash) {
+                continue;
+            }
+            transfer_member(&store, client, id, false, upload, deadline)?;
+            if upload {
+                result.required.push(id.to_owned());
+            }
+        }
         check_deadline(deadline)?;
         Ok(result)
     }
 
-    const PACK_MEMBER_LIMIT: u64 = 1024 * 1024;
     type PackMember<'a> = (&'a str, usize);
 
     fn upload_packs(
@@ -4587,16 +4647,14 @@ mod unix {
         mut members: &[PackMember<'_>],
         deadline: Option<std::time::Instant>,
     ) -> Result<Vec<OutputPack>, SharedTransferError> {
-        const TARGET: usize = 8 * 1024 * 1024;
-        const _: () = assert!(PACK_MEMBER_LIMIT <= TARGET as u64);
-        const _: () = assert!(TARGET as u64 <= crate::pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD);
+        const _: () = assert!(PACK_TARGET <= crate::pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD);
         let mut packs = Vec::new();
         let mut bytes = Vec::new();
         while !members.is_empty() {
             let mut len = 0;
             let mut count = 0;
             for &(_, size) in members {
-                if len + size > TARGET {
+                if len + size > PACK_TARGET as usize {
                     break;
                 }
                 len += size;
@@ -4639,10 +4697,18 @@ mod unix {
         deadline: Option<std::time::Instant>,
     ) -> Result<(), SharedTransferError> {
         let invalid = || SharedTransferError::Failed("damaged shared output pack".into());
-        let total = packs
-            .iter()
-            .try_fold(0usize, |n, p| n.checked_add(p.members));
-        if total != Some(members.len()) {
+        let mut unchecked = members;
+        for pack in packs {
+            let (group, rest) = unchecked
+                .split_at_checked(pack.members)
+                .ok_or_else(invalid)?;
+            if group.iter().map(|&(_, size)| size as u64).sum::<u64>() > crate::pass::MAX_BLOB_SIZE
+            {
+                return Err(invalid());
+            }
+            unchecked = rest;
+        }
+        if !unchecked.is_empty() {
             return Err(invalid());
         }
         let mut bytes = Vec::new();
@@ -4656,9 +4722,6 @@ mod unix {
                 check_deadline(deadline)?;
                 let start = len;
                 len += size;
-                if len > crate::pass::MAX_BLOB_SIZE as usize {
-                    return Err(invalid());
-                }
                 match store_member(&store.objects, hash, false) {
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -5924,6 +5987,40 @@ mod unix {
                 None,
             );
             assert!(matches!(local_only, Err(SharedTransferError::LocalOnly(_))));
+        }
+
+        #[test]
+        fn shared_pack_index_is_bounded_on_both_sides_of_the_wire() {
+            let fixture = Fixture::new();
+            let mut proof = captured_roots(&fixture, &[("out", b"local")]);
+            let member = OutputPack {
+                hash: "a".repeat(64),
+                members: MAX_ENTRIES as usize,
+            };
+            let bytes = proof.shared_bytes(&[], None);
+            let restore = proof.restore.as_mut().unwrap();
+            assert_eq!(pack_index_budget(restore), 0);
+            restore.entries = MAX_ENTRIES;
+            restore.bytes = MAX_BYTES;
+            let bound = pack_index_budget(restore);
+            let base = proof.shared_bytes(&[], None);
+            let index = |n| OutputPacks {
+                limit: PACK_MEMBER_LIMIT,
+                packs: vec![member.clone(); n],
+            };
+            let largest = proof.shared_bytes(&[], Some(index(MAX_PACKS as usize)));
+            assert!(largest.len() <= base.len() + bound as usize);
+            assert!(Proof::from_shared(&bytes).is_some());
+            let mut many = index(MAX_PACKS as usize + 1);
+            for pack in &mut many.packs {
+                pack.members = 1;
+            }
+            assert!(Proof::from_shared(&proof.shared_bytes(&[], Some(many.clone()))).is_none());
+            many.packs.pop();
+            assert!(Proof::from_shared(&proof.shared_bytes(&[], Some(many))).is_some());
+            let mut bad = index(1);
+            bad.packs[0].hash = "g".repeat(64);
+            assert!(Proof::from_shared(&proof.shared_bytes(&[], Some(bad))).is_none());
         }
 
         #[test]
