@@ -61,14 +61,16 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         "https://github.com/example/project",
     ]);
     let path = ".github/workflows/check.yml";
-    let script = "test -s input\ncat input >/dev/null\nprintf 'checked\\n'\n";
+    // Read tracked bytes through a supported check, not a shell redirection.
+    let script = "make test -rR -f input\n";
+    let first = "test:\n\t@printf 'checked\\n'\n";
     let runner = if cfg!(target_arch = "aarch64") {
         "ubuntu-24.04-arm"
     } else {
         "ubuntu-24.04"
     };
-    fs::write(root.join(path), format!("name: Check\non: push\njobs:\n  test:\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Check input\n        run: |\n          test -s input\n          cat input >/dev/null\n          printf 'checked\\n'\n")).unwrap();
-    fs::write(root.join("input"), "first").unwrap();
+    fs::write(root.join(path), format!("name: Check\non: push\njobs:\n  test:\n    runs-on: {runner}\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Check input\n        run: |\n          {script}")).unwrap();
+    fs::write(root.join("input"), first).unwrap();
     fs::write(dir.0.join("script"), script).unwrap();
     fs::write(dir.0.join("event"), "{}").unwrap();
     let stoop = || {
@@ -255,7 +257,7 @@ exec cat "$HOME/$name"
 
     // A newer successful recording with different inputs must not mask the
     // older matching recording. The selected source remains the older job.
-    fs::write(root.join("input"), "second").unwrap();
+    fs::write(root.join("input"), format!("# second version\n{first}")).unwrap();
     let newer_sha = commit();
     let newer = stoop()
         .env("GITHUB_JOB", "test")
@@ -287,7 +289,7 @@ exec cat "$HOME/$name"
         json!({"total_count":2,"workflow_runs":[newer_run, old_run]}).to_string(),
     )
     .unwrap();
-    fs::write(root.join("input"), "first").unwrap();
+    fs::write(root.join("input"), first).unwrap();
     let restored = commit();
     let selected = plan(&restored, false);
     assert_eq!(selected["skip"], ",test,", "{selected}");

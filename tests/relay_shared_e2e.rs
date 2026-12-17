@@ -40,6 +40,16 @@ struct FakeService {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
+    candidate_events: Arc<Mutex<Vec<(String, u16, usize)>>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    published_passes: Arc<Mutex<Vec<(String, String, String)>>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     blob_get_requests: Arc<AtomicU64>,
     #[cfg(all(
         target_os = "linux",
@@ -73,6 +83,10 @@ impl FakeService {
         let server_blob_get_status = Arc::clone(&blob_get_status);
         let candidate_requests = Arc::new(Mutex::new(Vec::new()));
         let server_candidate_requests = Arc::clone(&candidate_requests);
+        let candidate_events = Arc::new(Mutex::new(Vec::new()));
+        let server_candidate_events = Arc::clone(&candidate_events);
+        let published_passes = Arc::new(Mutex::new(Vec::new()));
+        let server_published_passes = Arc::clone(&published_passes);
         let blob_get_requests = Arc::new(AtomicU64::new(0));
         let server_blob_get_requests = Arc::clone(&blob_get_requests);
         let pass_publish_requests = Arc::new(AtomicU64::new(0));
@@ -186,11 +200,16 @@ impl FakeService {
                             .unwrap()
                             .push(request.clone());
                         let status = server_candidate_status.load(Ordering::Acquire);
+                        let key = request["key"].as_str().unwrap();
                         if status != 0 {
+                            server_candidate_events.lock().unwrap().push((
+                                key.to_owned(),
+                                status,
+                                0,
+                            ));
                             reply(&mut stream, status, b"");
                             continue;
                         }
-                        let key = request["key"].as_str().unwrap();
                         let after = request["cursor"].as_str();
                         let mut rows: Vec<Value> = passes.iter()
                             .filter(|pass| pass["key"].as_str() == Some(key))
@@ -205,6 +224,11 @@ impl FakeService {
                             }))
                             .collect();
                         rows.sort_by(|a, b| a["signature"].as_str().cmp(&b["signature"].as_str()));
+                        server_candidate_events.lock().unwrap().push((
+                            key.to_owned(),
+                            200,
+                            rows.len(),
+                        ));
                         let next_cursor = if rows.len() > 16 {
                             rows.truncate(16);
                             rows.last().map(|row| row["signature"].clone())
@@ -273,6 +297,17 @@ impl FakeService {
                                     *server_log_hash.lock().unwrap() = Some(hash.to_owned());
                                 }
                             }
+                            server_published_passes.lock().unwrap().push((
+                                envelope["key"].as_str().unwrap_or("<missing>").to_owned(),
+                                envelope["signature"]
+                                    .as_str()
+                                    .unwrap_or("<missing>")
+                                    .to_owned(),
+                                envelope["proof_hash"]
+                                    .as_str()
+                                    .unwrap_or("<missing>")
+                                    .to_owned(),
+                            ));
                             passes.push(envelope);
                             (204, Vec::new())
                         }
@@ -326,6 +361,16 @@ impl FakeService {
             ))]
             blob_get_status,
             candidate_requests,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            candidate_events,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            published_passes,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -874,12 +919,15 @@ fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
         }
     }
 
-    fn wait_for(mut condition: impl FnMut() -> bool) {
+    fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + Duration::from_secs(20);
         while !condition() {
-            assert!(Instant::now() < end, "timed out waiting for relay event");
+            if Instant::now() >= end {
+                return false;
+            }
             thread::sleep(Duration::from_millis(20));
         }
+        true
     }
 
     let service = FakeService::start();
@@ -900,7 +948,10 @@ fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
     release_failure.write_all(b"fail\n").unwrap();
     let failure = failing.wait_with_output().unwrap();
     assert!(!failure.status.success(), "{failure:?}");
-    thread::sleep(Duration::from_secs(2));
+    let after_failure = service.candidate_requests.lock().unwrap().len();
+    assert!(wait_for(|| service.candidate_requests.lock().unwrap().len() >= after_failure + 2),
+        "watchers did not revisit the empty index after the failed producer: events={:?}, loser={:?}, mismatch={:?}",
+        *service.candidate_events.lock().unwrap(), losing.try_wait().unwrap(), mismatching.try_wait().unwrap());
     assert!(losing.try_wait().unwrap().is_none());
     assert!(mismatching.try_wait().unwrap().is_none());
 
@@ -932,7 +983,15 @@ fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
     let before_get = service.blob_get_requests.load(Ordering::Acquire);
     service.blob_get_status.store(503, Ordering::Release);
     service.candidate_status.store(0, Ordering::Release);
-    wait_for(|| service.blob_get_requests.load(Ordering::Acquire) >= before_get + 2);
+    assert!(
+        wait_for(|| service.blob_get_requests.load(Ordering::Acquire) >= before_get + 2),
+        "proof fetch did not retry: before={before_get}, after={}, candidate_events={:?}, published={:?}, loser={:?}, mismatch={:?}",
+        service.blob_get_requests.load(Ordering::Acquire),
+        *service.candidate_events.lock().unwrap(),
+        *service.published_passes.lock().unwrap(),
+        losing.try_wait().unwrap(),
+        mismatching.try_wait().unwrap()
+    );
     assert!(losing.try_wait().unwrap().is_none());
     service.blob_get_status.store(0, Ordering::Release);
     let result = losing.wait_with_output().unwrap();
@@ -942,7 +1001,7 @@ fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
     assert!(stderr.contains("stoop: exited early"), "{stderr}");
     assert!(!stderr.contains("stoop: recorded"), "{stderr}");
     assert_eq!(result.stdout, b"winner stdout\n");
-    assert!(stderr.contains("winner stderr"), "{stderr}");
+    assert_eq!(stderr.matches("winner stderr").count(), 1, "{stderr}");
     assert_eq!(fs::read(loser.root.join("out/value")).unwrap(), b"same");
     let flushed = b
         .cli()
@@ -955,9 +1014,17 @@ fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
     // The mismatching workspace remains running and an unchanged candidate
     // index does not repeatedly fetch old proof blobs.
     assert!(mismatching.try_wait().unwrap().is_none());
-    thread::sleep(Duration::from_secs(6));
+    let requests = service.candidate_requests.lock().unwrap().len();
+    assert!(
+        wait_for(|| service.candidate_requests.lock().unwrap().len() >= requests + 2),
+        "mismatching watcher did not revisit the candidate index"
+    );
     let gets = service.blob_get_requests.load(Ordering::Acquire);
-    thread::sleep(Duration::from_secs(6));
+    let requests = service.candidate_requests.lock().unwrap().len();
+    assert!(
+        wait_for(|| service.candidate_requests.lock().unwrap().len() >= requests + 2),
+        "mismatching watcher stopped checking the candidate index"
+    );
     assert_eq!(service.blob_get_requests.load(Ordering::Acquire), gets);
     assert!(mismatching.try_wait().unwrap().is_none());
     release_different.write_all(b"go\n").unwrap();

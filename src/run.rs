@@ -2631,23 +2631,15 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                         store.lock_key(&outcome.key)
                     };
                     match guard {
-                        Ok(_guard)
-                            if full
-                                && outcome.status != 0
-                                && failure_signature.is_none()
-                                && !drop_on_failure
-                                && !runtime.lookup_timed_out =>
-                        {
-                            store
-                                .mark_refused(&outcome.key)
-                                .map(|()| 0)
-                                .map_err(|error| error.to_string())
-                        }
+                        // A forced run with an unreadable restore or incomplete
+                        // lookup cannot safely identify which variant it refuted.
                         Ok(_guard) => invalidate_failure_locked(
                             &store,
                             &outcome.key,
                             failure_signature,
-                            drop_on_failure || (full && runtime.lookup_timed_out),
+                            drop_on_failure
+                                || (full
+                                    && (runtime.lookup_timed_out || failure_signature.is_none())),
                         ),
                         Err(error) => Err(error.to_string()),
                     }

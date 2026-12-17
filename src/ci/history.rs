@@ -65,6 +65,37 @@ fn valid_workflow(path: &str) -> bool {
     })
 }
 
+// Only fixed categories may enter a public plan. Never copy a URL, diagnostic or API body.
+fn request_failure(endpoint: &str, bytes: &[u8]) -> String {
+    let source = if endpoint.ends_with("/logs") {
+        "job log"
+    } else if endpoint.contains("/attempts/") {
+        "job listing"
+    } else if endpoint.contains("/runs?") {
+        "workflow history"
+    } else if endpoint.contains("/actions/runs/") {
+        "run identity"
+    } else if endpoint.contains("/actions/workflows/") {
+        "workflow identity"
+    } else {
+        "repository identity"
+    };
+    let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    let message = body["message"].as_str().unwrap_or_default();
+    let cause = if message.contains("rate limit") || body["status"] == "429" {
+        "rate limited"
+    } else {
+        match body["status"].as_str() {
+            Some("401") => "authentication failed",
+            Some("403") => "access denied",
+            Some("404") => "not found",
+            Some("500" | "502" | "503" | "504") => "service unavailable",
+            _ => "request failed",
+        }
+    };
+    format!("GitHub {source}: {cause}")
+}
+
 // Limit both wall time and response bytes. gh handles authentication and the HTTPS redirect for
 // job logs. The hostname is pinned, no shell or checkout executable is invoked, and no stderr or
 // response content is copied into errors. The reader drains concurrently so a full pipe cannot
@@ -97,7 +128,7 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "GitHub request failed".to_string())?,
+            .map_err(|_| "could not start GitHub CLI".to_string())?,
     );
     let mut stdout = child.0.stdout.take().ok_or("GitHub request failed")?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -124,7 +155,7 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
     loop {
         match child.0.try_wait() {
             Ok(Some(status)) if status.success() && bytes.len() <= MAX_BODY => return Ok(bytes),
-            Ok(Some(_)) | Err(_) => return Err("GitHub request failed".into()),
+            Ok(Some(_)) | Err(_) => return Err(request_failure(endpoint, &bytes)),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 let _ = child.0.kill();
@@ -566,6 +597,28 @@ mod tests {
             "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=1"
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn failed_history_reads_identify_the_stage_without_echoing_private_data() {
+        assert_eq!(
+            request_failure(
+                "/repos/private/repo/actions/workflows/5/runs?status=completed",
+                br#"{"status":"403","message":"API rate limit exceeded for private identity"}"#
+            ),
+            "GitHub workflow history: rate limited"
+        );
+        assert_eq!(
+            request_failure(
+                "/repos/private/repo/actions/runs/9/attempts/2/jobs?page=1",
+                br#"{"status":"403","message":"private diagnostic"}"#
+            ),
+            "GitHub job listing: access denied"
+        );
+        assert_eq!(
+            request_failure("/repos/private/repo", b"<html>private diagnostic</html>"),
+            "GitHub repository identity: request failed"
+        );
     }
 
     #[test]
