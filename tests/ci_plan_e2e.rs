@@ -321,7 +321,11 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         ("runs", json!({"total_count":1,"workflow_runs":[run]})),
         (
             "jobs",
-            json!({"total_count":1,"jobs":[{"id":20,"run_id":10,"run_attempt":1,"name":"test","status":"completed","conclusion":"success","steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]}]}),
+            json!({"total_count":3,"jobs":[
+                {"id":20,"run_id":10,"run_attempt":1,"name":"test","status":"completed","conclusion":"success","steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]},
+                {"id":22,"run_id":10,"run_attempt":1,"name":"matrix.leg.name","status":"completed","conclusion":"cancelled","steps":[]},
+                {"id":23,"run_id":10,"run_attempt":1,"name":"matrix.leg.name","status":"completed","conclusion":"cancelled","steps":[]}
+            ]}),
         ),
     ] {
         fs::write(dir.0.join(name), data.to_string()).unwrap();
@@ -467,6 +471,22 @@ exec cat "$HOME/$name"
     let managed_hit = managed_plan("good", &next);
     assert_eq!(managed_hit["skip"], ",test,", "{managed_hit}");
     assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+
+    // The unrelated cancelled jobs above don't veto the pass. A second
+    // "test" in that attempt must veto it, even with a good first receipt.
+    let jobs_path = dir.0.join("jobs");
+    let original_jobs = fs::read(&jobs_path).unwrap();
+    let mut ambiguous: Value = serde_json::from_slice(&original_jobs).unwrap();
+    ambiguous["jobs"][2]["name"] = json!("test");
+    fs::write(&jobs_path, ambiguous.to_string()).unwrap();
+    let blocked = managed_plan("ambiguous-job", &next);
+    assert_eq!(blocked["skip"], ",", "{blocked}");
+    assert_eq!(
+        blocked["jobs"][0]["legs"][0]["reason"],
+        "Ambiguous GitHub job names"
+    );
+    fs::write(&jobs_path, original_jobs).unwrap();
+
     let repeated = managed_plan("repeated-producer", &next);
     assert_eq!(repeated["skip"], ",test,", "{repeated}");
     assert!(managed_state.lock().unwrap().candidate_reads >= 2);

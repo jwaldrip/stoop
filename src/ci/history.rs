@@ -610,7 +610,6 @@ where
             let commit = sha(run)?;
             let conclusion = text(run, "conclusion")?;
             let mut ids = HashSet::new();
-            let mut names = HashSet::new();
             let mut fetched = 0usize;
             let mut expected = None;
             for job_page in 1..=MAX_JOB_PAGES {
@@ -647,10 +646,6 @@ where
                     if status == "completed" && job_conclusion == "skipped" {
                         continue;
                     }
-                    let name = name.to_owned();
-                    if !names.insert(name.clone()) {
-                        return Err("Ambiguous GitHub job names".into());
-                    }
                     let steps = job
                         .get("steps")
                         .and_then(Value::as_array)
@@ -684,7 +679,7 @@ where
                         attempt,
                         job_id,
                         sha: commit.clone(),
-                        name,
+                        name: name.to_owned(),
                         url: format!("https://github.com/{repo}/actions/runs/{id}/job/{job_id}"),
                         success,
                         steps: step_names,
@@ -1283,11 +1278,16 @@ mod tests {
         assert_eq!(recorded.len(), 1);
         assert!(recorded[0].success);
 
+        // Keep both rows for the planner to reject only the affected name.
         let page = jobs(&mut f);
         for index in [1, 2] {
-            page["jobs"][index]["conclusion"] = json!("success");
+            page["jobs"][index]["conclusion"] = json!("cancelled");
+            page["jobs"][index]["steps"] = json!([]);
         }
-        assert!(run(&f, 100_000).is_err());
+        let recorded = run(&f, 100_000).unwrap();
+        assert!(recorded[0].success);
+        assert_eq!(recorded[1].name, recorded[2].name);
+        assert!(!recorded[1].success && !recorded[2].success);
     }
 
     #[test]
@@ -1327,7 +1327,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_or_missing_jobs_and_names() {
+    fn rejects_duplicate_job_ids_and_missing_steps() {
         let mut f = fixtures();
         let first = jobs(&mut f)["jobs"][0].clone();
         jobs(&mut f)["jobs"].as_array_mut().unwrap().push(first);

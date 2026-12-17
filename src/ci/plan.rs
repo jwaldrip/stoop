@@ -386,7 +386,7 @@ fn wired(w: &Workflow, entries: &[Entry], plan: &str, argv: &[String]) -> bool {
 struct Sources<'a> {
     repo: &'a str,
     workflow: &'a Workflow,
-    history: Vec<PastJob>,
+    history: &'a [PastJob],
     relay: Option<Client>,
     managed: Option<crate::pass::Client>,
     managed_candidates: BTreeMap<String, Vec<crate::pass::Candidate>>,
@@ -663,23 +663,27 @@ impl Sources<'_> {
     }
 
     fn check(&mut self, id: &str, leg: &Leg) -> Result<Proven, String> {
-        let jobs: Vec<_> = self
+        let mut jobs = self
             .history
             .iter()
             .filter(|j| j.name == leg.name)
-            .cloned()
-            .collect();
+            .peekable();
         let mut later = Vec::new();
         let mut reason = "no matching recording".to_owned();
-        for job in jobs {
+        while let Some(job) = jobs.next() {
             if Instant::now() >= self.deadline {
                 return Err("budget exhausted".into());
             }
+            // History groups each run's current attempt together. Cancelled
+            // matrices can repeat an unexpanded name unrelated to this leg.
+            if jobs.peek().is_some_and(|next| next.run_id == job.run_id) {
+                return Err("Ambiguous GitHub job names".into());
+            }
             let log = history::job_log(self.repo, job.job_id, self.deadline)
                 .ok_or("original log unavailable")?;
-            let outcomes = later_outcomes(&log, &job, id, &leg.commands)?;
+            let outcomes = later_outcomes(&log, job, id, &leg.commands)?;
             if job.success {
-                match self.check_recording(id, leg, &job, &log, &later) {
+                match self.check_recording(id, leg, job, &log, &later) {
                     Ok(proven) => return Ok(proven),
                     Err(err) => {
                         if matches!(
@@ -771,7 +775,7 @@ impl Sources<'_> {
         leg: &Leg,
         job: &PastJob,
         log: &str,
-        later: &[(PastJob, BTreeMap<String, Vec<LaterOutcome>>)],
+        later: &[(&PastJob, BTreeMap<String, Vec<LaterOutcome>>)],
     ) -> Result<Proven, String> {
         let keys = &leg.commands;
         if leg
@@ -1278,7 +1282,7 @@ fn execute(o: &Options) -> Result<Plan, String> {
         let mut sources = Sources {
             repo: &repo,
             workflow: &workflow,
-            history,
+            history: &history,
             relay,
             managed,
             managed_candidates: BTreeMap::new(),
