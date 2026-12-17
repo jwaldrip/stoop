@@ -1,5 +1,6 @@
 //! A local CI report. This path never submits job metrics.
 mod github;
+pub(crate) mod price;
 mod savings;
 
 use serde_json::Value;

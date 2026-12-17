@@ -65,10 +65,10 @@ export async function report({env, coreApi, fetcher = fetch, artifact = new Defa
       if (data.jobs.length < 100) break;
     }
     const completed = jobs.filter((job) => job.status === 'completed' && ['success', 'failure'].includes(job.conclusion));
-    const matching = completed.filter((job) => job.steps?.some((step) => /stoop/i.test(step.name)));
+    // A custom step name says nothing about whether its log has a metrics line.
     let oidc;
     let consecutive = 0;
-    for (const job of (matching.length ? matching : completed).slice(0, max)) {
+    for (const job of completed.slice(0, max)) {
       if (remaining < reserve || consecutive >= 5) break;
       try {
         const response = await api(`${base}/actions/jobs/${job.id}/logs`);

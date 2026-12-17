@@ -12,6 +12,32 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/store"
 )
 
+// WorkContract mixes legacy, timed-only and work reports through the same backend.
+func WorkContract(t *testing.T, s store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	timing := store.Timed{Jobs: 1, Checks: 1, SavedMS: 40, BaselineMS: 100}
+	withWork := timing
+	withWork.Work = store.Work{Jobs: 1, BaselineMS: 100, WorkMS: 50}
+	for i, tm := range []*store.Timed{nil, &timing, &withWork} {
+		j := store.Job{
+			ID: fmt.Sprintf("mixed-%d", i), PKey: "mixed", Source: store.CI,
+			Day: "2026-11-20", Established: true, Seq: 1, AcceptedAt: now,
+			ExpireAt: now.AddDate(0, 0, 35), Counters: schema.Counters{Checks: 1, Skipped: 1, SavedMS: 40, LargestSavedMS: 40}, Timed: tm,
+		}
+		if err := s.Update(ctx, func(tx store.Tx) error { return tx.PutJob(j) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, err := s.Aggregate(ctx, store.Filter{Source: store.CI, Days: []string{"2026-11-20"}})
+	if err != nil || a.Jobs != 3 || a.Counters.SavedMS != 120 ||
+		a.Timed.Jobs != 2 || a.Timed.BaselineMS != 200 ||
+		a.Timed.Work != (store.Work{Jobs: 1, BaselineMS: 100, WorkMS: 50}) {
+		t.Fatalf("mixed aggregate=%+v err=%v", a, err)
+	}
+}
+
 // Run exercises the same transaction and read contract for each backend.
 func Run(t *testing.T, s store.Store) {
 	t.Helper()

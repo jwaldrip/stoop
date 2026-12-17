@@ -7,4 +7,5 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/store/storetest"
 )
 
-func TestContract(t *testing.T) { storetest.Run(t, memory.New()) }
+func TestContract(t *testing.T)     { storetest.Run(t, memory.New()) }
+func TestWorkContract(t *testing.T) { storetest.WorkContract(t, memory.New()) }

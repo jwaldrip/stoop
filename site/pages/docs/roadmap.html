@@ -18,6 +18,14 @@
   <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
+<h2 id="next-release">Next release</h2>
+<ul>
+  <li><a href="ci.html#preview-planning">The planner</a> can reuse a passing job even when another job failed. It checks each command against its recorded inputs.</li>
+  <li>Runners using a shared pass service can <a href="ci.html#early-exit">stop duplicate work</a> when a matching pass arrives.</li>
+  <li><a href="../#totals">Global metrics</a> and <a href="cli.html#ci-report">run reports</a> compare Full and Stooped command time. Saved excludes wrapper overhead. Run reports estimate the cost avoided at published rates and leave unknown runners unpriced.</li>
+  <li>Job metrics include commands that ran when a pass service was unavailable. The reporter also finds counters in jobs with custom step names.</li>
+</ul>
+
 <h2 id="shipped">Released in 0.20.0</h2>
 <ul>
   <li><a href="../#totals">CI totals</a> show the percentage of estimated command time saved after overhead and how many jobs supplied complete timings. Check counts and net hours still include older jobs. See <a href="privacy.html#contents">what the job reports</a>.</li>

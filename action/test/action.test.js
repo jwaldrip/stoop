@@ -280,7 +280,7 @@ test('exports the required environment for each mode and role', async () => {
       assert.equal(ctx.coreApi.vars.STOOP_SHADOW, undefined);
       assert.equal(ctx.coreApi.vars.STOOP_OFF, off ? '1' : undefined);
       assert.equal(ctx.coreApi.vars.STOOP_FULL, full ? '1' : undefined);
-      assert.equal(ctx.coreApi.vars.STOOP_DROP_ON_FAILURE, expectedRole === 'record' && !off ? '1' : undefined);
+      assert.equal(ctx.coreApi.vars.STOOP_DROP_ON_FAILURE, undefined);
       assert.equal(ctx.coreApi.vars.STOOP_STORE_STATE, off || cacheMode === 'none' ? 'none' : 'cold');
       assert.equal(ctx.coreApi.warnings.some((warning) => warning.includes('invalid mode')), mode.includes('shadow'));
       if (off) assert.equal(state.shim, true);
@@ -631,7 +631,7 @@ test('post mints a fresh attestation and reports failed record commands', async 
   await finish({...ctx, state});
   assert.equal(await readFile(path.join(state.store, 'attest-v1.json'), 'utf8'), 'new attestation');
   assert.equal(ctx.cacheApi.saves.length, 1);
-  assert.match(ctx.coreApi.notices[0], /^2 commands failed on this recording run\. Their earlier proofs were dropped/);
+  assert.match(ctx.coreApi.notices[0], /^2 commands failed\. Stoop checks each command's inputs separately/);
 });
 
 test('attest and verify use the exact declared scope from the cache key', async () => {

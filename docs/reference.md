@@ -22,7 +22,7 @@ Proofs are specific to their operating system, architecture, overlay version and
 
 Up to 8 proofs are kept per key, so steps that leave no output in the repository (tests, lint, type checks) can also skip after a revert.
 
-Failed recording runs normally retain prior proofs. A failed forced run with a matching proof drops the key's local proofs; `STOOP_DROP_ON_FAILURE=1` extends this to other failed recording runs, including a plain fallback after a timed-out lookup, whose cleanup uses a bounded lock wait. If cleanup cannot remove a proof, stoop reports that it marked the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated. The action sets the switch for record-role jobs using the binary in on mode.
+A failure on matching inputs invalidates that pass. A failure elsewhere in the workflow does not invalidate successful commands. Set `STOOP_DROP_ON_FAILURE=1` to drop all local proofs for a failed command key, including other input versions. The Action leaves the switch unset. Cleanup after a lookup timeout uses a bounded lock wait. If cleanup cannot remove a proof, stoop marks the key refused; `stoop forget KEY` clears the refusal in the same store. If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.
 
 ## Workflow setup and shard identity
 

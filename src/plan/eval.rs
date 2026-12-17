@@ -61,7 +61,7 @@ fn decision(code: Code, detail: String) -> Decision {
     }
 }
 
-fn valid_path(p: &str) -> bool {
+pub(crate) fn valid_path(p: &str) -> bool {
     p == "."
         || (!p.is_empty()
             && !p.contains('\u{fffd}')

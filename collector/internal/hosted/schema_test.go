@@ -85,6 +85,215 @@ func TestDecodeRunStrict(t *testing.T) {
 	}
 }
 
+func TestDecodeRunV2WireAndStoredReadback(t *testing.T) {
+	raw, err := os.ReadFile("testdata/run-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := DecodeRun(raw)
+	if err != nil || rec.Cost == nil || rec.Cost.USDMicros != 60 || rec.Cost.PricedMS != 20 || rec.Cost.UnpricedMS != 5 ||
+		rec.Comparison == nil || *rec.Comparison != (Comparison{WithoutMS: 75, WithMS: 50, Matched: 3, Unmatched: 0}) ||
+		len(rec.Commands) != 2 || rec.Commands[1].WithoutMS == nil || *rec.Commands[1].WithoutMS != 15 ||
+		rec.Commands[1].WithMS == nil || *rec.Commands[1].WithMS != 0 {
+		t.Fatalf("v2 record: %+v, %v", rec, err)
+	}
+	// Simulate the stored record's JSON round trip into the production presenter.
+	for _, original := range [][]byte{sample(t), raw} {
+		var stored RunRecord
+		if err := json.Unmarshal(original, &stored); err != nil {
+			t.Fatal(err)
+		}
+		persisted, err := json.Marshal(stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]interface{}
+		if err := json.Unmarshal(persisted, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["branch"], fields["workflow"] = nil, nil
+		row, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		presented, err := dashboardDecodeRow(row, stored.Mode)
+		if err != nil || presented.V != stored.V || (presented.Cost == nil) != (stored.V == 1) ||
+			(presented.Comparison == nil) != (stored.Comparison == nil) ||
+			(stored.Comparison != nil && *presented.Comparison != *stored.Comparison) ||
+			(stored.V == 2 && (presented.Commands[1].WithoutMS == nil || *presented.Commands[1].WithoutMS != 15 ||
+				presented.Commands[1].WithMS == nil || *presented.Commands[1].WithMS != 0)) {
+			t.Fatalf("present v%d: %+v %v", stored.V, presented, err)
+		}
+		other := "public"
+		if stored.Mode == "public" {
+			other = "private"
+		}
+		if _, err := dashboardDecodeRow(row, other); err == nil {
+			t.Fatal("accepted mode mismatch")
+		}
+	}
+
+	cases := map[string]func(map[string]interface{}){
+		"missing cost":       func(m map[string]interface{}) { delete(m, "cost") },
+		"null cost":          func(m map[string]interface{}) { m["cost"] = nil },
+		"v1 cost":            func(m map[string]interface{}) { m["v"] = 1 },
+		"future version":     func(m map[string]interface{}) { m["v"] = 3 },
+		"unknown cost field": func(m map[string]interface{}) { m["cost"].(map[string]interface{})["label"] = "private" },
+		"missing cost field": func(m map[string]interface{}) { delete(m["cost"].(map[string]interface{}), "usd_micros") },
+		"null cost field":    func(m map[string]interface{}) { m["cost"].(map[string]interface{})["usd_micros"] = nil },
+		"invalid rates":      func(m map[string]interface{}) { m["cost"].(map[string]interface{})["rates"] = "stoop-rates/0" },
+		"realized mismatch":  func(m map[string]interface{}) { m["cost"].(map[string]interface{})["priced_ms"] = 19 },
+		"projected mismatch": func(m map[string]interface{}) { m["cost"].(map[string]interface{})["projected_unpriced_ms"] = 3 },
+		"zero priced cost": func(m map[string]interface{}) {
+			c := m["cost"].(map[string]interface{})
+			c["priced_ms"], c["unpriced_ms"] = 0, 25
+		},
+		"too expensive":            func(m map[string]interface{}) { m["cost"].(map[string]interface{})["usd_micros"] = 201 },
+		"projected too expensive":  func(m map[string]interface{}) { m["cost"].(map[string]interface{})["projected_usd_micros"] = 101 },
+		"negative":                 func(m map[string]interface{}) { m["cost"].(map[string]interface{})["unpriced_ms"] = -1 },
+		"fractional":               func(m map[string]interface{}) { m["cost"].(map[string]interface{})["usd_micros"] = 1.5 },
+		"null comparison":          func(m map[string]interface{}) { m["comparison"] = nil },
+		"unknown comparison field": func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["label"] = "private" },
+		"missing comparison field": func(m map[string]interface{}) { delete(m["comparison"].(map[string]interface{}), "matched") },
+		"null comparison field":    func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["matched"] = nil },
+		"negative comparison":      func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["with_ms"] = -1 },
+		"oversize comparison": func(m map[string]interface{}) {
+			m["comparison"].(map[string]interface{})["without_ms"] = int64(4320000000001)
+		},
+		"oversize matched":         func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["matched"] = 1000001 },
+		"oversize unmatched":       func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["unmatched"] = 1000001 },
+		"empty matched with times": func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["matched"] = 0 },
+		"comparison work exceeds full": func(m map[string]interface{}) {
+			m["comparison"].(map[string]interface{})["with_ms"] = 76
+		},
+		"comparison disagrees with realized": func(m map[string]interface{}) {
+			m["comparison"].(map[string]interface{})["without_ms"] = 76
+		},
+		"run with unequal work": func(m map[string]interface{}) {
+			m["commands"].([]interface{})[0].(map[string]interface{})["with_ms"] = 49
+		},
+		"skip with work": func(m map[string]interface{}) {
+			m["commands"].([]interface{})[1].(map[string]interface{})["with_ms"] = 1
+		},
+		"early work exceeds full": func(m map[string]interface{}) {
+			c := m["commands"].([]interface{})[0].(map[string]interface{})
+			c["decision"], c["with_ms"] = "early", 51
+		},
+		"unknown with pair": func(m map[string]interface{}) {
+			m["commands"].([]interface{})[0].(map[string]interface{})["decision"] = "unknown"
+		},
+		"missing pair": func(m map[string]interface{}) {
+			delete(m["commands"].([]interface{})[0].(map[string]interface{}), "with_ms")
+		},
+		"null pair": func(m map[string]interface{}) {
+			m["commands"].([]interface{})[0].(map[string]interface{})["without_ms"] = nil
+		},
+		"oversize pair": func(m map[string]interface{}) {
+			m["commands"].([]interface{})[0].(map[string]interface{})["with_ms"] = int64(4320000000001)
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			var m map[string]interface{}
+			if err := json.Unmarshal(raw, &m); err != nil {
+				t.Fatal(err)
+			}
+			mutate(m)
+			b, err := json.Marshal(m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := DecodeRun(b); err == nil {
+				t.Fatal("accepted invalid v2 record")
+			}
+		})
+	}
+	duplicate := strings.Replace(string(raw), `"rates": "stoop-rates/1"`, `"rates": "stoop-rates/1", "rates": "stoop-rates/1"`, 1)
+	if _, err := DecodeRun([]byte(duplicate)); err == nil {
+		t.Fatal("accepted duplicate cost field")
+	}
+	for name, record := range map[string]string{
+		"duplicate cost":       duplicate,
+		"duplicate comparison": strings.Replace(string(raw), `"matched": 3`, `"matched": 3, "matched": 3`, 1),
+		"duplicate pair":       strings.Replace(string(raw), `"with_ms": 50`, `"with_ms": 50, "with_ms": 50`, 1),
+		"duplicate version":    strings.Replace(string(raw), `"v": 2`, `"v": 2, "v": 2`, 1),
+		"unknown field":        strings.Replace(string(raw), `"v": 2`, `"v": 2, "label": "private"`, 1),
+	} {
+		t.Run("presenter "+name, func(t *testing.T) {
+			row := strings.Replace(record, "{", `{"branch":null,"workflow":null,`, 1)
+			if _, err := dashboardDecodeRow([]byte(row), "private"); err == nil {
+				t.Fatal("presenter accepted invalid record")
+			}
+		})
+	}
+}
+
+func TestDecodeRunComparisonWithoutCommandDetails(t *testing.T) {
+	raw, err := os.ReadFile("testdata/run-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	m["commands"] = nil
+	b, _ := json.Marshal(m)
+	rec, err := DecodeRun(b)
+	if err != nil || rec.Commands != nil || rec.Comparison == nil || rec.Comparison.WithoutMS != 75 {
+		t.Fatalf("aggregate-only record: %+v, %v", rec, err)
+	}
+}
+
+func TestDecodeRunEarlyPartialWork(t *testing.T) {
+	raw, err := os.ReadFile("testdata/run-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	command := m["commands"].([]interface{})[0].(map[string]interface{})
+	command["decision"], command["with_ms"] = "early", 20
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeRun(b); err != nil {
+		t.Fatalf("valid early pair: %v", err)
+	}
+}
+
+func TestDecodeRunV2CostOnlyAndV1RejectsPairs(t *testing.T) {
+	raw, err := os.ReadFile("testdata/run-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	delete(m, "comparison")
+	for _, item := range m["commands"].([]interface{}) {
+		command := item.(map[string]interface{})
+		delete(command, "without_ms")
+		delete(command, "with_ms")
+	}
+	old, _ := json.Marshal(m)
+	if rec, err := DecodeRun(old); err != nil || rec.V != 2 || rec.Comparison != nil {
+		t.Fatalf("cost-only record: %+v, %v", rec, err)
+	}
+	m["v"] = 1
+	delete(m, "cost")
+	command := m["commands"].([]interface{})[0].(map[string]interface{})
+	command["without_ms"], command["with_ms"] = 50, 50
+	b, _ := json.Marshal(m)
+	if _, err := DecodeRun(b); err == nil {
+		t.Fatal("v1 accepted comparison pair")
+	}
+}
+
 func TestDecodeRunNullableCommands(t *testing.T) {
 	var m map[string]interface{}
 	if err := json.Unmarshal(sample(t), &m); err != nil {

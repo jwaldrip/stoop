@@ -69,7 +69,7 @@
 <p>The caller's configuration entries remain inputs. An appended entry counts when forced, named by the command or an input, or when its scan is incomplete. It also counts for an environment dump or changed-unit hook unless explicitly ignored. An invalid or overflowing <code>GIT_CONFIG_COUNT</code> is left unchanged.</p>
 
 <h3 id="command-ci-totals">CI totals</h3>
-<p>For <a href="privacy.html#totals">CI totals</a>, a direct GitHub Actions report can include <code>baseline_ms</code>, the estimated time to run the wrapped commands without Stoop. Use <code>stoop report --dry-run</code> to inspect the pending report. If a skip has no recorded duration, the report omits the baseline and still includes the job's counts and net savings.</p>
+<p>For <a href="privacy.html#totals">CI totals</a>, a direct GitHub Actions report can include <code>baseline_ms</code> (Full) and <code>work_ms</code> (Stooped). If a skip has no recorded duration, the job still contributes its counts but stays out of the comparison. Use <code>stoop report --dry-run</code> to inspect the pending report.</p>
 <h2 id="ci-report">Read a CI run</h2>
 <p>Available in Stoop 0.19.0 and later. The source runs may use older versions. Their logs determine which measurements the report can show.</p>
 <p>Use <code>stoop report ci</code> to see which jobs started, which commands ran and which proofs Stoop reused. Give it the first GitHub Actions run ID and, optionally, a later run from the same repository. Append <code>:ATTEMPT</code> to select an attempt. The command reads GitHub with <code>gh</code> and never reruns the checks.</p>
@@ -80,9 +80,14 @@
   <li>Matching command scope and key across runs shows the same command identity, not which pass was used. Different durations do not establish a speedup.</li>
   <li>Coverage is partial or unavailable when totals or command lines are missing. A job still running counts as started, but its work is not counted yet.</li>
 </ul>
-<p>Open the file in a browser. It works offline. Jobs that started and then skipped every command still used a runner. The plan view separates those from decisions made before startup. Missing logs can leave individual timings or decisions unknown. The sum of parallel job times is not elapsed workflow time.</p>
-<p>Time saved is an estimate from prior command durations. A verified omission contributes its recorded command time only if the check never ran. A skip inside a job contributes the earlier duration less the cost of the skip. If both appear, Stoop counts the work once.</p>
-<p>An ambiguous match or incomplete rerun gets no planner credit. The dashed shadow projection stays out of the total. Setup and time waiting for runners are excluded.</p>
+<p>Open the file in a browser. It works offline. The bars compare the same commands on both sides:</p>
+<ul>
+  <li><strong>Full</strong> estimates the work if every command ran. It uses the recorded runtime for a skip and the command's own duration for a full run.</li>
+  <li><strong>Stooped</strong> counts the work that ran. A skip counts as zero. If another runner finishes first, the interrupted command counts only the work it did.</li>
+  <li><strong>Saved</strong> is Full minus Stooped. Neither side counts lookup, restore or replay time.</li>
+</ul>
+<p>A 12-second test that runs in full saves nothing. Skipping it saves 12 seconds. Stopping it after 2 seconds saves 10. A missing timing leaves the command out of both bars.</p>
+<p>Parallel commands add up independently. The bars exclude runner setup and queue time. The planner gets credit only for work that never ran, so the same skip cannot count twice.</p>
 <h3 id="ci-report-offline">Save the evidence</h3>
 <p>To save evidence and render it again without contacting GitHub:</p>
 <pre><code>stoop report ci --repo "$REPO" --run "$RUN" --format json --output ci.json
@@ -295,9 +300,9 @@ stoop report ci --input ci.json --output run.html</code></pre>
     <tr><td><code>STOOP_JOB_TEMP</code></td><td>A private temporary directory for this job when <code>RUNNER_TEMP</code> is absent. Use the same directory for start, flush and stop.</td></tr>
     <tr><td><code>STOOP_PASS_TOKEN</code></td><td>A provider-issued OIDC token for the service origin. Supply it to <code>stoop relay start</code> outside GitHub Actions, then unset it. Never put the token on the command line.</td></tr>
     <tr><td><code>STOOP_NO_RECORD=1</code></td><td>Same check role as <code>--no-record</code>: check for a skip, then run a miss without recording.</td></tr>
-    <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>On a failed run that may record, drop the key's previous local proofs. Without the switch, a failed forced run that matched a proof also drops them; other failed runs retain them.</td></tr>
+    <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>On a failed recording run, drop all local proofs for that command key, including other input versions. The Action leaves this choice to you.</td></tr>
     <tr><td>Forced runs</td><td><code>STOOP_FULL</code> forces a run. A matching proof that would restore outputs counts as a match.</td></tr>
-    <tr><td>Dropping proofs</td><td>The action sets the switch in the record role when the binary is in on mode. The check role and off mode keep proofs.</td></tr>
+    <tr><td>Contradictions</td><td>A failure on matching inputs invalidates that pass. A different command failing in the same workflow does not.</td></tr>
     <tr><td>Cleanup refusal</td><td>After a lookup timeout, cleanup still waits for the key lock with a bound. If cleanup cannot remove a proof, stoop reports that it marked the key refused; <code>stoop forget KEY</code> clears the refusal in the same store.</td></tr>
     <tr><td>Marker failure</td><td>If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.</td></tr>
     <tr><td><code>STOOP_STORE_STATE</code></td><td>Label the summary's store state: <code>restored</code>, <code>verified</code>, <code>untrusted</code>, <code>cold</code> or <code>none</code>. The action sets it.</td></tr>

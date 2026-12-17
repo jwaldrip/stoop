@@ -6,10 +6,30 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {install, runBinary} from './lib/install.js';
 import {childEnv} from './lib/child-env.js';
-import {executions, publishHosted} from './lib/hosted-publish.js';
+import {comparisonOf, executions, publishHosted} from './lib/hosted-publish.js';
 
 const integer = (value) => Number.isSafeInteger(value) && value >= 0;
 const count = (value) => integer(value) ? value : null;
+
+function duration(ms) {
+  if (ms < 1000) return `${ms} ms`;
+  if (ms < 60000) return `${ms / 1000} s`;
+  return `${Math.floor(ms / 60000)} m ${ms % 60000 / 1000} s`;
+}
+
+function comparisonLines(pair) {
+  if (!pair?.matched) {
+    return [`Full / Stooped / Saved: no paired command timings available.${pair?.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ''}`, ''];
+  }
+  return [
+    '| Full (estimate) | Stooped | Saved |',
+    '| ---: | ---: | ---: |',
+    `| ${duration(pair.without_ms)} | ${duration(pair.with_ms)} | ${duration(pair.without_ms - pair.with_ms)} |`, '',
+    `Command work for ${pair.matched} ${pair.matched === 1 ? 'command' : 'commands'} with both timings.` +
+      (pair.unmatched ? ` Missing pairs: ${pair.unmatched}.` : '') +
+      ' Commands that ran have the same work on both sides; wrapper overhead is excluded.', '',
+  ];
+}
 
 // Only fixed strings and validated numbers reach the job summary.
 export function summaryFor(document, repo, runId, attempt, artifactId, artifactRunId = runId, isCurrentRun = true) {
@@ -42,18 +62,21 @@ export function summaryFor(document, repo, runId, attempt, artifactId, artifactR
     }
   }
   if (coverage.pending !== run.pending) throw new Error('invalid pending count');
-  const prefix = savings.unknown ? 'At least ' : '';
+  const pair = comparisonOf(run);
   const lines = [
     '## Stoop CI report', '',
+    ...comparisonLines(pair),
+    `[Download HTML and JSON](https://github.com/${repo}/actions/runs/${artifactRunId}/artifacts/${artifactId})`, '',
+    '<details><summary>Jobs and evidence</summary>', '',
     `Jobs: ${run.jobs.length} total, ${coverage.complete} complete, ${coverage.partial} partial, ${coverage.unavailable} unavailable, ${coverage.untracked} untracked, ${coverage['not-run']} not run.`,
-    run.pending ? `${run.pending} jobs still running${isCurrentRun ? ', including this one' : ''}.` : '0 jobs still running.',
-    `Observed commands${missingTotals ? ' (incomplete counts)' : ''}: ${totals.commands} total, ${totals.ran} ran, ${totals.skipped} skipped, ${totals.recorded} recorded, ${totals.failed} failed, ${totals.would_skip} would skip.`,
-    `${prefix}saved: ${savings.realized_ms} ms (${savings.planner_ms} ms planner, ${savings.post_launch_ms} ms after launch).`,
-    `${prefix}would save: ${savings.projected_ms} ms.`,
+    ...(run.pending ? [`${run.pending} ${run.pending === 1 ? 'job' : 'jobs'} still running${isCurrentRun ? ', including this one' : ''}.`] : []),
+    `Observed commands${missingTotals ? ' (incomplete counts)' : ''}: ${totals.commands} total, ${totals.ran} ran, ${totals.skipped} skipped, ${totals.recorded} recorded, ${totals.failed} failed.`,
+    ...(savings.projected_ms ? [`Historical projection: ${duration(savings.projected_ms)}. Excluded from savings.`] : []),
+    ...(totals.would_skip ? [`Historical skip predictions: ${totals.would_skip}.`] : []),
     `Unknown durations: ${savings.unknown}; unverified: ${savings.unverified}; conflicts: ${savings.conflicts}; overlapping commands: ${savings.overlap_commands}.`,
-    '', `[Download HTML and JSON](https://github.com/${repo}/actions/runs/${artifactRunId}/artifacts/${artifactId})`, '',
+    '', '</details>', '',
   ];
-  return {text: lines.join('\n'), partial: missingTotals || coverage.partial + coverage.unavailable + coverage.untracked > 0 || savings.unknown + savings.unverified + savings.conflicts > 0};
+  return {text: lines.join('\n'), partial: !pair?.matched || Boolean(pair.unmatched) || missingTotals || coverage.partial + coverage.unavailable + coverage.untracked > 0 || savings.unknown + savings.unverified + savings.conflicts > 0};
 }
 
 export async function ciReport({env, coreApi, artifact, installer = install, execute = runBinary, publisher = publishHosted, fetcher = fetch}) {

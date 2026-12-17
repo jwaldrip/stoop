@@ -2043,6 +2043,8 @@ struct Runtime {
     matched_proof: bool,
     matched: Option<u64>,
     matched_signature: Option<String>,
+    failure_signature: Option<String>,
+    hook_mode: bool,
     pass_unauthenticated: bool,
     #[cfg(unix)]
     pass_preflight: PassPreflight,
@@ -2506,6 +2508,23 @@ fn drop_failed_proofs_locked(store: &Store, key: &str) -> Result<usize, String> 
     }
 }
 
+fn invalidate_failure_locked(
+    store: &Store,
+    key: &str,
+    signature: Option<&str>,
+    hard_purge: bool,
+) -> Result<usize, String> {
+    if hard_purge {
+        return drop_failed_proofs_locked(store, key);
+    }
+    match signature {
+        Some(signature) => store
+            .forget_signature_locked(key, signature)
+            .map_err(|error| error.to_string()),
+        None => Ok(0),
+    }
+}
+
 fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     o.no_record |= env_switch("STOOP_NO_RECORD", true) || o.identity_error.is_some();
     let off = env_switch("STOOP_OFF", true) && !explain;
@@ -2549,23 +2568,42 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             eprintln!("::warning title=stoop would-skip-failed::{message}");
         }
     }
-    #[cfg(unix)]
-    if may_record
-        && !runtime.pass_unauthenticated
-        && shareable_key
-        && runtime.launched
+    let failure_signature = if runtime.launched
         && outcome.status != 0
         && runtime.exit_kind == trace::ExitKind::Exited
     {
-        if let (Some(client), Some(signature)) = (
-            crate::pass::Client::configured(),
-            runtime.matched_signature.as_deref(),
-        ) {
-            if let Err(error) = client.contradict(&outcome.key, signature) {
+        runtime
+            .matched_signature
+            .as_deref()
+            .or(runtime.failure_signature.as_deref())
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    if may_record && !runtime.pass_unauthenticated && shareable_key && (!runtime.hook_mode || full)
+    {
+        if let Some(signature) = failure_signature {
+            // Only generated shell keys may be exposed in a CI receipt.
+            if env_switch("GITHUB_ACTIONS", true)
+                && outcome.key.strip_prefix("sh-").is_some_and(|hex| {
+                    hex.len() == 20
+                        && hex
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            {
                 eprintln!(
-                    "stoop: could not publish contradiction: {}; continuing",
-                    safe(&error.to_string())
+                    "stoop: ci-fail-v1 {}",
+                    serde_json::json!({"key": outcome.key, "signature": signature})
                 );
+            }
+            if let Some(client) = crate::pass::Client::configured() {
+                if let Err(error) = client.contradict(&outcome.key, signature) {
+                    eprintln!(
+                        "stoop: could not publish contradiction: {}; continuing",
+                        safe(&error.to_string())
+                    );
+                }
             }
         }
     }
@@ -2573,8 +2611,8 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     if may_record
         && !runtime.pass_unauthenticated
         && runtime.launched
-        && ((outcome.status != 0 && (drop_on_failure || matched_failure || full))
-            || (full && runtime.lookup_timed_out))
+        && (!runtime.hook_mode || full || drop_on_failure)
+        && (outcome.status != 0 || (full && runtime.lookup_timed_out))
     {
         if let Some(path) = runtime.store.take() {
             let store = Store::new(path);
@@ -2593,7 +2631,16 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                         store.lock_key(&outcome.key)
                     };
                     match guard {
-                        Ok(_guard) => drop_failed_proofs_locked(&store, &outcome.key),
+                        // A forced run with an unreadable restore or incomplete
+                        // lookup cannot safely identify which variant it refuted.
+                        Ok(_guard) => invalidate_failure_locked(
+                            &store,
+                            &outcome.key,
+                            failure_signature,
+                            drop_on_failure
+                                || (full
+                                    && (runtime.lookup_timed_out || failure_signature.is_none())),
+                        ),
                         Err(error) => Err(error.to_string()),
                     }
                 }
@@ -2686,7 +2733,8 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     } else {
         set_launch_state(LaunchState::Idle);
     }
-    if measure_allowed && (runtime.compared || always) {
+    // A failed relay preflight still runs the command, before comparison.
+    if measure_allowed && (runtime.compared || always || runtime.pass_unauthenticated) {
         outcome.measure = if explain && !caller_skips {
             Measure::Overhead
         } else {
@@ -3288,6 +3336,7 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         runtime.key.clone_from(&key);
         runtime.plain_argv.clone_from(&o.argv);
         runtime.store = Some(store_path.clone());
+        runtime.hook_mode = hook.is_some();
     });
     set_launch_state(LaunchState::Deciding {
         plain_argv: o.argv.clone(),
@@ -6353,15 +6402,6 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
         return peer::race::finish(cx, key, &signature, &trace, &ignore, &real_root);
     }
     let status = trace.status;
-    if status != 0 {
-        return Outcome {
-            status,
-            key,
-            measure: Default::default(),
-            report: Report::default(),
-            how: How::Failed,
-        };
-    }
     #[cfg(unix)]
     if !peer::shell_unchanged(cx) {
         eprintln!("stoop: shell script changed during the run; not recorded or shared");
@@ -6588,6 +6628,56 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                 restore: None,
                 log: None,
             };
+            if status != 0 {
+                // Failed work is never captured or saved. Use only a complete normal trace;
+                // output restoration changes the signature and cannot be inferred here.
+                let log_plannable = match &log {
+                    Some(Ok(body)) if !body.is_empty() => {
+                        if prepare_log(o, body).is_ok() {
+                            proof
+                                .unplannable
+                                .push(crate::log::LOG_UNPLANNABLE.to_owned());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Some(Err(_)) => false,
+                    _ => true,
+                };
+                let no_output_capture = o.restore.is_empty()
+                    && (!o.derive_outputs
+                        || o.resolved_outputs.as_ref().is_some_and(|outputs_store| {
+                            let stores = [
+                                store.path(),
+                                outputs_store.path.as_path(),
+                                outputs_store.read_path.as_path(),
+                            ];
+                            crate::outputs::derive(&real_root, &trace, &stores, &ignore)
+                                .is_ok_and(|roots| roots.is_empty())
+                        }));
+                if trace.exit_kind == trace::ExitKind::Exited
+                    && hook.is_none()
+                    && log_plannable
+                    && no_output_capture
+                    && store.stats_checked(&key).is_ok_and(|previous| {
+                        stale_stat(&stats, &proof.inputs, &previous).is_none()
+                    })
+                    && serde_json::to_vec(&proof)
+                        .is_ok_and(|bytes| bytes.len() as u64 <= crate::pass::MAX_BLOB_SIZE)
+                {
+                    RUNTIME.with(|runtime| {
+                        runtime.borrow_mut().failure_signature = Some(proof.signature(&key));
+                    });
+                }
+                return Outcome {
+                    status,
+                    key,
+                    measure: Default::default(),
+                    report: Report::default(),
+                    how: How::Failed,
+                };
+            }
             // The log joins the proof before the outputs are captured: a captured set's manifest
             // binds the proof's identity, and the log's reason to be unplanned is part of it. The
             // object itself goes into the store after the capture, which holds the store until the
@@ -11562,6 +11652,57 @@ mod lookup_deadline_tests {
             .write(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(path);
+    }
+
+    #[test]
+    fn failure_invalidation_scopes_known_and_leaves_unknown_unchanged() {
+        let root = std::env::temp_dir().join(format!("stoop-failure-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(root.clone());
+        let a: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {"ID": "a"}, "inputs": []
+        }))
+        .unwrap();
+        let b: Proof = serde_json::from_value(serde_json::json!({
+            "created": 1, "argv": [], "env": {"ID": "b"}, "inputs": []
+        }))
+        .unwrap();
+        store.save("k", a.clone()).unwrap();
+        store.save("sibling", b.clone()).unwrap();
+        let guard = store.lock_key("k").unwrap();
+        assert_eq!(
+            invalidate_failure_locked(&store, "k", Some(&b.signature("k")), false).unwrap(),
+            0
+        );
+        drop(guard);
+        assert_eq!(
+            store.load_checked("k").unwrap()[0].signature("k"),
+            a.signature("k")
+        );
+        let guard = store.lock_key("k").unwrap();
+        assert_eq!(
+            invalidate_failure_locked(&store, "k", Some(&a.signature("k")), false).unwrap(),
+            1
+        );
+        drop(guard);
+        assert!(store.load_checked("k").unwrap().is_empty());
+        assert_eq!(store.load_checked("sibling").unwrap().len(), 1);
+        store.save("k", a).unwrap();
+        let guard = store.lock_key("k").unwrap();
+        invalidate_failure_locked(&store, "k", None, false).unwrap();
+        drop(guard);
+        assert!(!store.is_refused("k").unwrap());
+        assert_eq!(store.load_checked("k").unwrap().len(), 1);
+        assert_eq!(store.load_checked("sibling").unwrap().len(), 1);
+
+        let guard = store.lock_key("sibling").unwrap();
+        assert_eq!(
+            invalidate_failure_locked(&store, "sibling", None, true).unwrap(),
+            1
+        );
+        drop(guard);
+        assert!(store.load_checked("sibling").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

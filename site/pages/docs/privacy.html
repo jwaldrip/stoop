@@ -40,7 +40,7 @@
   <li>Checks, skips, skips without a recorded duration, time saved and Stoop's overhead.</li>
   <li>The largest single saving, the age of the oldest proof used for a skip and the number of inputs checked.</li>
   <li>A random report ID, an update sequence and a project identifier. The identifier is an unsalted hash of the host, owner and repository name. Someone who guesses the name can reproduce it.</li>
-  <li>When every check has timing, a direct report to the Stoop collector can include <code>baseline_ms</code>. This single number adds the measured durations of commands that ran and the recorded durations of commands that skipped.</li>
+  <li>When every check has timing, a direct report to the Stoop collector can include <code>baseline_ms</code> (Full) and <code>work_ms</code> (Stooped). These are totals for the job, with no individual timings.</li>
 </ul>
 <p>Job counts include no command names, paths or output. GitHub's OIDC token can identify the repository, workflow, branch, commit and actor. The collector verifies the token and checks the project identifier. It keeps neither the token, its claims nor the submitted project identifier. A valid token identifies the sender; the sender can still exaggerate a saving.</p>
 <h3 id="retention">What the collector keeps</h3>
@@ -54,12 +54,13 @@
 </dl>
 
 <h2 id="totals">How the homepage counts savings</h2>
-<p>The <a href="../#totals">homepage</a> shows the last 30 UTC days and the period since launch. Every accepted job counts toward net hours and checks, including the repository's first day. The repository count covers everyone who reported during the 30-day window.</p>
+<p>The <a href="../#totals">homepage</a> counts checks over the last 30 UTC days and since launch. The time comparison includes only jobs that reported both totals. Each period shows how many qualified.</p>
 <ol class="steps">
-  <li><strong>Match the jobs.</strong> For the percentage, use only jobs that supplied complete timings. Each period shows how many qualified.</li>
-  <li><strong>Subtract overhead.</strong> Take the time skips saved in those jobs and subtract Stoop's own time. A negative result means Stoop cost more time than it saved.</li>
-  <li><strong>Divide by the baseline.</strong> Use the sum of those same jobs' <code>baseline_ms</code> values. Longer commands carry more weight. With no positive baseline the page shows no percentage.</li>
+  <li><strong>Full.</strong> Add the runtimes of commands that ran and the recorded durations of commands that skipped. For an early exit, use at least the time the command already ran.</li>
+  <li><strong>Stooped.</strong> Add the command work that actually ran. A skip contributes zero. Neither side includes lookup, restore or replay time.</li>
+  <li><strong>Saved.</strong> Subtract Stooped from Full. Divide the difference by Full for the percentage. With no positive baseline, the page shows no percentage.</li>
 </ol>
+<p>The global figures come from reporting jobs. Only individual run reports can also count work the planner prevented from starting.</p>
 <p>Parallel commands each contribute their own time. A workflow with two jobs running side by side can save more command time than the clock on the workflow shows.</p>
 <h3 id="refresh">When the figures change</h3>
 <p>The page reads <code>/v1/totals</code> on load, 15 seconds after each response while visible, and when you return. It shows when the collector counted the results and marks the last reading stale if a refresh fails.</p>
@@ -81,7 +82,8 @@
 <p>Each publication sends one summary per attempt to <code>reports.stoop.build</code>. The report address uses <code>OWNER/REPO</code>. The service stores a hash for name lookup and gets branch and workflow labels from GitHub when you view the report.</p>
 <ul>
   <li>Numeric repository, owner, installation, workflow and run identifiers, commit SHA, event and ref categories, and PR number when known.</li>
-  <li>Timestamps, outcome, counts and durations. The cost and carbon inputs stay in your browser.</li>
+  <li>Timestamps, outcome, counts and durations. The time comparison includes totals for commands with both timings and counts of commands with and without a pair.</li>
+  <li>Estimated cost avoided, rate table version and time with and without a known price. Runner names, labels and groups stay out of the upload. Power and grid inputs stay in your browser.</li>
   <li>Only with <code>publish-commands: 'true'</code>: individual decisions, timings and a truncated, repository-specific hash of each command key. These hashes link repeated commands. Anyone who guesses a key and knows the repository ID can check the guess.</li>
 </ul>
 <p>The payload excludes raw command keys, scripts, file paths, logs and output. Set <code>DO_NOT_TRACK=1</code> on the reporter to block publication. <code>STOOP_REPORT=off</code> controls job metrics separately.</p>

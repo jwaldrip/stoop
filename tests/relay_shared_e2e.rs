@@ -25,7 +25,37 @@ struct FakeService {
     corrupt: Arc<Mutex<Option<String>>>,
     reservation_status: Arc<AtomicU16>,
     find_status: Arc<AtomicU16>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    candidate_status: Arc<AtomicU16>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    blob_get_status: Arc<AtomicU16>,
     candidate_requests: Arc<Mutex<Vec<Value>>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    candidate_events: Arc<Mutex<Vec<(String, u16, usize)>>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    published_passes: Arc<Mutex<Vec<(String, String, String)>>>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    blob_get_requests: Arc<AtomicU64>,
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pass_publish_requests: Arc<AtomicU64>,
     candidate_contested: Arc<AtomicBool>,
     contradiction_requests: Arc<Mutex<Vec<Value>>>,
     log_hash: Arc<Mutex<Option<String>>>,
@@ -47,8 +77,20 @@ impl FakeService {
         let server_reservation_status = Arc::clone(&reservation_status);
         let find_status = Arc::new(AtomicU16::new(0));
         let server_find_status = Arc::clone(&find_status);
+        let candidate_status = Arc::new(AtomicU16::new(0));
+        let server_candidate_status = Arc::clone(&candidate_status);
+        let blob_get_status = Arc::new(AtomicU16::new(0));
+        let server_blob_get_status = Arc::clone(&blob_get_status);
         let candidate_requests = Arc::new(Mutex::new(Vec::new()));
         let server_candidate_requests = Arc::clone(&candidate_requests);
+        let candidate_events = Arc::new(Mutex::new(Vec::new()));
+        let server_candidate_events = Arc::clone(&candidate_events);
+        let published_passes = Arc::new(Mutex::new(Vec::new()));
+        let server_published_passes = Arc::clone(&published_passes);
+        let blob_get_requests = Arc::new(AtomicU64::new(0));
+        let server_blob_get_requests = Arc::clone(&blob_get_requests);
+        let pass_publish_requests = Arc::new(AtomicU64::new(0));
+        let server_pass_publish_requests = Arc::clone(&pass_publish_requests);
         let candidate_contested = Arc::new(AtomicBool::new(false));
         let server_candidate_contested = Arc::clone(&candidate_contested);
         let contradiction_requests = Arc::new(Mutex::new(Vec::new()));
@@ -114,9 +156,13 @@ impl FakeService {
                         }
                     }
                     ("POST", "/v1/blobs:get") => {
+                        server_blob_get_requests.fetch_add(1, Ordering::AcqRel);
                         let request = parsed();
                         let hash = request["hash"].as_str().unwrap();
-                        if blobs.contains_key(hash) {
+                        let status = server_blob_get_status.load(Ordering::Acquire);
+                        if status != 0 {
+                            (status, Vec::new())
+                        } else if blobs.contains_key(hash) {
                             (
                                 200,
                                 serde_json::to_vec(
@@ -153,7 +199,17 @@ impl FakeService {
                             .lock()
                             .unwrap()
                             .push(request.clone());
+                        let status = server_candidate_status.load(Ordering::Acquire);
                         let key = request["key"].as_str().unwrap();
+                        if status != 0 {
+                            server_candidate_events.lock().unwrap().push((
+                                key.to_owned(),
+                                status,
+                                0,
+                            ));
+                            reply(&mut stream, status, b"");
+                            continue;
+                        }
                         let after = request["cursor"].as_str();
                         let mut rows: Vec<Value> = passes.iter()
                             .filter(|pass| pass["key"].as_str() == Some(key))
@@ -168,6 +224,11 @@ impl FakeService {
                             }))
                             .collect();
                         rows.sort_by(|a, b| a["signature"].as_str().cmp(&b["signature"].as_str()));
+                        server_candidate_events.lock().unwrap().push((
+                            key.to_owned(),
+                            200,
+                            rows.len(),
+                        ));
                         let next_cursor = if rows.len() > 16 {
                             rows.truncate(16);
                             rows.last().map(|row| row["signature"].clone())
@@ -221,6 +282,7 @@ impl FakeService {
                         }
                     }
                     ("PUT", "/v1/passes") => {
+                        server_pass_publish_requests.fetch_add(1, Ordering::AcqRel);
                         let envelope = parsed();
                         let proof = envelope["proof_hash"].as_str().unwrap();
                         let pathset = envelope["pathset"]["blob_hash"].as_str().unwrap();
@@ -235,6 +297,17 @@ impl FakeService {
                                     *server_log_hash.lock().unwrap() = Some(hash.to_owned());
                                 }
                             }
+                            server_published_passes.lock().unwrap().push((
+                                envelope["key"].as_str().unwrap_or("<missing>").to_owned(),
+                                envelope["signature"]
+                                    .as_str()
+                                    .unwrap_or("<missing>")
+                                    .to_owned(),
+                                envelope["proof_hash"]
+                                    .as_str()
+                                    .unwrap_or("<missing>")
+                                    .to_owned(),
+                            ));
                             passes.push(envelope);
                             (204, Vec::new())
                         }
@@ -277,7 +350,37 @@ impl FakeService {
             corrupt,
             reservation_status,
             find_status,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            candidate_status,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            blob_get_status,
             candidate_requests,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            candidate_events,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            published_passes,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            blob_get_requests,
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            pass_publish_requests,
             candidate_contested,
             contradiction_requests,
             log_hash,
@@ -425,7 +528,7 @@ impl Fixture {
     }
 
     fn cli(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_stoop"));
+        let mut command = support::stoop();
         command
             .clear_stoop_env()
             .env("PATH", "/usr/bin:/bin")
@@ -483,10 +586,20 @@ impl Fixture {
         (pathset_hash, proof_hash, content)
     }
 
+    fn reporting_cli(&self) -> Command {
+        let mut cmd = self.cli();
+        cmd.env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_REPOSITORY", "owner/repo")
+            .env("STOOP_REPORT", "end")
+            .env("STOOP_REPORT_URL", "http://127.0.0.1:1/v1/reports");
+        cmd
+    }
+
     fn run(&self, root: &Path) -> Output {
-        self.cli()
+        self.reporting_cli()
             .current_dir(root)
-            // About the pass crossing the relay, not about a log: a pass carries none yet.
+            // This case checks the pass and counters independently of output replay.
             .env("STOOP_NO_OUTPUTS", "1")
             .args([
                 "run",
@@ -740,6 +853,194 @@ fn fixed_token_replays_logs_and_outputs_in_cold_stores() {
 }
 
 #[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::{Child, Stdio};
+    use std::time::Instant;
+
+    const SCRIPT: &str = "cat input >/dev/null; read -r -t 60 gate < ../gate || exit 73; if test \"$gate\" = fail; then exit 7; fi; mkdir -p out; cat input > out/value; printf 'winner stdout\\n'; printf 'winner stderr\\n' >&2";
+
+    struct Job<'a> {
+        fixture: &'a Fixture,
+        root: PathBuf,
+        script: PathBuf,
+    }
+    impl<'a> Job<'a> {
+        fn new(fixture: &'a Fixture, input: &str) -> Self {
+            let root = fixture.root.join("checkout");
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("input"), input).unwrap();
+            let script = fixture.root.join("step.sh");
+            fs::write(&script, SCRIPT).unwrap();
+            let gate =
+                std::ffi::CString::new(fixture.root.join("gate").as_os_str().as_encoded_bytes())
+                    .unwrap();
+            assert_eq!(unsafe { libc::mkfifo(gate.as_ptr(), 0o600) }, 0);
+            Self {
+                fixture,
+                root,
+                script,
+            }
+        }
+
+        fn start(&self) -> (Child, fs::File) {
+            let mut child = self
+                .fixture
+                .cli()
+                .current_dir(&self.root)
+                .args(["sh", "--root", ".", "--restore", "out"])
+                .arg(&self.script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(self.fixture.root.join("gate"))
+                {
+                    Ok(gate) => return (child, gate),
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {}
+                    Err(error) => panic!("open gate: {error}"),
+                }
+                if child.try_wait().unwrap().is_some() || Instant::now() >= end {
+                    let _ = child.kill();
+                    panic!("command did not reach gate: {:?}", child.wait_with_output());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    fn wait_for(mut condition: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !condition() {
+            if Instant::now() >= end {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    let service = FakeService::start();
+    let a = Fixture::start_with(&service.origin, true);
+    let b = Fixture::start_with(&service.origin, true);
+    let c = Fixture::start_with(&service.origin, true);
+    let d = Fixture::start_with(&service.origin, true);
+    let failed = Job::new(&a, "failure");
+    let loser = Job::new(&b, "same");
+    let different = Job::new(&c, "different");
+    let winner = Job::new(&d, "same");
+
+    // Both watchers begin with an empty index. A failed producer with different
+    // inputs cannot stop either peer, even though it ran the same command.
+    let (mut losing, hold_loser) = loser.start();
+    let (mut mismatching, mut release_different) = different.start();
+    let (failing, mut release_failure) = failed.start();
+    release_failure.write_all(b"fail\n").unwrap();
+    let failure = failing.wait_with_output().unwrap();
+    assert!(!failure.status.success(), "{failure:?}");
+    let after_failure = service.candidate_requests.lock().unwrap().len();
+    assert!(wait_for(|| service.candidate_requests.lock().unwrap().len() >= after_failure + 2),
+        "watchers did not revisit the empty index after the failed producer: events={:?}, loser={:?}, mismatch={:?}",
+        *service.candidate_events.lock().unwrap(), losing.try_wait().unwrap(), mismatching.try_wait().unwrap());
+    assert!(losing.try_wait().unwrap().is_none());
+    assert!(mismatching.try_wait().unwrap().is_none());
+
+    // A metadata outage must not be mistaken for an empty or unchanged index.
+    let (winning, mut release_winner) = winner.start();
+    service.candidate_status.store(503, Ordering::Release);
+    release_winner.write_all(b"go\n").unwrap();
+    let recorded = winning.wait_with_output().unwrap();
+    assert!(recorded.status.success(), "{recorded:?}");
+    assert!(
+        String::from_utf8_lossy(&recorded.stderr).contains("stoop: recorded"),
+        "{recorded:?}"
+    );
+    let flushed = d
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(flushed.status.success(), "{flushed:?}");
+    assert!(
+        String::from_utf8_lossy(&flushed.stdout).contains("published 1"),
+        "{flushed:?}"
+    );
+    assert!(losing.try_wait().unwrap().is_none());
+    assert!(mismatching.try_wait().unwrap().is_none());
+
+    // Once metadata returns, fail the proof download transiently. A failed
+    // lookup must retry even when the candidate digest does not change.
+    let before_get = service.blob_get_requests.load(Ordering::Acquire);
+    service.blob_get_status.store(503, Ordering::Release);
+    service.candidate_status.store(0, Ordering::Release);
+    assert!(
+        wait_for(|| service.blob_get_requests.load(Ordering::Acquire) >= before_get + 2),
+        "proof fetch did not retry: before={before_get}, after={}, candidate_events={:?}, published={:?}, loser={:?}, mismatch={:?}",
+        service.blob_get_requests.load(Ordering::Acquire),
+        *service.candidate_events.lock().unwrap(),
+        *service.published_passes.lock().unwrap(),
+        losing.try_wait().unwrap(),
+        mismatching.try_wait().unwrap()
+    );
+    assert!(losing.try_wait().unwrap().is_none());
+    service.blob_get_status.store(0, Ordering::Release);
+    let result = losing.wait_with_output().unwrap();
+    drop(hold_loser);
+    assert!(result.status.success(), "{result:?}");
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("stoop: exited early"), "{stderr}");
+    assert!(!stderr.contains("stoop: recorded"), "{stderr}");
+    assert_eq!(result.stdout, b"winner stdout\n");
+    assert_eq!(stderr.matches("winner stderr").count(), 1, "{stderr}");
+    assert_eq!(fs::read(loser.root.join("out/value")).unwrap(), b"same");
+    let flushed = b
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(flushed.status.success(), "{flushed:?}");
+    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 1);
+
+    // The mismatching workspace remains running and an unchanged candidate
+    // index does not repeatedly fetch old proof blobs.
+    assert!(mismatching.try_wait().unwrap().is_none());
+    let requests = service.candidate_requests.lock().unwrap().len();
+    assert!(
+        wait_for(|| service.candidate_requests.lock().unwrap().len() >= requests + 2),
+        "mismatching watcher did not revisit the candidate index"
+    );
+    let gets = service.blob_get_requests.load(Ordering::Acquire);
+    let requests = service.candidate_requests.lock().unwrap().len();
+    assert!(
+        wait_for(|| service.candidate_requests.lock().unwrap().len() >= requests + 2),
+        "mismatching watcher stopped checking the candidate index"
+    );
+    assert_eq!(service.blob_get_requests.load(Ordering::Acquire), gets);
+    assert!(mismatching.try_wait().unwrap().is_none());
+    release_different.write_all(b"go\n").unwrap();
+    let result = mismatching.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(
+        !String::from_utf8_lossy(&result.stderr).contains("stoop: exited early"),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read(different.root.join("out/value")).unwrap(),
+        b"different"
+    );
+}
+
+#[test]
 fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
     let service = FakeService::start();
     let fixture = Fixture::start(&service.origin);
@@ -785,4 +1086,19 @@ fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
         String::from_utf8_lossy(&changed.stderr)
     );
     assert_eq!(changed.stdout, b"ran");
+
+    // No metrics OIDC token: the reporter gets a single line, not pass data.
+    let report = fixture
+        .reporting_cli()
+        .args(["report", "--quiet"])
+        .output()
+        .unwrap();
+    assert!(report.status.success());
+    let line = std::str::from_utf8(&report.stdout).unwrap().trim();
+    let body: Value =
+        serde_json::from_str(line.strip_prefix("stoop: metrics-v1 ").unwrap()).unwrap();
+    assert_eq!(body["checks"], 3);
+    assert_eq!(body["skipped"], 1);
+    assert!(!line.contains(&service.origin));
+    assert!(!line.contains("input/"));
 }

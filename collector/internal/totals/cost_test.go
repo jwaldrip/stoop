@@ -15,7 +15,8 @@ import (
 
 type countedStore struct {
 	store.Store
-	queries, docs, transactions int
+	queries, docs, transactions                                     int
+	ciChunks, devChunks, splitCounts, firstDayQueries, otherQueries int
 }
 
 type countedTx struct {
@@ -25,6 +26,7 @@ type countedTx struct {
 
 func (tx countedTx) HasDay(from, to string) (bool, error) {
 	tx.parent.queries++
+	tx.parent.otherQueries++
 	return tx.Tx.HasDay(from, to)
 }
 
@@ -37,10 +39,14 @@ func (s *countedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg
 	for n := len(f.Days); n > 0; n -= 15 {
 		s.queries += 5
 		if f.PKey == "" && f.Source == store.CI {
-			s.queries++ // timed CI sums share the same transaction and chunk
+			s.ciChunks++
+			s.queries += 2 // timed and work CI sums share the same transaction and chunk
+		} else {
+			s.devChunks++
 		}
 		if f.PKey == "" && n > 12 {
 			s.queries++ // only the global count of jobs with skips needs a split
+			s.splitCounts++
 		}
 	}
 	return s.Store.Aggregate(ctx, f)
@@ -48,6 +54,7 @@ func (s *countedStore) Aggregate(ctx context.Context, f store.Filter) (store.Agg
 
 func (s *countedStore) ProjectsSince(ctx context.Context, day string) (int64, error) {
 	s.queries++
+	s.otherQueries++
 	return s.Store.ProjectsSince(ctx, day)
 }
 
@@ -63,6 +70,7 @@ func (s *countedStore) Checkpoint(ctx context.Context) (store.Checkpoint, bool, 
 
 func (s *countedStore) FirstDay(ctx context.Context, source store.Source, from, to string) (string, bool, error) {
 	s.queries += 2 // one earliest-day query per established value
+	s.firstDayQueries += 2
 	day, found, err := s.Store.FirstDay(ctx, source, from, to)
 	if found {
 		s.docs++
@@ -157,7 +165,7 @@ func TestRefreshCostDoesNotGrowWithHistory(t *testing.T) {
 				if result.Last30.Jobs != wantWindow || result.Last30.Checks != wantWindow || result.Last30.Developer.Checks != wantWindow || result.Since.Jobs != wantAll || result.Since.Developer.Checks != wantAll {
 					t.Fatalf("refresh=%d result=%+v", refresh, result)
 				}
-				if counted.queries > 55 || counted.transactions > 3 || counted.docs > 29 {
+				if counted.queries > 58 || counted.transactions > 3 || counted.docs > 29 {
 					t.Fatalf("queries=%d transactions=%d docs=%d", counted.queries, counted.transactions, counted.docs)
 				}
 			}
@@ -205,7 +213,7 @@ func TestLongGapSkipsExpiredHistory(t *testing.T) {
 	if result.Last30.Jobs != 30 || result.Since.Jobs != 35 || result.Since.Complete || result.Since.PendingDays != 0 {
 		t.Fatalf("result=%+v", result)
 	}
-	if counted.queries > 55 || counted.transactions > 3 {
+	if counted.queries > 58 || counted.transactions > 3 {
 		t.Fatalf("queries=%d transactions=%d", counted.queries, counted.transactions)
 	}
 }

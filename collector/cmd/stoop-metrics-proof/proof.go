@@ -274,6 +274,11 @@ func (p runner) readTotals(ctx context.Context) (time.Time, error) {
 			(t.Jobs == 0 && *t != (totals.Timed{})) {
 			return time.Time{}, errors.New("invalid timed totals")
 		}
+		if v := w.Work; v != nil && (v.Jobs < 0 || v.Jobs > t.Jobs || v.BaselineMS < 0 ||
+			v.BaselineMS > t.BaselineMS || v.WorkMS < 0 || v.WorkMS > v.BaselineMS ||
+			(v.Jobs == 0 && *v != (totals.Work{}))) {
+			return time.Time{}, errors.New("invalid work totals")
+		}
 	}
 	return checkedFreshTime(doc.AsOf, start, end)
 }

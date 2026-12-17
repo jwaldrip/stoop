@@ -66,12 +66,17 @@ func validCounters(c schema.Counters) bool {
 func ValidTimed(t Timed, a Agg) bool {
 	return t.Jobs >= 0 && t.Jobs <= a.Jobs && t.Checks >= t.Jobs && t.Checks <= a.Counters.Checks &&
 		t.SavedMS >= 0 && t.SavedMS <= a.Counters.SavedMS && t.OverheadMS >= 0 && t.OverheadMS <= a.Counters.OverheadMS &&
-		t.BaselineMS >= t.SavedMS && (t.Jobs != 0 || t == (Timed{}))
+		t.BaselineMS >= t.SavedMS && (t.Jobs != 0 || t == (Timed{})) && ValidWork(t.Work, t)
+}
+
+func ValidWork(w Work, t Timed) bool {
+	return w.Jobs >= 0 && w.Jobs <= t.Jobs && w.BaselineMS >= 0 && w.BaselineMS <= t.BaselineMS &&
+		w.WorkMS >= 0 && w.WorkMS <= w.BaselineMS && (w.Jobs != 0 || w == (Work{}))
 }
 
 func AddTimed(a *Timed, b Timed) error {
-	targets := []*int64{&a.Jobs, &a.Checks, &a.SavedMS, &a.OverheadMS, &a.BaselineMS}
-	values := []int64{b.Jobs, b.Checks, b.SavedMS, b.OverheadMS, b.BaselineMS}
+	targets := []*int64{&a.Jobs, &a.Checks, &a.SavedMS, &a.OverheadMS, &a.BaselineMS, &a.Work.Jobs, &a.Work.BaselineMS, &a.Work.WorkMS}
+	values := []int64{b.Jobs, b.Checks, b.SavedMS, b.OverheadMS, b.BaselineMS, b.Work.Jobs, b.Work.BaselineMS, b.Work.WorkMS}
 	for i := range targets {
 		n, err := sum(*targets[i], values[i])
 		if err != nil {

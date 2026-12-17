@@ -684,12 +684,18 @@ fn matrix_array<'a>(expression: &Value, leg: &'a Value) -> Option<&'a Value> {
     (count > 0 && result.is_array()).then_some(result)
 }
 
-fn runner_platform(runner: &str, declared: &BTreeMap<String, String>) -> Option<String> {
-    let labels: Vec<String> = if runner.starts_with('[') {
-        serde_json::from_str(runner).ok()?
+pub(crate) fn runner_labels(runner: &str) -> Option<Vec<String>> {
+    if runner.starts_with('[') {
+        serde_json::from_str(runner).ok()
+    } else if runner.is_empty() {
+        None
     } else {
-        vec![runner.to_owned()]
-    };
+        Some(vec![runner.to_owned()])
+    }
+}
+
+fn runner_platform(runner: &str, declared: &BTreeMap<String, String>) -> Option<String> {
+    let labels = runner_labels(runner)?;
     if labels.is_empty() {
         return None;
     }

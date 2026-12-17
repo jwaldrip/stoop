@@ -131,11 +131,60 @@ pub(crate) fn settle(outcome: &Outcome, started: Instant, quiet: bool) -> Option
         });
         let _ = writeln!(std::io::stderr(), "stoop: ci-time-v1 {timing}");
     }
+    if !quiet && crate::run::env_switch("GITHUB_ACTIONS", true) {
+        let decision = match (outcome.report.decision, outcome.measure) {
+            (Some(Decision::Skipped), Measure::Skip { .. }) => Some("skip"),
+            (Some(Decision::ExitedEarly), Measure::Skip { .. }) => Some("early"),
+            (Some(_), Measure::Ran { .. }) => Some("run"),
+            _ => None,
+        };
+        if let (Some(decision), Some(work_ms)) = (decision, contribution.and_then(|c| c.work_ms)) {
+            write_command_timing(
+                std::io::stderr(),
+                &outcome.key,
+                decision,
+                contribution.and_then(|c| c.baseline_ms),
+                work_ms,
+            );
+        }
+    }
     contribution
 }
 
+fn write_command_timing(
+    mut log: impl Write,
+    key: &str,
+    decision: &str,
+    full_ms: Option<u64>,
+    work_ms: u64,
+) {
+    #[derive(serde::Serialize)]
+    struct Timing<'a> {
+        key: String,
+        decision: &'a str,
+        full_ms: Option<u64>,
+        work_ms: u64,
+    }
+    let timing = Timing {
+        key: crate::run::safe(key),
+        decision,
+        full_ms,
+        work_ms,
+    };
+    if let Ok(timing) = serde_json::to_string(&timing) {
+        let _ = writeln!(log, "stoop: ci-time-v3 {timing}");
+    }
+}
+
 fn settle_at(outcome: &Outcome, spent: u64, log: Option<impl Write>) -> Option<Contribution> {
-    let contribution = outcome.measure.timed_contribution(spent)?;
+    let mut contribution = outcome.measure.timed_contribution(spent)?;
+    if matches!(outcome.report.decision, Some(Decision::ExitedEarly))
+        && matches!(outcome.measure, Measure::Skip { .. })
+    {
+        let partial = outcome.report.command_ms;
+        contribution.baseline_ms = contribution.baseline_ms.map(|full| full.max(partial));
+        contribution.work_ms = contribution.baseline_ms.map(|_| partial);
+    }
     if let (
         Some(mut log),
         Some(Decision::Skipped | Decision::ExitedEarly),
@@ -288,7 +337,9 @@ fn update(contribution: Contribution) -> Result<(), &'static str> {
             return directory.write(&state);
         }
     }
-    let baseline = contribution.combined_baseline(directory.baseline(&state));
+    let (previous_baseline, previous_work) = directory.timing(&state);
+    let baseline = contribution.combined_baseline(previous_baseline);
+    let work = contribution.combined_work(previous_work);
     let before = state.counters;
     state.counters.add(contribution.counters);
     if state.counters != before {
@@ -296,7 +347,7 @@ fn update(contribution: Contribution) -> Result<(), &'static str> {
     }
     directory.write(&state)?;
     if let Some(baseline) = baseline {
-        let _ = directory.write_timing(&state, baseline);
+        let _ = directory.write_timing(&state, baseline, work);
     }
     Ok(())
 }
@@ -323,8 +374,9 @@ fn preview(quiet: bool) {
         let baseline = endpoint
             .as_ref()
             .filter(|(url, loopback)| url == send::DEFAULT_URL || *loopback)
-            .and_then(|_| directory.baseline(&state));
-        state.body(baseline).ok_or("invalid metrics")
+            .map(|_| directory.timing(&state))
+            .unwrap_or((None, None));
+        state.body(baseline.0, baseline.1).ok_or("invalid metrics")
     })();
     match (body, endpoint) {
         (Ok(body), Some((url, _))) => match send::credentials() {
@@ -384,10 +436,12 @@ fn transmit(explicit: bool, quiet: bool) -> bool {
                 {
                     break;
                 }
-                let baseline = (url == send::DEFAULT_URL || loopback)
-                    .then(|| directory.baseline(&state))
-                    .flatten();
-                let Some(body) = state.body(baseline) else {
+                let (baseline, work) = if url == send::DEFAULT_URL || loopback {
+                    directory.timing(&state)
+                } else {
+                    (None, None)
+                };
+                let Some(body) = state.body(baseline, work) else {
                     break;
                 };
                 let Some(credentials) = send::credentials() else {
@@ -485,7 +539,7 @@ fn print_pending() {
         if state.off || state.seq <= state.acked {
             return Ok(());
         }
-        let body = state.body(None).ok_or("invalid metrics")?;
+        let body = state.body(None, None).ok_or("invalid metrics")?;
         state.off = true;
         directory.mark_off()?;
         directory.write(&state)?;
@@ -498,6 +552,65 @@ fn print_pending() {
 mod tests {
     use super::*;
     use crate::run::{How, Report};
+
+    #[test]
+    fn command_work_pairs_use_actual_execution_time() {
+        let mut outcome = Outcome {
+            status: 0,
+            key: "build".into(),
+            how: How::Skipped {
+                proof: "proof".into(),
+                restored: None,
+            },
+            report: Report::default(),
+            measure: Measure::None,
+        };
+        for (decision, full, partial, spent, expected) in [
+            (
+                Decision::Skipped,
+                Some(180_000),
+                999,
+                5_000,
+                (Some(180_000), Some(0)),
+            ),
+            (
+                Decision::ExitedEarly,
+                Some(180_000),
+                110_000,
+                110_005,
+                (Some(180_000), Some(110_000)),
+            ),
+            (
+                Decision::ExitedEarly,
+                Some(60_000),
+                65_000,
+                65_005,
+                (Some(65_000), Some(65_000)),
+            ),
+            (Decision::ExitedEarly, None, 50, 55, (None, None)),
+        ] {
+            outcome.measure = Measure::Skip {
+                duration_ms: full,
+                age_s: 0,
+                inputs: 0,
+            };
+            outcome.report.decision = Some(decision);
+            outcome.report.command_ms = partial;
+            let c = settle_at(&outcome, spent, None::<std::io::Sink>).unwrap();
+            assert_eq!((c.baseline_ms, c.work_ms), expected);
+        }
+        outcome.measure = Measure::Ran { command_ms: 120 };
+        outcome.report.decision = Some(Decision::Ran);
+        let c = settle_at(&outcome, 150, None::<std::io::Sink>).unwrap();
+        assert_eq!((c.baseline_ms, c.work_ms), (Some(120), Some(120)));
+        outcome.measure = Measure::Overhead;
+        let c = settle_at(&outcome, 150, None::<std::io::Sink>).unwrap();
+        assert_eq!((c.baseline_ms, c.work_ms), (Some(0), Some(0)));
+
+        let mut log = Vec::new();
+        write_command_timing(&mut log, "build", "early", Some(180_000), 110_000);
+        assert_eq!(log, b"stoop: ci-time-v3 {\"key\":\"build\",\"decision\":\"early\",\"full_ms\":180000,\"work_ms\":110000}\n");
+    }
 
     #[test]
     fn savings_log_and_counters_charge_the_same_elapsed_time_once() {

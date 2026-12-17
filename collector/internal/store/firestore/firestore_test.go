@@ -49,7 +49,7 @@ func TestStoredFieldsMatchSchema(t *testing.T) {
 			t.Fatalf("%s fields %v != %v", entry.Collection, got, want)
 		}
 		if len(entry.OptionalFields) > 0 {
-			putTimed(m, store.Timed{Jobs: 1})
+			putTimed(m, store.Timed{Jobs: 1, Work: store.Work{Jobs: 1}})
 			got = got[:0]
 			for key := range m {
 				got = append(got, key)
@@ -61,6 +61,70 @@ func TestStoredFieldsMatchSchema(t *testing.T) {
 				t.Fatalf("%s timed fields %v != %v", entry.Collection, got, want)
 			}
 		}
+	}
+}
+
+func TestWorkDocumentShapes(t *testing.T) {
+	now := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	base := store.Job{
+		ID: "job", PKey: "p", Source: store.CI, Day: "2026-12-02", Seq: 1,
+		AcceptedAt: now, ExpireAt: now.AddDate(0, 0, 35),
+		Counters: schema.Counters{Checks: 2, Skipped: 1, SavedMS: 40, LargestSavedMS: 40},
+	}
+	timed := store.Timed{Jobs: 1, Checks: 2, SavedMS: 40, BaselineMS: 100}
+	for _, w := range []store.Work{{}, {Jobs: 1, BaselineMS: 100, WorkMS: 50}} {
+		t.Run(fmt.Sprint(w.Jobs), func(t *testing.T) {
+			job := base
+			timing := timed
+			timing.Work = w
+			job.Timed = &timing
+			got, err := readJob(job.ID, jobMap(job))
+			if err != nil || got.Timed == nil || *got.Timed != timing {
+				t.Fatalf("round trip=%+v err=%v", got, err)
+			}
+		})
+	}
+	job := base
+	job.Timed = &timed
+	for _, fields := range []map[string]interface{}{
+		{"work_jobs": int64(1)},
+		{"work_jobs": int64(1), "work_baseline_ms": int64(100)},
+		{"work_jobs": int64(1), "work_baseline_ms": int64(100), "work_ms": int64(61)},
+	} {
+		m := jobMap(job)
+		for k, v := range fields {
+			m[k] = v
+		}
+		if _, err := readJob(job.ID, m); err == nil {
+			t.Fatalf("accepted invalid fields: %v", fields)
+		}
+	}
+	aggregate := store.Agg{Jobs: 1, JobsSkipping: 1, Counters: base.Counters, Timed: timed}
+	aggregate.Timed.Work = store.Work{Jobs: 1, BaselineMS: 100, WorkMS: 50}
+	day := store.Day{Date: "2026-12-02", CI: aggregate}
+	if got, err := readDay(day.Date, dayMap(day)); err != nil || got != day {
+		t.Fatalf("day round trip=%+v err=%v", got, err)
+	}
+	cp := store.Checkpoint{Through: day.Date, Folded: 1, CI: aggregate}
+	if got, err := readCheckpoint(checkpointMap(cp)); err != nil || got != cp {
+		t.Fatalf("checkpoint round trip=%+v err=%v", got, err)
+	}
+	partial := dayMap(day)
+	delete(partial, "work_ms")
+	if _, err := readDay(day.Date, partial); err == nil {
+		t.Fatal("accepted partial day work")
+	}
+	partialCheckpoint := checkpointMap(cp)
+	delete(partialCheckpoint, "timed_checks")
+	if _, err := readCheckpoint(partialCheckpoint); err == nil {
+		t.Fatal("accepted work without all timing fields")
+	}
+	m := jobMap(base)
+	for k, v := range map[string]interface{}{"work_jobs": int64(1), "work_baseline_ms": int64(100), "work_ms": int64(0)} {
+		m[k] = v
+	}
+	if _, err := readJob(base.ID, m); err == nil {
+		t.Fatal("accepted work without timing")
 	}
 }
 
@@ -105,6 +169,7 @@ func TestIndexesCoverQueryShapes(t *testing.T) {
 		requireIndex(asc("day"), asc(base), asc("source"), asc("inputs_checked"), asc("overhead_ms"))
 	}
 	requireIndex(asc("day"), asc("established"), asc("source"), asc("timed_baseline_ms"), asc("timed_checks"), asc("timed_jobs"), asc("timed_overhead_ms"), asc("timed_saved_ms"))
+	requireIndex(asc("day"), asc("established"), asc("source"), asc("work_baseline_ms"), asc("work_jobs"), asc("work_ms"))
 }
 
 func TestEmulatorContract(t *testing.T) {
@@ -175,6 +240,8 @@ func TestEmulatorContract(t *testing.T) {
 	if err != nil || globalLegacy.Timed != (store.Timed{}) {
 		t.Fatalf("legacy global timing=%+v err=%v", globalLegacy.Timed, err)
 	}
+	// The mixed reports fall inside the same window as the legacy-only read.
+	storetest.WorkContract(t, db)
 	filter := store.Filter{PKey: "proof", Source: store.CI, Days: days}
 	aggregate, err := db.Aggregate(ctx, filter)
 	if err != nil || aggregate.Jobs != 1 || aggregate.Counters.Checks != 1 {

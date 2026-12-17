@@ -236,7 +236,7 @@ func runReadContract(t *testing.T, db store.Store) {
 	}
 	const counts = `"jobs":3,"jobs_skipping":3,"checks":4,"skipped":3,"skipped_unknown":0,"saved_ms":15300000,"overhead_ms":50000,"net_saved_ms":15250000,"largest_saved_ms":15120000,"longest_unchanged_s":5,"inputs_checked":5,` +
 		`"developer":{"checks":3,"skipped":2,"skipped_unknown":0,"saved_ms":90000,"overhead_ms":10000,"net_saved_ms":80000,"largest_saved_ms":90000,"longest_unchanged_s":17,"inputs_checked":7},` +
-		`"timed":{"jobs":1,"checks":2,"saved_ms":120000,"overhead_ms":30000,"net_saved_ms":90000,"baseline_ms":360000}`
+		`"timed":{"jobs":1,"checks":2,"saved_ms":120000,"overhead_ms":30000,"net_saved_ms":90000,"baseline_ms":360000},"work":{"jobs":0,"baseline_ms":0,"work_ms":0}`
 	want := `{"v":1,"as_of":"2026-12-02T12:00:00Z","last_30_days":{"from":"2026-11-03","to":"2026-12-02","projects":2,` + counts +
 		`},"since_launch":{"from":"2026-11-27","to":"2026-12-02",` + counts + `,"complete":true,"complete_from":"2026-11-27","unverified_days":0,"pending_days":0}}`
 	if totalsBody.Body.String() != want {

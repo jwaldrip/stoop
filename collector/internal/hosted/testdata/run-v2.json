@@ -1,0 +1,11 @@
+{
+  "v": 2,
+  "mode": "private",
+  "run": {"id": 123, "attempt": 2, "workflow_id": 44, "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "event": "pull_request", "ref_kind": "pull_request", "pr_number": 9, "started_at": 1767225600, "updated_at": 1767225660, "conclusion": "success"},
+  "totals": {"jobs": 1, "tracked": 1, "partial": 0, "unavailable": 0, "untracked": 0, "not_run": 0, "pending": 0, "commands": 2, "skipped": 1, "ran": 1, "exited_early": 0, "failed": 0, "command_ms": 50, "lookup_ms": 3, "runner_ms": 2000},
+  "savings": {"realized_ms": 25, "planner_ms": 10, "post_launch_ms": 15, "projected_ms": 12, "overlap_commands": 0, "unknown": 0, "unverified": 0, "conflicts": 0},
+  "commands": [{"cmd": "d0c8a75814f9a00f953ca4d4c4cec0bc", "decision": "run", "ms": 50, "lookup_ms": null, "prior_ms": null, "without_ms": 50, "with_ms": 50}, {"cmd": "5b123baa4682e0c812e5999bf183dfde", "decision": "skip", "ms": null, "lookup_ms": 3, "prior_ms": 15, "without_ms": 15, "with_ms": 0}],
+  "truncated": false,
+  "cost": {"rates": "stoop-rates/1", "usd_micros": 60, "priced_ms": 20, "unpriced_ms": 5, "projected_usd_micros": 20, "projected_priced_ms": 10, "projected_unpriced_ms": 2},
+  "comparison": {"without_ms": 75, "with_ms": 50, "matched": 3, "unmatched": 0}
+}

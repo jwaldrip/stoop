@@ -1220,6 +1220,22 @@ impl Store {
         fs::rename(tmp, path)
     }
 
+    /// Remove only the identity contradicted by a failed command. The caller holds the key lock.
+    pub(crate) fn forget_signature_locked(&self, key: &str, signature: &str) -> io::Result<usize> {
+        let mut proofs = self.load_checked(key)?;
+        let before = proofs.len();
+        proofs.retain(|proof| proof.signature(key) != signature);
+        let removed = before - proofs.len();
+        if removed != 0 {
+            if proofs.is_empty() {
+                self.forget_checked_locked(key)?;
+            } else {
+                self.write_proofs(key, proofs)?;
+            }
+        }
+        Ok(removed)
+    }
+
     /// The stored file, as published to a remote.
     pub fn export(&self, key: &str) -> Option<Vec<u8>> {
         if self.is_refused(key).unwrap_or(true) {
@@ -1821,6 +1837,42 @@ mod tests {
             restore: None,
             log: None,
         }
+    }
+
+    #[test]
+    fn contradiction_removes_only_the_same_signature() {
+        let store = store("contradicted-signature");
+        let a = proof("f:a");
+        let b = proof("f:b");
+        store.save("key", a.clone()).unwrap();
+        store.save("key", b.clone()).unwrap();
+        store.save("sibling", b.clone()).unwrap();
+
+        let guard = store.lock_key("key").unwrap();
+        assert_eq!(
+            store
+                .forget_signature_locked("key", &b.signature("key"))
+                .unwrap(),
+            1
+        );
+        drop(guard);
+        assert_eq!(
+            store.load_checked("key").unwrap()[0].signature("key"),
+            a.signature("key")
+        );
+        assert_eq!(store.load_checked("sibling").unwrap().len(), 1);
+
+        let guard = store.lock_key("key").unwrap();
+        assert_eq!(
+            store
+                .forget_signature_locked("key", &a.signature("key"))
+                .unwrap(),
+            1
+        );
+        drop(guard);
+        assert!(store.load_checked("key").unwrap().is_empty());
+        assert_eq!(store.load_checked("sibling").unwrap().len(), 1);
+        let _ = fs::remove_dir_all(store.path());
     }
 
     /// A proof is named by when it was made and what its first input held.

@@ -6,6 +6,30 @@ import (
 	"time"
 )
 
+func TestStoredVetoOnlyRequiresCompleteReservedShape(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	origin := map[string]interface{}{"run_id": "1", "run_attempt": int64(1)}
+	for _, tc := range []struct {
+		name string
+		data map[string]interface{}
+		veto bool
+		bad  bool
+	}{
+		{"ordinary pass", map[string]interface{}{"pass": map[string]interface{}{}}, false, false},
+		{"valid veto", map[string]interface{}{"veto_only": true, "expire_at": now, "contested_by": origin}, true, false},
+		{"missing expiry", map[string]interface{}{"veto_only": true, "contested_by": origin}, false, true},
+		{"missing origin", map[string]interface{}{"veto_only": true, "expire_at": now}, false, true},
+		{"missing attempt", map[string]interface{}{"veto_only": true, "expire_at": now, "contested_by": map[string]interface{}{"run_id": "1"}}, false, true},
+		{"false marker", map[string]interface{}{"veto_only": false, "expire_at": now, "contested_by": origin}, false, true},
+		{"pass masquerading as veto", map[string]interface{}{"veto_only": true, "expire_at": now, "contested_by": origin, "pass": map[string]interface{}{}}, false, true},
+	} {
+		veto, err := storedVetoOnly(tc.data)
+		if veto != tc.veto || (err != nil) != tc.bad {
+			t.Errorf("%s: veto=%v err=%v", tc.name, veto, err)
+		}
+	}
+}
+
 func TestStoredPassRowsMustCarryExpiryAndContestFields(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {

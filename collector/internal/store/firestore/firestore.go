@@ -78,10 +78,12 @@ func timeField(m map[string]interface{}, name string) (time.Time, bool) {
 var (
 	counterNames = []string{"checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"}
 	timedNames   = []string{"timed_jobs", "timed_checks", "timed_saved_ms", "timed_overhead_ms", "timed_baseline_ms"}
+	workNames    = []string{"work_jobs", "work_baseline_ms", "work_ms"}
 )
 
 func fieldsWithTimed(m map[string]interface{}, names []string) bool {
-	return fields(m, names...) || fields(m, append(append([]string{}, names...), timedNames...)...)
+	timed := append(append([]string{}, names...), timedNames...)
+	return fields(m, names...) || fields(m, timed...) || fields(m, append(timed, workNames...)...)
 }
 
 func putTimed(m map[string]interface{}, t store.Timed) {
@@ -90,6 +92,9 @@ func putTimed(m map[string]interface{}, t store.Timed) {
 	}
 	m["timed_jobs"], m["timed_checks"], m["timed_saved_ms"] = t.Jobs, t.Checks, t.SavedMS
 	m["timed_overhead_ms"], m["timed_baseline_ms"] = t.OverheadMS, t.BaselineMS
+	if t.Work.Jobs != 0 {
+		m["work_jobs"], m["work_baseline_ms"], m["work_ms"] = t.Work.Jobs, t.Work.BaselineMS, t.Work.WorkMS
+	}
 }
 
 func readTimed(m map[string]interface{}) (store.Timed, error) {
@@ -107,6 +112,19 @@ func readTimed(m map[string]interface{}) (store.Timed, error) {
 	}
 	if t.Jobs == 0 {
 		return store.Timed{}, store.ErrBadDoc
+	}
+	if _, ok := m["work_jobs"]; ok {
+		targets := []*int64{&t.Work.Jobs, &t.Work.BaselineMS, &t.Work.WorkMS}
+		for i, name := range workNames {
+			value, ok := intField(m, name)
+			if !ok || value < 0 {
+				return store.Timed{}, store.ErrBadDoc
+			}
+			*targets[i] = value
+		}
+		if t.Work.Jobs == 0 || !store.ValidWork(t.Work, t) {
+			return store.Timed{}, store.ErrBadDoc
+		}
 	}
 	return t, nil
 }
@@ -187,7 +205,9 @@ func readJob(id string, m map[string]interface{}) (store.Job, error) {
 		t, err := readTimed(m)
 		if err != nil || j.Source != store.CI || t.Jobs != 1 || t.Checks != j.Counters.Checks ||
 			t.SavedMS != j.Counters.SavedMS || t.OverheadMS != j.Counters.OverheadMS ||
-			j.Counters.SkippedUnknown != 0 || t.BaselineMS < t.SavedMS || t.BaselineMS > 1_209_600_000 {
+			j.Counters.SkippedUnknown != 0 || t.BaselineMS < t.SavedMS || t.BaselineMS > 1_209_600_000 ||
+			(t.Work.Jobs != 0 && (t.Work.BaselineMS != t.BaselineMS || t.Work.BaselineMS-t.Work.WorkMS < t.SavedMS ||
+				(j.Counters.Skipped == 0 && t.Work.WorkMS != t.Work.BaselineMS))) {
 			return j, store.ErrBadDoc
 		}
 		j.Timed = &t
@@ -580,6 +600,20 @@ func (s *Store) aggregateChunk(ctx context.Context, tx *firestore.Transaction, f
 		for i, name := range timedNames {
 			var ok bool
 			if *targets[i], ok = intField(r.Data(), name); !ok {
+				return out, store.ErrBadDoc
+			}
+		}
+		workQuery := q.NewAggregationQuery()
+		for _, name := range workNames {
+			workQuery = workQuery.WithSum(name, name)
+		}
+		workResult, err := workQuery.Transaction(tx).Get(ctx)
+		if err != nil {
+			return out, err
+		}
+		workTargets := []*int64{&out.Timed.Work.Jobs, &out.Timed.Work.BaselineMS, &out.Timed.Work.WorkMS}
+		for i, name := range workNames {
+			if *workTargets[i], ok = intField(workResult.Data(), name); !ok {
 				return out, store.ErrBadDoc
 			}
 		}

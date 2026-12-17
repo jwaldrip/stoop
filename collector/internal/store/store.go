@@ -53,8 +53,13 @@ type Filter struct {
 	Source Source
 	Days   []string
 }
+type Work struct {
+	Jobs, BaselineMS, WorkMS int64
+}
+
 type Timed struct {
 	Jobs, Checks, SavedMS, OverheadMS, BaselineMS int64
+	Work                                          Work
 }
 
 type Agg struct {

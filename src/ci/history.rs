@@ -65,6 +65,37 @@ fn valid_workflow(path: &str) -> bool {
     })
 }
 
+// Only fixed categories may enter a public plan. Never copy a URL, diagnostic or API body.
+fn request_failure(endpoint: &str, bytes: &[u8]) -> String {
+    let source = if endpoint.ends_with("/logs") {
+        "job log"
+    } else if endpoint.contains("/attempts/") {
+        "job listing"
+    } else if endpoint.contains("/runs?") {
+        "workflow history"
+    } else if endpoint.contains("/actions/runs/") {
+        "run identity"
+    } else if endpoint.contains("/actions/workflows/") {
+        "workflow identity"
+    } else {
+        "repository identity"
+    };
+    let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    let message = body["message"].as_str().unwrap_or_default();
+    let cause = if message.contains("rate limit") || body["status"] == "429" {
+        "rate limited"
+    } else {
+        match body["status"].as_str() {
+            Some("401") => "authentication failed",
+            Some("403") => "access denied",
+            Some("404") => "not found",
+            Some("500" | "502" | "503" | "504") => "service unavailable",
+            _ => "request failed",
+        }
+    };
+    format!("GitHub {source}: {cause}")
+}
+
 // Limit both wall time and response bytes. gh handles authentication and the HTTPS redirect for
 // job logs. The hostname is pinned, no shell or checkout executable is invoked, and no stderr or
 // response content is copied into errors. The reader drains concurrently so a full pipe cannot
@@ -97,7 +128,7 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| "GitHub request failed".to_string())?,
+            .map_err(|_| "could not start GitHub CLI".to_string())?,
     );
     let mut stdout = child.0.stdout.take().ok_or("GitHub request failed")?;
     let (tx, rx) = mpsc::sync_channel(1);
@@ -124,7 +155,7 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
     loop {
         match child.0.try_wait() {
             Ok(Some(status)) if status.success() && bytes.len() <= MAX_BODY => return Ok(bytes),
-            Ok(Some(_)) | Err(_) => return Err("GitHub request failed".into()),
+            Ok(Some(_)) | Err(_) => return Err(request_failure(endpoint, &bytes)),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 let _ = child.0.kill();
@@ -324,7 +355,6 @@ where
             let attempt = num(run, "run_attempt")?;
             let commit = sha(run)?;
             let conclusion = text(run, "conclusion")?;
-            let run_success = conclusion == "success";
             let mut ids = HashSet::new();
             let mut names = HashSet::new();
             let mut fetched = 0usize;
@@ -391,8 +421,7 @@ where
                             step_names.push(step_name.to_owned());
                         }
                     }
-                    let success = run_success
-                        && status == "completed"
+                    let success = status == "completed"
                         && job_conclusion == "success"
                         && steps_success
                         && !step_names.is_empty();
@@ -571,6 +600,28 @@ mod tests {
     }
 
     #[test]
+    fn failed_history_reads_identify_the_stage_without_echoing_private_data() {
+        assert_eq!(
+            request_failure(
+                "/repos/private/repo/actions/workflows/5/runs?status=completed",
+                br#"{"status":"403","message":"API rate limit exceeded for private identity"}"#
+            ),
+            "GitHub workflow history: rate limited"
+        );
+        assert_eq!(
+            request_failure(
+                "/repos/private/repo/actions/runs/9/attempts/2/jobs?page=1",
+                br#"{"status":"403","message":"private diagnostic"}"#
+            ),
+            "GitHub job listing: access denied"
+        );
+        assert_eq!(
+            request_failure("/repos/private/repo", b"<html>private diagnostic</html>"),
+            "GitHub repository identity: request failed"
+        );
+    }
+
+    #[test]
     fn retrieves_jobs_beyond_the_first_page_without_truncation() {
         let mut f = fixtures();
         let make_job = |id: u64| {
@@ -658,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn unsuccessful_run_job_and_steps_never_prove_success() {
+    fn job_success_is_independent_of_workflow_conclusion() {
         let mut f = fixtures();
         jobs(&mut f)["jobs"][0]["conclusion"] = json!("failure");
         assert!(!run(&f, 100_000).unwrap()[0].success);
@@ -675,7 +726,7 @@ mod tests {
         run_list(&mut f)["workflow_runs"][0]["conclusion"] = json!("failure");
         f.get_mut(&format!("/repos/{REPO}/actions/runs/10"))
             .unwrap()["conclusion"] = json!("failure");
-        assert!(!run(&f, 100_000).unwrap()[0].success);
+        assert!(run(&f, 100_000).unwrap()[0].success);
     }
 
     #[test]
@@ -755,7 +806,7 @@ mod tests {
         for id in 10..110 {
             let mut item = f[&format!("/repos/{REPO}/actions/runs/10")].clone();
             item["id"] = json!(id);
-            if id == 11 {
+            if matches!(id, 11 | 12) {
                 item["conclusion"] = json!("failure");
             }
             runs.push(item.clone());
@@ -766,6 +817,9 @@ mod tests {
                     .clone();
                 job["jobs"][0]["run_id"] = json!(id);
                 job["jobs"][0]["id"] = json!(id + 100);
+                if id == 12 {
+                    job["jobs"][0]["conclusion"] = json!("failure");
+                }
                 f.insert(
                     format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=100&page=1"),
                     job,
@@ -777,7 +831,8 @@ mod tests {
         let result = run(&f, 100_000).unwrap();
         assert_eq!(result.len(), 8);
         assert!(result[0].success);
-        assert!(!result[1].success);
+        assert!(result[1].success);
+        assert!(!result[2].success);
     }
 
     #[test]

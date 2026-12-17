@@ -7,18 +7,50 @@ import (
 	"io"
 	"reflect"
 	"regexp"
+	"strings"
 )
 
 // RunRecord is the closed, sanitized hosted-run wire format.
 type RunRecord struct {
-	V         int64     `json:"v" firestore:"v"`
-	Mode      string    `json:"mode" firestore:"mode"`
-	Run       Run       `json:"run" firestore:"run"`
-	Totals    Totals    `json:"totals" firestore:"totals"`
-	Savings   Savings   `json:"savings" firestore:"savings"`
-	Commands  []Command `json:"commands" firestore:"commands"`
-	Truncated bool      `json:"truncated" firestore:"truncated"`
+	V          int64       `json:"v" firestore:"v"`
+	Mode       string      `json:"mode" firestore:"mode"`
+	Run        Run         `json:"run" firestore:"run"`
+	Totals     Totals      `json:"totals" firestore:"totals"`
+	Savings    Savings     `json:"savings" firestore:"savings"`
+	Commands   []Command   `json:"commands" firestore:"commands"`
+	Truncated  bool        `json:"truncated" firestore:"truncated"`
+	Cost       *Cost       `json:"cost,omitempty" firestore:"cost,omitempty"`
+	Comparison *Comparison `json:"comparison,omitempty" firestore:"comparison,omitempty"`
 }
+
+// runRecordV1 keeps the original wire shape closed to new fields.
+type runRecordV1 struct {
+	V         int64     `json:"v"`
+	Mode      string    `json:"mode"`
+	Run       Run       `json:"run"`
+	Totals    Totals    `json:"totals"`
+	Savings   Savings   `json:"savings"`
+	Commands  []Command `json:"commands"`
+	Truncated bool      `json:"truncated"`
+}
+
+type Comparison struct {
+	WithoutMS int64 `json:"without_ms" firestore:"without_ms"`
+	WithMS    int64 `json:"with_ms" firestore:"with_ms"`
+	Matched   int64 `json:"matched" firestore:"matched"`
+	Unmatched int64 `json:"unmatched" firestore:"unmatched"`
+}
+
+type Cost struct {
+	Rates               string `json:"rates" firestore:"rates"`
+	USDMicros           int64  `json:"usd_micros" firestore:"usd_micros"`
+	PricedMS            int64  `json:"priced_ms" firestore:"priced_ms"`
+	UnpricedMS          int64  `json:"unpriced_ms" firestore:"unpriced_ms"`
+	ProjectedUSDMicros  int64  `json:"projected_usd_micros" firestore:"projected_usd_micros"`
+	ProjectedPricedMS   int64  `json:"projected_priced_ms" firestore:"projected_priced_ms"`
+	ProjectedUnpricedMS int64  `json:"projected_unpriced_ms" firestore:"projected_unpriced_ms"`
+}
+
 type Run struct {
 	ID         int64  `json:"id" firestore:"id"`
 	Attempt    int64  `json:"attempt" firestore:"attempt"`
@@ -59,11 +91,13 @@ type Savings struct {
 	Conflicts       int64 `json:"conflicts" firestore:"conflicts"`
 }
 type Command struct {
-	Cmd      string `json:"cmd" firestore:"cmd"`
-	Decision string `json:"decision" firestore:"decision"`
-	MS       *int64 `json:"ms" firestore:"ms"`
-	LookupMS *int64 `json:"lookup_ms" firestore:"lookup_ms"`
-	PriorMS  *int64 `json:"prior_ms" firestore:"prior_ms"`
+	Cmd       string `json:"cmd" firestore:"cmd"`
+	Decision  string `json:"decision" firestore:"decision"`
+	MS        *int64 `json:"ms" firestore:"ms"`
+	LookupMS  *int64 `json:"lookup_ms" firestore:"lookup_ms"`
+	PriorMS   *int64 `json:"prior_ms" firestore:"prior_ms"`
+	WithoutMS *int64 `json:"without_ms,omitempty" firestore:"without_ms,omitempty"`
+	WithMS    *int64 `json:"with_ms,omitempty" firestore:"with_ms,omitempty"`
 }
 
 const (
@@ -75,6 +109,7 @@ const (
 var (
 	sha40    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	digest32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	ratesID  = regexp.MustCompile(`^stoop-rates/[1-9][0-9]{0,5}$`)
 )
 
 // parseValue rejects duplicate object keys at every depth before decoding.
@@ -146,19 +181,29 @@ func requiredShape(value interface{}, typ reflect.Type) error {
 		if !ok {
 			return fmt.Errorf("expected object")
 		}
-		if len(obj) != typ.NumField() {
-			return fmt.Errorf("missing or unknown field")
-		}
+		recognized := 0
 		for i := range typ.NumField() {
 			field := typ.Field(i)
-			name := field.Tag.Get("json")
+			tag := strings.Split(field.Tag.Get("json"), ",")
+			name := tag[0]
+			optional := len(tag) > 1 && tag[1] == "omitempty"
 			v, exists := obj[name]
 			if !exists {
+				if optional {
+					continue
+				}
 				return fmt.Errorf("missing field %s", name)
+			}
+			recognized++
+			if optional && v == nil {
+				return fmt.Errorf("%s: unexpected null", name)
 			}
 			if err := requiredShape(v, field.Type); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
+		}
+		if recognized != len(obj) {
+			return fmt.Errorf("unknown field")
 		}
 	case reflect.Slice:
 		arr, ok := value.([]interface{})
@@ -200,8 +245,41 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 	if _, err := d.Token(); err != io.EOF {
 		return rec, fmt.Errorf("trailing JSON")
 	}
-	if err := requiredShape(shape, reflect.TypeOf(rec)); err != nil {
+	obj, ok := shape.(map[string]interface{})
+	if !ok {
+		return rec, fmt.Errorf("expected object")
+	}
+	version, ok := obj["v"].(json.Number)
+	if !ok {
+		return rec, fmt.Errorf("invalid version")
+	}
+	var typ reflect.Type
+	switch version.String() {
+	case "1":
+		typ = reflect.TypeOf(runRecordV1{})
+	case "2":
+		typ = reflect.TypeOf(rec)
+		if obj["cost"] == nil {
+			return rec, fmt.Errorf("missing cost")
+		}
+	default:
+		return rec, fmt.Errorf("invalid version")
+	}
+	if err := requiredShape(shape, typ); err != nil {
 		return rec, err
+	}
+	if entries, ok := obj["commands"].([]interface{}); ok {
+		for _, entry := range entries {
+			command, ok := entry.(map[string]interface{})
+			if !ok {
+				return rec, fmt.Errorf("invalid command")
+			}
+			_, without := command["without_ms"]
+			_, with := command["with_ms"]
+			if without != with || (version.String() == "1" && without) {
+				return rec, fmt.Errorf("invalid command comparison")
+			}
+		}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
@@ -209,7 +287,7 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 		return RunRecord{}, err
 	}
 	r, t, s := rec.Run, rec.Totals, rec.Savings
-	if rec.V != 1 || !oneOf(rec.Mode, "public", "private") ||
+	if (rec.V != 1 && rec.V != 2) || !oneOf(rec.Mode, "public", "private") ||
 		r.ID < 1 || r.ID > maxSafeInteger || r.WorkflowID < 1 || r.WorkflowID > maxSafeInteger ||
 		r.Attempt < 1 || r.Attempt > 10000 || !sha40.MatchString(r.HeadSHA) ||
 		!oneOf(r.Event, "push", "pull_request", "pull_request_target", "merge_group", "schedule", "workflow_dispatch", "other") ||
@@ -239,6 +317,24 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 		(s.PostLaunchMS > 0 && t.Skipped+t.ExitedEarly == 0) {
 		return RunRecord{}, fmt.Errorf("inconsistent totals")
 	}
+	if c := rec.Cost; c != nil {
+		if !ratesID.MatchString(c.Rates) ||
+			!bounded(c.USDMicros, maxSafeInteger) || !bounded(c.ProjectedUSDMicros, maxSafeInteger) ||
+			!bounded(c.PricedMS, maxMilliseconds) || !bounded(c.UnpricedMS, maxMilliseconds) ||
+			!bounded(c.ProjectedPricedMS, maxMilliseconds) || !bounded(c.ProjectedUnpricedMS, maxMilliseconds) ||
+			c.PricedMS+c.UnpricedMS != s.RealizedMS || c.ProjectedPricedMS+c.ProjectedUnpricedMS != s.ProjectedMS ||
+			c.USDMicros > c.PricedMS*10 || c.ProjectedUSDMicros > c.ProjectedPricedMS*10 {
+			return RunRecord{}, fmt.Errorf("invalid cost")
+		}
+	}
+	if c := rec.Comparison; c != nil {
+		if !bounded(c.WithoutMS, maxMilliseconds) || !bounded(c.WithMS, maxMilliseconds) ||
+			!bounded(c.Matched, maxCount) || !bounded(c.Unmatched, maxCount) ||
+			(c.Matched == 0 && (c.WithoutMS != 0 || c.WithMS != 0)) ||
+			c.WithMS > c.WithoutMS || c.WithoutMS-c.WithMS != s.RealizedMS {
+			return RunRecord{}, fmt.Errorf("invalid comparison")
+		}
+	}
 	if len(rec.Commands) > 1024 || (rec.Truncated && len(rec.Commands) != 1024) {
 		return RunRecord{}, fmt.Errorf("invalid command cap")
 	}
@@ -250,6 +346,18 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 			if p != nil && !bounded(*p, maxSafeInteger) {
 				return RunRecord{}, fmt.Errorf("invalid command duration")
 			}
+		}
+		for _, p := range []*int64{c.WithoutMS, c.WithMS} {
+			if p != nil && !bounded(*p, maxMilliseconds) {
+				return RunRecord{}, fmt.Errorf("invalid command comparison")
+			}
+		}
+		if c.WithoutMS != nil && c.WithMS != nil &&
+			(*c.WithMS > *c.WithoutMS ||
+				(c.Decision == "run" && *c.WithMS != *c.WithoutMS) ||
+				(c.Decision == "skip" && *c.WithMS != 0) ||
+				!oneOf(c.Decision, "run", "skip", "early")) {
+			return RunRecord{}, fmt.Errorf("inconsistent command comparison")
 		}
 	}
 	return rec, nil
