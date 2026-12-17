@@ -60,6 +60,7 @@ class WorkflowTest(unittest.TestCase):
             METRICS_WIF_PROVIDER="projects/123456/locations/global/workloadIdentityPools/stoop-github/providers/stoop-main",
             METRICS_TF_STATE_BUCKET="stoop-state-example",
             STOOP_PASSES_PROVISIONED="false",
+            STOOP_PASSES_ENABLED="false",
             TF_VAR_reports_provisioned="false",
             TF_VAR_reports_repositories="",
             MOCK_HEAD=NEW,
@@ -364,7 +365,7 @@ elif args[1] not in ("init", "apply"):
     sys.exit(9)
 ''')
 
-    def assert_boolean_var_files(self, calls, value, count, *, reports=False):
+    def assert_boolean_var_files(self, calls, value, count, *, reports=False, enabled=False):
         recorded = [json.loads(line) for line in calls.read_text().splitlines()]
         self.assertEqual(len(recorded), count)
         for call in recorded:
@@ -373,7 +374,8 @@ elif args[1] not in ("init", "apply"):
             [(path, text)] = call["files"].items()
             self.assertTrue(Path(path).is_absolute(), path)
             values = json.loads(text)
-            self.assertEqual(set(values), {"passes_provisioned", "reports_provisioned"})
+            self.assertEqual(set(values), {"passes_provisioned", "passes_enabled", "reports_provisioned"})
+            self.assertIs(values["passes_enabled"], enabled)
             self.assertIs(values["passes_provisioned"], value == "true")
             self.assertIs(values["reports_provisioned"], reports)
             self.assertEqual(call["reports_repositories"], "1,2" if reports else "")
@@ -388,9 +390,9 @@ elif args[1] not in ("init", "apply"):
         for value in ("true", "false"):
             with self.subTest(value=value):
                 calls.unlink(missing_ok=True)
-                result = self.run_step("Apply runtime plan", **(variables | {"STOOP_PASSES_PROVISIONED": value}))
+                result = self.run_step("Apply runtime plan", **(variables | {"STOOP_PASSES_PROVISIONED": value, "STOOP_PASSES_ENABLED": value}))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_boolean_var_files(calls, value, count=2)
+                self.assert_boolean_var_files(calls, value, count=2, enabled=value == "true")
                 self.assertFalse(provisioning.exists())
         for value in ("True", "1", "yes", "", "true "):
             with self.subTest(value=value):
@@ -481,7 +483,7 @@ esac
         def preview(value, reports="false"):
             calls.unlink(missing_ok=True)
             return subprocess.run(["bash", "collector/scripts/plan-readonly.sh", "runtime"], cwd=repo,
-                                  env=env | {"STOOP_PASSES_PROVISIONED": value, "TF_VAR_reports_provisioned": reports},
+                                  env=env | {"STOOP_PASSES_PROVISIONED": value, "STOOP_PASSES_ENABLED": value, "TF_VAR_reports_provisioned": reports},
                                   capture_output=True, text=True, timeout=20, check=False)
 
         for value in ("true", "false"):
@@ -489,7 +491,7 @@ esac
                 with self.subTest(value=value, reports=reports):
                     result = preview(value, reports)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assert_boolean_var_files(calls, value, count=1, reports=reports == "true")
+                    self.assert_boolean_var_files(calls, value, count=1, reports=reports == "true", enabled=value == "true")
                     self.assertEqual(list(temp.iterdir()), [])
         invalid = preview("false", "False")
         self.assertNotEqual(invalid.returncode, 0)
@@ -1239,8 +1241,13 @@ printf '%s\n' "$MOCK_DOMAIN"
                                 capture_output=True, text=True, timeout=5, check=False)
         self.assertEqual(result.returncode, 2)
 
-    def test_passes_verification_proves_disabled_without_healthz(self):
-        name = "Verify passes service stays disabled"
+    def test_passes_verification_checks_sealed_state_and_route(self):
+        name = "Verify passes service and route"
+        spec = importlib.util.spec_from_file_location("pass_fixtures", ROOT / "collector/terraform/check_plan_test.py")
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        allowlist = fixtures.PassesPlanGuardTest().candidate()["variables"]["passes_repositories"]["value"]
+        quotas = json.dumps({k: v["quota_bytes"] for k, v in allowlist.items()})
         revision = "stoop-passes-00001-abc"
         digest = "sha256:" + "c" * 64
         image = f"us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics@{digest}"
@@ -1248,7 +1255,11 @@ printf '%s\n' "$MOCK_DOMAIN"
                    "status": {"latestReadyRevisionName": revision, "latestCreatedRevisionName": revision,
                               "conditions": [{"type": "Ready", "status": "True"}],
                               "traffic": [{"latestRevision": True, "percent": 100, "revisionName": revision}]}}
-        described = {"metadata": {"name": revision}, "spec": {"containers": [{"image": image}]}}
+        described = {"metadata": {"name": revision}, "spec": {"containers": [{"image": image, "env": [
+            {"name": "PASSES_ENABLED", "value": "false"},
+            {"name": "PASSES_SEALED", "value": "true"},
+            {"name": "PASSES_REPOSITORIES", "value": quotas},
+        ]}]}}
         self._fake("terraform", r'''#!/usr/bin/env bash
 set -eu
 [[ "$*" == "-chdir=collector/terraform/runtime output -raw passes_enabled" ]] || exit 9
@@ -1279,7 +1290,7 @@ fi
             urls.unlink(missing_ok=True)
             env = self.env | {
                 "MOCK_SERVICE": json.dumps(service), "MOCK_REVISION": json.dumps(described),
-                "MOCK_ENABLED": enabled, "MOCK_STATUS": status, "MOCK_HEADERS": headers,
+                "STOOP_PASSES_ENABLED": enabled, "MOCK_ENABLED": enabled, "MOCK_STATUS": status, "MOCK_HEADERS": headers,
                 "CURL_URLS": str(urls), "IMAGE_DIGEST": digest, "RUNNER_TEMP": str(self.directory),
                 "GITHUB_STEP_SUMMARY": str(summary),
             }
@@ -1291,11 +1302,16 @@ fi
         requested = urls.read_text().split()
         self.assertEqual(requested, ["https://stoop-passes-123456.us-central1.run.app/v1/pathsets"])
         self.assertIn("enabled=false", summary.read_text())
-        # The hosted deployment never accepts passes.
-        result = run(enabled="true", status="401")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("must not enable shared passes", result.stderr)
-        self.assertFalse(urls.exists())
+        described["spec"]["containers"][0]["env"][0]["value"] = "true"
+        self.assertEqual(run(enabled="true", status="401").returncode, 0)
+        self.assertNotEqual(run(enabled="true", status="410").returncode, 0)
+        described["spec"]["containers"][0]["env"][1]["value"] = "false"
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        described["spec"]["containers"][0]["env"][1]["value"] = "true"
+        described["spec"]["containers"][0]["env"][2]["value"] = '{"123":null}'
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        described["spec"]["containers"][0]["env"][2]["value"] = quotas
+        described["spec"]["containers"][0]["env"][0]["value"] = "false"
         for label, kwargs in {
             "route not gone": {"status": "401"},
             "route missing": {"status": "404", "headers": ""},

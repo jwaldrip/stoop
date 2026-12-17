@@ -106395,7 +106395,7 @@ var OIDC_REQUEST = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TO
 var RUNTIME = ["ACTIONS_RUNTIME_TOKEN"];
 var LISTING = ["INPUT_GITHUB-TOKEN"];
 function childEnv(env, { oidc = false, platform: platform2 = process.platform } = {}) {
-  const withheld = /* @__PURE__ */ new Set([...LISTING, ...oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]]);
+  const withheld = /* @__PURE__ */ new Set([...LISTING, "STOOP_SECRET_KEY", ...oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]]);
   const name = platform2 === "win32" ? (key) => key.toUpperCase() : (key) => key;
   return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
 }

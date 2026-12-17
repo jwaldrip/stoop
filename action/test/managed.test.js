@@ -1,0 +1,111 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {chmod, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {setup, trustedManagedJob} from '../src/main.js';
+import {finish} from '../src/post.js';
+
+const actionDir = fileURLToPath(new URL('..', import.meta.url));
+const key = `stoopsk1_${Buffer.alloc(32, 7).toString('base64url')}`;
+const repo = {id: 123, full_name: 'owner/repo', default_branch: 'main'};
+const payload = {repository: repo, sender: {login: 'developer', type: 'User'}};
+
+async function fixture(t, extra = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'stoop-managed-action-'));
+  t.after(() => rm(root, {recursive: true, force: true}));
+  const workspace = path.join(root, 'workspace');
+  await mkdir(workspace);
+  const binary = path.join(root, 'stoop-test');
+  const trace = path.join(root, 'trace');
+  await writeFile(binary, `#!${process.execPath}\n${String.raw`
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.TRACE_FILE, JSON.stringify({args, key: !!process.env.STOOP_SECRET_KEY}) + String.fromCharCode(10));
+if (args[0] === '--version') console.log('stoop 1.2.3');
+if (args[0] === 'summary') console.log('stoop: totals ' + JSON.stringify({failed: 0}));
+if (args[0] === 'report') console.log('stoop: metrics-v1 {}');
+if (args[0] === 'relay' && args[1] === 'start' && process.env.FAIL_START) process.exit(1);
+`}`);
+  await chmod(binary, 0o755);
+  const vars = {};
+  const saved = {};
+  const coreApi = {
+    exportVariable: (name, value) => { vars[name] = value; },
+    saveState: (name, value) => { saved[name] = value; },
+    getState: (name) => saved[name] ?? '',
+    addPath: () => {}, warning: () => {}, notice: () => {},
+  };
+  const cacheApi = {resolve: () => { throw Error('cache read'); }, save: () => { throw Error('cache write'); },
+    available: () => { throw Error('cache access'); }};
+  const env = {PATH: process.env.PATH, RUNNER_TEMP: root, RUNNER_OS: 'Linux', RUNNER_ARCH: 'X64',
+    GITHUB_WORKSPACE: workspace, GITHUB_SERVER_URL: 'https://github.com', GITHUB_EVENT_NAME: 'push',
+    GITHUB_REPOSITORY: repo.full_name, GITHUB_REPOSITORY_ID: '123', GITHUB_ACTOR: 'developer',
+    GITHUB_REF: 'refs/heads/main', GITHUB_RUN_ATTEMPT: '1', GITHUB_RUN_ID: '42', GITHUB_JOB: 'test',
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://example.invalid/token', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'request-token',
+    STOOP_SECRET_KEY: key, TRACE_FILE: trace, ...extra};
+  const options = {env, coreApi, cacheApi, actionDir, binary, inputMode: '', inputScope: 'test',
+    inputSharedPasses: 'managed', outputsRelay: true, outputsPublish: true, payload,
+    startRelay: () => { throw Error('peer relay called'); },
+    shareApi: {upload: () => { throw Error('peer upload called'); }, download: () => { throw Error('peer download called'); }}};
+  return {options, env, vars, saved, trace};
+}
+
+async function records(trace) {
+  return (await readFile(trace, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+}
+
+test('managed action starts only the sealed relay with the key and retains metrics', async (t) => {
+  const f = await fixture(t, {STOOP_OUTPUTS_RELAY: '/inherited', STOOP_PEER_RELAY: '1', STOOP_OUTPUTS_STORE: '/inherited'});
+  const state = await setup(f.options);
+  assert.equal(state.managedStarted, true);
+  assert.equal(f.vars.STOOP_PASS_SEALED, '1');
+  assert.equal(f.vars.STOOP_PASS_MODE, 'on');
+  assert.equal(f.vars.STOOP_PASS, path.join(f.env.RUNNER_TEMP, 'stoop', 'relay.sock'));
+  assert.equal(f.vars.STOOP_OUTPUTS_RELAY, '');
+  assert.equal(f.vars.STOOP_PEER_RELAY, '');
+  assert.equal(f.vars.STOOP_OUTPUTS_STORE, path.join(f.env.RUNNER_TEMP, 'stoop', 'outputs'));
+  assert.equal(f.env.STOOP_SECRET_KEY, undefined);
+  assert.equal(JSON.stringify(f.saved).includes(key), false);
+  await finish({env: {...f.env, ...f.vars, STOOP_SECRET_KEY: key}, coreApi: f.options.coreApi, cacheApi: f.options.cacheApi});
+  const calls = await records(f.trace);
+  assert.deepEqual(calls.filter((call) => call.key).map((call) => call.args), [['relay', 'start', '--managed']]);
+  assert.ok(calls.some((call) => call.args[0] === 'summary'));
+  assert.ok(calls.some((call) => call.args[0] === 'report'));
+  assert.ok(calls.some((call) => call.args.join(' ') === 'relay flush --deadline-ms 60000'));
+  assert.ok(calls.some((call) => call.args.join(' ') === 'relay stop'));
+});
+
+test('failed managed startup and ineligible jobs never access cache or peer sharing', async (t) => {
+  for (const scenario of ['failed', 'fork']) {
+    const f = await fixture(t, scenario === 'failed' ? {FAIL_START: '1'} : {});
+    if (scenario === 'fork') {
+      f.env.GITHUB_EVENT_NAME = 'pull_request';
+      f.options.payload = {...payload, pull_request: {head: {repo: {id: 456, full_name: 'other/fork'}}, base: {repo}}};
+    }
+    const state = await setup(f.options);
+    assert.equal(state.managedStarted, false);
+    assert.equal(f.vars.STOOP_PASS_MODE, 'off');
+    assert.equal(f.vars.STOOP_PASS_SEALED, '1');
+    await finish({env: {...f.env, ...f.vars}, coreApi: f.options.coreApi, cacheApi: f.options.cacheApi});
+    const calls = await records(f.trace);
+    assert.equal(calls.filter((call) => call.key).length, scenario === 'failed' ? 1 : 0);
+    assert.equal(calls.some((call) => call.args[1] === 'flush'), false);
+  }
+});
+
+test('trusted requests reject missing and malformed keys; unknown events cannot share', async (t) => {
+  for (const bad of ['', 'stoopsk1_wrong', `stoopsk1_${'A'.repeat(42)}B`]) {
+    const f = await fixture(t, {STOOP_SECRET_KEY: bad});
+    await assert.rejects(setup(f.options), /valid STOOP_SECRET_KEY/);
+    assert.equal(f.env.STOOP_SECRET_KEY, undefined);
+  }
+  const base = {GITHUB_EVENT_NAME: 'push', GITHUB_REPOSITORY: repo.full_name, GITHUB_REPOSITORY_ID: '123', GITHUB_ACTOR: 'developer'};
+  assert.equal(trustedManagedJob(base, payload), true);
+  assert.equal(trustedManagedJob({...base, GITHUB_EVENT_NAME: 'pull_request_target'}, payload), false);
+  assert.equal(trustedManagedJob({...base, GITHUB_ACTOR: 'dependabot[bot]'}, {...payload, sender: {login: 'dependabot[bot]', type: 'Bot'}}), false);
+  assert.equal(trustedManagedJob({...base, GITHUB_REPOSITORY_ID: ''}, payload), false);
+  assert.equal(trustedManagedJob({...base, GITHUB_EVENT_NAME: 'pull_request'}, {...payload, pull_request: {head: {repo}, base: {repo}}}), true);
+  assert.equal(trustedManagedJob({...base, GITHUB_EVENT_NAME: 'merge_group'}, payload), true);
+});

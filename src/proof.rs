@@ -1547,6 +1547,28 @@ impl Store {
             return Err(invalid());
         }
         let candidate = file.proofs.pop().ok_or_else(invalid)?;
+        self.merge_candidate(key, candidate)
+    }
+
+    /// The caller has checked the managed object's digest, signature and source.
+    /// A remote read never clears a local failure, even if it raced the import.
+    pub(crate) fn import_verified(&self, key: &str, proof: Proof) -> io::Result<()> {
+        if proof.has_unverifiable_evidence() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unverifiable proof",
+            ));
+        }
+        if self.merge_candidate(key, proof)?.refused != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "command pass refused",
+            ));
+        }
+        Ok(())
+    }
+
+    fn merge_candidate(&self, key: &str, candidate: Proof) -> io::Result<RelayMerge> {
         let _guard = self.lock_key(key)?;
         if self.is_refused(key)? {
             return Ok(RelayMerge {
@@ -2318,6 +2340,10 @@ mod tests {
         assert_eq!(receiver.merge_peer(sender.path(), "k").unwrap().proofs, 0);
         receiver.mark_refused("k").unwrap();
         assert_eq!(receiver.merge_peer(sender.path(), "k").unwrap().refused, 1);
+        assert_eq!(
+            receiver.import_verified("k", incoming).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         assert!(receiver.is_refused("k").unwrap());
         sender.save("k", proof("additional")).unwrap();
         assert!(receiver.merge_peer(sender.path(), "k").is_err());

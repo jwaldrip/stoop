@@ -139,19 +139,38 @@ class AdmissionTest(unittest.TestCase):
 
     def test_workflow_executes_only_admitted_sha_and_build_scope(self):
         text = Path(__file__).with_name("workflows").joinpath("pass-live-proof.yml").read_text()
-        headers = list(re.finditer(r"(?m)^  (gate|build|publish|reuse|sharing_off):\n", text))
+        headers = list(re.finditer(r"(?m)^  (gate|build|route):\n", text))
         sections = {match.group(1): text[match.end():headers[index + 1].start() if index + 1 < len(headers) else len(text)]
                     for index, match in enumerate(headers)}
         self.assertIn("ref: ${{ github.sha }}", sections["gate"])
         self.assertIn("ref: ${{ needs.gate.outputs.sha }}", sections["build"])
-        self.assertIn("ref: ${{ needs.gate.outputs.sha }}", sections["publish"])
-        self.assertIn("- *checkout", sections["reuse"])
-        self.assertIn("- *checkout", sections["sharing_off"])
+        self.assertIn("ref: ${{ needs.gate.outputs.sha }}", sections["route"])
+        self.assertIn("STOOP_MANAGED_PASSES_ORIGIN=", sections["build"])
+        self.assertIn("Authenticated lookup: HTTP 410", sections["route"])
+        self.assertIn("Authenticated sealed lookup: HTTP 200", sections["route"])
+        self.assertIn("'/v1/passes:candidates'", sections["route"])
+        self.assertIn("'sk1-' + secrets.token_hex(32)", sections["route"])
+        self.assertIn("off:410)", sections["route"])
+        self.assertIn("on:401)", sections["route"])
+        self.assertNotIn("STOOP_SECRET_KEY", text)
+        self.assertNotIn("relay start", text)
+        self.assertNotIn("stoop\" run", text)
         self.assertNotIn("ref: main", text)
         # Google Frontend reserves /healthz on run.app: it never reaches the container, so it cannot gate the proof.
         self.assertNotIn('/healthz"', text)
         permissions = sections["build"].split("    permissions:\n", 1)[1].split("    outputs:\n", 1)[0]
         self.assertEqual(permissions, "      contents: read\n")
+
+    def test_release_embeds_origin_only_in_trusted_main_builds(self):
+        text = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
+        step = text.split("      - name: Configure managed passes origin for release\n", 1)[1].split(
+            "      - name: Build release\n", 1)[0]
+        self.assertIn("github.event_name == 'push'", step)
+        self.assertIn("github.ref == 'refs/heads/main'", step)
+        self.assertIn("github.repository == 'jwaldrip/stoop'", step)
+        self.assertIn("${{ vars.METRICS_GCP_PROJECT_NUMBER }}", step)
+        self.assertIn("^[1-9][0-9]*$", step)
+        self.assertIn("STOOP_MANAGED_PASSES_ORIGIN=https://stoop-passes-", step)
 
 
 if __name__ == "__main__":

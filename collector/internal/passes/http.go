@@ -15,16 +15,18 @@ import (
 )
 
 var (
-	keyPattern     = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,250}$`)
-	hashPattern    = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	sigPattern     = regexp.MustCompile(`^s-[0-9a-f]{64}$`)
-	pathsetPattern = regexp.MustCompile(`^ps-[0-9a-f]{64}$`)
-	contentPattern = regexp.MustCompile(`^c-[0-9a-f]{64}$`)
+	keyPattern       = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,250}$`)
+	sealedKeyPattern = regexp.MustCompile(`^sk1-[0-9a-f]{64}$`)
+	hashPattern      = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	sigPattern       = regexp.MustCompile(`^s-[0-9a-f]{64}$`)
+	pathsetPattern   = regexp.MustCompile(`^ps-[0-9a-f]{64}$`)
+	contentPattern   = regexp.MustCompile(`^c-[0-9a-f]{64}$`)
 )
 
 // Handler exposes only data belonging to the verified token's repository ID.
 type Handler struct {
 	Enabled    bool
+	Sealed     bool
 	Verifier   Verifier
 	Index      Index
 	Blobs      Blobs
@@ -52,6 +54,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.Verifier == nil || h.Index == nil || h.Blobs == nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	if blobs, ok := h.Blobs.(*GCS); ok && blobs.Sealed != h.Sealed {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
@@ -148,6 +154,23 @@ func replyError(w http.ResponseWriter, err error) {
 }
 func bad(w http.ResponseWriter) { w.WriteHeader(http.StatusBadRequest) }
 func validKey(key string) bool  { return key != "." && key != ".." && keyPattern.MatchString(key) }
+func (h *Handler) validKey(key string) bool {
+	if h.Sealed {
+		return sealedKeyPattern.MatchString(key)
+	}
+	return validKey(key)
+}
+
+// The marker is mandatory in sealed mode and forbidden in plain mode, even
+// when supplied as false or null.
+func (h *Handler) validBlobMode(marker json.RawMessage) bool {
+	if !h.Sealed {
+		return marker == nil
+	}
+	var sealed bool
+	return marker != nil && json.Unmarshal(marker, &sealed) == nil && sealed
+}
+
 func validPathset(p Pathset) bool {
 	return hashPattern.MatchString(p.BlobHash) && p.ID == "ps-"+p.BlobHash
 }
@@ -238,7 +261,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(req.Key) || (req.Cursor != "" && !pathsetPattern.MatchString(req.Cursor)) {
+		if !h.validKey(req.Key) || (req.Cursor != "" && !pathsetPattern.MatchString(req.Cursor)) {
 			bad(w)
 			return
 		}
@@ -256,7 +279,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(req.Key) || (req.Cursor != nil && !sigPattern.MatchString(*req.Cursor)) {
+		if !h.validKey(req.Key) || (req.Cursor != nil && !sigPattern.MatchString(*req.Cursor)) {
 			bad(w)
 			return
 		}
@@ -274,7 +297,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(req.Key) || len(req.Probes) > 16 {
+		if !h.validKey(req.Key) || len(req.Probes) > 16 {
 			bad(w)
 			return
 		}
@@ -292,15 +315,45 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			Passes []Pass `json:"passes"`
 		}{found}, err)
 	case "/v1/passes":
-		var env Envelope
-		if !decode(w, r, &env) {
+		var wire struct {
+			Envelope
+			RepairLogless json.RawMessage `json:"repair_logless"`
+			SealedProof   json.RawMessage `json:"sealed_proof"`
+			SealedPathset json.RawMessage `json:"sealed_pathset"`
+		}
+		if !decode(w, r, &wire) {
 			return
 		}
-		if !validKey(env.Key) || !sigPattern.MatchString(env.Signature) || !validPathset(env.Pathset) || !contentPattern.MatchString(env.Content) || !hashPattern.MatchString(env.ProofHash) || env.Created > uint64(now.Unix()+600) || env.Created < uint64(now.Unix()-600) || (env.DurationMS != nil && *env.DurationMS > 1<<63-1) {
+		env := wire.Envelope
+		var sealedProof, sealedPathset string
+		if h.Sealed {
+			if wire.RepairLogless != nil || json.Unmarshal(wire.SealedProof, &sealedProof) != nil || json.Unmarshal(wire.SealedPathset, &sealedPathset) != nil || !hashPattern.MatchString(sealedProof) || !hashPattern.MatchString(sealedPathset) {
+				bad(w)
+				return
+			}
+		} else {
+			if wire.SealedProof != nil || wire.SealedPathset != nil || (wire.RepairLogless != nil && json.Unmarshal(wire.RepairLogless, &env.RepairLogless) != nil) {
+				bad(w)
+				return
+			}
+		}
+		if !h.validKey(env.Key) || !sigPattern.MatchString(env.Signature) || !validPathset(env.Pathset) || !contentPattern.MatchString(env.Content) || !hashPattern.MatchString(env.ProofHash) || env.Created > uint64(now.Unix()+600) || env.Created < uint64(now.Unix()-600) || (env.DurationMS != nil && *env.DurationMS > 1<<63-1) {
 			bad(w)
 			return
 		}
-		if err := h.verifyProof(ctx, repo, &env); err != nil {
+		if h.Sealed {
+			for _, address := range []string{sealedPathset, sealedProof} {
+				exists, err := h.Blobs.Exists(ctx, repo, address)
+				if err != nil {
+					replyError(w, err)
+					return
+				}
+				if !exists {
+					replyError(w, ErrNotFound)
+					return
+				}
+			}
+		} else if err := h.verifyProof(ctx, repo, &env); err != nil {
 			replyError(w, err)
 			return
 		}
@@ -317,7 +370,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if !decode(w, r, &req) {
 			return
 		}
-		if !validKey(req.Key) || !sigPattern.MatchString(req.Signature) {
+		if !h.validKey(req.Key) || !sigPattern.MatchString(req.Signature) {
 			bad(w)
 			return
 		}
@@ -328,13 +381,14 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		w.WriteHeader(http.StatusNoContent)
 	case "/v1/blobs:missing":
 		var req struct {
-			Hash string `json:"hash"`
-			Size int64  `json:"size"`
+			Hash   string          `json:"hash"`
+			Size   int64           `json:"size"`
+			Sealed json.RawMessage `json:"sealed"`
 		}
 		if !decode(w, r, &req) {
 			return
 		}
-		if !hashPattern.MatchString(req.Hash) || req.Size < 0 {
+		if !h.validBlobMode(req.Sealed) || !hashPattern.MatchString(req.Hash) || req.Size < 0 || (h.Sealed && req.Size < 40) {
 			bad(w)
 			return
 		}
@@ -360,12 +414,17 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		respond(w, result, err)
 	case "/v1/blobs:finalize":
 		var req struct {
-			Hash string `json:"hash"`
+			Hash   string          `json:"hash"`
+			Sealed json.RawMessage `json:"sealed"`
+			Digest json.RawMessage `json:"digest"`
 		}
 		if !decode(w, r, &req) {
 			return
 		}
-		if !hashPattern.MatchString(req.Hash) {
+		var digest string
+		if !h.validBlobMode(req.Sealed) || !hashPattern.MatchString(req.Hash) ||
+			(h.Sealed && (json.Unmarshal(req.Digest, &digest) != nil || !hashPattern.MatchString(digest))) ||
+			(!h.Sealed && req.Digest != nil) {
 			bad(w)
 			return
 		}
@@ -374,7 +433,18 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			// A promoted object stays idempotent after its reservation expires.
 			_, err = h.Blobs.Get(ctx, repo, req.Hash)
 		} else if err == nil {
-			err = h.Blobs.Finalize(ctx, repo, req.Hash, size)
+			if h.Sealed {
+				finalizer, ok := h.Blobs.(interface {
+					FinalizeSealed(context.Context, string, string, string, UploadReservation) error
+				})
+				if !ok {
+					err = errors.New("sealed finalizer unavailable")
+				} else {
+					err = finalizer.FinalizeSealed(ctx, repo, req.Hash, digest, size)
+				}
+			} else {
+				err = h.Blobs.Finalize(ctx, repo, req.Hash, size)
+			}
 		}
 		if err != nil {
 			replyError(w, err)
@@ -383,12 +453,13 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		w.WriteHeader(http.StatusNoContent)
 	case "/v1/blobs:get":
 		var req struct {
-			Hash string `json:"hash"`
+			Hash   string          `json:"hash"`
+			Sealed json.RawMessage `json:"sealed"`
 		}
 		if !decode(w, r, &req) {
 			return
 		}
-		if !hashPattern.MatchString(req.Hash) {
+		if !h.validBlobMode(req.Sealed) || !hashPattern.MatchString(req.Hash) {
 			bad(w)
 			return
 		}

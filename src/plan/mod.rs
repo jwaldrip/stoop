@@ -488,7 +488,10 @@ fn build<S: attest::KeySource>(
     };
     let proofs = proof::Store::new(dir.clone());
     let jobs = job::JobStore::new(dir);
-    if let Some(remote) = o.sync.clone().or_else(|| run::env_str("STOOP_SYNC")) {
+    if let Some(remote) = (std::env::var("STOOP_PASS_SEALED").as_deref() != Ok("1"))
+        .then(|| o.sync.clone().or_else(|| run::env_str("STOOP_SYNC")))
+        .flatten()
+    {
         let sync_started =
             (o.explain && run::env_flag("STOOP_DEBUG")).then(std::time::Instant::now);
         match sync::Remote::from_spec(&remote, root, false)

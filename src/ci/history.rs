@@ -5,7 +5,7 @@
 //! output are never displayed.
 
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -168,6 +168,260 @@ fn get(endpoint: &str, deadline: Instant) -> Result<Vec<u8>, String> {
 
 fn json(endpoint: &str, deadline: Instant) -> Result<Value, String> {
     serde_json::from_slice(&get(endpoint, deadline)?).map_err(|_| "Invalid GitHub response".into())
+}
+
+fn object_id(value: &str) -> bool {
+    value.len() == 40
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn source_path(path: &str) -> bool {
+    path.split('/').all(|part| {
+        !matches!(part, "" | "." | ".." | ".git")
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    })
+}
+
+// Read only immutable local objects. No lazy fetch, replacement objects, shell, or working-tree
+// files participate in this comparison. Bound the subprocess just like the GitHub request.
+fn local_source_tree(
+    current: &str,
+    paths: &BTreeSet<String>,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
+    local_source_tree_at(current, paths, deadline, std::path::Path::new("."))
+}
+
+fn local_source_tree_at(
+    current: &str,
+    paths: &BTreeSet<String>,
+    deadline: Instant,
+    root: &std::path::Path,
+) -> Option<Vec<u8>> {
+    let remaining = deadline.checked_duration_since(Instant::now())?;
+    let mut child = GhChild(
+        Command::new("git")
+            .args([
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                current,
+                "--",
+            ])
+            .args(paths)
+            .current_dir(root)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?,
+    );
+    let mut stdout = child.0.stdout.take()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = (&mut stdout)
+            .take((MAX_BODY + 1) as u64)
+            .read_to_end(&mut bytes);
+        let _ = tx.send(result.map(|_| bytes));
+    });
+    let bytes = rx
+        .recv_timeout(remaining.min(Duration::from_secs(15)))
+        .ok()?
+        .ok()?;
+    if bytes.len() > MAX_BODY {
+        return None;
+    }
+    loop {
+        match child.0.try_wait() {
+            Ok(Some(status)) => return status.success().then_some(bytes),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            _ => return None,
+        }
+    }
+}
+
+pub(crate) fn source_matches(
+    repo: &str,
+    sha: &str,
+    workflow: &str,
+    setup: &BTreeSet<String>,
+    current: &str,
+    deadline: Instant,
+) -> bool {
+    if !valid_repo(repo)
+        || !object_id(sha)
+        || !object_id(current)
+        || !valid_workflow(workflow)
+        || !setup.iter().all(|path| source_path(path))
+    {
+        return false;
+    }
+    let mut paths = setup.clone();
+    paths.insert(workflow.to_owned());
+    let Some(local) = local_source_tree(current, &paths, deadline) else {
+        return false;
+    };
+    source_matches_with(repo, sha, workflow, setup, &local, |endpoint| {
+        json(endpoint, deadline)
+    })
+}
+
+fn source_matches_with<F>(
+    repo: &str,
+    sha: &str,
+    workflow: &str,
+    setup: &BTreeSet<String>,
+    local: &[u8],
+    mut fetch: F,
+) -> bool
+where
+    F: FnMut(&str) -> Result<Value, String>,
+{
+    if !valid_repo(repo)
+        || !object_id(sha)
+        || !valid_workflow(workflow)
+        || !setup.iter().all(|path| source_path(path))
+    {
+        return false;
+    }
+    let mut paths = setup.clone();
+    paths.insert(workflow.to_owned());
+    let Some(records) = local.strip_suffix(&[0]) else {
+        return false;
+    };
+    let mut expected = BTreeMap::new();
+    for record in records.split(|b| *b == 0) {
+        let Some((meta, path)) = std::str::from_utf8(record)
+            .ok()
+            .and_then(|s| s.split_once('\t'))
+        else {
+            return false;
+        };
+        let mut fields = meta.split(' ');
+        let (Some(mode), Some(kind), Some(oid), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return false;
+        };
+        if !paths.contains(path)
+            || !object_id(oid)
+            || !matches!(
+                (mode, kind),
+                ("100644" | "100755", "blob") | ("040000", "tree")
+            )
+            || expected
+                .insert(
+                    path.to_owned(),
+                    (mode.to_owned(), kind.to_owned(), oid.to_owned()),
+                )
+                .is_some()
+        {
+            return false;
+        }
+    }
+    if paths.iter().any(|p| !expected.contains_key(p))
+        || !expected.get(workflow).is_some_and(|(mode, kind, _)| {
+            matches!(mode.as_str(), "100644" | "100755") && kind == "blob"
+        })
+    {
+        return false;
+    }
+
+    let base = format!("/repos/{repo}/git");
+    let Ok(commit) = fetch(&format!("{base}/commits/{sha}")) else {
+        return false;
+    };
+    let Some(root) = commit
+        .get("tree")
+        .and_then(|v| v.get("sha"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    if commit.get("sha").and_then(Value::as_str) != Some(sha) || !object_id(root) {
+        return false;
+    }
+    // Nonrecursive tree requests stay proportional to the declared paths, even for very
+    // large repositories. A directory's OID commits to all of its descendants.
+    let mut cache: BTreeMap<String, BTreeMap<String, (String, String, String)>> = BTreeMap::new();
+    for path in &paths {
+        let mut tree_oid = root.to_owned();
+        let mut components = path.split('/').peekable();
+        while let Some(component) = components.next() {
+            if !cache.contains_key(&tree_oid) {
+                if cache.len() >= 128 {
+                    return false;
+                }
+                let Ok(tree) = fetch(&format!("{base}/trees/{tree_oid}")) else {
+                    return false;
+                };
+                if tree.get("sha").and_then(Value::as_str) != Some(tree_oid.as_str())
+                    || tree.get("truncated").and_then(Value::as_bool) != Some(false)
+                {
+                    return false;
+                }
+                let Some(entries) = tree.get("tree").and_then(Value::as_array) else {
+                    return false;
+                };
+                let mut children = BTreeMap::new();
+                for entry in entries {
+                    let (Some(name), Some(mode), Some(kind), Some(oid)) = (
+                        entry.get("path").and_then(Value::as_str),
+                        entry.get("mode").and_then(Value::as_str),
+                        entry.get("type").and_then(Value::as_str),
+                        entry.get("sha").and_then(Value::as_str),
+                    ) else {
+                        return false;
+                    };
+                    if name.is_empty()
+                        || name == "."
+                        || name == ".."
+                        || name.contains('/')
+                        || name.chars().any(char::is_control)
+                        || !object_id(oid)
+                        || !matches!(
+                            (mode, kind),
+                            ("100644" | "100755" | "120000", "blob")
+                                | ("040000", "tree")
+                                | ("160000", "commit")
+                        )
+                        || children
+                            .insert(
+                                name.to_owned(),
+                                (mode.to_owned(), kind.to_owned(), oid.to_owned()),
+                            )
+                            .is_some()
+                    {
+                        return false;
+                    }
+                }
+                cache.insert(tree_oid.clone(), children);
+            }
+            let Some((mode, kind, oid)) = cache
+                .get(&tree_oid)
+                .and_then(|entries| entries.get(component))
+            else {
+                return false;
+            };
+            if components.peek().is_some() {
+                if mode != "040000" || kind != "tree" {
+                    return false;
+                }
+                tree_oid = oid.clone();
+            } else if expected.get(path) != Some(&(mode.clone(), kind.clone(), oid.clone())) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn num(v: &Value, key: &str) -> Result<u64, String> {
@@ -537,6 +791,243 @@ mod tests {
     const REPO: &str = "example/project";
     const WORKFLOW: &str = ".github/workflows/ci.yml";
     const NOW: u64 = 1_704_153_600;
+
+    struct SourceFixture {
+        root: std::path::PathBuf,
+        sha: String,
+        setup: BTreeSet<String>,
+        local: Vec<u8>,
+        responses: HashMap<String, Value>,
+    }
+
+    impl Drop for SourceFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl SourceFixture {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "stoop-source-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+            std::fs::create_dir_all(root.join("scripts/nested")).unwrap();
+            std::fs::create_dir_all(root.join("config/nested")).unwrap();
+            std::fs::write(root.join(WORKFLOW), "name: CI\n").unwrap();
+            std::fs::write(root.join("scripts/nested/install.sh"), "install\n").unwrap();
+            std::fs::write(root.join("config/nested/setup.sh"), "setup\n").unwrap();
+            let git = |args: &[&str]| {
+                let out = Command::new("git")
+                    .current_dir(&root)
+                    .args(args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                out.stdout
+            };
+            git(&["init", "-q"]);
+            git(&["add", "."]);
+            git(&[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "fixture",
+            ]);
+            let sha = String::from_utf8(git(&["rev-parse", "HEAD"]))
+                .unwrap()
+                .trim()
+                .to_owned();
+            let root_oid = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"]))
+                .unwrap()
+                .trim()
+                .to_owned();
+            let setup = BTreeSet::from(["scripts".to_owned(), "config/nested/setup.sh".to_owned()]);
+            let mut paths = setup.clone();
+            paths.insert(WORKFLOW.to_owned());
+            let local = local_source_tree_at(
+                &sha,
+                &paths,
+                Instant::now() + Duration::from_secs(10),
+                &root,
+            )
+            .unwrap();
+            let mut responses = HashMap::new();
+            responses.insert(
+                format!("/repos/{REPO}/git/commits/{sha}"),
+                json!({
+                    "sha": sha, "tree": {"sha": root_oid}
+                }),
+            );
+            let mut pending = vec![root_oid];
+            while let Some(oid) = pending.pop() {
+                let bytes = git(&["ls-tree", "-z", &oid]);
+                let mut entries = Vec::new();
+                for record in bytes.split(|b| *b == 0).filter(|row| !row.is_empty()) {
+                    let (meta, name) = std::str::from_utf8(record)
+                        .unwrap()
+                        .split_once('\t')
+                        .unwrap();
+                    let mut fields = meta.split(' ');
+                    let mode = fields.next().unwrap();
+                    let kind = fields.next().unwrap();
+                    let child = fields.next().unwrap();
+                    if kind == "tree" {
+                        pending.push(child.to_owned());
+                    }
+                    entries.push(json!({"path": name, "mode": mode, "type": kind, "sha": child}));
+                }
+                responses.insert(
+                    format!("/repos/{REPO}/git/trees/{oid}"),
+                    json!({"sha": oid, "truncated": false, "tree": entries}),
+                );
+            }
+            Self {
+                root,
+                sha,
+                setup,
+                local,
+                responses,
+            }
+        }
+
+        fn check(&self, responses: &HashMap<String, Value>) -> bool {
+            source_matches_with(
+                REPO,
+                &self.sha,
+                WORKFLOW,
+                &self.setup,
+                &self.local,
+                |endpoint| {
+                    responses
+                        .get(endpoint)
+                        .cloned()
+                        .ok_or_else(|| "fixture missing".into())
+                },
+            )
+        }
+    }
+
+    #[test]
+    fn retired_source_matches_real_local_tree_only_with_complete_remote_evidence() {
+        let fixture = SourceFixture::new();
+        assert!(fixture.check(&fixture.responses));
+        let mut requested = HashSet::new();
+        assert!(source_matches_with(
+            REPO,
+            &fixture.sha,
+            WORKFLOW,
+            &fixture.setup,
+            &fixture.local,
+            |endpoint| {
+                assert!(
+                    requested.insert(endpoint.to_owned()),
+                    "duplicate remote request"
+                );
+                fixture
+                    .responses
+                    .get(endpoint)
+                    .cloned()
+                    .ok_or_else(|| "fixture missing".into())
+            }
+        ));
+
+        for (name, field, value) in [
+            ("ci.yml", "sha", json!("f".repeat(40))),
+            ("ci.yml", "mode", json!("100755")),
+            ("scripts", "sha", json!("f".repeat(40))),
+            ("scripts", "mode", json!("120000")),
+            ("setup.sh", "sha", json!("f".repeat(40))),
+            ("setup.sh", "mode", json!("100755")),
+            ("setup.sh", "type", json!("tree")),
+        ] {
+            let mut bad = fixture.responses.clone();
+            let entry = bad
+                .values_mut()
+                .filter_map(|v| v.get_mut("tree").and_then(Value::as_array_mut))
+                .flat_map(|entries| entries.iter_mut())
+                .find(|entry| entry["path"] == name)
+                .unwrap();
+            entry[field] = value;
+            assert!(!fixture.check(&bad), "{name} {field}");
+        }
+        // Directory inputs compare by tree ID. Only damage pages the lookup
+        // actually reads, not an arbitrary descendant from the response map.
+        for endpoint in requested.iter().filter(|url| url.contains("/git/trees/")) {
+            let mut truncated = fixture.responses.clone();
+            truncated.get_mut(endpoint).unwrap()["truncated"] = json!(true);
+            assert!(!fixture.check(&truncated));
+
+            let mut partial = fixture.responses.clone();
+            partial
+                .get_mut(endpoint)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("truncated");
+            assert!(!fixture.check(&partial));
+
+            let mut duplicate = fixture.responses.clone();
+            let entries = duplicate.get_mut(endpoint).unwrap()["tree"]
+                .as_array_mut()
+                .unwrap();
+            entries.push(entries[0].clone());
+            assert!(!fixture.check(&duplicate));
+        }
+
+        let mut missing = fixture.responses.clone();
+        let entries = missing
+            .values_mut()
+            .filter_map(|v| v.get_mut("tree").and_then(Value::as_array_mut))
+            .find(|entries| entries.iter().any(|entry| entry["path"] == "setup.sh"))
+            .unwrap();
+        entries.retain(|entry| entry["path"] != "setup.sh");
+        assert!(!fixture.check(&missing));
+
+        let mut unavailable = fixture.responses.clone();
+        unavailable.retain(|key, _| !key.contains("/git/trees/"));
+        assert!(!fixture.check(&unavailable));
+
+        let mut wrong_commit = fixture.responses.clone();
+        wrong_commit
+            .get_mut(&format!("/repos/{REPO}/git/commits/{}", fixture.sha))
+            .unwrap()["sha"] = json!("f".repeat(40));
+        assert!(!fixture.check(&wrong_commit));
+
+        assert!(!source_matches_with(
+            REPO,
+            &fixture.sha,
+            WORKFLOW,
+            &fixture.setup,
+            &fixture.local[..fixture.local.len() - 1],
+            |_| Err("unused".into())
+        ));
+        assert!(!source_matches_with(
+            REPO,
+            "main",
+            WORKFLOW,
+            &fixture.setup,
+            &fixture.local,
+            |_| Err("unused".into())
+        ));
+        assert!(!source_matches_with(
+            REPO,
+            &fixture.sha,
+            WORKFLOW,
+            &BTreeSet::from(["missing".to_owned()]),
+            &fixture.local,
+            |_| Err("unused".into())
+        ));
+    }
 
     fn fixtures() -> HashMap<String, Value> {
         let base = format!("/repos/{REPO}");

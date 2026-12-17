@@ -58,6 +58,7 @@ env:
   METRICS_GCP_PROJECT_NUMBER: ${{ vars.METRICS_GCP_PROJECT_NUMBER }}
   METRICS_TF_STATE_BUCKET: ${{ vars.METRICS_TF_STATE_BUCKET }}
   STOOP_PASSES_PROVISIONED: ${{ vars.STOOP_PASSES_PROVISIONED || 'false' }}
+  STOOP_PASSES_ENABLED: ${{ vars.STOOP_PASSES_ENABLED || 'false' }}
   TF_VAR_reports_provisioned: ${{ vars.STOOP_REPORTS_PROVISIONED || 'false' }}
   TF_VAR_reports_github_app_id: ${{ vars.STOOP_REPORTS_GITHUB_APP_ID || '' }}
   TF_VAR_reports_github_client_id: ${{ vars.STOOP_REPORTS_GITHUB_CLIENT_ID || '' }}
@@ -512,13 +513,14 @@ jobs:
           provisioning="$RUNNER_TEMP/stoop-runtime-provisioning.tfvars.json"
           trap 'rm -f "$plan" "$planjson" "$runlog" "$summary" "$post" "$provisioning"' EXIT
           [[ $STOOP_PASSES_PROVISIONED == true || $STOOP_PASSES_PROVISIONED == false ]] || { echo 'Invalid passes provisioning switch.' >&2; exit 1; }
+          [[ $STOOP_PASSES_ENABLED == true || $STOOP_PASSES_ENABLED == false ]] || { echo 'Invalid passes activation switch.' >&2; exit 1; }
           [[ $TF_VAR_reports_provisioned == true || $TF_VAR_reports_provisioned == false ]] || { echo 'Invalid reports provisioning switch.' >&2; exit 1; }
           if [[ $TF_VAR_reports_provisioned == false ]]; then
             export TF_VAR_reports_repositories=""
           fi
           # Terraform records environment inputs as strings in the plan JSON.
-          printf '{"passes_provisioned": %s, "reports_provisioned": %s}\n' \
-            "$STOOP_PASSES_PROVISIONED" "$TF_VAR_reports_provisioned" > "$provisioning"
+          printf '{"passes_provisioned": %s, "passes_enabled": %s, "reports_provisioned": %s}\n' \
+            "$STOOP_PASSES_PROVISIONED" "$STOOP_PASSES_ENABLED" "$TF_VAR_reports_provisioned" > "$provisioning"
           root=collector/terraform/runtime
           terraform -chdir="$root" init -input=false -no-color -lockfile=readonly \
             -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/runtime > "$runlog" 2>&1 || { echo 'Runtime initialization failed.' >&2; exit 1; }
@@ -559,17 +561,17 @@ jobs:
           live="$(collector/scripts/serving-image.sh "$METRICS_GCP_PROJECT")"
           [[ "$live" == "$IMAGE_DIGEST" ]]
           collector/scripts/protect-image.sh "$repo" "$live" serving
-      - name: Verify passes service stays disabled
+      - name: Verify passes service and route
         if: steps.freshness.outputs.deploy == 'true' && env.STOOP_PASSES_PROVISIONED == 'true'
         shell: bash
         env:
           IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
-        # stoop: unwrapped -- reads the deployed revision and its disabled route
+        # stoop: unwrapped -- reads the deployed revision and its admission route
         run: |
           set -euo pipefail
-          # The hosted deployment serves metrics only: the passes service may exist, but only disabled.
           enabled="$(terraform -chdir=collector/terraform/runtime output -raw passes_enabled)"
-          [[ "$enabled" == false ]] || { echo 'The hosted deployment must not enable shared passes.' >&2; exit 1; }
+          [[ "$enabled" == true || "$enabled" == false ]] || { echo 'Invalid passes state.' >&2; exit 1; }
+          [[ "$enabled" == "$STOOP_PASSES_ENABLED" ]] || { echo 'Passes state differs from requested activation.' >&2; exit 1; }
           service="$(gcloud run services describe stoop-passes --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
           revision="$(jq -er '.status.latestReadyRevisionName | select(type == "string" and length > 0)' <<< "$service")"
           [[ "$revision" =~ ^[a-z][a-z0-9-]*$ && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -582,7 +584,17 @@ jobs:
           ' <<< "$service" >/dev/null
           details="$(gcloud run revisions describe "$revision" --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
           expected="us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@$IMAGE_DIGEST"
-          jq -e --arg revision "$revision" --arg image "$expected" '.metadata.name == $revision and (.spec.containers | length == 1 and .[0].image == $image)' <<< "$details" >/dev/null
+          jq -e --arg revision "$revision" --arg image "$expected" --arg enabled "$enabled" '
+            .metadata.name == $revision and
+            (.spec.containers | length == 1 and .[0].image == $image and
+              ([.[0].env[]? | select(.name == "PASSES_SEALED")] | length == 1 and .[0].value == "true") and
+              ([.[0].env[]? | select(.name == "PASSES_ENABLED")] | length == 1 and .[0].value == $enabled) and
+              ([.[0].env[]? | select(.name == "PASSES_REPOSITORIES")] | length == 1))
+          ' <<< "$details" >/dev/null
+          if [[ "$enabled" == true ]]; then
+            allowlist_digest="$(jq -er '.spec.containers[0].env[] | select(.name == "PASSES_REPOSITORIES") | .value | fromjson | to_entries | sort_by(.key) | from_entries | tojson' <<< "$details" | tr -d '\n' | sha256sum | cut -d' ' -f1)"
+            [[ "$allowlist_digest" == 0f14f8eea95f8d9ed3271586bd9a2785e22f28ad18fe7435f41b80c99ee06d78 ]] || { echo 'Unexpected passes allowlist or quotas.' >&2; exit 1; }
+          fi
           origin="https://stoop-passes-${METRICS_GCP_PROJECT_NUMBER}.us-central1.run.app"
           # /healthz is reserved by Google Frontend on run.app: it answers with Google's own 404 page and never
           # reaches the container, so it cannot prove health. A disabled service answers 410 with Cache-Control
@@ -590,8 +602,12 @@ jobs:
           headers="$(mktemp "$RUNNER_TEMP/passes-headers.XXXXXXXX")"
           trap 'rm -f "$headers"' EXIT
           status="$(curl --silent --show-error --max-time 20 -X POST -D "$headers" -o /dev/null -w '%{http_code}' "$origin/v1/pathsets")"
-          [[ "$status" == 410 ]]
           grep -qi '^cache-control: no-store' "$headers"
+          if [[ "$enabled" == false ]]; then
+            [[ "$status" == 410 ]]
+          else
+            [[ "$status" == 401 ]]
+          fi
           printf 'Passes unauthenticated route: HTTP %s (enabled=%s)\n' "$status" "$enabled" | tee -a "$GITHUB_STEP_SUMMARY"
           printf 'Passes serving revision: %s\nPasses origin: %s\n' "$revision" "$origin" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Verify reports service stays disabled

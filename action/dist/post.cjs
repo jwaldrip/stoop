@@ -106023,7 +106023,7 @@ var OIDC_REQUEST = ["ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TO
 var RUNTIME = ["ACTIONS_RUNTIME_TOKEN"];
 var LISTING = ["INPUT_GITHUB-TOKEN"];
 function childEnv(env, { oidc = false, platform: platform2 = process.platform } = {}) {
-  const withheld = /* @__PURE__ */ new Set([...LISTING, ...oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]]);
+  const withheld = /* @__PURE__ */ new Set([...LISTING, "STOOP_SECRET_KEY", ...oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME]]);
   const name = platform2 === "win32" ? (key) => key.toUpperCase() : (key) => key;
   return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
 }
@@ -114299,6 +114299,8 @@ async function finishShim(state3, env, coreApi, cacheApi, timeoutMs) {
 async function finish(options) {
   const { coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS } = options;
   let { env } = options;
+  delete env.STOOP_SECRET_KEY;
+  env = { ...env };
   let state3;
   try {
     state3 = options.state ?? loadState(coreApi);
@@ -114315,7 +114317,7 @@ async function finish(options) {
       return;
     }
     if (state3.shim) {
-      await finishShim(state3, env, coreApi, cacheApi, saveTimeoutMs);
+      if (!state3.managed) await finishShim(state3, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
     if (state3.outputs) env = { ...env, STOOP_OUTPUTS_STORE: state3.outputs.store };
@@ -114334,7 +114336,7 @@ async function finish(options) {
         echo({ stderr: result.stderr });
       });
     }
-    if (state3.role !== "record") return;
+    if (state3.managed || state3.role !== "record") return;
     await attempt(coreApi, "prune", () => run(state3.file, ["prune", "--local", "--max-age", "7d", "--max-size", `${MAX_STORE_MIB}M`], env));
     await attempt(coreApi, "prune outputs", () => run(state3.file, ["prune", "--outputs"], env));
     let stored = false;
@@ -114346,6 +114348,10 @@ async function finish(options) {
   } catch (error2) {
     warn(coreApi, `stoop post failed: ${describe(error2)}`);
   } finally {
+    if (state3?.managedStarted && state3.file) {
+      await attempt(coreApi, "managed relay flush", () => run(state3.file, ["relay", "flush", "--deadline-ms", "60000"], env, { timeout: 65e3, quiet: true }));
+      await attempt(coreApi, "managed relay stop", () => run(state3.file, ["relay", "stop"], env, { quiet: true }));
+    }
     await stopRelay(state3?.relay);
   }
 }

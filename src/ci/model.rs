@@ -850,6 +850,14 @@ fn safe_setup_expression(expr: &str) -> bool {
     true
 }
 
+fn managed_setup(step: &Value) -> bool {
+    step["uses"]
+        .as_str()
+        .is_some_and(|uses| uses.starts_with("jwaldrip/stoop@"))
+        && step.pointer("/with/shared-passes") == Some(&json!("managed"))
+        && step["env"] == json!({"STOOP_SECRET_KEY": "${{ secrets.STOOP_SECRET_KEY }}"})
+}
+
 fn setup_value_safe(value: &Value) -> bool {
     match value {
         Value::String(s) => {
@@ -1044,8 +1052,15 @@ fn neutral_steps(
         }) {
             return Err("conditional or non-blocking step".into());
         }
+        let values_safe = if managed_setup(step) {
+            fields
+                .iter()
+                .all(|(key, value)| key == "env" || setup_value_safe(value))
+        } else {
+            setup_value_safe(step)
+        };
         if !optional_lookup
-            && (!setup_value_safe(step)
+            && (!values_safe
                 || step["if"]
                     .as_str()
                     .is_some_and(|s| !safe_setup_expression(s)))
@@ -1110,8 +1125,12 @@ fn neutral_steps(
                                 | "mode"
                                 | "relay-retention-days"
                                 | "github-token"
+                                | "shared-passes"
                         )
                     })
+                    || inputs
+                        .get("shared-passes")
+                        .is_some_and(|v| v != "managed" || !managed_setup(step))
                     || step["with"].get("mode").is_some_and(|m| {
                         if m == "on" || m == "" {
                             return false;
@@ -1340,7 +1359,7 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
                 return Err("action after the command".into());
             }
             let (kind, pin) = uses.split_once('@').ok_or("unversioned action")?;
-            if step.get("env").is_some()
+            if (step.get("env").is_some() && !managed_setup(step))
                 || pin.len() != 40
                 || !pin.bytes().all(|b| b.is_ascii_hexdigit())
             {
@@ -1379,8 +1398,11 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
                                         | "mode"
                                         | "relay-retention-days"
                                         | "github-token"
+                                        | "shared-passes"
                                 )
                             })
+                            || m.get("shared-passes")
+                                .is_some_and(|v| v != "managed" || !managed_setup(step))
                     }) {
                         return Err("unsupported Stoop configuration".into());
                     }

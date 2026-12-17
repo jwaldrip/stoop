@@ -281,15 +281,26 @@ fn plan_block(
     version: Option<&str>,
     matrix_ids: &[String],
     nl: &str,
+    managed: bool,
 ) -> String {
-    let mut s = format!("  {plan}:{nl}    runs-on: {runner}{nl}    permissions:{nl}      contents: read{nl}      actions: read{nl}    outputs:{nl}      skip: ${{{{ steps.plan.outputs.skip }}}}{nl}");
+    let token = if managed {
+        format!("      id-token: write{nl}")
+    } else {
+        String::new()
+    };
+    let mut s = format!("  {plan}:{nl}    runs-on: {runner}{nl}    permissions:{nl}      contents: read{nl}      actions: read{nl}{token}    outputs:{nl}      skip: ${{{{ steps.plan.outputs.skip }}}}{nl}");
     for id in matrix_ids {
         s.push_str(&format!(
             "      matrix-{id}: ${{{{ steps.plan.outputs.matrix-{id} }}}}{nl}"
         ));
     }
     let comment = version.map(|v| format!(" # {v}")).unwrap_or_default();
-    s.push_str(&format!("    steps:{nl}      - uses: {CHECKOUT}{nl}        with:{nl}          persist-credentials: false{nl}          fetch-depth: 0{nl}      - uses: jwaldrip/stoop@{pin}{comment}{nl}        with:{nl}          scope: stoop-plan{nl}      - id: plan{nl}        shell: bash{nl}        run: stoop plan --ci --format github{nl}        env:{nl}          GH_TOKEN: ${{{{ github.token }}}}{nl}"));
+    let managed_input = if managed {
+        format!("          shared-passes: managed{nl}        env:{nl}          STOOP_SECRET_KEY: ${{{{ secrets.STOOP_SECRET_KEY }}}}{nl}")
+    } else {
+        String::new()
+    };
+    s.push_str(&format!("    steps:{nl}      - uses: {CHECKOUT}{nl}        with:{nl}          persist-credentials: false{nl}          fetch-depth: 0{nl}      - uses: jwaldrip/stoop@{pin}{comment}{nl}        with:{nl}          scope: stoop-plan{nl}{managed_input}      - id: plan{nl}        shell: bash{nl}        run: stoop plan --ci --format github{nl}        env:{nl}          GH_TOKEN: ${{{{ github.token }}}}{nl}"));
     s
 }
 
@@ -301,6 +312,7 @@ pub(crate) struct Config<'a> {
     pub version: Option<&'a str>,
     pub identity_env: &'a [String],
     pub supplied: &'a BTreeMap<String, Value>,
+    pub managed: bool,
 }
 
 /// Produce only line-local insertions and an explicitly bounded matrix replacement.
@@ -317,6 +329,7 @@ pub(crate) fn render(
         version,
         identity_env,
         supplied,
+        managed,
     } = *config;
     if !safe_id(plan) || !safe_id(runner) || !pinned_action(&format!("jwaldrip/stoop@{pin}")) {
         return Err("invalid planner job, runner, or action pin".into());
@@ -340,7 +353,7 @@ pub(crate) fn render(
         .filter(|e| e.reason.is_none() && e.matrix.is_some())
         .map(|e| e.id.clone())
         .collect();
-    let expected_plan = plan_block(plan, runner, pin, version, &matrix_ids, nl);
+    let expected_plan = plan_block(plan, runner, pin, version, &matrix_ids, nl, managed);
     let mut changes: Vec<(usize, usize, String)> = Vec::new();
     if let Some(existing) = jobs.get(plan) {
         let at = line_of(&marks, &["jobs", plan])?;
@@ -360,7 +373,9 @@ pub(crate) fn render(
         let comment = trimmed
             .strip_prefix(&format!("- uses: {uses}"))
             .and_then(|s| s.strip_prefix(" # "));
-        let expected_old = plan_block(plan, runner, old_pin, comment, &matrix_ids, nl);
+        let old_managed = existing.pointer("/steps/1/with/shared-passes")
+            == Some(&Value::String("managed".into()));
+        let expected_old = plan_block(plan, runner, old_pin, comment, &matrix_ids, nl, old_managed);
         let count = expected_old.lines().count();
         let end = block_end(&lines, at)?;
         if lines.get(at..at + count).map(|v| v.concat()).as_deref() != Some(expected_old.as_str())
@@ -373,9 +388,13 @@ pub(crate) fn render(
                 "planner job {plan} exists but does not match generated configuration"
             ));
         }
-        let replacement = action_line(&lines[uses_at], uses, pin, version, nl)?;
-        if replacement != lines[uses_at] {
-            changes.push((uses_at, uses_at + 1, replacement));
+        if managed && !old_managed {
+            changes.push((at, at + count, expected_plan));
+        } else {
+            let replacement = action_line(&lines[uses_at], uses, pin, version, nl)?;
+            if replacement != lines[uses_at] {
+                changes.push((uses_at, uses_at + 1, replacement));
+            }
         }
     } else if entries.iter().any(|e| e.reason.is_none()) {
         let at = line_of(&marks, &["jobs"])?;
@@ -413,6 +432,30 @@ pub(crate) fn render(
             }
             let mut inputs = Vec::new();
             let with = action.get("with").and_then(Value::as_object);
+            if managed && entry.reason.is_none() {
+                match with.and_then(|w| w.get("shared-passes")) {
+                    Some(v) if v == "managed" => {}
+                    Some(_) => return Err(format!("{}: existing shared-passes differs", entry.id)),
+                    None => inputs.push(format!("          shared-passes: managed{nl}")),
+                }
+                let expected =
+                    serde_json::json!({"STOOP_SECRET_KEY": "${{ secrets.STOOP_SECRET_KEY }}"});
+                match action.get("env") {
+                    Some(env) if env == &expected => {}
+                    Some(_) => {
+                        return Err(format!(
+                            "{}: existing action environment cannot be changed safely",
+                            entry.id
+                        ))
+                    }
+                    None => {
+                        let idx = i.to_string();
+                        let at = line_of(&marks, &["jobs", &entry.id, "steps", &idx, "uses"])?;
+                        let end = block_end(&lines, at)?;
+                        changes.push((end, end, format!("        env:{nl}          STOOP_SECRET_KEY: ${{{{ secrets.STOOP_SECRET_KEY }}}}{nl}")));
+                    }
+                }
+            }
             if matrix_present && with.and_then(|w| w.get("matrix")).is_none() {
                 let dynamic = job["strategy"]["matrix"].is_string() && !entry.gated;
                 let expr = if dynamic && supplied.get(&entry.id).is_some_and(short_leg_identity) {
@@ -475,9 +518,48 @@ pub(crate) fn render(
         {
             return Err(format!("{}: job is not a block mapping", entry.id));
         }
+        if managed {
+            let own = job.get("permissions");
+            let inherited = root.get("permissions");
+            let permissions = own.or(inherited);
+            let mut map = match permissions {
+                None | Some(Value::Null) => {
+                    serde_json::json!({"contents":"read", "actions":"read"})
+                        .as_object()
+                        .unwrap()
+                        .clone()
+                }
+                Some(Value::Object(map)) => map.clone(),
+                _ => {
+                    return Err(format!(
+                        "{}: permissions cannot be safely converted to managed mode",
+                        entry.id
+                    ))
+                }
+            };
+            if map.get("id-token") != Some(&Value::String("write".into())) {
+                map.insert("id-token".into(), Value::String("write".into()));
+                let serialized = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+                if own.is_some() {
+                    let p = line_of(&marks, &["jobs", &entry.id, "permissions"])?;
+                    let end = block_end(&lines, p)?;
+                    if lines[p..end].iter().any(|line| line.contains('#')) {
+                        return Err(format!(
+                            "{}: permissions comments cannot be preserved safely",
+                            entry.id
+                        ));
+                    }
+                    changes.push((p, end, format!("    permissions: {serialized}{nl}")));
+                } else {
+                    changes.push((at + 1, at + 1, format!("    permissions: {serialized}{nl}")));
+                }
+            }
+        }
         let gate = format!("    needs: [{plan}]{nl}    if: ${{{{ !cancelled() && (needs.{plan}.result != 'success' || !contains(needs.{plan}.outputs.skip, ',{},')) }}}}{nl}", entry.id);
         if entry.gated {
-            if lines.get(at + 1..at + 3).map(|s| s.concat()).as_deref() != Some(gate.as_str()) {
+            if !managed
+                && lines.get(at + 1..at + 3).map(|s| s.concat()).as_deref() != Some(gate.as_str())
+            {
                 return Err(format!("{}: existing planner gate drifted", entry.id));
             }
         } else {
@@ -539,11 +621,17 @@ pub(crate) fn render(
             if matrix_present {
                 setup.push_str(&format!("          matrix: ${{{{ toJSON(matrix) }}}}{nl}"));
             }
+            if managed {
+                setup.push_str(&format!("          shared-passes: managed{nl}"));
+            }
             if !identity_env.is_empty() {
                 setup.push_str(&format!(
                     "          identity-env: {}{nl}",
                     serde_json::to_string(&identity_env.join("\n")).map_err(|e| e.to_string())?
                 ));
+            }
+            if managed {
+                setup.push_str(&format!("        env:{nl}          STOOP_SECRET_KEY: ${{{{ secrets.STOOP_SECRET_KEY }}}}{nl}"));
             }
             changes.push((line, line, setup));
         } else if action_index.is_some_and(|i| i >= run) {

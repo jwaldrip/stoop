@@ -89,5 +89,5 @@ demo	1 proofs	1 inputs	created 1796927697	dir "."	platform "linux/x86_64 overlay
           <span class="k">scope</span>: test
       - <span class="k">run</span>: cargo test</code></pre>
 <p>The action hashes and attests the recording job's scoped store, then verifies it before check jobs use it. Without a trusted attestation, check jobs run cold. The recipe covers the trust limits and other providers.</p>
-<p>To share through a <a href="ci.html#shared-passes">pass service you run</a>, follow the recipe for <a href="ci.html#github-actions">GitHub Actions</a>, <a href="ci.html#gitlab">GitLab CI</a>, <a href="ci.html#circleci">CircleCI</a> or <a href="ci.html#buildkite">Buildkite</a>.</p>
+<p><a href="ci.html#managed-passes">Managed passes</a> for GitHub Actions are pre-release and not yet active; the planned closed pilot requires no customer-operated infrastructure. You can also run your own <a href="ci.html#shared-passes">pass service</a> with <a href="ci.html#github-actions">GitHub Actions</a>, <a href="ci.html#gitlab">GitLab CI</a>, <a href="ci.html#circleci">CircleCI</a> or <a href="ci.html#buildkite">Buildkite</a>.</p>
 <p>Runner and platform limits are in <a href="ci.html#runner-mounts">the runner notes</a>.</p>

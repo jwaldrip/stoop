@@ -166,6 +166,7 @@ pub const ID_TOKEN_VARS: [&str; 2] = [
 ];
 static ID_TOKEN_ENV: OnceLock<[Option<OsString>; 2]> = OnceLock::new();
 static PASS_TOKEN_ENV: OnceLock<Option<OsString>> = OnceLock::new();
+static SECRET_KEY_ENV: OnceLock<Option<OsString>> = OnceLock::new();
 
 /// Called before any thread or child exists. The journal retains the values,
 /// but every subprocess inherits an environment without them.
@@ -173,7 +174,11 @@ pub fn capture_id_token_env() {
     let values = ID_TOKEN_VARS.map(std::env::var_os);
     let _ = ID_TOKEN_ENV.set(values);
     let _ = PASS_TOKEN_ENV.set(std::env::var_os("STOOP_PASS_TOKEN"));
+    let _ = SECRET_KEY_ENV.set(std::env::var_os("STOOP_SECRET_KEY"));
     std::env::remove_var("STOOP_PASS_TOKEN");
+    while std::env::var_os("STOOP_SECRET_KEY").is_some() {
+        std::env::remove_var("STOOP_SECRET_KEY");
+    }
     for name in ID_TOKEN_VARS {
         while std::env::var_os(name).is_some() {
             std::env::remove_var(name);
@@ -188,6 +193,14 @@ pub fn id_token_value(name: &str) -> Option<OsString> {
     match ID_TOKEN_ENV.get() {
         Some(values) => values[index].clone(),
         None => std::env::var_os(name),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn secret_key_value() -> Option<OsString> {
+    match SECRET_KEY_ENV.get() {
+        Some(value) => value.clone(),
+        None => std::env::var_os("STOOP_SECRET_KEY"),
     }
 }
 
@@ -2531,7 +2544,8 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
     let record = !o.no_record;
     let full = env_switch("STOOP_FULL", true) || env_switch("STOOP_SHADOW", true);
     let drop_on_failure = env_switch("STOOP_DROP_ON_FAILURE", true);
-    let sync_configured = o.sync.is_some() || env_str("STOOP_SYNC").is_some();
+    let sync_configured = std::env::var("STOOP_PASS_SEALED").as_deref() != Ok("1")
+        && (o.sync.is_some() || env_str("STOOP_SYNC").is_some());
     #[cfg(unix)]
     let shareable_key = o.key.is_none() || o.shell_key;
     let may_record = record && !off && o.pass_env.is_empty() && !explain;
@@ -3651,10 +3665,9 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
         env_learned
     };
 
-    let remote = o
-        .sync
-        .clone()
-        .or_else(|| env_str("STOOP_SYNC"))
+    let remote = (std::env::var("STOOP_PASS_SEALED").as_deref() != Ok("1"))
+        .then(|| o.sync.clone().or_else(|| env_str("STOOP_SYNC")))
+        .flatten()
         .and_then(|spec| {
             let write = o.sync_write || env_flag("STOOP_SYNC_WRITE");
             match Remote::from_spec(&spec, &root, write) {
@@ -4670,7 +4683,9 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
         let env_excluded = cx.env_excluded.clone();
         let env_learned = cx.env_learned.clone();
         let salt = cx.salt.clone();
-        let remote_spec = o.sync.clone().or_else(|| env_str("STOOP_SYNC"));
+        let remote_spec = (std::env::var("STOOP_PASS_SEALED").as_deref() != Ok("1"))
+            .then(|| o.sync.clone().or_else(|| env_str("STOOP_SYNC")))
+            .flatten();
         let remote_write = o.sync_write || env_flag("STOOP_SYNC_WRITE");
         let key_owned = key.to_string();
         let ignored = rejected.clone();

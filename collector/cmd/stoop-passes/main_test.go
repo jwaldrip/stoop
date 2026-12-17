@@ -42,9 +42,18 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	} {
 		t.Setenv(name, value)
 	}
+	t.Setenv("PASSES_SEALED", "true")
 	cfg, err := readConfig()
-	if err != nil || !cfg.enabled || cfg.repositories["1278135054"] != passes.RepoQuota || cfg.repositories["1461965814"] != 2147483648 {
+	if err != nil || !cfg.enabled || !cfg.sealed || cfg.repositories["1278135054"] != passes.RepoQuota || cfg.repositories["1461965814"] != 2147483648 {
 		t.Fatalf("config=%+v err=%v", cfg, err)
+	}
+	t.Setenv("PASSES_SEALED", "invalid")
+	if _, err := readConfig(); err == nil {
+		t.Fatal("accepted an invalid sealed switch")
+	}
+	t.Setenv("PASSES_SEALED", "false")
+	if cfg, err := readConfig(); err != nil || cfg.sealed {
+		t.Fatalf("plain mode rejected: %v", err)
 	}
 	t.Setenv("PASSES_REPOSITORIES", `{"1278135054":0}`)
 	if _, err := readConfig(); err == nil {

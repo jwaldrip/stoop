@@ -46,6 +46,8 @@ mod proof;
 mod relay;
 mod report;
 mod run;
+#[cfg_attr(not(unix), allow(dead_code))]
+mod seal;
 mod stepkey;
 mod summary;
 mod sync;
@@ -113,12 +115,15 @@ USAGE
     --workflow PATH [--repository OWNER/REPO]   inspect a workflow and its Actions keys
     --matrix JOB=FILE                           inspect a supplied matrix without running its producer
     --optional-matrix JOB                       allow pruning only when no leg is required
+    --shared-passes managed                     use encrypted storage on an admitted GitHub repo
+    --key-only --write --repository OWNER/REPO  initialize its managed key without editing workflows
   stoop ci verify --needs FILE                 verify the plan and required job coverage
   stoop plan --ci [--format github] select checks before runner allocation
   stoop plan [options]                          plan experimental job skips
   stoop gha lint [--config FILE] [--format text|json]  check workflow policy
   stoop mcp [--allow-run] [--root DIR]          serve stoop to AI agents (stoop mcp --help)
   stoop pull | prune [--sync git[:remote]]       fetch or expire shared proofs
+  stoop relay start --managed                   connect to managed shared passes
   stoop relay start --url ORIGIN                connect to your shared pass service
   stoop relay flush|stop                        finish uploads or stop the relay
   stoop outputs list [--store DIR] [--outputs-store DIR]  list the output bundles a job can publish
@@ -1883,6 +1888,9 @@ fn local_prune(args: &[OsString]) -> i32 {
 }
 
 fn sync_for(o: &Opts) -> Result<sync::Remote, String> {
+    if std::env::var("STOOP_PASS_SEALED").as_deref() == Ok("1") {
+        return Err("git sync is disabled for managed shared passes".into());
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = run::root_for(o, &cwd);
     let spec = o

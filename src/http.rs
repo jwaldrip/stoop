@@ -92,6 +92,7 @@ fn request_with_command(
     }
     // The production caller supplies the command for the validated executable.
     crate::journal::configure_locked_helper(&mut command);
+    command.env_remove("STOOP_SECRET_KEY");
     command.process_group(0);
     command
         .args([
@@ -297,7 +298,7 @@ fn terminate(child: &mut std::process::Child) {
 }
 
 #[cfg(unix)]
-fn is_loopback_http(url: &str) -> bool {
+pub(crate) fn is_loopback_http(url: &str) -> bool {
     url.strip_prefix("http://")
         .and_then(|rest| rest.split(['/', '?', '#']).next())
         .is_some_and(|authority| {

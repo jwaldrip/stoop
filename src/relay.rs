@@ -11,7 +11,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 #[cfg(test)]
 use std::fs::{self, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 #[cfg(test)]
@@ -44,11 +44,26 @@ struct Startup {
     request_url: Option<String>,
     request_token: Option<String>,
     fixed_token: Option<String>,
+    secret_key: Option<String>,
 }
 
 pub(crate) fn command(args: &[OsString]) -> i32 {
     let result = match args.first().and_then(|v| v.to_str()) {
-        Some("start") if args.len() == 3 && args[1] == "--url" => start(args[2].as_os_str()),
+        Some("start") if args.len() == 3 && args[1] == "--url" => start(args[2].as_os_str(), false),
+        Some("start") if args.len() == 4 && args[1] == "--url" && args[3] == "--sealed" => {
+            match args[2].to_str() {
+                Some(url) if cfg!(debug_assertions) && http::is_loopback_http(url) => {
+                    start(args[2].as_os_str(), true)
+                }
+                _ => Err("sealed URL override requires a debug loopback origin".into()),
+            }
+        }
+        Some("start") if args.len() == 2 && args[1] == "--managed" => {
+            match option_env!("STOOP_MANAGED_PASSES_ORIGIN") {
+                Some(origin) if managed_origin(origin) => start(OsStr::new(origin), true),
+                _ => Err("managed pass service origin is unavailable".into()),
+            }
+        }
         Some("flush") if args.len() == 1 => control(
             Request::Flush {
                 deadline_ms: 30_000,
@@ -67,7 +82,7 @@ pub(crate) fn command(args: &[OsString]) -> i32 {
         Some("stop") if args.len() == 1 => control(Request::Stop, CALL_TIMEOUT),
         Some("serve") if args.len() == 1 => return serve_child(),
         _ => {
-            eprintln!("usage: stoop relay start --url ORIGIN | flush [--deadline-ms N] | stop");
+            eprintln!("usage: stoop relay start --managed | start --url ORIGIN [--sealed] | flush [--deadline-ms N] | stop");
             return 2;
         }
     };
@@ -88,29 +103,80 @@ fn socket_path() -> Result<PathBuf, String> {
 }
 
 const HOSTED_REFUSAL: &str =
-    "stoop does not host shared passes; deploy your own (https://stoop.build/docs/ci.html)";
+    "plaintext relay refused for a Stoop origin; use stoop relay start --managed";
 
 /// A service origin the relay may talk to: a valid origin that is not one stoop serves.
 fn checked_origin(url: &str) -> Result<&str, String> {
     let origin = http::service_origin(url).ok_or("invalid service origin")?;
-    if http::stoop_hosted(origin) {
+    if http::stoop_hosted(origin) || operated_host(origin) {
         return Err(HOSTED_REFUSAL.into());
     }
     Ok(origin)
 }
 
-fn start(url: &OsStr) -> Result<(), String> {
-    let url = url
-        .to_str()
-        .ok_or("invalid service origin")?
-        .trim_end_matches('/');
-    checked_origin(url)?;
+fn managed_origin(url: &str) -> bool {
+    let Some(number) = url
+        .strip_prefix("https://stoop-passes-")
+        .and_then(|rest| rest.strip_suffix(".us-central1.run.app"))
+    else {
+        return false;
+    };
+    !number.is_empty() && !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn operated_host(url: &str) -> bool {
+    let Some((_, authority)) = url.split_once("://") else {
+        return false;
+    };
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    option_env!("STOOP_MANAGED_PASSES_ORIGIN")
+        .and_then(|origin| origin.strip_prefix("https://"))
+        .is_some_and(|expected| host == expected)
+}
+
+fn checked_sealed_origin(url: &str) -> Result<&str, String> {
+    let origin = http::service_origin(url).ok_or("invalid service origin")?;
+    let configured =
+        option_env!("STOOP_MANAGED_PASSES_ORIGIN").filter(|value| managed_origin(value));
+    if configured == Some(origin) || (cfg!(debug_assertions) && http::is_loopback_http(origin)) {
+        Ok(origin)
+    } else {
+        Err("invalid sealed service origin".into())
+    }
+}
+
+fn start(url: &OsStr, sealed: bool) -> Result<(), String> {
+    let url = url.to_str().ok_or("invalid service origin")?;
+    let url = if sealed {
+        checked_sealed_origin(url)?
+    } else {
+        checked_origin(url.trim_end_matches('/'))?
+    };
+    let secret_key = if sealed {
+        let key = crate::run::secret_key_value()
+            .and_then(|value| value.into_string().ok())
+            .ok_or("missing managed pass key")?;
+        crate::seal::Key::parse(&key).map_err(|_| "invalid managed pass key")?;
+        Some(key)
+    } else {
+        None
+    };
     let startup = Startup {
         service_url: url.to_owned(),
         curl: resolve_curl()?,
         request_url: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_URL"),
         request_token: crate::run::id_token_string("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
-        fixed_token: crate::run::pass_token_value().and_then(|value| value.into_string().ok()),
+        fixed_token: if !sealed || (cfg!(debug_assertions) && http::is_loopback_http(url)) {
+            crate::run::pass_token_value().and_then(|value| value.into_string().ok())
+        } else {
+            None
+        },
+        secret_key,
     };
     let executable = std::env::current_exe().map_err(|_| "cannot locate stoop")?;
     let mut command = Command::new(executable);
@@ -136,7 +202,12 @@ fn start(url: &OsStr) -> Result<(), String> {
                 .fixed_token
                 .as_ref()
                 .is_some_and(|v| contains(bytes, v.as_bytes()))
+            || startup
+                .secret_key
+                .as_ref()
+                .is_some_and(|v| contains(bytes, v.as_bytes()))
             || key == "STOOP_PASS_TOKEN"
+            || key == "STOOP_SECRET_KEY"
         {
             command.env_remove(key);
         }
@@ -300,7 +371,18 @@ fn serve_child() -> i32 {
 }
 
 fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Result<(), String> {
-    let origin = checked_origin(&startup.service_url)?.to_owned();
+    let sealed = startup
+        .secret_key
+        .as_deref()
+        .map(crate::seal::Key::parse)
+        .transpose()
+        .map_err(|_| "invalid managed pass key")?;
+    let origin = if sealed.is_some() {
+        checked_sealed_origin(&startup.service_url)?
+    } else {
+        checked_origin(&startup.service_url)?
+    }
+    .to_owned();
     if !startup.curl.is_absolute()
         || !std::fs::metadata(&startup.curl).is_ok_and(|meta| meta.is_file())
     {
@@ -308,10 +390,13 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     }
     let credentials = match (startup.request_url, startup.request_token) {
         (Some(url), Some(token)) => Some(Auth::Github(Credentials::from_parts(url, token))),
-        _ => startup
-            .fixed_token
-            .filter(|value| valid_fixed_token(value))
-            .map(Auth::Fixed),
+        _ if sealed.is_none() || (cfg!(debug_assertions) && http::is_loopback_http(&origin)) => {
+            startup
+                .fixed_token
+                .filter(|value| valid_fixed_token(value))
+                .map(Auth::Fixed)
+        }
+        _ => None,
     };
     let state = crate::journal::JobState::open()?;
     let guard = state.lock()?;
@@ -326,6 +411,7 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
         origin,
         curl: startup.curl,
         credentials,
+        sealed,
         token: Mutex::new(None),
     });
     let (tx, rx) = mpsc::sync_channel(QUEUE_LIMIT);
@@ -517,6 +603,7 @@ struct Service {
     origin: String,
     curl: PathBuf,
     credentials: Option<Auth>,
+    sealed: Option<crate::seal::Key>,
     token: Mutex<Option<(String, Instant)>>,
 }
 
@@ -554,7 +641,41 @@ impl Service {
         body: &Value,
         deadline: Instant,
     ) -> Result<(u16, Value), &'static str> {
-        let body = serde_json::to_string(body).map_err(|_| "invalid request")?;
+        let mut document = body.clone();
+        if let Some(key) = &self.sealed {
+            if matches!(
+                endpoint,
+                "/v1/pathsets"
+                    | "/v1/passes:candidates"
+                    | "/v1/passes:find"
+                    | "/v1/passes"
+                    | "/v1/contradictions"
+            ) {
+                let object = document.as_object_mut().ok_or("invalid request")?;
+                let original = object
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or("invalid request")?;
+                object.insert("key".into(), Value::String(key.index(original)));
+                if endpoint == "/v1/passes" {
+                    let proof = object
+                        .get("proof_hash")
+                        .and_then(Value::as_str)
+                        .ok_or("invalid request")?;
+                    let sealed_proof = key.address(proof).map_err(|_| "invalid request")?;
+                    let pathset = object
+                        .get("pathset")
+                        .and_then(|v| v.get("blob_hash"))
+                        .and_then(Value::as_str)
+                        .ok_or("invalid request")?;
+                    let sealed_pathset = key.address(pathset).map_err(|_| "invalid request")?;
+                    object.remove("repair_logless");
+                    object.insert("sealed_proof".into(), Value::String(sealed_proof));
+                    object.insert("sealed_pathset".into(), Value::String(sealed_pathset));
+                }
+            }
+        }
+        let body = serde_json::to_string(&document).map_err(|_| "invalid request")?;
         let url = format!("{}{endpoint}", self.origin);
         for refresh in [false, true] {
             let bearer = self.bearer(deadline, refresh)?;
@@ -605,12 +726,25 @@ impl Service {
 
     fn upload(&self, hash: &str, size: u64, file: &File) -> Result<(), &'static str> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
-        let (status, answer) = self.api(
-            "POST",
-            "/v1/blobs:missing",
-            &json!({"hash": hash, "size": size}),
-            deadline,
-        )?;
+        // Ask by the keyed address first. Even a large output already present
+        // in the store needs no encryption, staging file or second read.
+        let (address, wire_size) = if let Some(key) = &self.sealed {
+            if size > pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD {
+                return Err("too_large");
+            }
+            (
+                key.address(hash).map_err(|_| "invalid blob identity")?,
+                size + crate::seal::OVERHEAD,
+            )
+        } else {
+            (hash.to_owned(), size)
+        };
+        let request = if self.sealed.is_some() {
+            json!({"hash": address, "size": wire_size, "sealed": true})
+        } else {
+            json!({"hash": address, "size": wire_size})
+        };
+        let (status, answer) = self.api("POST", "/v1/blobs:missing", &request, deadline)?;
         if status == 413 {
             return Err("too_large");
         }
@@ -630,13 +764,40 @@ impl Service {
             .and_then(Value::as_str)
             .ok_or("invalid upload response")?;
         let headers = signed_headers(&answer)?;
-        if !valid_upload_headers(&headers, size)
+        if !valid_upload_headers(&headers, wire_size)
             || !file
                 .metadata()
                 .is_ok_and(|metadata| metadata.is_file() && metadata.len() == size)
         {
             return Err("refused");
         }
+        let mut sealed_file = None;
+        let mut digest = None;
+        if let Some(key) = &self.sealed {
+            let mut input = file.try_clone().map_err(|_| "cannot read blob")?;
+            input
+                .seek(SeekFrom::Start(0))
+                .map_err(|_| "cannot read blob")?;
+            let mut plaintext = Vec::with_capacity(wire_size as usize);
+            input
+                .take(size + 1)
+                .read_to_end(&mut plaintext)
+                .map_err(|_| "cannot read blob")?;
+            if plaintext.len() as u64 != size {
+                return Err("cannot read blob");
+            }
+            let encrypted = key.seal(hash, plaintext).map_err(|_| "cannot seal blob")?;
+            digest = Some(blake3::hash(&encrypted).to_hex().to_string());
+            let directory = socket_path().map_err(|_| "cannot store blob")?;
+            let directory = File::open(directory.parent().ok_or("cannot store blob")?)
+                .map_err(|_| "cannot store blob")?;
+            let mut staged = temporary_file(&directory)?;
+            staged
+                .write_all(&encrypted)
+                .map_err(|_| "cannot store blob")?;
+            sealed_file = Some(staged);
+        }
+        let file = sealed_file.as_ref().unwrap_or(file);
         let borrowed: Vec<(&str, &str)> = headers
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
@@ -657,15 +818,14 @@ impl Service {
             &mut std::io::sink(),
         )
         .map_err(|_| "unavailable")?;
-        if !(200..300).contains(&status) && status != 412 {
+        if !(200..300).contains(&status) && (status != 412 || self.sealed.is_some()) {
             return Err(status_reason(status));
         }
-        let (status, _) = self.api(
-            "POST",
-            "/v1/blobs:finalize",
-            &json!({"hash": hash}),
-            deadline,
-        )?;
+        let finalize = match digest {
+            Some(digest) => json!({"hash": address, "sealed": true, "digest": digest}),
+            None => json!({"hash": address}),
+        };
+        let (status, _) = self.api("POST", "/v1/blobs:finalize", &finalize, deadline)?;
         if status == 204 {
             Ok(())
         } else {
@@ -675,8 +835,12 @@ impl Service {
 
     fn download(&self, hash: &str, mut file: File) -> Result<File, &'static str> {
         let deadline = Instant::now() + CALL_TIMEOUT;
-        let (status, answer) =
-            self.api("POST", "/v1/blobs:get", &json!({"hash": hash}), deadline)?;
+        let request = if let Some(key) = &self.sealed {
+            json!({"hash": key.address(hash).map_err(|_| "invalid blob identity")?, "sealed": true})
+        } else {
+            json!({"hash": hash})
+        };
+        let (status, answer) = self.api("POST", "/v1/blobs:get", &request, deadline)?;
         if status != 200 {
             return Err("blob unavailable");
         }
@@ -689,21 +853,32 @@ impl Service {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let status = http::request(
-            http::Request {
-                executable: &self.curl,
-                method: "GET",
-                url,
-                headers: &borrowed,
-                body: Body::Empty,
-                max_response: pass::MAX_BLOB_SIZE,
-                deadline,
-            },
-            &mut file,
-        )
-        .map_err(|_| "blob download failed")?;
-        if status != 200 {
-            return Err("blob download failed");
+        let request = http::Request {
+            executable: &self.curl,
+            method: "GET",
+            url,
+            headers: &borrowed,
+            body: Body::Empty,
+            max_response: pass::MAX_BLOB_SIZE,
+            deadline,
+        };
+        if let Some(key) = &self.sealed {
+            let mut encrypted = Vec::new();
+            let status =
+                http::request(request, &mut encrypted).map_err(|_| "blob download failed")?;
+            if status != 200 {
+                return Err("blob download failed");
+            }
+            let plaintext = key
+                .open(hash, encrypted)
+                .map_err(|_| "blob verification failed")?;
+            file.write_all(&plaintext)
+                .map_err(|_| "cannot store blob")?;
+        } else {
+            let status = http::request(request, &mut file).map_err(|_| "blob download failed")?;
+            if status != 200 {
+                return Err("blob download failed");
+            }
         }
         file.seek(SeekFrom::Start(0))
             .map_err(|_| "cannot verify blob")?;
@@ -1713,6 +1888,7 @@ mod tests {
         assert!(!valid_fixed_token(&format!("{}.b.c", "a".repeat(8190))));
         let (origin, server) = fake_service(401, Duration::ZERO);
         let service = Service {
+            sealed: None,
             origin,
             curl: resolve_curl().unwrap(),
             credentials: Some(Auth::Fixed("header.payload.signature".into())),
@@ -1755,6 +1931,7 @@ mod tests {
 
     fn fixture(origin: String) -> Server {
         let service = Arc::new(Service {
+            sealed: None,
             origin,
             curl: resolve_curl().unwrap(),
             credentials: Some(Auth::Github(Credentials::from_parts(
@@ -2666,6 +2843,24 @@ mod tests {
             http::service_origin("https://user@passes.example.org"),
             None
         );
+    }
+
+    #[test]
+    fn managed_origin_is_exact_and_canonical() {
+        assert!(managed_origin(
+            "https://stoop-passes-123.us-central1.run.app"
+        ));
+        for url in [
+            "https://stoop-passes-.us-central1.run.app",
+            "https://stoop-passes-0.us-central1.run.app",
+            "https://stoop-passes-0123.us-central1.run.app",
+            "https://STOOP-passes-123.us-central1.run.app",
+            "https://stoop-passes-123.us-central1.run.app/",
+            "https://stoop-passes-123.us-central1.run.app:443",
+            "https://stoop-passes-123.us-central1.run.app.example.org",
+        ] {
+            assert!(!managed_origin(url), "{url}");
+        }
     }
 
     #[test]
