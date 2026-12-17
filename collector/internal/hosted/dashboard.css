@@ -117,19 +117,42 @@ button { cursor: pointer; }
 [data-mode="private"] .mode::before { background: var(--deep); }
 .repo-link { overflow-wrap: anywhere; }
 
-/* The head: what this page is about on the left, and the total it comes to on the right, set large. */
+/* The head: the repository over the site's fog plate (the falcon on its branch, looking in), then the
+   three figures a reader came for, each one line with a short qualifier. */
 .band {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); align-items: end; gap: 1.5rem 3.5rem;
-  padding: clamp(2rem, 5vw, 3.6rem) var(--pad) clamp(1.6rem, 3vw, 2.4rem); background: var(--pale); border-bottom: 1px solid var(--line);
+  position: relative; isolation: isolate; overflow: hidden;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 0.9rem;
+  padding: clamp(1.1rem, 2.4vw, 1.8rem) var(--pad) clamp(0.9rem, 1.8vw, 1.3rem); background: var(--pale); border-bottom: 1px solid var(--line);
 }
-.intro h1 { font-size: clamp(2rem, 4.4vw, 3.4rem); overflow-wrap: anywhere; text-wrap: balance; }
-.lede { margin: 0.6rem 0 0; font-size: 1.0625rem; color: var(--soft); max-width: 26em; }
-.run-context { display: flex; flex-wrap: wrap; gap: 0.35rem 1.4rem; margin: 0.9rem 0 0; padding: 0; list-style: none; font-size: 0.9375rem; }
+.band .plate {
+  position: absolute; z-index: -1; top: 0; right: 0; bottom: 0; width: min(56%, 48rem); margin: 0; background: transparent;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 42%); mask-image: linear-gradient(90deg, transparent 0, #000 42%);
+}
+.band .plate img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 28% 36%; filter: var(--photo); }
+.intro { max-width: 46rem; }
+.intro h1 { font-size: clamp(1.7rem, 3.2vw, 2.5rem); overflow-wrap: anywhere; text-wrap: balance; }
+.lede { margin: 0.35rem 0 0; font-size: 0.9375rem; color: var(--soft); max-width: 34em; }
+.run-context { display: flex; flex-wrap: wrap; gap: 0.3rem 1.2rem; margin: 0.6rem 0 0; padding: 0; list-style: none; font-size: 0.875rem; }
 .run-context li { overflow-wrap: anywhere; }
+.tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.8rem; }
+.tile {
+  position: relative; min-width: 0; padding: 0.8rem 1rem 0.85rem;
+  background: color-mix(in srgb, var(--sheet) 95%, transparent); border: 1px solid var(--line); border-top: 3px solid var(--post);
+}
+.t-cost { border-top-color: var(--deep); }
+.t-attn { border-top-color: var(--fail); }
+.t-attn:has(.calm) { border-top-color: var(--gap); }
+.tile-k { margin: 0 0 0.25rem; font: 600 0.8125rem/1.25 var(--text); color: var(--soft); }
 .figure { margin: 0; display: flex; align-items: baseline; flex-wrap: wrap; gap: 0.2rem 0.8rem; }
-.big { font: 600 clamp(3rem, 7.5vw, 5.6rem)/0.95 var(--display); letter-spacing: -0.01em; font-variant-numeric: lining-nums; }
-.unit { font-size: 1.0625rem; color: var(--soft); }
-.scope { margin: 0.6rem 0 0; color: var(--soft); max-width: 36em; }
+.big { font: 600 clamp(2.2rem, 4vw, 3.3rem)/1 var(--display); letter-spacing: -0.01em; font-variant-numeric: lining-nums tabular-nums; white-space: nowrap; }
+.big.word { font-size: clamp(1.5rem, 2.4vw, 2rem); }
+.unit { display: block; margin: 0.3rem 0 0; font-size: 0.875rem; line-height: 1.35; color: var(--soft); }
+.meter { display: block; height: 4px; margin-top: 0.55rem; background: linear-gradient(90deg, var(--deep) var(--w, 0%), var(--none) var(--w, 0%)); }
+.spark svg { display: block; width: 100%; height: 2.1rem; margin-top: 0.5rem; }
+.spark rect { fill: var(--post); }
+.attn { display: grid; gap: 0.1rem; margin: 0.4rem 0 0; padding: 0; list-style: none; font-size: 0.875rem; line-height: 1.35; }
+.attn a { font-weight: 500; }
+.scope { margin: 0; font-size: 0.875rem; color: var(--soft); max-width: 60em; }
 
 /* The strip: every section one step away, kept in reach, with the filters named while they hold.
    The section in view carries the cere mark. */
@@ -173,7 +196,7 @@ button { cursor: pointer; }
   margin-bottom: 1.4rem; padding: 1rem 1.1rem; background: var(--sheet); border: 1px solid var(--line);
 }
 .filters label { display: grid; gap: 0.3rem; font-size: 0.8125rem; font-weight: 500; color: var(--soft); }
-.filters .grow { flex: 1 1 14rem; }
+.filters .grow { flex: 1 1 12rem; }
 .filters select, .filters input[type="search"] {
   min-height: 2.5rem; min-width: 11rem; max-width: 16rem; padding: 0.4rem 0.6rem;
   background: var(--sky); border: 1px solid var(--rule); border-radius: 2px; font-size: 0.9375rem; color: var(--ink);
@@ -182,17 +205,19 @@ button { cursor: pointer; }
 .filters .check { display: flex; align-items: center; gap: 0.5rem; min-height: 2.5rem; font-size: 0.9375rem; color: var(--ink); }
 .filters .check input { width: 1.1rem; height: 1.1rem; margin: 0; accent-color: var(--deep); }
 .tally { margin: 0; display: grid; grid-template-columns: minmax(11rem, 15rem) minmax(7.5rem, max-content) minmax(0, 1fr); border-top: 1px solid var(--line); }
-.tally > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: baseline; gap: 0 1.5rem; padding: 0.8rem 0; border-bottom: 1px solid var(--line); }
+.tally > div { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; align-items: baseline; gap: 0 1.5rem; padding: 0.5rem 0; border-bottom: 1px solid var(--line); }
 .tally dt { font-weight: 500; }
 .tally dd { margin: 0; }
-.tally .amt { font: 500 1.375rem/1.2 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; text-align: right; white-space: nowrap; }
-.tally .why { color: var(--soft); font-size: 0.9375rem; }
+.tally .amt { font: 500 1.25rem/1.2 var(--mono); font-variant-numeric: tabular-nums; letter-spacing: -0.02em; text-align: right; white-space: nowrap; }
+.tally .why { color: var(--soft); font-size: 0.875rem; }
+.tally .cost .amt::after { content: ""; display: block; height: 3px; margin-top: 0.3rem; background: linear-gradient(90deg, var(--deep) var(--priced, 0%), var(--none) var(--priced, 0%)); }
+.tally .flag dt::before { content: ""; display: inline-block; width: 0.45rem; height: 0.45rem; margin-right: 0.45rem; background: var(--fail); vertical-align: 0.08em; }
 .tally .total dt, .tally .total .amt { font-weight: 600; }
 .tally .total .amt::after { content: ""; display: block; height: 3px; margin-top: 0.3rem; background: linear-gradient(90deg, var(--planner) var(--split, 0%), var(--post) var(--split, 0%)); }
 .tally .muted .amt { color: var(--shadow); }
 
 /* Where it was avoided: each breakdown a short statement whose names open the runs behind them. */
-.where, .trend, .ledger, .worth, .method, .attempt { padding: 2.6rem var(--pad) 0; }
+.where, .trend, .ledger, .worth, .method, .attempt { padding: 2.2rem var(--pad) 0; }
 .section-note { margin: -0.4rem 0 1.4rem; color: var(--soft); font-size: 0.9375rem; max-width: 52em; }
 .where-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2.2rem 3rem; align-items: start; }
 .split:empty { display: none; }
@@ -204,6 +229,8 @@ button { cursor: pointer; }
 .split-table .n { text-align: right; white-space: nowrap; }
 .split-table thead th.n { text-align: right; }
 .split-table td.n:last-child { min-width: 9rem; }
+.split-table td.c-cost { min-width: 5.5rem; }
+.split-table .na { font-style: normal; }
 .split-table th:last-child, .split-table td:last-child { padding-right: 0; }
 .split-table .ext { margin-left: 0.1rem; }
 .split-table th .sub { white-space: normal; }
@@ -279,13 +306,14 @@ button { cursor: pointer; }
 #runs { width: 100%; border-collapse: collapse; font-size: 0.9375rem; }
 #runs > thead th { text-align: left; font-weight: 600; font-size: 0.8125rem; color: var(--soft); padding: 0.55rem 0.6rem 0.55rem 0; border-bottom: 1px solid var(--rule); white-space: nowrap; }
 #runs > tbody > tr > td { padding: 0.7rem 0.6rem 0.7rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
-#runs .c-saved, #runs .c-shadow { text-align: right; }
-#runs th.c-saved, #runs th.c-shadow { text-align: right; }
-#runs .c-saved .num, #runs .c-shadow .num, #runs .c-run a, #runs .c-result, #runs .c-when { white-space: nowrap; }
+#runs .c-saved, #runs .c-shadow, #runs .c-cost { text-align: right; }
+#runs th.c-saved, #runs th.c-shadow, #runs th.c-cost { text-align: right; }
+#runs .c-saved .num, #runs .c-shadow .num, #runs .c-cost .num, #runs .c-cost .na, #runs .c-run a, #runs .c-result, #runs .c-when { white-space: nowrap; }
+#runs .c-cost .na { font-style: normal; }
 #runs .c-run > a { font-weight: 500; }
 #runs .c-run .sub { white-space: nowrap; }
 #runs .c-saved { min-width: 6.5rem; }
-#runs .c-cmds { min-width: 10rem; }
+#runs .c-cost { min-width: 6rem; }
 #runs .c-gaps { min-width: 10rem; }
 #runs .c-source { min-width: 12rem; }
 .sort { background: none; border: 0; padding: 0; font: inherit; color: inherit; display: inline-flex; align-items: center; gap: 0.3rem; min-height: 1.8rem; }
@@ -309,7 +337,7 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 .res-mark.success::before { background: var(--post); }
 .res-mark.failure::before, .res-mark.timed_out::before, .res-mark.startup_failure::before { background: var(--fail); }
 .res-mark.cancelled::before, .res-mark.skipped::before { background: transparent; border: 1.5px solid var(--gap); }
-.cmds { white-space: nowrap; }
+.cov { display: block; width: 3.5rem; height: 3px; margin: 0.4rem 0 0 auto; background: linear-gradient(90deg, var(--deep) var(--w, 0%), var(--none) var(--w, 0%)); }
 .mini { display: block; height: 4px; margin: 0.35rem 0 0 auto; width: var(--w, 0%); min-width: 0; background: linear-gradient(90deg, var(--planner) var(--split, 0%), var(--post) var(--split, 0%)); }
 .mini.zero { width: 0; }
 .gapnote { display: block; color: var(--soft); font-size: 0.8125rem; white-space: nowrap; }
@@ -359,12 +387,18 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 .attempt .cmd-table { margin-top: 0; }
 .attempt .cmd-table .scroll { max-height: 30rem; }
 
-/* How it is made. */
-/* The notes close the page beside the site's fog plate: the falcon on its branch, looking in. */
-.method { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 2rem 3rem; align-items: start; }
-.plate { margin: 0; overflow: hidden; background: #cfd6dc; }
-.plate img { display: block; width: 100%; height: auto; aspect-ratio: 4 / 5; object-fit: cover; object-position: 24% 40%; filter: var(--photo); }
-.method dl { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1.4rem 2.6rem; }
+/* How it is made: one disclosure, so the page leads with figures and keeps the reasoning one step away. */
+.method h2 { margin-bottom: 0.4rem; }
+.notes { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.notes summary { display: flex; align-items: center; min-height: 2.75rem; cursor: pointer; font-weight: 600; color: var(--link); }
+.notes summary:hover { text-decoration: underline; text-decoration-color: var(--cere); }
+.notes[open] summary { margin-bottom: 0.6rem; }
+.method dl { margin: 0 0 1.2rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1.2rem 2.6rem; }
+.method .rates { grid-column: 1 / -1; }
+.rate-table { border-collapse: collapse; font-size: 0.875rem; margin-top: 0.3rem; }
+.rate-table th, .rate-table td { padding: 0.3rem 1.2rem 0.3rem 0; border-bottom: 1px solid var(--line); text-align: left; font-weight: 400; white-space: nowrap; }
+.rate-table thead th { font-weight: 600; color: var(--ink); }
+.rate-table td { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .method dt { font-weight: 600; margin-bottom: 0.2rem; }
 .method dd { margin: 0; color: var(--soft); font-size: 0.9375rem; max-width: 40em; }
 .noscript { padding: 1rem var(--pad); }
@@ -379,14 +413,28 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .charts { grid-template-columns: minmax(0, 1fr); }
   .where-grid { grid-template-columns: minmax(0, 1fr); }
   .worth-grid { grid-template-columns: minmax(0, 1fr); }
-  .method { grid-template-columns: minmax(0, 1fr); }
-  .plate img { aspect-ratio: 16 / 7; object-position: 22% 36%; }
 }
 
 /* Narrow screens: the head stacks, the strip scrolls sideways on one line, and each run is set as
    short lines with its figures on the right, the way a statement prints. */
 @media (max-width: 760px) {
-  .band { grid-template-columns: minmax(0, 1fr); gap: 1.4rem; }
+  .band { gap: 0.7rem; padding-top: 0.9rem; padding-bottom: 0.8rem; }
+  .band .plate { width: 78%; bottom: auto; height: 7.5rem; }
+  .intro h1 { font-size: 1.6rem; }
+  .lede { font-size: 0.875rem; }
+  .tiles { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; }
+  .tile {
+    display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "k fig" "note fig" "list list" "meter meter";
+    column-gap: 0.9rem; align-items: center; padding: 0.55rem 0.8rem 0.6rem;
+  }
+  .tile-k { grid-area: k; margin: 0; }
+  .tile .figure { grid-area: fig; justify-self: end; }
+  .tile .unit { grid-area: note; margin-top: 0.1rem; font-size: 0.8125rem; }
+  .attn { grid-area: list; margin-top: 0.3rem; font-size: 0.8125rem; }
+  .meter { grid-area: meter; margin-top: 0.45rem; }
+  .spark { display: none; }
+  .big { font-size: 1.9rem; }
+  .big.word { font-size: 1.3rem; }
   .crumbs { flex: 1 1 100%; order: 3; padding-left: 0; border-left: 0; }
   .who { margin-left: 0; width: 100%; order: 4; }
   .sections { flex-wrap: nowrap; padding: 0 0 0 var(--gut); gap: 0 1rem; }
@@ -401,8 +449,8 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .filtered { margin: 0; width: 100%; flex-wrap: nowrap; padding: 0.15rem var(--gut) 0.45rem 0; font-size: 0.8125rem; }
   .filtered p { flex: 1 1 auto; }
   .filtered .quiet { flex: none; padding: 0.4rem 0.7rem; }
-  .plate img { aspect-ratio: 3 / 2; }
   .filters { padding: 0.9rem; }
+  .rate-table th, .rate-table td { padding-right: 0.7rem; white-space: normal; }
   .filters select { min-width: 0; max-width: none; width: 100%; }
   .filters label { flex: 1 1 100%; }
   .filters label:has(select) { flex: 1 1 9rem; }
@@ -413,16 +461,17 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   /* Fallback faces run wider than the ones the page names, so on a narrow screen the headings and
      the lines under each figure wrap between words; a duration itself never breaks. */
   .split-table thead th, .split-table .n, .split-table td .sub { white-space: normal; }
-  .split-table td.n:last-child { min-width: 0; }
+  .split-table td.n:last-child, .split-table td.c-cost { min-width: 0; }
+  .split-table thead th, .split-table tbody th, .split-table tbody td { padding-right: 0.45rem; }
   .table-wrap { border-top-width: 2px; }
   #runs, #runs tbody { display: block; }
   #runs thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #runs tr.run {
     display: grid; grid-template-columns: minmax(0, 1fr) max-content; column-gap: 1rem;
-    grid-template-areas: "when saved" "source source" "run result" "cmds gaps";
+    grid-template-areas: "when saved" "source cost" "run result" "gaps gaps";
     padding: 0.7rem 0; border-bottom: 1px solid var(--line);
   }
-  #runs.with-shadow tr.run { grid-template-areas: "when saved" "source shadow" "run result" "cmds gaps"; }
+  #runs.with-shadow tr.run { grid-template-areas: "when saved" "source cost" "run result" "shadow gaps"; }
   #runs tr.run td { display: block; padding: 0.1rem 0; border: 0; background: none; }
   #runs tr.run.open { background: var(--sheet); box-shadow: inset 3px 0 0 var(--cere); padding-left: 0.6rem; }
   #runs tr.run.open td:first-child { box-shadow: none; }
@@ -430,20 +479,18 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   #runs .c-run { grid-area: run; }
   #runs .c-source { grid-area: source; }
   #runs .c-result { grid-area: result; text-align: right; }
-  #runs .c-cmds { grid-area: cmds; }
+  #runs .c-cost { grid-area: cost; }
   #runs .c-saved { grid-area: saved; }
   #runs .c-shadow { grid-area: shadow; font-size: 0.875rem; }
   #runs .c-gaps { grid-area: gaps; text-align: right; }
   .m-label { display: inline; color: var(--soft); }
   .toggle { min-height: 2.75rem; padding-left: 0; }
   .gapnote { white-space: normal; }
-  .cmds { white-space: normal; }
   #runs tr.detail { display: block; }
   #runs > tbody > tr.detail > td { display: block; padding: 0 0 1rem; }
   .panel { padding: 1rem 0.8rem 0; }
   .facts { grid-template-columns: minmax(0, 1fr); }
   .sums > div { grid-template-columns: minmax(0, 1fr); }
-  .big { font-size: clamp(2.8rem, 14vw, 3.6rem); }
 }
 @media (prefers-reduced-motion: reduce) {
   .toggle svg { transition: none; }

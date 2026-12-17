@@ -20,6 +20,11 @@
   const CONCLUSIONS = ["success", "failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", "startup_failure", "other"];
   const DECISIONS = ["run", "skip", "early", "unknown"];
   const ROW_KEYS = ["v", "mode", "run", "totals", "savings", "commands", "truncated", "branch", "workflow"];
+  // Version 2 records add the runner cost the reporter estimated on the runner, from each job's own
+  // runner and the published rates (src/report/price.rs). Only totals arrive: no labels, groups or names.
+  const ROW_KEYS_V2 = [...ROW_KEYS, "cost"];
+  const COST_KEYS = ["rates", "usd_micros", "priced_ms", "unpriced_ms", "projected_usd_micros", "projected_priced_ms", "projected_unpriced_ms"];
+  const RATES = /^stoop-rates\/[1-9][0-9]{0,5}$/;
   const RUN_KEYS = ["id", "attempt", "workflow_id", "head_sha", "event", "ref_kind", "pr_number", "started_at", "updated_at", "conclusion"];
   const COUNTS = ["tracked", "partial", "unavailable", "untracked", "not_run", "pending", "commands", "skipped", "ran", "exited_early", "failed"];
   const TIMES = ["command_ms", "lookup_ms", "runner_ms"];
@@ -48,7 +53,7 @@
     ["all", "All sources"], ["pull_request", "Pull requests"], ["merge_queue", "Merge queue"],
     ["branch", "Branches"], ["tag", "Tags"], ["other", "Other"],
   ];
-  const HISTORY_SECTIONS = [["overview", "Overview"], ["where", "Where"], ["trend", "Over time"], ["ledger", "Runs"], ["worth", "Worth"], ["method", "How it's counted"]];
+  const HISTORY_SECTIONS = [["overview", "Overview"], ["where", "Where"], ["trend", "Over time"], ["ledger", "Runs"], ["worth", "Energy"], ["method", "How it's counted"]];
   const SINGLE_SECTIONS = [["attempt-summary", "Summary"], ["attempt-jobs", "Jobs and commands"], ["attempt-commands", "Command timing"], ["method", "How it's counted"]];
 
   // ---------- the record shape ----------
@@ -57,8 +62,19 @@
   const exactly = (o, keys) => isObject(o) && Object.keys(o).length === keys.length && keys.every((k) => Object.hasOwn(o, k));
   const isLabel = (v) => v === null || (typeof v === "string" && v.length <= 4096);
 
+  // A cost holds whole numbers that split each saved time into priced and not priced, with no more
+  // than ten millionths of a dollar for each priced millisecond (60 cents a minute): a sanity bound.
+  function validCost(c, s) {
+    if (!exactly(c, COST_KEYS) || typeof c.rates !== "string" || !RATES.test(c.rates)) return false;
+    if (![c.priced_ms, c.unpriced_ms, c.projected_priced_ms, c.projected_unpriced_ms].every((v) => isInt(v, 0, MAX_MS)) ||
+      !isInt(c.usd_micros, 0, MAX_ID) || !isInt(c.projected_usd_micros, 0, MAX_ID)) return false;
+    const fits = (usd, priced, unpriced, total) => priced + unpriced === total && (priced > 0 || usd === 0) && usd <= priced * 10;
+    return fits(c.usd_micros, c.priced_ms, c.unpriced_ms, s.realized_ms) && fits(c.projected_usd_micros, c.projected_priced_ms, c.projected_unpriced_ms, s.projected_ms);
+  }
+
   function validRow(r, mode) {
-    if (!exactly(r, ROW_KEYS) || r.v !== 1 || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
+    const v2 = isObject(r) && r.v === 2;
+    if (!exactly(r, v2 ? ROW_KEYS_V2 : ROW_KEYS) || (r.v !== 1 && !v2) || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
     const u = r.run;
     const t = r.totals;
     const s = r.savings;
@@ -71,6 +87,7 @@
       t.skipped + t.ran + t.exited_early > t.commands || t.failed > t.commands) return false;
     if (!exactly(s, [...SAVING_TIMES, ...SAVING_COUNTS]) || !SAVING_TIMES.every((k) => isInt(s[k], 0, MAX_MS)) || !SAVING_COUNTS.every((k) => isInt(s[k], 0, MAX_COUNT))) return false;
     if (s.realized_ms !== s.planner_ms + s.post_launch_ms || (s.post_launch_ms > 0 && t.skipped + t.exited_early === 0)) return false;
+    if (v2 && !validCost(r.cost, s)) return false;
     if (r.commands === null) return !r.truncated;
     if (!Array.isArray(r.commands) || r.commands.length > 1024 || (r.truncated && r.commands.length !== 1024)) return false;
     return r.commands.every((c) => exactly(c, COMMAND_KEYS) && typeof c.cmd === "string" && DIGEST.test(c.cmd) && DECISIONS.includes(c.decision) &&
@@ -104,6 +121,9 @@
   }
   const hoursOf = (ms) => decimal(ms / HOUR_MS, ms > 0 && ms < 36000 ? 6 : 4);
   const usd = (v) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: v > 0 && v < 1 ? 4 : 2 }).format(v);
+  // Millionths of a dollar, as dollars: cents from a dollar up, finer below so a small figure is not 0.
+  const money = (micros) => usd(micros / 1e6);
+  const microsText = (micros) => `${count(micros)} millionths of a US dollar`;
   const kwh = (v) => `${decimal(v, v > 0 && v < 1 ? 4 : 2)} kWh`;
   const grams = (v) => (v >= 1000 ? `${decimal(v / 1000, 2)} kg CO2e` : `${decimal(v, v > 0 && v < 10 ? 2 : 0)} g CO2e`);
   function share(part, whole) {
@@ -193,7 +213,7 @@
   let loadError = null;
   let open = null;
   let order = { key: "started", dir: -1 };
-  const blank = () => ({ source: "all", workflow: "all", query: "", gaps: false });
+  const blank = () => ({ source: "all", workflow: "all", query: "", gaps: false, unpriced: false });
   const filter = blank();
   let current = { rows: [], t: null };
   // shadow: a run in view carries a shadow estimate. That planner setting is gone, so the estimate
@@ -212,6 +232,11 @@
   const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
   const unread = (t) => t.partial + t.unavailable + t.pending;
   const hasGap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + unread(r.totals) > 0;
+  // A version 1 record carries no price, so all its saved time counts as not priced.
+  const costOf = (r) => (r.v === 2 ? r.cost : null);
+  const pricedOf = (r) => costOf(r)?.priced_ms ?? 0;
+  const unpricedOf = (r) => costOf(r)?.unpriced_ms ?? r.savings.realized_ms;
+  const usdOf = (r) => costOf(r)?.usd_micros ?? 0;
 
   function workflowNames() {
     const names = new Map();
@@ -226,16 +251,20 @@
     if (filter.source !== "all" && r.run.ref_kind !== filter.source) return false;
     if (filter.workflow !== "all" && String(r.run.workflow_id) !== filter.workflow) return false;
     if (filter.gaps && !hasGap(r)) return false;
+    if (filter.unpriced && !unpricedOf(r)) return false;
     const q = filter.query.trim().toLowerCase().replace(/^#/, "");
     if (q === "") return true;
     if (/^[0-9]+$/.test(q) && (String(r.run.pr_number) === q || String(r.run.id) === q)) return true;
     if (/^[0-9a-f]{4,40}$/.test(q) && r.run.head_sha.startsWith(q)) return true;
     return r.branch !== null && r.branch.toLowerCase().includes(q);
   }
-  const filtering = () => filter.source !== "all" || filter.workflow !== "all" || filter.query.trim() !== "" || filter.gaps;
+  const filtering = () => filter.source !== "all" || filter.workflow !== "all" || filter.query.trim() !== "" || filter.gaps || filter.unpriced;
 
   function sum(rows) {
-    const t = { runs: rows.length, realized: 0, planner: 0, post: 0, projected: 0, overlap: 0, unknown: 0, unverified: 0, conflicts: 0, jobs: 0, first: null, last: null };
+    const t = {
+      runs: rows.length, realized: 0, planner: 0, post: 0, projected: 0, overlap: 0, unknown: 0, unverified: 0, conflicts: 0, jobs: 0, first: null, last: null,
+      usd: 0, priced: 0, unpriced: 0, pusd: 0, gappy: 0, unpricedRuns: 0, dark: 0, attention: 0,
+    };
     for (const k of [...COUNTS, ...TIMES]) t[k] = 0;
     for (const r of rows) {
       const s = r.savings;
@@ -248,6 +277,18 @@
       t.unverified += s.unverified;
       t.conflicts += s.conflicts;
       t.jobs += r.totals.jobs;
+      t.usd += usdOf(r);
+      t.priced += pricedOf(r);
+      t.unpriced += unpricedOf(r);
+      t.pusd += costOf(r)?.projected_usd_micros ?? 0;
+      // Needs attention: evidence gaps, or saved time with no rate at all. A run partly priced (one
+      // self-hosted job, say) is routine and shows in the cost's coverage instead.
+      const gap = hasGap(r);
+      const dark = s.realized_ms > 0 && pricedOf(r) === 0;
+      if (gap) t.gappy += 1;
+      if (unpricedOf(r) > 0) t.unpricedRuns += 1;
+      if (dark) t.dark += 1;
+      if (gap || dark) t.attention += 1;
       for (const k of [...COUNTS, ...TIMES]) t[k] += r.totals[k];
       const at = r.run.started_at;
       if (t.first === null || at < t.first) t.first = at;
@@ -258,8 +299,8 @@
 
   // ---------- the fragment: which section, and which filters ----------
   const isFilter = (f) => isObject(f) && SOURCES.some(([v]) => v === f.source) && (f.workflow === "all" || /^[0-9]{1,16}$/.test(f.workflow)) &&
-    typeof f.query === "string" && f.query.length <= 200 && typeof f.gaps === "boolean";
-  const sameFilter = (a, b) => a.source === b.source && a.workflow === b.workflow && a.query === b.query && a.gaps === b.gaps;
+    typeof f.query === "string" && f.query.length <= 200 && typeof f.gaps === "boolean" && typeof f.unpriced === "boolean";
+  const sameFilter = (a, b) => a.source === b.source && a.workflow === b.workflow && a.query === b.query && a.gaps === b.gaps && a.unpriced === b.unpriced;
   // "#ledger?source=merge_queue&q=%23107": the part before "?" names a section, the rest the filters.
   // A fragment without "?" only moves to its section and leaves the filters as they are.
   function readHash() {
@@ -276,6 +317,7 @@
     if (/^[0-9]{1,16}$/.test(workflow)) f.workflow = workflow;
     f.query = (params.get("q") ?? "").slice(0, 200);
     f.gaps = params.get("gaps") === "1";
+    f.unpriced = params.get("unpriced") === "1";
     out.filter = f;
     return out;
   }
@@ -285,6 +327,7 @@
     if (f.workflow !== "all") params.set("workflow", f.workflow);
     if (f.query.trim() !== "") params.set("q", f.query.trim());
     if (f.gaps) params.set("gaps", "1");
+    if (f.unpriced) params.set("unpriced", "1");
     const p = params.toString();
     return `#${section}${p ? `?${p}` : ""}`;
   }
@@ -328,6 +371,7 @@
     renderFilterOptions();
     byId("f-query").value = filter.query;
     byId("f-gaps").checked = filter.gaps;
+    byId("f-unpriced").checked = filter.unpriced;
     renderAll();
   }
   // A filter set with the form: everything follows, and the address keeps it for sharing.
@@ -343,6 +387,7 @@
     byId("f-workflow").value = "all";
     byId("f-query").value = "";
     byId("f-gaps").checked = false;
+    byId("f-unpriced").checked = false;
     changed();
   }
 
@@ -381,19 +426,80 @@
   }
 
   // ---------- the band: the total and exactly what it covers ----------
+  // Three figures, each one line with a short qualifier: the time avoided, what it is estimated to
+  // have cost on the runners it would have used, and what in view needs a closer look.
+  function costNote(t) {
+    if (!t.realized) return "nothing saved, so nothing to price";
+    if (!t.priced) return "no runner in view has a published rate";
+    if (t.unpriced) return `for ${share(t.priced, t.realized)} of the time saved; the rest is not priced`;
+    return t.usd ? "at published runner rates, not a bill" : "on free GitHub-hosted public runners";
+  }
+  function attentionItems(t) {
+    const items = [];
+    if (t.gappy) items.push(single ? el("span", { text: "Evidence gaps in this attempt" }) : drill({ gaps: true }, `${plural(t.gappy, "run")} with evidence gaps`));
+    if (t.unpricedRuns) {
+      const what = single ? `${dur(t.unpriced)} not priced` : `${dur(t.unpriced)} not priced, in ${plural(t.unpricedRuns, "run")}`;
+      items.push(single ? el("span", { text: what }) : drill({ unpriced: true }, what));
+    }
+    if (!single && next !== null && !stale) items.push(el("span", { class: "soft", text: "Older runs not loaded yet" }));
+    return items;
+  }
+  // A small bar for each UTC day in view, in the saved-time tile: when the time was avoided, at a glance.
+  function renderSpark(rows, t) {
+    const host = byId("spark");
+    if (single || !rows.length) {
+      host.replaceChildren();
+      return;
+    }
+    const lo = dayOf(t.first);
+    const days = Math.min(90, dayOf(t.last) - lo + 1);
+    const start = dayOf(t.last) - days + 1;
+    const per = new Array(days).fill(0);
+    for (const r of rows) {
+      const d = dayOf(r.run.started_at) - start;
+      if (d >= 0) per[d] += r.savings.realized_ms;
+    }
+    const top = Math.max(1, ...per);
+    const W = 240;
+    const H = 34;
+    const slot = W / days;
+    host.replaceChildren(sv("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" },
+      per.map((v, i) => (v ? sv("rect", { x: (i * slot + slot * 0.12).toFixed(2), y: (H - Math.max(1.5, (v / top) * H)).toFixed(2), width: Math.max(0.8, slot * 0.76).toFixed(2), height: Math.max(1.5, (v / top) * H).toFixed(2) }) : null))));
+  }
   function renderBand(t, rows) {
     const all = store.size;
-    byId("figure").hidden = all === 0;
+    const shown = single ? rows.length > 0 : all > 0;
+    byId("tiles").hidden = !shown;
+    byId("figure").hidden = !shown;
     byId("saved").textContent = dur(t.realized);
     byId("saved").title = exact(t.realized);
     byId("saved-note").textContent = single ? "estimated command time avoided in this run attempt" : "estimated command time avoided";
+    const cost = byId("cost");
+    const priced = t.priced > 0;
+    cost.textContent = priced || !t.realized ? money(t.usd) : "Not priced";
+    cost.classList.toggle("word", !priced && t.realized > 0);
+    cost.title = priced ? `${microsText(t.usd)} for ${exact(t.priced)} of priced time` : `${exact(t.unpriced)} not priced`;
+    cost.dataset.micros = String(t.usd);
+    byId("cost-note").textContent = costNote(t);
+    byId("cost-meter").style.setProperty("--w", `${t.realized > 0 ? (t.priced / t.realized) * 100 : 0}%`);
+    byId("cost-meter").title = t.realized > 0 ? `Priced: ${share(t.priced, t.realized) ?? "0%"} of the time saved` : "";
+    const items = attentionItems(t);
+    const flagged = single ? (t.gappy || t.dark ? 1 : 0) : t.attention;
+    byId("attention").textContent = single ? (flagged ? "Check" : "Clear") : count(flagged);
+    byId("attention").classList.toggle("word", Boolean(single));
+    byId("attention").classList.toggle("calm", flagged === 0);
+    byId("attention-note").textContent = single
+      ? (flagged ? "evidence gaps, or no runner priced" : t.unpricedRuns ? "timed and matched; some time not priced" : "timed, matched and priced throughout")
+      : flagged ? `of ${plural(t.runs, "run")}: evidence gaps or no price` : t.unpricedRuns ? "no gaps; some time not priced" : "every run in view timed, matched and priced";
+    byId("attention-list").replaceChildren(...items.map((item) => el("li", null, item)));
+    renderSpark(rows, t);
     let text;
     if (single) text = rows.length ? `Started ${stamp(rows[0].run.started_at, true)} UTC, last updated ${stamp(rows[0].run.updated_at, true)} UTC.` : "This run attempt is not in the data.";
     else if (all === 0) text = "No run attempts have been published for this repository in the last 90 days.";
     else if (!rows.length) text = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
-    else if (filtering()) text = `Across ${count(rows.length)} of ${plural(all, "loaded run attempt")} that match the filters, started ${span(t.first, t.last)} (UTC).`;
-    else text = `Across ${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
-    if (rows.length && t.unknown) text += ` Another ${plural(t.unknown, "skip or omission", "skips or omissions")} had no recorded duration and ${t.unknown === 1 ? "is" : "are"} not included.`;
+    else if (filtering()) text = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
+    else text = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
+    if (rows.length && t.unknown) text += ` ${plural(t.unknown, "skip or omission", "skips or omissions")} without a recorded duration ${t.unknown === 1 ? "is" : "are"} left out.`;
     byId("scope").textContent = text;
   }
 
@@ -442,6 +548,7 @@
     if (filter.workflow !== "all") what.push(clip(names.get(Number(filter.workflow)) ?? `workflow ${filter.workflow}`));
     if (filter.query.trim() !== "") what.push(`“${clip(filter.query.trim())}”`);
     if (filter.gaps) what.push("with evidence gaps");
+    if (filter.unpriced) what.push("with time not priced");
     box.replaceChildren(
       el("p", null, el("b", { text: "Filtered" }), `: ${what.join(", ")}. ${count(rows.length)} of ${plural(store.size, "loaded run attempt")}.`),
       el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"));
@@ -467,10 +574,12 @@
   }
 
   // ---------- the statement ----------
+  // One line of the statement: a label, one figure, and a qualifier short enough to read at a glance.
+  // How each figure is made is in the method below, once.
   function line(label, amount, why, opts = {}) {
     return el("div", { class: opts.class ?? null },
       el("dt", { text: label }),
-      el("dd", { class: "amt", title: opts.title ?? null, vars: opts.vars ?? null, text: amount }),
+      el("dd", { class: "amt", title: opts.title ?? null, vars: opts.vars ?? null, data: opts.data ?? null, text: amount }),
       el("dd", { class: "why", text: why }));
   }
   function renderTally(t) {
@@ -487,16 +596,20 @@
     ].filter(([n]) => n > 0).map(([n, what]) => `${count(n)} ${what}`);
     const cmdParts = [`${count(t.skipped)} skipped`, `${count(t.ran)} ran${t.failed ? ` (${count(t.failed)} failed)` : ""}`];
     if (t.exited_early) cmdParts.push(`${count(t.exited_early)} exited early`);
+    const pricedShare = t.realized > 0 ? (t.priced / t.realized) * 100 : 0;
     tally.replaceChildren(...[
-      line("Command time avoided", dur(t.realized), "Before jobs started plus after jobs started. An estimate from recorded durations, not runner or elapsed time.", { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` } }),
-      line("Before jobs started", dur(t.planner), "Jobs or commands the planner left out before launch, timed by their recorded durations.", { title: exact(t.planner) }),
-      line("After jobs started", dur(t.post), "Commands Stoop skipped inside running jobs, each its recorded duration less what the skip itself took.", { title: exact(t.post) }),
-      shadow ? line("Historical shadow estimate", dur(t.projected), "From older records: what a planner setting Stoop no longer has would have left out. Those jobs ran, so it is not added.", { class: "muted", title: exact(t.projected) }) : null,
-      line("Evidence gaps", count(gaps), gaps
-        ? `${plural(t.unknown, "skip or omission", "skips or omissions")} without a recorded duration, ${plural(t.unverified, "planner receipt")} that could not be matched to a job, ${plural(t.conflicts, "receipt")} that disagreed. Their time is unknown or unverified, so it is left out of every total rather than counted as zero.`
-        : "Every skip, omission and planner receipt in view was timed and matched."),
-      line("Jobs read in full", `${count(t.tracked)} of ${count(t.jobs)}`, `${others.length ? `Also ${others.join(", ")}. ` : ""}Recorded job time in view: ${dur(t.runner_ms)}.`),
-      line("Commands", count(t.commands), `${cmdParts.join(", ")}. Time in commands that ran: ${dur(t.command_ms)}. Proof lookups: ${dur(t.lookup_ms)}, shown beside the totals and not subtracted from them.`),
+      line("Command time avoided", dur(t.realized), "before plus after jobs started", { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` } }),
+      line("Before jobs started", dur(t.planner), "left out by the planner", { title: exact(t.planner) }),
+      line("After jobs started", dur(t.post), "skipped inside running jobs", { title: exact(t.post) }),
+      line("Estimated cost avoided", t.priced || !t.realized ? money(t.usd) : "Not priced", costNote(t),
+        { class: "cost", title: microsText(t.usd), vars: { "--priced": `${pricedShare}%` }, data: { metric: "cost-usd-micros", micros: t.usd } }),
+      line("Time not priced", dur(t.unpriced), t.unpriced ? "unknown or self-hosted runners, or older records" : "every saved minute has a rate",
+        { class: t.unpriced ? "flag" : null, title: exact(t.unpriced), data: { metric: "unpriced-ms" } }),
+      shadow ? line("Historical shadow estimate", dur(t.projected), `older records only, not added${t.pusd ? `; ${money(t.pusd)} at the same rates` : ""}`, { class: "muted", title: exact(t.projected) }) : null,
+      line("Evidence gaps", count(gaps), gaps ? `${count(t.unknown)} untimed, ${count(t.unverified)} unverified, ${count(t.conflicts)} conflicting; left out` : "every skip and receipt timed and matched",
+        { class: gaps ? "flag" : null }),
+      line("Jobs read in full", `${count(t.tracked)} of ${count(t.jobs)}`, others.length ? `also ${others.slice(0, 2).join(", ")}` : `recorded job time ${dur(t.runner_ms)}`),
+      line("Commands", count(t.commands), `${cmdParts.join(", ")}; lookups ${dur(t.lookup_ms)}`),
     ].filter(Boolean));
   }
 
@@ -514,7 +627,7 @@
       parts.push("That is every attempt the report keeps (90 days).");
       parts.push(problem);
     } else {
-      parts.push("Older attempts are kept but not loaded yet, so every total here leaves them out.");
+      parts.push("Older attempts are not loaded yet, and no total includes them.");
       parts.push(problem);
       if (base) parts.push(button(loading ? "Loading older runs…" : problem ? "Try again" : "Load older runs", loadOlder));
     }
@@ -593,10 +706,12 @@
 
   // ---------- where the time was avoided ----------
   function tallyOf(rows) {
-    const g = { runs: 0, realized: 0, planner: 0, projected: 0, unknown: 0, last: 0, queue: 0 };
+    const g = { runs: 0, realized: 0, planner: 0, projected: 0, unknown: 0, last: 0, queue: 0, usd: 0, priced: 0 };
     for (const r of rows) {
       g.runs += 1;
       g.realized += r.savings.realized_ms;
+      g.usd += usdOf(r);
+      g.priced += pricedOf(r);
       g.planner += r.savings.planner_ms;
       g.projected += r.savings.projected_ms;
       g.unknown += r.savings.unknown;
@@ -626,12 +741,14 @@
       el("thead", null, el("tr", null,
         el("th", { scope: "col", text: head }),
         el("th", { scope: "col", class: "n", text: "Attempts" }),
+        el("th", { scope: "col", class: "n", text: "Est. cost" }),
         el("th", { scope: "col", class: "n", text: "Avoided" }))),
       el("tbody", null, shown.map((g) => {
         const part = share(g.realized, total);
         return el("tr", null,
           el("th", { scope: "row" }, label(g)),
           el("td", { class: "n num", text: count(g.runs) }),
+          el("td", { class: "n c-cost" }, costFigure(g.usd, g.priced, g.realized)),
           el("td", { class: "n" },
             el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
             part ? el("span", { class: "share", text: ` ${part}` }) : null,
@@ -648,7 +765,7 @@
     if (section.hidden) return;
     const names = workflowNames();
     byId("where-note").textContent = rows.length
-      ? `How the ${dur(t.realized)} avoided across the ${plural(rows.length, "run attempt")} in view splits up.${shadow ? " Historical shadow estimates sit apart and are never added." : ""} Select a name to show only its runs.`
+      ? `Select a name to show only its runs.${shadow ? " Shadow estimates are never added." : ""}`
       : "No loaded run attempt matches the filters, so there is nothing to split.";
     const fill = (id, parts) => byId(id).replaceChildren(...[parts].flat().filter(Boolean));
     if (!rows.length) {
@@ -810,7 +927,8 @@
     const s = r.savings;
     const ref = u.pr_number !== null ? ` · PR #${u.pr_number}` : r.branch !== null ? ` · ${clip(r.branch)}` : "";
     const untimed = s.unknown ? `; ${plural(s.unknown, "skip")} untimed` : "";
-    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: ${dur(s.realized_ms)} avoided (${dur(s.planner_ms)} before, ${dur(s.post_launch_ms)} after)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
+    const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
+    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: ${dur(s.realized_ms)} avoided${priced} (${dur(s.planner_ms)} before, ${dur(s.post_launch_ms)} after)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
   }
 
   function renderRuns(rows) {
@@ -873,7 +991,7 @@
     renderRuns(rows);
   }
 
-  // ---------- what it could be worth ----------
+  // ---------- energy and carbon, from figures the reader enters ----------
   function reading(id) {
     const input = byId(id);
     const error = byId(`${id}-e`);
@@ -899,7 +1017,6 @@
     const section = byId("worth");
     section.hidden = Boolean(single) || store.size === 0;
     if (section.hidden) return;
-    const price = reading("s-price");
     const watts = reading("s-watts");
     const grid = reading("s-grid");
     const sums = byId("sums");
@@ -909,10 +1026,7 @@
     }
     const h = t.realized / HOUR_MS;
     const hText = `${hoursOf(t.realized)} h`;
-    const lines = [sumLine("Command time avoided", `${hText}`, `${dur(t.realized)}, estimated across ${plural(t.runs, "run attempt")} in view${t.unknown ? `; ${plural(t.unknown, "untimed skip or omission", "untimed skips or omissions")} not included` : ""}.`)];
-    lines.push(price.state === "ok"
-      ? sumLine("Cost", usd(h * 60 * price.value), `${hText} × 60 min/h × ${usd(price.value)} per runner-minute`, { formula: true })
-      : sumLine("Cost", null, missing(price, "price per runner-minute")));
+    const lines = [sumLine("Command time avoided", `${hText}`, `${dur(t.realized)} across ${plural(t.runs, "run attempt")} in view`)];
     const energy = watts.state === "ok" ? (h * watts.value) / 1000 : null;
     lines.push(energy !== null
       ? sumLine("Energy", kwh(energy), `${hText} × ${decimal(watts.value, 4)} W ÷ 1,000`, { formula: true })
@@ -922,14 +1036,10 @@
     } else {
       lines.push(sumLine("Carbon", null, energy === null ? missing(watts, "power per runner") : missing(grid, "grid intensity")));
     }
-    if (t.projected > 0 && (price.state === "ok" || energy !== null)) {
+    if (t.projected > 0 && energy !== null) {
       const hs = t.projected / HOUR_MS;
-      const parts = [];
-      if (price.state === "ok") parts.push(usd(hs * 60 * price.value));
-      if (energy !== null) {
-        parts.push(kwh((hs * watts.value) / 1000));
-        if (grid.state === "ok") parts.push(grams(((hs * watts.value) / 1000) * grid.value));
-      }
+      const parts = [kwh((hs * watts.value) / 1000)];
+      if (grid.state === "ok") parts.push(grams(((hs * watts.value) / 1000) * grid.value));
       lines.push(sumLine("Historical shadow estimate", parts.join(" · "), `The same figures applied to ${hoursOf(t.projected)} h of historical shadow estimate. Not included above.`, { cls: "aside" }));
     }
     sums.replaceChildren(...lines);
@@ -951,12 +1061,17 @@
     sub.push(wf !== null ? clip(wf) : na(`workflow ${u.workflow_id}, name not available`));
     return [el("span", { class: "lab" }, main), el("span", { class: "sub lab" }, sub)];
   }
-  function commandsCell(t) {
-    if (t.commands === 0) return el("span", { class: "soft", text: "None recorded" });
-    const rest = [`${count(t.ran)} ran`];
-    if (t.exited_early) rest.push(`${count(t.exited_early)} exited early`);
-    if (t.failed) rest.push(`${count(t.failed)} failed`);
-    return [el("span", { class: "cmds", text: `${count(t.skipped)} of ${count(t.commands)} skipped` }), el("span", { class: "sub", text: rest.join(" · ") })];
+  // A cost figure: dollars when any of the time has a rate, "Not priced" when none of it does, and
+  // a quiet zero when nothing was saved. A partly priced figure carries a bar of the share priced.
+  function costFigure(usdMicros, priced, realized) {
+    if (realized === 0) return el("span", { class: "num soft", title: "Nothing saved, so nothing to price", text: money(0) });
+    if (priced === 0) return el("span", { class: "na", title: `${exact(realized)} not priced`, text: "Not priced" });
+    const part = priced < realized;
+    return [
+      el("span", { class: "num", title: `${microsText(usdMicros)} for ${exact(priced)} of priced time${part ? `; ${exact(realized - priced)} not priced` : ""}`, text: money(usdMicros) }),
+      part ? el("span", { class: "vh", text: ` for ${share(priced, realized)} of the time` }) : null,
+      part ? el("span", { class: "cov", "aria-hidden": "true", vars: { "--w": `${(priced / realized) * 100}%` } }) : null,
+    ];
   }
   function gapsCell(r) {
     const s = r.savings;
@@ -990,7 +1105,7 @@
         el("span", { class: "sub" }, `attempt ${u.attempt} · `, github)),
       el("td", { class: "c-source" }, sourceCell(r, names)),
       el("td", { class: "c-result" }, el("span", { class: `res-mark ${u.conclusion}`, text: RESULT_TEXT[u.conclusion] })),
-      el("td", { class: "c-cmds" }, commandsCell(r.totals)),
+      el("td", { class: "c-cost" }, el("span", { class: "m-label", text: "Est. cost " }), costFigure(usdOf(r), pricedOf(r), s.realized_ms)),
       el("td", { class: "c-saved" },
         el("span", { class: "m-label", text: "Avoided " }),
         el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} before jobs started, ${dur(s.post_launch_ms)} after`, text: dur(s.realized_ms) }),
@@ -1010,6 +1125,17 @@
       ["Total avoided", dur(s.realized_ms), "sum"],
       s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
       s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
+    ].filter(Boolean));
+  }
+  function costFacts(r) {
+    const c = costOf(r);
+    const s = r.savings;
+    return facts("Estimated cost avoided", [
+      ["Total", c && c.priced_ms ? money(c.usd_micros) : s.realized_ms ? "Not priced" : money(0), "sum"],
+      ["Priced time", dur(pricedOf(r))],
+      ["Time not priced", dur(unpricedOf(r))],
+      c ? null : ["Record", "older format, carries no price"],
+      c && c.projected_priced_ms ? ["Historical shadow, not added", money(c.projected_usd_micros), "aside"] : null,
     ].filter(Boolean));
   }
   function evidenceFacts(s) {
@@ -1117,7 +1243,7 @@
       el("h3", { text: `Run ${u.id}, attempt ${u.attempt}` }),
       el("p", { class: "when", text: `${RESULT_TEXT[u.conclusion]} · ${EVENT_TEXT[u.event]} · started ${stamp(u.started_at, true)} UTC · last updated ${stamp(u.updated_at, true)} UTC` }),
       el("ul", { class: "links" }, attemptLinks(r, false).map((a) => el("li", null, a))),
-      el("div", { class: "facts" }, avoidedFacts(r.savings), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
+      el("div", { class: "facts" }, avoidedFacts(r.savings), costFacts(r), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
       related(r),
       commandTable(r, "h4"));
     return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: shadow ? "8" : "7" }, panel));
@@ -1132,7 +1258,7 @@
       el("div", { class: "block", id: "attempt-summary" },
         el("h3", { text: "Summary" }),
         el("ul", { class: "links" }, attemptLinks(r, true).map((a) => el("li", null, a))),
-        el("div", { class: "facts" }, avoidedFacts(r.savings), evidenceFacts(r.savings), contextFacts(r))),
+        el("div", { class: "facts" }, avoidedFacts(r.savings), costFacts(r), evidenceFacts(r.savings), contextFacts(r))),
       el("div", { class: "block", id: "attempt-jobs" },
         el("h3", { text: "Jobs and commands" }),
         el("div", { class: "facts" }, jobsFacts(r.totals), commandFacts(r.totals))),
@@ -1141,6 +1267,9 @@
 
   function sorter(a, b) {
     if (order.key === "saved") return order.dir * (a.savings.realized_ms - b.savings.realized_ms) || -chrono(a, b);
+    // Not priced sorts below a priced zero, so "most first" never leads with an unknown.
+    const worth = (r) => (pricedOf(r) > 0 || r.savings.realized_ms === 0 ? usdOf(r) : -1);
+    if (order.key === "cost") return order.dir * (worth(a) - worth(b)) || -chrono(a, b);
     return order.dir * chrono(a, b);
   }
   function renderLedger(rows) {
@@ -1167,7 +1296,7 @@
       el("p", null, "No loaded run attempt matches the filters.", next !== null && !stale ? " Older attempts are kept but not loaded yet, so they were not searched." : ""),
       el("button", { type: "button", class: "quiet", on: { click: clearFilters } }, "Clear filters"),
     ]));
-    byId("ledger-note").textContent = `${plural(rows.length, "run attempt")}${filtering() ? ` of ${count(store.size)} loaded` : ""}, newest first unless sorted. Open a row for its jobs and commands, or a run number for the attempt's own page.`;
+    byId("ledger-note").textContent = `${plural(rows.length, "run attempt")}${filtering() ? ` of ${count(store.size)} loaded` : ""}. Open a row for its jobs, commands and cost.`;
   }
 
   function choose(k, { focus = null, scroll = false } = {}) {
@@ -1218,7 +1347,8 @@
   byId("f-workflow").addEventListener("change", (event) => { filter.workflow = event.target.value; changed(); });
   byId("f-query").addEventListener("input", (event) => { filter.query = event.target.value.slice(0, 200); changed(); });
   byId("f-gaps").addEventListener("change", (event) => { filter.gaps = event.target.checked; changed(); });
-  for (const id of ["s-price", "s-watts", "s-grid"]) byId(id).addEventListener("input", () => renderWorth(current.t));
+  byId("f-unpriced").addEventListener("change", (event) => { filter.unpriced = event.target.checked; changed(); });
+  for (const id of ["s-watts", "s-grid"]) byId(id).addEventListener("input", () => renderWorth(current.t));
   for (const button of document.querySelectorAll("#runs .sort")) {
     button.addEventListener("click", () => {
       const key = button.dataset.sort;
@@ -1276,6 +1406,7 @@
   renderFilterOptions();
   byId("f-query").value = filter.query;
   byId("f-gaps").checked = filter.gaps;
+  byId("f-unpriced").checked = filter.unpriced;
   renderAll();
   width = byId("plot-days").clientWidth;
   keep();

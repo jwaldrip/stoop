@@ -126,14 +126,26 @@ function record(o) {
   totals.jobs = totals.tracked + totals.partial + totals.unavailable + totals.untracked + totals.not_run + totals.pending;
   const savings = { planner_ms: 0, post_launch_ms: 0, projected_ms: 0, overlap_commands: 0, unknown: 0, unverified: 0, conflicts: 0, ...o.savings };
   savings.realized_ms = savings.planner_ms + savings.post_launch_ms;
+  // o.price, when given, makes a version 2 record: the share of saved time with a rate, and that rate
+  // in millionths of a dollar per minute. Without it the record is version 1, all of it unpriced.
+  const cost = o.price ? priceOf(savings, o.price) : undefined;
   return {
-    v: 1, mode: o.mode ?? "public",
+    v: cost ? 2 : 1, mode: o.mode ?? "public",
     run: {
       id: o.id, attempt: o.attempt ?? 1, workflow_id: o.workflowId, head_sha: commit(o.id), event: o.event, ref_kind: o.ref,
       pr_number: o.pr ?? null, started_at: o.start, updated_at: o.start + 540, conclusion: o.conclusion ?? "success",
     },
     totals, savings, commands: o.commands ?? null, truncated: o.truncated ?? false,
     branch: o.branch ?? null, workflow: o.workflow ?? null,
+    ...(cost ? { cost } : {}),
+  };
+}
+function priceOf(savings, { share, rate }) {
+  const priced = Math.floor(savings.realized_ms * share);
+  const projected = Math.floor(savings.projected_ms * share);
+  return {
+    rates: "stoop-rates/1", usd_micros: Math.floor((priced * rate) / 60000), priced_ms: priced, unpriced_ms: savings.realized_ms - priced,
+    projected_usd_micros: Math.floor((projected * rate) / 60000), projected_priced_ms: projected, projected_unpriced_ms: savings.projected_ms - projected,
   };
 }
 const NAMES = { 101: "CI", 202: "Release", 303: "Nightly checks" };
@@ -187,6 +199,9 @@ function runs() {
       },
     };
     o.totals.runner_ms = (o.totals.tracked + o.totals.partial + o.totals.unavailable + o.totals.untracked) * (480000 + Math.floor(rnd() * 1320000));
+    // Every ninth record is version 1 (no price); the rest mix Namespace-rated, free public GitHub-hosted
+    // and partly unpriced runs.
+    if (i % 9 !== 4) o.price = { share: i % 5 === 0 ? 0.6 : 1, rate: i % 7 === 0 ? 0 : i % 2 ? 4000 : 2000 };
     if (i === 120) Object.assign(o, { ref: "pull_request", event: "pull_request", pr: 777, branch: HOSTILE, workflowId: 404, workflow: `${HOSTILE} \u2028 & co` });
     if (i === 115) Object.assign(o, { ref: "pull_request", event: "pull_request", pr: null });
     if (i === 110) { Object.assign(o.totals, { skipped: 0, exited_early: 0, ran: commands }); Object.assign(o.savings, { post_launch_ms: 0, planner_ms: 0, unknown: 2 }); }
@@ -215,7 +230,11 @@ const NEWER = record({
 const FRESH = page([NEWER, ...PAGE1.slice(0, 83)], "c3-fresh");
 const PRIVATE = ALL.slice(118, 121).map((r) => ({ ...r, mode: "private", branch: r.branch === HOSTILE ? "feature/private" : r.branch, workflow: "CI" }));
 // A current history: the shadow setting is gone, so no record in view carries an estimate.
-const CURRENT = PAGE1.slice(0, 30).map((r) => ({ ...r, savings: { ...r.savings, projected_ms: 0, overlap_commands: 0 } }));
+const noShadow = (r) => {
+  const savings = { ...r.savings, projected_ms: 0, overlap_commands: 0 };
+  return r.cost ? { ...r, savings, cost: { ...r.cost, projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: 0 } } : { ...r, savings };
+};
+const CURRENT = PAGE1.slice(0, 30).map(noShadow);
 const FIXTURES = {
   history: page(PAGE1, NEXT),
   current: page(CURRENT, null),
@@ -227,6 +246,9 @@ const FIXTURES = {
 };
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 const realized = (rows) => rows.reduce((a, r) => a + r.savings.realized_ms, 0);
+const costMicros = (rows) => rows.reduce((a, r) => a + (r.v === 2 ? r.cost.usd_micros : 0), 0);
+const unpricedMs = (rows) => rows.reduce((a, r) => a + (r.v === 2 ? r.cost.unpriced_ms : r.savings.realized_ms), 0);
+const microsOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.micros ?? NaN), selector);
 const unique = (rows) => [...new Map(rows.map((r) => [keyOf(r), r])).values()];
 
 // ---------- the browser
@@ -379,9 +401,21 @@ test("the history page draws its totals under its own policy, asking for nothing
   const days = new Set(PAGE1.map((r) => Math.floor(r.run.started_at / 86400))).size;
   assert.equal(await run(cdp, () => document.querySelectorAll("#table-days tbody tr").length), days);
   const scope = await run(cdp, () => document.getElementById("scope").textContent);
-  assert.match(scope, /^Across 84 run attempts started from .+ to .+ 2026 \(UTC\)\./);
+  assert.match(scope, /^84 run attempts started from .+ to .+ 2026 \(UTC\)\./);
   const untimed = PAGE1.reduce((a, r) => a + r.savings.unknown, 0);
-  assert.ok(untimed > 0 && scope.includes(`Another ${untimed} skips or omissions had no recorded duration`), scope);
+  assert.ok(untimed > 0 && scope.includes(`${untimed} skips or omissions without a recorded duration are left out`), scope);
+  // The estimated cost is the sum of the published costs; version 1 records count as not priced.
+  assert.ok(PAGE1.some((r) => r.v === 1) && costMicros(PAGE1) > 0);
+  assert.equal(await microsOf(cdp, "#cost"), costMicros(PAGE1));
+  assert.equal(await microsOf(cdp, ".tally [data-metric='cost-usd-micros']"), costMicros(PAGE1));
+  assert.equal(await exactOf(cdp, ".tally [data-metric='unpriced-ms']"), unpricedMs(PAGE1));
+  assert.match(await run(cdp, () => document.getElementById("cost").textContent), /^\$[0-9,]+\.[0-9]{2,4}$/);
+  assert.match(await run(cdp, () => document.getElementById("cost-note").textContent), /^for [0-9]+% of the time saved; the rest is not priced$/);
+  // Needs attention: evidence gaps, or saved time with no rate at all; partly priced runs are routine.
+  const flagged = PAGE1.filter((r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0 ||
+    (r.savings.realized_ms > 0 && (r.v === 1 || r.cost.priced_ms === 0)));
+  assert.equal(await run(cdp, () => document.getElementById("attention").textContent), String(flagged.length));
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list a")].map((a) => a.getAttribute("href"))), ["#ledger?gaps=1", "#ledger?unpriced=1"]);
   // Every outside link is GitHub's, for this repository, or the stoop site; every other link stays on
   // this repository's canonical path or in this page.
   const hrefs = await run(cdp, () => [...document.querySelectorAll("a[href]")].map((a) => a.getAttribute("href")));
@@ -406,7 +440,8 @@ test("filters change the figure, the statement, the charts and the ledger togeth
   await setField(cdp, "#f-source", "pull_request");
   const prs = PAGE1.filter((r) => r.run.ref_kind === "pull_request");
   await expect(prs, "pull requests");
-  assert.match(await run(cdp, () => document.getElementById("scope").textContent), new RegExp(`^Across ${prs.length} of 84 loaded run attempts that match the filters`));
+  assert.match(await run(cdp, () => document.getElementById("scope").textContent), new RegExp(`^${prs.length} of 84 loaded run attempts match the filters`));
+  assert.equal(await microsOf(cdp, "#cost"), costMicros(prs), "pull requests: cost");
   await setField(cdp, "#f-source", "merge_queue");
   await expect(PAGE1.filter((r) => r.run.ref_kind === "merge_queue"), "merge queue");
   await setField(cdp, "#f-source", "all");
@@ -424,6 +459,11 @@ test("filters change the figure, the statement, the charts and the ledger togeth
   await setField(cdp, "#f-gaps", true);
   const gappy = PAGE1.filter((r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0);
   await expect(gappy, "evidence gaps");
+  await setField(cdp, "#f-gaps", false);
+  await setField(cdp, "#f-unpriced", true);
+  const loose = PAGE1.filter((r) => (r.v === 2 ? r.cost.unpriced_ms : r.savings.realized_ms) > 0);
+  await expect(loose, "time not priced");
+  assert.equal(await run(cdp, () => location.hash), "#overview?unpriced=1");
   await press(cdp, "#f-clear");
   await expect(PAGE1, "cleared");
   await setField(cdp, "#f-query", "no-such-branch");
@@ -435,7 +475,7 @@ test("filters change the figure, the statement, the charts and the ledger togeth
 test("the strip reaches every section and marks the one in view", async () => {
   const { cdp, problems, logged, requests } = await open(pages.history);
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#section-links a")].map((a) => [a.textContent, a.getAttribute("href")])), [
-    ["Overview", "#overview"], ["Where", "#where"], ["Over time", "#trend"], ["Runs", "#ledger"], ["Worth", "#worth"], ["How it's counted", "#method"],
+    ["Overview", "#overview"], ["Where", "#where"], ["Over time", "#trend"], ["Runs", "#ledger"], ["Energy", "#worth"], ["How it's counted", "#method"],
   ]);
   assert.equal(await run(cdp, () => document.getElementById("back").hidden), true, "the history page has no way back to itself");
   assert.equal(await run(cdp, () => document.getElementById("crumb-repo").getAttribute("aria-current")), "page");
@@ -743,30 +783,51 @@ test("zero, unknown and unavailable stay distinct in the ledger", async () => {
   assert.match(await cell(ALL[85], "c-source"), /CI$/, "a missing name falls back to the workflow's known name");
   // Unknown time is said to be left out, never counted as zero.
   const why = await run(cdp, () => [...document.querySelectorAll(".tally > div")].find((d) => d.querySelector("dt").textContent === "Evidence gaps").querySelector(".why").textContent);
-  assert.match(why, /^\d+ skips or omissions without a recorded duration, .+ Their time is unknown or unverified, so it is left out of every total rather than counted as zero\.$/);
+  assert.match(why, /^\d+ untimed, \d+ unverified, \d+ conflicting; left out$/);
   assert.match(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .gapnote`).title, keyOf(ALL[110])), /their time is unknown and not included/);
   assert.match(await run(cdp, () => document.getElementById("method").textContent), /left out of every total rather than counted as zero/);
 });
 
-test("the worth scenario starts empty, keeps zero apart from missing, and stores nothing", async () => {
+test("the cost needs no input: there is no price field, and runs sort by their estimated cost", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.history);
+  assert.equal(await run(cdp, () => document.querySelectorAll("#s-price, [id^='s-price']").length), 0);
+  assert.doesNotMatch(await run(cdp, () => document.getElementById("worth").textContent), /price per runner-minute/i);
+  // Most first: priced runs by dollars, then priced zeros, then runs with nothing priced.
+  await press(cdp, "#runs .sort[data-sort='cost']");
+  const worth = (r) => (r.v === 2 && r.cost.priced_ms > 0) || r.savings.realized_ms === 0 ? (r.v === 2 ? r.cost.usd_micros : 0) : -1;
+  const shown = await keysShown(cdp);
+  const values = shown.map((k) => worth(PAGE1.find((r) => keyOf(r) === k)));
+  assert.deepEqual(values, values.slice().sort((a, b) => b - a));
+  assert.equal(await run(cdp, () => document.querySelector("#runs th.c-cost").getAttribute("aria-sort")), "descending");
+  const top = PAGE1.find((r) => keyOf(r) === shown[0]);
+  assert.equal(await microsOf(cdp, "#cost"), costMicros(PAGE1), "sorting changes no total");
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost .num`).textContent, shown[0]),
+    new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: top.cost.usd_micros < 1e6 ? 4 : 2 }).format(top.cost.usd_micros / 1e6));
+  const unpricedRow = PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0);
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`).textContent, keyOf(unpricedRow)), "Est. cost Not priced");
+  // A partly priced run says how much of its time the figure covers, and draws that share.
+  const partRow = PAGE1.find((r) => r.v === 2 && r.cost.priced_ms > 0 && r.cost.unpriced_ms > 0);
+  const part = await run(cdp, (k) => {
+    const c = document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`);
+    return { said: c.querySelector(".vh").textContent, drawn: c.querySelector(".cov").style.getPropertyValue("--w") };
+  }, keyOf(partRow));
+  assert.match(part.said, /^ for [0-9<]+% of the time$/);
+  assert.equal(parseFloat(part.drawn), (partRow.cost.priced_ms / partRow.savings.realized_ms) * 100);
+  await clean(cdp, problems, logged, requests);
+});
+
+test("energy and carbon start empty, keep zero apart from missing, and store nothing", async () => {
   const { cdp, problems, logged, requests } = await open(pages.history);
   const sums = () => run(cdp, () => Object.fromEntries([...document.querySelectorAll("#sums > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])));
   let s = await sums();
-  assert.deepEqual(await run(cdp, () => ["s-price", "s-watts", "s-grid"].map((id) => document.getElementById(id).value)), ["", "", ""]);
-  assert.equal(s.Cost, "Not estimated: no price per runner-minute entered.");
+  assert.deepEqual(await run(cdp, () => ["s-watts", "s-grid"].map((id) => document.getElementById(id).value)), ["", ""]);
+  assert.equal(s.Cost, undefined);
   assert.equal(s.Energy, "Not estimated: no power per runner entered.");
   assert.equal(s.Carbon, "Not estimated: no power per runner entered.");
   const ms = realized(PAGE1);
   const h = ms / 3600000;
   const hours = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 }).format(h);
   assert.ok(s["Command time avoided"].startsWith(`${hours} h`), s["Command time avoided"]);
-  await setField(cdp, "#s-price", "0");
-  s = await sums();
-  assert.ok(s.Cost.startsWith("$0.00"), s.Cost);
-  await setField(cdp, "#s-price", "0.008");
-  s = await sums();
-  const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(h * 60 * 0.008);
-  assert.equal(s.Cost, `${usd}${hours} h × 60 min/h × $0.008 per runner-minute`);
   await setField(cdp, "#s-watts", "0");
   s = await sums();
   assert.ok(s.Energy.startsWith("0 kWh"), s.Energy);
@@ -781,20 +842,19 @@ test("the worth scenario starts empty, keeps zero apart from missing, and stores
   const fmt = (v, d) => new Intl.NumberFormat("en-US", { maximumFractionDigits: d }).format(v);
   assert.ok(s.Energy.startsWith(`${fmt(kwh, kwh < 1 ? 4 : 2)} kWh${hours} h × 45 W ÷ 1,000`), s.Energy);
   assert.ok(s.Carbon.startsWith(grams >= 1000 ? `${fmt(grams / 1000, 2)} kg CO2e` : `${fmt(grams, 0)} g CO2e`), s.Carbon);
-  assert.ok("Historical shadow estimate" in s, "an older record's shadow estimate is priced apart, when there is one");
-  await setField(cdp, "#s-price", "abc");
+  assert.ok("Historical shadow estimate" in s, "an older record's shadow estimate is figured apart, when there is one");
+  await setField(cdp, "#s-watts", "abc");
   s = await sums();
-  assert.equal(s.Cost, "Not estimated: the price per runner-minute is not a number of 0 or more.");
-  assert.equal(await run(cdp, () => document.getElementById("s-price").getAttribute("aria-invalid")), "true");
-  assert.equal(await run(cdp, () => document.getElementById("s-price-e").hidden), false);
+  assert.equal(s.Energy, "Not estimated: the power per runner is not a number of 0 or more.");
+  assert.equal(await run(cdp, () => document.getElementById("s-watts").getAttribute("aria-invalid")), "true");
+  assert.equal(await run(cdp, () => document.getElementById("s-watts-e").hidden), false);
   // Filters carry through to the scenario.
-  await setField(cdp, "#s-price", "1");
+  await setField(cdp, "#s-watts", "1000");
   await setField(cdp, "#f-source", "merge_queue");
   const queued = PAGE1.filter((r) => r.run.ref_kind === "merge_queue");
   s = await sums();
-  const minutes = realized(queued) / 60000;
-  const queuedCost = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: minutes > 0 && minutes < 1 ? 4 : 2 }).format(minutes);
-  assert.ok(queued.length > 0 && s.Cost.startsWith(queuedCost), `${s.Cost} vs ${queuedCost}`);
+  const queuedKwh = realized(queued) / 3600000;
+  assert.ok(queued.length > 0 && s.Energy.startsWith(`${fmt(queuedKwh, queuedKwh < 1 ? 4 : 2)} kWh`), s.Energy);
   assert.equal(await run(cdp, () => window.localStorage.length + window.sessionStorage.length), 0);
   await clean(cdp, problems, logged, requests);
   await shot(cdp, "history-worth");
@@ -877,7 +937,6 @@ test("a history with no shadow estimate shows no shadow label, key, column, line
   const { cdp, problems, logged, requests } = await open(pages.current);
   await clean(cdp, problems, logged, requests);
   await press(cdp, "#rows .toggle");
-  await setField(cdp, "#s-price", "0.008");
   await setField(cdp, "#s-watts", "45");
   await setField(cdp, "#s-grid", "400");
   const seen = await run(cdp, () => ({

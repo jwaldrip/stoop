@@ -7,7 +7,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { findChrome, launchChrome, newTarget } from "./support/chrome.mjs";
-import { HOSTILE, HOSTILE_FAMILY, REPO, TEMPLATE, comparisonReport, key, missingReport, renderReport, savingsReport, singleReport, zeroReport } from "./support/report.mjs";
+import { HOSTILE, HOSTILE_FAMILY, REPO, TEMPLATE, comparisonReport, key, missingReport, pricedReport, publicReport, renderReport, savingsReport, singleReport, zeroReport } from "./support/report.mjs";
 
 const PAGE = "http://report.invalid/report.html";
 const DESKTOP = { width: 1440, height: 900, mobile: false };
@@ -91,6 +91,14 @@ async function search(cdp, text) {
 }
 const rowSet = (cdp, selector, fields) => run(cdp, (s, f) => [...document.querySelectorAll(s)].map((r) => f.map((k) => r.dataset[k]).join(" ")).sort(), selector, fields);
 const ledgerCount = (cdp, id) => run(cdp, (i) => document.querySelector(`[data-filter="${i}"] .n`).textContent, id);
+// The time-saved reading notes: closed behind their visible summary until opened, then read whole.
+const heroNotes = (cdp) => run(cdp, () => {
+  const box = document.querySelector("#score .hero details.def-box");
+  const closed = !box.open && !box.querySelector(".how-in").checkVisibility();
+  const summary = box.querySelector("summary").checkVisibility();
+  box.open = true;
+  return { closed, summary, text: box.querySelector(".how-in").innerText };
+});
 const pairs = (list) => list.map(([job, n]) => `${job} ${key(n)}`).sort();
 const commandsOf = (report, index, pred) => report.runs[index].jobs.flatMap((j) => j.commands.filter((c) => pred(c, j)).map((c) => `${j.id} ${c.key}`)).sort();
 
@@ -178,6 +186,9 @@ test("a single run loads nothing, keeps hostile text as text and links only to t
     "post-launch-ms:0": { value: "67200" },
     "share:0": { value: "0.1063" },
     "projected-ms:0": { value: "not-in-report" },
+    // A file from before stoop priced runner time reads as not priced, never as free.
+    "cost-usd-micros:0": { value: "not-in-report" },
+    "unpriced-ms:0": { value: "not-in-report" },
     "skipped:0": { value: "7", of: "19" },
     "runner-s:0": { value: "2947", jobs: "14", of: "14" },
     "omitted:0": { value: "3" },
@@ -196,8 +207,10 @@ test("a single run loads nothing, keeps hostile text as text and links only to t
   assert.doesNotMatch(text, /speed ?up|faster|saved you|net sav/i);
   assert.match(text, /Elapsed, run start to finish/);
   assert.match(text, /Runner time, the sum of 14 job durations/);
-  assert.match(text, /not wall-clock time, and it does not include runner start-up/);
-  assert.match(text, /This run was collected before stoop recorded planner time/);
+  const notes = await heroNotes(cdp);
+  assert.ok(notes.closed && notes.summary, "the reading notes wait behind a visible summary");
+  assert.match(notes.text, /not wall-clock time, and it does not include runner start-up/);
+  assert.match(notes.text, /This run was collected before stoop recorded planner time/);
   cdp.close();
 });
 
@@ -274,8 +287,7 @@ test("the scorecard shows time saved for both runs, with coverage, on one shared
   const shown = await run(cdp, () => [...document.querySelectorAll("#score .hero-num .big data")].map((d) => d.querySelector('[aria-hidden="true"]').textContent));
   assert.deepEqual(shown, ["1 m 07 s", "2 m 38 s"]);
   assert.deepEqual([m["planner-ms:0"].value, m["planner-ms:1"].value, m["projected-ms:0"].value, m["projected-ms:1"].value], Array(4).fill("not-in-report"));
-  const text = await run(cdp, () => document.body.innerText);
-  assert.match(text, /Both runs were collected before stoop recorded planner time/);
+  assert.match((await heroNotes(cdp)).text, /Both runs were collected before stoop recorded planner time/);
   assert.deepEqual(problems, []);
   cdp.close();
 });
@@ -402,8 +414,108 @@ test("a savings record splits time saved, keeps the shadow projection apart and 
   }
   const text = await run(cdp, () => document.body.innerText);
   assert.doesNotMatch(text, /\bfaster\b|\bslower\b|speed-?up of|\b\d+(\.\d+)?\s?[x\u00d7]\b|\bdifference of\b|[+\u2212]\s?\d/i);
-  assert.match(text, /Would-save is a projection and is never added to time saved/);
-  assert.doesNotMatch(text, /collected before stoop recorded planner time/);
+  const notes = await heroNotes(cdp);
+  assert.match(notes.text, /Would-save is a projection and is never added to time saved/);
+  assert.doesNotMatch(notes.text, /collected before stoop recorded planner time/);
+  assert.deepEqual(problems, []);
+  cdp.close();
+});
+
+// The estimate on the page, read back: each run's figure and coverage, its class rows, and the
+// glance strip's answer per run. The expected figures are worked out in support/report.mjs.
+// Text as a sighted reader gets it: screen-reader copies left out, spacing collapsed.
+const SEEN = "(el) => { const c = el.cloneNode(true); for (const s of c.querySelectorAll('.sr')) s.remove(); return c.textContent.replace(/\\s+/g, ' ').trim(); }";
+const costsOf = (cdp) => cdp.evaluate(`(() => { const seen = ${SEEN}; return [...document.querySelectorAll("#costs .cost-num")].map((n) => ({
+  value: n.dataset.value,
+  shown: seen(n.querySelector(".big")),
+  state: n.querySelector(".ev").dataset.state,
+  unpriced: n.querySelector('[data-metric="unpriced-ms"]').dataset.value,
+  classes: [...n.querySelectorAll(".cls li")].map((li) => li.dataset.class + " " + li.dataset.value + " " + li.dataset.ms),
+})); })()`);
+const glanceOf = (cdp) => cdp.evaluate(`(() => { const seen = ${SEEN}; return Object.fromEntries([...document.querySelectorAll("#glance [data-glance]")]
+  .map((r) => [r.dataset.glance + ":" + (r.dataset.run ?? "-"), { value: r.dataset.value, text: seen(r.querySelector(".gl-v")) }])); })()`);
+
+test("a priced report shows each attempt's estimated runner cost, its classes and its unpriced time first", async () => {
+  for (const view of [DESKTOP, MOBILE]) {
+    const { cdp, problems } = await open(renderReport(pricedReport()).html, view);
+    // PR run: 620 on Linux x64 plus 3,466 on Namespace 4x8, 61,000 ms on a self-hosted runner unpriced.
+    // Queue run: 15,774 on Linux x64, nothing unpriced. Zero-time classes are not drawn.
+    assert.deepEqual(await costsOf(cdp), [
+      { value: "4086", shown: "$0.004", state: "partial", unpriced: "61000", classes: ["github-linux-x64 620 6200", "namespace-linux-amd64-4x8 3466 52000", "not-priced unknown 61000"] },
+      { value: "15774", shown: "$0.016", state: "observed", unpriced: "0", classes: ["github-linux-x64 15774 157740"] },
+    ]);
+    const glance = await glanceOf(cdp);
+    const flags = await run(cdp, () => ({ bad: document.querySelectorAll("#attention .flags li.problem").length, notes: document.querySelectorAll("#attention .flags li.note").length }));
+    assert.deepEqual(glance, {
+      "saved:0": { value: "119200", text: "\u2265 1 m 59 s" },
+      "saved:1": { value: "157740", text: "2 m 38 s" },
+      "cost:0": { value: "4086", text: "$0.004" },
+      "cost:1": { value: "15774", text: "$0.016" },
+      "attention:-": { value: String(flags.bad), text: `${flags.bad} problems` },
+    });
+    // The figures come first: the glance strip and the estimate are on screen without opening anything.
+    const first = await run(cdp, () => {
+      const g = document.getElementById("glance").getBoundingClientRect();
+      const how = [...document.querySelectorAll("#score details.how")];
+      return { glance: g.height > 0, closed: how.every((d) => !d.open), count: how.length, note: document.querySelector('#score [data-glance="attention"] .gl-q').textContent };
+    });
+    assert.ok(first.glance && first.closed && first.count > 4, `every reading note is closed at ${view.width}`);
+    assert.match(first.note, new RegExp(`^${flags.notes} notes besides`));
+    const unpriced = await run(cdp, () => [...document.querySelectorAll("#attention .flags li .t")].map((t) => t.textContent).filter((t) => /runner price/.test(t)));
+    assert.deepEqual(unpriced, ["PR run: 1 m 01 s of time saved has no runner price"]);
+    // The formula and the sources wait behind the estimate's disclosure; the shadow estimate is never added.
+    const how = await run(cdp, () => { const d = [...document.querySelectorAll("#costs > details.how")].at(-1); d.open = true; return d.innerText; });
+    assert.match(how, /estimate, not a bill/);
+    assert.match(how, /Rate table: stoop-rates\/1\./);
+    assert.equal(await run(cdp, () => document.querySelector('[data-metric="projected-usd-micros"]').dataset.value), "0");
+    // A job and a planner leg name their runner, or say it is not priced. No runner label reaches the page.
+    await click(cdp, '#explorer tr.jobrow[data-job="102"] button.open');
+    await click(cdp, '#explorer tr.jobrow[data-job="109"] button.open');
+    const runners = await run(cdp, () => Object.fromEntries([...document.querySelectorAll("tr.detail")].map((tr) => {
+      const dt = [...tr.querySelectorAll(".facts dt")].find((d) => d.textContent === "Runner");
+      return [tr.dataset.job, dt.nextElementSibling.textContent];
+    })));
+    assert.deepEqual(runners, { 102: "GitHub-hosted Linux x64, $0.006 a minute", 109: "Not priced" });
+    await click(cdp, '[data-plan="all"]');
+    assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#planner tr.planrow")].map((r) => `${r.dataset.key} ${r.querySelector(".runner").dataset.runner}`).sort()),
+      ["leg-1 not-priced", "leg-5 namespace-linux-amd64-4x8", "leg-6 not-priced", "leg-b github-linux-x64", "leg-e not-priced", "leg-r not-priced"]);
+    assert.equal(await run(cdp, () => /ubuntu-|nscloud|macos-|windows-|runs-on/i.test(document.getElementById("top").textContent + document.getElementById("main").textContent)), false);
+    const m = await run(cdp, measure);
+    assert.ok(m.scrollWidth <= m.vw && !m.offenders.length && !m.clipped.length && !m.contrast.length, `${view.width}: ${JSON.stringify(m)}`);
+    assert.deepEqual(problems, []);
+    cdp.close();
+  }
+});
+
+test("a public repository's standard runners read as free, an older report as not priced, and an unknown class as not priced", async () => {
+  const pub = await open(renderReport(publicReport()).html, MOBILE);
+  assert.deepEqual(await costsOf(pub.cdp), [{ value: "3466", shown: "$0.003", state: "partial", unpriced: "61000", classes: ["github-linux-x64 0 6200", "namespace-linux-amd64-4x8 3466 52000", "not-priced unknown 61000"] }]);
+  assert.deepEqual(await pub.cdp.evaluate(`(() => { const seen = ${SEEN}; return [...document.querySelectorAll("#costs .cls li")].map((li) => seen(li.querySelector(".cls-v")) + " / " + seen(li.querySelector(".cls-m")).replace(/^.*? at |^.*? on /, "")); })()`),
+    ["$0.00 / free in public repositories", "$0.003 / $0.004 a minute", "no estimate / runners with no known price"]);
+  pub.cdp.close();
+
+  // A file written before stoop priced runner time: every run says not priced, and no estimate appears.
+  const old = await open(renderReport(savingsReport()).html);
+  assert.deepEqual(await glanceOf(old.cdp).then((g) => [g["cost:0"], g["cost:1"]]), [{ value: "not-in-report", text: "Not priced" }, { value: "not-in-report", text: "Not priced" }]);
+  assert.deepEqual(await run(old.cdp, () => [...document.querySelectorAll('#costs [data-metric]')].map((e) => `${e.dataset.metric} ${e.dataset.value}`)),
+    ["cost-usd-micros not-in-report", "unpriced-ms not-in-report", "cost-usd-micros not-in-report", "unpriced-ms not-in-report"]);
+  assert.equal(await run(old.cdp, () => document.querySelectorAll("#costs .usd, #glance .usd, #planner .runner").length), 0);
+  assert.deepEqual(old.problems, []);
+  old.cdp.close();
+
+  // A runner class with no rate in the file, or one stoop would not write: noted, never priced.
+  const odd = pricedReport();
+  odd.runs[0].jobs.find((j) => j.id === 102).runner_class = "github-macos";
+  odd.runs[0].jobs.find((j) => j.id === 104).runner_class = "GPU large";
+  const { cdp, problems } = await open(renderReport(odd).html);
+  await click(cdp, '#explorer tr.jobrow[data-job="102"] button.open');
+  await click(cdp, '#explorer tr.jobrow[data-job="104"] button.open');
+  const shown = await run(cdp, () => [...document.querySelectorAll("tr.detail")].map((tr) => [...tr.querySelectorAll(".facts dt")].find((d) => d.textContent === "Runner").nextElementSibling.textContent));
+  assert.deepEqual(shown, ["Not priced", "Not priced"]);
+  const notes = await run(cdp, () => document.getElementById("notes").textContent);
+  assert.match(notes, /job 102 names runner class github-macos, which has no rate in this report/);
+  assert.match(notes, /job 104 names a runner class stoop would not write/);
+  assert.equal((await costsOf(cdp))[0].value, "4086", "the file's own estimate is shown unchanged");
   assert.deepEqual(problems, []);
   cdp.close();
 });
@@ -773,6 +885,25 @@ test("a file that cannot be read says so and shows nothing else", async () => {
       (e) => ({ ...e, commands: [{ key: key(21), ms: -1 }] }),
       (e) => ({ ...e, commands: [{ key: key(21) }] }),
     ].map((edit) => [{}, withRun(savingsReport(), 0, (r) => { r.plan.entries[0] = edit(r.plan.entries[0]); }), /planner decision lists commands stoop would not write/]),
+    // A runner cost stoop would not write: the page never repairs or re-prices it.
+    ...[
+      (c) => ({ ...c, rates: "stoop-rates/0" }),
+      (c) => ({ ...c, rates: undefined }),
+      (c) => ({ ...c, usd_micros: c.usd_micros + 1 }),
+      (c) => ({ ...c, usd_micros: -1 }),
+      (c) => ({ ...c, usd_micros: "4086" }),
+      (c) => ({ ...c, priced_ms: c.priced_ms + 1 }),
+      (c) => ({ ...c, unpriced_ms: c.unpriced_ms - 1 }),
+      (c) => ({ ...c, projected_unpriced_ms: 1 }),
+      (c) => ({ ...c, classes: undefined }),
+      (c) => ({ ...c, classes: [...c.classes].reverse() }),
+      (c) => ({ ...c, classes: [c.classes[1], c.classes[1], c.classes[2]] }),
+      (c) => ({ ...c, classes: c.classes.map((x, i) => (i === 1 ? { ...x, usd_micros: x.usd_micros + 1 } : x)), usd_micros: c.usd_micros + 1 }),
+      (c) => ({ ...c, classes: c.classes.map((x, i) => (i === 2 ? { ...x, usd_micros_per_minute: 700000, usd_micros: Math.floor((x.realized_ms * 700000) / 60000) } : x)) }),
+      (c) => ({ ...c, classes: c.classes.map((x, i) => (i === 1 ? { ...x, class: "GitHub Linux" } : x)) }),
+      (c) => ({ ...c, classes: c.classes.map((x, i) => (i === 1 ? { ...x, name: "" } : x)) }),
+      () => "free",
+    ].map((edit) => [{}, withRun(pricedReport(), 0, (r) => { r.savings.cost = edit(r.savings.cost); }), /savings record stoop would not write/]),
   ];
   for (const [options, data, message] of cases) {
     const { cdp, problems } = await open(renderReport(data, options).html);
@@ -861,6 +992,7 @@ test("desktop, laptop and mobile layouts stay inside the viewport and legible, i
     [comparisonReport, DESKTOP, false], [comparisonReport, MOBILE, false], [missingReport, MOBILE, false],
     [singleReport, DESKTOP, true], [comparisonReport, MOBILE, true],
     [savingsReport, DESKTOP, false], [savingsReport, LAPTOP, false], [savingsReport, MOBILE, true],
+    [pricedReport, DESKTOP, false], [pricedReport, LAPTOP, true], [pricedReport, MOBILE, false], [pricedReport, MOBILE, true],
   ];
   for (const [make, view, dark] of views) {
     const { cdp, problems } = await open(renderReport(make()).html, view, { dark });
@@ -880,6 +1012,10 @@ test("desktop, laptop and mobile layouts stay inside the viewport and legible, i
     await click(cdp, "#fampanel .go:last-child");
     await click(cdp, '[data-filter="cmd-all"]');
     await check("every command listed");
+    // Every reading note opened at once still fits and stays legible.
+    await run(cdp, () => { for (const d of document.querySelectorAll("details.how")) d.open = true; });
+    await settle(cdp);
+    await check("every reading note open");
     if (!view.mobile) {
       const overlap = await run(cdp, () => { const a = document.querySelector(".ledge").getBoundingClientRect(); const b = document.querySelector(".id").getBoundingClientRect(); return a.right - b.left; });
       assert.ok(overlap <= 0.5, `${label}: the photograph overlaps the text`);

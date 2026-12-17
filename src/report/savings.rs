@@ -19,7 +19,6 @@ fn normalize_class(obj: &mut serde_json::Map<String, Value>) -> Result<(), Strin
     {
         return Err("invalid runner class".into());
     }
-    obj.entry("runner_class").or_insert(Value::Null);
     Ok(())
 }
 

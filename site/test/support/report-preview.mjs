@@ -45,6 +45,20 @@ const WORKFLOWS = { ci: [61840211, "CI"], release: [61840219, "Release"] };
 // Each job is a list of command base durations in seconds; a command's identity is its place.
 const CI_JOBS = [[42, 75, 190], [65, 310, 95], [120, 260, 380, 55], [35, 48], [140, 520], [90, 210, 150], [60, 400], [75, 180, 240], [30]];
 const RELEASE_JOBS = [[180, 95], [260, 140, 60], [320], [75, 45]];
+// The runner each job uses, by place: a mix of GitHub-hosted, Namespace and one self-hosted job, which
+// stays unpriced. Classes and per-minute rates in millionths of a dollar copy src/report/price.rs
+// (rate sheet stoop-rates/1); private is the rate for a private repository, public for a public one.
+const RATES = {
+  "github-linux-x64": { private: 6000, public: 0 },
+  "github-macos": { private: 62000, public: 0 },
+  "namespace-linux-amd64-2x4": { private: 2000, public: 2000 },
+  "namespace-linux-amd64-4x8": { private: 4000, public: 4000 },
+};
+const CI_RUNNERS = ["github-linux-x64", "namespace-linux-amd64-2x4", "namespace-linux-amd64-4x8", "github-linux-x64", "namespace-linux-amd64-4x8",
+  "github-linux-x64", null, "namespace-linux-amd64-2x4", "github-linux-x64"];
+const RELEASE_RUNNERS = ["github-macos", "github-macos", "github-macos", "github-linux-x64"];
+// The newest records carry a price; older ones were published before prices and count as unpriced.
+const PRICED_FROM = 170;
 const BRANCHES = ["feature/eyrie-sync", "fix/flaky-upload-test", "docs/runbook-links", "deps/bump-serde", "feature/cache-warmup", "fix/queue-timeout",
   "feature/ledger-export", "chore/lint-rules", "feature/offline-mode", "fix/date-parsing", "perf/shard-tests", "feature/webhook-retries"];
 // How likely a command is skipped, and how many jobs the planner leaves out, for each kind of run.
@@ -66,12 +80,20 @@ function measure(kind, jobs, conclusion) {
   const docsOnly = kind === "pr1" && chance(0.1);
   const leaveOut = docsOnly ? jobs.length - 2 : Math.min(jobs.length - 1, between(...k.notRun));
   const commands = [];
+  const runners = jobs === CI_JOBS ? CI_RUNNERS : RELEASE_RUNNERS;
+  // Saved time by runner class; null holds time on a runner with no published rate.
+  const byClass = new Map();
+  const credit = (j, ms) => byClass.set(runners[j], (byClass.get(runners[j]) ?? 0) + ms);
   let wall = 0;
   jobs.forEach((job, j) => {
     if (j >= jobs.length - leaveOut) {
       t.not_run += 1;
       if (chance(0.06)) s.unknown += 1;
-      else s.planner_ms += job.reduce((a, sec) => a + sec * 1000, 0) + between(30000, 90000);
+      else {
+        const ms = job.reduce((a, sec) => a + sec * 1000, 0) + between(30000, 90000);
+        s.planner_ms += ms;
+        credit(j, ms);
+      }
       return;
     }
     if (j === jobs.length - 1 && jobs === CI_JOBS) {
@@ -102,6 +124,7 @@ function measure(kind, jobs, conclusion) {
         t.exited_early += 1;
         t.command_ms += cmd.ms;
         s.post_launch_ms += Math.max(0, prior - cmd.ms - lookup);
+        credit(j, Math.max(0, prior - cmd.ms - lookup));
         jobMs += cmd.ms;
       } else if (decision === "skip") {
         t.skipped += 1;
@@ -109,6 +132,7 @@ function measure(kind, jobs, conclusion) {
         else {
           cmd.prior_ms = prior;
           s.post_launch_ms += Math.max(0, prior - lookup);
+          credit(j, Math.max(0, prior - lookup));
         }
       }
       jobMs += lookup;
@@ -120,8 +144,22 @@ function measure(kind, jobs, conclusion) {
   if (conclusion === "failure") t.failed = Math.min(1, t.ran);
   t.jobs = t.tracked + t.partial + t.unavailable + t.untracked + t.not_run + t.pending;
   s.realized_ms = s.planner_ms + s.post_launch_ms;
-  return { totals: t, savings: s, commands, wall: Math.max(wall, 60000) };
+  return { totals: t, savings: s, commands, byClass, wall: Math.max(wall, 60000) };
 }
+
+// The cost the reporter would publish for a run in a repository of this visibility: each class's saved
+// time at its rate, floored to whole millionths of a dollar per class, then added up.
+function costFor(byClass, realized, visibility) {
+  let usd = 0;
+  let priced = 0;
+  for (const [cls, ms] of byClass) {
+    if (cls === null) continue;
+    usd += Math.floor((ms * RATES[cls][visibility]) / 60000);
+    priced += ms;
+  }
+  return { rates: "stoop-rates/1", usd_micros: usd, priced_ms: priced, unpriced_ms: realized - priced, projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: 0 };
+}
+const CLASSES = new Map();
 
 function history() {
   const END = Date.UTC(2026, 11, 15, 21) / 1000;
@@ -174,12 +212,14 @@ function history() {
     const conclusion = e.kind === "rerun" || e.kind === "main" ? "success" : c < 0.87 ? "success" : c < 0.94 ? "failure" : c < 0.99 ? "cancelled" : "timed_out";
     const m = measure(e.kind, e.wf === "ci" ? CI_JOBS : RELEASE_JOBS, conclusion);
     const [workflowId, workflow] = WORKFLOWS[e.wf];
-    rows.push({
+    const row = {
       v: 1, mode: "public",
       run: { id: e.id, attempt: e.attempt, workflow_id: workflowId, head_sha: hex(`commit ${e.sha}`, 40), event: e.event, ref_kind: e.ref,
         pr_number: e.pr, started_at: e.at, updated_at: e.at + Math.round(m.wall / 1000) + between(20, 90), conclusion },
       totals: m.totals, savings: m.savings, commands: m.commands, truncated: false, branch: e.branch, workflow,
-    });
+    };
+    CLASSES.set(row, m.byClass);
+    rows.push(row);
   }
   return rows.reverse().slice(0, 200);
 }
@@ -187,7 +227,10 @@ function history() {
 // ---------- pages through the Go presenter ----------
 const ROWS = history();
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
-const as = (mode) => ROWS.map((r) => ({ ...r, mode }));
+// Each view prices the same runs for its own visibility: GitHub-hosted time is free in public.
+const as = (mode) => ROWS.map((r, i) => (i < PRICED_FROM
+  ? { ...r, v: 2, mode, cost: costFor(CLASSES.get(r), r.savings.realized_ms, mode) }
+  : { ...r, mode }));
 const page = (mode, rows, next) => ({ schema: "stoop.hosted.history/1", repo: REPO, mode, rows, next });
 const pages = {};
 for (const mode of ["public", "private"]) {
@@ -253,35 +296,31 @@ const NOTES = {
   signedout: "Opening a private report while signed out sends you to GitHub to sign in. This preview stops here and signs nobody in.",
 };
 const CSS = `
-.pv { position: relative; isolation: isolate; overflow: hidden; display: flex; align-items: center; min-height: clamp(20rem, 30vw, 26rem);
-  padding: clamp(1.6rem, 4vw, 3rem) var(--pad); background: var(--sky); border-bottom: 1px solid var(--line); }
-.pv-img { position: absolute; z-index: -2; top: 0; right: 0; bottom: 0; width: min(64%, 62rem); margin: 0; }
+/* One slim line above the report: the plate as a thumbnail, what this is, and the view switch. The
+   report's own figures are the first thing a reader sees. */
+.pv { position: relative; isolation: isolate; overflow: hidden; display: flex; align-items: center; gap: 0.5rem 1rem;
+  padding: 0.5rem var(--pad); background: var(--sky); border-bottom: 1px solid var(--line); }
+.pv-img { position: relative; flex: none; width: 5.25rem; height: 2.9rem; margin: 0; overflow: hidden; }
 .pv-img img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: 50% 22%; filter: var(--photo); }
-.pv::before { content: ""; position: absolute; inset: 0; z-index: -1;
-  background: linear-gradient(90deg, var(--sky) 0, var(--sky) 36%, color-mix(in srgb, var(--sky) 70%, transparent) 46%, transparent 66%); }
-.pv-main { max-width: 34rem; }
-.pv-url { margin: 0 0 0.7rem; font: 400 0.875rem/1.35 var(--mono); color: var(--soft); overflow-wrap: anywhere; }
-.pv-url::before { content: ""; display: inline-block; width: 0.55rem; height: 0.55rem; margin-right: 0.5rem; background: var(--cere); vertical-align: 0.05em; }
-.pv-title { margin: 0; font: 600 clamp(1.9rem, 3.6vw, 2.9rem)/1.05 var(--display); text-wrap: balance; }
-.pv-note { margin: 0.8rem 0 1.2rem; color: var(--soft); max-width: 32em; }
-.pv-switch { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--rule); background: var(--sheet); }
-.pv-switch button { position: relative; min-height: 2.75rem; padding: 0.5rem 1rem; border: 0; border-right: 1px solid var(--line);
-  background: transparent; font-size: 0.875rem; font-weight: 500; }
+.pv-main { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 0.25rem 1.1rem; }
+.pv-url { display: none; }
+.pv-title { margin: 0; font: 600 1.1rem/1.1 var(--display); white-space: nowrap; }
+.pv-note { flex: 1 1 15rem; margin: 0; font-size: 0.8125rem; line-height: 1.35; color: var(--soft); }
+.pv-switch { display: inline-flex; flex-wrap: wrap; margin-left: auto; border: 1px solid var(--rule); background: var(--sheet); }
+.pv-switch button { position: relative; min-height: 2.5rem; padding: 0.35rem 0.85rem; border: 0; border-right: 1px solid var(--line);
+  background: transparent; font-size: 0.8125rem; font-weight: 500; }
 .pv-switch button:last-child { border-right: 0; }
 .pv-switch button:hover { background: var(--pale); }
 .pv-switch button[aria-pressed="true"] { background: var(--deep); color: var(--sky); cursor: default; }
-.pv-switch button[aria-pressed="true"]::after { content: ""; position: absolute; left: 1rem; right: 1rem; bottom: 0.4rem; height: 2px; background: var(--cere); }
-.pv-label { display: block; margin: 0 0 0.45rem; font-size: 0.875rem; color: var(--soft); }
-.pv-view { margin: 0.8rem 0 0; font-size: 0.9375rem; max-width: 32em; }
+.pv-switch button[aria-pressed="true"]::after { content: ""; position: absolute; left: 0.85rem; right: 0.85rem; bottom: 0.3rem; height: 2px; background: var(--cere); }
+.pv-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.pv-view { flex: 1 1 100%; margin: 0; font-size: 0.8125rem; color: var(--soft); }
 .pv-cover { display: none; }
-.pv--slim { min-height: 0; padding-top: 0.6rem; padding-bottom: 0.6rem; background: var(--pale); }
-.pv--slim .pv-img, .pv--slim::before, .pv--slim .pv-url, .pv--slim .pv-note, .pv--slim .pv-view, .pv--slim .pv-label { display: none; }
-.pv--slim .pv-main { max-width: none; width: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 0.5rem 1.4rem; }
+.pv--slim { background: var(--pale); }
+.pv--slim .pv-img, .pv--slim .pv-note, .pv--slim .pv-view, .pv--slim .pv-title { display: none; }
 .pv-slimnote { display: none; }
-.pv--slim .pv-title { display: none; }
 .pv--slim .pv-slimnote { display: block; margin: 0; font: 400 0.875rem/1.3 var(--mono); color: var(--soft); }
 .pv--slim .pv-slimnote::before { content: ""; display: inline-block; width: 0.5rem; height: 0.5rem; margin-right: 0.45rem; background: var(--cere); }
-.pv--slim .pv-switch { margin-left: auto; }
 .pv-sheet { width: min(42rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); padding: 1.4rem; border: 1px solid var(--rule); border-radius: 2px;
   background: var(--sheet); color: var(--ink); }
 .pv-sheet::backdrop { background: rgb(13 18 22 / 0.55); }
@@ -291,28 +330,23 @@ const CSS = `
 .pv-sheet pre { max-height: 46vh; overflow: auto; margin: 0 0 1rem; padding: 0.8rem; background: var(--pale); font: 0.8125rem/1.45 var(--mono); }
 .pv-sheet .quiet { margin-top: 0.4rem; }
 @media (max-width: 760px) and (min-height: 421px) {
-  .pv:not(.pv--slim) { display: block; padding: 0; background: var(--pale); }
-  .pv:not(.pv--slim)::before { display: none; }
-  .pv:not(.pv--slim) .pv-img { position: relative; z-index: 0; width: auto; height: clamp(6.5rem, 30vw, 11rem); }
-  .pv:not(.pv--slim) .pv-img img { object-position: 74% 24%; }
-  .pv:not(.pv--slim) .pv-main { padding: 1rem var(--gut) 1.2rem; }
-  .pv-url { margin-bottom: 0.4rem; font-size: 0.8125rem; }
-  .pv-title { font-size: 1.6rem; }
-  .pv-note { margin: 0.4rem 0 0.8rem; font-size: 0.9375rem; }
-  .pv-label { display: none; }
-  .pv-view { margin-top: 0.6rem; font-size: 0.875rem; }
-  .pv-switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; }
-  .pv-switch button { min-height: 2.75rem; padding: 0.4rem 0.45rem 0.6rem; text-align: center; font-size: 0.8125rem; line-height: 1.2; }
-  .pv-switch button[aria-pressed="true"]::after { left: 0.6rem; right: 0.6rem; bottom: 0.3rem; }
-  .pv--slim .pv-switch { margin-left: 0; }
+  .pv { padding-top: 0.45rem; padding-bottom: 0.5rem; }
+  .pv-img { display: none; }
+  .pv-main { gap: 0.3rem 0.8rem; }
+  .pv-note { flex-basis: 12rem; font-size: 0.75rem; }
+  .pv-view { display: none; }
+  .pv-switch { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100%; margin-left: 0; }
+  .pv-switch button { min-height: 2.5rem; padding: 0.3rem 0.4rem 0.5rem; text-align: center; font-size: 0.75rem; line-height: 1.2; }
+  .pv-switch button[aria-pressed="true"]::after { left: 0.6rem; right: 0.6rem; bottom: 0.25rem; }
 }
 /* A short screen, and the 600 by 315 cover a link preview captures: the plate is the whole first screen. */
 @media (max-height: 420px) {
-  .pv:not(.pv--slim) { min-height: 100vh; padding-top: 1.2rem; padding-bottom: 1.2rem; }
+  .pv:not(.pv--slim) { display: flex; min-height: 100vh; padding-top: 1.2rem; padding-bottom: 1.2rem; }
   .pv:not(.pv--slim) .pv-main { display: none; }
   .pv:not(.pv--slim) .pv-cover { display: grid; gap: 0.35rem; max-width: 56%; }
-  .pv:not(.pv--slim) .pv-img { width: 66%; }
-  .pv:not(.pv--slim)::before { background: linear-gradient(90deg, var(--sky) 0, var(--sky) 34%, color-mix(in srgb, var(--sky) 60%, transparent) 46%, transparent 62%); }
+  .pv:not(.pv--slim) .pv-img { position: absolute; z-index: -2; top: 0; right: 0; bottom: 0; width: 66%; height: auto; }
+  .pv:not(.pv--slim)::before { content: ""; position: absolute; inset: 0; z-index: -1;
+    background: linear-gradient(90deg, var(--sky) 0, var(--sky) 34%, color-mix(in srgb, var(--sky) 60%, transparent) 46%, transparent 62%); }
 }
 .pv-brand { display: flex; align-items: center; gap: 0.6rem; height: 1.45rem; color: var(--ink); }
 .pv-brand svg { display: block; height: 100%; width: auto; }
