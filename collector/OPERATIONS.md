@@ -74,6 +74,8 @@ CI adds Firestore TTL policies independently of owner setup. After setup, a qual
 
 For the hosted pilot, verify the signed release, the moving `v0` tag and the disabled revision before setting `STOOP_PASSES_ENABLED=true`. This repository variable defaults to false. It takes effect only on a collector deployment from `main`. Check that the serving revision uses the intended image, requires sealed objects, and returns 401 with `Cache-Control: no-store` to an anonymous lookup. Before onboarding a repository, require `Verify published managed relay read` to succeed in the downstream workflow. It uses the released binary and a fresh encrypted namespace without publishing a pass or reading any customer's key.
 
+A version bump can publish the CLI after the service rolls out. The read-only admission check waits for the Release run on the same main commit. If publication fails or is still pending when the check stops, verify publication first, then rerun the failed admission check. Do not redeploy the service or dispatch a second release to repeat the read.
+
 To disable sharing, set `STOOP_PASSES_ENABLED=false` and use the same deployment path. Confirm the route returns 410 with `Cache-Control: no-store`. Leave provisioning enabled.
 
 The service trusts the job. It cannot tell stoop from other code running as the job's user. Its boundaries include verified GitHub repository claims, cross-repository isolation, the pinned allowlist, size and rate limits, create-only objects, integrity verification and expiry. In sealed mode, saved outputs and replay logs are encrypted by the client with a repository secret unavailable to the service. A repository's own authorized jobs can publish or contest its passes.
