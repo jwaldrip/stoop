@@ -125,16 +125,23 @@ function record(o) {
   const totals = { tracked: 0, partial: 0, unavailable: 0, untracked: 0, not_run: 0, pending: 0, commands: 0, skipped: 0, ran: 0, exited_early: 0, failed: 0, command_ms: 0, lookup_ms: 0, runner_ms: 0, ...o.totals };
   totals.jobs = totals.tracked + totals.partial + totals.unavailable + totals.untracked + totals.not_run + totals.pending;
   const savings = { planner_ms: 0, post_launch_ms: 0, projected_ms: 0, overlap_commands: 0, unknown: 0, unverified: 0, conflicts: 0, ...o.savings };
+  // o.price, when given, makes a version 2 record: Full and Stooped command work (unless o.compare is
+  // false, in which case nothing is measured and Saved is 0), a price for Saved, and per-command pairs.
+  // Without it the record is version 1, with its older net figure, which the page leaves out.
+  const v2 = Boolean(o.price);
+  let commands = o.commands ?? null;
+  let comparison;
+  if (v2 && o.compare === false) {
+    savings.planner_ms = 0;
+    savings.post_launch_ms = 0;
+  } else if (v2) {
+    if (commands) commands = commands.map(paired);
+    comparison = compareOf(totals, savings, commands);
+  }
   savings.realized_ms = savings.planner_ms + savings.post_launch_ms;
-  // o.price, when given, makes a version 2 record: the share of saved time with a rate, and that rate
-  // in millionths of a dollar per minute. Without it the record is version 1, all of it unpriced.
-  const cost = o.price ? priceOf(savings, o.price) : undefined;
-  // A version 2 record also times its commands without Stoop and with it, unless o.compare is false:
-  // each command with a known duration is paired, and the record sums the pairs.
-  const commands = cost && o.commands && o.compare !== false ? o.commands.map(paired) : o.commands ?? null;
-  const comparison = cost && o.compare !== false ? compareOf(totals, savings, commands, o.compare) : undefined;
+  const cost = v2 ? priceOf(savings, o.price) : undefined;
   return {
-    v: cost ? 2 : 1, mode: o.mode ?? "public",
+    v: v2 ? 2 : 1, mode: o.mode ?? "public",
     run: {
       id: o.id, attempt: o.attempt ?? 1, workflow_id: o.workflowId, head_sha: commit(o.id), event: o.event, ref_kind: o.ref,
       pr_number: o.pr ?? null, started_at: o.start, updated_at: o.start + 540, conclusion: o.conclusion ?? "success",
@@ -145,23 +152,35 @@ function record(o) {
     ...(comparison ? { comparison } : {}),
   };
 }
+// One command's Full and Stooped: a command that ran did the same work either way, a skip did none of
+// it. Anything else, or a missing duration, stays unpaired.
 function paired(c) {
-  if (c.decision === "skip" && c.prior_ms !== null) return { ...c, without_ms: c.prior_ms, with_ms: (c.lookup_ms ?? 0) + 120 };
-  if (c.decision === "run" && c.ms !== null) return { ...c, without_ms: c.ms, with_ms: c.ms + 40 };
+  if (c.decision === "skip" && c.prior_ms !== null) return { ...c, without_ms: c.prior_ms, with_ms: 0 };
+  if (c.decision === "run" && c.ms !== null) return { ...c, without_ms: c.ms, with_ms: c.ms };
   return c;
 }
-// Without a command list, the pairs are the record's own: every skipped or exited command's saving on
-// top of what Stoop spent, and the commands that ran at their own durations plus the check.
-function compareOf(totals, savings, commands, given) {
-  if (given) return given;
+// Full and Stooped for a record, with Saved set to their difference. With a command list, the pairs are
+// its commands' plus the jobs the planner did not launch; without one, every timed command that ran is
+// Full and Stooped alike, and each skip or early exit adds its saving to Full.
+function compareOf(totals, savings, commands) {
   if (commands) {
     const pairs = commands.filter((c) => Object.hasOwn(c, "without_ms"));
-    return { without_ms: pairs.reduce((a, c) => a + c.without_ms, 0), with_ms: pairs.reduce((a, c) => a + c.with_ms, 0), matched: pairs.length, unmatched: commands.length - pairs.length };
+    savings.post_launch_ms = pairs.reduce((a, c) => a + c.without_ms - c.with_ms, 0);
+    if (savings.post_launch_ms && !(totals.skipped + totals.exited_early)) totals.skipped = 1;
+    const omitted = savings.planner_ms ? 1 : 0;
+    return {
+      without_ms: pairs.reduce((a, c) => a + c.without_ms, 0) + savings.planner_ms, with_ms: pairs.reduce((a, c) => a + c.with_ms, 0),
+      matched: pairs.length + omitted, unmatched: commands.length - pairs.length,
+    };
   }
-  const matched = totals.skipped + totals.exited_early + totals.ran;
-  if (!matched) return { without_ms: 0, with_ms: 0, matched: 0, unmatched: savings.unknown };
-  const spent = matched * 300 + totals.ran * 50;
-  return { without_ms: savings.realized_ms + totals.command_ms + spent, with_ms: totals.command_ms + spent + totals.lookup_ms, matched, unmatched: savings.unknown };
+  const matched = totals.skipped + totals.exited_early + totals.ran + (savings.planner_ms ? 1 : 0);
+  if (!matched) {
+    savings.planner_ms = 0;
+    savings.post_launch_ms = 0;
+    return { without_ms: 0, with_ms: 0, matched: 0, unmatched: savings.unknown };
+  }
+  const saved = savings.planner_ms + savings.post_launch_ms;
+  return { without_ms: totals.command_ms + saved, with_ms: totals.command_ms, matched, unmatched: savings.unknown };
 }
 function priceOf(savings, { share, rate }) {
   const priced = Math.floor(savings.realized_ms * share);
@@ -278,9 +297,10 @@ const FIXTURES = {
   free: page([{ ...TINY, cost: { ...TINY.cost, usd_micros: 0 } }], null),
 };
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
-const realized = (rows) => rows.reduce((a, r) => a + r.savings.realized_ms, 0);
-const costMicros = (rows) => rows.reduce((a, r) => a + (r.v === 2 ? r.cost.usd_micros : 0), 0);
-const unpricedMs = (rows) => rows.reduce((a, r) => a + (r.v === 2 ? r.cost.unpriced_ms : r.savings.realized_ms), 0);
+// Saved counts only measured records, version 2 with Full and Stooped; older records are left out.
+const realized = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.savings.realized_ms : 0), 0);
+const costMicros = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.cost.usd_micros : 0), 0);
+const unpricedMs = (rows) => rows.reduce((a, r) => a + (r.comparison ? r.cost.unpriced_ms : 0), 0);
 const fmtN = (n) => new Intl.NumberFormat("en-US").format(n);
 const compared = (rows) => rows.filter((r) => r.comparison);
 const sumOf = (rows, key) => compared(rows).reduce((a, r) => a + r.comparison[key], 0);
@@ -447,24 +467,31 @@ test("the history page draws its totals under its own policy, asking for nothing
   assert.equal(await microsOf(cdp, ".tally [data-metric='cost-usd-micros']"), costMicros(PAGE1));
   assert.equal(await exactOf(cdp, ".tally [data-metric='unpriced-ms']"), unpricedMs(PAGE1));
   assert.match(await run(cdp, () => document.getElementById("cost").textContent), /^\$[0-9,]+\.[0-9]{2,4}$/);
-  assert.match(await run(cdp, () => document.getElementById("cost-note").textContent), /^for [0-9]+% of the time saved; the rest is not priced$/);
+  assert.match(await run(cdp, () => document.getElementById("cost-note").textContent), /^for [0-9]+% of Saved; the rest is not priced$/);
   // Needs attention: evidence gaps, or saved time with no rate at all; partly priced runs are routine.
   const flagged = PAGE1.filter((r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + r.totals.partial + r.totals.unavailable + r.totals.pending > 0 ||
-    (r.savings.realized_ms > 0 && (r.v === 1 || r.cost.priced_ms === 0)));
+    (r.comparison && r.savings.realized_ms > 0 && r.cost.priced_ms === 0));
   assert.equal(await run(cdp, () => document.getElementById("attention").textContent), String(flagged.length));
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list a")].map((a) => a.getAttribute("href"))), ["#ledger?gaps=1", "#ledger?unpriced=1"]);
   // Without Stoop and with Stoop: the summed pairs of every record that carries them, on one scale.
   assert.ok(compared(PAGE1).length && compared(PAGE1).length < PAGE1.length);
-  assert.equal(await msOf(cdp, "#cmp-without"), sumOf(PAGE1, "without_ms"));
-  assert.equal(await msOf(cdp, "#cmp-with"), sumOf(PAGE1, "with_ms"));
-  assert.equal(await msOf(cdp, "#cmp-net"), sumOf(PAGE1, "without_ms") - sumOf(PAGE1, "with_ms"));
-  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#compare .pl")].map((l) => l.textContent)), ["Without Stoop", "With Stoop"]);
+  assert.equal(await msOf(cdp, "#cmp-full"), sumOf(PAGE1, "without_ms"));
+  assert.equal(await msOf(cdp, "#cmp-stooped"), sumOf(PAGE1, "with_ms"));
+  // Saved is exactly Full minus Stooped, the one time figure in the headline.
+  assert.equal(await msOf(cdp, "#saved"), sumOf(PAGE1, "without_ms") - sumOf(PAGE1, "with_ms"));
+  assert.equal(await exactOf(cdp, "#saved"), realized(PAGE1));
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#compare .pl")].map((l) => l.textContent)), ["Full", "Stooped"]);
   const widths = await run(cdp, () => [...document.querySelectorAll("#compare .pf")].map((f) => Math.round(f.getBoundingClientRect().width)));
   assert.ok(widths[0] > widths[1] && widths[1] > 0, `common scale: ${widths}`);
   assert.equal(await run(cdp, () => document.getElementById("cmp-cover").textContent),
-    `${fmtN(sumOf(PAGE1, "matched"))} of ${fmtN(sumOf(PAGE1, "matched") + sumOf(PAGE1, "unmatched"))} commands paired; ${PAGE1.length - compared(PAGE1).length} runs with no pairs`);
-  assert.match(await run(cdp, () => document.getElementById("cmp-pct").textContent), /^[0-9<>]+% less than without Stoop$/);
-  assert.equal(await exactOf(cdp, ".tally [data-metric='without-ms']"), sumOf(PAGE1, "without_ms"));
+    `${fmtN(sumOf(PAGE1, "matched"))} of ${fmtN(sumOf(PAGE1, "matched") + sumOf(PAGE1, "unmatched"))} commands paired; ${PAGE1.length - compared(PAGE1).length} older runs left out`);
+  assert.match(await run(cdp, () => document.getElementById("cmp-pct").textContent), /^[0-9<>]+% of Full$/);
+  assert.equal(await exactOf(cdp, ".tally [data-metric='full-ms']"), sumOf(PAGE1, "without_ms"));
+  assert.equal(await exactOf(cdp, ".tally [data-metric='stooped-ms']"), sumOf(PAGE1, "with_ms"));
+  assert.equal(await exactOf(cdp, ".tally [data-metric='saved-ms']"), realized(PAGE1));
+  // No second time figure competes with Saved, and none of the older labels remain.
+  assert.equal(await run(cdp, () => document.querySelectorAll("#tiles .big").length), 2);
+  assert.doesNotMatch(await run(cdp, () => document.getElementById("main").innerText), /without stoop|with stoop|time avoided/i);
   // The words "before" and "after" no longer name what Stoop did.
   assert.doesNotMatch(await run(cdp, () => document.getElementById("main").innerText), /\b(before|after) jobs\b/i);
   // Every outside link is GitHub's, for this repository, or the stoop site; every other link stays on
@@ -512,7 +539,7 @@ test("filters change the figure, the statement, the charts and the ledger togeth
   await expect(gappy, "evidence gaps");
   await setField(cdp, "#f-gaps", false);
   await setField(cdp, "#f-unpriced", true);
-  const loose = PAGE1.filter((r) => (r.v === 2 ? r.cost.unpriced_ms : r.savings.realized_ms) > 0);
+  const loose = PAGE1.filter((r) => r.comparison && r.cost.unpriced_ms > 0);
   await expect(loose, "time not priced");
   assert.equal(await run(cdp, () => location.hash), "#overview?unpriced=1");
   await press(cdp, "#f-clear");
@@ -805,11 +832,11 @@ test("a run opens with its links, jobs, evidence and command timing", async () =
   assert.equal(detail.facts["Without a recorded duration"], String(r.savings.unknown));
   assert.equal(detail.commands, 12);
   // The heaviest command comes first, with its own pair; a command without both timings says so.
-  const weight = (c) => Math.max(c.without_ms ?? 0, c.with_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
+  const weight = (c) => Math.max(c.without_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
   const heaviest = r.commands.slice().sort((a, b) => weight(b) - weight(a) || a.cmd.localeCompare(b.cmd))[0];
   assert.equal(detail.first[0], heaviest.cmd.slice(0, 12));
   assert.deepEqual(await run(cdp, (k) => [...document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelectorAll(".cmd-table thead th")].map((th) => th.textContent), key),
-    ["Command digest", "Outcome", "Without Stoop", "With Stoop", "Difference"]);
+    ["Command digest", "Outcome", "Full", "Stooped", "Saved"]);
   assert.ok(r.commands.some((c) => !Object.hasOwn(c, "without_ms")) && await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelector(".cmd-table").textContent.includes("not paired"), key));
   // The run's own comparison sits above its facts, on its own scale.
   const own = await run(cdp, (k) => [...document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelectorAll(".cmp-facts .pval")].map((v) => Number(v.dataset.ms)), key);
@@ -831,13 +858,15 @@ test("a run opens with its links, jobs, evidence and command timing", async () =
 test("zero, unknown and unavailable stay distinct in the ledger", async () => {
   const { cdp } = await open(pages.history);
   const cell = (r, c) => run(cdp, (k, col) => document.querySelector(`#rows tr.run[data-key="${k}"] .${col}`).textContent, keyOf(r), c);
-  assert.equal(await cell(ALL[110], "c-saved"), "Avoided 0 s+ 2 untimed");
-  assert.equal(await cell(ALL[105], "c-saved"), "Avoided 0 s");
+  assert.equal(await cell(ALL[110], "c-saved"), "Saved 0 s+ 2 untimed");
+  assert.equal(await cell(ALL[105], "c-saved"), "Saved 0 s");
   // Untimed savings are not measured, not free; a record with no pairs is not paired, not zero.
   assert.equal(await cell(ALL[110], "c-cost"), "Est. cost Not measured");
-  assert.match(await cell(ALL[110], "c-cmp"), /more$/);
-  assert.equal(await cell(PAGE1.find((r) => r.v === 1), "c-cmp"), "Not paired");
-  assert.equal(await cell(PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0), "c-cost"), "Est. cost No price");
+  assert.match(await cell(ALL[110], "c-cmp"), /^Full .+, Stooped .+$/);
+  const older = PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0);
+  assert.equal(await cell(older, "c-cmp"), "Older record");
+  assert.equal(await cell(older, "c-cost"), "Est. cost Not measured");
+  assert.equal(await cell(older, "c-saved"), "Saved Not measured");
   assert.match(await cell(ALL[105], "c-gaps"), /No gaps|not fully read/);
   assert.match(await cell(ALL[110], "c-gaps"), /2 untimed/);
   assert.match(await cell(ALL[90], "c-source"), /Branch name not available/);
@@ -856,7 +885,7 @@ test("the cost needs no input: there is no price field, and runs sort by their e
   assert.doesNotMatch(await run(cdp, () => document.getElementById("worth").textContent), /price per runner-minute/i);
   // Most first: priced runs by dollars, then priced zeros, then runs with nothing priced.
   await press(cdp, "#runs .sort[data-sort='cost']");
-  const worth = (r) => (r.v === 2 && r.cost.priced_ms > 0) || r.savings.realized_ms === 0 ? (r.v === 2 ? r.cost.usd_micros : 0) : -1;
+  const worth = (r) => (r.comparison && (r.cost.priced_ms > 0 || (r.savings.realized_ms === 0 && !r.savings.unknown)) ? r.cost.usd_micros : -1);
   const shown = await keysShown(cdp);
   const values = shown.map((k) => worth(PAGE1.find((r) => keyOf(r) === k)));
   assert.deepEqual(values, values.slice().sort((a, b) => b - a));
@@ -865,19 +894,19 @@ test("the cost needs no input: there is no price field, and runs sort by their e
   assert.equal(await microsOf(cdp, "#cost"), costMicros(PAGE1), "sorting changes no total");
   assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost .num`).textContent, shown[0]),
     new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: top.cost.usd_micros < 1e6 ? 4 : 2 }).format(top.cost.usd_micros / 1e6));
-  // By the comparison: most time taken off first, runs with no pairs last.
-  await press(cdp, "#runs .sort[data-sort='net']");
-  const nets = (await keysShown(cdp)).map((k) => PAGE1.find((r) => keyOf(r) === k)).map((r) => (r.comparison?.matched ? r.comparison.without_ms - r.comparison.with_ms : -Infinity));
-  assert.deepEqual(nets, nets.slice().sort((a, b) => b - a));
+  // By Saved: most first, older records with no Full and Stooped last.
+  await press(cdp, "#runs .sort[data-sort='saved']");
+  const saves = (await keysShown(cdp)).map((k) => PAGE1.find((r) => keyOf(r) === k)).map((r) => (r.comparison ? r.savings.realized_ms : -1));
+  assert.deepEqual(saves, saves.slice().sort((a, b) => b - a));
   const unpricedRow = PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0);
-  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`).textContent, keyOf(unpricedRow)), "Est. cost No price");
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`).textContent, keyOf(unpricedRow)), "Est. cost Not measured");
   // A partly priced run says how much of its time the figure covers, and draws that share.
-  const partRow = PAGE1.find((r) => r.v === 2 && r.cost.priced_ms > 0 && r.cost.unpriced_ms > 0);
+  const partRow = PAGE1.find((r) => r.comparison && r.cost.priced_ms > 0 && r.cost.unpriced_ms > 0);
   const part = await run(cdp, (k) => {
     const c = document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`);
     return { said: c.querySelector(".vh").textContent, drawn: c.querySelector(".cov").style.getPropertyValue("--w") };
   }, keyOf(partRow));
-  assert.match(part.said, /^ for [0-9<]+% of the time$/);
+  assert.match(part.said, /^ for [0-9<]+% of Saved$/);
   assert.equal(parseFloat(part.drawn), (partRow.cost.priced_ms / partRow.savings.realized_ms) * 100);
   await clean(cdp, problems, logged, requests);
 });
@@ -893,7 +922,7 @@ test("energy and carbon start empty, keep zero apart from missing, and store not
   const ms = realized(PAGE1);
   const h = ms / 3600000;
   const hours = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 }).format(h);
-  assert.ok(s["Command time avoided"].startsWith(`${hours} h`), s["Command time avoided"]);
+  assert.ok(s.Saved.startsWith(`${hours} h`), s.Saved);
   await setField(cdp, "#s-watts", "0");
   s = await sums();
   assert.ok(s.Energy.startsWith("0 kWh"), s.Energy);
@@ -931,9 +960,9 @@ test("a run page is that attempt's own page, one step from every run", async () 
   const { cdp, problems, logged, requests } = await open(pages.single, url);
   await clean(cdp, problems, logged, requests);
   assert.equal(await exactOf(cdp, "#saved"), SINGLE.savings.realized_ms);
-  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "jobs not launched plus commands skipped");
+  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "Saved");
   // The attempt's own page leads with its own comparison.
-  assert.deepEqual([await msOf(cdp, "#cmp-without"), await msOf(cdp, "#cmp-with")], [SINGLE.comparison.without_ms, SINGLE.comparison.with_ms]);
+  assert.deepEqual([await msOf(cdp, "#cmp-full"), await msOf(cdp, "#cmp-stooped"), await msOf(cdp, "#saved")], [SINGLE.comparison.without_ms, SINGLE.comparison.with_ms, SINGLE.savings.realized_ms]);
   assert.deepEqual(await run(cdp, () => ["overview", "where", "trend", "ledger", "worth"].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true]);
   assert.equal(await run(cdp, () => document.getElementById("attempt").hidden), false);
   assert.equal(await run(cdp, () => document.getElementById("title").textContent), `Run ${SINGLE.run.id}, attempt 1`);
@@ -1028,17 +1057,20 @@ test("a history with no shadow estimate shows no shadow label, key, column, line
   assert.equal(await exactOf(old.cdp, "#saved"), realized(PAGE1), "the estimate stays out of the total");
 });
 
-test("records with no pairs say the comparison is unavailable and keep their observed time", async () => {
+test("older records with no Full and Stooped are left out and say so, never as zero", async () => {
   const rows = FIXTURES.uncompared.rows;
   const { cdp, problems, logged, requests } = await open(pages.uncompared);
   await clean(cdp, problems, logged, requests);
   assert.equal(await run(cdp, () => document.getElementById("compare").dataset.state), "none");
-  assert.equal(await run(cdp, () => document.getElementById("cmp-net").textContent), "Comparison unavailable");
-  assert.equal(await run(cdp, () => document.getElementById("cmp-cover").textContent), "these records carry no paired timings");
+  assert.equal(await run(cdp, () => document.getElementById("saved").textContent), "Not measured");
+  assert.equal(await run(cdp, () => document.getElementById("cmp-cover").textContent), `${rows.length} older runs left out`);
   assert.equal(await run(cdp, () => document.querySelectorAll("#compare .pair").length), 0);
-  assert.equal(await exactOf(cdp, "#saved"), realized(rows));
-  assert.equal(await run(cdp, () => document.getElementById("cost").textContent), "No price");
-  assert.equal(await run(cdp, () => document.getElementById("cost-note").textContent), "older records carry no price");
+  assert.equal(await run(cdp, () => document.getElementById("cost").textContent), "Not measured");
+  assert.equal(await run(cdp, () => document.getElementById("cost-note").textContent), "no Full and Stooped timings in view");
+  assert.equal(await run(cdp, () => document.querySelector(".tally [data-metric='left-runs']").textContent), String(rows.length));
+  // Each older record keeps its own figure in its details, apart from the totals.
+  await press(cdp, "#rows tr.run .toggle");
+  assert.match(await run(cdp, () => document.querySelector("tr.detail .old h4").textContent), /^Older measure, not counted$/);
   await shot(cdp, "history-uncompared");
 });
 

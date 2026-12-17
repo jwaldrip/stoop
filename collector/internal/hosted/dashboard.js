@@ -24,7 +24,7 @@
   // runner and the published rates (src/report/price.rs). Only totals arrive: no labels, groups or names.
   const ROW_KEYS_V2 = [...ROW_KEYS, "cost"];
   const COST_KEYS = ["rates", "usd_micros", "priced_ms", "unpriced_ms", "projected_usd_micros", "projected_priced_ms", "projected_unpriced_ms"];
-  // Version 2 records may also carry the same work timed without Stoop and with it, summed over the
+  // Version 2 records may also carry Full (without_ms) and Stooped (with_ms) command work, summed over the
   // commands that have both timings, and each published command may carry its own pair.
   const COMPARE_KEYS = ["without_ms", "with_ms", "matched", "unmatched"];
   const PAIR_KEYS = ["without_ms", "with_ms"];
@@ -76,17 +76,22 @@
     return fits(c.usd_micros, c.priced_ms, c.unpriced_ms, s.realized_ms) && fits(c.projected_usd_micros, c.projected_priced_ms, c.projected_unpriced_ms, s.projected_ms);
   }
 
-  // Unpaired work is excluded from both sides, so a zero count holds zero time on both.
-  function validComparison(c) {
+  // Full (without_ms) is the command work a run would have done in full; Stooped (with_ms) is the work
+  // that actually ran. Unpaired work is excluded from both sides, so a zero count holds zero on both;
+  // Stooped never exceeds Full, and Saved, the run's realized time, is exactly the difference.
+  function validComparison(c, s) {
     return exactly(c, COMPARE_KEYS) && isInt(c.without_ms, 0, MAX_MS) && isInt(c.with_ms, 0, MAX_MS) &&
-      isInt(c.matched, 0, MAX_COUNT) && isInt(c.unmatched, 0, MAX_COUNT) && (c.matched > 0 || (c.without_ms === 0 && c.with_ms === 0));
+      isInt(c.matched, 0, MAX_COUNT) && isInt(c.unmatched, 0, MAX_COUNT) && (c.matched > 0 || (c.without_ms === 0 && c.with_ms === 0)) &&
+      c.with_ms <= c.without_ms && s.realized_ms === c.without_ms - c.with_ms;
   }
+  // One command's pair: a command that ran did the same work either way, a skip did none of it, and an
+  // early exit did part of it.
+  const validPair = (c) => (c.decision === "run" ? c.with_ms === c.without_ms : c.decision === "skip" ? c.with_ms === 0 : c.decision === "early" ? c.with_ms <= c.without_ms : false);
 
   function validRow(r, mode) {
     const v2 = isObject(r) && r.v === 2;
     const compared = v2 && Object.hasOwn(r, "comparison");
     if (!exactly(r, v2 ? (compared ? [...ROW_KEYS_V2, "comparison"] : ROW_KEYS_V2) : ROW_KEYS) || (r.v !== 1 && !v2) || r.mode !== mode || typeof r.truncated !== "boolean" || !isLabel(r.branch) || !isLabel(r.workflow)) return false;
-    if (compared && !validComparison(r.comparison)) return false;
     const u = r.run;
     const t = r.totals;
     const s = r.savings;
@@ -100,13 +105,14 @@
     if (!exactly(s, [...SAVING_TIMES, ...SAVING_COUNTS]) || !SAVING_TIMES.every((k) => isInt(s[k], 0, MAX_MS)) || !SAVING_COUNTS.every((k) => isInt(s[k], 0, MAX_COUNT))) return false;
     if (s.realized_ms !== s.planner_ms + s.post_launch_ms || (s.post_launch_ms > 0 && t.skipped + t.exited_early === 0)) return false;
     if (v2 && !validCost(r.cost, s)) return false;
+    if (compared && !validComparison(r.comparison, s)) return false;
     if (r.commands === null) return !r.truncated;
     if (!Array.isArray(r.commands) || r.commands.length > 1024 || (r.truncated && r.commands.length !== 1024)) return false;
     // A command carries both timings of its pair or neither, and only in a version 2 record.
     return r.commands.every((c) => {
       const paired = v2 && Object.hasOwn(c, "without_ms");
       return exactly(c, paired ? [...COMMAND_KEYS, ...PAIR_KEYS] : COMMAND_KEYS) && typeof c.cmd === "string" && DIGEST.test(c.cmd) && DECISIONS.includes(c.decision) &&
-        [c.ms, c.lookup_ms, c.prior_ms].every((v) => v === null || isInt(v, 0, MAX_MS)) && (!paired || PAIR_KEYS.every((k) => isInt(c[k], 0, MAX_MS)));
+        [c.ms, c.lookup_ms, c.prior_ms].every((v) => v === null || isInt(v, 0, MAX_MS)) && (!paired || (PAIR_KEYS.every((k) => isInt(c[k], 0, MAX_MS)) && validPair(c)));
     });
   }
 
@@ -140,8 +146,6 @@
   // Millionths of a dollar, as dollars: cents from a dollar up, finer below so a small figure is not 0.
   // A positive estimate never shows as zero: under a hundredth of a cent reads as less than that.
   const money = (micros) => (micros > 0 && micros < 100 ? "<$0.0001" : usd(micros / 1e6));
-  // A signed difference between the two sides: how much less time with Stoop, or how much more.
-  const less = (ms) => (ms > 0 ? `${dur(ms)} less` : ms < 0 ? `${dur(-ms)} more` : "No difference");
   const pct = (part, whole) => {
     if (whole <= 0) return null;
     const p = (Math.abs(part) / whole) * 100;
@@ -257,12 +261,15 @@
   const chrono = (a, b) => a.run.started_at - b.run.started_at || a.run.attempt - b.run.attempt || a.run.id - b.run.id;
   const unread = (t) => t.partial + t.unavailable + t.pending;
   const hasGap = (r) => r.savings.unknown + r.savings.unverified + r.savings.conflicts + unread(r.totals) > 0;
-  // A version 1 record carries no price, so all its saved time counts as not priced.
-  const costOf = (r) => (r.v === 2 ? r.cost : null);
-  const pricedOf = (r) => costOf(r)?.priced_ms ?? 0;
-  const unpricedOf = (r) => costOf(r)?.unpriced_ms ?? r.savings.realized_ms;
-  const usdOf = (r) => costOf(r)?.usd_micros ?? 0;
+  // Measured: a version 2 record with its Full and Stooped comparison. Only measured records add to the
+  // totals; a version 1 record's older saved figure, or a record with no comparison, is left out of
+  // them and counted as left out, never as zero.
   const cmpOf = (r) => (r.v === 2 && r.comparison ? r.comparison : null);
+  const savedOf = (r) => (cmpOf(r) ? r.savings.realized_ms : 0);
+  const costOf = (r) => (cmpOf(r) ? r.cost : null);
+  const pricedOf = (r) => costOf(r)?.priced_ms ?? 0;
+  const unpricedOf = (r) => costOf(r)?.unpriced_ms ?? 0;
+  const usdOf = (r) => costOf(r)?.usd_micros ?? 0;
   const pairOf = (c) => (Object.hasOwn(c, "without_ms") ? c : null);
 
   function workflowNames() {
@@ -291,40 +298,39 @@
     const t = {
       runs: rows.length, realized: 0, planner: 0, post: 0, projected: 0, overlap: 0, unknown: 0, unverified: 0, conflicts: 0, jobs: 0, first: null, last: null,
       usd: 0, priced: 0, unpriced: 0, pusd: 0, ppriced: 0, punpriced: 0, gappy: 0, unpricedRuns: 0, dark: 0, attention: 0,
-      oldUnpriced: 0, without: 0, with: 0, matched: 0, unmatched: 0, compared: 0, uncompared: 0,
+      without: 0, with: 0, matched: 0, unmatched: 0, measured: 0, left: 0,
     };
     for (const k of [...COUNTS, ...TIMES]) t[k] = 0;
     for (const r of rows) {
       const s = r.savings;
-      t.realized += s.realized_ms;
-      t.planner += s.planner_ms;
-      t.post += s.post_launch_ms;
+      const c = cmpOf(r);
+      if (c) {
+        t.measured += 1;
+        t.realized += s.realized_ms;
+        t.planner += s.planner_ms;
+        t.post += s.post_launch_ms;
+        t.without += c.without_ms;
+        t.with += c.with_ms;
+        t.matched += c.matched;
+        t.unmatched += c.unmatched;
+        t.usd += r.cost.usd_micros;
+        t.priced += r.cost.priced_ms;
+        t.unpriced += r.cost.unpriced_ms;
+      } else t.left += 1;
+      // Historical shadow estimates stay apart: priced only where a version 2 record priced them.
       t.projected += s.projected_ms;
+      t.pusd += r.v === 2 ? r.cost.projected_usd_micros : 0;
+      t.ppriced += r.v === 2 ? r.cost.projected_priced_ms : 0;
+      t.punpriced += r.v === 2 ? r.cost.projected_unpriced_ms : s.projected_ms;
       t.overlap += s.overlap_commands;
       t.unknown += s.unknown;
       t.unverified += s.unverified;
       t.conflicts += s.conflicts;
       t.jobs += r.totals.jobs;
-      t.usd += usdOf(r);
-      t.priced += pricedOf(r);
-      t.unpriced += unpricedOf(r);
-      t.pusd += costOf(r)?.projected_usd_micros ?? 0;
-      // Historical projections priced only where a version 2 record priced them; version 1 has no price.
-      t.ppriced += costOf(r)?.projected_priced_ms ?? 0;
-      t.punpriced += costOf(r)?.projected_unpriced_ms ?? s.projected_ms;
-      if (!costOf(r)) t.oldUnpriced += s.realized_ms;
-      const c = cmpOf(r);
-      if (c) {
-        t.without += c.without_ms;
-        t.with += c.with_ms;
-        t.matched += c.matched;
-        t.unmatched += c.unmatched;
-        t.compared += 1;
-      } else t.uncompared += 1;
       // Needs attention: evidence gaps, or saved time with no rate at all. A run partly priced (one
       // self-hosted job, say) is routine and shows in the cost's coverage instead.
       const gap = hasGap(r);
-      const dark = s.realized_ms > 0 && pricedOf(r) === 0;
+      const dark = savedOf(r) > 0 && pricedOf(r) === 0;
       if (gap) t.gappy += 1;
       if (unpricedOf(r) > 0) t.unpricedRuns += 1;
       if (dark) t.dark += 1;
@@ -445,7 +451,7 @@
     const run = byId("crumb-run");
     run.hidden = false;
     run.replaceChildren(el("span", { "aria-current": "page", text: `Run ${id} · attempt ${attempt}` }));
-    byId("lede").textContent = `One run attempt in ${repo}: its commands timed without Stoop and with it.`;
+    byId("lede").textContent = `One run attempt in ${repo}: its command work in full against the work that ran.`;
     const r = store.get(single) ?? null;
     if (!r) return;
     const u = r.run;
@@ -467,33 +473,34 @@
 
   // ---------- the band: the total and exactly what it covers ----------
   // The cost tile's qualifier. An estimate of zero cannot be told apart from a free rate, so it is
-  // never called free; time with no measurement is never called nothing saved.
+  // never called free; work with no measurement is never called nothing saved.
   function costNote(t) {
-    if (!t.realized) return t.unknown ? "no measured saving to price" : "no time saved in view";
-    if (!t.priced) return t.oldUnpriced === t.unpriced ? "older records carry no price" : t.oldUnpriced ? "no rate recorded for this time" : "no published rate for these runners";
-    const part = t.unpriced ? `for ${share(t.priced, t.realized)} of the time saved` : "";
+    if (!t.measured) return "no Full and Stooped timings in view";
+    if (!t.realized) return t.unknown ? "no measured saving to price" : "nothing saved in view";
+    if (!t.priced) return "no published rate for these runners";
+    const part = t.unpriced ? `for ${share(t.priced, t.realized)} of Saved` : "";
     if (!t.usd) return `${part ? `${part}; ` : ""}rounds to $0, a free rate or under a millionth`;
     return part ? `${part}; the rest is not priced` : "an estimate at published rates, not a bill";
   }
   function costWord(t) {
     if (t.priced) return money(t.usd);
-    if (!t.realized) return t.unknown ? "Not measured" : money(0);
-    return t.oldUnpriced === t.unpriced ? "No price" : "Not priced";
+    if (!t.measured || (!t.realized && t.unknown)) return "Not measured";
+    return t.realized ? "Not priced" : money(0);
   }
   function attentionItems(t) {
     const items = [];
     if (t.gappy) items.push(single ? el("span", { text: "Evidence gaps in this attempt" }) : drill({ gaps: true }, `${plural(t.gappy, "run")} with evidence gaps`));
     if (t.unpricedRuns) {
-      const what = single ? `${dur(t.unpriced)} not priced` : `${dur(t.unpriced)} not priced, in ${plural(t.unpricedRuns, "run")}`;
+      const what = single ? `${dur(t.unpriced)} of Saved not priced` : `${dur(t.unpriced)} not priced, in ${plural(t.unpricedRuns, "run")}`;
       items.push(single ? el("span", { text: what }) : drill({ unpriced: true }, what));
     }
     if (!single && next !== null && !stale) items.push(el("span", { class: "soft", text: "Older runs not loaded yet" }));
     return items;
   }
-  // A small bar for each UTC day in view, in the saved-time tile: when the time was avoided, at a glance.
+  // A small bar for each UTC day in view: when Saved accrued, at a glance.
   function renderSpark(rows, t) {
     const host = byId("spark");
-    if (single || !rows.length) {
+    if (single || !t.measured) {
       host.replaceChildren();
       return;
     }
@@ -503,56 +510,37 @@
     const per = new Array(days).fill(0);
     for (const r of rows) {
       const d = dayOf(r.run.started_at) - start;
-      if (d >= 0) per[d] += r.savings.realized_ms;
+      if (d >= 0) per[d] += savedOf(r);
     }
     const top = Math.max(1, ...per);
     const W = 240;
-    const H = 34;
+    const H = 30;
     const slot = W / days;
     host.replaceChildren(sv("svg", { viewBox: `0 0 ${W} ${H}`, preserveAspectRatio: "none" },
       per.map((v, i) => (v ? sv("rect", { x: (i * slot + slot * 0.12).toFixed(2), y: (H - Math.max(1.5, (v / top) * H)).toFixed(2), width: Math.max(0.8, slot * 0.76).toFixed(2), height: Math.max(1.5, (v / top) * H).toFixed(2) }) : null))));
   }
-  // Two bars on one zero and one scale: the same commands without Stoop and with it. The space between
-  // the two ends on the with-Stoop bar is the time it took off, or past the end the time it added.
-  function pairBars(without, withMs, { ids = {}, small = false } = {}) {
-    const top = Math.max(without, withMs, 1);
-    // A positive time always leaves a sliver, so a small with-Stoop figure is still drawn.
+  // Two bars on one zero and one scale: Full, the command work in full, and Stooped, the work that ran.
+  // The dashed span past the end of Stooped is Saved.
+  function pairBars(full, stooped, { ids = {}, small = false } = {}) {
+    const top = Math.max(full, stooped, 1);
+    // A positive time always leaves a sliver, so a small Stooped figure is still drawn.
     const w = (v) => `${v > 0 ? Math.max(0.6, (v / top) * 100) : 0}%`;
     const row = (cls, label, v, id, extra) => el("div", { class: `pr ${cls}` },
       el("span", { class: "pl", text: label }),
       el("span", { class: "pt", "aria-hidden": "true" }, el("span", { class: "pf", vars: { "--w": w(v) } }), extra),
       el("span", { class: "pval num", id: id ?? null, title: exact(v), data: { ms: v }, text: dur(v) }));
-    const gap = without !== withMs ? el("span", { class: `gain${withMs > without ? " added" : ""}`, vars: { "--a": w(Math.min(without, withMs)), "--b": w(Math.max(without, withMs)) } }) : null;
+    const gap = full > stooped ? el("span", { class: "gain", vars: { "--a": w(stooped), "--b": w(full) } }) : null;
     return el("div", { class: `pair${small ? " small" : ""}` },
-      row("wo", "Without Stoop", without, ids.without, null),
-      row("wi", "With Stoop", withMs, ids.with, gap));
+      row("wo", "Full", full, ids.full, null),
+      row("wi", "Stooped", stooped, ids.stooped, gap));
   }
-  function netText(c) {
-    const p = pct(c.without_ms - c.with_ms, c.without_ms);
-    return p && c.without_ms !== c.with_ms ? `${p} ${c.with_ms < c.without_ms ? "less" : "more"} than without Stoop` : c.without_ms === c.with_ms ? "the same time either way" : "";
-  }
+  const ofFull = (saved, full) => (full > 0 ? `${pct(saved, full)} of Full` : "");
   const pairedText = (matched, unmatched) => `${count(matched)} of ${plural(matched + unmatched, "command")} paired`;
-  // The band's comparison for everything in view: shown only on the commands that have both timings.
-  function renderCompare(t) {
-    const box = byId("compare");
-    const paired = t.matched > 0;
-    box.dataset.state = paired ? "paired" : "none";
-    const net = t.without - t.with;
-    const body = [];
-    if (paired) {
-      body.push(pairBars(t.without, t.with, { ids: { without: "cmp-without", with: "cmp-with" } }));
-      body.push(el("div", { class: "result" },
-        el("p", { class: "figure" }, el("span", { class: `big${net < 0 ? " added" : ""}`, id: "cmp-net", title: exact(Math.abs(net)), data: { ms: net }, text: less(net) })),
-        el("p", { class: "unit", id: "cmp-pct", text: netText({ without_ms: t.without, with_ms: t.with }) }),
-        el("p", { class: "cover" },
-          el("span", { class: "meter", "aria-hidden": "true", vars: { "--w": `${(t.matched / (t.matched + t.unmatched)) * 100}%` } }),
-          el("span", { id: "cmp-cover", text: `${pairedText(t.matched, t.unmatched)}${t.uncompared ? `; ${plural(t.uncompared, "run")} with no pairs` : ""}` }))));
-    } else {
-      body.push(el("div", { class: "result" },
-        el("p", { class: "figure" }, el("span", { class: "big word", id: "cmp-net", text: "Comparison unavailable" })),
-        el("p", { class: "unit", id: "cmp-cover", text: t.compared ? "no command in view has both timings" : "these records carry no paired timings" })));
-    }
-    byId("compare-body").replaceChildren(...body);
+  function coverText(t) {
+    const parts = [];
+    if (t.measured) parts.push(pairedText(t.matched, t.unmatched));
+    if (t.left) parts.push(`${plural(t.left, single ? "older record" : "older run")} left out`);
+    return parts.join("; ");
   }
   function renderBand(t, rows) {
     const all = store.size;
@@ -560,26 +548,35 @@
     byId("tiles").hidden = !shown;
     byId("compare").hidden = !shown;
     byId("figure").hidden = !shown;
-    if (shown) renderCompare(t);
-    byId("saved").textContent = dur(t.realized);
-    byId("saved").title = exact(t.realized);
-    byId("saved-note").textContent = t.realized === 0 && t.unknown ? `no measured saving; ${count(t.unknown)} untimed` : "jobs not launched plus commands skipped";
+    const box = byId("compare");
+    box.dataset.state = t.measured ? "paired" : "none";
+    byId("compare-bars").replaceChildren(...(t.measured ? [pairBars(t.without, t.with, { ids: { full: "cmp-full", stooped: "cmp-stooped" } })] : []));
+    const saved = byId("saved");
+    saved.textContent = t.measured ? dur(t.realized) : "Not measured";
+    saved.classList.toggle("word", !t.measured);
+    saved.title = t.measured ? `${exact(t.realized)}: Full minus Stooped` : "";
+    saved.dataset.ms = t.measured ? String(t.realized) : "";
+    byId("saved-note").textContent = t.measured ? "Saved" : t.left ? "these records carry no Full and Stooped timings" : "";
+    byId("cmp-pct").textContent = t.measured ? ofFull(t.realized, t.without) : "";
+    byId("cmp-cover").textContent = coverText(t);
+    byId("cmp-meter").hidden = !t.measured;
+    byId("cmp-meter").style.setProperty("--w", `${t.matched + t.unmatched > 0 ? (t.matched / (t.matched + t.unmatched)) * 100 : 0}%`);
     const cost = byId("cost");
     cost.textContent = costWord(t);
-    cost.classList.toggle("word", !t.priced && (t.realized > 0 || t.unknown > 0));
-    cost.title = t.priced ? `${microsText(t.usd)} for ${exact(t.priced)} of priced time` : `${exact(t.unpriced)} not priced`;
+    cost.classList.toggle("word", !t.priced && (t.realized > 0 || t.unknown > 0 || !t.measured));
+    cost.title = t.priced ? `${microsText(t.usd)} for ${exact(t.priced)} of priced time` : t.unpriced ? `${exact(t.unpriced)} not priced` : "";
     cost.dataset.micros = String(t.usd);
     byId("cost-note").textContent = costNote(t);
     byId("cost-meter").style.setProperty("--w", `${t.realized > 0 ? (t.priced / t.realized) * 100 : 0}%`);
-    byId("cost-meter").title = t.realized > 0 ? `Priced: ${share(t.priced, t.realized) ?? "0%"} of the time saved` : "";
+    byId("cost-meter").title = t.realized > 0 ? `Priced: ${share(t.priced, t.realized) ?? "0%"} of Saved` : "";
     const items = attentionItems(t);
     const flagged = single ? (t.gappy || t.dark ? 1 : 0) : t.attention;
     byId("attention").textContent = single ? (flagged ? "Check" : "Clear") : count(flagged);
     byId("attention").classList.toggle("word", Boolean(single));
     byId("attention").classList.toggle("calm", flagged === 0);
     byId("attention-note").textContent = single
-      ? (flagged ? "evidence gaps, or no runner priced" : t.unpricedRuns ? "timed and matched; some time not priced" : "timed, matched and priced throughout")
-      : flagged ? `of ${plural(t.runs, "run")}: evidence gaps or no price` : t.unpricedRuns ? "no gaps; some time not priced" : "every run in view timed, matched and priced";
+      ? (flagged ? "evidence gaps, or no runner priced" : t.unpricedRuns ? "timed and matched; some of Saved not priced" : "timed, matched and priced throughout")
+      : flagged ? `of ${plural(t.runs, "run")}: evidence gaps or no price` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
     byId("attention-list").replaceChildren(...items.map((item) => el("li", null, item)));
     renderSpark(rows, t);
     let text;
@@ -687,17 +684,18 @@
     if (t.exited_early) cmdParts.push(`${count(t.exited_early)} exited early`);
     const pricedShare = t.realized > 0 ? (t.priced / t.realized) * 100 : 0;
     tally.replaceChildren(...[
-      t.matched
-        ? line("Without Stoop", dur(t.without), "the paired commands, run in full", { class: "cmp", title: exact(t.without), data: { metric: "without-ms" } })
-        : line("Without Stoop", "Unavailable", "no paired timings in view", { class: "cmp", data: { metric: "without-ms" } }),
-      t.matched ? line("With Stoop", dur(t.with), less(t.without - t.with), { class: "cmp", title: exact(t.with), data: { metric: "with-ms" } }) : null,
-      line("Command time avoided", dur(t.realized), t.realized === 0 && t.unknown ? "no measured saving" : "jobs not launched plus commands skipped", { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` } }),
-      line("Jobs not launched", dur(t.planner), "left out by the planner", { title: exact(t.planner) }),
-      line("Commands skipped", dur(t.post), "inside jobs that ran", { title: exact(t.post) }),
-      line("Estimated cost avoided", costWord(t), costNote(t),
+      t.measured ? line("Full", dur(t.without), "command work in full", { class: "cmp", title: exact(t.without), data: { metric: "full-ms" } }) : null,
+      t.measured ? line("Stooped", dur(t.with), "command work that ran", { class: "cmp", title: exact(t.with), data: { metric: "stooped-ms" } }) : null,
+      t.measured
+        ? line("Saved", dur(t.realized), t.realized === 0 && t.unknown ? "no measured saving" : ofFull(t.realized, t.without), { class: "total", title: exact(t.realized), vars: { "--split": `${split}%` }, data: { metric: "saved-ms" } })
+        : line("Saved", "Not measured", "no Full and Stooped timings in view", { class: "total", data: { metric: "saved-ms" } }),
+      t.measured ? line("Jobs not launched", dur(t.planner), "part of Saved", { title: exact(t.planner) }) : null,
+      t.measured ? line("Commands skipped", dur(t.post), "part of Saved", { title: exact(t.post) }) : null,
+      t.left ? line("Older runs", count(t.left), "no Full and Stooped timings; left out", { class: "flag", data: { metric: "left-runs" } }) : null,
+      line("Estimated cost saved", costWord(t), costNote(t),
         { class: "cost", title: microsText(t.usd), vars: { "--priced": `${pricedShare}%` }, data: { metric: "cost-usd-micros", micros: t.usd } }),
-      line("Time not priced", dur(t.unpriced), t.unpriced ? (t.oldUnpriced === t.unpriced ? "older records carry no price" : "no published rate, or an older record") : "every saved minute has a rate",
-        { class: t.unpriced ? "flag" : null, title: exact(t.unpriced), data: { metric: "unpriced-ms" } }),
+      t.measured ? line("Saved, not priced", dur(t.unpriced), t.unpriced ? "no published rate for these runners" : "every saved minute has a rate",
+        { class: t.unpriced ? "flag" : null, title: exact(t.unpriced), data: { metric: "unpriced-ms" } }) : null,
       shadow ? line("Historical shadow estimate", dur(t.projected), `older records only, not added${t.ppriced ? `; ${money(t.pusd)} for ${dur(t.ppriced)} priced, ${dur(t.punpriced)} not` : "; not priced"}`,
         { class: "muted", title: exact(t.projected), data: { metric: "shadow-priced-ms", priced: t.ppriced } }) : null,
       line("Evidence gaps", count(gaps), gaps ? `${count(t.unknown)} untimed, ${count(t.unverified)} unverified, ${count(t.conflicts)} conflicting; left out` : "every skip and receipt timed and matched",
@@ -798,16 +796,18 @@
     renderAll();
   }
 
-  // ---------- where the time was avoided ----------
+  // ---------- where the time was saved ----------
   function tallyOf(rows) {
-    const g = { runs: 0, realized: 0, planner: 0, projected: 0, unknown: 0, last: 0, queue: 0, usd: 0, priced: 0, old: 0 };
+    const g = { runs: 0, realized: 0, planner: 0, projected: 0, unknown: 0, last: 0, queue: 0, usd: 0, priced: 0, measured: 0 };
     for (const r of rows) {
       g.runs += 1;
-      g.realized += r.savings.realized_ms;
+      g.realized += savedOf(r);
       g.usd += usdOf(r);
       g.priced += pricedOf(r);
-      if (!costOf(r)) g.old += r.savings.realized_ms;
-      g.planner += r.savings.planner_ms;
+      if (cmpOf(r)) {
+        g.measured += 1;
+        g.planner += r.savings.planner_ms;
+      }
       g.projected += r.savings.projected_ms;
       g.unknown += r.savings.unknown;
       g.last = Math.max(g.last, r.run.started_at);
@@ -826,7 +826,7 @@
     return [...groups.entries()].map(([key, list]) => ({ key, ...tallyOf(list) }))
       .sort((a, b) => b.realized - a.realized || b.runs - a.runs || b.last - a.last);
   }
-  // One breakdown: each line a way into the runs behind it, its share of the time avoided in view, and
+  // One breakdown: each line a way into the runs behind it, its share of Saved in view, and
   // any shadow estimate beside it, never added.
   function splitTable(caption, head, groups, total, label) {
     const shown = groups.slice(0, TOP);
@@ -837,22 +837,22 @@
         el("th", { scope: "col", text: head }),
         el("th", { scope: "col", class: "n", text: "Attempts" }),
         el("th", { scope: "col", class: "n", text: "Est. cost" }),
-        el("th", { scope: "col", class: "n", text: "Avoided" }))),
+        el("th", { scope: "col", class: "n", text: "Saved" }))),
       el("tbody", null, shown.map((g) => {
         const part = share(g.realized, total);
         return el("tr", null,
           el("th", { scope: "row" }, label(g)),
           el("td", { class: "n num", text: count(g.runs) }),
-          el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, priced: g.priced, realized: g.realized, unknown: g.unknown, old: g.old })),
+          el("td", { class: "n c-cost" }, costFigure({ usd: g.usd, priced: g.priced, realized: g.realized, unknown: g.unknown, measured: g.measured })),
           el("td", { class: "n" },
             el("span", { class: "num", title: exact(g.realized), text: dur(g.realized) }),
             part ? el("span", { class: "share", text: ` ${part}` }) : null,
             el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
-            g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to the time avoided.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
+            g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to Saved.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
             g.unknown ? el("span", { class: "sub", text: `+ ${count(g.unknown)} untimed` }) : null));
       })));
     const rest = groups.length - shown.length;
-    return [table, rest > 0 ? el("p", { class: "more-note", text: `${count(rest)} more in view, with less time avoided.` }) : null];
+    return [table, rest > 0 ? el("p", { class: "more-note", text: `${count(rest)} more in view, with less saved.` }) : null];
   }
   function renderWhere(rows, t) {
     const section = byId("where");
@@ -933,8 +933,10 @@
       const d = dayOf(r.run.started_at);
       const e = byDay.get(d) ?? { runs: 0, planner: 0, post: 0, projected: 0 };
       e.runs += 1;
-      e.planner += r.savings.planner_ms;
-      e.post += r.savings.post_launch_ms;
+      if (cmpOf(r)) {
+        e.planner += r.savings.planner_ms;
+        e.post += r.savings.post_launch_ms;
+      }
       e.projected += r.savings.projected_ms;
       byDay.set(d, e);
     }
@@ -976,7 +978,7 @@
     const guide = sv("line", { class: "guide", y1: f.top, y2: f.height - f.bottom, visibility: "hidden" });
     const dot = sv("circle", { class: "dot", r: 3.5, visibility: "hidden" });
     const end = points[points.length - 1];
-    const resting = `${span(t.first, t.last)[0].toUpperCase()}${span(t.first, t.last).slice(1)}: ${dur(end.planner + end.post)} avoided, ${dur(end.planner)} in jobs not launched and ${dur(end.post)} in skipped commands.${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
+    const resting = `${span(t.first, t.last)[0].toUpperCase()}${span(t.first, t.last).slice(1)}: ${dur(end.planner + end.post)} saved, ${dur(end.planner)} in jobs not launched and ${dur(end.post)} in skipped commands.${shadow ? ` Historical shadow estimate ${dur(end.shadow)}, not added.` : ""}`;
     readout.textContent = resting;
     const hit = sv("rect", { class: "hit", x: f.left, y: f.top, width: f.width - f.left - f.right, height: f.height - f.top - f.bottom });
     const show = (event) => {
@@ -990,8 +992,8 @@
       dot.setAttribute("cy", y(p.planner + p.post));
       guide.setAttribute("visibility", "visible");
       dot.setAttribute("visibility", "visible");
-      const that = p.day ? `That day: ${plural(p.day.runs, "run attempt")}, ${dur(p.day.planner + p.day.post)} avoided.` : "No run attempts that day.";
-      readout.textContent = `By the end of ${dayText(d, true)}: ${dur(p.planner + p.post)} avoided (${dur(p.planner)} not launched, ${dur(p.post)} skipped)${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
+      const that = p.day ? `That day: ${plural(p.day.runs, "run attempt")}, ${dur(p.day.planner + p.day.post)} saved.` : "No run attempts that day.";
+      readout.textContent = `By the end of ${dayText(d, true)}: ${dur(p.planner + p.post)} saved (${dur(p.planner)} not launched, ${dur(p.post)} skipped)${shadow ? `; historical shadow estimate ${dur(p.shadow)}` : ""}. ${that}`;
     };
     hit.addEventListener("pointermove", show);
     hit.addEventListener("pointerdown", show);
@@ -1003,12 +1005,12 @@
     kids(g, [guide, dot, hit]);
     const svg = sv("svg", {
       viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
-      "aria-label": `Command time avoided to date, by UTC day. ${resting}`,
+      "aria-label": `Saved to date, by UTC day. ${resting}`,
     }, g);
     host.replaceChildren(svg);
     const days = points.filter((p) => p.day);
     table.replaceChildren(
-      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Avoided that day", "Avoided to date", shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
+      el("thead", null, el("tr", null, ["Day (UTC)", "Run attempts", "Saved that day", "Saved to date", shadow ? "Historical shadow that day" : null].filter(Boolean).map((h) => el("th", { scope: "col", text: h })))),
       el("tbody", null, days.map((p) => el("tr", null,
         el("td", { text: dayText(p.at, true) }),
         el("td", { class: "num", text: count(p.day.runs) }),
@@ -1022,8 +1024,10 @@
     const s = r.savings;
     const ref = u.pr_number !== null ? ` · PR #${u.pr_number}` : r.branch !== null ? ` · ${clip(r.branch)}` : "";
     const untimed = s.unknown ? `; ${plural(s.unknown, "skip")} untimed` : "";
+    const c = cmpOf(r);
+    if (!c) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: an older record with no Full and Stooped timings, left out of the totals.`;
     const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
-    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: ${dur(s.realized_ms)} avoided${priced} (${dur(s.planner_ms)} not launched, ${dur(s.post_launch_ms)} skipped)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
+    return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}, Saved ${dur(s.realized_ms)}${priced} (${dur(s.planner_ms)} not launched, ${dur(s.post_launch_ms)} skipped)${s.projected_ms ? `; historical shadow ${dur(s.projected_ms)}` : ""}${untimed}.`;
   }
 
   function renderRuns(rows) {
@@ -1037,7 +1041,7 @@
     const list = rows.slice().sort(chrono);
     const shown = list.slice(-RUN_CHART_LIMIT);
     const f = frame(host);
-    const top = scale(Math.max(1, ...shown.map((r) => Math.max(r.savings.realized_ms, r.savings.projected_ms)))).top;
+    const top = scale(Math.max(1, ...shown.map((r) => Math.max(savedOf(r), r.savings.projected_ms)))).top;
     const g = sv("g");
     const y = grid(g, f, top);
     const plotW = f.width - f.left - f.right;
@@ -1053,12 +1057,15 @@
       const k = keyOf(r);
       const x0 = f.left + i * slot;
       const bx = x0 + (slot - bar) / 2;
-      const hp = baseY - y(s.planner_ms);
-      const hq = baseY - y(s.post_launch_ms);
+      const old = !cmpOf(r);
+      const hp = old ? 0 : baseY - y(s.planner_ms);
+      const hq = old ? 0 : baseY - y(s.post_launch_ms);
       const parts = [sv("rect", { class: "hit", x: x0, y: f.top, width: slot, height: f.height - f.top - f.bottom })];
       if (hp > 0) parts.push(sv("rect", { class: "a-planner", x: bx, y: baseY - hp, width: bar, height: hp }));
       if (hq > 0) parts.push(sv("rect", { class: "a-post", x: bx, y: baseY - hp - hq, width: bar, height: hq }));
       if (s.projected_ms > 0) parts.push(sv("rect", { class: "b-shadow", x: bx, y: y(s.projected_ms), width: bar, height: baseY - y(s.projected_ms) }));
+      // An older record has no Full and Stooped timings, so it draws as a hollow mark at the base.
+      if (old) parts.push(sv("rect", { class: "m-old", x: bx, y: baseY - 3, width: bar, height: 3 }));
       if (hasGap(r)) parts.push(sv("circle", { class: "m-gap", cx: x0 + slot / 2, cy: baseY + 6, r: Math.max(1.2, Math.min(3, slot / 3)) }));
       const slotG = sv("g", { class: `slot${k === open ? " sel" : ""}`, data: { key: k } }, parts);
       slotG.addEventListener("pointerenter", () => { readout.textContent = runSummary(r); });
@@ -1074,7 +1081,7 @@
     ]);
     host.replaceChildren(sv("svg", {
       viewBox: `0 0 ${f.width} ${f.height}`, width: f.width, height: f.height, role: "img",
-      "aria-label": `Command time avoided per run attempt, ${resting} Every bar is also a row in the run list.`,
+      "aria-label": `Saved per run attempt, ${resting} Every bar is also a row in the run list.`,
     }, g));
   }
 
@@ -1116,12 +1123,12 @@
     const grid = reading("s-grid");
     const sums = byId("sums");
     if (!t.runs) {
-      sums.replaceChildren(sumLine("Command time avoided", null, "No run attempts in view, so there is nothing to estimate."));
+      sums.replaceChildren(sumLine("Saved", null, "No run attempts in view, so there is nothing to estimate."));
       return;
     }
     const h = t.realized / HOUR_MS;
     const hText = `${hoursOf(t.realized)} h`;
-    const lines = [sumLine("Command time avoided", `${hText}`, `${dur(t.realized)} across ${plural(t.runs, "run attempt")} in view`)];
+    const lines = [sumLine("Saved", `${hText}`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view`)];
     const energy = watts.state === "ok" ? (h * watts.value) / 1000 : null;
     lines.push(energy !== null
       ? sumLine("Energy", kwh(energy), `${hText} × ${decimal(watts.value, 4)} W ÷ 1,000`, { formula: true })
@@ -1156,31 +1163,32 @@
     sub.push(wf !== null ? clip(wf) : na(`workflow ${u.workflow_id}, name not available`));
     return [el("span", { class: "lab" }, main), el("span", { class: "sub lab" }, sub)];
   }
-  // A run's cost figure. Dollars when any of its saved time has a rate, with a bar of the share priced;
-  // "No price" for an older record, "Not priced" for runners without a rate, and "Not measured"
-  // when the only savings it found have no recorded duration. A zero estimate is never called free.
-  const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: r.savings.realized_ms, unknown: r.savings.unknown, old: costOf(r) ? 0 : r.savings.realized_ms });
-  function costFigure({ usd: usdMicros, priced, realized, unknown, old }) {
+  // A cost figure. Dollars when any of Saved has a rate, with a bar of the share priced; "Not priced"
+  // for runners without a rate; "Not measured" for an older record or when the only savings found have
+  // no recorded duration. A zero estimate is never called free.
+  const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: cmpOf(r) ? 1 : 0 });
+  function costFigure({ usd: usdMicros, priced, realized, unknown, measured }) {
+    if (!measured) return el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" });
     if (realized === 0) {
       return unknown
         ? el("span", { class: "na", title: `${plural(unknown, "skip or omission", "skips or omissions")} without a recorded duration: no measured saving to price`, text: "Not measured" })
-        : el("span", { class: "num soft", title: "No time saved", text: money(0) });
+        : el("span", { class: "num soft", title: "Nothing saved", text: money(0) });
     }
-    if (priced === 0) return el("span", { class: "na", title: old === realized ? "Older records: no price recorded" : `${exact(realized)} with no published rate`, text: old === realized ? "No price" : "Not priced" });
+    if (priced === 0) return el("span", { class: "na", title: `${exact(realized)} with no published rate`, text: "Not priced" });
     const part = priced < realized;
     return [
       el("span", { class: "num", title: `${microsText(usdMicros)} for ${exact(priced)} of priced time${usdMicros === 0 ? ": rounds to $0, a free rate or under a millionth" : ""}${part ? `; ${exact(realized - priced)} not priced` : ""}`, text: money(usdMicros) }),
-      part ? el("span", { class: "vh", text: ` for ${share(priced, realized)} of the time` }) : null,
+      part ? el("span", { class: "vh", text: ` for ${share(priced, realized)} of Saved` }) : null,
       part ? el("span", { class: "cov", "aria-hidden": "true", vars: { "--w": `${(priced / realized) * 100}%` } }) : null,
     ];
   }
-  // A run's comparison cell: its two bars on the scale of the largest run in view, and the difference.
+  // A run's Full and Stooped bars, on the scale of the largest run in view.
   function compareCell(r, max) {
     const c = cmpOf(r);
-    if (!c || !c.matched) return el("span", { class: "na", title: c ? "No command in this attempt has both timings" : "This record carries no paired timings", text: "Not paired" });
-    const w = (v) => `${max > 0 ? (v / max) * 100 : 0}%`;
-    return el("span", { class: "duo", title: `Without Stoop ${dur(c.without_ms)}, with Stoop ${dur(c.with_ms)}; ${pairedText(c.matched, c.unmatched)}` },
-      el("span", { class: `delta num${c.with_ms > c.without_ms ? " added" : ""}`, text: less(c.without_ms - c.with_ms) }),
+    if (!c || !c.matched) return el("span", { class: "na", title: c ? "No command in this attempt has both timings" : "An older record: no Full and Stooped timings", text: c ? "Not paired" : "Older record" });
+    const w = (v) => `${max > 0 && v > 0 ? Math.max(0.6, (v / max) * 100) : 0}%`;
+    return el("span", { class: "duo", title: `Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}; ${pairedText(c.matched, c.unmatched)}` },
+      el("span", { class: "vh", text: `Full ${dur(c.without_ms)}, Stooped ${dur(c.with_ms)}` }),
       el("span", { class: "duo-wo", "aria-hidden": "true", vars: { "--w": w(c.without_ms) } }),
       el("span", { class: "duo-wi", "aria-hidden": "true", vars: { "--w": w(c.with_ms) } }));
   }
@@ -1217,8 +1225,10 @@
       el("td", { class: "c-cmp" }, compareCell(r, cmax)),
       el("td", { class: "c-cost" }, el("span", { class: "m-label", text: "Est. cost " }), costFigure(costOfRun(r))),
       el("td", { class: "c-saved" },
-        el("span", { class: "m-label", text: "Avoided " }),
-        el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} in jobs not launched, ${dur(s.post_launch_ms)} in skipped commands`, text: dur(s.realized_ms) }),
+        el("span", { class: "m-label", text: "Saved " }),
+        cmpOf(r)
+          ? el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} in jobs not launched, ${dur(s.post_launch_ms)} in skipped commands`, text: dur(s.realized_ms) })
+          : el("span", { class: "na", title: "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
         s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "skip or omission", "skips or omissions")} with no recorded duration: their time is unknown and not included.`, text: `+ ${count(s.unknown)} untimed` }) : null),
       shadow ? el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Historical shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })) : null,
       el("td", { class: "c-gaps" }, gapsCell(r)));
@@ -1227,38 +1237,39 @@
   function facts(title, rows, cls = null) {
     return el("section", { class: cls }, el("h4", { text: title }), el("dl", null, rows.map(([label, value, rowCls]) => el("div", { class: rowCls ?? null }, el("dt", { text: label }), el("dd", null, value)))));
   }
-  function avoidedFacts(s) {
-    return facts("Command time avoided", [
+  // Saved, in its two parts. An older record keeps its own figure here, apart and not counted.
+  function avoidedFacts(r) {
+    const s = r.savings;
+    const old = !cmpOf(r);
+    return facts(old ? "Older measure, not counted" : "Saved", [
       ["Jobs not launched", dur(s.planner_ms)],
       ["Commands skipped", dur(s.post_launch_ms)],
-      ["Total avoided", dur(s.realized_ms), "sum"],
+      [old ? "Older figure" : "Total saved", dur(s.realized_ms), old ? "aside" : "sum"],
       s.projected_ms ? ["Historical shadow estimate, not added", dur(s.projected_ms), "aside"] : null,
       s.projected_ms || s.overlap_commands ? ["Counted once, as skips", count(s.overlap_commands)] : null,
-    ].filter(Boolean));
+    ].filter(Boolean), old ? "old" : null);
   }
   function costFacts(r) {
-    const c = costOf(r);
+    const c = r.v === 2 ? r.cost : null;
     const s = r.savings;
-    const costRow = costFigure(costOfRun(r));
-    return facts("Estimated cost avoided", [
-      ["Total", costRow, "sum"],
-      ["Priced time", dur(pricedOf(r))],
-      ["Time not priced", dur(unpricedOf(r))],
-      c ? null : ["Record", "older format, carries no price"],
+    return facts("Estimated cost saved", [
+      ["Total", costFigure(costOfRun(r)), "sum"],
+      cmpOf(r) ? ["Priced time", dur(pricedOf(r))] : null,
+      cmpOf(r) ? ["Saved, not priced", dur(unpricedOf(r))] : null,
       s.projected_ms ? ["Historical shadow, priced", c && c.projected_priced_ms ? `${money(c.projected_usd_micros)} for ${dur(c.projected_priced_ms)}` : "not priced", "aside"] : null,
       s.projected_ms ? ["Historical shadow, not priced", dur(c ? c.projected_unpriced_ms : s.projected_ms), "aside"] : null,
     ].filter(Boolean));
   }
-  // The same work without Stoop and with it, for one attempt: the two bars and what they cover.
+  // Full and Stooped for one attempt: the two bars and what they cover.
   function compareFacts(r) {
     const c = cmpOf(r);
-    const box = el("section", { class: "cmp-facts" }, el("h4", { text: "Without Stoop and with Stoop" }));
+    const box = el("section", { class: "cmp-facts" }, el("h4", { text: "Full and Stooped" }));
     if (!c || !c.matched) {
-      box.append(el("p", { class: "soft", text: c ? "Comparison unavailable: no command in this attempt has both timings." : "Comparison unavailable: this record carries no paired timings." }));
+      box.append(el("p", { class: "soft", text: c ? "Not measured: no command in this attempt has both timings." : "Not measured: an older record with no Full and Stooped timings." }));
       return box;
     }
     box.append(pairBars(c.without_ms, c.with_ms, { small: true }),
-      el("p", { class: "cmp-line" }, el("b", { class: c.with_ms > c.without_ms ? "added" : null, text: less(c.without_ms - c.with_ms) }), ` ${netText(c)}. ${pairedText(c.matched, c.unmatched)}.`));
+      el("p", { class: "cmp-line" }, el("b", { text: `Saved ${dur(r.savings.realized_ms)}` }), ` ${ofFull(r.savings.realized_ms, c.without_ms)}. ${pairedText(c.matched, c.unmatched)}.`));
     return box;
   }
   function evidenceFacts(s) {
@@ -1313,13 +1324,13 @@
     if (r.commands === null) return el("p", { class: "cmd-note", text: "Command detail was not published for this run attempt." });
     if (!r.commands.length) return el("p", { class: "cmd-note", text: "This run attempt published command detail, and it listed no commands." });
     const paired = r.commands.some(pairOf);
-    const weight = (c) => Math.max(c.without_ms ?? 0, c.with_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
+    const weight = (c) => Math.max(c.without_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
     const list = r.commands.slice().sort((a, b) => weight(b) - weight(a) || a.cmd.localeCompare(b.cmd));
     const time = (v) => (v === null ? el("span", { class: "soft", text: "not recorded" }) : el("span", { title: exact(v), text: dur(v) }));
-    const top = paired ? Math.max(1, ...list.filter(pairOf).map((c) => Math.max(c.without_ms, c.with_ms))) : 1;
-    const w = (v) => `${(v / top) * 100}%`;
-    // With pairs, each command shows the same two figures as the totals; without, what was recorded.
-    const head = paired ? ["Command digest", "Outcome", "Without Stoop", "With Stoop", "Difference"] : ["Command digest", "Outcome", "Ran for", "Lookup", "Recorded duration"];
+    const top = paired ? Math.max(1, ...list.filter(pairOf).map((c) => c.without_ms)) : 1;
+    const w = (v) => `${v > 0 ? Math.max(0.6, (v / top) * 100) : 0}%`;
+    // With pairs, each command shows the same three figures as the totals; without, what was recorded.
+    const head = paired ? ["Command digest", "Outcome", "Full", "Stooped", "Saved"] : ["Command digest", "Outcome", "Ran for", "Lookup", "Recorded duration"];
     const cells = (c) => {
       if (!paired) return [el("td", { class: "num" }, time(c.ms)), el("td", { class: "num" }, time(c.lookup_ms)), el("td", { class: "num" }, time(c.prior_ms))];
       const p = pairOf(c);
@@ -1328,14 +1339,14 @@
         el("td", { class: "num" }, time(p.without_ms)),
         el("td", { class: "num" }, time(p.with_ms)),
         el("td", { class: "num diff" },
-          el("span", { class: p.with_ms > p.without_ms ? "added" : null, text: less(p.without_ms - p.with_ms) }),
+          el("span", { title: exact(p.without_ms - p.with_ms), text: dur(p.without_ms - p.with_ms) }),
           el("span", { class: "duo-wo", "aria-hidden": "true", vars: { "--w": w(p.without_ms) } }),
           el("span", { class: "duo-wi", "aria-hidden": "true", vars: { "--w": w(p.with_ms) } })),
       ];
     };
     return el("div", { class: "cmd-table" },
       el(heading, { text: `Command timing (${plural(r.commands.length, "command")})` }),
-      el("p", { class: "cmd-note", text: `Digests only; names never reach the report.${paired ? " Unpaired commands are left out of both totals." : " A skipped command's recorded duration is its last run."}${r.truncated ? " Only the first 1,024 commands were published." : ""}` }),
+      el("p", { class: "cmd-note", text: `Digests only; names never reach the report.${paired ? " A command that ran did the same work either way, so its Full and Stooped match. Unpaired commands are left out of both." : " A skipped command's recorded duration is its last run."}${r.truncated ? " Only the first 1,024 commands were published." : ""}` }),
       el("div", { class: "scroll" }, el("table", { class: paired ? "paired" : null },
         el("thead", null, el("tr", null, head.map((h) => el("th", { scope: "col", text: h })))),
         el("tbody", null, list.map((c) => el("tr", null,
@@ -1369,7 +1380,7 @@
       const g = tallyOf(held.filter((x) => x.run.pr_number === u.pr_number));
       parts.push(g.runs > 1
         ? el("p", null,
-          `Pull request #${u.pr_number} has ${plural(g.runs, "run attempt")} loaded${g.queue ? `, ${count(g.queue)} of them in the merge queue` : ""}, ${dur(g.realized)} avoided between them. `,
+          `Pull request #${u.pr_number} has ${plural(g.runs, "run attempt")} loaded${g.queue ? `, ${count(g.queue)} of them in the merge queue` : ""}, ${dur(g.realized)} saved between them. `,
           drill({ query: `#${u.pr_number}` }, `Show only pull request #${u.pr_number}`))
         : el("p", { text: `This is the only run attempt loaded for pull request #${u.pr_number}.` }));
     }
@@ -1383,7 +1394,7 @@
       el("p", { class: "when", text: `${RESULT_TEXT[u.conclusion]} · ${EVENT_TEXT[u.event]} · started ${stamp(u.started_at, true)} UTC · last updated ${stamp(u.updated_at, true)} UTC` }),
       el("ul", { class: "links" }, attemptLinks(r, false).map((a) => el("li", null, a))),
       compareFacts(r),
-      el("div", { class: "facts" }, avoidedFacts(r.savings), costFacts(r), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
+      el("div", { class: "facts" }, avoidedFacts(r), costFacts(r), evidenceFacts(r.savings), jobsFacts(r.totals), commandFacts(r.totals)),
       related(r),
       commandTable(r, "h4"));
     return el("tr", { class: "detail", id: `${rowId(k)}-detail` }, el("td", { colspan: shadow ? "9" : "8" }, panel));
@@ -1398,7 +1409,7 @@
       el("div", { class: "block", id: "attempt-summary" },
         el("h3", { text: "Summary" }),
         el("ul", { class: "links" }, attemptLinks(r, true).map((a) => el("li", null, a))),
-        el("div", { class: "facts" }, avoidedFacts(r.savings), costFacts(r), evidenceFacts(r.savings), contextFacts(r))),
+        el("div", { class: "facts" }, avoidedFacts(r), costFacts(r), evidenceFacts(r.savings), contextFacts(r))),
       el("div", { class: "block", id: "attempt-jobs" },
         el("h3", { text: "Jobs and commands" }),
         el("div", { class: "facts" }, jobsFacts(r.totals), commandFacts(r.totals))),
@@ -1406,13 +1417,12 @@
   }
 
   function sorter(a, b) {
-    if (order.key === "saved") return order.dir * (a.savings.realized_ms - b.savings.realized_ms) || -chrono(a, b);
+    // Older records, with no Saved of their own in the totals, sort below every measured one.
+    const saved = (r) => (cmpOf(r) ? r.savings.realized_ms : -1);
+    if (order.key === "saved") return order.dir * (saved(a) - saved(b)) || -chrono(a, b);
     // Not priced sorts below a priced zero, so "most first" never leads with an unknown.
-    const worth = (r) => (pricedOf(r) > 0 || r.savings.realized_ms === 0 ? usdOf(r) : -1);
+    const worth = (r) => (pricedOf(r) > 0 || (cmpOf(r) && r.savings.realized_ms === 0 && !r.savings.unknown) ? usdOf(r) : -1);
     if (order.key === "cost") return order.dir * (worth(a) - worth(b)) || -chrono(a, b);
-    // Most time taken off first; runs with no paired timings sort below any measured difference.
-    const net = (r) => (cmpOf(r)?.matched ? cmpOf(r).without_ms - cmpOf(r).with_ms : -Number.MAX_SAFE_INTEGER);
-    if (order.key === "net") return order.dir * (net(a) - net(b)) || -chrono(a, b);
     return order.dir * chrono(a, b);
   }
   function renderLedger(rows) {
@@ -1421,7 +1431,7 @@
     if (section.hidden) return;
     const names = workflowNames();
     const sorted = rows.slice().sort(sorter);
-    const max = sorted.reduce((m, r) => Math.max(m, cmpOf(r)?.without_ms ?? 0, cmpOf(r)?.with_ms ?? 0), 0);
+    const max = sorted.reduce((m, r) => Math.max(m, cmpOf(r)?.without_ms ?? 0), 0);
     const frag = document.createDocumentFragment();
     for (const r of sorted) {
       frag.append(rowFor(r, max, names));
