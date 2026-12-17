@@ -628,8 +628,9 @@ impl Sources<'_> {
                         .get_blob(hash, &mut bytes, Some(self.deadline))
                         .is_ok()
                     {
-                        proof::Proof::from_shared(&bytes)
-                            .and_then(|(proof, encoded)| encoded.is_none().then_some(proof))
+                        proof::Proof::from_shared(&bytes).and_then(|shared| {
+                            shared.encoded_argv.is_none().then_some(shared.proof)
+                        })
                     } else {
                         None
                     };

@@ -541,15 +541,60 @@ pub fn restore_plan(
     }
 }
 
+/// The verified manifest supplies every object hash and length. A pack is
+/// consecutive file bodies, in ascending order of unique content hash.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct OutputPacks {
+    limit: u64,
+    packs: Vec<OutputPack>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct OutputPack {
+    hash: String,
+    members: usize,
+}
+
+impl OutputPacks {
+    pub(crate) fn valid_for(&self, restore: &Restore) -> bool {
+        self.limit <= crate::pass::MAX_BLOB_SIZE
+            && !self.packs.is_empty()
+            && self.packs.len() as u64 <= restore.entries
+            && self.packs.iter().all(|pack| {
+                pack.members != 0 && pack.members as u64 <= restore.entries && hash_text(&pack.hash)
+            })
+    }
+}
+
+fn hash_text(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+#[cfg(unix)]
+pub(crate) enum SharedTransfer<'a> {
+    Upload,
+    Download(Option<&'a OutputPacks>),
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+pub(crate) struct SharedUpload {
+    pub required: Vec<String>,
+    pub packs: Option<OutputPacks>,
+}
+
 /// Transfer the manifest and its objects through the authenticated relay.
 #[cfg(unix)]
 pub(crate) fn transfer_shared(
     request: RestoreRequest<'_>,
     client: &crate::pass::Client,
-    upload: bool,
+    transfer: SharedTransfer<'_>,
     deadline: Option<std::time::Instant>,
-) -> Result<Vec<String>, SharedTransferError> {
-    unix::transfer_shared(request, client, upload, deadline)
+) -> Result<SharedUpload, SharedTransferError> {
+    unix::transfer_shared(request, client, transfer, deadline)
 }
 
 /// Why a fetch from an outputs relay did not leave a restorable bundle in the local store.
@@ -2760,13 +2805,6 @@ mod unix {
         }
     }
 
-    fn hash_text(value: &str) -> bool {
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }
-
     fn safe_relative_path(path: &str) -> bool {
         !path.is_empty()
             && !path.as_bytes().contains(&0)
@@ -4399,10 +4437,11 @@ mod unix {
     pub(super) fn transfer_shared(
         request: RestoreRequest<'_>,
         client: &crate::pass::Client,
-        upload: bool,
+        transfer: SharedTransfer<'_>,
         deadline: Option<std::time::Instant>,
-    ) -> Result<Vec<String>, SharedTransferError> {
+    ) -> Result<SharedUpload, SharedTransferError> {
         check_deadline(deadline)?;
+        let upload = matches!(transfer, SharedTransfer::Upload);
         let RestoreRequest {
             root,
             proof_store,
@@ -4469,32 +4508,189 @@ mod unix {
             ) {
                 Ok(plan) => {
                     drop(plan);
-                    return Ok(Vec::new());
+                    return Ok(SharedUpload::default());
                 }
                 Err(RestoreError::MissingCas(_)) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut required = BTreeSet::new();
-        if upload {
-            required.insert(hash);
-            transfer_member(&store, client, hash, true, true, deadline)?;
-        }
+        let mut objects = BTreeMap::new();
         for entry in manifest.roots.iter().flat_map(|root| &root.entries) {
             check_deadline(deadline)?;
-            if let Some(hash) = entry
-                .id
-                .strip_prefix("f:")
-                .or_else(|| entry.id.strip_prefix("x:"))
-            {
-                if upload && !required.insert(hash) {
-                    continue;
+            if let Some(size) = entry.size {
+                // The manifest validator requires f: or x: plus a digest for sized entries.
+                let id = &entry.id[2..];
+                if objects.insert(id, size).is_some_and(|prior| prior != size) {
+                    return Err("inconsistent output object sizes".to_owned().into());
                 }
-                transfer_member(&store, client, hash, false, upload, deadline)?;
             }
         }
+        let mut result = SharedUpload::default();
+        if upload {
+            transfer_member(&store, client, hash, true, true, deadline)?;
+            result.required.push(hash.to_owned());
+        }
+
+        // Keep the per-object wire format for small trees and older recordings.
+        // Large files stay independently addressable and deduplicated.
+        const MIN_PACK_MEMBERS: usize = 16;
+        let limit = match transfer {
+            SharedTransfer::Upload
+                if objects
+                    .values()
+                    .filter(|&&n| n <= PACK_MEMBER_LIMIT)
+                    .take(MIN_PACK_MEMBERS)
+                    .count()
+                    == MIN_PACK_MEMBERS =>
+            {
+                Some(PACK_MEMBER_LIMIT)
+            }
+            SharedTransfer::Download(Some(index)) => Some(index.limit),
+            _ => None,
+        };
+        let mut members = Vec::new();
+        for (id, size) in objects {
+            check_deadline(deadline)?;
+            if limit.is_some_and(|max| size <= max) {
+                members.push((id, size as usize));
+            } else if !upload || id != hash {
+                transfer_member(&store, client, id, false, upload, deadline)?;
+                if upload {
+                    result.required.push(id.to_owned());
+                }
+            }
+        }
+        match transfer {
+            SharedTransfer::Upload if !members.is_empty() => {
+                let packs = upload_packs(&store, client, &members, deadline)?;
+                result.required.extend(packs.iter().map(|p| p.hash.clone()));
+                result.packs = Some(OutputPacks {
+                    limit: PACK_MEMBER_LIMIT,
+                    packs,
+                });
+            }
+            SharedTransfer::Download(Some(index)) => {
+                download_packs(&store, client, &members, &index.packs, deadline)?;
+            }
+            _ => {}
+        }
         check_deadline(deadline)?;
-        Ok(required.into_iter().map(str::to_owned).collect())
+        Ok(result)
+    }
+
+    const PACK_MEMBER_LIMIT: u64 = 1024 * 1024;
+    type PackMember<'a> = (&'a str, usize);
+
+    fn upload_packs(
+        store: &Store,
+        client: &crate::pass::Client,
+        mut members: &[PackMember<'_>],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Vec<OutputPack>, SharedTransferError> {
+        const TARGET: usize = 8 * 1024 * 1024;
+        const _: () = assert!(PACK_MEMBER_LIMIT <= TARGET as u64);
+        const _: () = assert!(TARGET as u64 <= crate::pass::MAX_BLOB_SIZE - crate::seal::OVERHEAD);
+        let mut packs = Vec::new();
+        let mut bytes = Vec::new();
+        while !members.is_empty() {
+            let mut len = 0;
+            let mut count = 0;
+            for &(_, size) in members {
+                if len + size > TARGET {
+                    break;
+                }
+                len += size;
+                count += 1;
+            }
+            let (group, rest) = members.split_at(count);
+            members = rest;
+            bytes.resize(len, 0);
+            let mut tail = bytes.as_mut_slice();
+            for &(hash, size) in group {
+                check_deadline(deadline)?;
+                let (part, next) = tail.split_at_mut(size);
+                tail = next;
+                let mut file = store_member(&store.objects, hash, false).map_err(store_error)?;
+                file.read_exact(part).map_err(store_error)?;
+                if file.read(&mut [0]).map_err(store_error)? != 0
+                    || blake3::hash(part).to_hex().as_str() != hash
+                {
+                    return Err("damaged output object".to_owned().into());
+                }
+            }
+            check_deadline(deadline)?;
+            let hash = blake3::hash(&bytes).to_hex().to_string();
+            client
+                .put_blob(&hash, bytes.len() as u64, &mut bytes.as_slice(), deadline)
+                .map_err(|error| error.to_string())?;
+            packs.push(OutputPack {
+                hash,
+                members: count,
+            });
+        }
+        Ok(packs)
+    }
+
+    fn download_packs(
+        store: &Store,
+        client: &crate::pass::Client,
+        mut members: &[PackMember<'_>],
+        packs: &[OutputPack],
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(), SharedTransferError> {
+        let invalid = || SharedTransferError::Failed("damaged shared output pack".into());
+        let total = packs
+            .iter()
+            .try_fold(0usize, |n, p| n.checked_add(p.members));
+        if total != Some(members.len()) {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        for pack in packs {
+            check_deadline(deadline)?;
+            let (group, rest) = members.split_at(pack.members);
+            members = rest;
+            let mut len = 0;
+            let mut missing = Vec::new();
+            for &(hash, size) in group {
+                check_deadline(deadline)?;
+                let start = len;
+                len += size;
+                if len > crate::pass::MAX_BLOB_SIZE as usize {
+                    return Err(invalid());
+                }
+                match store_member(&store.objects, hash, false) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        missing.push((hash, start..len))
+                    }
+                    Err(e) => return Err(store_error(e).into()),
+                }
+            }
+            if missing.is_empty() {
+                continue;
+            }
+            bytes.resize(len, 0);
+            let mut tail = bytes.as_mut_slice();
+            let fetched = client.get_blob(&pack.hash, &mut tail, deadline);
+            check_deadline(deadline)?;
+            fetched.map_err(|error| error.to_string())?;
+            if !tail.is_empty() {
+                return Err(invalid());
+            }
+            for (hash, range) in missing {
+                check_deadline(deadline)?;
+                let part = &bytes[range];
+                if blake3::hash(part).to_hex().as_str() != hash {
+                    return Err(invalid());
+                }
+                let mut staging = temp(&store.tmp).map_err(store_error)?;
+                staging.file.write_all(part).map_err(store_error)?;
+                check_deadline(deadline)?;
+                store.install(staging, hash, false)?;
+            }
+        }
+        Ok(())
     }
 
     fn transfer_member(
@@ -5499,7 +5695,7 @@ mod unix {
                 ),
                 Err(RestoreError::Expired)
             ));
-            for upload in [false, true] {
+            for transfer in [SharedTransfer::Download(None), SharedTransfer::Upload] {
                 assert!(matches!(
                     transfer_shared(
                         RestoreRequest {
@@ -5511,7 +5707,7 @@ mod unix {
                             proof: &proof,
                         },
                         &client,
-                        upload,
+                        transfer,
                         Some(Instant::now() + Duration::from_millis(40)),
                     ),
                     Err(SharedTransferError::Expired)
@@ -5680,7 +5876,7 @@ mod unix {
                     proof: &proof,
                 },
                 &client,
-                true,
+                SharedTransfer::Upload,
                 None,
             );
             assert!(matches!(failed, Err(SharedTransferError::Failed(_))));
@@ -5724,10 +5920,122 @@ mod unix {
                     proof: &proof,
                 },
                 &client,
-                true,
+                SharedTransfer::Upload,
                 None,
             );
             assert!(matches!(local_only, Err(SharedTransferError::LocalOnly(_))));
+        }
+
+        #[test]
+        fn shared_pack_checks_each_slice_and_fetches_only_missing_groups() {
+            use crate::pass::{read_frame, write_frame, Client, Request, Response};
+            use std::os::unix::net::UnixListener;
+            use std::time::{Duration, Instant};
+
+            let fixture = Fixture::new();
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let store =
+                Store::open_mode(&fixture.0, &proof_store, &outputs, false, true, None, None)
+                    .unwrap();
+            let socket = fixture.0.join("pack.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let client = Client::for_test(socket);
+            let hash = |bytes: &[u8]| blake3::hash(bytes).to_hex().to_string();
+            let existing = hash(b"cached");
+            let first = hash(b"file");
+            let second = hash(b"contents");
+            let mut staged = temp(&store.tmp).unwrap();
+            staged.file.write_all(b"cached").unwrap();
+            store.install(staged, &existing, false).unwrap();
+            let members = [
+                (existing.as_str(), 6),
+                (first.as_str(), 4),
+                (second.as_str(), 8),
+            ];
+            let mut packs = [
+                OutputPack {
+                    hash: hash(b"cached"),
+                    members: 1,
+                },
+                OutputPack {
+                    hash: hash(b"filecontents"),
+                    members: 2,
+                },
+            ];
+            let fetch = |packs: &[OutputPack]| {
+                download_packs(
+                    &store,
+                    &client,
+                    &members,
+                    packs,
+                    Some(Instant::now() + Duration::from_secs(3)),
+                )
+            };
+            assert!(matches!(
+                fetch(&packs[..1]),
+                Err(SharedTransferError::Failed(_))
+            ));
+            let server = std::thread::spawn(move || {
+                for body in [
+                    b"Xilecontents".as_slice(),
+                    b"file",
+                    b"filecontents+",
+                    b"filecontents",
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let Request::BlobGet {
+                        hash, offset: 0, ..
+                    } = read_frame(&mut stream).unwrap()
+                    else {
+                        panic!("expected the missing pack");
+                    };
+                    assert_eq!(hash, blake3::hash(body).to_hex().as_str());
+                    write_frame(
+                        &mut stream,
+                        &Response::Blob {
+                            hash,
+                            offset: 0,
+                            total: body.len() as u64,
+                            data: crate::pass::encode_chunk(body),
+                        },
+                    )
+                    .unwrap();
+                }
+            });
+            for bad in [b"Xilecontents".as_slice(), b"file", b"filecontents+"] {
+                packs[1].hash = hash(bad);
+                assert!(matches!(fetch(&packs), Err(SharedTransferError::Failed(_))));
+                assert!(!object(&fixture, b"file").exists());
+                assert!(!object(&fixture, b"contents").exists());
+            }
+            packs[1].hash = hash(b"filecontents");
+            fetch(&packs).unwrap();
+            server.join().unwrap();
+            assert_eq!(fs::read(object(&fixture, b"file")).unwrap(), b"file");
+            assert_eq!(
+                fs::read(object(&fixture, b"contents")).unwrap(),
+                b"contents"
+            );
+            assert!(!fixture.0.join("out").exists());
+        }
+
+        #[test]
+        fn shared_pack_never_queues_a_corrupted_local_member() {
+            let fixture = Fixture::new();
+            captured_roots(&fixture, &[("out", b"local")]);
+            let proof_store = fixture.0.join(".stoop");
+            let outputs = proof_store.join("outputs");
+            let store =
+                Store::open_mode(&fixture.0, &proof_store, &outputs, false, false, None, None)
+                    .unwrap();
+            let client = crate::pass::Client::for_test(fixture.0.join("no-socket"));
+            let hash = blake3::hash(b"local").to_hex().to_string();
+            fs::write(object(&fixture, b"local"), b"wrong").unwrap();
+            assert!(matches!(
+                upload_packs(&store, &client, &[(&hash, 5)], None),
+                Err(SharedTransferError::Failed(reason)) if reason == "damaged output object"
+            ));
         }
 
         #[test]
@@ -5810,7 +6118,7 @@ mod unix {
                     proof: &proof,
                 },
                 &client,
-                false,
+                SharedTransfer::Download(None),
                 deadline,
             );
             let served = server.join().unwrap();
@@ -6437,7 +6745,7 @@ mod unix {
                     proof: &proof,
                 },
                 &client,
-                false,
+                SharedTransfer::Download(None),
                 Some(Instant::now() + Duration::from_millis(200)),
             );
             let _ = release.send(());

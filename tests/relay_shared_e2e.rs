@@ -906,6 +906,83 @@ fn encrypted_cold_store_restores_file_and_log_only_with_valid_evidence() {
     run(&key, "42", false);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn encrypted_many_file_output_crosses_a_cold_relay_in_one_pack() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = FakeService::with_sealing(true);
+    let key = format!("stoopsk1_{}", "A".repeat(43));
+    let script = r#"set -e
+        mkdir output
+        i=0
+        while [ "$i" -lt 650 ]; do
+            printf '%08d' "$i" > "output/$i"
+            i=$((i+1))
+        done
+        printf '%08d' 17 > output/copy
+        chmod +x output/copy
+        : > output/empty
+        printf 'build complete\n'"#;
+    for cold in [false, true] {
+        let runner = Fixture::configured(&server.origin, true, Some(&key));
+        let root = runner.root.join("checkout");
+        fs::create_dir(&root).unwrap();
+        let result = runner
+            .cli()
+            .current_dir(&root)
+            .env("STOOP_PASS_SEALED", "1")
+            .args([
+                "run",
+                "--root",
+                ".",
+                "--restore",
+                "output",
+                "--",
+                "sh",
+                "-c",
+                script,
+            ])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{log}");
+        assert_eq!(log.contains("stoop: skip "), cold, "{log}");
+        assert_eq!(result.stdout, b"build complete\n");
+        if !cold {
+            let flush = runner
+                .cli()
+                .args(["relay", "flush", "--deadline-ms", "10000"])
+                .output()
+                .unwrap();
+            assert!(flush.status.success(), "{log}\n{flush:?}");
+            assert!(
+                String::from_utf8_lossy(&flush.stdout).contains("published 1, failed 0, pending 0"),
+                "{log}\n{flush:?}"
+            );
+            // Manifest, file pack, log, pathset, proof. An upload per file
+            // would exhaust the relay's open-file budget before publication.
+            assert_eq!(server.sealed_uploads.load(Ordering::Acquire), 5);
+        }
+        for i in 0..650 {
+            assert_eq!(
+                fs::read_to_string(root.join(format!("output/{i}"))).unwrap(),
+                format!("{i:08}")
+            );
+        }
+        assert_eq!(fs::read(root.join("output/copy")).unwrap(), b"00000017");
+        assert_ne!(
+            fs::metadata(root.join("output/copy"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+        assert!(fs::read(root.join("output/empty")).unwrap().is_empty());
+    }
+}
+
 #[test]
 fn fixed_token_replays_logs_and_outputs_in_cold_stores() {
     let service = FakeService::start();
