@@ -1029,21 +1029,19 @@ jobs:
             }
         };
         let active = select(&entries, evidence);
-        for plan in [&active] {
-            assert_eq!(
-                plan.log[0]["entry"]["commands"],
-                json!([
-                    {"key": entries[0].legs[0].commands[0], "ms":0},
-                    {"key":"sh-second","ms":null}
-                ])
-            );
-            assert!(plan.log[1]["entry"]["commands"].is_null());
-            assert!(plan
-                .summary
-                .contains("unknown (missing recorded durations)"));
-            assert!(!plan.summary.contains(", recorded "));
-            assert!(!plan.outputs.contains("\"ms\""));
-        }
+        assert_eq!(
+            active.log[0]["entry"]["commands"],
+            json!([
+                {"key": entries[0].legs[0].commands[0], "ms":0},
+                {"key":"sh-second","ms":null}
+            ])
+        );
+        assert!(active.log[1]["entry"]["commands"].is_null());
+        assert!(active
+            .summary
+            .contains("unknown (missing recorded durations)"));
+        assert!(!active.summary.contains(", recorded "));
+        assert!(!active.outputs.contains("\"ms\""));
         assert_eq!(active.log[0]["entry"]["decision"], "skip");
         assert_eq!(active.report["what_if"], false);
         assert_eq!(active.log[0]["what_if"], false);

@@ -1331,7 +1331,7 @@ fn forced_restore_with_unreadable_store_runs_without_a_match() {
     for switch in ["STOOP_FULL", "STOOP_SHADOW"] {
         let work = restore_fixture(script, &["out"]);
         let proof_path = work.0.join(".stoop/proofs/capture.json");
-        let proof_before = fs::read(&proof_path).unwrap();
+        assert!(proof_path.is_file());
         fs::write(work.0.join("counter/fail"), b"fail").unwrap();
         let lock = work.0.join(".stoop/outputs/v1/lock");
         fs::remove_file(&lock).unwrap();
@@ -1345,15 +1345,11 @@ fn forced_restore_with_unreadable_store_runs_without_a_match() {
         );
         assert_eq!(fs::read(work.0.join("counter/runs")).unwrap(), b"xx");
         assert!(!err.contains("stoop: would skip"), "{switch}: {err}");
-        if switch == "STOOP_FULL" {
-            assert!(
-                !proof_path.exists(),
-                "forced failure left a reusable proof: {err}"
-            );
-        } else {
-            assert!(!err.contains("stoop: dropped "), "{switch}: {err}");
-            assert_eq!(fs::read(proof_path).unwrap(), proof_before);
-        }
+        assert!(
+            !proof_path.exists(),
+            "{switch}: forced failure left a reusable proof: {err}"
+        );
+        assert!(err.contains("stoop: dropped 1 proofs"), "{switch}: {err}");
     }
 }
 
