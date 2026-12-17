@@ -134,7 +134,7 @@ See [CI recipes](https://stoop.build/docs/ci.html) for planning, trust limits an
 
 ### Proofs across refs
 
-Managed passes for GitHub Actions are pre-release and the service is not yet active. The planned closed pilot lets admitted repositories share passes without operating infrastructure. Saved outputs and replay logs are encrypted for holders of the repository's CI secret; the service operator receives operational metadata but cannot read their contents without that key. See [managed setup and trust](https://stoop.build/docs/ci.html#managed-passes).
+The [managed passes pilot](https://stoop.build/docs/ci.html#managed-passes) is limited to approved GitHub repositories. Stoop runs the service. Your runners encrypt saved outputs and replay logs before upload. The service receives metadata but can't read those files without your repository's CI key.
 
 With the artifact relay, a merge queue can use the pass a pull request just earned. In a private repository the Action shares a successful command through a GitHub artifact as soon as it records the proof. There is no minimum run time. The same command on another branch can skip if its inputs still match, even in a different job or workflow. A changed source file, relevant environment variable or probe still runs the command.
 

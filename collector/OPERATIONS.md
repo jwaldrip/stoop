@@ -4,6 +4,8 @@ The main-branch deployment rail runs for pushes that change collector inputs aft
 
 ## Shared passes setup
 
+For the closed [managed passes pilot](https://stoop.build/docs/ci.html#managed-passes), configure only the approved repository's GitHub Actions workflow and CI key. The following infrastructure steps are for operators running their own service.
+
 Use a Google Cloud project you control. The service stores the pass index in Firestore and verified proofs, path lists, files and replay logs in a private Cloud Storage bucket. Use the service and CLI from the same release (0.19.0 or newer). You do not need the metrics collector or its repository setup script.
 
 Provision these resources in your project's infrastructure pipeline:
@@ -68,7 +70,11 @@ collector/terraform/owner-setup.sh passes-verify stoop-metrics 423865385875 stoo
 
 `passes-print` is read-only. `passes-apply` creates the `stoop-metrics-passes-run` service account and `stoop-metrics-passes` bucket only when absent. The bucket uses Standard storage in `us-central1`, uniform access, public-access prevention, disabled soft delete, a one-day staging lifecycle, and an eight-day verified-object custom-time lifecycle. It grants that account `roles/storage.objectUser` on the bucket and database-scoped `roles/datastore.user`. It grants `roles/iam.serviceAccountUser` to `stoop-metrics-deploy-apply` on the passes account and `roles/iam.serviceAccountTokenCreator` to the passes account on itself. It verifies these boundaries before setting the `STOOP_PASSES_PROVISIONED` repository variable. `passes-verify` checks them again. It does not read or replace the collector owner secret.
 
-CI adds Firestore TTL policies independently of owner setup. After setup, a qualifying main-branch collector deployment creates the `stoop-passes` Cloud Run service with sharing off and verifies its revision and disabled response. Provisioning alone does not deploy the service. The separate `STOOP_PASSES_ENABLED` repository variable defaults to false. Activation is a separate operator decision after review and release: set it to true and let the normal collector deployment run. To roll back, set it to false and run the same deployment path. The live workflow checks authenticated read admission with a random sealed namespace without publishing a pass or requiring a repository encryption key.
+CI adds Firestore TTL policies independently of owner setup. After setup, a qualifying main-branch collector deployment creates the `stoop-passes` Cloud Run service with sharing off and verifies its revision and disabled response. Provisioning alone does not deploy the service.
+
+For the hosted pilot, verify the signed release, the moving `v0` tag and the disabled revision before setting `STOOP_PASSES_ENABLED=true`. This repository variable defaults to false. It takes effect only on a collector deployment from `main`. Check that the serving revision uses the intended image, requires sealed objects, and returns 401 with `Cache-Control: no-store` to an anonymous lookup. Before onboarding a repository, require `Verify published managed relay read` to succeed in the downstream workflow. It uses the released binary and a fresh encrypted namespace without publishing a pass or reading any customer's key.
+
+To disable sharing, set `STOOP_PASSES_ENABLED=false` and use the same deployment path. Confirm the route returns 410 with `Cache-Control: no-store`. Leave provisioning enabled.
 
 The service trusts the job. It cannot tell stoop from other code running as the job's user. Its boundaries include verified GitHub repository claims, cross-repository isolation, the pinned allowlist, size and rate limits, create-only objects, integrity verification and expiry. In sealed mode, saved outputs and replay logs are encrypted by the client with a repository secret unavailable to the service. A repository's own authorized jobs can publish or contest its passes.
 
