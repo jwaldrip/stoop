@@ -7,10 +7,12 @@ import (
 	"io"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 	"github.com/jwaldrip/stoop/collector/internal/oidc"
 )
 
@@ -122,6 +124,78 @@ func decode(w http.ResponseWriter, r *http.Request, target any) bool {
 		return false
 	}
 	return true
+}
+
+// candidateCheckout is a response-only projection of verified producer claims.
+// It is never persisted or included in find responses.
+type candidateCheckout struct {
+	SHA   string `json:"sha"`
+	JobID string `json:"job_id"`
+}
+
+type candidateProducerResponse struct {
+	Producer
+	PRCheckout *candidateCheckout `json:"pr_checkout,omitempty"`
+}
+
+type candidateResponse struct {
+	Pass
+	Pathset    Pathset                     `json:"pathset"`
+	Content    string                      `json:"content"`
+	Producers  []candidateProducerResponse `json:"producers,omitempty"`
+	PRCheckout *candidateCheckout          `json:"pr_checkout,omitempty"`
+}
+
+type candidatePageResponse struct {
+	Candidates []candidateResponse `json:"candidates"`
+	NextCursor *string             `json:"next_cursor"`
+}
+
+var (
+	prMergeRefPattern = regexp.MustCompile(`^refs/pull/[1-9][0-9]*/merge$`)
+	prWorkflowPattern = regexp.MustCompile(`^[^/@]+/[^/@]+/\.github/workflows/[^/@]+\.ya?ml$`)
+	prActorPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]*(\[bot\])?$`)
+	prSHAPattern      = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	positiveIDPattern = regexp.MustCompile(`^[1-9][0-9]*$`)
+)
+
+func checkoutForOrigin(origin Origin, tenant string) *candidateCheckout {
+	if origin.Provider != ciauth.GitHub || origin.Issuer != "https://token.actions.githubusercontent.com" ||
+		origin.RepositoryID != tenant || origin.Event != "pull_request" ||
+		!prActorPattern.MatchString(origin.Actor) || strings.EqualFold(origin.Actor, "dependabot[bot]") ||
+		!prMergeRefPattern.MatchString(origin.Ref) || !prSHAPattern.MatchString(origin.SHA) ||
+		origin.SHA != origin.WorkflowSHA || !positiveIDPattern.MatchString(origin.JobID) {
+		return nil
+	}
+	if _, err := strconv.ParseUint(origin.JobID, 10, 64); err != nil {
+		return nil
+	}
+	workflow, ref, ok := strings.Cut(origin.ConfigRef, "@")
+	if !ok || ref != origin.Ref || !prWorkflowPattern.MatchString(workflow) ||
+		(origin.JobWorkflowRef != "" && origin.JobWorkflowRef != origin.ConfigRef) {
+		return nil
+	}
+	return &candidateCheckout{SHA: origin.SHA, JobID: origin.JobID}
+}
+
+func sealedCandidatePage(page CandidatePage, tenant string) candidatePageResponse {
+	result := candidatePageResponse{NextCursor: page.NextCursor}
+	if page.Candidates != nil {
+		result.Candidates = make([]candidateResponse, 0, len(page.Candidates))
+	}
+	for _, candidate := range page.Candidates {
+		row := candidateResponse{
+			Pass: candidate.Pass, Pathset: candidate.Pathset, Content: candidate.Content,
+			PRCheckout: checkoutForOrigin(candidate.Origin, tenant),
+		}
+		for _, producer := range candidate.Producers {
+			row.Producers = append(row.Producers, candidateProducerResponse{
+				Producer: producer, PRCheckout: checkoutForOrigin(producer.Origin, tenant),
+			})
+		}
+		result.Candidates = append(result.Candidates, row)
+	}
+	return result
 }
 
 func respond(w http.ResponseWriter, value any, err error) {
@@ -288,7 +362,11 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			cursor = *req.Cursor
 		}
 		page, err := h.Index.Candidates(ctx, repo, req.Key, cursor, now)
-		respond(w, page, err)
+		if h.Sealed && err == nil {
+			respond(w, sealedCandidatePage(page, repo), nil)
+		} else {
+			respond(w, page, err)
+		}
 	case "/v1/passes:find":
 		var req struct {
 			Key    string  `json:"key"`

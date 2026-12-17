@@ -9617,6 +9617,7 @@ mod tests {
             let expected_key = key.to_owned();
             let candidate = crate::pass::Candidate {
                 pass,
+                pr_checkout: None,
                 producers: Vec::new(),
                 pathset: crate::pass::PathsetRef {
                     id: pathset.id,
