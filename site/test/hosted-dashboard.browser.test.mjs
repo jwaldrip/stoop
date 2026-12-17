@@ -129,16 +129,39 @@ function record(o) {
   // o.price, when given, makes a version 2 record: the share of saved time with a rate, and that rate
   // in millionths of a dollar per minute. Without it the record is version 1, all of it unpriced.
   const cost = o.price ? priceOf(savings, o.price) : undefined;
+  // A version 2 record also times its commands without Stoop and with it, unless o.compare is false:
+  // each command with a known duration is paired, and the record sums the pairs.
+  const commands = cost && o.commands && o.compare !== false ? o.commands.map(paired) : o.commands ?? null;
+  const comparison = cost && o.compare !== false ? compareOf(totals, savings, commands, o.compare) : undefined;
   return {
     v: cost ? 2 : 1, mode: o.mode ?? "public",
     run: {
       id: o.id, attempt: o.attempt ?? 1, workflow_id: o.workflowId, head_sha: commit(o.id), event: o.event, ref_kind: o.ref,
       pr_number: o.pr ?? null, started_at: o.start, updated_at: o.start + 540, conclusion: o.conclusion ?? "success",
     },
-    totals, savings, commands: o.commands ?? null, truncated: o.truncated ?? false,
+    totals, savings, commands, truncated: o.truncated ?? false,
     branch: o.branch ?? null, workflow: o.workflow ?? null,
     ...(cost ? { cost } : {}),
+    ...(comparison ? { comparison } : {}),
   };
+}
+function paired(c) {
+  if (c.decision === "skip" && c.prior_ms !== null) return { ...c, without_ms: c.prior_ms, with_ms: (c.lookup_ms ?? 0) + 120 };
+  if (c.decision === "run" && c.ms !== null) return { ...c, without_ms: c.ms, with_ms: c.ms + 40 };
+  return c;
+}
+// Without a command list, the pairs are the record's own: every skipped or exited command's saving on
+// top of what Stoop spent, and the commands that ran at their own durations plus the check.
+function compareOf(totals, savings, commands, given) {
+  if (given) return given;
+  if (commands) {
+    const pairs = commands.filter((c) => Object.hasOwn(c, "without_ms"));
+    return { without_ms: pairs.reduce((a, c) => a + c.without_ms, 0), with_ms: pairs.reduce((a, c) => a + c.with_ms, 0), matched: pairs.length, unmatched: commands.length - pairs.length };
+  }
+  const matched = totals.skipped + totals.exited_early + totals.ran;
+  if (!matched) return { without_ms: 0, with_ms: 0, matched: 0, unmatched: savings.unknown };
+  const spent = matched * 300 + totals.ran * 50;
+  return { without_ms: savings.realized_ms + totals.command_ms + spent, with_ms: totals.command_ms + spent + totals.lookup_ms, matched, unmatched: savings.unknown };
 }
 function priceOf(savings, { share, rate }) {
   const priced = Math.floor(savings.realized_ms * share);
@@ -202,6 +225,8 @@ function runs() {
     // Every ninth record is version 1 (no price); the rest mix Namespace-rated, free public GitHub-hosted
     // and partly unpriced runs.
     if (i % 9 !== 4) o.price = { share: i % 5 === 0 ? 0.6 : 1, rate: i % 7 === 0 ? 0 : i % 2 ? 4000 : 2000 };
+    // Some version 2 records come from a reporter before the comparison.
+    if (i % 11 === 3) o.compare = false;
     if (i === 120) Object.assign(o, { ref: "pull_request", event: "pull_request", pr: 777, branch: HOSTILE, workflowId: 404, workflow: `${HOSTILE} \u2028 & co` });
     if (i === 115) Object.assign(o, { ref: "pull_request", event: "pull_request", pr: null });
     if (i === 110) { Object.assign(o.totals, { skipped: 0, exited_early: 0, ran: commands }); Object.assign(o.savings, { post_launch_ms: 0, planner_ms: 0, unknown: 2 }); }
@@ -227,6 +252,11 @@ const NEWER = record({
   totals: { tracked: 5, commands: 10, skipped: 4, ran: 6, command_ms: 90000, lookup_ms: 700, runner_ms: 3000000 },
   savings: { post_launch_ms: 240000 },
 });
+// A 300 ms skip on a runner at $0.002 a minute: ten millionths of a dollar, never shown as $0.00.
+const TINY = record({
+  id: 7000999101, start: T0 + 86400, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
+  totals: { tracked: 1, commands: 1, skipped: 1, lookup_ms: 40 }, savings: { post_launch_ms: 300 }, price: { share: 1, rate: 2000 },
+});
 const FRESH = page([NEWER, ...PAGE1.slice(0, 83)], "c3-fresh");
 const PRIVATE = ALL.slice(118, 121).map((r) => ({ ...r, mode: "private", branch: r.branch === HOSTILE ? "feature/private" : r.branch, workflow: "CI" }));
 // A current history: the shadow setting is gone, so no record in view carries an estimate.
@@ -243,11 +273,18 @@ const FIXTURES = {
   empty: page([], null),
   reserved: page(PAGE1.slice(0, 12), null, { repo: RESERVED_REPO }),
   reservedRun: page([PAGE1[3]], null, { repo: RESERVED_REPO }),
+  uncompared: page(PAGE1.filter((r) => r.v === 1).slice(0, 8), null),
+  tiny: page([TINY], null),
+  free: page([{ ...TINY, cost: { ...TINY.cost, usd_micros: 0 } }], null),
 };
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 const realized = (rows) => rows.reduce((a, r) => a + r.savings.realized_ms, 0);
 const costMicros = (rows) => rows.reduce((a, r) => a + (r.v === 2 ? r.cost.usd_micros : 0), 0);
 const unpricedMs = (rows) => rows.reduce((a, r) => a + (r.v === 2 ? r.cost.unpriced_ms : r.savings.realized_ms), 0);
+const fmtN = (n) => new Intl.NumberFormat("en-US").format(n);
+const compared = (rows) => rows.filter((r) => r.comparison);
+const sumOf = (rows, key) => compared(rows).reduce((a, r) => a + r.comparison[key], 0);
+const msOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.ms ?? NaN), selector);
 const microsOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.micros ?? NaN), selector);
 const unique = (rows) => [...new Map(rows.map((r) => [keyOf(r), r])).values()];
 
@@ -416,6 +453,20 @@ test("the history page draws its totals under its own policy, asking for nothing
     (r.savings.realized_ms > 0 && (r.v === 1 || r.cost.priced_ms === 0)));
   assert.equal(await run(cdp, () => document.getElementById("attention").textContent), String(flagged.length));
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list a")].map((a) => a.getAttribute("href"))), ["#ledger?gaps=1", "#ledger?unpriced=1"]);
+  // Without Stoop and with Stoop: the summed pairs of every record that carries them, on one scale.
+  assert.ok(compared(PAGE1).length && compared(PAGE1).length < PAGE1.length);
+  assert.equal(await msOf(cdp, "#cmp-without"), sumOf(PAGE1, "without_ms"));
+  assert.equal(await msOf(cdp, "#cmp-with"), sumOf(PAGE1, "with_ms"));
+  assert.equal(await msOf(cdp, "#cmp-net"), sumOf(PAGE1, "without_ms") - sumOf(PAGE1, "with_ms"));
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#compare .pl")].map((l) => l.textContent)), ["Without Stoop", "With Stoop"]);
+  const widths = await run(cdp, () => [...document.querySelectorAll("#compare .pf")].map((f) => Math.round(f.getBoundingClientRect().width)));
+  assert.ok(widths[0] > widths[1] && widths[1] > 0, `common scale: ${widths}`);
+  assert.equal(await run(cdp, () => document.getElementById("cmp-cover").textContent),
+    `${fmtN(sumOf(PAGE1, "matched"))} of ${fmtN(sumOf(PAGE1, "matched") + sumOf(PAGE1, "unmatched"))} commands paired; ${PAGE1.length - compared(PAGE1).length} runs with no pairs`);
+  assert.match(await run(cdp, () => document.getElementById("cmp-pct").textContent), /^[0-9<>]+% less than without Stoop$/);
+  assert.equal(await exactOf(cdp, ".tally [data-metric='without-ms']"), sumOf(PAGE1, "without_ms"));
+  // The words "before" and "after" no longer name what Stoop did.
+  assert.doesNotMatch(await run(cdp, () => document.getElementById("main").innerText), /\b(before|after) jobs\b/i);
   // Every outside link is GitHub's, for this repository, or the stoop site; every other link stays on
   // this repository's canonical path or in this page.
   const hrefs = await run(cdp, () => [...document.querySelectorAll("a[href]")].map((a) => a.getAttribute("href")));
@@ -753,10 +804,16 @@ test("a run opens with its links, jobs, evidence and command timing", async () =
   assert.equal(detail.facts["Exited early"], String(r.totals.exited_early));
   assert.equal(detail.facts["Without a recorded duration"], String(r.savings.unknown));
   assert.equal(detail.commands, 12);
-  // The heaviest command comes first; a duration that was never recorded says so.
-  const heaviest = r.commands.slice().sort((a, b) => Math.max(b.ms ?? 0, b.prior_ms ?? 0) - Math.max(a.ms ?? 0, a.prior_ms ?? 0))[0];
+  // The heaviest command comes first, with its own pair; a command without both timings says so.
+  const weight = (c) => Math.max(c.without_ms ?? 0, c.with_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
+  const heaviest = r.commands.slice().sort((a, b) => weight(b) - weight(a) || a.cmd.localeCompare(b.cmd))[0];
   assert.equal(detail.first[0], heaviest.cmd.slice(0, 12));
-  assert.ok(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.textContent.includes("not recorded"), key));
+  assert.deepEqual(await run(cdp, (k) => [...document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelectorAll(".cmd-table thead th")].map((th) => th.textContent), key),
+    ["Command digest", "Outcome", "Without Stoop", "With Stoop", "Difference"]);
+  assert.ok(r.commands.some((c) => !Object.hasOwn(c, "without_ms")) && await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelector(".cmd-table").textContent.includes("not paired"), key));
+  // The run's own comparison sits above its facts, on its own scale.
+  const own = await run(cdp, (k) => [...document.querySelector(`#rows tr.run[data-key="${k}"]`).nextElementSibling.querySelectorAll(".cmp-facts .pval")].map((v) => Number(v.dataset.ms)), key);
+  assert.deepEqual(own, [r.comparison.without_ms, r.comparison.with_ms]);
   await shot(cdp, "history-run-open");
   // Without command detail, or with an empty list, the panel says which.
   await press(cdp, `#rows tr.run[data-key="${keyOf(ALL[95])}"] .toggle`);
@@ -776,6 +833,11 @@ test("zero, unknown and unavailable stay distinct in the ledger", async () => {
   const cell = (r, c) => run(cdp, (k, col) => document.querySelector(`#rows tr.run[data-key="${k}"] .${col}`).textContent, keyOf(r), c);
   assert.equal(await cell(ALL[110], "c-saved"), "Avoided 0 s+ 2 untimed");
   assert.equal(await cell(ALL[105], "c-saved"), "Avoided 0 s");
+  // Untimed savings are not measured, not free; a record with no pairs is not paired, not zero.
+  assert.equal(await cell(ALL[110], "c-cost"), "Est. cost Not measured");
+  assert.match(await cell(ALL[110], "c-cmp"), /more$/);
+  assert.equal(await cell(PAGE1.find((r) => r.v === 1), "c-cmp"), "Not paired");
+  assert.equal(await cell(PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0), "c-cost"), "Est. cost No price");
   assert.match(await cell(ALL[105], "c-gaps"), /No gaps|not fully read/);
   assert.match(await cell(ALL[110], "c-gaps"), /2 untimed/);
   assert.match(await cell(ALL[90], "c-source"), /Branch name not available/);
@@ -803,8 +865,12 @@ test("the cost needs no input: there is no price field, and runs sort by their e
   assert.equal(await microsOf(cdp, "#cost"), costMicros(PAGE1), "sorting changes no total");
   assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost .num`).textContent, shown[0]),
     new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: top.cost.usd_micros < 1e6 ? 4 : 2 }).format(top.cost.usd_micros / 1e6));
+  // By the comparison: most time taken off first, runs with no pairs last.
+  await press(cdp, "#runs .sort[data-sort='net']");
+  const nets = (await keysShown(cdp)).map((k) => PAGE1.find((r) => keyOf(r) === k)).map((r) => (r.comparison?.matched ? r.comparison.without_ms - r.comparison.with_ms : -Infinity));
+  assert.deepEqual(nets, nets.slice().sort((a, b) => b - a));
   const unpricedRow = PAGE1.find((r) => r.v === 1 && r.savings.realized_ms > 0);
-  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`).textContent, keyOf(unpricedRow)), "Est. cost Not priced");
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .c-cost`).textContent, keyOf(unpricedRow)), "Est. cost No price");
   // A partly priced run says how much of its time the figure covers, and draws that share.
   const partRow = PAGE1.find((r) => r.v === 2 && r.cost.priced_ms > 0 && r.cost.unpriced_ms > 0);
   const part = await run(cdp, (k) => {
@@ -865,7 +931,9 @@ test("a run page is that attempt's own page, one step from every run", async () 
   const { cdp, problems, logged, requests } = await open(pages.single, url);
   await clean(cdp, problems, logged, requests);
   assert.equal(await exactOf(cdp, "#saved"), SINGLE.savings.realized_ms);
-  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "estimated command time avoided in this run attempt");
+  assert.equal(await run(cdp, () => document.getElementById("saved-note").textContent), "jobs not launched plus commands skipped");
+  // The attempt's own page leads with its own comparison.
+  assert.deepEqual([await msOf(cdp, "#cmp-without"), await msOf(cdp, "#cmp-with")], [SINGLE.comparison.without_ms, SINGLE.comparison.with_ms]);
   assert.deepEqual(await run(cdp, () => ["overview", "where", "trend", "ledger", "worth"].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true]);
   assert.equal(await run(cdp, () => document.getElementById("attempt").hidden), false);
   assert.equal(await run(cdp, () => document.getElementById("title").textContent), `Run ${SINGLE.run.id}, attempt 1`);
@@ -951,13 +1019,41 @@ test("a history with no shadow estimate shows no shadow label, key, column, line
   assert.doesNotMatch(seen.text, /shadow/i);
   assert.doesNotMatch(seen.days, /shadow/i);
   assert.doesNotMatch(seen.labels, /shadow/i);
-  assert.deepEqual([seen.drawn, seen.headers, seen.span, seen.shown], [0, 7, "7", 0]);
+  assert.deepEqual([seen.drawn, seen.headers, seen.span, seen.shown], [0, 8, "8", 0]);
   // The same page with older records that hold one shows it, marked historical and apart.
   const old = await open(pages.history);
   await clean(old.cdp, old.problems, old.logged, old.requests);
   assert.equal(await run(old.cdp, () => document.querySelector("#runs th.c-shadow").hidden), false);
   assert.match(await run(old.cdp, () => document.getElementById("tally").textContent), /Historical shadow estimate/);
   assert.equal(await exactOf(old.cdp, "#saved"), realized(PAGE1), "the estimate stays out of the total");
+});
+
+test("records with no pairs say the comparison is unavailable and keep their observed time", async () => {
+  const rows = FIXTURES.uncompared.rows;
+  const { cdp, problems, logged, requests } = await open(pages.uncompared);
+  await clean(cdp, problems, logged, requests);
+  assert.equal(await run(cdp, () => document.getElementById("compare").dataset.state), "none");
+  assert.equal(await run(cdp, () => document.getElementById("cmp-net").textContent), "Comparison unavailable");
+  assert.equal(await run(cdp, () => document.getElementById("cmp-cover").textContent), "these records carry no paired timings");
+  assert.equal(await run(cdp, () => document.querySelectorAll("#compare .pair").length), 0);
+  assert.equal(await exactOf(cdp, "#saved"), realized(rows));
+  assert.equal(await run(cdp, () => document.getElementById("cost").textContent), "No price");
+  assert.equal(await run(cdp, () => document.getElementById("cost-note").textContent), "older records carry no price");
+  await shot(cdp, "history-uncompared");
+});
+
+test("a tiny priced estimate never reads as $0.00, and a zero estimate is never called free", async () => {
+  const tiny = await open(pages.tiny);
+  await clean(tiny.cdp, tiny.problems, tiny.logged, tiny.requests);
+  assert.equal(TINY.cost.usd_micros, 10);
+  assert.equal(await run(tiny.cdp, () => document.getElementById("cost").textContent), "<$0.0001");
+  assert.equal(await run(tiny.cdp, () => document.querySelector("#rows tr.run .c-cost .num").textContent), "<$0.0001");
+  const free = await open(pages.free);
+  await clean(free.cdp, free.problems, free.logged, free.requests);
+  assert.equal(await run(free.cdp, () => document.getElementById("cost").textContent), "$0.00");
+  const note = await run(free.cdp, () => document.getElementById("cost-note").textContent);
+  assert.equal(note, "rounds to $0, a free rate or under a millionth");
+  assert.doesNotMatch(await run(free.cdp, () => document.getElementById("main").innerText), /free GitHub|nothing saved/i);
 });
 
 test("an empty history says so and draws nothing else", async () => {

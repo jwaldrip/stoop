@@ -30,12 +30,16 @@
     <figure class="plate" aria-hidden="true"><img src="data:image/webp;base64,__DASHBOARD_FOG__" alt="" width="800" height="533"></figure>
     <div class="intro">
       <h1 id="title">__DASHBOARD_REPO__</h1>
-      <p class="lede" id="lede">Estimated command time Stoop avoided in this repository's CI, run by run.</p>
+      <p class="lede" id="lede">The same CI commands timed without Stoop and with it, run by run.</p>
       <ul class="run-context" id="context" hidden></ul>
+    </div>
+    <div class="compare" id="compare" hidden>
+      <h2 class="tile-k" id="compare-h">The same commands, without Stoop and with Stoop</h2>
+      <div class="compare-body" id="compare-body"></div>
     </div>
     <div class="tiles" id="tiles" hidden>
       <div class="tile t-saved">
-        <h2 class="tile-k">Time saved</h2>
+        <h2 class="tile-k">Time avoided</h2>
         <p class="figure" id="figure" hidden><span class="big" id="saved"></span></p>
         <p class="unit" id="saved-note"></p>
         <div class="spark" id="spark" aria-hidden="true"></div>
@@ -107,7 +111,7 @@
     <h2 id="trend-h">Over time</h2>
     <div class="charts">
       <figure class="chart" id="chart-days">
-        <figcaption><span class="cap">Avoided to date, by day</span> <span class="key"><span class="sw planner"></span>before jobs <span class="sw post"></span>after jobs<span data-shadow hidden> <span class="sw shadow"></span>shadow, not added</span></span></figcaption>
+        <figcaption><span class="cap">Avoided to date, by day</span> <span class="key"><span class="sw planner"></span>jobs not launched <span class="sw post"></span>commands skipped<span data-shadow hidden> <span class="sw shadow"></span>shadow, not added</span></span></figcaption>
         <div class="plot" id="plot-days"></div>
         <p class="readout" id="readout-days"></p>
         <details class="data">
@@ -116,7 +120,7 @@
         </details>
       </figure>
       <figure class="chart" id="chart-runs">
-        <figcaption><span class="cap">Avoided per run attempt</span> <span class="key"><span class="sw planner"></span>before <span class="sw post"></span>after <span data-shadow hidden><span class="sw shadow"></span>shadow </span><span class="sw gap"></span>evidence gap</span></figcaption>
+        <figcaption><span class="cap">Avoided per run attempt</span> <span class="key"><span class="sw planner"></span>not launched <span class="sw post"></span>skipped <span data-shadow hidden><span class="sw shadow"></span>shadow </span><span class="sw gap"></span>evidence gap</span></figcaption>
         <div class="plot" id="plot-runs"></div>
         <p class="readout" id="readout-runs"></p>
       </figure>
@@ -134,6 +138,7 @@
             <th scope="col" class="c-run">Run</th>
             <th scope="col" class="c-source">Source and workflow</th>
             <th scope="col" class="c-result">Result</th>
+            <th scope="col" class="c-cmp"><button type="button" class="sort" data-sort="net">Without / with Stoop</button></th>
             <th scope="col" class="c-cost"><button type="button" class="sort" data-sort="cost">Est. cost</button></th>
             <th scope="col" class="c-saved"><button type="button" class="sort" data-sort="saved">Avoided</button></th>
             <th scope="col" class="c-shadow" data-shadow hidden>Historical shadow</th>
@@ -179,7 +184,8 @@
     <details class="notes" id="how">
       <summary>How this is figured</summary>
       <dl>
-        <div><dt>Estimated cost avoided</dt><dd>Each job's saved time is priced on the runner that recorded it, from that job's own runner and the published per-minute rate on rate sheet stoop-rates/1, then added up. GitHub-hosted runners are free for public repositories and priced at GitHub's list rate for private ones. Namespace runners are priced at their prepaid rate. Self-hosted, larger and unrecognised runners are left unpriced, and records published before prices existed count as not priced. Included minutes, discounts and per-job rounding are not modelled. No runner labels or names reach this service: only the totals.</dd></div>
+        <div><dt>Without Stoop and with Stoop</dt><dd>The same commands timed both ways and summed. Without Stoop is how long each would take run in full: its own duration when it ran, or the recorded duration its proof or the planner relied on. With Stoop is how long Stoop actually took: the run itself, the check and restore or replay of a skip, the part run before an early exit, and nothing for a job the planner left out. Only commands with both timings count, on both sides; the rest are listed as not paired, never as zero. These are summed command times, not job or workflow wall time, and more time with Stoop is shown as such.</dd></div>
+        <div><dt>Estimated cost avoided</dt><dd>An estimate, not a bill. Each job's saved time is priced on the runner that recorded it, from that job's own runner and the published per-minute rate on rate sheet stoop-rates/1, then added up. For a job the planner left out, the runner is read from the label the job declared, so its rate is inferred. GitHub-hosted runners are free for public repositories and priced at GitHub's list rate for private ones. Namespace runners are priced at their prepaid rate. Self-hosted, larger and unrecognised runners are left unpriced, and records published before prices existed carry no price. A positive estimate under a hundredth of a cent shows as less than that, and an estimate of $0 may be a free rate or rounding. Included minutes, discounts and per-job rounding are not modelled. No runner labels or names reach this service: only the totals.</dd></div>
         <div class="rates"><dt>Published rates</dt><dd><table class="rate-table"><thead><tr><th scope="col">Runner</th><th scope="col">Private</th><th scope="col">Public</th></tr></thead><tbody>
           <tr><th scope="row">GitHub-hosted Linux x64</th><td>$0.006/min</td><td>free</td></tr>
           <tr><th scope="row">GitHub-hosted Linux arm64</th><td>$0.005/min</td><td>free</td></tr>
@@ -190,7 +196,7 @@
           <tr><th scope="row">Namespace Linux amd64 4x8</th><td>$0.004/min</td><td>$0.004/min</td></tr>
           <tr><th scope="row">Any other runner</th><td>not priced</td><td>not priced</td></tr>
         </tbody></table></dd></div>
-        <div><dt>Command time avoided</dt><dd>An estimate of how long the work that did not run would have taken: commands Stoop skipped after their jobs launched, each counted as its recorded duration less what the skip itself took, plus jobs or commands its planner left out before launch, timed by their recorded durations. It is not runner time and not elapsed workflow time: jobs run side by side and wait on each other, so no workflow is claimed to have finished sooner by this much.</dd></div>
+        <div><dt>Command time avoided</dt><dd>An estimate of how long the work that did not run would have taken, counted on its own and not the difference between the two bars: commands skipped inside jobs that ran, each counted as its recorded duration less what the skip itself took, plus jobs or commands the planner did not launch, timed by their recorded durations. It is not runner time and not elapsed workflow time: jobs run side by side and wait on each other, so no workflow is claimed to have finished sooner by this much.</dd></div>
         <div data-shadow hidden><dt>Historical shadow estimate</dt><dd>Some older records hold an estimate from a planner setting Stoop no longer has: what it would have left out of runs whose jobs ran anyway. It appears only when such records are in view, on its own, and is never added to the time avoided. A command it would have left out that was also skipped inside its job is counted once, as a skip.</dd></div>
         <div><dt>Zero and unknown</dt><dd>A run shows 0 s when its timed avoidance came to nothing. Skips or omissions without a recorded duration are counted as gaps beside that figure: their time is unknown, so it is left out of every total rather than counted as zero. Planner receipts that could not be matched to a job (unverified) or that disagreed (conflicts) are left out the same way.</dd></div>
         <div><dt>No net figure</dt><dd>What each skip cost (its lookup, restore and replay) is already taken out of that skip's figure, which never goes below zero. Proof lookups for commands that then ran are a cost these records do not separate from the rest, so lookup time is shown beside the totals and nothing is subtracted from them.</dd></div>

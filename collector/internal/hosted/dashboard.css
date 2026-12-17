@@ -134,6 +134,33 @@ button { cursor: pointer; }
 .lede { margin: 0.35rem 0 0; font-size: 0.9375rem; color: var(--soft); max-width: 34em; }
 .run-context { display: flex; flex-wrap: wrap; gap: 0.3rem 1.2rem; margin: 0.6rem 0 0; padding: 0; list-style: none; font-size: 0.875rem; }
 .run-context li { overflow-wrap: anywhere; }
+/* Without Stoop and with Stoop: two bars on one zero and one scale. Without is the pale full bar; with
+   is the slate one, and the dashed span after it is the time Stoop took off (copper when it added). */
+.compare {
+  padding: 0.85rem 1.1rem 0.95rem; background: color-mix(in srgb, var(--sheet) 95%, transparent);
+  border: 1px solid var(--line); border-top: 3px solid var(--deep);
+}
+.compare .tile-k { margin-bottom: 0.55rem; }
+.compare-body { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: 0.6rem 2rem; align-items: center; }
+.compare[data-state="none"] .compare-body { grid-template-columns: minmax(0, 1fr); }
+.pair { display: grid; gap: 0.5rem; }
+.pr { display: grid; grid-template-columns: 7.5rem minmax(0, 1fr) 6.5rem; align-items: center; gap: 0.9rem; }
+.pl { font-weight: 600; font-size: 0.9375rem; white-space: nowrap; }
+.pt { position: relative; height: 1.35rem; background: var(--none); }
+.pf { position: absolute; left: 0; top: 0; bottom: 0; width: var(--w, 0%); }
+.wo .pf { background: color-mix(in srgb, var(--gap) 45%, var(--none)); box-shadow: inset 0 0 0 1px var(--rule); }
+.wi .pf { background: var(--post); }
+.gain { position: absolute; top: 0; bottom: 0; left: var(--a); width: calc(var(--b) - var(--a)); border: 1.5px dashed var(--post); border-left: 0; }
+.gain.added { border-color: var(--shadow); background: color-mix(in srgb, var(--shadow) 22%, transparent); }
+.pval { font: 600 1.0625rem/1.2 var(--text); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.pair.small .pr { grid-template-columns: 6.6rem minmax(0, 1fr) 5.5rem; gap: 0.7rem; }
+.pair.small .pt { height: 0.85rem; }
+.pair.small .pl, .pair.small .pval { font-size: 0.875rem; }
+.result .figure { margin: 0; }
+.result .big.added { color: var(--shadow); }
+.cover { display: grid; gap: 0.3rem; margin: 0.55rem 0 0; font-size: 0.8125rem; color: var(--soft); }
+.cover .meter { grid-area: auto; margin: 0; }
+.tiles .big { font-size: clamp(1.9rem, 3vw, 2.6rem); }
 .tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.8rem; }
 .tile {
   position: relative; min-width: 0; padding: 0.8rem 1rem 0.85rem;
@@ -308,6 +335,7 @@ button { cursor: pointer; }
 #runs > tbody > tr > td { padding: 0.7rem 0.6rem 0.7rem 0; border-bottom: 1px solid var(--line); vertical-align: top; }
 #runs .c-saved, #runs .c-shadow, #runs .c-cost { text-align: right; }
 #runs th.c-saved, #runs th.c-shadow, #runs th.c-cost { text-align: right; }
+#runs .c-cmp .na { font-style: normal; }
 #runs .c-saved .num, #runs .c-shadow .num, #runs .c-cost .num, #runs .c-cost .na, #runs .c-run a, #runs .c-result, #runs .c-when { white-space: nowrap; }
 #runs .c-cost .na { font-style: normal; }
 #runs .c-run > a { font-weight: 500; }
@@ -337,6 +365,19 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
 .res-mark.success::before { background: var(--post); }
 .res-mark.failure::before, .res-mark.timed_out::before, .res-mark.startup_failure::before { background: var(--fail); }
 .res-mark.cancelled::before, .res-mark.skipped::before { background: transparent; border: 1.5px solid var(--gap); }
+.duo { display: grid; gap: 2px; min-width: 7.5rem; }
+.delta { font-size: 0.875rem; white-space: nowrap; }
+.added { color: var(--shadow); }
+.duo-wo, .duo-wi { display: block; height: 5px; width: var(--w, 0%); min-width: 1px; }
+.duo-wo { background: color-mix(in srgb, var(--gap) 45%, var(--none)); box-shadow: inset 0 0 0 1px var(--rule); margin-top: 0.25rem; }
+.duo-wi { background: var(--post); }
+.diff { min-width: 8rem; }
+.diff .duo-wo, .diff .duo-wi { margin-left: auto; height: 4px; max-width: 7rem; }
+.cmp-facts { margin-top: 1.1rem; max-width: 46rem; }
+.cmp-facts h4 { margin: 0 0 0.5rem; font-size: 0.9375rem; font-weight: 600; }
+.cmp-facts p { margin: 0.45rem 0 0; font-size: 0.875rem; }
+.cmp-line b { font-weight: 600; }
+#runs .c-cmp { min-width: 8.5rem; }
 .cov { display: block; width: 3.5rem; height: 3px; margin: 0.4rem 0 0 auto; background: linear-gradient(90deg, var(--deep) var(--w, 0%), var(--none) var(--w, 0%)); }
 .mini { display: block; height: 4px; margin: 0.35rem 0 0 auto; width: var(--w, 0%); min-width: 0; background: linear-gradient(90deg, var(--planner) var(--split, 0%), var(--post) var(--split, 0%)); }
 .mini.zero { width: 0; }
@@ -422,6 +463,15 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   .band .plate { width: 78%; bottom: auto; height: 7.5rem; }
   .intro h1 { font-size: 1.6rem; }
   .lede { font-size: 0.875rem; }
+  .compare { padding: 0.65rem 0.8rem 0.75rem; }
+  .compare-body { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; }
+  .pr { grid-template-columns: 6.4rem minmax(0, 1fr) 4.9rem; gap: 0.55rem; }
+  .pl { font-size: 0.8125rem; }
+  .pval { font-size: 0.875rem; }
+  .pt { height: 1rem; }
+  .result { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 0.1rem 0.7rem; }
+  .result .unit { margin: 0; }
+  .result .cover { grid-column: 1 / -1; margin-top: 0.25rem; }
   .tiles { grid-template-columns: minmax(0, 1fr); gap: 0.45rem; }
   .tile {
     display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "k fig" "note fig" "list list" "meter meter";
@@ -468,10 +518,14 @@ tr.run.open td:first-child { box-shadow: inset 3px 0 0 var(--cere); }
   #runs thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #runs tr.run {
     display: grid; grid-template-columns: minmax(0, 1fr) max-content; column-gap: 1rem;
-    grid-template-areas: "when saved" "source cost" "run result" "gaps gaps";
+    grid-template-areas: "when saved" "cmp cmp" "source cost" "run result" "gaps gaps";
     padding: 0.7rem 0; border-bottom: 1px solid var(--line);
   }
-  #runs.with-shadow tr.run { grid-template-areas: "when saved" "source cost" "run result" "shadow gaps"; }
+  #runs.with-shadow tr.run { grid-template-areas: "when saved" "cmp cmp" "source cost" "run result" "shadow gaps"; }
+  #runs .c-cmp { grid-area: cmp; min-width: 0; padding: 0.15rem 0 0.25rem; }
+  #runs .c-cmp .duo { grid-template-columns: max-content minmax(0, 1fr); column-gap: 0.7rem; align-items: center; }
+  #runs .c-cmp .delta { grid-row: 1 / 3; }
+  #runs .c-cmp .duo-wo { margin-top: 0; }
   #runs tr.run td { display: block; padding: 0.1rem 0; border: 0; background: none; }
   #runs tr.run.open { background: var(--sheet); box-shadow: inset 3px 0 0 var(--cere); padding-left: 0.6rem; }
   #runs tr.run.open td:first-child { box-shadow: none; }

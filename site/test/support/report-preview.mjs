@@ -59,6 +59,8 @@ const CI_RUNNERS = ["github-linux-x64", "namespace-linux-amd64-2x4", "namespace-
 const RELEASE_RUNNERS = ["github-macos", "github-macos", "github-macos", "github-linux-x64"];
 // The newest records carry a price; older ones were published before prices and count as unpriced.
 const PRICED_FROM = 170;
+// Of those, the newest also carry the comparison; the few before it came from a reporter without one.
+const COMPARED_FROM = 150;
 const BRANCHES = ["feature/eyrie-sync", "fix/flaky-upload-test", "docs/runbook-links", "deps/bump-serde", "feature/cache-warmup", "fix/queue-timeout",
   "feature/ledger-export", "chore/lint-rules", "feature/offline-mode", "fix/date-parsing", "perf/shard-tests", "feature/webhook-retries"];
 // How likely a command is skipped, and how many jobs the planner leaves out, for each kind of run.
@@ -84,15 +86,31 @@ function measure(kind, jobs, conclusion) {
   // Saved time by runner class; null holds time on a runner with no published rate.
   const byClass = new Map();
   const credit = (j, ms) => byClass.set(runners[j], (byClass.get(runners[j]) ?? 0) + ms);
+  // The same commands timed without Stoop and with it, from the values above: a command's own duration
+  // or the recorded one it relied on, against what Stoop spent. Unknown timings stay unpaired.
+  const cmp = { without_ms: 0, with_ms: 0, matched: 0, unmatched: 0 };
+  const pair = (cmd, without, spent) => {
+    cmd.without_ms = without;
+    cmd.with_ms = spent;
+    cmp.without_ms += without;
+    cmp.with_ms += spent;
+    cmp.matched += 1;
+  };
   let wall = 0;
   jobs.forEach((job, j) => {
     if (j >= jobs.length - leaveOut) {
       t.not_run += 1;
-      if (chance(0.06)) s.unknown += 1;
-      else {
-        const ms = job.reduce((a, sec) => a + sec * 1000, 0) + between(30000, 90000);
+      if (chance(0.06)) {
+        s.unknown += 1;
+        cmp.unmatched += job.length;
+      } else {
+        const commandsMs = job.reduce((a, sec) => a + sec * 1000, 0);
+        const ms = commandsMs + between(30000, 90000);
         s.planner_ms += ms;
         credit(j, ms);
+        // A job left out runs nothing with Stoop; its commands count at their recorded durations.
+        cmp.without_ms += commandsMs;
+        cmp.matched += job.length;
       }
       return;
     }
@@ -118,6 +136,7 @@ function measure(kind, jobs, conclusion) {
         t.ran += 1;
         t.command_ms += prior;
         jobMs += prior;
+        pair(cmd, prior, prior + lookup);
       } else if (decision === "early") {
         cmd.ms = between(300, 2500);
         cmd.prior_ms = prior;
@@ -126,15 +145,19 @@ function measure(kind, jobs, conclusion) {
         s.post_launch_ms += Math.max(0, prior - cmd.ms - lookup);
         credit(j, Math.max(0, prior - cmd.ms - lookup));
         jobMs += cmd.ms;
+        pair(cmd, prior, cmd.ms + lookup);
       } else if (decision === "skip") {
         t.skipped += 1;
-        if (chance(0.03)) s.unknown += 1;
-        else {
+        if (chance(0.03)) {
+          s.unknown += 1;
+          cmp.unmatched += 1;
+        } else {
           cmd.prior_ms = prior;
           s.post_launch_ms += Math.max(0, prior - lookup);
           credit(j, Math.max(0, prior - lookup));
+          pair(cmd, prior, lookup + between(60, 520));
         }
-      }
+      } else cmp.unmatched += 1;
       jobMs += lookup;
       commands.push(cmd);
     });
@@ -144,7 +167,8 @@ function measure(kind, jobs, conclusion) {
   if (conclusion === "failure") t.failed = Math.min(1, t.ran);
   t.jobs = t.tracked + t.partial + t.unavailable + t.untracked + t.not_run + t.pending;
   s.realized_ms = s.planner_ms + s.post_launch_ms;
-  return { totals: t, savings: s, commands, byClass, wall: Math.max(wall, 60000) };
+  if (!cmp.matched) cmp.without_ms = cmp.with_ms = 0;
+  return { totals: t, savings: s, commands, byClass, comparison: cmp, wall: Math.max(wall, 60000) };
 }
 
 // The cost the reporter would publish for a run in a repository of this visibility: each class's saved
@@ -160,6 +184,7 @@ function costFor(byClass, realized, visibility) {
   return { rates: "stoop-rates/1", usd_micros: usd, priced_ms: priced, unpriced_ms: realized - priced, projected_usd_micros: 0, projected_priced_ms: 0, projected_unpriced_ms: 0 };
 }
 const CLASSES = new Map();
+const COMPARISONS = new Map();
 
 function history() {
   const END = Date.UTC(2026, 11, 15, 21) / 1000;
@@ -219,6 +244,7 @@ function history() {
       totals: m.totals, savings: m.savings, commands: m.commands, truncated: false, branch: e.branch, workflow,
     };
     CLASSES.set(row, m.byClass);
+    COMPARISONS.set(row, m.comparison);
     rows.push(row);
   }
   return rows.reverse().slice(0, 200);
@@ -228,9 +254,12 @@ function history() {
 const ROWS = history();
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 // Each view prices the same runs for its own visibility: GitHub-hosted time is free in public.
-const as = (mode) => ROWS.map((r, i) => (i < PRICED_FROM
-  ? { ...r, v: 2, mode, cost: costFor(CLASSES.get(r), r.savings.realized_ms, mode) }
-  : { ...r, mode }));
+const unpaired = (commands) => commands.map(({ without_ms, with_ms, ...c }) => c);
+const as = (mode) => ROWS.map((r, i) => {
+  if (i >= PRICED_FROM) return { ...r, mode, commands: unpaired(r.commands) };
+  const row = { ...r, v: 2, mode, cost: costFor(CLASSES.get(r), r.savings.realized_ms, mode) };
+  return i < COMPARED_FROM ? { ...row, comparison: { ...COMPARISONS.get(r) } } : { ...row, commands: unpaired(r.commands) };
+});
 const page = (mode, rows, next) => ({ schema: "stoop.hosted.history/1", repo: REPO, mode, rows, next });
 const pages = {};
 for (const mode of ["public", "private"]) {
