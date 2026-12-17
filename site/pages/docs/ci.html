@@ -1,8 +1,8 @@
 <!--meta {"title": "CI recipes", "description": "Share passes in CI using managed or customer-operated storage.", "lede": "A fresh runner can reuse a check that passed on a different machine. The runner still checks the inputs before it skips.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
 <h2 id="shape">Set up CI</h2>
-<p>Start with the <a href="getting-started.html#ci">GitHub setup action</a> to use Actions cache and artifacts. <a href="#managed-passes">Managed passes</a> are pre-release and the service is not yet active. You can also <a href="#shared-passes">operate a pass service</a> for the provider recipes below.</p>
+<p>The <a href="getting-started.html#ci">GitHub setup action</a> uses Actions cache and artifacts by default. Approved repositories can use <a href="#managed-passes">managed passes</a> instead. You can also <a href="#shared-passes">operate a pass service</a> for the provider recipes below.</p>
 <p>No job needs Git push access for these recipes. Keep deploys, publishing and other steps with external effects outside Stoop.</p>
-<p class="note">Use Stoop 0.19.0 or later on both the runner and the service for these recipes. Older clients can publish a proof without the log a fresh runner needs to replay it.</p>
+<p class="note">Managed passes require Stoop 0.21.0 or later. If you run your own service, use Stoop 0.19.0 or later on both the runner and the service. Older clients can publish a proof without the log a fresh runner needs to replay it.</p>
 <div class="note warn">
   <p><strong>Limit who can write.</strong> A proof lets a later run skip a check. Only trusted jobs should publish proofs. Check who can write to the cache or service before you use it.</p>
 </div>
@@ -41,7 +41,7 @@
 
 <p>The <code>v0</code> action tag moves to each verified v0 release. Pin a specific release commit SHA for stricter supply-chain control.</p>
 <h2 id="managed-passes">Managed passes for GitHub Actions</h2>
-<p>Managed sharing is pre-release and the service is not yet active or publicly available. The planned closed pilot uses a Stoop-operated service; customers do not deploy or operate infrastructure. Admission is limited to the existing allowlist. Managed mode supports trusted GitHub Actions jobs; GitLab CI, CircleCI and Buildkite can use a customer-operated service below.</p>
+<p>Stoop runs the pass service for a closed pilot of approved GitHub repositories. With Stoop 0.21.0 or later, trusted Actions jobs can share matching passes across branches and pull requests. You only configure CI. For GitLab CI, CircleCI and Buildkite, use the <a href="#shared-passes">self-hosted instructions</a>.</p>
 <p>On an eligible repository, preview setup with <code>stoop ci setup --shared-passes managed</code>. Add <code>--write</code> to apply workflow changes and create the repository's <code>STOOP_SECRET_KEY</code> CI secret if setup can establish that it is absent. Setup refuses indeterminate secret states and does not intentionally overwrite an existing key. Initialize from one trusted administrator session at a time: GitHub's secret API is an upsert, so concurrent initializations are not atomic. Preview and <code>--check</code> make no writes. Losing the key makes previously encrypted data unreadable.</p>
 <p>For a custom planner workflow, <code>stoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO</code> initializes the secret without reading or changing workflows. The same single-administrator and existing-secret safeguards apply.</p>
 <pre><code>permissions:
@@ -57,7 +57,7 @@ steps:
       STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}
   - shell: stoop sh {0}
     run: cargo test</code></pre>
-<p>This configuration requires a release that includes managed sharing and service activation; the moving <code>v0</code> tag alone does not enable it. The action handles the relay and scopes the key to its setup step. Never pass the key as an action input, command argument or job-wide environment variable.</p>
+<p>The <code>v0</code> tag follows the latest 0.x release. It does not enroll a repository. The action starts the relay and flushes pending uploads when the job ends. Give the key only to the setup step as shown above. Never pass it as an action input, command argument or job-wide environment variable.</p>
 <p>Eligible jobs are trusted pushes, same-repository pull requests and merge groups whose identities the action verifies. Forks, Dependabot, <code>pull_request_target</code>, unknown and other untrusted jobs run checks without sharing or cache use. A missing or malformed key on an eligible managed request fails setup. Service or network unavailability runs checks without shared publishing. Managed mode does not fall back to Git sync, peer artifacts or Actions caches.</p>
 <p>Output files and replay logs are encrypted before upload and can be read by holders of the repository's CI secret, not the service operator without it. The service still receives operational metadata, including repository identity, timing, hashes and pass index information. Local job files are plaintext and same-user processes can use the relay socket. See <a href="privacy.html#passes">shared pass privacy</a>.</p>
 <h2 id="shared-passes">Customer-operated pass service</h2>
