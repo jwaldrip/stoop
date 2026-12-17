@@ -42,6 +42,8 @@ Docs pages share a few reading components, styled under `.prose` in `static/styl
 
 A link to a heading or a `dt` by its `id` marks where it lands with the cere yellow.
 
+A docs page opens on its title, its lede, its contents and its first task. Its photograph (`image` and `alt` in the meta header) is set across the whole column just before one `h2`, at the turn between the page's topics, so a link to that heading lands on its words with the photograph above. `BREAKS` in `build.mjs` names that heading for each page, for example `github-actions` on the CI recipes. The build fails when a page with an image has no entry or no `h2` with that id. Pick a heading that starts below the first screen at 1440 by 900, so the photograph never sits above the first task.
+
 `.github/workflows/pages.yml` builds the site and runs the tests on pull requests that touch it, and deploys it to GitHub Pages from `main`.
 
 Each release version bump in `Cargo.toml` must add a matching `Released in <version>` section to `pages/docs/roadmap.html` in the same PR. The roadmap test checks the current package version.

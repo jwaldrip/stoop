@@ -67,12 +67,12 @@
 :root[data-theme="dark"] .shot img,
 :root[data-theme="dark"] .flock img,
 :root[data-theme="dark"] .fog img,
-:root[data-theme="dark"] .plate figure img { filter: brightness(0.62) saturate(0.85) hue-rotate(-6deg); }
+:root[data-theme="dark"] .prose .break img { filter: brightness(0.62) saturate(0.85) hue-rotate(-6deg); }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .shot img,
   :root:not([data-theme="light"]) .flock img,
   :root:not([data-theme="light"]) .fog img,
-  :root:not([data-theme="light"]) .plate figure img { filter: brightness(0.62) saturate(0.85) hue-rotate(-6deg); }
+  :root:not([data-theme="light"]) .prose .break img { filter: brightness(0.62) saturate(0.85) hue-rotate(-6deg); }
 }
 
 /* Theme switch */
@@ -195,21 +195,27 @@ p { margin: 0 0 1em; }
 .rail li a[aria-current="page"]::before { color: var(--ink); }
 .rail li a:hover { color: var(--ink); }
 .rail .out { margin-top: 2rem; font-size: 0.95rem; display: grid; gap: 0.5rem; }
-.page { min-width: 0; }
-.plate { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 0.85fr); align-items: end; border-bottom: 1px solid var(--line); }
-.plate-text { padding: 3.5rem clamp(1.25rem, 4vw, 4rem) 2.5rem; }
+.page { --gutter: clamp(1.25rem, 4vw, 4rem); min-width: 0; }
+/* The masthead: the chapter's title and what it covers, and nothing between them and the
+   first task. The chapter's photograph sits further down, at the turn between topics. */
+.plate { border-bottom: 1px solid var(--line); }
+.plate-text { padding: 3.5rem var(--gutter) 2.5rem; }
 .plate h1 { font-size: clamp(2.6rem, 1.4rem + 3vw, 4.6rem); font-weight: 800; font-variation-settings: "opsz" 96; line-height: 0.98; margin-bottom: 1rem; }
 .plate .lede { font-size: 1.25rem; line-height: 1.5; margin: 0; color: var(--soft); max-width: 30em; }
-.plate figure { margin: 0; height: 100%; }
-.plate figure img { width: 100%; height: 100%; min-height: 17rem; max-height: 24rem; object-fit: cover; }
 
 /* The page: running prose held to a comfortable line; structures (tables, code, notes,
    steps, facts and reference entries) and section rules take the full column, and the
    page's own contents sit beside it when there is room. */
 .leaf { display: grid; grid-template-columns: minmax(0, 52rem); }
-.prose { padding: 2.75rem clamp(1.25rem, 4vw, 4rem) 5rem; min-width: 0; container-type: inline-size; }
+.prose { padding: 2.75rem var(--gutter) 5rem; min-width: 0; container-type: inline-size; }
 .prose > * { max-width: var(--measure); }
-.prose > :is(table, pre, .code, .next, h2, .note, ol.steps, dl:not(.plain)) { max-width: none; }
+.prose > :is(table, pre, .code, .next, h2, .note, ol.steps, dl:not(.plain), .break) { max-width: none; }
+
+/* The chapter's photograph: one plate across the whole column, set before the heading it
+   opens, so a link to that heading lands on the words and the plate stays above. */
+.prose > .break { margin: 3.4rem calc(-1 * var(--gutter)) 0; }
+.prose > .break img { width: 100%; height: auto; }
+.prose > .break + h2 { --lead: 0; margin-top: 2.4rem; padding-top: 0; border-top: 0; }
 .prose p, .prose li, .prose dd { line-height: 1.7; }
 .prose a { text-decoration-color: color-mix(in srgb, currentColor 40%, transparent); }
 .prose a:hover { text-decoration-color: var(--cere); }
@@ -289,7 +295,7 @@ p { margin: 0 0 1em; }
 .status { font-size: 0.875rem; line-height: 1.6; font-family: var(--mono); color: var(--soft); }
 /* The page's contents. Narrow and middle widths fold it into a disclosure above the text;
    wide screens hold it open beside the text. Each h2 entry carries its h3s, set in. */
-.toc { margin: 1.6rem clamp(1.25rem, 4vw, 4rem) 0; border: 1px solid var(--line); border-radius: 4px; background: var(--sky-deep); }
+.toc { margin: 1.6rem var(--gutter) 0; border: 1px solid var(--line); border-radius: 4px; background: var(--sky-deep); }
 .toc > summary { display: flex; align-items: center; gap: 0.6rem; padding: 0.75rem 1rem; list-style: none; cursor: pointer; font-weight: 600; color: var(--ink); }
 .toc > summary::-webkit-details-marker { display: none; }
 .toc > summary::after {
@@ -374,9 +380,6 @@ p { margin: 0 0 1em; }
   .rail .out { margin-top: 0.8rem; display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 1.5rem; }
   .rail .out .theme-toggle { margin-top: 0; }
   .rail .out a { padding: 0.5rem 0; }
-  .plate { grid-template-columns: minmax(0, 1fr); }
-  .plate figure { order: -1; }
-  .plate figure img { max-height: 15rem; min-height: 0; }
   .plate-text { padding-top: 2.2rem; }
 }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

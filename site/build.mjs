@@ -104,6 +104,23 @@ const SUMMARY = {
   roadmap: "Where stoop is going and what has shipped.",
 };
 
+// Where each chapter's photograph sits: before the h2 that turns the page to its second
+// topic, so a page opens on its title, contents and first task, and the photograph marks
+// the turn. A docs page with an image must name its heading here; the build fails if the
+// name is missing or no h2 on the page has that id.
+const BREAKS = {
+  "getting-started": "manage",
+  "how-it-works": "compare",
+  environment: "stored",
+  ci: "github-actions",
+  cli: "options",
+  stoopignore: "defaults",
+  "blind-spots": "platform",
+  faq: "node",
+  privacy: "totals",
+  roadmap: "shipped",
+};
+
 // The agent guide is written and owned separately (site/static/AGENTS.md). It is copied
 // verbatim, and it is read here for llms-full.txt, the twin list and the WebMCP index.
 const GUIDE = {
@@ -204,9 +221,14 @@ function docsPage(slug, meta, body) {
   const next = DOCS[i + 1];
   const rail = DOCS.map(([s, t]) =>
     `<li><a href="${s}.html"${s === slug ? ' aria-current="page"' : ""}>${t}</a></li>`).join("\n        ");
-  const img = meta.image
-    ? `<figure><img src="${root}images/${meta.image}.webp" srcset="${root}images/${meta.image}-800.webp 800w, ${root}images/${meta.image}.webp 1536w" sizes="(max-width: 900px) 100vw, 40vw" alt="${meta.alt}" width="1536" height="1024" data-chrome-lightbox></figure>`
-    : "";
+  let content = body.trim();
+  if (meta.image) {
+    const name = BREAKS[slug];
+    const at = name ? content.indexOf(`<h2 id="${name}">`) : -1;
+    if (at < 0) throw new Error(`docs/${slug}.html has a photograph, so BREAKS must name an h2 on the page to place it before${name ? `; there is no <h2 id="${name}">` : ""}`);
+    const figure = `<figure class="break"><img src="${root}images/${meta.image}.webp" srcset="${root}images/${meta.image}-800.webp 800w, ${root}images/${meta.image}.webp 1536w" sizes="(max-width: 900px) 100vw, (max-width: 1199px) calc(100vw - 17rem), 52rem" alt="${meta.alt}" width="1536" height="1024" loading="lazy" decoding="async" data-chrome-lightbox></figure>`;
+    content = `${content.slice(0, at)}${figure}\n${content.slice(at)}`;
+  }
   // The page's contents: each h2 with the h3s under it. Wide screens show the list beside
   // the text; narrower ones fold it into a disclosure above the text, closed until opened.
   const sections = [];
@@ -261,12 +283,11 @@ function docsPage(slug, meta, body) {
         <h1>${meta.title}</h1>
         <p class="lede">${meta.lede}</p>
       </div>
-      ${img}
     </header>
     <div class="leaf">
       ${toc}
       <article class="prose">
-${body.trim()}
+${content}
         <nav class="next" aria-label="Pages">
           ${prev ? `<a class="prev-page" rel="prev" href="${prev[0]}.html"><span aria-hidden="true">←</span> ${prev[1]}</a>` : `<a class="prev-page" href="${root}index.html"><span aria-hidden="true">←</span> stoop</a>`}
           ${next ? `<a class="next-page" rel="next" href="${next[0]}.html">${next[1]} <span aria-hidden="true">→</span></a>` : ""}
