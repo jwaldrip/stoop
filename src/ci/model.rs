@@ -850,6 +850,19 @@ fn safe_setup_expression(expr: &str) -> bool {
     true
 }
 
+fn managed_setup(step: &Value) -> bool {
+    step["uses"]
+        .as_str()
+        .is_some_and(|uses| uses.starts_with("jwaldrip/stoop@"))
+        && step.pointer("/with/shared-passes") == Some(&json!("managed"))
+        && step["env"] == json!({"STOOP_SECRET_KEY": "${{ secrets.STOOP_SECRET_KEY }}"})
+}
+
+fn valid_setup_action_ref(kind: &str, reference: &str) -> bool {
+    (kind == "jwaldrip/stoop" && reference == "v0")
+        || (reference.len() == 40 && reference.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn setup_value_safe(value: &Value) -> bool {
     match value {
         Value::String(s) => {
@@ -1044,8 +1057,15 @@ fn neutral_steps(
         }) {
             return Err("conditional or non-blocking step".into());
         }
+        let values_safe = if managed_setup(step) {
+            fields
+                .iter()
+                .all(|(key, value)| key == "env" || setup_value_safe(value))
+        } else {
+            setup_value_safe(step)
+        };
         if !optional_lookup
-            && (!setup_value_safe(step)
+            && (!values_safe
                 || step["if"]
                     .as_str()
                     .is_some_and(|s| !safe_setup_expression(s)))
@@ -1063,8 +1083,8 @@ fn neutral_steps(
                 return Err("unmodeled setup or external effect".into());
             }
             let (kind, pin) = uses.rsplit_once('@').ok_or("unversioned action")?;
-            if pin.len() != 40 || !pin.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err("setup must use immutable action pins".into());
+            if !valid_setup_action_ref(kind, pin) {
+                return Err("setup must use immutable action pins (or jwaldrip/stoop@v0)".into());
             }
             if kind == "actions/checkout" {
                 if !checkout && step.get("if").is_some() {
@@ -1110,8 +1130,12 @@ fn neutral_steps(
                                 | "mode"
                                 | "relay-retention-days"
                                 | "github-token"
+                                | "shared-passes"
                         )
                     })
+                    || inputs
+                        .get("shared-passes")
+                        .is_some_and(|v| v != "managed" || !managed_setup(step))
                     || step["with"].get("mode").is_some_and(|m| {
                         if m == "on" || m == "" {
                             return false;
@@ -1340,9 +1364,8 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
                 return Err("action after the command".into());
             }
             let (kind, pin) = uses.split_once('@').ok_or("unversioned action")?;
-            if step.get("env").is_some()
-                || pin.len() != 40
-                || !pin.bytes().all(|b| b.is_ascii_hexdigit())
+            if (step.get("env").is_some() && !managed_setup(step))
+                || !valid_setup_action_ref(kind, pin)
             {
                 return Err(
                     "setup must use immutable action pins without environment overrides".into(),
@@ -1379,8 +1402,11 @@ fn eligible(context: &JobContext<'_>, legs: &mut [Leg]) -> Result<(), String> {
                                         | "mode"
                                         | "relay-retention-days"
                                         | "github-token"
+                                        | "shared-passes"
                                 )
                             })
+                            || m.get("shared-passes")
+                                .is_some_and(|v| v != "managed" || !managed_setup(step))
                     }) {
                         return Err("unsupported Stoop configuration".into());
                     }
@@ -1671,6 +1697,49 @@ mod tests {
     }
 
     const TEST: &str = "on: push\njobs:\n  unit:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - name: Run\n        run: cargo test\n";
+
+    #[test]
+    fn managed_v0_is_eligible_with_or_without_neutral_setup() {
+        let source = TEST.replace(
+            "      - name: Run\n        run: cargo test",
+            "      - uses: jwaldrip/stoop@v0\n        with:\n          scope: unit\n          shared-passes: managed\n        env:\n          STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}\n      - name: Run\n        run: cargo test\n        shell: stoop sh {0}",
+        );
+        let runners = BTreeMap::new();
+        let supplied = BTreeMap::new();
+        for neutral in [BTreeSet::new(), BTreeSet::from(["unit".to_owned()])] {
+            for (text, eligible) in [
+                (source.clone(), true),
+                (
+                    source.replace(
+                        "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+                        "actions/checkout@v0",
+                    ),
+                    false,
+                ),
+                (
+                    source.replace("jwaldrip/stoop@v0", "jwaldrip/stoop@v1"),
+                    false,
+                ),
+                (
+                    source.replace("secrets.STOOP_SECRET_KEY", "secrets.OTHER"),
+                    false,
+                ),
+            ] {
+                let workflow =
+                    crate::gha::workflow::parse(".github/workflows/test.yml", &text).unwrap();
+                let entries =
+                    planning_inventory(&workflow, "planner", &supplied, None, &runners, &neutral)
+                        .unwrap();
+                let entry = entries.iter().find(|entry| entry.id == "unit").unwrap();
+                assert_eq!(
+                    entry.reason.is_none() && entry.legs.iter().all(|leg| leg.unresolved.is_none()),
+                    eligible,
+                    "{:?}",
+                    entry.reason
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_name_is_not_work_and_runner_only_settings_are_not_known_at_setup() {

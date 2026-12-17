@@ -61,6 +61,7 @@ type Envelope struct {
 	DurationMS    *uint64 `json:"duration_ms"`
 	RepairLogless bool    `json:"repair_logless,omitempty"`
 	logConfirmed  bool
+	sealed        bool
 }
 type Pass struct {
 	Signature   string  `json:"signature" firestore:"signature"`
@@ -69,10 +70,16 @@ type Pass struct {
 	ContestedBy *Origin `json:"contested_by" firestore:"contested_by"`
 }
 
+type Producer struct {
+	Origin    Origin `json:"origin" firestore:"origin"`
+	ProofHash string `json:"proof_hash" firestore:"proof_hash"`
+}
+
 type Candidate struct {
 	Pass
-	Pathset Pathset `json:"pathset"`
-	Content string  `json:"content"`
+	Pathset   Pathset    `json:"pathset"`
+	Content   string     `json:"content"`
+	Producers []Producer `json:"producers,omitempty"`
 }
 
 type CandidatePage struct {

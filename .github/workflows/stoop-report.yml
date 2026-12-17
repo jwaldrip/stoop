@@ -24,7 +24,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: jwaldrip/stoop/ci-report@693eaf374bf1d0f9f5a8ad78bb7f83ef196282c1 # v0.20.0
+      - uses: jwaldrip/stoop/ci-report@v0
         with:
           publish: public
           publish-commands: 'true'

@@ -137,21 +137,57 @@ class AdmissionTest(unittest.TestCase):
                 self.assertEqual(gate.main(), 1)
             self.assertIn("Proof blocked:", (root / "summary").read_text())
 
-    def test_workflow_executes_only_admitted_sha_and_build_scope(self):
+    def test_workflow_uses_published_client_only_for_admitted_enabled_service(self):
         text = Path(__file__).with_name("workflows").joinpath("pass-live-proof.yml").read_text()
-        headers = list(re.finditer(r"(?m)^  (gate|build|publish|reuse|sharing_off):\n", text))
+        headers = list(re.finditer(r"(?m)^  (gate|route):\n", text))
         sections = {match.group(1): text[match.end():headers[index + 1].start() if index + 1 < len(headers) else len(text)]
                     for index, match in enumerate(headers)}
         self.assertIn("ref: ${{ github.sha }}", sections["gate"])
-        self.assertIn("ref: ${{ needs.gate.outputs.sha }}", sections["build"])
-        self.assertIn("ref: ${{ needs.gate.outputs.sha }}", sections["publish"])
-        self.assertIn("- *checkout", sections["reuse"])
-        self.assertIn("- *checkout", sections["sharing_off"])
+        route = sections["route"]
+        self.assertIn("needs: gate", route)
+        self.assertIn("needs.gate.outputs.deploy == 'true'", route)
+        self.assertIn("ref: ${{ needs.gate.outputs.sha }}", route)
+        self.assertIn("attestations: read", route)
+        self.assertIn("id-token: write", route)
+        self.assertIn("off:410)", route)
+        self.assertIn("grep -qi '^cache-control: no-store'", route)
+        self.assertIn("on:401)", route)
+        disabled = route.split("      - name: Verify authenticated disabled admission\n", 1)[1].split(
+            "      - name: Fetch and verify the published client\n", 1)[0]
+        self.assertIn("needs.gate.outputs.mode == 'off'", disabled)
+        self.assertIn("Authenticated lookup: HTTP 410", disabled)
+        self.assertNotIn("STOOP_SECRET_KEY", disabled)
+        fetch, client = route.split("      - name: Fetch and verify the published client\n", 1)[1].split(
+            "      - name: Verify published managed relay read\n", 1)
+        for part in (fetch, client):
+            self.assertIn("needs.gate.outputs.mode == 'on'", part)
+        self.assertIn("tomllib.load(source)['package']['version']", fetch)
+        self.assertIn("gh release view", fetch)
+        self.assertIn("gh release download", fetch)
+        self.assertIn("SHA256SUMS", fetch)
+        self.assertIn("gh attestation verify", fetch)
+        self.assertIn("--signer-workflow", fetch)
+        self.assertIn("hashlib.sha256", fetch)
+        self.assertIn("'relay', 'start', '--managed'", client)
+        self.assertIn("'op': 'candidates'", client)
+        self.assertIn("secrets.token_bytes(32)", client)
+        self.assertIn("'candidates': [], 'next_cursor': None", client)
+        self.assertIn("'relay', 'stop'", client)
+        self.assertNotIn("cargo build", text)
+        self.assertNotIn("--url", text)
         self.assertNotIn("ref: main", text)
-        # Google Frontend reserves /healthz on run.app: it never reaches the container, so it cannot gate the proof.
         self.assertNotIn('/healthz"', text)
-        permissions = sections["build"].split("    permissions:\n", 1)[1].split("    outputs:\n", 1)[0]
-        self.assertEqual(permissions, "      contents: read\n")
+
+    def test_release_embeds_origin_only_in_trusted_main_builds(self):
+        text = Path(__file__).with_name("workflows").joinpath("release.yml").read_text()
+        step = text.split("      - name: Configure managed passes origin for release\n", 1)[1].split(
+            "      - name: Build release\n", 1)[0]
+        self.assertIn("github.event_name == 'push'", step)
+        self.assertIn("github.ref == 'refs/heads/main'", step)
+        self.assertIn("github.repository == 'jwaldrip/stoop'", step)
+        self.assertIn("${{ vars.METRICS_GCP_PROJECT_NUMBER }}", step)
+        self.assertIn("^[1-9][0-9]*$", step)
+        self.assertIn("STOOP_MANAGED_PASSES_ORIGIN=https://stoop-passes-", step)
 
 
 if __name__ == "__main__":

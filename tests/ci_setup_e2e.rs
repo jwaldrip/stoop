@@ -48,6 +48,218 @@ fn read(path: &Path) -> String {
 
 const SIMPLE: &str = "name: CI\non: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683\n      - run: cargo test\n";
 
+#[cfg(unix)]
+#[test]
+fn managed_setup_previews_and_saves_secret_only_when_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(SIMPLE);
+    let gh = f.0.join("gh");
+    fs::write(
+        &gh,
+        r#"#!/bin/sh
+case "$*" in
+  "api repos/example/repo --jq .permissions.admin") echo true ;;
+  "api repos/example/repo/actions/secrets/STOOP_SECRET_KEY")
+    if [ -f "$FAKE_STATE" ]; then echo '{}'; else echo 'HTTP 404' >&2; exit 1; fi ;;
+  "secret set STOOP_SECRET_KEY --repo example/repo")
+    IFS= read -r key || :
+    case "$key" in stoopsk1_*) ;; *) exit 2 ;; esac
+    [ "${#key}" -eq 52 ] || exit 3
+    [ ! -f "$FAKE_STATE" ] || exit 4
+    printf saved > "$FAKE_STATE" ;;
+  *) exit 5 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_stoop"))
+            .current_dir(&f.0)
+            .args([
+                "ci",
+                "setup",
+                "--action-ref",
+                PIN,
+                "--repository",
+                "example/repo",
+                "--shared-passes",
+                "managed",
+            ])
+            .args(args)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    f.0.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .env("FAKE_STATE", f.0.join("secret-state"))
+            .output()
+            .unwrap()
+    };
+    let preview = run(&[]);
+    assert!(preview.status.success(), "{}", output(&preview));
+    assert_eq!(read(&f.workflow()), SIMPLE);
+    assert!(!f.0.join("secret-state").exists());
+    assert!(!run(&["--check"]).status.success());
+    assert!(!f.0.join("secret-state").exists());
+    let written = run(&["--write"]);
+    assert!(written.status.success(), "{}", output(&written));
+    assert!(!output(&written).contains("stoopsk1_"));
+    assert_eq!(read(&f.0.join("secret-state")), "saved");
+    let workflow = read(&f.workflow());
+    assert_eq!(workflow.matches("shared-passes: managed").count(), 2);
+    assert_eq!(
+        workflow
+            .matches("STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}")
+            .count(),
+        2
+    );
+    assert!(workflow.contains("id-token"));
+    assert!(run(&["--check"]).status.success());
+    let repeated = run(&["--write"]);
+    assert!(repeated.status.success(), "{}", output(&repeated));
+    assert_eq!(read(&f.workflow()), workflow);
+
+    let upgrade = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .current_dir(&f.0)
+        .args(["ci", "setup", "--write"])
+        .output()
+        .unwrap();
+    assert!(upgrade.status.success(), "{}", output(&upgrade));
+    let upgraded = read(&f.workflow());
+    assert_eq!(upgraded.matches("jwaldrip/stoop@v0").count(), 2);
+    assert_eq!(upgraded.matches("shared-passes: managed").count(), 2);
+    assert_eq!(
+        upgraded
+            .matches("STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}")
+            .count(),
+        2
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_key_only_ignores_workflows_and_requires_explicit_arguments() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("not: [valid");
+    let gh = f.0.join("gh");
+    fs::write(&gh, r#"#!/bin/sh
+case "$*" in
+  "api repos/example/repo --jq .permissions.admin") echo true ;;
+  "api repos/example/repo/actions/secrets/STOOP_SECRET_KEY") echo 'HTTP 404' >&2; exit 1 ;;
+  "secret set STOOP_SECRET_KEY --repo example/repo") IFS= read -r key || :; case "$key" in stoopsk1_*) exit 0 ;; *) exit 1 ;; esac ;;
+  *) exit 2 ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_stoop"))
+            .current_dir(&f.0)
+            .args(["ci", "setup"])
+            .args(args)
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    f.0.display(),
+                    std::env::var("PATH").unwrap_or_default()
+                ),
+            )
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["--key-only", "--write", "--repository", "example/repo"][..],
+        &[
+            "--key-only",
+            "--shared-passes",
+            "managed",
+            "--repository",
+            "example/repo",
+        ][..],
+        &["--key-only", "--shared-passes", "managed", "--write"][..],
+    ] {
+        assert!(!run(args).status.success());
+    }
+    let result = run(&[
+        "--key-only",
+        "--shared-passes",
+        "managed",
+        "--write",
+        "--repository",
+        "example/repo",
+    ]);
+    assert!(result.status.success(), "{}", output(&result));
+    assert!(!output(&result).contains("stoopsk1_"));
+    assert_eq!(read(&f.workflow()), "not: [valid");
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_setup_refuses_indeterminate_secret_state_without_writing() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new(SIMPLE);
+    let gh = f.0.join("gh");
+    fs::write(&gh, "#!/bin/sh\ncase \"$*\" in *permissions.admin*) echo true ;; *) echo 'HTTP 403' >&2; exit 1 ;; esac\n").unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .current_dir(&f.0)
+        .args([
+            "ci",
+            "setup",
+            "--action-ref",
+            PIN,
+            "--repository",
+            "example/repo",
+            "--shared-passes",
+            "managed",
+            "--write",
+        ])
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                f.0.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert_eq!(read(&f.workflow()), SIMPLE);
+}
+
+#[test]
+fn managed_action_inventory_accepts_only_the_exact_secret_environment() {
+    let source = SIMPLE.replace(
+        "      - run: cargo test",
+        "      - uses: jwaldrip/stoop@v0\n        with:\n          scope: checks\n          shared-passes: managed\n        env:\n          STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}\n      - run: cargo test\n        shell: stoop sh {0}",
+    );
+    for (workflow, eligible) in [
+        (source.clone(), true),
+        (
+            source.replace(
+                "STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}",
+                "STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}\n          STOOP_FULL: '1'",
+            ),
+            false,
+        ),
+        (
+            source.replace("secrets.STOOP_SECRET_KEY", "secrets.OTHER"),
+            false,
+        ),
+    ] {
+        let f = Fixture::new(&workflow);
+        let result = f.run(&["--format", "json"]);
+        assert!(result.status.success(), "{}", output(&result));
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report[0]["jobs"][0]["reason"].is_null(), eligible);
+    }
+}
+
 #[test]
 fn previews_then_writes_and_is_byte_idempotent() {
     let f = Fixture::new(SIMPLE);
@@ -207,34 +419,40 @@ fn matrix_fallback_keeps_original_axis_order_and_survives_rerun() {
     assert_eq!(first, read(&f.workflow()));
 }
 
-#[cfg(unix)]
 #[test]
-fn default_pin_uses_installed_release_from_github_not_existing_pin() {
-    use std::os::unix::fs::PermissionsExt;
+fn default_ref_upgrades_sha_to_v0_without_github() {
     let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let source = SIMPLE.replace("      - run: cargo test", &format!("      - uses: jwaldrip/stoop@{old} # v0.1.0\n        with:\n          scope: checks\n      - run: cargo test\n        shell: stoop sh {{0}}"));
     let f = Fixture::new(&source);
-    let bin = f.0.join("bin");
-    fs::create_dir(&bin).unwrap();
-    let gh = bin.join("gh");
-    fs::write(&gh, format!("#!/bin/sh\n[ \"$1\" = api ] && [ \"$2\" = --hostname ] && [ \"$3\" = github.com ] || exit 3\nprintf '%s' '{{\"object\":{{\"type\":\"commit\",\"sha\":\"{PIN}\"}}}}'\n")).unwrap();
-    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_stoop"))
-        .current_dir(&f.0)
-        .env("PATH", path)
-        .args(["ci", "setup", "--write"])
-        .output()
-        .unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_stoop"))
+            .current_dir(&f.0)
+            .env("PATH", &f.0)
+            .args(["ci", "setup"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let result = run(&["--write"]);
     assert!(result.status.success(), "{}", output(&result));
     let text = read(&f.workflow());
     assert!(!text.contains(old));
-    assert_eq!(text.matches(&format!("jwaldrip/stoop@{PIN}")).count(), 2);
-    assert!(text.contains(&format!("# v{}", env!("CARGO_PKG_VERSION"))));
+    assert_eq!(text.matches("jwaldrip/stoop@v0").count(), 2);
     assert!(!text.contains("# v0.1.0"));
+    let check = run(&["--check"]);
+    assert!(check.status.success(), "{}", output(&check));
+    assert_eq!(read(&f.workflow()), text);
+    let explicit = run(&["--write", "--action-ref", PIN]);
+    assert!(explicit.status.success(), "{}", output(&explicit));
+    assert_eq!(
+        read(&f.workflow())
+            .matches(&format!("jwaldrip/stoop@{PIN}"))
+            .count(),
+        2
+    );
+    let restored = run(&["--write", "--action-ref", "v0"]);
+    assert!(restored.status.success(), "{}", output(&restored));
+    assert_eq!(read(&f.workflow()).matches("jwaldrip/stoop@v0").count(), 2);
 }
 
 #[test]

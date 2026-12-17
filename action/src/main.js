@@ -227,6 +227,36 @@ async function eventPayload(env) {
   }
 }
 
+/** Fail closed when the runner event does not establish the job and repository identity. */
+export function trustedManagedJob(env, payload) {
+  const event = env.GITHUB_EVENT_NAME;
+  if (!['push', 'pull_request', 'merge_group'].includes(event)) return false;
+  const actor = env.GITHUB_ACTOR;
+  if (!actor || /^(?:dependabot)(?:\[bot\])?$/i.test(actor) ||
+      /^(?:dependabot)(?:\[bot\])?$/i.test(env.GITHUB_TRIGGERING_ACTOR ?? '') ||
+      !payload?.sender?.login || payload.sender.login !== actor ||
+      (payload.sender.type !== 'User' && !(event === 'merge_group' &&
+        payload.sender.type === 'Bot' && /^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor)))) return false;
+  const repo = payload.repository;
+  const id = env.GITHUB_REPOSITORY_ID;
+  if (!id || !/^[1-9]\d*$/.test(id) || String(repo?.id ?? '') !== id ||
+      !env.GITHUB_REPOSITORY || repo?.full_name !== env.GITHUB_REPOSITORY) return false;
+  if (event === 'pull_request') {
+    const head = payload.pull_request?.head?.repo;
+    const base = payload.pull_request?.base?.repo;
+    if (!head || String(head.id ?? '') !== id || head.full_name !== repo.full_name ||
+        String(base?.id ?? '') !== id || base?.full_name !== repo.full_name) return false;
+  }
+  return true;
+}
+
+function validManagedKey(key) {
+  if (typeof key !== 'string' || !/^stoopsk1_[A-Za-z0-9_-]{43}$/.test(key)) return false;
+  const encoded = key.slice(9);
+  const bytes = Buffer.from(encoded, 'base64url');
+  return bytes.length === 32 && bytes.toString('base64url') === encoded;
+}
+
 /**
  * Takes the proofs other refs shared into the store, and records what the post step needs to share
  * this job's. Every failure is a line in the log and nothing more: the job runs as it would without.
@@ -315,6 +345,13 @@ function exportEnvironment(coreApi, env, state) {
     env[name] = value;
     coreApi.exportVariable(name, value);
   };
+  if (state.managed) {
+    set('STOOP_OUTPUTS_RELAY', '');
+    set('STOOP_PEER_RELAY', '');
+    set('STOOP_PASS_SEALED', '1');
+    set('STOOP_PASS_MODE', state.managedStarted ? 'on' : 'off');
+    set('STOOP_PASS', state.managedStarted ? path.join(state.base, 'relay.sock') : '');
+  }
   set('STOOP_STORE', state.store);
   set('STOOP_SCOPE', state.scope);
   set('STOOP_LOOKUP_TIMEOUT', `${state.lookupTimeout}s`);
@@ -340,9 +377,44 @@ function exportEnvironment(coreApi, env, state) {
  */
 export async function setup(options) {
   const {env, coreApi, cacheApi, actionDir, inputMode, binary} = options;
+  const managed = options.inputSharedPasses === 'managed';
+  const key = env.STOOP_SECRET_KEY;
+  delete env.STOOP_SECRET_KEY;
+  if (options.inputSharedPasses && !managed) {
+    const error = new Error('shared-passes must be empty or managed');
+    error.managedConfiguration = true;
+    throw error;
+  }
+  if (managed) {
+    // Inherited wiring must never redirect this job's private outputs or proofs.
+    for (const name of ['STOOP_OUTPUTS_RELAY', 'STOOP_OUTPUTS_STORE', 'STOOP_PEER_RELAY',
+      'STOOP_PASS', 'STOOP_PASS_MODE', 'STOOP_PASS_SEALED', 'STOOP_PASS_TOKEN', 'STOOP_PASS_ENV']) delete env[name];
+  }
+  const payload = managed ? (options.payload ?? await eventPayload(env)) : undefined;
+  const trusted = managed && trustedManagedJob(env, payload);
+  const supported = env.RUNNER_OS !== 'Windows' && process.platform !== 'win32';
   const base = path.join(env.RUNNER_TEMP || os.tmpdir(), 'stoop');
-  const binDir = path.join(base, 'bin');
-  const store = path.join(base, 'store');
+  const managedDir = path.join(base, 'managed');
+  const binDir = path.join(managed ? managedDir : base, 'bin');
+  const store = path.join(managed ? managedDir : base, 'store');
+  if (!managed && env.STOOP_OUTPUTS_STORE) {
+    const relative = path.relative(managedDir, path.resolve(env.STOOP_OUTPUTS_STORE));
+    if (relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) {
+      delete env.STOOP_OUTPUTS_STORE;
+      coreApi.exportVariable('STOOP_OUTPUTS_STORE', '');
+    }
+  }
+  if (managed) {
+    // Publish the fail-closed settings before installation or any other operation can fail.
+    for (const [name, value] of Object.entries({
+      STOOP_STORE: store, STOOP_OUTPUTS_STORE: path.join(managedDir, 'outputs'),
+      STOOP_OUTPUTS_RELAY: '', STOOP_PEER_RELAY: '', STOOP_PASS: '',
+      STOOP_PASS_MODE: 'off', STOOP_PASS_SEALED: '1', STOOP_PASS_TOKEN: '', STOOP_PASS_ENV: '',
+    })) {
+      env[name] = value;
+      coreApi.exportVariable(name, value);
+    }
+  }
   const scope = options.inputScope ?? '';
   const resolved = resolveMode(inputMode, scope);
   if (resolved.warning) warn(coreApi, resolved.warning);
@@ -365,9 +437,15 @@ export async function setup(options) {
     warn(coreApi, 'invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job');
     resolved.mode = 'off';
   }
+  if (trusted && supported && resolved.mode !== 'off' && !validManagedKey(key)) {
+    const error = new Error('managed shared passes require a valid STOOP_SECRET_KEY');
+    error.managedConfiguration = true;
+    throw error;
+  }
   const role = resolveRole(env);
+  if (managed && trusted && supported && resolved.mode !== 'off') role.role = 'record';
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
-    matrix, identityEnv,
+    managed, managedStarted: false, matrix, identityEnv, postOutputsStore: env.STOOP_OUTPUTS_STORE || '',
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
   if (env.RUNNER_OS !== 'Windows' && process.platform !== 'win32') {
     await mkdir(base, {mode: 0o700}).catch((error) => {
@@ -383,10 +461,26 @@ export async function setup(options) {
       console.log("stoop: this job's counts go to https://metrics.stoop.build when the job ends; STOOP_REPORT=off or DO_NOT_TRACK=1 stops it (https://stoop.build/docs/privacy.html)");
     }
   }
+  if (managed) {
+    if (!supported) await mkdir(base, {recursive: true});
+    await mkdir(managedDir, {mode: 0o700}).catch((error) => {
+      if (error.code !== 'EEXIST') throw error;
+    });
+    if (supported) {
+      const stat = await lstat(managedDir);
+      if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid()) {
+        throw new Error('stoop managed directory is not owned by the runner');
+      }
+      await chmod(managedDir, 0o700);
+    }
+  }
   // No prior step's files may be exposed through STOOP_STORE, even if no restore is attempted.
   await clearStore(store);
   let state;
   try {
+    if (managed && env.RUNNER_OS === 'Windows' && /\.(?:cmd|bat)$/i.test(binary || '')) {
+      throw new Error('managed passes cannot start a shell launcher');
+    }
     const installed = await install({env, actionDir, binDir, binary, mode: resolved.mode,
       manifest: options.manifest, testBaseUrl: options.testBaseUrl});
     if (installed.shim && resolved.mode !== 'off') {
@@ -399,13 +493,36 @@ export async function setup(options) {
       await clearStore(store);
       state.storeState = 'untrusted';
       console.log('stoop: store not trusted: invalid cache scope');
-    } else if (!installed.shim && resolved.mode !== 'off' && canReadCache(env.ACTIONS_CACHE_MODE)) {
+    } else if (!managed && !installed.shim && resolved.mode !== 'off' && canReadCache(env.ACTIONS_CACHE_MODE)) {
       Object.assign(state, await restoreStore({cacheApi, coreApi, env, keys, store, base, role: role.role,
         file: installed.file, limits: {...RESTORE_LIMITS, ...options.limits}, unpackArchive: options.unpackArchive,
         beforePublish: options.beforePublish}));
     }
     let cacheFingerprint;
-    if (!installed.shim && resolved.mode !== 'off' && validScope(keys.scope)) {
+    if (managed) {
+      const outputStore = path.join(managedDir, 'outputs');
+      await rm(outputStore, {recursive: true, force: true});
+      state.outputs = {store: outputStore};
+      if (trusted && !installed.shim && resolved.mode !== 'off' && validScope(keys.scope) && supported) {
+        // Save cleanup state before startup in case the action is interrupted.
+        state.managedStarted = true;
+        saveState(coreApi, state);
+        try {
+          await runBinary(installed.file, ['relay', 'start', '--managed'], {
+            env: {...childEnv(env, {oidc: true}), STOOP_SECRET_KEY: key},
+            timeout: COMMAND_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
+          });
+        } catch {
+          state.managedStarted = false;
+          try {
+            await runBinary(installed.file, ['relay', 'stop'], {
+              env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true,
+            });
+          } catch {}
+          console.log('stoop: managed relay unavailable; commands run locally');
+        }
+      }
+    } else if (!installed.shim && resolved.mode !== 'off' && validScope(keys.scope)) {
       cacheFingerprint = await fingerprint(store);
       const cacheDisabled = !canReadCache(env.ACTIONS_CACHE_MODE) && !canWriteCache(env.ACTIONS_CACHE_MODE);
       const payload = cacheDisabled ? undefined : (options.payload ?? await eventPayload(env));
@@ -451,6 +568,13 @@ export async function setup(options) {
     state.fingerprint = cacheFingerprint ?? await fingerprint(store);
   } catch (error) {
     await stopRelay(state?.relay);
+    if (state?.managedStarted) {
+      try {
+        await runBinary(state.file, ['relay', 'stop'], {
+          env: childEnv(env), timeout: COMMAND_TIMEOUT_MS, windowsHide: true,
+        });
+      } catch {}
+    }
     await clearStore(store);
     warn(coreApi, `stoop not installed: ${describe(error)}; commands run without stoop`);
     const version = state?.version ?? null;
@@ -467,9 +591,17 @@ export async function setup(options) {
 }
 
 export function runMain(options) {
+  let code = 0;
   return setup(options)
-    .catch((error) => warn(options.coreApi, `stoop not installed: ${describe(error)}; commands run without stoop`))
-    .finally(() => exitAfterDrain(0));
+    .catch((error) => {
+      if (error.managedConfiguration) {
+        options.coreApi.setFailed(error.message);
+        code = 1;
+      } else {
+        warn(options.coreApi, `stoop not installed: ${describe(error)}; commands run without stoop`);
+      }
+    })
+    .finally(() => exitAfterDrain(code));
 }
 
 if (typeof require !== 'undefined' && require.main === module) {
@@ -479,6 +611,7 @@ if (typeof require !== 'undefined' && require.main === module) {
     inputMatrix: core.getInput('matrix', {trimWhitespace: false}),
     inputIdentityEnv: core.getInput('identity-env', {trimWhitespace: false}),
     binary: core.getInput('binary'),
-    inputRelay: core.getInput('relay'), inputToken: core.getInput('github-token'),
+    inputRelay: core.getInput('relay'), inputSharedPasses: core.getInput('shared-passes'),
+    inputToken: core.getInput('github-token'),
     inputRetention: core.getInput('relay-retention-days')});
 }

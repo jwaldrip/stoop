@@ -627,6 +627,7 @@ class PassesPlanGuardTest(unittest.TestCase):
             "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{PROJECT}.iam.gserviceaccount.com",
             "PASSES_REPOSITORIES": '{"1278135054":null,"1461965814":null}',
             "PASSES_ENABLED": "false",
+            "PASSES_SEALED": "true",
         }
         candidate["resource_changes"].append(change("google_cloud_run_v2_service", {
             "project": PROJECT, "name": "stoop-passes", "location": "us-central1",
@@ -678,25 +679,31 @@ class PassesPlanGuardTest(unittest.TestCase):
             mutate(bad)
             self.assertNotEqual(check("runtime", bad).returncode, 0)
 
-    def test_hosted_deployment_never_enables_passes(self):
-        # A fully consistent enabled plan (variable, output and environment agree) is still refused.
-        for actions in (["create"], ["update"], ["no-op"]):
-            with self.subTest(actions=actions):
-                candidate = self.candidate()
-                candidate["variables"]["passes_enabled"]["value"] = True
-                candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 2147483648
-                change = candidate["resource_changes"][-1]["change"]
-                change["actions"] = actions
-                env = change["after"]["template"][0]["containers"][0]["env"]
-                next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "true"
-                next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":null}'
-                result = check("runtime", candidate)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("the hosted deployment never enables shared passes", result.stderr)
-        # The disabled service, with a specific quota, is still accepted.
+    def test_enabled_service_requires_approved_allowlist_and_sealing(self):
         candidate = self.candidate()
+        candidate["variables"]["passes_enabled"]["value"] = True
+        change = candidate["resource_changes"][-1]["change"]
+        env = change["after"]["template"][0]["containers"][0]["env"]
+        next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "true"
+        for actions in (["update"], ["no-op"]):
+            change["actions"] = actions
+            self.assertEqual(check("runtime", candidate).returncode, 0)
+        change["actions"] = ["create"]
+        self.assertNotEqual(check("runtime", candidate).returncode, 0)
+        change["actions"] = ["update"]
+        for mutate in (
+            lambda c: c["variables"]["passes_repositories"]["value"]["1278135054"].update(quota_bytes=2147483648),
+            lambda c: c["variables"]["passes_repositories"]["value"].pop("1278135054"),
+            lambda c: c["variables"]["passes_repositories"]["value"].update({"123": {"quota_bytes": None}}),
+            lambda c: next(e for e in c["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"] if e["name"] == "PASSES_SEALED").update(value="false"),
+        ):
+            bad = copy.deepcopy(candidate)
+            mutate(bad)
+            self.assertNotEqual(check("runtime", bad).returncode, 0)
+        # Rollback must remain available even if the configured quotas changed.
+        candidate["variables"]["passes_enabled"]["value"] = False
         candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 2147483648
-        env = candidate["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"]
+        next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "false"
         next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":null}'
         self.assertEqual(check("runtime", candidate).returncode, 0)
 

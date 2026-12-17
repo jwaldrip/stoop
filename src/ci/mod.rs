@@ -13,7 +13,7 @@ pub(crate) fn cmd(args: &[std::ffi::OsString]) -> i32 {
         Some((sub, rest)) if sub == "setup" => setup::cmd(rest),
         Some((sub, rest)) if sub == "verify" => verify::cmd(rest),
         Some((sub, _)) if sub == "--help" || sub == "-h" => {
-            println!("stoop ci setup [--write|--check] [--workflow PATH] [--format text|json]\nstoop ci verify --needs FILE [--plan-job ID] [--workflow PATH] [--matrix ID=FILE]... [--format text|json]");
+            println!("stoop ci setup [--write|--check] [--workflow PATH] [--shared-passes managed] [--format text|json]\nstoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO\nstoop ci verify --needs FILE [--plan-job ID] [--workflow PATH] [--matrix ID=FILE]... [--format text|json]");
             0
         }
         _ => {

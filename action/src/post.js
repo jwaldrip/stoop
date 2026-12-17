@@ -199,6 +199,9 @@ async function finishShim(state, env, coreApi, cacheApi, timeoutMs) {
 export async function finish(options) {
   const {coreApi, cacheApi, saveTimeoutMs = SAVE_TIMEOUT_MS} = options;
   let {env} = options;
+  // A JavaScript action's post step can receive the main step's scoped environment.
+  delete env.STOOP_SECRET_KEY;
+  env = {...env};
   let state;
   try {
     state = options.state ?? loadState(coreApi);
@@ -215,11 +218,12 @@ export async function finish(options) {
       return;
     }
     if (state.shim) {
-      await finishShim(state, env, coreApi, cacheApi, saveTimeoutMs);
+      if (!state.managed) await finishShim(state, env, coreApi, cacheApi, saveTimeoutMs);
       return;
     }
-    // The outputs store this job chose is not the one an environment file may have named since.
-    if (state.outputs) env = {...env, STOOP_OUTPUTS_STORE: state.outputs.store};
+    // Later setup steps cannot redirect this action's post commands into their stores.
+    env = {...env, STOOP_STORE: state.store,
+      STOOP_OUTPUTS_STORE: state.outputs?.store ?? state.postOutputsStore ?? ''};
     await attempt(coreApi, 'summary', () => summarize(state, env, coreApi));
     if (env.STOOP_REPORT === undefined && env.RUNNER_OS !== 'Windows') {
       await attempt(coreApi, 'report', async () => {
@@ -233,7 +237,7 @@ export async function finish(options) {
         echo({stderr: result.stderr});
       });
     }
-    if (state.role !== 'record') return;
+    if (state.managed || state.role !== 'record') return;
     await attempt(coreApi, 'prune', () => run(state.file, ['prune', '--local', '--max-age', '7d', '--max-size', `${MAX_STORE_MIB}M`], env));
     await attempt(coreApi, 'prune outputs', () => run(state.file, ['prune', '--outputs'], env));
     let stored = false;
@@ -244,6 +248,10 @@ export async function finish(options) {
   } catch (error) {
     warn(coreApi, `stoop post failed: ${describe(error)}`);
   } finally {
+    if (state?.managedStarted && state.file) {
+      await attempt(coreApi, 'managed relay flush', () => run(state.file, ['relay', 'flush', '--deadline-ms', '60000'], env, {timeout: 65000}));
+      await attempt(coreApi, 'managed relay stop', () => run(state.file, ['relay', 'stop'], env, {quiet: true}));
+    }
     await stopRelay(state?.relay);
   }
 }

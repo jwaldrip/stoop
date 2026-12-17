@@ -14,19 +14,18 @@
   <dd>Run a step twice when recording and refuse to record one that disagrees with itself. Aimed at flaky tests and hidden clock or random reads.</dd>
   <dt>Static vetoes</dt>
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
-  <dt>Remote output stores</dt>
-  <dd>Share captured outputs without relying on a local directory or a CI cache.</dd>
 </dl>
 
-<h2 id="next-release">Next release</h2>
+<h2 id="shipped">Released in 0.21.0</h2>
 <ul>
+  <li>Repositories admitted to <a href="ci.html#managed-passes">managed sharing</a> can reuse passes across trusted Actions jobs without running their own service. Runners encrypt saved files and logs before upload.</li>
   <li><a href="ci.html#preview-planning">The planner</a> can reuse a passing job even when another job failed. It checks each command against its recorded inputs.</li>
   <li>Runners using a shared pass service can <a href="ci.html#early-exit">stop duplicate work</a> when a matching pass arrives.</li>
   <li><a href="../#totals">Global metrics</a> and <a href="cli.html#ci-report">run reports</a> compare Full and Stooped command time. Saved excludes wrapper overhead. Run reports estimate the cost avoided at published rates and leave unknown runners unpriced.</li>
   <li>Job metrics include commands that ran when a pass service was unavailable. The reporter also finds counters in jobs with custom step names.</li>
 </ul>
 
-<h2 id="shipped">Released in 0.20.0</h2>
+<h2 id="release-0-20-0">Released in 0.20.0</h2>
 <ul>
   <li><a href="../#totals">CI totals</a> show the percentage of estimated command time saved after overhead and how many jobs supplied complete timings. Check counts and net hours still include older jobs. See <a href="privacy.html#contents">what the job reports</a>.</li>
   <li><a href="ci.html#dynamic-planning">Actions planning</a> schedules checks directly. The Action accepts <code>on</code> or <code>off</code>. Stoop no longer offers a shadow mode.</li>
@@ -135,7 +134,7 @@
   <li>A skip replays the log. On Unix, when neither stdout nor stderr is a terminal, stoop keeps the first 1 MiB and the last 3 MiB of what the command printed as a required output of the proof, and a skip prints it again. A missing, evicted, unreachable or refused log makes the command run again, with the reason on the decision line.</li>
   <li>A secret guard sits in front of capture. It refuses a capture that holds the value of a secret-named environment variable, a PEM private key, an AWS access key id, a GitHub token or another common credential shape, and prints the path and the rule, never the value. <code>STOOP_CAPTURE_ALLOW</code> and <code>STOOP_SECRET_ENV</code> tune it.</li>
   <li>The Action records in every job that can write the cache, so the role follows cache write access instead of the ref, the event or the attempt.</li>
-  <li>stoop does not host shared passes. <code>stoop relay start --url</code> refuses a <code>stoop.build</code> origin.</li>
+  <li>At this release, stoop did not host shared passes. <code>stoop relay start --url</code> refused a <code>stoop.build</code> origin.</li>
   <li>In this release, earlier proofs had no log, shared passes carried no log, and a copied or moved checkout ran again while logs were on.</li>
   <li>The macOS guard that removes the overlay mount can no longer be stopped by a diagnostic written to a pipe nobody reads, and an overlay root lock is released when its owner drops it.</li>
 </ul>

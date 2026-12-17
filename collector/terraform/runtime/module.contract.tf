@@ -29,5 +29,6 @@ module "passes" {
   image          = var.image
   commit_sha     = var.commit_sha
   enabled        = var.passes_enabled
+  sealed         = true
   repositories   = var.passes_repositories
 }

@@ -17,7 +17,7 @@ const LISTING = ['INPUT_GITHUB-TOKEN'];
  * @returns {NodeJS.ProcessEnv}
  */
 export function childEnv(env, {oidc = false, platform = process.platform} = {}) {
-  const withheld = new Set([...LISTING, ...(oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME])]);
+  const withheld = new Set([...LISTING, 'STOOP_SECRET_KEY', ...(oidc ? RUNTIME : [...OIDC_REQUEST, ...RUNTIME])]);
   const name = platform === 'win32' ? (key) => key.toUpperCase() : (key) => key;
   return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
 }

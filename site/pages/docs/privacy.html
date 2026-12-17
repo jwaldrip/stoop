@@ -90,6 +90,8 @@
 <p>Reports expire after 90 days. Physical deletion by Firestore can lag expiry. Stopping publication leaves earlier reports in place.</p>
 
 <h2 id="passes">Shared passes</h2>
-<p>Stoop doesn't host shared passes. Proofs, lists of file paths and captured output files go only to a pass service you deploy. The relay refuses to start against a Stoop-owned address. Neither metrics nor hosted history accepts pass uploads.</p>
+<p>Managed passes are pre-release; the planned closed pilot is not yet active or publicly available. The Stoop-operated service receives encrypted objects for proofs, path lists, saved output files and replay logs. Holders of the repository's CI secret can decrypt them; the operator cannot read their contents without that key. The service still receives repository identity, timing, hashes and pass index information. Names and input or environment hashes in metadata are not a substitute for a secret key.</p>
+<p>Local job files remain plaintext and processes running as the job user can use the relay socket. Keep the key in the scoped action step, not in wrapped commands, logs or job-wide environment. The managed action disables Actions caches and peer artifacts, and does not fall back to plaintext sharing. Metrics and opted-in history remain separate.</p>
+<p>A customer-operated pass service is also available. Its storage holds proofs, path lists, output files and logs under the operator's control; the plaintext relay refuses Stoop-operated origins. Actions cache and artifact relay payloads have their own <a href="ci.html#artifact-privacy">plaintext access rules</a>.</p>
 <h2 id="provider">Hosting and request metadata</h2>
 <p>Firebase Hosting, Cloud Run and Google infrastructure receive ordinary request metadata. Cloud Run can sample request traces. The project excludes Cloud Run request logs from one sink. Other sinks, traces and hosting logs may still contain request metadata, even if a log sample is empty.</p>

@@ -22,11 +22,12 @@
 <table>
   <thead><tr><th>Command</th><th>What it does</th></tr></thead>
   <tbody>
-    <tr><td><code>stoop relay start --url ORIGIN</code></td><td>Start the job's relay for <a href="ci.html#shared-passes">your pass service</a>. Use the HTTPS origin as the OIDC audience.</td></tr>
+    <tr><td><code>stoop relay start --url ORIGIN</code></td><td>Start the plaintext relay for a <a href="ci.html#shared-passes">customer-operated pass service</a>. Use its HTTPS origin as the OIDC audience. Stoop-operated origins are refused.</td></tr>
+    <tr><td><code>stoop relay start --managed</code></td><td>Start the encrypted relay for the <a href="ci.html#managed-passes">closed managed pilot</a>. Requires the release's configured origin and a valid <code>STOOP_SECRET_KEY</code>; there is no plaintext fallback.</td></tr>
     <tr><td><code>stoop relay flush [--deadline-ms N]</code></td><td>Wait for queued passes and report the confirmed count. The default is 30,000 ms. A timeout or delivery failure returns nonzero.</td></tr>
     <tr><td><code>stoop relay stop</code></td><td>Stop the relay. Flush first if you want confirmation of pending uploads.</td></tr>
     <tr><td><code>stoop pull [--sync git[:remote]]</code></td><td>Fetch proof refs from a <a href="ci.html#sync">Git-backed store</a>. The pass service does not use this command.</td></tr>
-    <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
+    <tr><td><code>stoop ci setup</code></td><td>Preview proposed GitHub Actions changes and command keys. Use <code>--write</code> to apply them or <code>--check</code> to detect drift. <code>--shared-passes managed</code> selects the closed managed pilot. See <a href="ci.html#ci-setup">CI setup</a>.</td></tr>
     <tr><td><code>stoop plan --ci</code></td><td>Plan Actions jobs against prior command proofs. On Unix only.</td></tr>
     <tr><td><code>stoop ci verify --needs FILE</code></td><td>Check the plan, matrix outputs and dependency results against the original <a href="ci.html#dynamic-planning">inventory</a>. Repeat <code>--matrix JOB=FILE</code> for each generated matrix. <code>--format json</code> lists the omitted checks and their source logs.</td></tr>
     <tr><td><code>stoop plan [options]</code></td><td>Evaluate experimental GitHub Actions job skips. See <a href="ci.html#experimental-planning">the planner contract</a>.</td></tr>
@@ -295,7 +296,9 @@ stoop report ci --input ci.json --output run.html</code></pre>
   <thead><tr><th>Variable</th><th>Effect</th></tr></thead>
   <tbody>
     <tr><td><code>STOOP_FULL=1</code></td><td>Never skip; still record. For the nightly full run.</td></tr>
-    <tr><td><code>STOOP_PASS_MODE=on</code></td><td>Use your <a href="ci.html#shared-passes">pass service</a> through the job's relay.</td></tr>
+    <tr><td><code>STOOP_PASS_MODE=on</code></td><td>Use a pass service through the job's relay.</td></tr>
+    <tr><td><code>STOOP_PASS_SEALED=1</code></td><td>Managed-job marker selecting encrypted sharing, even if a job must run locally.</td></tr>
+    <tr><td><code>STOOP_SECRET_KEY</code></td><td>Repository-specific managed-pass key, supplied only to the trusted action setup step or relay startup. Never expose it to wrapped commands, logs or command arguments.</td></tr>
     <tr><td><code>STOOP_PASS</code></td><td>Path to the relay socket, <code>stoop/relay.sock</code> under the job's temporary directory.</td></tr>
     <tr><td><code>STOOP_JOB_TEMP</code></td><td>A private temporary directory for this job when <code>RUNNER_TEMP</code> is absent. Use the same directory for start, flush and stop.</td></tr>
     <tr><td><code>STOOP_PASS_TOKEN</code></td><td>A provider-issued OIDC token for the service origin. Supply it to <code>stoop relay start</code> outside GitHub Actions, then unset it. Never put the token on the command line.</td></tr>

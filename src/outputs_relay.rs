@@ -89,6 +89,9 @@ pub(crate) enum FetchError {
 impl Client {
     /// The relay named by `STOOP_OUTPUTS_RELAY`, a Unix socket path.
     pub(crate) fn configured() -> Option<Self> {
+        if std::env::var("STOOP_PASS_SEALED").as_deref() == Ok("1") {
+            return None;
+        }
         std::env::var_os("STOOP_OUTPUTS_RELAY")
             .filter(|path| !path.is_empty())
             .map(|socket| Self {

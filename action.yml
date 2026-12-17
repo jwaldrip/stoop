@@ -32,6 +32,10 @@ inputs:
     description: Share proofs between refs through workflow artifacts. on, off, or empty for on in private repositories and off in public ones
     required: false
     default: ''
+  shared-passes:
+    description: Set to managed to use encrypted managed passes in trusted jobs
+    required: false
+    default: ''
   github-token:
     description: Token that lists other refs' artifacts. Needs actions read on private repositories
     required: false

@@ -112,6 +112,14 @@ jobs:
         # lost its log to a forced cancel; after 30 minutes the watchdog prints what is
         # running and the mount table, stops the tests and fails the step (issue #336).
         run: scripts/test-watchdog.sh cargo test --locked
+      - name: Configure managed passes origin for release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'jwaldrip/stoop'
+        shell: bash
+        env:
+          PROJECT_NUMBER: ${{ vars.METRICS_GCP_PROJECT_NUMBER }}
+        run: |
+          [[ "$PROJECT_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid managed passes project number.' >&2; exit 1; }
+          echo "STOOP_MANAGED_PASSES_ORIGIN=https://stoop-passes-${PROJECT_NUMBER}.us-central1.run.app" >> "$GITHUB_ENV"
       - name: Build release
         run: cargo build --release --locked --target '${{ matrix.target }}'
       - name: Package release

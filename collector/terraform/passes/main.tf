@@ -9,6 +9,10 @@ variable "project_number" {
 variable "image" { type = string }
 variable "commit_sha" { type = string }
 variable "enabled" { type = bool }
+variable "sealed" {
+  type    = bool
+  default = false
+}
 variable "repositories" {
   type = map(object({
     quota_bytes = optional(number)
@@ -98,6 +102,10 @@ resource "google_cloud_run_v2_service" "passes" {
       env {
         name  = "PASSES_ENABLED"
         value = tostring(var.enabled)
+      }
+      env {
+        name  = "PASSES_SEALED"
+        value = tostring(var.sealed)
       }
     }
   }

@@ -4,6 +4,7 @@
 mod support;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{Read, Write},
     os::unix::{
@@ -12,6 +13,7 @@ use std::{
     },
     path::PathBuf,
     process::Command,
+    sync::{Arc, Mutex},
 };
 use support::ClearStoopEnv;
 
@@ -20,6 +22,132 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[derive(Default)]
+struct ManagedFixture {
+    envelope: Option<Value>,
+    second_envelope: Option<Value>,
+    blobs: BTreeMap<String, (String, u64)>,
+    scenario: String,
+    requests: usize,
+    candidate_reads: usize,
+    proof_read: bool,
+}
+
+fn managed_relay(
+    socket: &std::path::Path,
+) -> (Arc<Mutex<ManagedFixture>>, std::thread::JoinHandle<()>) {
+    let listener = UnixListener::bind(socket).unwrap();
+    let state = Arc::new(Mutex::new(ManagedFixture::default()));
+    let worker_state = state.clone();
+    let worker = std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let mut stream = connection.unwrap();
+            let mut size = [0; 4];
+            if stream.read_exact(&mut size).is_err() {
+                break;
+            }
+            let mut bytes = vec![0; u32::from_be_bytes(size) as usize];
+            stream.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            let mut state = worker_state.lock().unwrap();
+            state.requests += 1;
+            let response = match request["op"].as_str().unwrap() {
+                "candidates" => {
+                    state.candidate_reads += 1;
+                    let changed = state.proof_read;
+                    let candidate = state.envelope.as_ref().and_then(|envelope| {
+                        if state.scenario == "force-miss" || (changed && state.scenario == "missing-after-fetch") {
+                            return None;
+                        }
+                        let repeated = matches!(state.scenario.as_str(), "repeated-producer" | "producer-removed");
+                        let primary = if repeated { state.second_envelope.as_ref().unwrap() } else { envelope };
+                        let mut origin = json!({"run_id":"10","run_attempt":1});
+                        if state.scenario == "wrong-origin" || repeated {
+                            origin["run_id"] = json!("11");
+                        }
+                        let contested = if state.scenario == "contested"
+                            || (changed && state.scenario == "contest-after-fetch") {
+                            json!({"run_id":"12","run_attempt":1})
+                        } else {
+                            Value::Null
+                        };
+                        let content = if state.scenario == "altered-content"
+                            || (changed && state.scenario == "changed-content-after-fetch") {
+                            json!(format!("c-{}", "a".repeat(64)))
+                        } else {
+                            envelope["content"].clone()
+                        };
+                        let proof_hash = if changed && state.scenario == "changed-proof-after-fetch" {
+                            json!("b".repeat(64))
+                        } else {
+                            primary["proof_hash"].clone()
+                        };
+                        let producers = if repeated && !(changed && state.scenario == "producer-removed") {
+                            json!([{"origin":{"run_id":"10","run_attempt":1},"proof_hash":envelope["proof_hash"]}])
+                        } else {
+                            json!([])
+                        };
+                        Some(json!({
+                            "signature": envelope["signature"],
+                            "proof_hash": proof_hash,
+                            "origin": origin,
+                            "contested_by": contested,
+                            "pathset": envelope["pathset"],
+                            "content": content,
+                            "producers": producers,
+                        }))
+                    });
+                    json!({"type":"candidates", "candidates":candidate.into_iter().collect::<Vec<_>>(), "next_cursor":null})
+                }
+                "pathsets" => json!({"type":"pathsets", "pathsets":[], "next_cursor":null}),
+                "find" => json!({"type":"found", "passes":[]}),
+                "blob_put" => {
+                    assert_eq!(request["offset"], 0);
+                    state.blobs.insert(
+                        request["hash"].as_str().unwrap().to_owned(),
+                        (
+                            request["data"].as_str().unwrap().to_owned(),
+                            request["total"].as_u64().unwrap(),
+                        ),
+                    );
+                    json!({"type":"ok"})
+                }
+                "blob_get" => {
+                    assert_eq!(request["offset"], 0);
+                    state.proof_read = true;
+                    let (data, total) = &state.blobs[request["hash"].as_str().unwrap()];
+                    let data = if state.scenario == "tampered-blob" {
+                        format!(
+                            "{}{}",
+                            if data.starts_with('A') { "B" } else { "A" },
+                            &data[1..]
+                        )
+                    } else {
+                        data.clone()
+                    };
+                    json!({"type":"blob", "hash":request["hash"], "offset":0, "total":total, "data":data})
+                }
+                "publish" => {
+                    if state.scenario == "force-miss" {
+                        state.second_envelope = Some(request["envelope"].clone());
+                    } else {
+                        state.envelope = Some(request["envelope"].clone());
+                    }
+                    json!({"type":"queued", "instance_id":"0123456789abcdef0123456789abcdef"})
+                }
+                _ => json!({"type":"error", "code":"unavailable", "message":"fixture unsupported"}),
+            };
+            drop(state);
+            let body = serde_json::to_vec(&response).unwrap();
+            stream
+                .write_all(&(body.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(&body).unwrap();
+        }
+    });
+    (state, worker)
 }
 
 #[test]
@@ -101,7 +229,7 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
             "--format",
             "json",
             "--action-ref",
-            &"a".repeat(40),
+            "v0",
         ])
         .output()
         .unwrap();
@@ -116,7 +244,12 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         git(&["rev-parse", "HEAD"])
     };
     let old = commit();
+    let managed_socket = dir.0.join("managed.sock");
+    let (managed_state, managed_worker) = managed_relay(&managed_socket);
     let record = stoop()
+        .env("STOOP_PASS_SEALED", "1")
+        .env("STOOP_PASS_MODE", "on")
+        .env("STOOP_PASS", &managed_socket)
         .env("GITHUB_JOB", "test")
         .env("GITHUB_RUN_ID", "10")
         .env("GITHUB_RUN_ATTEMPT", "1")
@@ -131,6 +264,37 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         .find(|s| s.starts_with("stoop: ci-pass-v1 "))
         .unwrap_or_else(|| panic!("{stderr}"));
     assert_eq!(record.stdout, b"checked\n");
+    managed_state.lock().unwrap().scenario = "force-miss".into();
+    let second = stoop()
+        .env("STOOP_STORE", dir.0.join("second-producer-store"))
+        .env("STOOP_PASS_SEALED", "1")
+        .env("STOOP_PASS_MODE", "on")
+        .env("STOOP_PASS", &managed_socket)
+        .env("GITHUB_JOB", "test")
+        .env("GITHUB_RUN_ID", "11")
+        .env("GITHUB_RUN_ATTEMPT", "1")
+        .env("GITHUB_SHA", &old)
+        .arg("sh")
+        .arg(dir.0.join("script"))
+        .output()
+        .unwrap();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    {
+        let state = managed_state.lock().unwrap();
+        let first = state.envelope.as_ref().expect("first published pass");
+        let second = state
+            .second_envelope
+            .as_ref()
+            .expect("second published pass");
+        assert_eq!(first["signature"], second["signature"]);
+        assert_ne!(first["proof_hash"], second["proof_hash"]);
+        assert_eq!(first["pathset"], second["pathset"]);
+        assert_eq!(first["content"], second["content"]);
+    }
     let inventory: Value = serde_json::from_slice(&setup.stdout).unwrap();
     assert_eq!(inventory[0]["repository"], "example/project");
     assert_eq!(
@@ -157,7 +321,11 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         ("runs", json!({"total_count":1,"workflow_runs":[run]})),
         (
             "jobs",
-            json!({"total_count":1,"jobs":[{"id":20,"run_id":10,"run_attempt":1,"name":"test","status":"completed","conclusion":"success","steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]}]}),
+            json!({"total_count":3,"jobs":[
+                {"id":20,"run_id":10,"run_attempt":1,"name":"test","status":"completed","conclusion":"success","steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]},
+                {"id":22,"run_id":10,"run_attempt":1,"name":"matrix.leg.name","status":"completed","conclusion":"cancelled","steps":[]},
+                {"id":23,"run_id":10,"run_attempt":1,"name":"matrix.leg.name","status":"completed","conclusion":"cancelled","steps":[]}
+            ]}),
         ),
     ] {
         fs::write(dir.0.join(name), data.to_string()).unwrap();
@@ -255,6 +423,132 @@ exec cat "$HOME/$name"
         "https://github.com/example/project/actions/runs/10/job/20"
     );
 
+    assert!(
+        managed_state.lock().unwrap().envelope.is_some(),
+        "recording must publish a managed pass"
+    );
+    let managed_plan = |scenario: &str, sha: &str| {
+        {
+            let mut state = managed_state.lock().unwrap();
+            state.scenario = scenario.to_owned();
+            state.proof_read = false;
+            state.candidate_reads = 0;
+        }
+        let output_file = dir.0.join("managed-result");
+        let summary_file = dir.0.join("managed-summary");
+        fs::write(&output_file, "").unwrap();
+        fs::write(&summary_file, "").unwrap();
+        let fresh = dir.0.join(format!("managed-store-{scenario}"));
+        let result = stoop()
+            .env("STOOP_STORE", &fresh)
+            .env("GITHUB_JOB", "stoop-plan")
+            .env("GITHUB_RUN_ID", "99")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_SHA", sha)
+            .env("GITHUB_WORKFLOW_SHA", sha)
+            .env("GITHUB_OUTPUT", &output_file)
+            .env("GITHUB_STEP_SUMMARY", &summary_file)
+            .env("STOOP_PEER_RELAY", "1")
+            .env("STOOP_OUTPUTS_RELAY", &socket)
+            .env("STOOP_PASS_SEALED", "1")
+            .env("STOOP_PASS_MODE", "on")
+            .env("STOOP_PASS", &managed_socket)
+            .args(["plan", "--ci", "--format", "github"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let contents = fs::read_to_string(output_file).unwrap();
+        let report = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("report="))
+            .unwrap();
+        serde_json::from_str::<Value>(report).unwrap()
+    };
+    let managed_hit = managed_plan("good", &next);
+    assert_eq!(managed_hit["skip"], ",test,", "{managed_hit}");
+    assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+
+    // The unrelated cancelled jobs above don't veto the pass. A second
+    // "test" in that attempt must veto it, even with a good first receipt.
+    let jobs_path = dir.0.join("jobs");
+    let original_jobs = fs::read(&jobs_path).unwrap();
+    let mut ambiguous: Value = serde_json::from_slice(&original_jobs).unwrap();
+    ambiguous["jobs"][2]["name"] = json!("test");
+    fs::write(&jobs_path, ambiguous.to_string()).unwrap();
+    let blocked = managed_plan("ambiguous-job", &next);
+    assert_eq!(blocked["skip"], ",", "{blocked}");
+    assert_eq!(
+        blocked["jobs"][0]["legs"][0]["reason"],
+        "Ambiguous GitHub job names"
+    );
+    fs::write(&jobs_path, original_jobs).unwrap();
+
+    let repeated = managed_plan("repeated-producer", &next);
+    assert_eq!(repeated["skip"], ",test,", "{repeated}");
+    assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+    for scenario in [
+        "contested",
+        "wrong-origin",
+        "altered-content",
+        "tampered-blob",
+        "contest-after-fetch",
+        "missing-after-fetch",
+        "changed-content-after-fetch",
+        "changed-proof-after-fetch",
+        "producer-removed",
+    ] {
+        let report = managed_plan(scenario, &next);
+        assert_eq!(report["skip"], ",", "{scenario}: {report}");
+        if scenario.ends_with("-after-fetch") || scenario == "producer-removed" {
+            let state = managed_state.lock().unwrap();
+            assert!(
+                state.proof_read && state.candidate_reads >= 2,
+                "{scenario} did not reach the final lookup"
+            );
+        }
+    }
+
+    // Managed mode must never use the inherited peer, even when a matching
+    // local proof and the peer socket exist but the managed socket is absent.
+    for mode in ["on", "off"] {
+        let output_file = dir.0.join("managed-outputs");
+        let summary_file = dir.0.join("managed-summary");
+        fs::write(&output_file, "").unwrap();
+        fs::write(&summary_file, "").unwrap();
+        let output = stoop()
+            .env("GITHUB_JOB", "stoop-plan")
+            .env("GITHUB_RUN_ID", "99")
+            .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_SHA", &next)
+            .env("GITHUB_WORKFLOW_SHA", &next)
+            .env("GITHUB_OUTPUT", &output_file)
+            .env("GITHUB_STEP_SUMMARY", &summary_file)
+            .env("STOOP_PEER_RELAY", "1")
+            .env("STOOP_OUTPUTS_RELAY", &socket)
+            .env("STOOP_PASS_SEALED", "1")
+            .env("STOOP_PASS_MODE", mode)
+            .env("STOOP_PASS", "")
+            .args(["plan", "--ci", "--format", "github"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let contents = fs::read_to_string(output_file).unwrap();
+        let report = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("report="))
+            .unwrap();
+        let report: Value = serde_json::from_str(report).unwrap();
+        assert_eq!(report["skip"], ",", "{report}");
+    }
+
     // A newer successful recording with different inputs must not mask the
     // older matching recording. The selected source remains the older job.
     fs::write(root.join("input"), format!("# second version\n{first}")).unwrap();
@@ -333,6 +627,11 @@ exec cat "$HOME/$name"
     .unwrap();
     let same_input_failure = plan(&restored, false);
     assert_eq!(same_input_failure["skip"], ",", "{same_input_failure}");
+    let managed_same_input_failure = managed_plan("same-input-failure", &restored);
+    assert_eq!(
+        managed_same_input_failure["skip"], ",",
+        "{managed_same_input_failure}"
+    );
     assert_eq!(
         same_input_failure["jobs"][0]["legs"][0]["reason"],
         "later-outcome-unknown"
@@ -388,6 +687,8 @@ exec cat "$HOME/$name"
     assert_eq!(changed["skip"], ",", "{changed}");
     drop(UnixStream::connect(&socket).unwrap());
     worker.join().unwrap();
+    drop(UnixStream::connect(&managed_socket).unwrap());
+    managed_worker.join().unwrap();
 }
 
 #[test]

@@ -187,27 +187,27 @@ export async function paginationProblems(source, siteDir, path = "docs/ci.md") {
   const problems = [];
   const { tools } = await freshTools(source, siteDir);
   const readPage = tools.find((t) => t.name === "read_page");
+  const twin = readFileSync(join(siteDir, path), "utf8");
+  const body = twin.slice(twin.indexOf("\n\n") + 2);
   const parts = [];
   let offset = 0;
-  let total = null;
-  for (let turn = 0; turn < 50; turn++) {
+  for (;;) {
     const out = await readPage.execute({ path, offset }, { signal: new AbortController().signal });
     if (out === null || typeof out !== "object" || typeof out.markdown !== "string") {
       problems.push(`read_page returned ${String(JSON.stringify(out)).slice(0, 80)} for ${path} at ${offset}`);
       break;
     }
-    total ??= out.total_chars;
-    if (out.total_chars !== total) problems.push("total_chars changed between windows");
+    if (out.total_chars !== body.length) problems.push("total_chars differs from the page");
     if (JSON.stringify(out).length > LIMITS.output) problems.push(`a window serialises to ${JSON.stringify(out).length} characters`);
     parts.push(out.markdown);
     if (!out.truncated) break;
-    if (out.next_offset === undefined) problems.push("a truncated window has no next_offset");
-    else if (out.next_offset !== offset + out.markdown.length) problems.push("next_offset does not continue where the window ended");
+    if (!out.markdown.length || out.next_offset !== offset + out.markdown.length || out.next_offset >= body.length) {
+      problems.push("next_offset must advance to the first unread character in the page");
+      break;
+    }
     offset = out.next_offset;
   }
   const whole = parts.join("");
-  const twin = readFileSync(join(siteDir, path), "utf8");
-  const body = twin.slice(twin.indexOf("\n\n") + 2);
   if (whole !== body) problems.push(`following next_offset rebuilt ${whole.length} characters, not the ${body.length} in the page`);
   return problems;
 }

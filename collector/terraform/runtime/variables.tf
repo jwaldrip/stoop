@@ -160,8 +160,8 @@ variable "passes_enabled" {
   default     = false
 }
 
-# Add a repository here to allow it. Omit quota_bytes for the 1 GiB default,
-# or set a positive byte limit for that repository.
+# The enabled hosted service is pinned to the approved allowlist and quotas by
+# check-plan.py. Omit quota_bytes for the 1 GiB default.
 variable "passes_repositories" {
   type = map(object({
     quota_bytes = optional(number)

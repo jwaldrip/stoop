@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::ci::{edit, model};
 use crate::gha::workflow::parse;
@@ -16,6 +16,8 @@ struct Options {
     action_ref: Option<String>,
     repository: Option<String>,
     identity_env: Vec<String>,
+    managed: bool,
+    key_only: bool,
     matrices: std::collections::BTreeMap<String, serde_json::Value>,
     optional_matrices: std::collections::BTreeSet<String>,
     write: bool,
@@ -24,9 +26,10 @@ struct Options {
 }
 
 fn valid_ref(s: &str) -> bool {
-    s.len() == 40
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s == "v0"
+        || s.len() == 40
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn options(args: &[OsString]) -> Result<Options, String> {
@@ -66,6 +69,13 @@ fn options(args: &[OsString]) -> Result<Options, String> {
                     o.identity_env.push(name);
                 }
             }
+            "--shared-passes" => {
+                if value()? != "managed" {
+                    return Err("--shared-passes must be managed".into());
+                }
+                o.managed = true;
+            }
+            "--key-only" => o.key_only = true,
             "--write" => o.write = true,
             "--check" => o.check = true,
             "--format" => match value()?.as_str() {
@@ -79,38 +89,25 @@ fn options(args: &[OsString]) -> Result<Options, String> {
     if o.write && o.check {
         return Err("--write and --check cannot be combined".into());
     }
+    if o.key_only
+        && (!o.managed
+            || !o.write
+            || o.repository.is_none()
+            || !o.workflows.is_empty()
+            || o.plan_job.is_some()
+            || o.runner.is_some()
+            || o.action_ref.is_some()
+            || !o.identity_env.is_empty()
+            || !o.matrices.is_empty()
+            || !o.optional_matrices.is_empty())
+    {
+        return Err("--key-only requires --shared-passes managed --write --repository OWNER/REPO and no workflow options".into());
+    }
     if o.action_ref.as_deref().is_some_and(|s| !valid_ref(s)) {
-        return Err("--action-ref must be a full lowercase commit SHA".into());
+        return Err("--action-ref must be v0 or a full lowercase commit SHA".into());
     }
     o.identity_env.sort();
     Ok(o)
-}
-
-fn resolve_pin() -> Result<String, String> {
-    let tag = format!(
-        "repos/jwaldrip/stoop/git/ref/tags/v{}",
-        env!("CARGO_PKG_VERSION")
-    );
-    let result = Command::new("gh")
-        .args(["api", "--hostname", "github.com", &tag])
-        .output()
-        .map_err(|_| {
-            "could not run gh to resolve the installed Stoop release; provide --action-ref"
-        })?;
-    if !result.status.success() {
-        return Err("could not resolve installed Stoop release; provide --action-ref".into());
-    }
-    let json: serde_json::Value =
-        serde_json::from_slice(&result.stdout).map_err(|_| "invalid GitHub tag response")?;
-    if json.pointer("/object/type").and_then(|v| v.as_str()) != Some("commit") {
-        return Err("release tag is not a lightweight commit tag; provide --action-ref".into());
-    }
-    let sha = json
-        .pointer("/object/sha")
-        .and_then(|v| v.as_str())
-        .filter(|s| valid_ref(s))
-        .ok_or("release tag did not resolve to a full commit SHA")?;
-    Ok(sha.to_owned())
 }
 
 fn workflow_paths(root: &Path, explicit: &[String]) -> Result<Vec<PathBuf>, String> {
@@ -298,9 +295,73 @@ fn github_repository(root: &Path, supplied: Option<String>) -> Result<Option<Str
     Ok(repo.filter(|s| valid(s)).map(str::to_owned))
 }
 
+fn secret_missing(repo: &str) -> Result<bool, String> {
+    let admin = Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{repo}"),
+            "--jq",
+            ".permissions.admin",
+        ])
+        .output()
+        .map_err(|_| "unable to check GitHub repository permissions")?;
+    if !admin.status.success() || String::from_utf8_lossy(&admin.stdout).trim() != "true" {
+        return Err("managed setup requires verified repository admin access".into());
+    }
+    let result = Command::new("gh")
+        .args([
+            "api",
+            &format!("repos/{repo}/actions/secrets/STOOP_SECRET_KEY"),
+        ])
+        .output()
+        .map_err(|_| "unable to check STOOP_SECRET_KEY".to_string())?;
+    if result.status.success() {
+        return Ok(false);
+    }
+    if String::from_utf8_lossy(&result.stderr).contains("HTTP 404") {
+        return Ok(true);
+    }
+    Err("unable to establish whether STOOP_SECRET_KEY exists".into())
+}
+
+fn ensure_managed_secret(repo: &str) -> Result<(), String> {
+    if !secret_missing(repo)? {
+        return Ok(());
+    }
+    let key = crate::seal::new_key()?;
+    if !secret_missing(repo)? {
+        return Ok(());
+    }
+    let mut child = Command::new("gh")
+        .args(["secret", "set", "STOOP_SECRET_KEY", "--repo", repo])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "unable to start gh secret set".to_string())?;
+    let result = child
+        .stdin
+        .take()
+        .ok_or("unable to open gh stdin")?
+        .write_all(key.as_bytes());
+    let status = child
+        .wait()
+        .map_err(|_| "unable to wait for gh secret set")?;
+    if result.is_err() || !status.success() {
+        return Err("unable to save STOOP_SECRET_KEY".into());
+    }
+    Ok(())
+}
+
 fn run(args: &[OsString]) -> Result<i32, String> {
     let opts = options(args)?;
     let root = std::env::current_dir().map_err(|e| e.to_string())?;
+    if opts.key_only {
+        let repo = github_repository(&root, opts.repository)?
+            .ok_or("managed setup requires a GitHub repository")?;
+        ensure_managed_secret(&repo)?;
+        return Ok(0);
+    }
     let paths = workflow_paths(&root, &opts.workflows)?;
     let repository = github_repository(&root, opts.repository)?;
     let scope = repository.as_ref().map(|name| {
@@ -308,12 +369,7 @@ fn run(args: &[OsString]) -> Result<i32, String> {
     });
     let plan = opts.plan_job.as_deref().unwrap_or("stoop-plan");
     let runner = opts.runner.as_deref().unwrap_or("ubuntu-latest");
-    let mut resolved = opts.action_ref.clone();
-    let version = if opts.action_ref.is_none() {
-        Some(format!("v{}", env!("CARGO_PKG_VERSION")))
-    } else {
-        None
-    };
+    let resolved = opts.action_ref.as_deref().unwrap_or("v0");
     let mut selected = Vec::new();
     let mut owners = std::collections::BTreeMap::<String, usize>::new();
     for path in paths {
@@ -380,20 +436,14 @@ fn run(args: &[OsString]) -> Result<i32, String> {
         let needs_edit = entries.iter().any(|e| e.reason.is_none())
             || edit::needs_identity(&workflow.root, &entries, &opts.identity_env);
         let (after, rendered_entries) = if needs_edit {
-            let pin = if let Some(pin) = &resolved {
-                pin.clone()
-            } else {
-                let pin = resolve_pin()?;
-                resolved = Some(pin.clone());
-                pin
-            };
             let config = edit::Config {
                 plan,
                 runner,
-                pin: &pin,
-                version: version.as_deref(),
+                pin: resolved,
+                version: None,
                 identity_env: &opts.identity_env,
                 supplied: &supplied,
+                managed: opts.managed,
             };
             let result = edit::render(&rel, &before, &entries, &config)
                 .map_err(|e| format!("{rel}: {e}"))?;
@@ -447,6 +497,17 @@ fn run(args: &[OsString]) -> Result<i32, String> {
     }
     let changed = pending.iter().any(|p| p.report.changed);
     if opts.write {
+        if opts.managed
+            && pending
+                .iter()
+                .any(|p| p.report.jobs.iter().any(|e| e.reason.is_none()))
+        {
+            ensure_managed_secret(
+                repository
+                    .as_deref()
+                    .ok_or("managed setup requires a GitHub repository")?,
+            )?;
+        }
         for p in &pending {
             if p.report.changed {
                 atomic_write(&p.path, &p.before, &p.after)?;

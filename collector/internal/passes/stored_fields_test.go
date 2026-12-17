@@ -1,7 +1,11 @@
 package passes
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -27,6 +31,112 @@ func TestStoredVetoOnlyRequiresCompleteReservedShape(t *testing.T) {
 		if veto != tc.veto || (err != nil) != tc.bad {
 			t.Errorf("%s: veto=%v err=%v", tc.name, veto, err)
 		}
+	}
+}
+
+func TestSealedDuplicateProducersMergeAndRead(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	hash := func(n int) string { return fmt.Sprintf("%064x", n) }
+	sig := "s-" + hash(1)
+	path := Pathset{ID: "ps-" + hash(2), BlobHash: hash(2)}
+	content := "c-" + hash(3)
+	primary := Origin{RunID: "primary", RunAttempt: 1, Actor: "private", RepositoryID: "123"}
+	old := storedPass{
+		Pass:    Pass{Signature: sig, ProofHash: hash(4), Origin: primary},
+		Pathset: path.ID, Content: content, ExpireAt: now.Add(Retention),
+	}
+	env := Envelope{Pathset: path, Content: content, sealed: true}
+	apply := func(env Envelope, origin Origin) bool {
+		t.Helper()
+		updates, err := publishDuplicateUpdates(old, env, origin, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changed := false
+		for _, update := range updates {
+			if update.Path == "producers" {
+				old.Producers = update.Value.([]Producer)
+				changed = true
+			}
+			if update.Path == "expire_at" || update.Path == "pass" || update.Path == "pass.origin" || update.Path == "pass.proof_hash" {
+				t.Fatalf("duplicate changed primary or expiry: %s", update.Path)
+			}
+		}
+		return changed
+	}
+	env.ProofHash = old.Pass.ProofHash
+	if apply(env, primary) {
+		t.Fatal("primary repeated as alternate")
+	}
+	for i := 1; i <= 9; i++ {
+		env.ProofHash = hash(100 + i)
+		if !apply(env, Origin{RunID: fmt.Sprint(i), RunAttempt: 1, Actor: "private"}) {
+			t.Fatalf("producer %d missing", i)
+		}
+	}
+	if len(old.Producers) != 7 {
+		t.Fatalf("producer cap: %d", len(old.Producers))
+	}
+	for i, producer := range old.Producers {
+		want := fmt.Sprint(9 - i)
+		if producer.Origin.RunID != want {
+			t.Fatalf("producer %d: got %s want %s", i, producer.Origin.RunID, want)
+		}
+	}
+	before := append([]Producer(nil), old.Producers...)
+	env.ProofHash = hash(109)
+	if apply(env, Origin{RunID: "9", RunAttempt: 1}) || !reflect.DeepEqual(before, old.Producers) {
+		t.Fatal("duplicate alternate changed list")
+	}
+	env.ProofHash = hash(201)
+	mismatch := env
+	mismatch.Pathset.ID = "ps-" + hash(55)
+	if apply(mismatch, Origin{RunID: "other", RunAttempt: 1}) {
+		t.Fatal("different pathset added a producer")
+	}
+	mismatch = env
+	mismatch.Content = "c-" + hash(55)
+	if apply(mismatch, Origin{RunID: "other", RunAttempt: 1}) {
+		t.Fatal("different content added a producer")
+	}
+	plain := env
+	plain.sealed = false
+	if apply(plain, Origin{RunID: "other", RunAttempt: 1}) {
+		t.Fatal("plain duplicate added a producer")
+	}
+	old.Pass.ContestedBy = &Origin{RunID: "veto", RunAttempt: 2}
+	if apply(env, Origin{RunID: "other", RunAttempt: 1}) || !reflect.DeepEqual(before, old.Producers) {
+		t.Fatal("contested pass added a producer")
+	}
+	candidate, err := candidateFromStored(sig, old)
+	if err != nil || candidate.ProofHash != hash(4) || candidate.Origin.RunID != "primary" || candidate.ContestedBy == nil || len(candidate.Producers) != 7 || !old.ExpireAt.Equal(now.Add(Retention)) {
+		t.Fatalf("candidate=%+v error=%v", candidate, err)
+	}
+	encoded, err := json.Marshal(candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), "repository_id") {
+		t.Fatalf("internal origin fields leaked: %s", encoded)
+	}
+	var decoded struct {
+		Producers []struct {
+			Origin    map[string]any `json:"origin"`
+			ProofHash string         `json:"proof_hash"`
+		} `json:"producers"`
+	}
+	if err := json.Unmarshal(encoded, &decoded); err != nil || len(decoded.Producers) != 7 || len(decoded.Producers[0].Origin) != 2 || decoded.Producers[0].ProofHash != hash(109) {
+		t.Fatalf("producer wire format=%s error=%v", encoded, err)
+	}
+	old.Producers = nil
+	candidate, err = candidateFromStored(sig, old)
+	encoded, _ = json.Marshal(candidate)
+	if err != nil || strings.Contains(string(encoded), `"producers"`) {
+		t.Fatalf("empty producers serialized: %s error=%v", encoded, err)
+	}
+	old.Producers = []Producer{{Origin: Origin{RunID: "", RunAttempt: 1}, ProofHash: hash(5)}}
+	if _, err := candidateFromStored(sig, old); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid producer accepted: %v", err)
 	}
 }
 

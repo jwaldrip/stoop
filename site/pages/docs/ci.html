@@ -1,6 +1,6 @@
-<!--meta {"title": "CI recipes", "description": "Share proofs and outputs through your own pass service on GitHub Actions, GitLab CI, CircleCI and Buildkite.", "lede": "A fresh runner can reuse a check that passed on a different machine. The runner still checks the inputs before it skips.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
+<!--meta {"title": "CI recipes", "description": "Share passes in CI using managed or customer-operated storage.", "lede": "A fresh runner can reuse a check that passed on a different machine. The runner still checks the inputs before it skips.", "image": "04-city", "alt": "A peregrine on the parapet of a high-rise at dawn above a hazy city."}-->
 <h2 id="shape">Set up CI</h2>
-<p>Start with the <a href="getting-started.html#ci">GitHub setup action</a> to use Actions cache and artifacts. To share passes through your own service, use the <a href="#shared-passes">service setup</a> and the provider recipes below.</p>
+<p>Start with the <a href="getting-started.html#ci">GitHub setup action</a> to use Actions cache and artifacts. <a href="#managed-passes">Managed passes</a> are pre-release and the service is not yet active. You can also <a href="#shared-passes">operate a pass service</a> for the provider recipes below.</p>
 <p>No job needs Git push access for these recipes. Keep deploys, publishing and other steps with external effects outside Stoop.</p>
 <p class="note">Use Stoop 0.19.0 or later on both the runner and the service for these recipes. Older clients can publish a proof without the log a fresh runner needs to replay it.</p>
 <div class="note warn">
@@ -40,8 +40,28 @@
 <p>For a command with a quoted <code>'{changed}'</code> placeholder, stoop removes the placeholder and its owning option before running the full command on a miss. Set <code>STOOP_FULL=1</code> to run a command even when a proof matches.</p>
 
 <p>The <code>v0</code> action tag moves to each verified v0 release. Pin a specific release commit SHA for stricter supply-chain control.</p>
-<h2 id="shared-passes">Shared pass service</h2>
-<p><a href="https://github.com/jwaldrip/stoop/blob/main/collector/OPERATIONS.md#shared-passes-setup">Deploy the service in your own project</a>. Firestore holds the index. Your bucket holds proofs, path lists, captured files and replay logs. Stoop hosts metrics only. The relay refuses <code>stoop.build</code> and its subdomains.</p>
+<h2 id="managed-passes">Managed passes for GitHub Actions</h2>
+<p>Managed sharing is pre-release and the service is not yet active or publicly available. The planned closed pilot uses a Stoop-operated service; customers do not deploy or operate infrastructure. Admission is limited to the existing allowlist. Managed mode supports trusted GitHub Actions jobs; GitLab CI, CircleCI and Buildkite can use a customer-operated service below.</p>
+<p>On an eligible repository, preview setup with <code>stoop ci setup --shared-passes managed</code>. Add <code>--write</code> to apply workflow changes and create the repository's <code>STOOP_SECRET_KEY</code> CI secret if setup can establish that it is absent. Setup refuses indeterminate secret states and does not intentionally overwrite an existing key. Initialize from one trusted administrator session at a time: GitHub's secret API is an upsert, so concurrent initializations are not atomic. Preview and <code>--check</code> make no writes. Losing the key makes previously encrypted data unreadable.</p>
+<p>For a custom planner workflow, <code>stoop ci setup --shared-passes managed --key-only --write --repository OWNER/REPO</code> initializes the secret without reading or changing workflows. The same single-administrator and existing-secret safeguards apply.</p>
+<pre><code>permissions:
+  contents: read
+  id-token: write
+steps:
+  - uses: actions/checkout@v4
+  - uses: jwaldrip/stoop@v0
+    with:
+      scope: test
+      shared-passes: managed
+    env:
+      STOOP_SECRET_KEY: ${{ secrets.STOOP_SECRET_KEY }}
+  - shell: stoop sh {0}
+    run: cargo test</code></pre>
+<p>This configuration requires a release that includes managed sharing and service activation; the moving <code>v0</code> tag alone does not enable it. The action handles the relay and scopes the key to its setup step. Never pass the key as an action input, command argument or job-wide environment variable.</p>
+<p>Eligible jobs are trusted pushes, same-repository pull requests and merge groups whose identities the action verifies. Forks, Dependabot, <code>pull_request_target</code>, unknown and other untrusted jobs run checks without sharing or cache use. A missing or malformed key on an eligible managed request fails setup. Service or network unavailability runs checks without shared publishing. Managed mode does not fall back to Git sync, peer artifacts or Actions caches.</p>
+<p>Output files and replay logs are encrypted before upload and can be read by holders of the repository's CI secret, not the service operator without it. The service still receives operational metadata, including repository identity, timing, hashes and pass index information. Local job files are plaintext and same-user processes can use the relay socket. See <a href="privacy.html#passes">shared pass privacy</a>.</p>
+<h2 id="shared-passes">Customer-operated pass service</h2>
+<p><a href="https://github.com/jwaldrip/stoop/blob/main/collector/OPERATIONS.md#shared-passes-setup">Deploy the service in your own project</a> if you prefer to operate it. Firestore holds the index. Your bucket holds proofs, path lists, captured files and replay logs. The plaintext <code>--url</code> relay refuses Stoop-operated and <code>stoop.build</code> origins.</p>
 <h3 id="shared-pass-trust">Shared pass service trust</h3>
 <p>Any process running as the job's user can publish passes for that repository. The relay socket is in an owner-only directory with mode 0600; it is not a boundary between processes belonging to that user.</p>
 <p>The service checks the CI provider's signed identity token and admits only projects on your allowlist. Keep untrusted code, including fork jobs, out of jobs that can publish. A failing full run can contest a matching pass. Schedule a nightly <code>STOOP_FULL=1</code> run to execute checks even when they match.</p>
@@ -69,7 +89,7 @@
 
 <h2 id="github-actions">GitHub Actions</h2>
 <p>Pin a release tag: main is not a release and its action falls back to plain command execution. For supply-chain hardening, you may pin the commit SHA behind the release tag instead. To test a custom or locally built binary, pass its path with the action's <code>binary</code> input.</p>
-<p>The action installs Stoop and manages the Actions cache. To also use your pass service, set the repository variable <code>STOOP_PASS_URL</code>. Start the relay with a plain shell, run the check through <code>stoop sh</code>, then flush and stop the relay. Without a pass service, use the <a href="getting-started.html#ci">cache-only setup</a> and omit the relay steps and socket variables.</p>
+<p>This customer-operated recipe uses the Actions cache and a service at the repository variable <code>STOOP_PASS_URL</code>. Start the relay with a plain shell, run the check through <code>stoop sh</code>, then flush and stop the relay. For the closed managed pilot, use <a href="#managed-passes">managed setup</a> instead. Without a pass service, use the <a href="getting-started.html#ci">cache-only setup</a>.</p>
 <pre data-recipe="github"><code><span class="k">name</span>: CI
 <span class="k">on</span>: [push]
 <span class="k">permissions</span>:
@@ -98,13 +118,13 @@
         <span class="k">run</span>: |
           stoop relay flush || echo "::warning::Pass delivery failed"
           stoop relay stop || echo "::warning::Relay did not stop"</code></pre>
-<p>The action installs the matching release, restores the Actions cache for the job's scope and exports the store and role settings.</p>
+<p>In the customer-operated recipe above and the cache-only setup, the action installs the matching release, restores the Actions cache for the job's scope and exports the store and role settings. Managed mode uses separate job-local storage and does not use this cache.</p>
 <ul>
   <li>If installation fails, commands run without Stoop. If the cache cannot be restored, they run without a usable store.</li>
   <li>The post step summarizes the job. In the record role it also prunes proofs and outputs and saves the store if it changed. Cancellation skips the post step.</li>
 </ul>
 <h3 id="action-roles">Recording and checking</h3>
-<p>The action selects a role based on cache access, regardless of ref, event or attempt.</p>
+<p>In cache-based mode, the action selects a role based on cache access, regardless of ref, event or attempt. Managed mode uses the admission rules above instead.</p>
 <table>
   <thead><tr><th>Role</th><th>Behavior</th></tr></thead>
   <tbody>
@@ -147,13 +167,13 @@
   <li>A pull request reads its own store and the default branch's, never another pull request's.</li>
   <li>The merge queue reads the default branch's store, not the pull request's.</li>
 </ul>
-<p>In private repositories, <a href="#relay">the artifact relay</a> shares proofs between pull requests and into the merge queue.</p>
+<p>In private repositories, <a href="#relay">the artifact relay</a> can share proofs between pull requests and into the merge queue. The <a href="#managed-passes">closed managed pilot</a> uses encrypted sharing instead.</p>
 <h3 id="cache-writer-trust">Limit cache writers</h3>
 <p>A proof records what a command read and wrote, not who ran it. A pull request can record a proof for a command its author chose; a later run restoring that scope can skip on a match. GitHub confines that proof to the pull request's later runs, unless the workflow grants a low-trust trigger write access.</p>
 <p>Do not grant a write-capable <code>cache-mode</code> to <code>pull_request_target</code>, <code>issue_comment</code> or <code>workflow_run</code>. Such a job can save a validly attested store into the default branch's scope because verification does not check the event. GitHub withholds cache writes from these triggers by default.</p>
 <p>Stoop does not rerun a command to catch a planted proof. Set <code>STOOP_FULL=1</code> on a job that must execute everything, as the scheduled run does. A pull request's own green is its author's claim; the default branch's runs check it.</p>
 <h3 id="relay">Proofs across refs</h3>
-<p>In a private repository, the Action publishes each eligible command's proof, log and output bundles as soon as the command passes. A merge queue run can use a pull request's result even if the job name, workflow and cache scope differ. There is no minimum duration. A payload can hold up to 8 MiB and stays available for one day by default.</p>
+<p>With the artifact relay rather than managed mode, the Action publishes each eligible command's proof, log and output bundles as soon as the command passes in a private repository. A merge queue run can use a pull request's result even if the job name, workflow and cache scope differ. There is no minimum duration. A payload can hold up to 8 MiB and stays available for one day by default.</p>
 <p>After a local miss, the Action searches artifacts by command key, version, operating system and architecture. It can check multiple input signatures for the same command, including those from one workflow run.</p>
 <p>Each candidate must match the invocation, observed reads, relevant environment and probes. If a required bundle is missing, stoop tries another candidate or runs the command. Lookup has a deadline and stops spending the job token's quota when fewer than 200 requests remain.</p>
 <h3 id="artifact-permissions">Set artifact permissions</h3>
@@ -177,7 +197,7 @@
 </ul>
 <p>Counts do not change the guard's decisions. <code>STOOP_CAPTURE_ALLOW</code> still exempts a path, and a count that cannot be matched to the fixed lists is dropped.</p>
 <h3 id="early-exit">When two runners start the same command</h3>
-<p>The first runner to pass shares its result. Other runners check for new passes through the Actions relay or your <a href="#shared-passes">pass service</a>. The same command name alone never stops a running check.</p>
+<p>The first runner to pass shares its result. Other runners check for new passes through the Actions relay or a pass service, either <a href="#managed-passes">managed</a> or <a href="#shared-passes">customer-operated</a>. The same command name alone never stops a running check.</p>
 <p>For example, two runners can start <code>yarn test</code> on different branches. Stoop checks the files, directory listings and environment the passing command used. If a new test changes a directory the command listed, the other runner keeps testing.</p>
 <p>On Linux, the namespace launcher can stop a matching command while it has yet to write or print anything. Stoop checks the winner again against the reads the stopped command made, restores its outputs and replays its log. The summary counts this as <code>exited_early</code>.</p>
 <p>Commands with consumable stdin or other shared I/O finish normally, as do forced runs and launches outside the Linux namespace. Keep commands with external effects, such as sending a message, outside stoop.</p>
@@ -217,14 +237,14 @@
       actions: read
       contents: read
     steps:
-      - uses: jwaldrip/stoop/ci-report@693eaf374bf1d0f9f5a8ad78bb7f83ef196282c1 # v0.20.0
+      - uses: jwaldrip/stoop/ci-report@v0
         with:
           retention-days: '7'</code></pre>
 <p>Open the job summary or download <code>stoop-ci-report-ATTEMPT</code> under Artifacts. Open the HTML file locally, or use the <a href="cli.html#ci-report">JSON evidence</a> to render it again. The reporting job itself can still be running. The report marks pending work and gaps in the logs. GitHub controls who can download artifacts.</p>
 <h3 id="hosted-history">Publish a run history (opt-in pilot)</h3>
 <p>Hosted history is off by default, including for public repositories. The pilot requires an enrolled repository and the Stoop Reports GitHub App with read access to metadata and Actions. An installation alone publishes nothing.</p>
 <ol class="steps">
-  <li>In the enrolled repository's default branch, add the pinned <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
+  <li>In the enrolled repository's default branch, add the <code>ci-report</code> action to <code>.github/workflows/stoop-report.yml</code>. Run it on <code>workflow_run</code> completion, as in the <a href="#report-action">reporter workflow</a>.</li>
   <li>Grant <code>actions: read</code>, <code>contents: read</code> and <code>id-token: write</code>. Never check out or run code from the source workflow.</li>
   <li>Use <code>publish: private</code> to require GitHub sign-in and current Actions access. Use <code>publish: public</code> only for a public repository. Leave <code>publish-commands</code> off unless you want <a href="privacy.html#hosted-history">per-command measurements</a>.</li>
 </ol>
@@ -232,7 +252,7 @@
 <p>Publishing the same attempt again replaces it. A new attempt counts separately. The report estimates the value of time saved from the runner's published rate. It leaves time unpriced when it can't identify the runner.</p>
 <p><a href="https://docs.github.com/en/billing/reference/actions-runner-pricing">GitHub's standard rates</a> apply to private repositories. Standard GitHub runners are free for public repositories. For supported <a href="https://namespace.so/pricing#shape-unit-minutes">Namespace shapes</a>, the estimate uses prepaid rates. The estimate excludes billing increments, included minutes and discounts.</p>
 <h3 id="metrics-privacy">Control job metrics</h3>
-<p>On github.com, the Action reports counts at the end of each job by default. Using your own pass service changes where passes go, not where Stoop sends <a href="privacy.html#reports">job counts</a> or publishes an opted-in history.</p>
+<p>On github.com, the Action reports counts at the end of each job by default. The choice of pass service does not change where Stoop sends <a href="privacy.html#reports">job counts</a> or publishes an opted-in history.</p>
 <dl class="facts">
   <dt>Opt out</dt>
   <dd>Set <code>STOOP_REPORT=off</code> or <code>DO_NOT_TRACK=1</code> on both the job and its reporter. Setting or clearing <code>DO_NOT_TRACK</code> makes Stoop record proofs again.</dd>
@@ -292,7 +312,7 @@ jobs:
   <span class="k">prune</span>:
     <span class="k">runs-on</span>: ubuntu-latest
     <span class="k">steps</span>:
-      - <span class="k">uses</span>: jwaldrip/stoop/prune@&lt;release-commit-sha&gt;
+      - <span class="k">uses</span>: jwaldrip/stoop/prune@v0
         <span class="k">with</span>:
           <span class="k">keep</span>: '2'
           <span class="k">keep-refs</span>: '1'
@@ -311,7 +331,7 @@ jobs:
 <pre><code>stoop ci setup --workflow .github/workflows/ci.yml
 stoop ci setup --workflow .github/workflows/ci.yml --write
 stoop ci setup --workflow .github/workflows/ci.yml --check</code></pre>
-<p>Review the diff before committing. Setup adds a planner and job conditions to simple Linux checks with pinned actions. It leaves existing dependencies, conditions, output producers and unfamiliar commands ungated. Use <code>--format json</code> to list the keys and exclusions. Give commands that collide a distinct, stable dimension.</p>
+<p>Setup uses <code>jwaldrip/stoop@v0</code>. It adds a planner and job conditions to independent Linux checks. Other actions still need immutable pins. Jobs with existing dependencies, conditions, output producers or unfamiliar commands keep running. Review the diff and use <code>--format json</code> to inspect keys and exclusions.</p>
 <p>Setup keeps matrix check names present by default. Pass <code>--optional-matrix test</code> only when no leg of <code>test</code> is a required check. This lets Stoop omit proven legs and keeps the original matrix as the fallback. Use <code>--matrix test=legs.json</code> to inspect a dynamic job's keys without executing a repository script. The identity input does not itself change a job's gate.</p>
 <h3 id="preview-planning">Plan Actions jobs</h3>
 <p>Use <code>stoop plan --ci</code> to schedule checks from verified evidence. Public repositories must opt in to peer sharing.</p>

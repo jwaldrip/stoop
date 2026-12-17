@@ -1,6 +1,7 @@
 package passes
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -20,6 +21,7 @@ import (
 type GCS struct {
 	Client         *storage.Client
 	Bucket         string
+	Sealed         bool
 	ServiceAccount string
 	IAM            *iamcredentials.Service
 	// Sign is injected by emulator tests. Production uses IAM signBlob.
@@ -33,13 +35,29 @@ func (g *GCS) clock() time.Time {
 	}
 	return time.Now()
 }
+
 func stageName(repo, hash, uploadID string) string {
 	return "staging/" + repo + "/" + hash + "/" + uploadID
 }
 func blobName(repo, hash string) string { return "verified/" + repo + "/" + hash }
+func (g *GCS) stageName(repo, hash, uploadID string) string {
+	if g.Sealed {
+		return "staging/sealed/" + repo + "/" + hash + "/" + uploadID
+	}
+	return stageName(repo, hash, uploadID)
+}
+
+func (g *GCS) blobName(repo, hash string) string {
+	if g.Sealed {
+		return "verified/sealed/" + repo + "/" + hash
+	}
+	return blobName(repo, hash)
+}
+
 func (g *GCS) object(name string) *storage.ObjectHandle {
 	return g.Client.Bucket(g.Bucket).Object(name)
 }
+
 func (g *GCS) sign(ctx context.Context, data []byte) ([]byte, error) {
 	if g.Sign != nil {
 		return g.Sign(ctx, data)
@@ -54,6 +72,7 @@ func (g *GCS) sign(ctx context.Context, data []byte) ([]byte, error) {
 	}
 	return base64.StdEncoding.DecodeString(result.SignedBlob)
 }
+
 func (g *GCS) signed(ctx context.Context, method, name string, size int64, expires time.Time) (SignedURL, error) {
 	headers := map[string]string{}
 	options := &storage.SignedURLOptions{GoogleAccessID: g.ServiceAccount, Scheme: storage.SigningSchemeV4, Method: method, Expires: expires, SignBytes: func(b []byte) ([]byte, error) { return g.sign(ctx, b) }}
@@ -68,6 +87,7 @@ func (g *GCS) signed(ctx context.Context, method, name string, size int64, expir
 	}
 	return SignedURL{URL: &u, Headers: headers}, nil
 }
+
 func (g *GCS) exists(ctx context.Context, name string) (bool, error) {
 	_, err := g.object(name).Attrs(ctx)
 	if errors.Is(err, storage.ErrObjectNotExist) {
@@ -75,25 +95,67 @@ func (g *GCS) exists(ctx context.Context, name string) (bool, error) {
 	}
 	return err == nil, err
 }
+
 func (g *GCS) Exists(ctx context.Context, repo, hash string) (bool, error) {
-	return g.exists(ctx, blobName(repo, hash))
+	return g.exists(ctx, g.blobName(repo, hash))
 }
+
 func (g *GCS) Missing(ctx context.Context, repo, hash string, reservation UploadReservation) (SignedURL, error) {
-	exists, err := g.exists(ctx, blobName(repo, hash))
+	exists, err := g.exists(ctx, g.blobName(repo, hash))
 	if err != nil {
 		return SignedURL{}, err
 	}
 	if exists {
 		return SignedURL{Exists: true, Headers: map[string]string{}}, nil
 	}
-	return g.signed(ctx, http.MethodPut, stageName(repo, hash, reservation.UploadID), reservation.Size, reservation.SignedUntil)
+	return g.signed(ctx, http.MethodPut, g.stageName(repo, hash, reservation.UploadID), reservation.Size, reservation.SignedUntil)
 }
+
 func (g *GCS) Finalize(ctx context.Context, repo, hash string, reservation UploadReservation) error {
-	finalName := blobName(repo, hash)
+	if g.Sealed {
+		return ErrInvalid
+	}
+	return g.finalize(ctx, repo, hash, hash, reservation, false)
+}
+
+func (g *GCS) FinalizeSealed(ctx context.Context, repo, hash, digest string, reservation UploadReservation) error {
+	if !g.Sealed || !hashPattern.MatchString(hash) || !hashPattern.MatchString(digest) || reservation.Size < 40 {
+		return ErrInvalid
+	}
+	return g.finalize(ctx, repo, hash, digest, reservation, true)
+}
+
+// verifyUpload reads the exact staged bytes once, enforcing the size, digest,
+// and sealed header before the immutable generation can be promoted.
+func verifyUpload(reader io.Reader, size int64, digest string, sealed bool) error {
+	hasher := blake3.New()
+	if sealed {
+		var header [12]byte
+		if _, err := io.ReadFull(reader, header[:]); err != nil || !bytes.Equal(header[:], []byte("stoopsealed\x01")) {
+			return ErrInvalid
+		}
+		_, _ = hasher.Write(header[:])
+	}
+	n, err := io.Copy(hasher, io.LimitReader(reader, MaxBlobSize+1))
+	if err != nil {
+		return err
+	}
+	if sealed {
+		n += 12
+	}
+	actual := fmt.Sprintf("%x", hasher.Sum(nil))
+	if n != size || subtle.ConstantTimeCompare([]byte(actual), []byte(digest)) != 1 {
+		return ErrInvalid
+	}
+	return nil
+}
+
+func (g *GCS) finalize(ctx context.Context, repo, hash, digest string, reservation UploadReservation, sealed bool) error {
+	finalName := g.blobName(repo, hash)
 	final := g.object(finalName)
 	if exists, err := g.exists(ctx, finalName); err != nil {
 		return err
-	} else if exists {
+	} else if exists && !sealed {
 		return nil
 	}
 	afterRace := func(original error) error {
@@ -106,7 +168,7 @@ func (g *GCS) Finalize(ctx context.Context, repo, hash string, reservation Uploa
 		}
 		return original
 	}
-	stage := g.object(stageName(repo, hash, reservation.UploadID))
+	stage := g.object(g.stageName(repo, hash, reservation.UploadID))
 	attrs, err := stage.Attrs(ctx)
 	if errors.Is(err, storage.ErrObjectNotExist) {
 		return afterRace(ErrNotFound)
@@ -115,6 +177,9 @@ func (g *GCS) Finalize(ctx context.Context, repo, hash string, reservation Uploa
 		return afterRace(err)
 	}
 	if attrs.Size != reservation.Size || attrs.Size > MaxBlobSize || (attrs.ContentEncoding != "" && attrs.ContentEncoding != "identity") {
+		if sealed {
+			return ErrInvalid
+		}
 		return afterRace(ErrInvalid)
 	}
 	pinned := stage.If(storage.Conditions{GenerationMatch: attrs.Generation}).ReadCompressed(true)
@@ -122,18 +187,16 @@ func (g *GCS) Finalize(ctx context.Context, repo, hash string, reservation Uploa
 	if err != nil {
 		return afterRace(err)
 	}
-	hasher := blake3.New()
-	n, readErr := io.Copy(hasher, io.LimitReader(reader, MaxBlobSize+1))
+	verifyErr := verifyUpload(reader, reservation.Size, digest, sealed)
 	closeErr := reader.Close()
-	if readErr != nil {
-		return afterRace(readErr)
+	if verifyErr != nil {
+		if sealed && errors.Is(verifyErr, ErrInvalid) {
+			return verifyErr
+		}
+		return afterRace(verifyErr)
 	}
 	if closeErr != nil {
 		return afterRace(closeErr)
-	}
-	actual := fmt.Sprintf("%x", hasher.Sum(nil))
-	if n != reservation.Size || subtle.ConstantTimeCompare([]byte(actual), []byte(hash)) != 1 {
-		return afterRace(ErrInvalid)
 	}
 	copyOp := final.If(storage.Conditions{DoesNotExist: true}).CopierFrom(pinned)
 	copyOp.CustomTime = g.clock().UTC()
@@ -148,18 +211,23 @@ func (g *GCS) Finalize(ctx context.Context, repo, hash string, reservation Uploa
 	// it while the signed URL is valid would permit a replayed create.
 	return nil
 }
+
 func (g *GCS) Get(ctx context.Context, repo, hash string) (SignedURL, error) {
-	exists, err := g.exists(ctx, blobName(repo, hash))
+	exists, err := g.exists(ctx, g.blobName(repo, hash))
 	if err != nil {
 		return SignedURL{}, err
 	}
 	if !exists {
 		return SignedURL{}, ErrNotFound
 	}
-	return g.signed(ctx, http.MethodGet, blobName(repo, hash), 0, g.clock().Add(5*time.Minute))
+	return g.signed(ctx, http.MethodGet, g.blobName(repo, hash), 0, g.clock().Add(5*time.Minute))
 }
+
 func (g *GCS) Read(ctx context.Context, repo, hash string, max int64) ([]byte, error) {
-	reader, err := g.object(blobName(repo, hash)).ReadCompressed(true).NewReader(ctx)
+	if g.Sealed {
+		return nil, ErrInvalid
+	}
+	reader, err := g.object(g.blobName(repo, hash)).ReadCompressed(true).NewReader(ctx)
 	if errors.Is(err, storage.ErrObjectNotExist) {
 		return nil, ErrNotFound
 	}

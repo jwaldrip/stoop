@@ -59,12 +59,22 @@ struct FakeService {
     candidate_contested: Arc<AtomicBool>,
     contradiction_requests: Arc<Mutex<Vec<Value>>>,
     log_hash: Arc<Mutex<Option<String>>>,
+    sealed_uploads: Arc<AtomicU64>,
+    collide: Arc<AtomicBool>,
     run_id: Arc<Mutex<String>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FakeService {
     fn start() -> Self {
+        Self::with_sealing(false)
+    }
+
+    fn with_sealing(sealed: bool) -> Self {
+        let sealed_uploads = Arc::new(AtomicU64::new(0));
+        let server_uploads = Arc::clone(&sealed_uploads);
+        let collide = Arc::new(AtomicBool::new(false));
+        let server_collide = Arc::clone(&collide);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -127,6 +137,18 @@ impl FakeService {
                     continue;
                 }
                 let parsed = || serde_json::from_slice::<Value>(&body).unwrap();
+                if sealed {
+                    for private in ["stoopsk1_", "private-output-", "private-log-"] {
+                        assert!(!body.windows(private.len()).any(|b| b == private.as_bytes()));
+                    }
+                    if path.starts_with("/v1/blobs:") {
+                        assert_eq!(parsed()["sealed"], true);
+                    } else if path.starts_with("/v1/") {
+                        let request = parsed();
+                        let index = request["key"].as_str().unwrap();
+                        assert!(index.starts_with("sk1-") && index.len() == 68);
+                    }
+                }
                 let (status, output) = match (method.as_str(), path.as_str()) {
                     ("POST", "/v1/blobs:missing") => {
                         let status = server_reservation_status.load(Ordering::Acquire);
@@ -147,8 +169,13 @@ impl FakeService {
                     ("POST", "/v1/blobs:finalize") => {
                         let request = parsed();
                         let hash = request["hash"].as_str().unwrap();
+                        let expected = if sealed {
+                            request["digest"].as_str().unwrap()
+                        } else {
+                            hash
+                        };
                         match staged.remove(hash) {
-                            Some(bytes) if blake3::hash(&bytes).to_hex().as_str() == hash => {
+                            Some(bytes) if blake3::hash(&bytes).to_hex().as_str() == expected => {
                                 blobs.insert(hash.into(), bytes);
                                 (204, Vec::new())
                             }
@@ -284,8 +311,18 @@ impl FakeService {
                     ("PUT", "/v1/passes") => {
                         server_pass_publish_requests.fetch_add(1, Ordering::AcqRel);
                         let envelope = parsed();
-                        let proof = envelope["proof_hash"].as_str().unwrap();
-                        let pathset = envelope["pathset"]["blob_hash"].as_str().unwrap();
+                        let (proof, pathset) = if sealed {
+                            assert!(envelope.get("repair_logless").is_none());
+                            (
+                                envelope["sealed_proof"].as_str().unwrap(),
+                                envelope["sealed_pathset"].as_str().unwrap(),
+                            )
+                        } else {
+                            (
+                                envelope["proof_hash"].as_str().unwrap(),
+                                envelope["pathset"]["blob_hash"].as_str().unwrap(),
+                            )
+                        };
                         if !blobs.contains_key(proof) || !blobs.contains_key(pathset) {
                             (422, Vec::new())
                         } else {
@@ -320,8 +357,23 @@ impl FakeService {
                         {
                             (400, Vec::new())
                         } else {
-                            staged.insert(hash.into(), body);
-                            (200, Vec::new())
+                            if sealed {
+                                assert!(body.starts_with(b"stoopsealed\x01") && body.len() >= 40);
+                                assert_ne!(hash, blake3::hash(b"proof").to_hex().as_str());
+                                assert_ne!(
+                                    hash,
+                                    blake3::hash(b"private-output-42").to_hex().as_str()
+                                );
+                                server_uploads.fetch_add(1, Ordering::Release);
+                            }
+                            if server_collide.swap(false, Ordering::AcqRel) {
+                                // Another upload completed between reservation and PUT.
+                                blobs.insert(hash.into(), body);
+                                (412, Vec::new())
+                            } else {
+                                staged.insert(hash.into(), body);
+                                (200, Vec::new())
+                            }
                         }
                     }
                     ("GET", path) if path.starts_with("/object/") => {
@@ -329,10 +381,14 @@ impl FakeService {
                         match blobs.get(hash) {
                             Some(bytes) => {
                                 let mut bytes = bytes.clone();
-                                if server_corrupt.lock().unwrap().as_deref() == Some(hash)
+                                if server_corrupt
+                                    .lock()
+                                    .unwrap()
+                                    .as_deref()
+                                    .is_some_and(|v| v == hash || v == "*")
                                     && !bytes.is_empty()
                                 {
-                                    bytes[0] ^= 1;
+                                    *bytes.last_mut().unwrap() ^= 1;
                                 }
                                 (200, bytes)
                             }
@@ -384,6 +440,8 @@ impl FakeService {
             candidate_contested,
             contradiction_requests,
             log_hash,
+            sealed_uploads,
+            collide,
             run_id,
             thread: Some(thread),
         }
@@ -456,6 +514,10 @@ impl Fixture {
     }
 
     fn start_with(origin: &str, fixed: bool) -> Self {
+        Self::configured(origin, fixed, None)
+    }
+
+    fn configured(origin: &str, fixed: bool, key: Option<&str>) -> Self {
         let root = std::env::temp_dir().join(format!(
             "stoop-relay-shared-{}-{}",
             std::process::id(),
@@ -473,14 +535,17 @@ impl Fixture {
             root,
         };
         if fixed {
-            let output = fixture
-                .cli()
+            let mut cli = fixture.cli();
+            cli.args(["relay", "start", "--url", origin]);
+            if let Some(key) = key {
+                cli.arg("--sealed").env("STOOP_SECRET_KEY", key);
+            }
+            let output = cli
                 .env_remove("RUNNER_TEMP")
                 .env_remove("ACTIONS_ID_TOKEN_REQUEST_URL")
                 .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
                 .env("STOOP_JOB_TEMP", &fixture.root)
                 .env("STOOP_PASS_TOKEN", "header.payload.signature")
-                .args(["relay", "start", "--url", origin])
                 .output()
                 .unwrap();
             assert!(
@@ -775,6 +840,70 @@ fn flush_prints_service_cap_reason_without_losing_the_pass_count() {
             "{stderr}"
         );
     }
+}
+
+#[test]
+fn encrypted_objects_cross_only_between_relays_with_the_same_key() {
+    let service = FakeService::with_sealing(true);
+    let key = format!("stoopsk1_{}", "A".repeat(43));
+    let writer = Fixture::configured(&service.origin, true, Some(&key));
+    service.collide.store(true, Ordering::Release);
+    let (_, hash, _) = writer.queue_pass();
+    let flush = writer
+        .cli()
+        .args(["relay", "flush", "--deadline-ms", "10000"])
+        .output()
+        .unwrap();
+    assert!(flush.status.success(), "{flush:?}");
+    assert_eq!(service.sealed_uploads.load(Ordering::Acquire), 2);
+    let lookup = json!({"op":"candidates","key":"key","cursor":null});
+    let fetch = json!({"op":"blob_get","hash":hash,"offset":0,"length":32});
+    let other = format!("stoopsk1_{}A", "B".repeat(42));
+    let wrong = Fixture::configured(&service.origin, true, Some(&other));
+    assert_eq!(wrong.request(lookup.clone())["candidates"], json!([]));
+    assert_ne!(wrong.request(fetch.clone())["type"], "blob");
+    let reader = Fixture::configured(&service.origin, true, Some(&key));
+    assert_eq!(reader.request(lookup)["candidates"][0]["proof_hash"], hash);
+    *service.corrupt.lock().unwrap() = Some("*".to_string());
+    assert_eq!(reader.request(fetch.clone())["type"], "error");
+    *service.corrupt.lock().unwrap() = None;
+    assert_eq!(reader.request(fetch)["data"], "cHJvb2Y");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn encrypted_cold_store_restores_file_and_log_only_with_valid_evidence() {
+    let server = FakeService::with_sealing(true);
+    let key = format!("stoopsk1_{}", "A".repeat(43));
+    let run = |secret: &str, input: &str, expect_skip: bool| {
+        let runner = Fixture::configured(&server.origin, true, Some(secret));
+        let root = runner.root.join("checkout");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("input"), input).unwrap();
+        let result = runner.cli().current_dir(&root)
+            .env("STOOP_PASS_SEALED", "1")
+            .args(["run", "--root", ".", "--restore", "output", "--", "sh", "-c",
+                "test -z \"${STOOP_SECRET_KEY+x}\" || exit 92; mkdir output; printf 'private-output-%s' \"$(cat input)\" > output/file; printf 'private-log-42\\n' >&2"])
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{log}");
+        assert_eq!(log.contains("stoop: skip "), expect_skip, "{log}");
+        assert_eq!(log.matches("private-log-42").count(), 1, "{log}");
+        assert_eq!(
+            fs::read_to_string(root.join("output/file")).unwrap(),
+            format!("private-output-{input}")
+        );
+        if expect_skip {
+            assert!(!log.contains("stoop: recorded"), "{log}");
+        }
+    };
+    run(&key, "42", false);
+    assert!(server.sealed_uploads.load(Ordering::Acquire) >= 4);
+    run(&key, "42", true);
+    run(&key, "43", false);
+    run(&format!("stoopsk1_{}A", "B".repeat(42)), "42", false);
+    *server.corrupt.lock().unwrap() = Some("*".to_owned());
+    run(&key, "42", false);
 }
 
 #[test]
