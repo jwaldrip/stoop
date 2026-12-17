@@ -12,14 +12,15 @@ import (
 
 // RunRecord is the closed, sanitized hosted-run wire format.
 type RunRecord struct {
-	V         int64     `json:"v" firestore:"v"`
-	Mode      string    `json:"mode" firestore:"mode"`
-	Run       Run       `json:"run" firestore:"run"`
-	Totals    Totals    `json:"totals" firestore:"totals"`
-	Savings   Savings   `json:"savings" firestore:"savings"`
-	Commands  []Command `json:"commands" firestore:"commands"`
-	Truncated bool      `json:"truncated" firestore:"truncated"`
-	Cost      *Cost     `json:"cost,omitempty" firestore:"cost,omitempty"`
+	V          int64       `json:"v" firestore:"v"`
+	Mode       string      `json:"mode" firestore:"mode"`
+	Run        Run         `json:"run" firestore:"run"`
+	Totals     Totals      `json:"totals" firestore:"totals"`
+	Savings    Savings     `json:"savings" firestore:"savings"`
+	Commands   []Command   `json:"commands" firestore:"commands"`
+	Truncated  bool        `json:"truncated" firestore:"truncated"`
+	Cost       *Cost       `json:"cost,omitempty" firestore:"cost,omitempty"`
+	Comparison *Comparison `json:"comparison,omitempty" firestore:"comparison,omitempty"`
 }
 
 // runRecordV1 keeps the original wire shape closed to new fields.
@@ -31,6 +32,13 @@ type runRecordV1 struct {
 	Savings   Savings   `json:"savings"`
 	Commands  []Command `json:"commands"`
 	Truncated bool      `json:"truncated"`
+}
+
+type Comparison struct {
+	WithoutMS int64 `json:"without_ms" firestore:"without_ms"`
+	WithMS    int64 `json:"with_ms" firestore:"with_ms"`
+	Matched   int64 `json:"matched" firestore:"matched"`
+	Unmatched int64 `json:"unmatched" firestore:"unmatched"`
 }
 
 type Cost struct {
@@ -83,11 +91,13 @@ type Savings struct {
 	Conflicts       int64 `json:"conflicts" firestore:"conflicts"`
 }
 type Command struct {
-	Cmd      string `json:"cmd" firestore:"cmd"`
-	Decision string `json:"decision" firestore:"decision"`
-	MS       *int64 `json:"ms" firestore:"ms"`
-	LookupMS *int64 `json:"lookup_ms" firestore:"lookup_ms"`
-	PriorMS  *int64 `json:"prior_ms" firestore:"prior_ms"`
+	Cmd       string `json:"cmd" firestore:"cmd"`
+	Decision  string `json:"decision" firestore:"decision"`
+	MS        *int64 `json:"ms" firestore:"ms"`
+	LookupMS  *int64 `json:"lookup_ms" firestore:"lookup_ms"`
+	PriorMS   *int64 `json:"prior_ms" firestore:"prior_ms"`
+	WithoutMS *int64 `json:"without_ms,omitempty" firestore:"without_ms,omitempty"`
+	WithMS    *int64 `json:"with_ms,omitempty" firestore:"with_ms,omitempty"`
 }
 
 const (
@@ -171,19 +181,29 @@ func requiredShape(value interface{}, typ reflect.Type) error {
 		if !ok {
 			return fmt.Errorf("expected object")
 		}
-		if len(obj) != typ.NumField() {
-			return fmt.Errorf("missing or unknown field")
-		}
+		recognized := 0
 		for i := range typ.NumField() {
 			field := typ.Field(i)
-			name := strings.Split(field.Tag.Get("json"), ",")[0]
+			tag := strings.Split(field.Tag.Get("json"), ",")
+			name := tag[0]
+			optional := len(tag) > 1 && tag[1] == "omitempty"
 			v, exists := obj[name]
 			if !exists {
+				if optional {
+					continue
+				}
 				return fmt.Errorf("missing field %s", name)
+			}
+			recognized++
+			if optional && v == nil {
+				return fmt.Errorf("%s: unexpected null", name)
 			}
 			if err := requiredShape(v, field.Type); err != nil {
 				return fmt.Errorf("%s: %w", name, err)
 			}
+		}
+		if recognized != len(obj) {
+			return fmt.Errorf("unknown field")
 		}
 	case reflect.Slice:
 		arr, ok := value.([]interface{})
@@ -248,6 +268,19 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 	if err := requiredShape(shape, typ); err != nil {
 		return rec, err
 	}
+	if entries, ok := obj["commands"].([]interface{}); ok {
+		for _, entry := range entries {
+			command, ok := entry.(map[string]interface{})
+			if !ok {
+				return rec, fmt.Errorf("invalid command")
+			}
+			_, without := command["without_ms"]
+			_, with := command["with_ms"]
+			if without != with || (version.String() == "1" && without) {
+				return rec, fmt.Errorf("invalid command comparison")
+			}
+		}
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&rec); err != nil {
@@ -294,6 +327,13 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 			return RunRecord{}, fmt.Errorf("invalid cost")
 		}
 	}
+	if c := rec.Comparison; c != nil {
+		if !bounded(c.WithoutMS, maxMilliseconds) || !bounded(c.WithMS, maxMilliseconds) ||
+			!bounded(c.Matched, maxCount) || !bounded(c.Unmatched, maxCount) ||
+			(c.Matched == 0 && (c.WithoutMS != 0 || c.WithMS != 0)) {
+			return RunRecord{}, fmt.Errorf("invalid comparison")
+		}
+	}
 	if len(rec.Commands) > 1024 || (rec.Truncated && len(rec.Commands) != 1024) {
 		return RunRecord{}, fmt.Errorf("invalid command cap")
 	}
@@ -304,6 +344,11 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 		for _, p := range []*int64{c.MS, c.LookupMS, c.PriorMS} {
 			if p != nil && !bounded(*p, maxSafeInteger) {
 				return RunRecord{}, fmt.Errorf("invalid command duration")
+			}
+		}
+		for _, p := range []*int64{c.WithoutMS, c.WithMS} {
+			if p != nil && !bounded(*p, maxMilliseconds) {
+				return RunRecord{}, fmt.Errorf("invalid command comparison")
 			}
 		}
 	}

@@ -106797,6 +106797,7 @@ function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, 
   const coverage = { complete: "tracked", partial: "partial", unavailable: "unavailable", untracked: "untracked", "not-run": "not_run", pending: "pending" };
   const commands = includeCommands ? [] : null;
   let truncated = false;
+  let hasPairs = false;
   for (const job of report.jobs) {
     if (!Object.hasOwn(coverage, job?.coverage)) throw new Error("invalid job coverage");
     totals[coverage[job.coverage]]++;
@@ -106817,14 +106818,23 @@ function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, 
         if (t[key] != null) totals[key] = add(totals[key], number(t[key], MAX_TIME), MAX_TIME);
       }
     }
-    if (commands && job.commands != null) {
+    if (job.commands != null) {
       if (!Array.isArray(job.commands)) throw new Error("invalid commands");
       for (const entry of job.commands) {
+        if (typeof entry?.key !== "string" || !/^[A-Za-z0-9_./-]{1,256}$/.test(entry.key)) throw new Error("invalid command key");
+        const hasWithout = Object.hasOwn(entry, "without_ms");
+        const hasWith = Object.hasOwn(entry, "with_ms");
+        if (hasWithout !== hasWith) throw new Error("incomplete command comparison");
+        let pair;
+        if (hasWithout) {
+          hasPairs = true;
+          pair = { without_ms: number(entry.without_ms, MAX_TIME), with_ms: number(entry.with_ms, MAX_TIME) };
+        }
+        if (!commands) continue;
         if (commands.length === 1024) {
           truncated = true;
-          break;
+          continue;
         }
-        if (typeof entry?.key !== "string" || !/^[A-Za-z0-9_./-]{1,256}$/.test(entry.key)) throw new Error("invalid command key");
         commands.push({
           cmd: (0, import_node_crypto5.createHash)("sha256").update(`stoop hosted command v1
 ${repoId}
@@ -106832,7 +106842,8 @@ ${entry.key}`).digest("hex").slice(0, 32),
           decision: decisions.has(entry.decision) ? entry.decision : "unknown",
           ms: nullableTime(entry.ms),
           lookup_ms: nullableTime(entry.lookup_ms),
-          prior_ms: nullableTime(entry.prior_ms)
+          prior_ms: nullableTime(entry.prior_ms),
+          ...pair
         });
       }
     }
@@ -106854,6 +106865,16 @@ ${entry.key}`).digest("hex").slice(0, 32),
     record.v = 2;
     record.cost = cost;
   }
+  if (Object.hasOwn(report, "comparison")) {
+    const source = report.comparison;
+    const keys = ["without_ms", "with_ms", "matched", "unmatched"];
+    if (source === null || typeof source !== "object" || Array.isArray(source) || Object.keys(source).length !== keys.length || !keys.every((key) => Object.hasOwn(source, key))) throw new Error("invalid hosted comparison");
+    const comparison = {};
+    for (const key of keys) comparison[key] = number(source[key], key.endsWith("_ms") ? MAX_TIME : MAX_COUNT);
+    if (comparison.matched === 0 && (comparison.without_ms !== 0 || comparison.with_ms !== 0)) throw new Error("inconsistent hosted comparison");
+    record.comparison = comparison;
+  }
+  if (record.v !== 2 && (record.comparison || hasPairs)) throw new Error("comparison requires hosted v2 cost");
   if (Buffer.byteLength(JSON.stringify(record)) > 256 * 1024) throw new Error("hosted record too large");
   return record;
 }
