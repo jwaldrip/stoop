@@ -175,6 +175,9 @@ esac
 	if report.BaselineMS == nil || *report.BaselineMS <= report.SavedMS {
 		t.Fatal("the baseline must include the original run as well as the skip")
 	}
+	if report.WorkMS == nil || *report.WorkMS <= 0 || *report.BaselineMS-*report.WorkMS != *report.WorkMS {
+		t.Fatal("one run and its replay should count twice in Full and once in Stooped")
+	}
 	project, err := identity.RepositoryIDProject("1296269")
 	if err != nil {
 		t.Fatal(err)
@@ -191,8 +194,12 @@ esac
 		if err != nil {
 			return err
 		}
+		timing := store.Timed{
+			Jobs: 1, Checks: 2, SavedMS: report.SavedMS, OverheadMS: report.OverheadMS, BaselineMS: *report.BaselineMS,
+			Work: store.Work{Jobs: 1, BaselineMS: *report.BaselineMS, WorkMS: *report.WorkMS},
+		}
 		found = ok && job.PKey == want && job.Counters == report.Counters &&
-			job.Timed != nil && *job.Timed == (store.Timed{Jobs: 1, Checks: 2, SavedMS: report.SavedMS, OverheadMS: report.OverheadMS, BaselineMS: *report.BaselineMS})
+			job.Timed != nil && *job.Timed == timing
 		return nil
 	})
 	if err != nil || !found {
