@@ -802,7 +802,10 @@ exec cat "$HOME/$name"
             .replace("name: Changed\n", "name: Check\n"),
     )
     .unwrap();
+    fs::write(root.join("input"), first).unwrap();
     let restored_workflow = commit();
+    let eligible = plan(&restored_workflow, false);
+    assert_eq!(eligible["skip"], ",test,", "{eligible}");
     newer_run["head_sha"] = json!(changed_workflow);
     fs::write(dir.0.join("run11"), newer_run.to_string()).unwrap();
     fs::write(
@@ -822,6 +825,23 @@ exec cat "$HOME/$name"
         veto["jobs"][0]["legs"][0]["reason"],
         "later-outcome-unknown"
     );
+
+    // Once a newer recording proves the leg, an older ambiguity is irrelevant.
+    fs::write(dir.0.join("jobs11"), json!({"total_count":2,"jobs":[
+        {"id":21,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"cancelled","steps":[]},
+        {"id":24,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"cancelled","steps":[]}
+    ]}).to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[old_run, newer_run]}).to_string(),
+    )
+    .unwrap();
+    fs::write(dir.0.join("gh-calls"), "").unwrap();
+    let newest = plan(&restored_workflow, false);
+    assert_eq!(newest["skip"], ",test,", "{newest}");
+    let calls = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
+    assert!(!calls.contains("/actions/jobs/21/logs"));
+    assert!(!calls.contains("/actions/jobs/24/logs"));
 
     drop(UnixStream::connect(&socket).unwrap());
     worker.join().unwrap();
