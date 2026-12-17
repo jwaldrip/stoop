@@ -493,6 +493,95 @@ fn custom_endpoint_and_fallback_keep_legacy_wire() {
 }
 
 #[test]
+fn pending_lines_include_only_complete_allowed_timing() {
+    for (url, timing, unknown, has_timing) in [
+        (
+            "loopback",
+            Some(
+                json!({"v":2,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300,"work_ms":100}),
+            ),
+            false,
+            true,
+        ),
+        (
+            "https://custom.example/v1/reports",
+            Some(
+                json!({"v":2,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300,"work_ms":100}),
+            ),
+            false,
+            false,
+        ),
+        (
+            "loopback",
+            Some(
+                json!({"v":1,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300}),
+            ),
+            false,
+            false,
+        ),
+        (
+            "loopback",
+            Some(
+                json!({"v":2,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300,"work_ms":101}),
+            ),
+            false,
+            false,
+        ),
+        (
+            "loopback",
+            Some(
+                json!({"v":2,"report":"0123456789abcdef0123456789abcdef","checks":2,"baseline_ms":300,"work_ms":100}),
+            ),
+            true,
+            false,
+        ),
+        ("loopback", None, false, false),
+    ] {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        if let Some(value) = timing {
+            fixture.timing(&value);
+        }
+        if unknown {
+            let mut state: Value =
+                serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+            state["counters"]["skipped_unknown"] = json!(1);
+            state["counters"]["saved_ms"] = json!(0);
+            state["counters"]["largest_saved_ms"] = json!(0);
+            fs::write(fixture.state(), serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+        let endpoint = if url == "loopback" { &server.url } else { url };
+        let output = fixture
+            .command(endpoint)
+            .env("STOOP_REPORT", "end")
+            .env_remove("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+            .arg("report")
+            .output()
+            .unwrap();
+        success(&output);
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let lines: Vec<_> = stdout.lines().collect();
+        assert_eq!(lines.len(), if has_timing { 2 } else { 1 });
+        let base = lines[0].strip_prefix("stoop: metrics-v1 ").unwrap();
+        let canonical: Value = serde_json::from_str(base).unwrap();
+        assert_eq!(canonical.as_object().unwrap().len(), 13);
+        if has_timing {
+            let timed = lines[1].strip_prefix("stoop: metrics-v1-timed ").unwrap();
+            assert_eq!(
+                timed,
+                format!(
+                    "{},\"baseline_ms\":300,\"work_ms\":100}}",
+                    base.strip_suffix('}').unwrap()
+                )
+            );
+        }
+        assert!(server.requests().is_empty());
+        assert!(fixture.oidc.requests().is_empty());
+    }
+}
+
+#[test]
 fn missing_oidc_disables_reporting_without_network() {
     for dry in [false, true] {
         let server = Capture::new(204);

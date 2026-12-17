@@ -6,6 +6,7 @@ import {exitAfterDrain} from './lib/exit.js';
 import {validScope} from './lib/key.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {childEnv} from './lib/child-env.js';
+import {extractMetrics} from './lib/metrics-line.js';
 import {runBinary} from './lib/install.js';
 import {publishBundles} from './lib/outputs-publish.js';
 import {buildPayload, retentionDays} from './lib/relay-artifacts.js';
@@ -231,10 +232,14 @@ export async function finish(options) {
           env: childEnv(env, {oidc: true}), timeout: COMMAND_TIMEOUT_MS, windowsHide: true,
           maxBuffer: 4 * 1024 * 1024,
         });
-        for (const line of result.stdout.split(/\r?\n/)) {
-          if (/^stoop: metrics-v1 \{[^\r\n]*\}$/.test(line)) console.log(line);
+        const report = extractMetrics(result.stdout);
+        if (report) {
+          console.log(`stoop: metrics-v1 ${report.base}`);
+          if (report.timed) console.log(`stoop: metrics-v1-timed ${report.timed}`);
         }
-        echo({stderr: result.stderr});
+        for (const line of result.stderr.split(/\r?\n/)) {
+          if (line.startsWith('stoop: metrics: ')) echo({stderr: line});
+        }
       });
     }
     if (state.managed || state.role !== 'record') return;

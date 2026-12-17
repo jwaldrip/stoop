@@ -320,6 +320,45 @@ func TestAuthenticatedReports(t *testing.T) {
 	}
 }
 
+func TestDelegatedCompleteTimingReachesGlobalWorkTotals(t *testing.T) {
+	db := memory.New()
+	h := fixture()
+	h.Ingest = ingest.New(db, make([]byte, 32), nil)
+	delegated := testIdentity()
+	delegated.EventName = "workflow_run"
+	delegated.WorkflowRef = "Example/Repo/.github/workflows/stoop-report.yml@refs/heads/main"
+	h.ReportVerifier = reportVerifier{subject: delegated}
+
+	project, _ := identity.RepositoryProject("Example/Repo")
+	baseline, work := int64(300), int64(100)
+	report := schema.Report{
+		V: 1, Source: schema.GitHubActions, Report: strings.Repeat("a", 32), Seq: 1,
+		Project: project, Counters: schema.Counters{Checks: 2, Skipped: 1, SavedMS: 200, LargestSavedMS: 200},
+		BaselineMS: &baseline, WorkMS: &work,
+	}
+	body, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/v1/reports", bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer aaa.bbb.ccc")
+	r.Header.Set("X-Stoop-Source-Check-Run-Id", "456")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delegated report status=%d", w.Code)
+	}
+	day := time.Now().UTC().Format("2006-01-02")
+	agg, err := db.Aggregate(context.Background(), store.Filter{Source: store.CI, Days: []string{day}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (store.Work{Jobs: 1, BaselineMS: baseline, WorkMS: work}); agg.Timed.Work != want {
+		t.Fatalf("work totals=%+v, want %+v", agg.Timed.Work, want)
+	}
+}
+
 func TestAdmittedEventsAndDelegatedSourceDedup(t *testing.T) {
 	direct := testIdentity()
 	db := &countingAuthStore{Store: memory.New()}

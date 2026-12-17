@@ -32,10 +32,24 @@ export function validateBody(body, repository) {
       r.baseline_ms - r.work_ms >= r.saved_ms && (r.skipped !== 0 || r.work_ms === r.baseline_ms)));
 }
 
-export function extractBody(log, repository) {
-  const lines = log.split(/\r?\n/).map((line) => line.replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s*/, ''));
-  const matches = lines.filter((line) => line.startsWith('stoop: metrics-v1 '));
-  if (matches.length !== 1 || !/^stoop: metrics-v1 \{[^\r\n]*\}$/.test(matches[0])) return null;
-  const body = matches[0].slice('stoop: metrics-v1 '.length);
-  return validateBody(body, repository) ? body : null;
+// Scan each job once. A bad companion loses timing, never the original counters.
+export function extractMetrics(log, repository) {
+  let base, companion;
+  for (const match of log.matchAll(/(?:^|\n)(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z[ \t]*)?stoop: metrics-v1( |-timed)([^\n]*)/g)) {
+    const text = match[2].replace(/\r$/, '');
+    if (match[1] === ' ') {
+      if (base !== undefined) return null;
+      base = text;
+    } else {
+      companion = companion === undefined && text.startsWith(' ') ? text.slice(1) : null;
+    }
+  }
+  if (!base || !validateBody(base, repository)) return null;
+  if (companion && validateBody(companion, repository)) {
+    const {baseline_ms, work_ms, ...original} = JSON.parse(companion);
+    if (baseline_ms !== undefined && work_ms !== undefined && JSON.stringify(original) === base) {
+      return {base, timed: companion};
+    }
+  }
+  return {base, timed: null};
 }

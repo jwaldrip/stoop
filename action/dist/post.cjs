@@ -25374,10 +25374,10 @@ var require_message_type = __commonJS({
     var baseDescriptors = Object.getOwnPropertyDescriptors(Object.getPrototypeOf({}));
     var messageTypeDescriptor = baseDescriptors[message_type_contract_1.MESSAGE_TYPE] = {};
     var MessageType7 = class {
-      constructor(name, fields, options) {
+      constructor(name, fields2, options) {
         this.defaultCheckDepth = 16;
         this.typeName = name;
-        this.fields = fields.map(reflection_info_1.normalizeFieldInfo);
+        this.fields = fields2.map(reflection_info_1.normalizeFieldInfo);
         this.options = options !== null && options !== void 0 ? options : {};
         messageTypeDescriptor.value = this;
         this.messagePrototype = Object.create(null, baseDescriptors);
@@ -99889,14 +99889,14 @@ var AvroType = class _AvroType {
         if (!schema.name) {
           throw new Error(`Required attribute 'name' doesn't exist on schema: ${schema}`);
         }
-        const fields = {};
+        const fields2 = {};
         if (!schema.fields) {
           throw new Error(`Required attribute 'fields' doesn't exist on schema: ${schema}`);
         }
         for (const field of schema.fields) {
-          fields[field.name] = _AvroType.fromSchema(field.type);
+          fields2[field.name] = _AvroType.fromSchema(field.type);
         }
-        return new AvroRecordType(fields, schema.name);
+        return new AvroRecordType(fields2, schema.name);
       case AvroComplex.ENUM:
         if (schema.aliases) {
           throw new Error(`aliases currently is not supported, schema: ${schema}`);
@@ -99989,9 +99989,9 @@ var AvroMapType = class extends AvroType {
 var AvroRecordType = class extends AvroType {
   _name;
   _fields;
-  constructor(fields, name) {
+  constructor(fields2, name) {
     super();
-    this._fields = fields;
+    this._fields = fields2;
     this._name = name;
   }
   // eslint-disable-next-line @typescript-eslint/no-wrapper-object-types
@@ -106028,6 +106028,53 @@ function childEnv(env, { oidc = false, platform: platform2 = process.platform } 
   return Object.fromEntries(Object.entries(env).filter(([key]) => !withheld.has(name(key))));
 }
 
+// src/lib/metrics-line.js
+var import_node_crypto4 = require("node:crypto");
+var fields = ["v", "source", "report", "seq", "project", "checks", "skipped", "skipped_unknown", "saved_ms", "overhead_ms", "largest_saved_ms", "longest_unchanged_s", "inputs_checked"];
+var timedFields = [...fields, "baseline_ms"];
+var workFields = [...timedFields, "work_ms"];
+function projectFor(repository) {
+  return (0, import_node_crypto4.createHash)("sha256").update(`stoop metrics project v1
+github.com/${repository.toLowerCase()}`).digest("hex");
+}
+function validateBody(body2, repository) {
+  if (Buffer.byteLength(body2) > 1024) return false;
+  let r;
+  try {
+    r = JSON.parse(body2);
+  } catch {
+    return false;
+  }
+  if (!r || typeof r !== "object" || Array.isArray(r)) return false;
+  const timed = Object.hasOwn(r, "baseline_ms");
+  const work = Object.hasOwn(r, "work_ms");
+  const expected = work ? workFields : timed ? timedFields : fields;
+  const keys = Object.keys(r);
+  if (keys.length !== expected.length || keys.some((key, i) => key !== expected[i]) || JSON.stringify(r) !== body2) return false;
+  const bounded = (key, min, max) => Number.isSafeInteger(r[key]) && r[key] >= min && r[key] <= max;
+  return r.v === 1 && ["github-actions", "developer"].includes(r.source) && /^[0-9a-f]{32}$/.test(r.report) && /^[0-9a-f]{64}$/.test(r.project) && (!repository || r.project === projectFor(repository)) && bounded("seq", 1, 1e6) && (r.source !== "developer" || r.seq === 1) && bounded("checks", 1, 1e6) && bounded("skipped", 0, r.checks) && bounded("skipped_unknown", 0, r.skipped) && bounded("saved_ms", 0, 6048e5) && bounded("overhead_ms", 0, 6048e5) && bounded("largest_saved_ms", 0, Math.min(432e6, r.saved_ms)) && bounded("longest_unchanged_s", 0, 31536e3) && bounded("inputs_checked", 0, 1e10) && (r.saved_ms === 0 || r.skipped > r.skipped_unknown) && (!timed || r.source === "github-actions" && r.skipped_unknown === 0 && bounded("baseline_ms", r.saved_ms, 12096e5)) && (!work || timed && bounded("work_ms", 0, r.baseline_ms) && r.baseline_ms - r.work_ms >= r.saved_ms && (r.skipped !== 0 || r.work_ms === r.baseline_ms));
+}
+function extractMetrics(log2, repository) {
+  let base, companion;
+  for (const match3 of log2.matchAll(/(?:^|\n)(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z[ \t]*)?stoop: metrics-v1( |-timed)([^\n]*)/g)) {
+    const text = match3[2].replace(/\r$/, "");
+    if (match3[1] === " ") {
+      if (base !== void 0) return null;
+      base = text;
+    } else {
+      companion = companion === void 0 && text.startsWith(" ") ? text.slice(1) : null;
+    }
+  }
+  if (!base || !validateBody(base, repository)) return null;
+  if (companion && validateBody(companion, repository)) {
+    const { baseline_ms, work_ms, ...original } = JSON.parse(companion);
+    if (baseline_ms !== void 0 && work_ms !== void 0 && JSON.stringify(original) === base) {
+      return { base, timed: companion };
+    }
+  }
+  return { base, timed: null };
+}
+
 // src/lib/install.js
 var import_node_child_process = require("node:child_process");
 var import_node_util5 = require("node:util");
@@ -106052,7 +106099,7 @@ var import_promises7 = require("node:fs/promises");
 var import_node_path3 = __toESM(require("node:path"), 1);
 
 // src/lib/relay-artifacts.js
-var import_node_crypto4 = require("node:crypto");
+var import_node_crypto5 = require("node:crypto");
 var import_promises2 = require("node:fs/promises");
 var import_node_path = __toESM(require("node:path"), 1);
 var RELAY_LIMITS = {
@@ -106086,7 +106133,7 @@ function retentionDays(...values) {
   return RELAY_LIMITS.retentionDays;
 }
 async function proofsDigest(root) {
-  const hash = (0, import_node_crypto4.createHash)("sha256");
+  const hash = (0, import_node_crypto5.createHash)("sha256");
   let names = [];
   try {
     names = (await (0, import_promises2.readdir)(import_node_path.default.join(root, "proofs"))).sort();
@@ -113878,7 +113925,7 @@ var GUARD_KINDS = new Set(guard_vocabulary_default.kinds);
 var GUARD_CATEGORIES = new Set(guard_vocabulary_default.categories);
 
 // src/lib/store.js
-var import_node_crypto5 = require("node:crypto");
+var import_node_crypto6 = require("node:crypto");
 var import_promises6 = require("node:fs/promises");
 var import_node_path2 = __toESM(require("node:path"), 1);
 
@@ -113964,7 +114011,7 @@ async function fingerprint(store) {
   }
   await visit(store, "");
   files.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
-  return (0, import_node_crypto5.createHash)("sha256").update(JSON.stringify(files)).digest("hex");
+  return (0, import_node_crypto6.createHash)("sha256").update(JSON.stringify(files)).digest("hex");
 }
 async function clearStore(store) {
   await (0, import_promises6.rm)(store, { recursive: true, force: true });
@@ -114012,9 +114059,9 @@ var note = (text) => console.log(`stoop: outputs: ${safe(text)}`);
 function parseList(text) {
   const bundles = [];
   for (const line of text.split(/\r?\n/)) {
-    const fields = line.split("	");
-    if (fields.length !== 3 || !/^[0-9a-f]{64}$/.test(fields[0]) || !/^\d{1,15}$/.test(fields[1]) || !/^\d{1,15}$/.test(fields[2])) continue;
-    bundles.push({ content: fields[0], objects: Number(fields[1]), bytes: Number(fields[2]) });
+    const fields2 = line.split("	");
+    if (fields2.length !== 3 || !/^[0-9a-f]{64}$/.test(fields2[0]) || !/^\d{1,15}$/.test(fields2[1]) || !/^\d{1,15}$/.test(fields2[2])) continue;
+    bundles.push({ content: fields2[0], objects: Number(fields2[1]), bytes: Number(fields2[2]) });
   }
   return bundles.sort((a, b) => a.bytes - b.bytes || (a.content < b.content ? -1 : 1));
 }
@@ -114334,10 +114381,14 @@ async function finish(options) {
           windowsHide: true,
           maxBuffer: 4 * 1024 * 1024
         });
-        for (const line of result.stdout.split(/\r?\n/)) {
-          if (/^stoop: metrics-v1 \{[^\r\n]*\}$/.test(line)) console.log(line);
+        const report = extractMetrics(result.stdout);
+        if (report) {
+          console.log(`stoop: metrics-v1 ${report.base}`);
+          if (report.timed) console.log(`stoop: metrics-v1-timed ${report.timed}`);
         }
-        echo({ stderr: result.stderr });
+        for (const line of result.stderr.split(/\r?\n/)) {
+          if (line.startsWith("stoop: metrics: ")) echo({ stderr: line });
+        }
       });
     }
     if (state3.managed || state3.role !== "record") return;

@@ -1216,18 +1216,40 @@ fn recorded_pass_crosses_real_relay_and_rechecks_changed_input() {
     );
     assert_eq!(changed.stdout, b"ran");
 
-    // No metrics OIDC token: the reporter gets a single line, not pass data.
+    // No metrics OIDC token: one counter line and its matching work totals.
     let report = fixture
         .reporting_cli()
         .args(["report", "--quiet"])
         .output()
         .unwrap();
     assert!(report.status.success());
-    let line = std::str::from_utf8(&report.stdout).unwrap().trim();
-    let body: Value =
-        serde_json::from_str(line.strip_prefix("stoop: metrics-v1 ").unwrap()).unwrap();
+    let output = std::str::from_utf8(&report.stdout).unwrap();
+    let mut lines = output.lines();
+    let body: Value = serde_json::from_str(
+        lines
+            .next()
+            .unwrap()
+            .strip_prefix("stoop: metrics-v1 ")
+            .unwrap(),
+    )
+    .unwrap();
+    let mut timed: Value = serde_json::from_str(
+        lines
+            .next()
+            .unwrap()
+            .strip_prefix("stoop: metrics-v1-timed ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(lines.next().is_none());
     assert_eq!(body["checks"], 3);
     assert_eq!(body["skipped"], 1);
-    assert!(!line.contains(&service.origin));
-    assert!(!line.contains("input/"));
+    let full = timed["baseline_ms"].as_u64().unwrap();
+    let work = timed["work_ms"].as_u64().unwrap();
+    assert!(full >= work);
+    timed.as_object_mut().unwrap().remove("baseline_ms");
+    timed.as_object_mut().unwrap().remove("work_ms");
+    assert_eq!(timed, body);
+    assert!(!output.contains(&service.origin));
+    assert!(!output.contains("input/"));
 }
