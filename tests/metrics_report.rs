@@ -331,6 +331,7 @@ fn timed_report_wire_is_optional_and_rejects_incomplete_history() {
         let wire = body(&requests[0]);
         let decoded: Value = serde_json::from_str(wire).unwrap();
         assert_eq!(decoded.get("baseline_ms").and_then(Value::as_u64), expected);
+        assert!(decoded.get("work_ms").is_none());
         assert_eq!(
             decoded.as_object().unwrap().len(),
             if expected.is_some() { 14 } else { 13 }
@@ -340,6 +341,98 @@ fn timed_report_wire_is_optional_and_rejects_incomplete_history() {
             assert!(wire.ends_with(",\"baseline_ms\":300}"));
         }
     }
+}
+
+#[test]
+fn work_timing_is_optional_validated_and_canonical() {
+    for (baseline, work, expected) in [
+        (300, 100, Some(100)),
+        (300, 101, None),
+        (300, 301, None),
+        (199, 0, None),
+    ] {
+        let server = Capture::new(204);
+        let fixture = Fixture::new();
+        fixture.seed();
+        fixture.timing(&json!({
+            "v": 2, "report": "0123456789abcdef0123456789abcdef",
+            "checks": 2, "baseline_ms": baseline, "work_ms": work
+        }));
+        let dry = fixture.cli(&server, &["report", "--dry-run"]);
+        success(&dry);
+        let sent = fixture.cli(&server, &["report"]);
+        success(&sent);
+        let requests = server.requests();
+        let wire = body(&requests[0]);
+        let value: Value = serde_json::from_str(wire).unwrap();
+        assert_eq!(value.get("work_ms").and_then(Value::as_u64), expected);
+        if let Some(work) = expected {
+            assert!(wire.ends_with(&format!(",\"baseline_ms\":{baseline},\"work_ms\":{work}}}")));
+        } else if baseline >= 200 {
+            assert!(wire.ends_with(&format!(",\"baseline_ms\":{baseline}}}")));
+        } else {
+            assert!(value.get("baseline_ms").is_none());
+        }
+        assert!(stderr(&dry).contains(wire));
+    }
+}
+
+#[test]
+fn successive_reports_replace_the_complete_work_total() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    fixture.timing(&json!({
+        "v": 2, "report": "0123456789abcdef0123456789abcdef",
+        "checks": 2, "baseline_ms": 300, "work_ms": 100
+    }));
+    success(&fixture.cli(&server, &["report"]));
+    let mut state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+    state["seq"] = json!(3);
+    state["counters"]["checks"] = json!(3);
+    fs::write(fixture.state(), serde_json::to_vec(&state).unwrap()).unwrap();
+    fixture.timing(&json!({
+        "v": 2, "report": "0123456789abcdef0123456789abcdef",
+        "checks": 3, "baseline_ms": 420, "work_ms": 220
+    }));
+    success(&fixture.cli(&server, &["report"]));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    let first: Value = serde_json::from_str(body(&requests[0])).unwrap();
+    let second: Value = serde_json::from_str(body(&requests[1])).unwrap();
+    assert_eq!(
+        (first["seq"].as_u64(), second["seq"].as_u64()),
+        (Some(2), Some(3))
+    );
+    assert_eq!(
+        (first["baseline_ms"].as_u64(), first["work_ms"].as_u64()),
+        (Some(300), Some(100))
+    );
+    assert_eq!(
+        (second["baseline_ms"].as_u64(), second["work_ms"].as_u64()),
+        (Some(420), Some(220))
+    );
+}
+
+#[test]
+fn no_skip_work_must_equal_full() {
+    let server = Capture::new(204);
+    let fixture = Fixture::new();
+    fixture.seed();
+    let mut state: Value = serde_json::from_slice(&fs::read(fixture.state()).unwrap()).unwrap();
+    state["counters"]["skipped"] = json!(0);
+    state["counters"]["saved_ms"] = json!(0);
+    state["counters"]["largest_saved_ms"] = json!(0);
+    fs::write(fixture.state(), serde_json::to_vec(&state).unwrap()).unwrap();
+    fixture.timing(&json!({
+        "v": 2, "report": "0123456789abcdef0123456789abcdef",
+        "checks": 2, "baseline_ms": 300, "work_ms": 299
+    }));
+    success(&fixture.cli(&server, &["report"]));
+    let requests = server.requests();
+    let value: Value = serde_json::from_str(body(&requests[0])).unwrap();
+    assert_eq!(value["baseline_ms"], 300);
+    assert!(value.get("work_ms").is_none());
 }
 
 #[test]

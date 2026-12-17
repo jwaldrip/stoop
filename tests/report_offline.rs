@@ -102,6 +102,108 @@ fn offline_recomputes_savings_and_rejects_malformed_receipts() {
     assert!(!run(&data).status.success());
 }
 #[test]
+fn offline_command_work_excludes_wrapper_and_rejects_invalid_pairs() {
+    let dir = Scratch::new();
+    let mut data = json!({
+        "schema":"stoop.ci.report/1","repo":"example/project","runs":[{
+            "id":2,"attempt":1,"warnings":[],
+            "plan":{"state":"active","jobs":[10],"warnings":[],"entries":[{
+                "job":"omitted","name":"Omitted","key":"job-omitted","decision":"skip","would_skip":true,
+                "log":"https://github.com/example/project/actions/runs/1/job/10",
+                "commands":[{"key":"omitted","ms":5000}],"runner_class":"github-linux-x64"}]},
+            "jobs":[
+                {"id":10,"name":"Plan","family":"plan","conclusion":"success","coverage":"untracked","commands":[]},
+                {"id":11,"name":"CI","family":"ci","conclusion":"success","coverage":"complete",
+                 "runner_class":"github-linux-x64","totals":{"commands":5,"saved_ms":999999},
+                 "commands":[
+                    {"key":"run","decision":"run","without_ms":120,"with_ms":120},
+                    {"key":"skip","decision":"skip","without_ms":60000,"with_ms":0},
+                    {"key":"early","decision":"early","without_ms":180000,"with_ms":110000},
+                    {"key":"long","decision":"early","without_ms":65000,"with_ms":65000},
+                    {"key":"unknown","decision":"skip"}
+                 ]}
+            ]
+        }]
+    });
+    let run = |input: &Value| {
+        fs::write(dir.0.join("data.json"), input.to_string()).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_stoop"))
+            .current_dir(&dir.0)
+            .args(["report", "ci", "--input", "data.json", "--format", "json"])
+            .output()
+            .unwrap()
+    };
+    let out = run(&data);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let result = &value["runs"][0];
+    assert_eq!(
+        result["comparison"],
+        json!({"without_ms":310120,"with_ms":175120,"matched":5,"unmatched":1})
+    );
+    assert_eq!(result["savings"]["post_launch_ms"], 130000);
+    assert_eq!(result["savings"]["realized_ms"], 135000);
+    assert_eq!(result["savings"]["unknown"], 1);
+    let cost = &result["savings"]["cost"];
+    assert_eq!(
+        cost["priced_ms"].as_u64().unwrap() + cost["unpriced_ms"].as_u64().unwrap(),
+        135000
+    );
+    data["runs"][0]["jobs"][1]["totals"]["saved_ms"] = json!(0);
+    let again: Value = serde_json::from_slice(&run(&data).stdout).unwrap();
+    assert_eq!(again["runs"][0]["savings"], result["savings"]);
+    for (decision, full, work) in [("run", 5, 6), ("skip", 5, 1), ("early", 5, 6)] {
+        data["runs"][0]["jobs"][1]["commands"][0] =
+            json!({"key":"run","decision":decision,"without_ms":full,"with_ms":work});
+        assert!(!run(&data).status.success());
+    }
+}
+
+#[test]
+fn offline_legacy_durations_require_unambiguous_command_evidence() {
+    let dir = Scratch::new();
+    let data = json!({
+        "schema":"stoop.ci.report/1","repo":"example/project","runs":[{
+            "id":2,"attempt":1,"warnings":[],
+            "plan":{"state":"unknown","jobs":[],"entries":[],"warnings":[]},
+            "jobs":[{"id":11,"name":"CI","conclusion":"success","coverage":"complete",
+                "totals":{"commands":5,"saved_ms":9000},
+                "commands":[
+                    {"key":"measured","decision":"run","ms":100,"source":"measured"},
+                    {"key":"derived","decision":"run","ms":200,"source":"derived"},
+                    {"key":"prior","decision":"skip","prior_ms":300},
+                    {"key":"ambiguous","decision":"run","ms":400,"source":"unknown"},
+                    {"key":"early","decision":"early","ms":500,"prior_ms":600,"source":"measured"}
+                ]}]
+        }]
+    });
+    fs::write(dir.0.join("data.json"), data.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_stoop"))
+        .current_dir(&dir.0)
+        .args(["report", "ci", "--input", "data.json", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let run = &result["runs"][0];
+    assert_eq!(
+        run["comparison"],
+        json!({"without_ms":600,"with_ms":300,"matched":3,"unmatched":2})
+    );
+    assert_eq!(run["savings"]["realized_ms"], 300);
+    assert_eq!(run["savings"]["unknown"], 2);
+    assert_eq!(run["jobs"][0]["commands"][2]["with_ms"], 0);
+}
+
+#[test]
 fn invalid_evidence_never_produces_an_empty_success_report() {
     let dir = Scratch::new();
     for data in [

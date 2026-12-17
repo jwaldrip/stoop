@@ -468,6 +468,7 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
     let mut cmds: BTreeMap<String, Value> = BTreeMap::new();
     let mut times: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut pairs: BTreeMap<String, Vec<(String, Option<u64>, u64)>> = BTreeMap::new();
+    let mut old_early = BTreeSet::new();
     let mut saved: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
     let mut expecting_checkout = false;
@@ -542,42 +543,52 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                     .insert((parts[0].to_string(), parts[1].to_ascii_lowercase()));
             }
         }
-        if let Some(rest) = body.strip_prefix("stoop: ci-time-v2 ") {
-            if let Ok(v) = serde_json::from_str::<Value>(rest) {
-                if let (Some(k), Some(decision), Some(with_ms)) = (
-                    field(&v, "key").and_then(key),
-                    field(&v, "decision").filter(|s| matches!(*s, "run" | "skip" | "early")),
-                    v.get("with_ms")
-                        .and_then(Value::as_u64)
-                        .filter(|n| *n <= MAX_COMPARISON_MS),
-                ) {
-                    let before = v.get("without_ms");
-                    let valid = before.is_some_and(|n| {
-                        n.is_null() || n.as_u64().is_some_and(|n| n <= MAX_COMPARISON_MS)
-                    }) && v.as_object().is_some_and(|o| o.len() == 4);
+        if let Some(rest) = body.strip_prefix("stoop: ci-time-v3 ") {
+            if let Some(v) = leading_json(rest) {
+                if let Some(k) = field(&v, "key").and_then(key) {
+                    let decision = field(&v, "decision").unwrap_or("");
+                    let full = v.get("full_ms");
+                    let work = v.get("work_ms").and_then(Value::as_u64);
+                    let valid = v.as_object().is_some_and(|o| o.len() == 4)
+                        && matches!(decision, "run" | "skip" | "early")
+                        && full.is_some_and(|n| {
+                            n.is_null() || n.as_u64().is_some_and(|n| n <= MAX_COMPARISON_MS)
+                        })
+                        && work.is_some_and(|n| n <= MAX_COMPARISON_MS)
+                        && match (decision, full.and_then(Value::as_u64), work) {
+                            ("run", Some(f), Some(w)) => f == w,
+                            ("skip", _, Some(w)) => w == 0,
+                            ("early", Some(f), Some(w)) => w <= f,
+                            ("early", None, Some(_)) => true,
+                            _ => false,
+                        };
                     pairs.entry(k.to_owned()).or_default().push((
                         if valid {
                             decision.to_owned()
                         } else {
                             String::new()
                         },
-                        before.and_then(Value::as_u64),
-                        with_ms,
+                        full.and_then(Value::as_u64),
+                        work.unwrap_or(0),
                     ));
                     if !valid {
                         e.malformed = true;
                     }
                 } else {
-                    if let Some(k) = field(&v, "key").and_then(key) {
-                        pairs
-                            .entry(k.to_owned())
-                            .or_default()
-                            .push((String::new(), None, 0));
-                    }
                     e.malformed = true;
                 }
             } else {
                 e.malformed = true;
+            }
+        } else if let Some(rest) = body.strip_prefix("stoop: ci-time-v2 ") {
+            // A draft marker cannot supply work, but it can disqualify a partial
+            // execution from being mistaken for a completed legacy run.
+            if let Some(v) = leading_json(rest) {
+                if field(&v, "decision") == Some("early") {
+                    if let Some(k) = field(&v, "key").and_then(key) {
+                        old_early.insert(k.to_owned());
+                    }
+                }
             }
         } else if let Some(rest) = body.strip_prefix("stoop: saved ") {
             if let Some((k, before, spent)) = saved_pair(rest) {
@@ -725,30 +736,53 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         }
     }
     for (k, c) in &mut cmds {
-        if decisions.get(k) == Some(&1) && c["decision"] == "run" {
-            if let Some(values) = times.get(k).filter(|values| values.len() == 1) {
+        if decisions.get(k) == Some(&1)
+            && c["decision"] == "run"
+            && !pairs.contains_key(k)
+            && !old_early.contains(k)
+        {
+            if let Some(values) = times
+                .get(k)
+                .filter(|values| values.len() == 1 && values[0] <= MAX_COMPARISON_MS)
+            {
                 c["ms"] = json!(values[0]);
                 c["source"] = json!("measured");
             }
         }
         if decisions.get(k) != Some(&1) {
+            c["prior_ms"] = Value::Null;
             continue;
         }
-        let decision = c["decision"].as_str().unwrap_or("unknown");
+        let decision = match c["decision"].as_str() {
+            Some("run") => "run",
+            Some("skip") => "skip",
+            Some("early") => "early",
+            _ => "unknown",
+        };
         let pair = if let Some(values) = pairs.get(k) {
+            // A v3 record takes precedence even when its full duration is unknown.
+            c["prior_ms"] = Value::Null;
             if values.len() == 1 && values[0].0 == decision {
-                let (_, before, spent) = &values[0];
-                before
-                    .filter(|before| {
-                        decision != "run"
-                            || times.get(k).is_none_or(|v| v.len() == 1 && v[0] == *before)
-                    })
-                    .map(|before| (before, *spent))
+                let (_, before, work) = &values[0];
+                before.map(|before| (before, *work))
             } else {
                 None
             }
-        } else if matches!(decision, "skip" | "early") {
-            saved.get(k).filter(|v| v.len() == 1).map(|v| v[0])
+        } else if decision == "skip" {
+            if let Some(values) = saved.get(k) {
+                if values.len() != 1 {
+                    c["prior_ms"] = Value::Null;
+                }
+                values
+                    .first()
+                    .filter(|_| values.len() == 1)
+                    .map(|v| (v.0, 0))
+            } else {
+                c["prior_ms"]
+                    .as_u64()
+                    .filter(|n| *n <= MAX_COMPARISON_MS)
+                    .map(|n| (n, 0))
+            }
         } else {
             None
         };
@@ -818,9 +852,9 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         if denominator == Some(candidates.len() as u64)
             && clock_compatible
             && candidates.iter().all(|i| {
-                e.commands[*i]["key"]
-                    .as_str()
-                    .is_some_and(|k| decisions.get(k) == Some(&1))
+                e.commands[*i]["key"].as_str().is_some_and(|k| {
+                    decisions.get(k) == Some(&1) && !pairs.contains_key(k) && !old_early.contains(k)
+                })
             })
         {
             let unknown: Vec<usize> = candidates
@@ -1397,7 +1431,7 @@ mod tests {
         assert!(e
             .commands
             .iter()
-            .all(|c| c["without_ms"] == 1234 && c["with_ms"] == 83));
+            .all(|c| c["without_ms"] == 1234 && c["with_ms"] == 0));
     }
 
     #[test]
@@ -1410,42 +1444,42 @@ mod tests {
             "stoop: saved 0:01.151 for skip-1 (0:01.234 recorded, 0:00.083 spent)\n",
             "stoop: run early-1: no pass\n",
             "stoop: exited early: a peer passed early-1\n",
-            "stoop: ci-time-v2 {\"key\":\"early-1\",\"decision\":\"early\",\"with_ms\":200,\"without_ms\":150}\n",
+            "stoop: ci-time-v3 {\"key\":\"early-1\",\"decision\":\"early\",\"full_ms\":200,\"work_ms\":150}\n",
             "stoop: skip dup-1: unchanged (2ms)\n",
             "stoop: saved 0:00.008 for dup-1 (0:00.010 recorded, 0:00.002 spent)\n",
             "stoop: saved 0:00.008 for dup-1 (0:00.010 recorded, 0:00.002 spent)\n",
-            "stoop: run stale-1: no pass\n",
-            "stoop: ci-time-v1 {\"key\":\"stale-1\",\"ms\":100}\n",
-            "stoop: ci-time-v2 {\"key\":\"stale-1\",\"decision\":\"run\",\"with_ms\":130,\"without_ms\":101}\n",
-            "stoop: run missing-1: no pass\n",
-            "stoop: skip null-1: unchanged (2ms)\n",
+            "stoop: run old-early: no pass\n",
+            "stoop: exited early: a peer passed old-early\n",
+            "stoop: ci-time-v2 {\"key\":\"old-early\",\"decision\":\"early\",\"with_ms\":130,\"without_ms\":200}\n",
+            "stoop: saved 0:00.008 for old-early (0:00.010 recorded, 0:00.002 spent)\n",
+            "stoop: run missing-early-marker: no pass\n",
+            "stoop: ci-time-v1 {\"key\":\"missing-early-marker\",\"ms\":12}\n",
+            "stoop: ci-time-v2 {\"key\":\"missing-early-marker\",\"decision\":\"early\",\"with_ms\":130,\"without_ms\":200}\n",
+            "stoop: skip null-1: the recorded run took 10ms (2ms)\n",
             "stoop: saved 0:00.008 for null-1 (0:00.010 recorded, 0:00.002 spent)\n",
-            "stoop: ci-time-v2 {\"key\":\"null-1\",\"decision\":\"skip\",\"with_ms\":2,\"without_ms\":null}\n",
+            "stoop: ci-time-v3 {\"key\":\"null-1\",\"decision\":\"skip\",\"full_ms\":null,\"work_ms\":0}\n",
             "stoop: skip zero-1: unchanged (0ms)\n",
-            "stoop: ci-time-v2 {\"key\":\"zero-1\",\"decision\":\"skip\",\"with_ms\":0,\"without_ms\":0}\n",
+            "stoop: ci-time-v3 {\"key\":\"zero-1\",\"decision\":\"skip\",\"full_ms\":0,\"work_ms\":0}\n",
+            "stoop: skip bad-1: the recorded run took 10ms (2ms)\n",
+            "stoop: ci-time-v3 {\"key\":\"bad-1\",\"decision\":\"skip\",\"full_ms\":10,\"work_ms\":2}\n",
         );
         let e = parse_log(log.as_bytes(), "example/project");
         let command = |key: &str| e.commands.iter().find(|c| c["key"] == key).unwrap();
-        assert_eq!(
-            (
-                command("run-1")["without_ms"].as_u64(),
-                command("run-1")["with_ms"].as_u64()
-            ),
-            (Some(100), Some(130))
-        );
+        assert_eq!(command("run-1")["ms"], 100);
+        assert_eq!(command("run-1")["source"], "measured");
         assert_eq!(
             (
                 command("skip-1")["without_ms"].as_u64(),
                 command("skip-1")["with_ms"].as_u64()
             ),
-            (Some(1234), Some(83))
+            (Some(1234), Some(0))
         );
         assert_eq!(
             (
                 command("early-1")["without_ms"].as_u64(),
                 command("early-1")["with_ms"].as_u64()
             ),
-            (Some(150), Some(200))
+            (Some(200), Some(150))
         );
         assert_eq!(
             (
@@ -1454,10 +1488,44 @@ mod tests {
             ),
             (Some(0), Some(0))
         );
-        for key in ["dup-1", "stale-1", "missing-1", "null-1"] {
+        for key in ["dup-1", "old-early", "null-1", "bad-1"] {
             assert!(command(key).get("without_ms").is_none());
             assert!(command(key).get("with_ms").is_none());
         }
+        assert!(command("missing-early-marker")["ms"].is_null());
+        assert!(command("dup-1")["prior_ms"].is_null());
+        assert!(command("null-1")["prior_ms"].is_null());
+        assert!(command("bad-1")["prior_ms"].is_null());
+        assert!(e.malformed);
+    }
+
+    #[test]
+    fn v3_reports_command_work_without_wrapper_time() {
+        let log = concat!(
+            "stoop: run build: no pass\n",
+            "stoop: ci-time-v3 {\"key\":\"build\",\"decision\":\"run\",\"full_ms\":120,\"work_ms\":120}\n",
+            "stoop: skip cached: unchanged (8ms)\n",
+            "stoop: ci-time-v3 {\"key\":\"cached\",\"decision\":\"skip\",\"full_ms\":60000,\"work_ms\":0}\n",
+            "stoop: run raced: no pass\n",
+            "stoop: exited early: a peer passed raced\n",
+            "stoop: ci-time-v3 {\"key\":\"raced\",\"decision\":\"early\",\"full_ms\":180000,\"work_ms\":110000}\n",
+            "stoop: run long: no pass\n",
+            "stoop: exited early: a peer passed long\n",
+            "stoop: ci-time-v3 {\"key\":\"long\",\"decision\":\"early\",\"full_ms\":65000,\"work_ms\":65000}\n",
+            "stoop: skip unknown: unchanged (3ms)\n",
+            "stoop: ci-time-v3 {\"key\":\"unknown\",\"decision\":\"skip\",\"full_ms\":null,\"work_ms\":0}\n",
+        );
+        let e = parse_log(log.as_bytes(), "example/project");
+        let pair = |key: &str| {
+            let c = e.commands.iter().find(|c| c["key"] == key).unwrap();
+            c["without_ms"].as_u64().zip(c["with_ms"].as_u64())
+        };
+        assert_eq!(pair("build"), Some((120, 120)));
+        assert_eq!(pair("cached"), Some((60000, 0)));
+        assert_eq!(pair("raced"), Some((180000, 110000)));
+        assert_eq!(pair("long"), Some((65000, 65000)));
+        assert_eq!(pair("unknown"), None);
+        assert!(!e.malformed);
     }
 
     #[test]

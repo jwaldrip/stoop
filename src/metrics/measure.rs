@@ -33,6 +33,7 @@ pub(crate) struct Counters {
 pub(crate) struct Contribution {
     pub counters: Counters,
     pub baseline_ms: Option<u64>,
+    pub work_ms: Option<u64>,
 }
 
 impl Contribution {
@@ -40,6 +41,14 @@ impl Contribution {
     pub(crate) fn combined_baseline(self, previous: Option<u64>) -> Option<u64> {
         previous
             .zip(self.baseline_ms)
+            .and_then(|(before, added)| before.checked_add(added))
+            .filter(|&value| value <= super::job::MAX_BASELINE_MS)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn combined_work(self, previous: Option<u64>) -> Option<u64> {
+        previous
+            .zip(self.work_ms)
             .and_then(|(before, added)| before.checked_add(added))
             .filter(|&value| value <= super::job::MAX_BASELINE_MS)
     }
@@ -55,9 +64,16 @@ impl Measure {
             Self::Ran { command_ms } if command_ms <= invocation_ms => Some(command_ms),
             Self::Ran { .. } => None,
         };
+        let work_ms = match self {
+            Self::None => return None,
+            Self::Overhead | Self::ExplainRun => Some(0),
+            Self::Skip { duration_ms, .. } => duration_ms.map(|_| 0),
+            Self::Ran { .. } => baseline_ms,
+        };
         Some(Contribution {
             counters,
             baseline_ms,
+            work_ms,
         })
     }
 

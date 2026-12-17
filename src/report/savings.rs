@@ -132,10 +132,16 @@ fn validate_job_commands(job: &Value) -> Result<(), String> {
                 if [a, b]
                     .iter()
                     .all(|v| v.as_u64().is_some_and(|n| n <= MAX_COMPARISON_MS))
-                    && matches!(
+                    && match (
                         obj.get("decision").and_then(Value::as_str),
-                        Some("run" | "skip" | "early")
-                    ) => {}
+                        a.as_u64(),
+                        b.as_u64(),
+                    ) {
+                        (Some("run"), Some(full), Some(work)) => full == work,
+                        (Some("skip"), Some(_), Some(work)) => work == 0,
+                        (Some("early"), Some(full), Some(work)) => work <= full,
+                        _ => false,
+                    } => {}
             _ => return Err("invalid command comparison".into()),
         }
     }
@@ -167,6 +173,31 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
         {
             normalize_class(job.as_object_mut().ok_or("invalid job")?)?;
             validate_job_commands(job)?;
+            let unavailable = job["coverage"] == "unavailable";
+            for command in job["commands"].as_array_mut().into_iter().flatten() {
+                if command.get("without_ms").is_some() || unavailable {
+                    continue;
+                }
+                let pair = match command["decision"].as_str() {
+                    Some("run")
+                        if matches!(command["source"].as_str(), Some("measured" | "derived")) =>
+                    {
+                        command["ms"]
+                            .as_u64()
+                            .filter(|n| *n <= MAX_COMPARISON_MS)
+                            .map(|n| (n, n))
+                    }
+                    Some("skip") => command["prior_ms"]
+                        .as_u64()
+                        .filter(|n| *n <= MAX_COMPARISON_MS)
+                        .map(|n| (n, 0)),
+                    _ => None,
+                };
+                if let Some((full, work)) = pair {
+                    command["without_ms"] = json!(full);
+                    command["with_ms"] = json!(work);
+                }
+            }
         }
         let plan = obj
             .get_mut("plan")
@@ -288,7 +319,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
         if job["coverage"] == "pending" {
             continue;
         }
-        if started(job) && job["coverage"] != "unavailable" {
+        if started(job) {
             let mut pairs = BTreeMap::new();
             for command in job["commands"].as_array().into_iter().flatten() {
                 if let Some(key) = command["key"].as_str() {
@@ -296,46 +327,43 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
                         .entry(key)
                         .and_modify(|pair| *pair = None)
                         .or_insert_with(|| {
-                            command["without_ms"]
-                                .as_u64()
-                                .zip(command["with_ms"].as_u64())
+                            if job["coverage"] == "unavailable" {
+                                None
+                            } else {
+                                command["without_ms"]
+                                    .as_u64()
+                                    .zip(command["with_ms"].as_u64())
+                            }
                         });
                 }
             }
-            // The ledger counts executions even when their log lines are missing
-            // or several invocations collapsed to a single ambiguous key.
-            if let Some(count) = job["totals"]["commands"].as_u64() {
-                comparison.missing(count.saturating_sub(pairs.len() as u64))?;
+            // Include ledger-only executions without counting duplicate keys twice.
+            let count = job["totals"]["commands"].as_u64().unwrap_or(0);
+            let missing = count.saturating_sub(pairs.len() as u64);
+            comparison.missing(missing)?;
+            unknown = unknown.saturating_add(missing);
+            if matches!(job["coverage"].as_str(), Some("unavailable" | "partial"))
+                && count == 0
+                && pairs.is_empty()
+            {
+                comparison.missing(1)?;
+                unknown = unknown.saturating_add(1);
             }
             for pair in pairs.into_values() {
                 comparison.add(pair)?;
-            }
-        }
-        if let Some(t) = job.get("totals").filter(|x| x.is_object()) {
-            match t["saved_ms"].as_u64() {
-                Some(ms) => {
-                    post = post.saturating_add(ms);
-                    if started(job) {
-                        if let Some(class) = job["runner_class"]
-                            .as_str()
-                            .and_then(|c| classes.get_mut(c))
-                        {
-                            class.0 = class.0.saturating_add(ms);
-                        }
+                if let Some((full, work)) = pair {
+                    let saved = full - work;
+                    post = post.saturating_add(saved);
+                    if let Some(class) = job["runner_class"]
+                        .as_str()
+                        .and_then(|c| classes.get_mut(c))
+                    {
+                        class.0 = class.0.saturating_add(saved);
                     }
+                } else {
+                    unknown = unknown.saturating_add(1);
                 }
-                None if t["skipped"].as_u64().is_some_and(|n| n > 0)
-                    || job["commands"].as_array().is_some_and(|commands| {
-                        commands.iter().any(|c| c["decision"] == "skip")
-                    }) =>
-                {
-                    unknown += 1
-                }
-                None => {}
             }
-        } else if job["coverage"] == "unavailable" || job["coverage"] == "partial" {
-            // A missing totals record is not a measured zero.
-            unknown += 1;
         }
     }
     let plan = &run["plan"];
@@ -503,6 +531,7 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
                     }
                 }
             } else {
+                comparison.missing(1)?;
                 unknown += 1;
             }
         } else {
@@ -601,30 +630,30 @@ mod tests {
         data["runs"][0]["comparison"] =
             json!({"without_ms":999999,"with_ms":0,"matched":1,"unmatched":0});
         data["runs"][0]["jobs"][0]["commands"] = json!([
-            {"key":"run","decision":"run","without_ms":100,"with_ms":120},
+            {"key":"run","decision":"run","without_ms":100,"with_ms":100},
             {"key":"missing","decision":"run"},
-            {"key":"dup","decision":"skip","without_ms":50,"with_ms":5},
-            {"key":"dup","decision":"skip","without_ms":50,"with_ms":5}
+            {"key":"dup","decision":"skip","without_ms":50,"with_ms":0},
+            {"key":"dup","decision":"skip","without_ms":50,"with_ms":0}
         ]);
         normalize(&mut data).unwrap();
         assert_eq!(
             data["runs"][0]["comparison"],
             json!({
-                "without_ms":150,"with_ms":120,"matched":3,"unmatched":2
+                "without_ms":150,"with_ms":100,"matched":3,"unmatched":2
             })
         );
 
         data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
             "id":11,"name":"Test A","family":"test","key":"job-a",
             "conclusion":"success","coverage":"complete","commands":[
-                {"key":"cmd-a","decision":"run","without_ms":30,"with_ms":40}
+                {"key":"cmd-a","decision":"run","without_ms":30,"with_ms":30}
             ],"totals":null
         }));
         normalize(&mut data).unwrap();
         assert_eq!(
             data["runs"][0]["comparison"],
             json!({
-                "without_ms":130,"with_ms":160,"matched":2,"unmatched":2
+                "without_ms":130,"with_ms":130,"matched":2,"unmatched":2
             })
         );
     }
@@ -636,14 +665,14 @@ mod tests {
         job["coverage"] = json!("partial");
         job["totals"] = json!({"commands": 22, "skipped": 1, "saved_ms": 95});
         job["commands"] = json!([
-            {"key":"x","decision":"skip","without_ms":100,"with_ms":5},
+            {"key":"x","decision":"skip","without_ms":100,"with_ms":0},
             {"key":"y","decision":"run"}
         ]);
         data["runs"][0]["plan"]["entries"] = json!([]);
         normalize(&mut data).unwrap();
         assert_eq!(
             data["runs"][0]["comparison"],
-            json!({"without_ms":100,"with_ms":5,"matched":1,"unmatched":21})
+            json!({"without_ms":100,"with_ms":0,"matched":1,"unmatched":21})
         );
         data["runs"][0]["jobs"][0]["commands"] = json!([]);
         normalize(&mut data).unwrap();
@@ -659,6 +688,9 @@ mod tests {
             json!({"key":"x","with_ms":1}),
             json!({"key":"x","with_ms":1,"without_ms":null}),
             json!({"key":"x","with_ms":1,"without_ms":4_320_000_000_001u64}),
+            json!({"key":"x","decision":"run","without_ms":4,"with_ms":5}),
+            json!({"key":"x","decision":"skip","without_ms":4,"with_ms":1}),
+            json!({"key":"x","decision":"early","without_ms":4,"with_ms":5}),
         ] {
             let mut data = report();
             data["runs"][0]["jobs"][0]["commands"] = json!([command]);
@@ -673,8 +705,8 @@ mod tests {
         r["runs"][0]["plan"]["entries"][0]["runner_class"] = json!("namespace-linux-amd64-2x4");
         r["runs"][0]["plan"]["entries"][0]["commands"] = json!([{"key":"cmd-a","ms":60000}]);
         r["runs"][0]["jobs"].as_array_mut().unwrap().extend([
-            json!({"id":11,"name":"Linux","family":"linux","conclusion":"success","coverage":"complete","commands":[],"totals":{"saved_ms":90000},"runner_class":"github-linux-x64"}),
-            json!({"id":12,"name":"Other","family":"other","conclusion":"success","coverage":"complete","commands":[],"totals":{"saved_ms":30000}})
+            json!({"id":11,"name":"Linux","family":"linux","conclusion":"success","coverage":"complete","commands":[{"key":"linux","decision":"skip","without_ms":90000,"with_ms":0}],"totals":{"saved_ms":1},"runner_class":"github-linux-x64"}),
+            json!({"id":12,"name":"Other","family":"other","conclusion":"success","coverage":"complete","commands":[{"key":"other","decision":"early","without_ms":50000,"with_ms":20000}],"totals":{"saved_ms":2}})
         ]);
         let s = calc(&mut r);
         assert_eq!(s["cost"]["usd_micros"], 11000);
@@ -737,7 +769,7 @@ mod tests {
     #[test]
     fn execution_conflicts_across_family_and_keeps_actual_savings() {
         let mut r = report();
-        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":11,"name":"Different","family":"another","conclusion":"success","coverage":"complete","commands":[{"key":"cmd-a","decision":"run"}],"totals":{"saved_ms":7}}));
+        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":11,"name":"Different","family":"another","conclusion":"success","coverage":"complete","commands":[{"key":"cmd-a","decision":"skip","without_ms":7,"with_ms":0}],"totals":{"saved_ms":3}}));
         let s = calc(&mut r);
         assert_eq!(s["planner_ms"], 0);
         assert_eq!(s["post_launch_ms"], 7);
@@ -748,7 +780,7 @@ mod tests {
         let mut r = report();
         r["runs"][0]["plan"]["state"] = json!("shadow");
         r["runs"][0]["plan"]["entries"][0]["decision"] = json!("run");
-        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":11,"name":"Test A","family":"test","conclusion":"success","coverage":"complete","commands":[{"key":"cmd-a","decision":"skip"},{"key":"cmd-b","decision":"run"}],"totals":{"saved_ms":11}}));
+        r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":11,"name":"Test A","family":"test","conclusion":"success","coverage":"complete","commands":[{"key":"cmd-a","decision":"skip","without_ms":11,"with_ms":0},{"key":"cmd-b","decision":"run"}],"totals":{"saved_ms":3}}));
         let s = calc(&mut r);
         assert_eq!(s["realized_ms"], 11);
         assert_eq!(s["projected_ms"], 30);

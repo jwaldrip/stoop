@@ -69,7 +69,7 @@
 <p>The caller's configuration entries remain inputs. An appended entry counts when forced, named by the command or an input, or when its scan is incomplete. It also counts for an environment dump or changed-unit hook unless explicitly ignored. An invalid or overflowing <code>GIT_CONFIG_COUNT</code> is left unchanged.</p>
 
 <h3 id="command-ci-totals">CI totals</h3>
-<p>For <a href="privacy.html#totals">CI totals</a>, a direct GitHub Actions report can include <code>baseline_ms</code>, the estimated time to run the wrapped commands without Stoop. Use <code>stoop report --dry-run</code> to inspect the pending report. If a skip has no recorded duration, the report omits the baseline and still includes the job's counts and net savings.</p>
+<p>For <a href="privacy.html#totals">CI totals</a>, a direct GitHub Actions report can include <code>baseline_ms</code> (Full) and <code>work_ms</code> (Stooped). If a skip has no recorded duration, the job still contributes its counts but stays out of the comparison. Use <code>stoop report --dry-run</code> to inspect the pending report.</p>
 <h2 id="ci-report">Read a CI run</h2>
 <p>Available in Stoop 0.19.0 and later. The source runs may use older versions. Their logs determine which measurements the report can show.</p>
 <p>Use <code>stoop report ci</code> to see which jobs started, which commands ran and which proofs Stoop reused. Give it the first GitHub Actions run ID and, optionally, a later run from the same repository. Append <code>:ATTEMPT</code> to select an attempt. The command reads GitHub with <code>gh</code> and never reruns the checks.</p>
@@ -82,10 +82,11 @@
 </ul>
 <p>Open the file in a browser. It works offline. The bars compare the same commands on both sides:</p>
 <ul>
-  <li><strong>Without Stoop</strong> uses each skipped command's recorded runtime. For a command that ran, it uses the command's own runtime.</li>
-  <li><strong>With Stoop</strong> includes the time spent checking, restoring files and replaying output. An early exit includes the partial run. A verified command that never started contributes zero.</li>
+  <li><strong>Full</strong> estimates the work if every command ran. It uses the recorded runtime for a skip and the command's own duration for a full run.</li>
+  <li><strong>Stooped</strong> counts the work that ran. A skip counts as zero. If another runner finishes first, the interrupted command counts only the work it did.</li>
+  <li><strong>Saved</strong> is Full minus Stooped. Neither side counts lookup, restore or replay time.</li>
 </ul>
-<p>For example, if the recorded run took 12 seconds and reuse took 2 seconds, the difference is 10 seconds. A slower check can add time. A missing timing leaves that command out of both bars.</p>
+<p>A 12-second test that runs in full saves nothing. Skipping it saves 12 seconds. Stopping it after 2 seconds saves 10. A missing timing leaves the command out of both bars.</p>
 <p>Parallel commands add up independently. The bars exclude runner setup and queue time. The planner gets credit only for work that never ran, so the same skip cannot count twice.</p>
 <h3 id="ci-report-offline">Save the evidence</h3>
 <p>To save evidence and render it again without contacting GitHub:</p>

@@ -44,6 +44,8 @@ struct Timing {
     report: String,
     checks: u64,
     baseline_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_ms: Option<u64>,
 }
 
 impl State {
@@ -85,7 +87,7 @@ impl State {
             && self.acked <= self.seq
     }
 
-    pub fn body(&self, baseline_ms: Option<u64>) -> Option<String> {
+    pub fn body(&self, baseline_ms: Option<u64>, work_ms: Option<u64>) -> Option<String> {
         let c = &self.counters;
         if self.project.len() != 64
             || self.seq == 0
@@ -115,7 +117,18 @@ impl State {
             counters: &'a Counters,
             #[serde(skip_serializing_if = "Option::is_none")]
             baseline_ms: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            work_ms: Option<u64>,
         }
+        let baseline_ms = baseline_ms.filter(|&baseline| {
+            c.skipped_unknown == 0 && c.saved_ms <= baseline && baseline <= MAX_BASELINE_MS
+        });
+        let work_ms = baseline_ms.zip(work_ms).and_then(|(baseline, work)| {
+            (work <= baseline
+                && baseline - work >= c.saved_ms
+                && (c.skipped != 0 || work == baseline))
+                .then_some(work)
+        });
         let body = serde_json::to_string(&Body {
             v: 1,
             source: "github-actions",
@@ -123,9 +136,8 @@ impl State {
             seq: self.seq,
             project: &self.project,
             counters: c,
-            baseline_ms: baseline_ms.filter(|&baseline| {
-                c.skipped_unknown == 0 && c.saved_ms <= baseline && baseline <= MAX_BASELINE_MS
-            }),
+            baseline_ms,
+            work_ms,
         })
         .ok()?;
         (body.len() <= 1024).then_some(body)
@@ -405,7 +417,7 @@ impl Directory {
         Ok(Some(state))
     }
 
-    pub fn baseline(&self, state: &State) -> Option<u64> {
+    fn read_timing(&self, state: &State) -> Option<(u64, Option<u64>)> {
         let file = match self.open_file(TIMING, libc::O_RDONLY) {
             Ok(Some(file)) => file,
             Ok(None)
@@ -413,7 +425,7 @@ impl Directory {
                     && state.counters.skipped_unknown == 0
                     && state.counters.saved_ms == 0 =>
             {
-                return Some(0)
+                return Some((0, Some(0)))
             }
             _ => return None,
         };
@@ -423,21 +435,41 @@ impl Directory {
             return None;
         }
         let timing: Timing = serde_json::from_slice(&bytes).ok()?;
-        (timing.v == 1
-            && timing.report == state.report
-            && timing.checks == state.counters.checks
-            && timing.baseline_ms <= MAX_BASELINE_MS
-            && state.counters.skipped_unknown == 0
-            && state.counters.saved_ms <= timing.baseline_ms)
-            .then_some(timing.baseline_ms)
+        if !matches!(timing.v, 1 | 2)
+            || (timing.v == 1 && timing.work_ms.is_some())
+            || timing.report != state.report
+            || timing.checks != state.counters.checks
+            || timing.baseline_ms > MAX_BASELINE_MS
+            || state.counters.skipped_unknown != 0
+            || state.counters.saved_ms > timing.baseline_ms
+        {
+            return None;
+        }
+        let work = timing.work_ms.filter(|&work| {
+            work <= timing.baseline_ms
+                && timing.baseline_ms - work >= state.counters.saved_ms
+                && (state.counters.skipped != 0 || work == timing.baseline_ms)
+        });
+        Some((timing.baseline_ms, work))
     }
 
-    pub fn write_timing(&self, state: &State, baseline_ms: u64) -> Result<()> {
+    pub fn timing(&self, state: &State) -> (Option<u64>, Option<u64>) {
+        self.read_timing(state)
+            .map_or((None, None), |(baseline, work)| (Some(baseline), work))
+    }
+
+    pub fn write_timing(
+        &self,
+        state: &State,
+        baseline_ms: u64,
+        work_ms: Option<u64>,
+    ) -> Result<()> {
         let timing = Timing {
-            v: 1,
+            v: 2,
             report: state.report.clone(),
             checks: state.counters.checks,
             baseline_ms,
+            work_ms,
         };
         let bytes = serde_json::to_vec(&timing).map_err(|_| "cannot encode metrics timing")?;
         self.write_file(TIMING, &bytes)
