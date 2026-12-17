@@ -551,10 +551,18 @@ html:has(body.home) { scroll-padding-top: calc(60px + 1rem); }
 .home .lead { container-type: inline-size; }
 .home .lead .rate { font-size: min(clamp(5.5rem, 14vw, 12rem), 100cqi / var(--fit, 2.6)); }
 .home .rate-of { font-size: 1.2rem; color: #e8edf1; margin: 1.3rem 0 1.8rem; max-width: 26em; }
-.home .split { display: flex; height: 44px; border-radius: 2px; overflow: hidden; background: #2b3641; }
-.home .split .s { background: var(--cere); }
-.home .split .r { background: #5a6878; }
-.home .split-key { display: flex; justify-content: space-between; gap: 1rem; margin: 0.6rem 0 0; font: 500 0.9rem var(--mono); color: #a9b8c6; }
+/* Full, Stooped and Saved on one zero and one scale, drawn with the benchmark's track and fill.
+   The rows share their columns, so every track has the same width, and Saved sits under the part
+   of Full that Stooped left. */
+.home .pair { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.75rem 1rem; align-items: center; margin: 0; }
+.home .pair > div { grid-column: 1 / -1; display: grid; grid-template-columns: 5.5rem minmax(0, 1fr); grid-template-columns: subgrid; align-items: center; }
+.home .pair dt { font: 500 0.95rem var(--text); color: #e8edf1; }
+.home .pair dd { grid-column: 2 / -1; display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem; grid-template-columns: subgrid; align-items: center; margin: 0; }
+.home .pair .track { height: 18px; background: #19222b; }
+.home .pair .fill { background: #8796a5; }
+.home .pair .saved .fill { inset: 0 0 0 auto; background: var(--cere); }
+.home .pair .v { font: 500 1.05rem/1 var(--mono); letter-spacing: -0.02em; color: #f3f6f8; text-align: right; white-space: nowrap; }
+.home .pair .saved .v { color: var(--cere); }
 .home .lead .counts { margin: 1.4rem 0 0; font-size: 0.95rem; color: #a9b8c6; max-width: 34em; }
 .home .ledger { margin: 0; border-top: 1px solid #2a3540; }
 .home .ledger > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.2rem 1.5rem; padding: 1rem 0; border-bottom: 1px solid #2a3540; }
