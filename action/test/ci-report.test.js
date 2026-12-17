@@ -17,6 +17,7 @@ function harness(options = {}) {
   const coreApi = {
     getInput: (key) => inputs[key], setSecret: (value) => state.secrets.push(value),
     warning: (text) => state.warnings.push(text), setOutput: (key, value) => { state.outputs[key] = value; },
+    async getIDToken(audience) { state.audience = audience; return 'fixture-oidc'; },
     summary: {addRaw(text) { state.summary += text; return this; }, async write() {}},
   };
   const artifact = {async uploadArtifact(name, files, root, settings) {
@@ -28,6 +29,7 @@ function harness(options = {}) {
   const execute = async (file, args, extra) => {
     state.calls.push({file, args, env: extra.env});
     if (options.executeFail) throw new Error('tool failed');
+    if (file === 'gh' && options.ghResponses) return {stdout: JSON.stringify(options.ghResponses[args[1]])};
     const output = args[args.indexOf('--output') + 1];
     if (args.includes('json')) await writeFile(output, JSON.stringify(options.report ?? fixture()));
     else if (!options.missingHtml) await writeFile(output, '<html>report</html>');
@@ -35,7 +37,7 @@ function harness(options = {}) {
   const env = {GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '123', GITHUB_RUN_ATTEMPT: '2',
     'INPUT_GITHUB-TOKEN': 'a-secret-token', ACTIONS_RUNTIME_TOKEN: 'runtime-secret', GITHUB_TOKEN: 'another-secret', ...options.env};
   const run = () => ciReport({env, coreApi, artifact, installer, execute, ...(options.publisher ? {publisher: options.publisher} : {}),
-    fetcher: async () => { throw new Error('unexpected network'); }});
+    fetcher: options.fetcher ?? (async () => { throw new Error('unexpected network'); })});
   return {state, run};
 }
 
@@ -146,6 +148,46 @@ test('publisher failure keeps artifact output and base summary while failing saf
   assert.equal(state.outputs['artifact-id'], '87');
   assert.match(state.summary, /actions\/runs\/123\/artifacts\/87/);
   assert.doesNotMatch(state.summary, /sensitive|Hosted history/);
+});
+
+test('hosted reporting uses the same accepted destination across transport configuration', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-hosted-transport-'));
+  try {
+    const sha = 'a'.repeat(40);
+    const source = {id: 123, run_attempt: 2, workflow_id: 44, head_sha: sha,
+      repository: {id: 77, full_name: 'owner/repo'}, head_repository: {id: 77, full_name: 'owner/repo'}};
+    const eventFile = path.join(dir, 'event.json');
+    await writeFile(eventFile, JSON.stringify({repository: {id: 77, full_name: 'owner/repo'}, workflow_run: source}));
+    const report = fixture();
+    report.runs[0].sha = sha;
+    const metadata = {...source, event: 'pull_request', pull_requests: [], run_started_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:01:00Z', conclusion: 'success', status: 'completed'};
+    const ghResponses = {'repos/owner/repo': {id: 77, full_name: 'owner/repo', default_branch: 'main'},
+      'repos/owner/repo/actions/runs/123/attempts/2': metadata};
+    const variants = [
+      {},
+      {ACTIONS_CACHE_MODE: 'none'},
+      {STOOP_RELAY: 'on', STOOP_PEER_RELAY: '1'},
+      {STOOP_PASS_MODE: 'on', STOOP_PASS: '/private-input/relay.sock', STOOP_PASS_URL: 'https://pass.example.invalid'},
+    ];
+    for (const transport of variants) {
+      const requests = [];
+      const {state, run} = harness({report, ghResponses,
+        inputs: {publish: 'private'},
+        env: {...transport, GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile,
+          GITHUB_REPOSITORY_ID: '77', GITHUB_WORKFLOW_REF: 'owner/repo/.github/workflows/stoop-report.yml@refs/heads/main'},
+        fetcher: async (url, options) => { requests.push({url, ...options}); return {status: 204}; }});
+      await run();
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].url, 'https://reports.stoop.build/v1/runs');
+      assert.equal(state.audience, requests[0].url);
+      assert.equal(requests[0].method, 'POST');
+      assert.equal(requests[0].headers.authorization, 'Bearer fixture-oidc');
+      assert.doesNotMatch(requests[0].body, /pass\.example|unavailable\.example|private-input|STOOP_PASS|ACTIONS_CACHE_MODE/);
+      assert.match(state.summary, /\[Hosted history\]\(https:\/\/reports\.stoop\.build\/owner\/repo\)/);
+      assert.match(state.summary, /\[Hosted run\]\(https:\/\/reports\.stoop\.build\/owner\/repo\/runs\/123\/attempts\/2\)/);
+    }
+  } finally { await rm(dir, {recursive: true, force: true}); }
 });
 
 test('upload failure fails the action without a summary', async () => {

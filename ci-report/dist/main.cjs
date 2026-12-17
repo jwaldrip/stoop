@@ -106752,6 +106752,7 @@ async function resolvePushRef(metadata2, repo, api) {
 function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, includeCommands, pushRefKind = "other" }) {
   if (!["public", "private"].includes(mode) || !Number.isSafeInteger(repoId) || repoId < 1 || document2?.schema !== "stoop.ci.report/1" || !Array.isArray(document2.runs) || document2.runs.length !== 1) throw new Error("invalid hosted report");
   const report = document2.runs[0];
+  if (report.visibility != null && report.visibility !== mode) throw new Error("visibility mismatch");
   const run = {
     id: positive(metadata2.id),
     attempt: positive(metadata2.run_attempt, 1e4),
@@ -106842,6 +106843,17 @@ ${entry.key}`).digest("hex").slice(0, 32),
   if (savings.realized_ms !== savings.planner_ms + savings.post_launch_ms) throw new Error("inconsistent savings");
   if (savings.post_launch_ms > 0 && totals.skipped + totals.exited_early === 0) throw new Error("unsubstantiated savings");
   const record = { v: 1, mode, run, totals, savings, commands, truncated };
+  if (Object.hasOwn(report.savings, "cost")) {
+    const source = report.savings.cost;
+    if (source === null || typeof source !== "object" || Array.isArray(source) || typeof source.rates !== "string" || !/^stoop-rates\/[1-9][0-9]{0,5}$/.test(source.rates)) throw new Error("invalid hosted cost");
+    const cost = { rates: source.rates };
+    for (const key of ["usd_micros", "priced_ms", "unpriced_ms", "projected_usd_micros", "projected_priced_ms", "projected_unpriced_ms"]) {
+      cost[key] = number(source[key], key.endsWith("_ms") ? MAX_TIME : Number.MAX_SAFE_INTEGER);
+    }
+    if (cost.priced_ms + cost.unpriced_ms !== savings.realized_ms || cost.projected_priced_ms + cost.projected_unpriced_ms !== savings.projected_ms || cost.usd_micros > cost.priced_ms * 10 || cost.projected_usd_micros > cost.projected_priced_ms * 10) throw new Error("inconsistent hosted cost");
+    record.v = 2;
+    record.cost = cost;
+  }
   if (Buffer.byteLength(JSON.stringify(record)) > 256 * 1024) throw new Error("hosted record too large");
   return record;
 }

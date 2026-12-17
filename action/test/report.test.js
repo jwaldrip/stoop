@@ -55,6 +55,58 @@ test('fetches redirected job logs without GitHub authorization', async () => {
   } finally { await rm(dir, {recursive: true, force: true}); }
 });
 
+test('metrics reporter forwards the same job record across transport configuration without including it', async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-transport-'));
+  try {
+    const eventFile = path.join(dir, 'event.json');
+    await writeFile(eventFile, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {
+      id: 12, run_attempt: 3, head_repository: {full_name: 'owner/repo'}}}));
+    for (const transport of [{}, {ACTIONS_CACHE_MODE: 'none'}, {STOOP_RELAY: 'on', STOOP_PEER_RELAY: '1'},
+      {STOOP_PASS_MODE: 'on', STOOP_PASS: '/private-input/relay.sock', STOOP_PASS_URL: 'https://pass.example.invalid'}]) {
+      const requests = [];
+      const audiences = [];
+      const coreApi = {getInput: (k) => k === 'max-jobs' ? '2' : '', warning() {}, summary: {addTable() { return this; }, async write() {}},
+        async getIDToken(audience) { audiences.push(audience); return 'fixture-oidc'; }};
+      const fetcher = async (url, options) => {
+        url = String(url);
+        requests.push({url, options});
+        if (url.includes('/attempts/3/jobs')) return Response.json({jobs: [
+          {id: 21, status: 'completed', conclusion: 'success', steps: [{name: 'Stoop plan'}]},
+          {id: 22, status: 'completed', conclusion: 'success', steps: [{name: 'Run'}],
+            check_run_url: 'https://api.github.com/repos/owner/repo/check-runs/42'},
+          {id: 23, status: 'completed', conclusion: 'failure', steps: [{name: 'Test'}]},
+        ]});
+        if (url.endsWith('/jobs/21/logs')) return new Response('Planning complete');
+        if (url.endsWith('/jobs/22/logs')) return new Response(`stoop: metrics-v1 ${body()}\n`);
+        return new Response(null, {status: 204});
+      };
+      const result = await report({env: {...transport, GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: eventFile,
+        GITHUB_REPOSITORY: 'owner/repo'}, coreApi, fetcher});
+      assert.deepEqual(result, {reported: 1, skipped: 1, refused: 0, failed: 0});
+      assert.equal(requests.some(({url}) => url.endsWith('/jobs/23/logs')), false);
+      assert.deepEqual(audiences, ['https://metrics.stoop.build/v1/reports']);
+      const sent = requests.filter((request) => request.options.method === 'POST');
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].url, audiences[0]);
+      assert.equal(sent[0].options.body, body());
+      assert.doesNotMatch(JSON.stringify(sent[0]), /pass\.example|unavailable\.example|private-input|STOOP_PASS|ACTIONS_CACHE_MODE/);
+    }
+  } finally { await rm(dir, {recursive: true, force: true}); }
+});
+
+test('metrics opt-outs suppress GitHub and collector requests', async () => {
+  for (const optOut of [{STOOP_REPORT: 'off'}, {DO_NOT_TRACK: '1'}]) {
+    let calls = 0;
+    const coreApi = {getInput() { calls++; return ''; }, warning() {},
+      summary: {addTable() { return this; }, async write() {}},
+      async getIDToken() { calls++; return 'fixture-oidc'; }};
+    const result = await report({env: {...optOut, GITHUB_EVENT_NAME: 'workflow_run'},
+      coreApi, fetcher: async () => { calls++; throw new Error('unexpected network'); }});
+    assert.deepEqual(result, {reported: 0, skipped: 0, refused: 0, failed: 0});
+    assert.equal(calls, 0);
+  }
+});
+
 test('rejects non-loopback HTTP collectors', () => {
   assert.throws(() => collectorOrigin('http://example.com'));
   assert.equal(collectorOrigin('http://127.0.0.1:3000'), 'http://127.0.0.1:3000');

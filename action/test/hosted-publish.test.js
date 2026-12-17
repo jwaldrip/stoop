@@ -50,6 +50,35 @@ test('projection counts actual execution, excludes private data and hashes comma
   assert.equal(hostedRecord({...args, includeCommands: false}).commands, null);
 });
 
+test('v2 publishes only sanitized cost and matches the shared wire vector', async () => {
+  const {metadata, document} = example();
+  const run = document.runs[0];
+  run.visibility = 'private';
+  Object.assign(run.jobs[0], {runner_class: 'github-linux-x64', labels: ['private-label'], runner_group: 'Default'});
+  run.savings.cost = {rates: 'stoop-rates/1', usd_micros: 60, priced_ms: 20, unpriced_ms: 5,
+    projected_usd_micros: 20, projected_priced_ms: 10, projected_unpriced_ms: 2, classes: [{name: 'private-class'}]};
+  const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: true};
+  const record = hostedRecord(args);
+  const vector = JSON.parse(await readFile(new URL('../../collector/internal/hosted/testdata/run-v2.json', import.meta.url), 'utf8'));
+  assert.deepEqual(record, vector);
+  assert.doesNotMatch(JSON.stringify(record), /private-label|Default|private-class|github-linux-x64/);
+  for (const [key, value] of [['rates', 'stoop-rates/0'], ['priced_ms', 19], ['usd_micros', 201],
+    ['projected_usd_micros', 101], ['unpriced_ms', null], ['projected_priced_ms', -1]]) {
+    const original = run.savings.cost[key];
+    run.savings.cost[key] = value;
+    assert.throws(() => hostedRecord(args), undefined, key);
+    run.savings.cost[key] = original;
+  }
+  run.visibility = 'public';
+  assert.throws(() => hostedRecord(args), /visibility mismatch/);
+  run.visibility = null;
+  assert.equal(hostedRecord(args).v, 2);
+  run.savings.cost = null;
+  assert.throws(() => hostedRecord(args), /invalid hosted cost/);
+  delete run.savings.cost;
+  assert.equal(hostedRecord(args).v, 1);
+});
+
 test('projection has the shared service vector shape and permitted enum values', async () => {
   const vector = JSON.parse(await readFile(new URL('../../collector/schema/hosted-run-vectors.json', import.meta.url), 'utf8'));
   const schema = JSON.parse(await readFile(new URL('../../collector/schema/hosted-run-v1.json', import.meta.url), 'utf8'));

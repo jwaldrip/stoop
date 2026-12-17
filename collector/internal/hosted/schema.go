@@ -7,6 +7,7 @@ import (
 	"io"
 	"reflect"
 	"regexp"
+	"strings"
 )
 
 // RunRecord is the closed, sanitized hosted-run wire format.
@@ -18,7 +19,30 @@ type RunRecord struct {
 	Savings   Savings   `json:"savings" firestore:"savings"`
 	Commands  []Command `json:"commands" firestore:"commands"`
 	Truncated bool      `json:"truncated" firestore:"truncated"`
+	Cost      *Cost     `json:"cost,omitempty" firestore:"cost,omitempty"`
 }
+
+// runRecordV1 keeps the original wire shape closed to new fields.
+type runRecordV1 struct {
+	V         int64     `json:"v"`
+	Mode      string    `json:"mode"`
+	Run       Run       `json:"run"`
+	Totals    Totals    `json:"totals"`
+	Savings   Savings   `json:"savings"`
+	Commands  []Command `json:"commands"`
+	Truncated bool      `json:"truncated"`
+}
+
+type Cost struct {
+	Rates               string `json:"rates" firestore:"rates"`
+	USDMicros           int64  `json:"usd_micros" firestore:"usd_micros"`
+	PricedMS            int64  `json:"priced_ms" firestore:"priced_ms"`
+	UnpricedMS          int64  `json:"unpriced_ms" firestore:"unpriced_ms"`
+	ProjectedUSDMicros  int64  `json:"projected_usd_micros" firestore:"projected_usd_micros"`
+	ProjectedPricedMS   int64  `json:"projected_priced_ms" firestore:"projected_priced_ms"`
+	ProjectedUnpricedMS int64  `json:"projected_unpriced_ms" firestore:"projected_unpriced_ms"`
+}
+
 type Run struct {
 	ID         int64  `json:"id" firestore:"id"`
 	Attempt    int64  `json:"attempt" firestore:"attempt"`
@@ -75,6 +99,7 @@ const (
 var (
 	sha40    = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	digest32 = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	ratesID  = regexp.MustCompile(`^stoop-rates/[1-9][0-9]{0,5}$`)
 )
 
 // parseValue rejects duplicate object keys at every depth before decoding.
@@ -151,7 +176,7 @@ func requiredShape(value interface{}, typ reflect.Type) error {
 		}
 		for i := range typ.NumField() {
 			field := typ.Field(i)
-			name := field.Tag.Get("json")
+			name := strings.Split(field.Tag.Get("json"), ",")[0]
 			v, exists := obj[name]
 			if !exists {
 				return fmt.Errorf("missing field %s", name)
@@ -200,7 +225,27 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 	if _, err := d.Token(); err != io.EOF {
 		return rec, fmt.Errorf("trailing JSON")
 	}
-	if err := requiredShape(shape, reflect.TypeOf(rec)); err != nil {
+	obj, ok := shape.(map[string]interface{})
+	if !ok {
+		return rec, fmt.Errorf("expected object")
+	}
+	version, ok := obj["v"].(json.Number)
+	if !ok {
+		return rec, fmt.Errorf("invalid version")
+	}
+	var typ reflect.Type
+	switch version.String() {
+	case "1":
+		typ = reflect.TypeOf(runRecordV1{})
+	case "2":
+		typ = reflect.TypeOf(rec)
+		if obj["cost"] == nil {
+			return rec, fmt.Errorf("missing cost")
+		}
+	default:
+		return rec, fmt.Errorf("invalid version")
+	}
+	if err := requiredShape(shape, typ); err != nil {
 		return rec, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
@@ -209,7 +254,7 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 		return RunRecord{}, err
 	}
 	r, t, s := rec.Run, rec.Totals, rec.Savings
-	if rec.V != 1 || !oneOf(rec.Mode, "public", "private") ||
+	if (rec.V != 1 && rec.V != 2) || !oneOf(rec.Mode, "public", "private") ||
 		r.ID < 1 || r.ID > maxSafeInteger || r.WorkflowID < 1 || r.WorkflowID > maxSafeInteger ||
 		r.Attempt < 1 || r.Attempt > 10000 || !sha40.MatchString(r.HeadSHA) ||
 		!oneOf(r.Event, "push", "pull_request", "pull_request_target", "merge_group", "schedule", "workflow_dispatch", "other") ||
@@ -238,6 +283,16 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 		s.RealizedMS != s.PlannerMS+s.PostLaunchMS ||
 		(s.PostLaunchMS > 0 && t.Skipped+t.ExitedEarly == 0) {
 		return RunRecord{}, fmt.Errorf("inconsistent totals")
+	}
+	if c := rec.Cost; c != nil {
+		if !ratesID.MatchString(c.Rates) ||
+			!bounded(c.USDMicros, maxSafeInteger) || !bounded(c.ProjectedUSDMicros, maxSafeInteger) ||
+			!bounded(c.PricedMS, maxMilliseconds) || !bounded(c.UnpricedMS, maxMilliseconds) ||
+			!bounded(c.ProjectedPricedMS, maxMilliseconds) || !bounded(c.ProjectedUnpricedMS, maxMilliseconds) ||
+			c.PricedMS+c.UnpricedMS != s.RealizedMS || c.ProjectedPricedMS+c.ProjectedUnpricedMS != s.ProjectedMS ||
+			c.USDMicros > c.PricedMS*10 || c.ProjectedUSDMicros > c.ProjectedPricedMS*10 {
+			return RunRecord{}, fmt.Errorf("invalid cost")
+		}
 	}
 	if len(rec.Commands) > 1024 || (rec.Truncated && len(rec.Commands) != 1024) {
 		return RunRecord{}, fmt.Errorf("invalid command cap")
