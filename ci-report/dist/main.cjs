@@ -106727,7 +106727,7 @@ function comparisonOf(report) {
   const pair = report.comparison;
   if (pair === null || typeof pair !== "object" || Array.isArray(pair) || Object.keys(pair).length !== comparisonKeys.length || !comparisonKeys.every((key) => Object.hasOwn(pair, key))) throw new Error("invalid hosted comparison");
   for (const key of comparisonKeys) number(pair[key], key.endsWith("_ms") ? MAX_TIME : MAX_COUNT);
-  if (pair.matched === 0 && (pair.without_ms !== 0 || pair.with_ms !== 0)) throw new Error("inconsistent hosted comparison");
+  if (pair.matched === 0 && (pair.without_ms !== 0 || pair.with_ms !== 0) || pair.with_ms > pair.without_ms || pair.without_ms - pair.with_ms !== report.savings?.realized_ms) throw new Error("inconsistent hosted comparison");
   return pair;
 }
 async function resolvePushRef(metadata2, repo, api) {
@@ -106838,6 +106838,7 @@ function hostedRecord({ document: document2, metadata: metadata2, repoId, mode, 
         if (hasWithout) {
           hasPairs = true;
           pair = { without_ms: number(entry.without_ms, MAX_TIME), with_ms: number(entry.with_ms, MAX_TIME) };
+          if (pair.with_ms > pair.without_ms || entry.decision === "run" && pair.with_ms !== pair.without_ms || entry.decision === "skip" && pair.with_ms !== 0 || !["run", "skip", "early"].includes(entry.decision)) throw new Error("inconsistent command comparison");
         }
         if (!commands) continue;
         if (commands.length === 1024) {
@@ -106919,19 +106920,16 @@ function duration2(ms) {
   if (ms < 6e4) return `${ms / 1e3} s`;
   return `${Math.floor(ms / 6e4)} m ${ms % 6e4 / 1e3} s`;
 }
-function comparisonLines(pair, savings) {
+function comparisonLines(pair) {
   if (!pair?.matched) {
-    if (savings.unknown && !savings.realized_ms) return ["Time saved: no measured savings. Some durations are missing.", ""];
-    return [`Time saved: ${savings.unknown ? "at least " : ""}${duration2(savings.realized_ms)} (${duration2(savings.planner_ms)} in omitted jobs, ${duration2(savings.post_launch_ms)} from reuse inside jobs).`, ""];
+    return [`Full / Stooped / Saved: no paired command timings available.${pair?.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ""}`, ""];
   }
-  const delta = pair.without_ms - pair.with_ms;
-  const difference = delta === 0 ? "No change" : `${duration2(Math.abs(delta))} ${delta > 0 ? "saved" : "added"}`;
   return [
-    "| Without Stoop (estimate) | With Stoop | Difference |",
+    "| Full (estimate) | Stooped | Saved |",
     "| ---: | ---: | ---: |",
-    `| ${duration2(pair.without_ms)} | ${duration2(pair.with_ms)} | ${difference} |`,
+    `| ${duration2(pair.without_ms)} | ${duration2(pair.with_ms)} | ${duration2(pair.without_ms - pair.with_ms)} |`,
     "",
-    `Command time for ${pair.matched} ${pair.matched === 1 ? "command" : "commands"} with both timings.` + (pair.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ""),
+    `Command work for ${pair.matched} ${pair.matched === 1 ? "command" : "commands"} with both timings.` + (pair.unmatched ? ` Missing pairs: ${pair.unmatched}.` : "") + " Commands that ran have the same work on both sides; wrapper overhead is excluded.",
     ""
   ];
 }
@@ -106967,7 +106965,7 @@ function summaryFor(document2, repo, runId, attempt, artifactId, artifactRunId =
   const lines = [
     "## Stoop CI report",
     "",
-    ...comparisonLines(pair, savings),
+    ...comparisonLines(pair),
     `[Download HTML and JSON](https://github.com/${repo}/actions/runs/${artifactRunId}/artifacts/${artifactId})`,
     "",
     "<details><summary>Jobs and evidence</summary>",
@@ -106982,7 +106980,7 @@ function summaryFor(document2, repo, runId, attempt, artifactId, artifactRunId =
     "</details>",
     ""
   ];
-  return { text: lines.join("\n"), partial: Boolean(pair?.unmatched) || missingTotals || coverage.partial + coverage.unavailable + coverage.untracked > 0 || savings.unknown + savings.unverified + savings.conflicts > 0 };
+  return { text: lines.join("\n"), partial: !pair?.matched || Boolean(pair.unmatched) || missingTotals || coverage.partial + coverage.unavailable + coverage.untracked > 0 || savings.unknown + savings.unverified + savings.conflicts > 0 };
 }
 async function ciReport({ env, coreApi, artifact, installer = install, execute = runBinary, publisher = publishHosted, fetcher = fetch }) {
   const repo = env.GITHUB_REPOSITORY || "";

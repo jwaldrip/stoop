@@ -49,7 +49,8 @@ export function comparisonOf(report) {
   if (pair === null || typeof pair !== 'object' || Array.isArray(pair) ||
       Object.keys(pair).length !== comparisonKeys.length || !comparisonKeys.every((key) => Object.hasOwn(pair, key))) throw new Error('invalid hosted comparison');
   for (const key of comparisonKeys) number(pair[key], key.endsWith('_ms') ? MAX_TIME : MAX_COUNT);
-  if (pair.matched === 0 && (pair.without_ms !== 0 || pair.with_ms !== 0)) throw new Error('inconsistent hosted comparison');
+  if ((pair.matched === 0 && (pair.without_ms !== 0 || pair.with_ms !== 0)) ||
+      pair.with_ms > pair.without_ms || pair.without_ms - pair.with_ms !== report.savings?.realized_ms) throw new Error('inconsistent hosted comparison');
   return pair;
 }
 
@@ -148,6 +149,10 @@ export function hostedRecord({document, metadata, repoId, mode, includeCommands,
         if (hasWithout) {
           hasPairs = true;
           pair = {without_ms: number(entry.without_ms, MAX_TIME), with_ms: number(entry.with_ms, MAX_TIME)};
+          if (pair.with_ms > pair.without_ms ||
+              (entry.decision === 'run' && pair.with_ms !== pair.without_ms) ||
+              (entry.decision === 'skip' && pair.with_ms !== 0) ||
+              !['run', 'skip', 'early'].includes(entry.decision)) throw new Error('inconsistent command comparison');
         }
         if (!commands) continue;
         if (commands.length === 1024) { truncated = true; continue; }

@@ -57,9 +57,9 @@ test('v2 publishes only sanitized cost and matches the shared wire vector', asyn
   Object.assign(run.jobs[0], {runner_class: 'github-linux-x64', labels: ['private-label'], runner_group: 'Default'});
   run.savings.cost = {rates: 'stoop-rates/1', usd_micros: 60, priced_ms: 20, unpriced_ms: 5,
     projected_usd_micros: 20, projected_priced_ms: 10, projected_unpriced_ms: 2, classes: [{name: 'private-class'}]};
-  run.comparison = {without_ms: 65, with_ms: 53, matched: 2, unmatched: 1};
+  run.comparison = {without_ms: 75, with_ms: 50, matched: 3, unmatched: 0};
   Object.assign(run.jobs[0].commands[0], {without_ms: 50, with_ms: 50});
-  Object.assign(run.jobs[0].commands[1], {without_ms: 15, with_ms: 3});
+  Object.assign(run.jobs[0].commands[1], {without_ms: 15, with_ms: 0});
   const args = {document, metadata, repoId: 77, mode: 'private', includeCommands: true};
   const record = hostedRecord(args);
   const vector = JSON.parse(await readFile(new URL('../../collector/internal/hosted/testdata/run-v2.json', import.meta.url), 'utf8'));
@@ -107,6 +107,8 @@ test('v2 accepts older cost-only records and rejects invalid comparison pairs', 
     {without_ms: 4320000000001, with_ms: 0, matched: 1, unmatched: 0},
     {without_ms: 0, with_ms: 0, matched: 1000001, unmatched: 0},
     {without_ms: 0, with_ms: 0, matched: 1, unmatched: -1},
+    {without_ms: 10, with_ms: 11, matched: 1, unmatched: 0},
+    {without_ms: 50, with_ms: 30, matched: 1, unmatched: 0},
   ]) {
     run.comparison = comparison;
     assert.throws(() => hostedRecord(args));
@@ -115,6 +117,7 @@ test('v2 accepts older cost-only records and rejects invalid comparison pairs', 
   for (const pair of [
     {without_ms: 1}, {with_ms: 1}, {without_ms: null, with_ms: 1},
     {without_ms: 1, with_ms: -1}, {without_ms: 1, with_ms: 4320000000001},
+    {without_ms: 1, with_ms: 0}, {without_ms: 1, with_ms: 2},
   ]) {
     Object.assign(entry, pair);
     assert.throws(() => hostedRecord(args));
@@ -123,7 +126,21 @@ test('v2 accepts older cost-only records and rejects invalid comparison pairs', 
     delete entry.with_ms;
   }
   run.comparison = {without_ms: 0, with_ms: 0, matched: 0, unmatched: 1};
+  assert.throws(() => hostedRecord(args), /inconsistent hosted comparison/);
+  run.savings.realized_ms = run.savings.planner_ms = run.savings.post_launch_ms = 0;
+  run.savings.cost.priced_ms = run.savings.cost.unpriced_ms = run.savings.cost.usd_micros = 0;
   assert.deepEqual(hostedRecord(args).comparison, run.comparison);
+  entry.decision = 'skip';
+  Object.assign(entry, {without_ms: 10, with_ms: 2});
+  assert.throws(() => hostedRecord(args), /inconsistent command comparison/);
+  entry.decision = 'early';
+  Object.assign(entry, {without_ms: 10, with_ms: 5});
+  assert.equal(hostedRecord(args).commands[0].with_ms, 5);
+  entry.with_ms = 11;
+  assert.throws(() => hostedRecord(args), /inconsistent command comparison/);
+  entry.decision = 'unknown';
+  entry.with_ms = 0;
+  assert.throws(() => hostedRecord(args), /inconsistent command comparison/);
 });
 
 test('projection has the shared service vector shape and permitted enum values', async () => {

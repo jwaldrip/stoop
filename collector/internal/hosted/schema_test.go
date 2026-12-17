@@ -92,9 +92,9 @@ func TestDecodeRunV2WireAndStoredReadback(t *testing.T) {
 	}
 	rec, err := DecodeRun(raw)
 	if err != nil || rec.Cost == nil || rec.Cost.USDMicros != 60 || rec.Cost.PricedMS != 20 || rec.Cost.UnpricedMS != 5 ||
-		rec.Comparison == nil || *rec.Comparison != (Comparison{WithoutMS: 65, WithMS: 53, Matched: 2, Unmatched: 1}) ||
+		rec.Comparison == nil || *rec.Comparison != (Comparison{WithoutMS: 75, WithMS: 50, Matched: 3, Unmatched: 0}) ||
 		len(rec.Commands) != 2 || rec.Commands[1].WithoutMS == nil || *rec.Commands[1].WithoutMS != 15 ||
-		rec.Commands[1].WithMS == nil || *rec.Commands[1].WithMS != 3 {
+		rec.Commands[1].WithMS == nil || *rec.Commands[1].WithMS != 0 {
 		t.Fatalf("v2 record: %+v, %v", rec, err)
 	}
 	// Simulate the stored record's JSON round trip into the production presenter.
@@ -121,7 +121,7 @@ func TestDecodeRunV2WireAndStoredReadback(t *testing.T) {
 			(presented.Comparison == nil) != (stored.Comparison == nil) ||
 			(stored.Comparison != nil && *presented.Comparison != *stored.Comparison) ||
 			(stored.V == 2 && (presented.Commands[1].WithoutMS == nil || *presented.Commands[1].WithoutMS != 15 ||
-				presented.Commands[1].WithMS == nil || *presented.Commands[1].WithMS != 3)) {
+				presented.Commands[1].WithMS == nil || *presented.Commands[1].WithMS != 0)) {
 			t.Fatalf("present v%d: %+v %v", stored.V, presented, err)
 		}
 		other := "public"
@@ -163,6 +163,25 @@ func TestDecodeRunV2WireAndStoredReadback(t *testing.T) {
 		"oversize matched":         func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["matched"] = 1000001 },
 		"oversize unmatched":       func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["unmatched"] = 1000001 },
 		"empty matched with times": func(m map[string]interface{}) { m["comparison"].(map[string]interface{})["matched"] = 0 },
+		"comparison work exceeds full": func(m map[string]interface{}) {
+			m["comparison"].(map[string]interface{})["with_ms"] = 76
+		},
+		"comparison disagrees with realized": func(m map[string]interface{}) {
+			m["comparison"].(map[string]interface{})["without_ms"] = 76
+		},
+		"run with unequal work": func(m map[string]interface{}) {
+			m["commands"].([]interface{})[0].(map[string]interface{})["with_ms"] = 49
+		},
+		"skip with work": func(m map[string]interface{}) {
+			m["commands"].([]interface{})[1].(map[string]interface{})["with_ms"] = 1
+		},
+		"early work exceeds full": func(m map[string]interface{}) {
+			c := m["commands"].([]interface{})[0].(map[string]interface{})
+			c["decision"], c["with_ms"] = "early", 51
+		},
+		"unknown with pair": func(m map[string]interface{}) {
+			m["commands"].([]interface{})[0].(map[string]interface{})["decision"] = "unknown"
+		},
 		"missing pair": func(m map[string]interface{}) {
 			delete(m["commands"].([]interface{})[0].(map[string]interface{}), "with_ms")
 		},
@@ -195,7 +214,7 @@ func TestDecodeRunV2WireAndStoredReadback(t *testing.T) {
 	}
 	for name, record := range map[string]string{
 		"duplicate cost":       duplicate,
-		"duplicate comparison": strings.Replace(string(raw), `"matched": 2`, `"matched": 2, "matched": 2`, 1),
+		"duplicate comparison": strings.Replace(string(raw), `"matched": 3`, `"matched": 3, "matched": 3`, 1),
 		"duplicate pair":       strings.Replace(string(raw), `"with_ms": 50`, `"with_ms": 50, "with_ms": 50`, 1),
 		"duplicate version":    strings.Replace(string(raw), `"v": 2`, `"v": 2, "v": 2`, 1),
 		"unknown field":        strings.Replace(string(raw), `"v": 2`, `"v": 2, "label": "private"`, 1),
@@ -221,8 +240,28 @@ func TestDecodeRunComparisonWithoutCommandDetails(t *testing.T) {
 	m["commands"] = nil
 	b, _ := json.Marshal(m)
 	rec, err := DecodeRun(b)
-	if err != nil || rec.Commands != nil || rec.Comparison == nil || rec.Comparison.WithoutMS != 65 {
+	if err != nil || rec.Commands != nil || rec.Comparison == nil || rec.Comparison.WithoutMS != 75 {
 		t.Fatalf("aggregate-only record: %+v, %v", rec, err)
+	}
+}
+
+func TestDecodeRunEarlyPartialWork(t *testing.T) {
+	raw, err := os.ReadFile("testdata/run-v2.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]interface{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	command := m["commands"].([]interface{})[0].(map[string]interface{})
+	command["decision"], command["with_ms"] = "early", 20
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodeRun(b); err != nil {
+		t.Fatalf("valid early pair: %v", err)
 	}
 }
 

@@ -17,19 +17,17 @@ function duration(ms) {
   return `${Math.floor(ms / 60000)} m ${ms % 60000 / 1000} s`;
 }
 
-function comparisonLines(pair, savings) {
+function comparisonLines(pair) {
   if (!pair?.matched) {
-    if (savings.unknown && !savings.realized_ms) return ['Time saved: no measured savings. Some durations are missing.', ''];
-    return [`Time saved: ${savings.unknown ? 'at least ' : ''}${duration(savings.realized_ms)} (${duration(savings.planner_ms)} in omitted jobs, ${duration(savings.post_launch_ms)} from reuse inside jobs).`, ''];
+    return [`Full / Stooped / Saved: no paired command timings available.${pair?.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ''}`, ''];
   }
-  const delta = pair.without_ms - pair.with_ms;
-  const difference = delta === 0 ? 'No change' : `${duration(Math.abs(delta))} ${delta > 0 ? 'saved' : 'added'}`;
   return [
-    '| Without Stoop (estimate) | With Stoop | Difference |',
+    '| Full (estimate) | Stooped | Saved |',
     '| ---: | ---: | ---: |',
-    `| ${duration(pair.without_ms)} | ${duration(pair.with_ms)} | ${difference} |`, '',
-    `Command time for ${pair.matched} ${pair.matched === 1 ? 'command' : 'commands'} with both timings.` +
-      (pair.unmatched ? ` Missing pairs: ${pair.unmatched}.` : ''), '',
+    `| ${duration(pair.without_ms)} | ${duration(pair.with_ms)} | ${duration(pair.without_ms - pair.with_ms)} |`, '',
+    `Command work for ${pair.matched} ${pair.matched === 1 ? 'command' : 'commands'} with both timings.` +
+      (pair.unmatched ? ` Missing pairs: ${pair.unmatched}.` : '') +
+      ' Commands that ran have the same work on both sides; wrapper overhead is excluded.', '',
   ];
 }
 
@@ -67,7 +65,7 @@ export function summaryFor(document, repo, runId, attempt, artifactId, artifactR
   const pair = comparisonOf(run);
   const lines = [
     '## Stoop CI report', '',
-    ...comparisonLines(pair, savings),
+    ...comparisonLines(pair),
     `[Download HTML and JSON](https://github.com/${repo}/actions/runs/${artifactRunId}/artifacts/${artifactId})`, '',
     '<details><summary>Jobs and evidence</summary>', '',
     `Jobs: ${run.jobs.length} total, ${coverage.complete} complete, ${coverage.partial} partial, ${coverage.unavailable} unavailable, ${coverage.untracked} untracked, ${coverage['not-run']} not run.`,
@@ -78,7 +76,7 @@ export function summaryFor(document, repo, runId, attempt, artifactId, artifactR
     `Unknown durations: ${savings.unknown}; unverified: ${savings.unverified}; conflicts: ${savings.conflicts}; overlapping commands: ${savings.overlap_commands}.`,
     '', '</details>', '',
   ];
-  return {text: lines.join('\n'), partial: Boolean(pair?.unmatched) || missingTotals || coverage.partial + coverage.unavailable + coverage.untracked > 0 || savings.unknown + savings.unverified + savings.conflicts > 0};
+  return {text: lines.join('\n'), partial: !pair?.matched || Boolean(pair.unmatched) || missingTotals || coverage.partial + coverage.unavailable + coverage.untracked > 0 || savings.unknown + savings.unverified + savings.conflicts > 0};
 }
 
 export async function ciReport({env, coreApi, artifact, installer = install, execute = runBinary, publisher = publishHosted, fetcher = fetch}) {

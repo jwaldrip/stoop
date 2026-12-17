@@ -53,6 +53,9 @@ func (s *Service) Accept(ctx context.Context, r schema.Report, project, owner st
 	var timed *store.Timed
 	if source == store.CI && r.BaselineMS != nil {
 		timed = &store.Timed{Jobs: 1, Checks: r.Checks, SavedMS: r.SavedMS, OverheadMS: r.OverheadMS, BaselineMS: *r.BaselineMS}
+		if r.WorkMS != nil {
+			timed.Work = store.Work{Jobs: 1, BaselineMS: *r.BaselineMS, WorkMS: *r.WorkMS}
+		}
 	}
 	var absent, changed, createdProject bool
 	update := func(admitted bool) error {

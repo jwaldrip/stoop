@@ -49,6 +49,12 @@ type Timed struct {
 	BaselineMS int64 `json:"baseline_ms"`
 }
 
+type Work struct {
+	Jobs       int64 `json:"jobs"`
+	BaselineMS int64 `json:"baseline_ms"`
+	WorkMS     int64 `json:"work_ms"`
+}
+
 type Window struct {
 	From         string `json:"from"`
 	To           string `json:"to"`
@@ -58,6 +64,7 @@ type Window struct {
 	Metrics
 	Developer Metrics `json:"developer"`
 	Timed     *Timed  `json:"timed,omitempty"`
+	Work      *Work   `json:"work,omitempty"`
 }
 type SinceWindow struct {
 	Window
@@ -82,6 +89,7 @@ type Badge struct{ JSON, SVG []byte }
 type accumulator struct {
 	sums             [8]big.Int
 	timed            [5]big.Int
+	work             [3]big.Int
 	largest, longest int64
 }
 
@@ -103,6 +111,13 @@ func (a *accumulator) add(v store.Agg) error {
 		value.SetInt64(n)
 		a.timed[i].Add(&a.timed[i], &value)
 		if a.timed[i].Cmp(maxBound) > 0 {
+			return store.ErrBadDoc
+		}
+	}
+	for i, n := range []int64{v.Timed.Work.Jobs, v.Timed.Work.BaselineMS, v.Timed.Work.WorkMS} {
+		value.SetInt64(n)
+		a.work[i].Add(&a.work[i], &value)
+		if a.work[i].Cmp(maxBound) > 0 {
 			return store.ErrBadDoc
 		}
 	}
@@ -142,6 +157,10 @@ func (a *accumulator) timing() *Timed {
 	var net big.Int
 	net.Sub(&a.timed[2], &a.timed[3])
 	return &Timed{Jobs: clamp(&a.timed[0]), Checks: clamp(&a.timed[1]), SavedMS: clamp(&a.timed[2]), OverheadMS: clamp(&a.timed[3]), NetSavedMS: clamp(&net), BaselineMS: clamp(&a.timed[4])}
+}
+
+func (a *accumulator) workTiming() *Work {
+	return &Work{Jobs: clamp(&a.work[0]), BaselineMS: clamp(&a.work[1]), WorkMS: clamp(&a.work[2])}
 }
 
 func date(t time.Time) string { return t.UTC().Format("2006-01-02") }
@@ -752,7 +771,9 @@ func (s *Service) computeTotals(ctx context.Context, now time.Time) (Response, e
 	}
 	lastWindow := lastCI.window(from, to, &projects, &lastDev)
 	lastWindow.Timed = lastCI.timing()
+	lastWindow.Work = lastCI.workTiming()
 	since := SinceWindow{Window: allCI.window(start, to, nil, &allDev), Complete: cp.Unverified == 0 && pending == 0, CompleteFrom: completeFrom, UnverifiedDays: cp.Unverified, PendingDays: pending}
 	since.Timed = allCI.timing()
+	since.Work = allCI.workTiming()
 	return Response{V: 1, AsOf: now.Format(time.RFC3339), Last30: lastWindow, Since: since}, nil
 }

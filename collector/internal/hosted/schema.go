@@ -330,7 +330,8 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 	if c := rec.Comparison; c != nil {
 		if !bounded(c.WithoutMS, maxMilliseconds) || !bounded(c.WithMS, maxMilliseconds) ||
 			!bounded(c.Matched, maxCount) || !bounded(c.Unmatched, maxCount) ||
-			(c.Matched == 0 && (c.WithoutMS != 0 || c.WithMS != 0)) {
+			(c.Matched == 0 && (c.WithoutMS != 0 || c.WithMS != 0)) ||
+			c.WithMS > c.WithoutMS || c.WithoutMS-c.WithMS != s.RealizedMS {
 			return RunRecord{}, fmt.Errorf("invalid comparison")
 		}
 	}
@@ -350,6 +351,13 @@ func DecodeRun(raw []byte) (RunRecord, error) {
 			if p != nil && !bounded(*p, maxMilliseconds) {
 				return RunRecord{}, fmt.Errorf("invalid command comparison")
 			}
+		}
+		if c.WithoutMS != nil && c.WithMS != nil &&
+			(*c.WithMS > *c.WithoutMS ||
+				(c.Decision == "run" && *c.WithMS != *c.WithoutMS) ||
+				(c.Decision == "skip" && *c.WithMS != 0) ||
+				!oneOf(c.Decision, "run", "skip", "early")) {
+			return RunRecord{}, fmt.Errorf("inconsistent command comparison")
 		}
 	}
 	return rec, nil
