@@ -495,7 +495,11 @@ env:
   <li>Set <code>STOOP_ENV_SALT</code> from a repository secret on every job that records or checks proofs. The keyed hashes start with <code>s:</code>; stoop warns when it publishes without a salt. A run without the secret, such as a fork pull request, cannot match a salted proof and runs the command.</li>
   <li>Previously published proofs retain their unsalted hashes until they expire or you remove them with <code>stoop prune --max-age 0</code>.</li>
 </ul>
-<p>On Unix, a GitHub Actions <code>stoop sh</code> shell that can publish through git sync keeps a job journal in <code>RUNNER_TEMP</code>. Check and off roles do not publish job records. The action uses its cache rather than git sync, so its jobs cannot use the Git journal planner. The separate experimental Git journal planner checks a sync-published record's attestation, step proofs and action-content witness before allowing a skip. Use <code>stoop plan --ci</code> for the action's peer relay.</p>
+<p>On Unix, a GitHub Actions <code>stoop sh</code> shell that publishes through Git sync keeps a job journal in <code>RUNNER_TEMP</code>. Check and off roles don't publish records.</p>
+<dl class="facts">
+  <dt>Git journal</dt><dd>The experimental planner checks the published record's attestation, step proofs and action-content witness before it allows a skip.</dd>
+  <dt>GitHub Action</dt><dd>The Action uses its cache instead of Git sync. Use <code>stoop plan --ci</code> with the peer relay.</dd>
+</dl>
 <p>The publishing shell serializes journal admission, blocking and publication with a per-job lock. It blocks the record before an unrecorded plain path or refuses to launch when the block cannot be made safely. It re-reads the script after admission; a changed script blocks the record and runs plainly. The script can still change after that witness and before Bash opens it.</p>
 <h3 id="journal-limits">Journal limits</h3>
 <p>The record covers declared workflow steps. An undeclared shell queued behind final publication or started afterward is outside it. If stoop is killed during the final push, its Git child can still publish after the journal lock is released.</p>
