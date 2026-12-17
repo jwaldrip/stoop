@@ -26,10 +26,10 @@
 </dl>
 
 <h2 id="reporter">Jobs without a token</h2>
-<p>If a job can't send its counts, it can leave one <code>stoop: metrics-v1</code> line in its log. The line omits the command-time baseline so older reporters can read it. GitHub controls who can see the log and job summary and how long they stay available.</p>
+<p>If a job can't send its counts, it can leave a <code>stoop: metrics-v1</code> line in its log. Starting in 0.21.1, a job with complete timing can also print a <code>stoop: metrics-v1-timed</code> line with the same counts and two job durations. Older reporters read only the first line. GitHub controls who can see the log and job summary and how long they stay available.</p>
 <ol class="steps">
   <li>The optional <a href="ci.html#report-action">reporter workflow</a> runs on the default branch after a <code>workflow_run</code> event. It checks the source repository and reads completed job logs through the Actions API. It runs no code from the source run.</li>
-  <li>It accepts exactly one canonical metrics line per job and checks the project identifier. It sends that job's numeric check-run ID in <code>X-Stoop-Source-Check-Run-Id</code>.</li>
+  <li>It requires one valid counter line and checks the project identifier. It forwards timing to Stoop only when a single timing line matches those counters and the report ID. Otherwise the counts still go through. The reporter sends one report with the job's numeric check-run ID in <code>X-Stoop-Source-Check-Run-Id</code>.</li>
   <li>The collector accepts this header only from the repository's own <code>stoop-report.yml</code> workflow on its default branch. The reporter needs <code>actions: read</code> and <code>id-token: write</code>. Source jobs need neither permission to leave the line.</li>
 </ol>
 <p>Remove the reporter workflow to stop it forwarding log lines. That leaves direct reporting unchanged.</p>
@@ -40,7 +40,7 @@
   <li>Checks, skips, skips without a recorded duration, time saved and Stoop's overhead.</li>
   <li>The largest single saving, the age of the oldest proof used for a skip and the number of inputs checked.</li>
   <li>A random report ID, an update sequence and a project identifier. The identifier is an unsalted hash of the host, owner and repository name. Someone who guesses the name can reproduce it.</li>
-  <li>When every check has timing, a direct report to the Stoop collector can include <code>baseline_ms</code> (Full) and <code>work_ms</code> (Stooped). These are totals for the job, with no individual timings.</li>
+  <li>Direct and forwarded reports to Stoop can include <code>baseline_ms</code> (Full) and <code>work_ms</code> (Stooped) when every check has timing. The collector receives totals for the job, with no individual timings.</li>
 </ul>
 <p>Job counts include no command names, paths or output. GitHub's OIDC token can identify the repository, workflow, branch, commit and actor. The collector verifies the token and checks the project identifier. It keeps neither the token, its claims nor the submitted project identifier. A valid token identifies the sender; the sender can still exaggerate a saving.</p>
 <h3 id="retention">What the collector keeps</h3>

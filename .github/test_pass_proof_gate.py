@@ -89,9 +89,38 @@ class AdmissionTest(unittest.TestCase):
                  patch.object(gate, "jobs_for_attempt", side_effect=jobs if isinstance(jobs, Exception) else None,
                               return_value=self.jobs if jobs is None else jobs), \
                  patch.object(gate, "on_main", return_value=ancestor), \
-                 patch.object(gate, "api", return_value=self.on if log is None else log):
+                 patch.object(gate, "api", side_effect=lambda path, **kw: (self.on if log is None else log)
+                              if path.endswith("/logs") else b'{"total_count":0,"workflow_runs":[]}'):
                 status = gate.main()
             return status, (root / "summary").read_text(), (root / "output").read_text() if (root / "output").exists() else ""
+
+    def test_waits_only_for_release_of_the_deployed_commit(self):
+        sha = "a" * 40
+        run = {"event": "push", "head_branch": "main", "id": 44, "head_sha": sha, "status": "in_progress"}
+
+        def listing(**overrides):
+            return json.dumps({"total_count": 1, "workflow_runs": [{**run, **overrides}]}).encode()
+
+        absent = b'{"total_count":0,"workflow_runs":[]}'
+        success = listing(status="completed", conclusion="success")
+        with patch.object(gate, "api", side_effect=[listing(), success]) as fetch, \
+             patch.object(gate.time, "sleep") as pause:
+            gate.wait_for_release(sha)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertIn("release.yml/runs?event=push&branch=main&head_sha=" + sha, fetch.call_args.args[0])
+        pause.assert_called_once()
+        with patch.object(gate, "api", return_value=absent), patch.object(gate.time, "sleep") as pause:
+            gate.wait_for_release(sha)
+            pause.assert_not_called()
+        for responses in ([listing(), absent], [listing(), listing(id=45)], [listing(head_sha="b" * 40)],
+                          [listing(status="completed", conclusion="failure")], [listing(status="unknown")],
+                          [b'{"total_count":1,"workflow_runs":[]}']):
+            with patch.object(gate, "api", side_effect=responses), patch.object(gate.time, "sleep"), \
+                 self.assertRaises(gate.EvidenceError):
+                gate.wait_for_release(sha)
+        with patch.object(gate, "api", return_value=listing()), patch.object(gate.time, "monotonic", side_effect=[0, 1600]), \
+             self.assertRaisesRegex(gate.EvidenceError, "still pending"):
+            gate.wait_for_release(sha)
 
     def test_entrypoint_refusals_write_summary(self):
         event = copy.deepcopy(self.event)
