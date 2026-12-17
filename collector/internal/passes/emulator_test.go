@@ -154,12 +154,12 @@ func TestFirestoreContradictionOrdering(t *testing.T) {
 		t.Fatalf("expired veto affected new pass: %+v %v", page, err)
 	}
 
-	// Veto-only documents sort before the live pass and must not consume
-	// candidate slots or become visible as proof.
+	// Veto-only documents sort before the live pass. The client must be able
+	// to page past them without any becoming visible as proof.
 	paged := env
 	paged.Key = "pagination"
 	paged.Signature = "s-" + strings.Repeat("f", 64)
-	for i := range 260 {
+	for i := range 32 {
 		if err := store.Contradict(ctx, "100", paged.Key, fmt.Sprintf("s-%064x", i), failure, now); err != nil {
 			t.Fatal(err)
 		}
@@ -167,24 +167,24 @@ func TestFirestoreContradictionOrdering(t *testing.T) {
 	if err := store.Publish(ctx, "100", paged, publisher, now); err != nil {
 		t.Fatal(err)
 	}
-	page, err = store.Candidates(ctx, "100", paged.Key, "", now)
-	if err != nil || len(page.Candidates) != 0 || page.NextCursor == nil {
-		t.Fatalf("veto-only page: %+v %v", page, err)
-	}
-	page, err = store.Candidates(ctx, "100", paged.Key, *page.NextCursor, now)
-	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].Signature != paged.Signature || page.NextCursor != nil {
-		t.Fatalf("veto pagination: %+v %v", page, err)
-	}
-	if err := store.Publish(ctx, "100", paged, publisher, later); err != nil {
-		t.Fatal(err)
-	}
-	page, err = store.Candidates(ctx, "100", paged.Key, "", later)
-	if err != nil || len(page.Candidates) != 0 || page.NextCursor == nil {
-		t.Fatalf("expired-only page: %+v %v", page, err)
-	}
-	page, err = store.Candidates(ctx, "100", paged.Key, *page.NextCursor, later)
-	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].Signature != paged.Signature {
-		t.Fatalf("expired pagination: %+v %v", page, err)
+	for _, at := range []time.Time{now, later} {
+		if at == later {
+			if err := store.Publish(ctx, "100", paged, publisher, later); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cursor := ""
+		for _, last := range []int{15, 31} {
+			page, err = store.Candidates(ctx, "100", paged.Key, cursor, at)
+			if err != nil || len(page.Candidates) != 0 || page.NextCursor == nil || *page.NextCursor != fmt.Sprintf("s-%064x", last) {
+				t.Fatalf("filtered page through %d: %+v %v", last, page, err)
+			}
+			cursor = *page.NextCursor
+		}
+		page, err = store.Candidates(ctx, "100", paged.Key, cursor, at)
+		if err != nil || len(page.Candidates) != 1 || page.Candidates[0].Signature != paged.Signature || page.NextCursor != nil {
+			t.Fatalf("live pass after filtered pages: %+v %v", page, err)
+		}
 	}
 
 	race := env

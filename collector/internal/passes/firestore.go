@@ -126,10 +126,8 @@ func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now 
 // Expired records still advance the cursor until Firestore's TTL removes them.
 func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, now time.Time) (CandidatePage, error) {
 	const pageSize = 16
-	// Veto-only and expired rows are not candidates, but still cost reads.
-	// Bound each request while allowing a page to pass over a run of them.
-	const scanLimit = 256
-	query := s.key(repo, key).Collection("passes").OrderBy(firestore.DocumentID, firestore.Asc).Limit(scanLimit + 1)
+	// Cap reads, not results. A filtered page can be empty and still have a cursor.
+	query := s.key(repo, key).Collection("passes").OrderBy(firestore.DocumentID, firestore.Asc).Limit(pageSize + 1)
 	if cursor != "" {
 		query = query.StartAfter(cursor)
 	}
@@ -145,10 +143,11 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 		if err != nil {
 			return CandidatePage{}, err
 		}
-		if count == scanLimit {
+		if count == pageSize {
 			page.NextCursor = &last
 			return page, nil
 		}
+		last = doc.Ref.ID
 		veto, err := storedVetoOnly(doc.Data())
 		if err != nil {
 			return CandidatePage{}, err
@@ -157,14 +156,8 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 			if !sigPattern.MatchString(doc.Ref.ID) {
 				return CandidatePage{}, ErrInvalid
 			}
-			last = doc.Ref.ID
 			continue
 		}
-		if len(page.Candidates) == pageSize {
-			page.NextCursor = &last
-			return page, nil
-		}
-		last = doc.Ref.ID
 		var item storedPass
 		if err := doc.DataTo(&item); err != nil {
 			return CandidatePage{}, err
