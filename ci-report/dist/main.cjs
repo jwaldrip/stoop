@@ -106919,8 +106919,11 @@ function duration2(ms) {
   if (ms < 6e4) return `${ms / 1e3} s`;
   return `${Math.floor(ms / 6e4)} m ${ms % 6e4 / 1e3} s`;
 }
-function comparisonLines(pair) {
-  if (!pair?.matched) return [];
+function comparisonLines(pair, savings) {
+  if (!pair?.matched) {
+    if (savings.unknown && !savings.realized_ms) return ["Time saved: no measured savings. Some durations are missing.", ""];
+    return [`Time saved: ${savings.unknown ? "at least " : ""}${duration2(savings.realized_ms)} (${duration2(savings.planner_ms)} in omitted jobs, ${duration2(savings.post_launch_ms)} from reuse inside jobs).`, ""];
+  }
   const delta = pair.without_ms - pair.with_ms;
   const difference = delta === 0 ? "No change" : `${duration2(Math.abs(delta))} ${delta > 0 ? "saved" : "added"}`;
   return [
@@ -106964,8 +106967,7 @@ function summaryFor(document2, repo, runId, attempt, artifactId, artifactRunId =
   const lines = [
     "## Stoop CI report",
     "",
-    ...comparisonLines(pair),
-    ...!pair?.matched ? [`Time saved: ${savings.unknown ? "at least " : ""}${duration2(savings.realized_ms)} (${duration2(savings.planner_ms)} in omitted jobs, ${duration2(savings.post_launch_ms)} from reuse inside jobs).`, ""] : [],
+    ...comparisonLines(pair, savings),
     `[Download HTML and JSON](https://github.com/${repo}/actions/runs/${artifactRunId}/artifacts/${artifactId})`,
     "",
     "<details><summary>Jobs and evidence</summary>",

@@ -20,7 +20,9 @@
 
 <h2 id="shipped">Released in 0.20.1</h2>
 <ul>
-  <li><a href="ci.html#hosted-history">Run reports</a> estimate the cost of time saved from published runner rates. Unknown runners stay unpriced.</li>
+  <li><a href="ci.html#preview-planning">The planner</a> can reuse a passing job even when another job failed. It checks each command against its recorded inputs.</li>
+  <li>Runners using a shared pass service can <a href="ci.html#early-exit">stop duplicate work</a> when a matching pass arrives.</li>
+  <li><a href="ci.html#hosted-history">Run reports</a> compare command time with and without Stoop and estimate cost avoided from published rates. Unknown runners stay unpriced.</li>
   <li>Job metrics include commands that ran when a pass service was unavailable. The reporter also finds counters in jobs with custom step names.</li>
 </ul>
 

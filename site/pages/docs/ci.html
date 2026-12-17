@@ -176,7 +176,10 @@
   <li><code>stoop store pack</code> prints the same counts as <code>stoop: guard path refusals: …</code> after its report.</li>
 </ul>
 <p>Counts do not change the guard's decisions. <code>STOOP_CAPTURE_ALLOW</code> still exempts a path, and a count that cannot be matched to the fixed lists is dropped.</p>
-<p>If two copies run at once, the Linux namespace launcher checks for a matching pass before the command writes or prints anything. After a confirmed stop, stoop checks the proof again, including reads already made, before restoring outputs and replaying the winner's log. The summary counts this as <code>exited_early</code>.</p>
+<h3 id="early-exit">When two runners start the same command</h3>
+<p>The first runner to pass shares its result. Other runners check for new passes through the Actions relay or your <a href="#shared-passes">pass service</a>. The same command name alone never stops a running check.</p>
+<p>For example, two runners can start <code>yarn test</code> on different branches. Stoop checks the files, directory listings and environment the passing command used. If a new test changes a directory the command listed, the other runner keeps testing.</p>
+<p>On Linux, the namespace launcher can stop a matching command while it has yet to write or print anything. Stoop checks the winner again against the reads the stopped command made, restores its outputs and replays its log. The summary counts this as <code>exited_early</code>.</p>
 <p>Commands with consumable stdin or other shared I/O finish normally, as do forced runs and launches outside the Linux namespace. Keep commands with external effects, such as sending a message, outside stoop.</p>
 <h3 id="selective-wrapping">Wrap selected commands</h3>
 <p>Use the action once and put <code>stoop run --</code> in front of each selected command instead of changing the job shell:</p>
@@ -312,8 +315,8 @@ stoop ci setup --workflow .github/workflows/ci.yml --check</code></pre>
 <p>Setup keeps matrix check names present by default. Pass <code>--optional-matrix test</code> only when no leg of <code>test</code> is a required check. This lets Stoop omit proven legs and keeps the original matrix as the fallback. Use <code>--matrix test=legs.json</code> to inspect a dynamic job's keys without executing a repository script. The identity input does not itself change a job's gate.</p>
 <h3 id="preview-planning">Plan Actions jobs</h3>
 <p>Use <code>stoop plan --ci</code> to schedule checks from verified evidence. Public repositories must opt in to peer sharing.</p>
-<p>For a skip, the planner needs the Actions peer relay, read access to jobs and logs through <code>gh</code>, a successful job from the same workflow, and the exact recorded command proofs. It checks the current commit's inputs and links the original job log in the summary.</p>
-<p>Missing evidence runs the job. A command skipped inside a running job still replays its output.</p>
+<p>A failed workflow can still contain passing checks. The planner looks for a successful job in retained push and merge queue history. It checks every required command against the current inputs and links the original job log. It needs the Actions peer relay and read access to jobs and logs through <code>gh</code>.</p>
+<p>If one required command lacks a verified match, the job starts. Other commands in it can still reuse their own passes and replay their output.</p>
 
 <h3 id="dynamic-planning">Plan a generated matrix</h3>
 <p>Give the planner the complete list of checks, before any filtering. For a <code>test</code> job, write a JSON file with an <code>include</code> array of unique matrix entries. Name each leg so you can find its exact log. Run the planner in a top-level job called <code>stoop-plan</code> with the Action, a checkout that includes history, and read access to Actions:</p>

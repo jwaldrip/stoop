@@ -80,9 +80,13 @@
   <li>Matching command scope and key across runs shows the same command identity, not which pass was used. Different durations do not establish a speedup.</li>
   <li>Coverage is partial or unavailable when totals or command lines are missing. A job still running counts as started, but its work is not counted yet.</li>
 </ul>
-<p>Open the file in a browser. It works offline. Jobs that started and then skipped every command still used a runner. The plan view separates those from decisions made before startup. Missing logs can leave individual timings or decisions unknown. The sum of parallel job times is not elapsed workflow time.</p>
-<p>Time saved is an estimate from prior command durations. A verified omission contributes its recorded command time only if the check never ran. A skip inside a job contributes the earlier duration less the cost of the skip. If both appear, Stoop counts the work once.</p>
-<p>An ambiguous match or incomplete rerun gets no planner credit. The dashed shadow projection stays out of the total. Setup and time waiting for runners are excluded.</p>
+<p>Open the file in a browser. It works offline. The bars compare the same commands on both sides:</p>
+<ul>
+  <li><strong>Without Stoop</strong> uses each skipped command's recorded runtime. For a command that ran, it uses the command's own runtime.</li>
+  <li><strong>With Stoop</strong> includes the time spent checking, restoring files and replaying output. An early exit includes the partial run. A verified command that never started contributes zero.</li>
+</ul>
+<p>For example, if the recorded run took 12 seconds and reuse took 2 seconds, the difference is 10 seconds. A slower check can add time. A missing timing leaves that command out of both bars.</p>
+<p>Parallel commands add up independently. The bars exclude runner setup and queue time. The planner gets credit only for work that never ran, so the same skip cannot count twice.</p>
 <h3 id="ci-report-offline">Save the evidence</h3>
 <p>To save evidence and render it again without contacting GitHub:</p>
 <pre><code>stoop report ci --repo "$REPO" --run "$RUN" --format json --output ci.json
@@ -295,9 +299,9 @@ stoop report ci --input ci.json --output run.html</code></pre>
     <tr><td><code>STOOP_JOB_TEMP</code></td><td>A private temporary directory for this job when <code>RUNNER_TEMP</code> is absent. Use the same directory for start, flush and stop.</td></tr>
     <tr><td><code>STOOP_PASS_TOKEN</code></td><td>A provider-issued OIDC token for the service origin. Supply it to <code>stoop relay start</code> outside GitHub Actions, then unset it. Never put the token on the command line.</td></tr>
     <tr><td><code>STOOP_NO_RECORD=1</code></td><td>Same check role as <code>--no-record</code>: check for a skip, then run a miss without recording.</td></tr>
-    <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>On a failed run that may record, drop the key's previous local proofs. Without the switch, a failed forced run that matched a proof also drops them; other failed runs retain them.</td></tr>
+    <tr><td><code>STOOP_DROP_ON_FAILURE=1</code></td><td>On a failed recording run, drop all local proofs for that command key, including other input versions. The Action leaves this choice to you.</td></tr>
     <tr><td>Forced runs</td><td><code>STOOP_FULL</code> forces a run. A matching proof that would restore outputs counts as a match.</td></tr>
-    <tr><td>Dropping proofs</td><td>The action sets the switch in the record role when the binary is in on mode. The check role and off mode keep proofs.</td></tr>
+    <tr><td>Contradictions</td><td>A failure on matching inputs invalidates that pass. A different command failing in the same workflow does not.</td></tr>
     <tr><td>Cleanup refusal</td><td>After a lookup timeout, cleanup still waits for the key lock with a bound. If cleanup cannot remove a proof, stoop reports that it marked the key refused; <code>stoop forget KEY</code> clears the refusal in the same store.</td></tr>
     <tr><td>Marker failure</td><td>If the marker cannot be written either, stoop warns that an old proof may still be used. Copies on a sync remote, if any, are not invalidated.</td></tr>
     <tr><td><code>STOOP_STORE_STATE</code></td><td>Label the summary's store state: <code>restored</code>, <code>verified</code>, <code>untrusted</code>, <code>cold</code> or <code>none</code>. The action sets it.</td></tr>

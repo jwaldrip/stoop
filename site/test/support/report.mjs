@@ -263,7 +263,7 @@ export const PRICED = {
   "github-linux-arm64": "GitHub-hosted Linux arm64",
   "namespace-linux-amd64-4x8": "Namespace Linux amd64 4x8",
 };
-const classRow = (id, rate, realized, projected = 0) => ({
+export const classRow = (id, rate, realized, projected = 0) => ({
   class: id, name: PRICED[id], usd_micros_per_minute: rate, realized_ms: realized,
   usd_micros: Math.floor((realized * rate) / 60000), projected_ms: projected, projected_usd_micros: Math.floor((projected * rate) / 60000),
 });
@@ -291,6 +291,30 @@ export function pricedReport() {
   b.savings.cost = costOf([classRow("github-linux-x64", 6000, 157740)], b.savings.realized_ms, b.savings.projected_ms);
   return report;
 }
+// The priced runs with command time without and with stoop, as stoop now records it. Only commands
+// with both times carry a pair; the run totals sum the pairs, planner omissions included.
+// - PR run pairs (without, with): lint key 1 (4,000, 25) and key 2 (1,534, 13), typecheck key 3
+//   ran (812, 812), build key 4 ran (41,250, 41,250) and key 5 skipped but slower than running
+//   (900, 1,600). Key 6 exited early with no prior, so it carries no pair. The two commands of
+//   the omitted planner leg leg-5 add (31,000, 0) and (21,000, 0). Totals: without 100,496,
+//   with 43,700, 7 matched; 12 other known commands unpaired.
+// - Queue run: command detail off, so only its totals: without 170,000, with 13,200, 9 of 17.
+export const COMPARE_PAIRS = { 1: [4000, 25], 2: [1534, 13], 3: [812, 812], 4: [41250, 41250], 5: [900, 1600] };
+export function comparedReport() {
+  const report = pricedReport();
+  const [a, b] = report.runs;
+  a.jobs = a.jobs.map((j) => ({
+    ...j,
+    commands: j.commands.map((c) => {
+      const p = COMPARE_PAIRS[parseInt(c.key.slice(3), 16)];
+      return p ? { ...c, without_ms: p[0], with_ms: p[1] } : c;
+    }),
+  }));
+  a.comparison = { without_ms: 100496, with_ms: 43700, matched: 7, unmatched: 12 };
+  b.comparison = { without_ms: 170000, with_ms: 13200, matched: 9, unmatched: 8 };
+  return report;
+}
+
 // One run of a public repository: GitHub-hosted standard runners are free there.
 export function publicReport() {
   const report = pricedReport();

@@ -6,7 +6,7 @@ fn normalize_class(obj: &mut serde_json::Map<String, Value>) -> Result<(), Strin
     for key in ["labels", "runs_on"] {
         super::price::labels(obj.remove(key).as_ref())?;
     }
-    for key in ["runner_group", "runner_group_name"] {
+    for key in ["runner_group", "runner_group_name", "runner_name"] {
         if let Some(v) = obj.remove(key).filter(|v| !v.is_null()) {
             super::price::labels(Some(&json!([v])))?;
         }
@@ -62,6 +62,86 @@ pub(super) fn commands(value: Option<&Value>, would_skip: bool) -> Result<Value,
     }
     Ok(Value::Array(out))
 }
+const MAX_COMPARISON_MS: u64 = 4_320_000_000_000;
+const MAX_COMPARISON_COUNT: u64 = 1_000_000;
+
+#[derive(Default)]
+struct Comparison {
+    without: u64,
+    with: u64,
+    matched: u64,
+    unmatched: u64,
+}
+impl Comparison {
+    fn add(&mut self, pair: Option<(u64, u64)>) -> Result<(), String> {
+        if let Some((without, with)) = pair {
+            self.without = self
+                .without
+                .checked_add(without)
+                .filter(|n| *n <= MAX_COMPARISON_MS)
+                .ok_or("comparison duration out of bounds")?;
+            self.with = self
+                .with
+                .checked_add(with)
+                .filter(|n| *n <= MAX_COMPARISON_MS)
+                .ok_or("comparison duration out of bounds")?;
+            self.matched = self
+                .matched
+                .checked_add(1)
+                .filter(|n| *n <= MAX_COMPARISON_COUNT)
+                .ok_or("comparison count out of bounds")?;
+        } else {
+            self.missing(1)?;
+        }
+        Ok(())
+    }
+    fn missing(&mut self, count: u64) -> Result<(), String> {
+        self.unmatched = self
+            .unmatched
+            .checked_add(count)
+            .filter(|n| *n <= MAX_COMPARISON_COUNT)
+            .ok_or("comparison count out of bounds")?;
+        Ok(())
+    }
+    fn value(&self) -> Value {
+        json!({"without_ms":self.without,"with_ms":self.with,
+            "matched":self.matched,"unmatched":self.unmatched})
+    }
+}
+
+fn validate_job_commands(job: &Value) -> Result<(), String> {
+    let Some(commands) = job.get("commands") else {
+        return Ok(());
+    };
+    if commands.is_null() {
+        return Ok(());
+    }
+    let commands = commands.as_array().ok_or("invalid job commands")?;
+    for command in commands {
+        let obj = command.as_object().ok_or("invalid job command")?;
+        if obj
+            .get("key")
+            .and_then(Value::as_str)
+            .is_none_or(|key| !valid_key(key))
+        {
+            return Err("invalid job command key".into());
+        }
+        match (obj.get("without_ms"), obj.get("with_ms")) {
+            (None, None) => {}
+            (Some(a), Some(b))
+                if [a, b]
+                    .iter()
+                    .all(|v| v.as_u64().is_some_and(|n| n <= MAX_COMPARISON_MS))
+                    && matches!(
+                        obj.get("decision").and_then(Value::as_str),
+                        Some("run" | "skip" | "early")
+                    ) => {}
+            _ => return Err("invalid command comparison".into()),
+        }
+    }
+    Ok(())
+}
+
 /// Normalize an old or freshly collected report and recompute every savings figure.
 pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
     let repo = data["repo"]
@@ -86,6 +166,7 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
             .ok_or("invalid jobs")?
         {
             normalize_class(job.as_object_mut().ok_or("invalid job")?)?;
+            validate_job_commands(job)?;
         }
         let plan = obj
             .get_mut("plan")
@@ -107,8 +188,13 @@ pub(super) fn normalize(data: &mut Value) -> Result<(), String> {
             entry.insert("commands".into(), checked);
         }
         assign_reporter(run, &repo);
-        let result = reconcile(run, &repo);
+        let (result, comparison) = reconcile(run, &repo)?;
         run["savings"] = result;
+        if let Some(comparison) = comparison {
+            run["comparison"] = comparison;
+        } else if let Some(obj) = run.as_object_mut() {
+            obj.remove("comparison");
+        }
     }
     Ok(())
 }
@@ -160,7 +246,8 @@ fn job_has_key(job: &Value, keys: &BTreeSet<&str>) -> bool {
         })
     })
 }
-fn reconcile(run: &Value, repo: &str) -> Value {
+fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> {
+    let mut comparison = Comparison::default();
     let mut planner_ms = 0u64;
     let mut post = 0u64;
     let mut projected = 0u64;
@@ -200,6 +287,29 @@ fn reconcile(run: &Value, repo: &str) -> Value {
         }
         if job["coverage"] == "pending" {
             continue;
+        }
+        if started(job) && job["coverage"] != "unavailable" {
+            let mut pairs = BTreeMap::new();
+            for command in job["commands"].as_array().into_iter().flatten() {
+                if let Some(key) = command["key"].as_str() {
+                    pairs
+                        .entry(key)
+                        .and_modify(|pair| *pair = None)
+                        .or_insert_with(|| {
+                            command["without_ms"]
+                                .as_u64()
+                                .zip(command["with_ms"].as_u64())
+                        });
+                }
+            }
+            // The ledger counts executions even when their log lines are missing
+            // or several invocations collapsed to a single ambiguous key.
+            if let Some(count) = job["totals"]["commands"].as_u64() {
+                comparison.missing(count.saturating_sub(pairs.len() as u64))?;
+            }
+            for pair in pairs.into_values() {
+                comparison.add(pair)?;
+            }
         }
         if let Some(t) = job.get("totals").filter(|x| x.is_object()) {
             match t["saved_ms"].as_u64() {
@@ -370,7 +480,12 @@ fn reconcile(run: &Value, repo: &str) -> Value {
             }
             if let Some(commands) = commands {
                 for c in commands {
-                    if let Some(ms) = c["ms"].as_u64() {
+                    let baseline = c["ms"].as_u64();
+                    if baseline.is_some_and(|ms| ms > MAX_COMPARISON_MS) {
+                        return Err("comparison duration out of bounds".into());
+                    }
+                    comparison.add(baseline.map(|ms| (ms, 0)))?;
+                    if let Some(ms) = baseline {
                         planner_ms = planner_ms.saturating_add(ms);
                         if copies
                             .iter()
@@ -456,7 +571,9 @@ fn reconcile(run: &Value, repo: &str) -> Value {
     }).collect();
     let realized = planner_ms.saturating_add(post);
     let cost = json!({"rates":super::price::RATES,"usd_micros":usd_micros,"priced_ms":priced_ms,"unpriced_ms":realized.saturating_sub(priced_ms),"projected_usd_micros":projected_usd_micros,"projected_priced_ms":projected_priced_ms,"projected_unpriced_ms":projected.saturating_sub(projected_priced_ms),"classes":rows});
-    json!({"realized_ms":realized,"planner_ms":planner_ms,"post_launch_ms":post,"projected_ms":projected,"overlap_commands":overlap,"unknown":unknown,"unverified":unverified,"conflicts":conflicts,"cost":cost})
+    let result = json!({"realized_ms":realized,"planner_ms":planner_ms,"post_launch_ms":post,"projected_ms":projected,"overlap_commands":overlap,"unknown":unknown,"unverified":unverified,"conflicts":conflicts,"cost":cost});
+    let comparison = (comparison.matched + comparison.unmatched > 0).then(|| comparison.value());
+    Ok((result, comparison))
 }
 
 #[cfg(test)]
@@ -478,6 +595,77 @@ mod tests {
         normalize(data).unwrap();
         data["runs"][0]["savings"].clone()
     }
+    #[test]
+    fn comparison_recomputes_actual_pairs_and_verified_omissions() {
+        let mut data = report();
+        data["runs"][0]["comparison"] =
+            json!({"without_ms":999999,"with_ms":0,"matched":1,"unmatched":0});
+        data["runs"][0]["jobs"][0]["commands"] = json!([
+            {"key":"run","decision":"run","without_ms":100,"with_ms":120},
+            {"key":"missing","decision":"run"},
+            {"key":"dup","decision":"skip","without_ms":50,"with_ms":5},
+            {"key":"dup","decision":"skip","without_ms":50,"with_ms":5}
+        ]);
+        normalize(&mut data).unwrap();
+        assert_eq!(
+            data["runs"][0]["comparison"],
+            json!({
+                "without_ms":150,"with_ms":120,"matched":3,"unmatched":2
+            })
+        );
+
+        data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id":11,"name":"Test A","family":"test","key":"job-a",
+            "conclusion":"success","coverage":"complete","commands":[
+                {"key":"cmd-a","decision":"run","without_ms":30,"with_ms":40}
+            ],"totals":null
+        }));
+        normalize(&mut data).unwrap();
+        assert_eq!(
+            data["runs"][0]["comparison"],
+            json!({
+                "without_ms":130,"with_ms":160,"matched":2,"unmatched":2
+            })
+        );
+    }
+
+    #[test]
+    fn comparison_counts_unitemized_commands_without_inventing_times() {
+        let mut data = report();
+        let job = &mut data["runs"][0]["jobs"][0];
+        job["coverage"] = json!("partial");
+        job["totals"] = json!({"commands": 22, "skipped": 1, "saved_ms": 95});
+        job["commands"] = json!([
+            {"key":"x","decision":"skip","without_ms":100,"with_ms":5},
+            {"key":"y","decision":"run"}
+        ]);
+        data["runs"][0]["plan"]["entries"] = json!([]);
+        normalize(&mut data).unwrap();
+        assert_eq!(
+            data["runs"][0]["comparison"],
+            json!({"without_ms":100,"with_ms":5,"matched":1,"unmatched":21})
+        );
+        data["runs"][0]["jobs"][0]["commands"] = json!([]);
+        normalize(&mut data).unwrap();
+        assert_eq!(
+            data["runs"][0]["comparison"],
+            json!({"without_ms":0,"with_ms":0,"matched":0,"unmatched":22})
+        );
+    }
+
+    #[test]
+    fn comparison_rejects_partial_and_out_of_bounds_pairs() {
+        for command in [
+            json!({"key":"x","with_ms":1}),
+            json!({"key":"x","with_ms":1,"without_ms":null}),
+            json!({"key":"x","with_ms":1,"without_ms":4_320_000_000_001u64}),
+        ] {
+            let mut data = report();
+            data["runs"][0]["jobs"][0]["commands"] = json!([command]);
+            assert!(normalize(&mut data).is_err());
+        }
+    }
+
     #[test]
     fn mixed_costs_and_disagreeing_receipts() {
         let mut r = report();
@@ -602,14 +790,17 @@ mod tests {
         let mut r = report();
         r["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({"id":12,"name":"Report","family":null,"conclusion":"in_progress","coverage":"pending","commands":[],"reporter":true}));
         assert_eq!(
-            reconcile(&r["runs"][0], "example/project")["planner_ms"],
+            reconcile(&r["runs"][0], "example/project").unwrap().0["planner_ms"],
             50
         );
         assert_eq!(calc(&mut r)["unverified"], 1); // A stored flag alone is not trusted.
         r["runs"][0]["jobs"][1]["reporter"] = json!(true);
         r["runs"][0]["plan"]["entries"][0]["log"] =
             json!("https://github.com/example/project/actions/runs/2/job/9");
-        assert_eq!(reconcile(&r["runs"][0], "example/project")["unverified"], 1);
+        assert_eq!(
+            reconcile(&r["runs"][0], "example/project").unwrap().0["unverified"],
+            1
+        );
         r["runs"][0]["attempt"] = json!(2);
         r["runs"][0]["plan"]["entries"][0]["log"] =
             json!("https://github.com/example/project/actions/runs/1/job/9");

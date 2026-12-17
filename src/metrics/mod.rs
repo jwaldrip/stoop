@@ -131,6 +131,23 @@ pub(crate) fn settle(outcome: &Outcome, started: Instant, quiet: bool) -> Option
         });
         let _ = writeln!(std::io::stderr(), "stoop: ci-time-v1 {timing}");
     }
+    if !quiet && crate::run::env_switch("GITHUB_ACTIONS", true) {
+        let decision = match (outcome.report.decision, outcome.measure) {
+            (Some(Decision::Skipped), Measure::Skip { .. }) => Some("skip"),
+            (Some(Decision::ExitedEarly), Measure::Skip { .. }) => Some("early"),
+            (Some(_), Measure::Ran { .. }) => Some("run"),
+            _ => None,
+        };
+        if let Some(decision) = decision {
+            let timing = serde_json::json!({
+                "key": crate::run::safe(&outcome.key),
+                "decision": decision,
+                "with_ms": spent,
+                "without_ms": contribution.and_then(|c| c.baseline_ms),
+            });
+            let _ = writeln!(std::io::stderr(), "stoop: ci-time-v2 {timing}");
+        }
+    }
     contribution
 }
 
