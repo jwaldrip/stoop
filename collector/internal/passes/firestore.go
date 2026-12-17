@@ -29,6 +29,14 @@ type storedPass struct {
 	ExpireAt    time.Time `firestore:"expire_at"`
 	LogVerified *bool     `firestore:"log_verified,omitempty"`
 }
+
+// A veto occupies the same document as the eventual pass so Firestore retries
+// concurrent publish and contradict transactions against the same version.
+type storedVeto struct {
+	VetoOnly    bool      `firestore:"veto_only"`
+	ContestedBy Origin    `firestore:"contested_by"`
+	ExpireAt    time.Time `firestore:"expire_at"`
+}
 type quota struct {
 	Days map[string]int64 `firestore:"days"`
 }
@@ -118,7 +126,10 @@ func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now 
 // Expired records still advance the cursor until Firestore's TTL removes them.
 func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, now time.Time) (CandidatePage, error) {
 	const pageSize = 16
-	query := s.key(repo, key).Collection("passes").OrderBy(firestore.DocumentID, firestore.Asc).Limit(pageSize + 1)
+	// Veto-only and expired rows are not candidates, but still cost reads.
+	// Bound each request while allowing a page to pass over a run of them.
+	const scanLimit = 256
+	query := s.key(repo, key).Collection("passes").OrderBy(firestore.DocumentID, firestore.Asc).Limit(scanLimit + 1)
 	if cursor != "" {
 		query = query.StartAfter(cursor)
 	}
@@ -134,7 +145,22 @@ func (s *Firestore) Candidates(ctx context.Context, repo, key, cursor string, no
 		if err != nil {
 			return CandidatePage{}, err
 		}
-		if count == pageSize {
+		if count == scanLimit {
+			page.NextCursor = &last
+			return page, nil
+		}
+		veto, err := storedVetoOnly(doc.Data())
+		if err != nil {
+			return CandidatePage{}, err
+		}
+		if veto {
+			if !sigPattern.MatchString(doc.Ref.ID) {
+				return CandidatePage{}, ErrInvalid
+			}
+			last = doc.Ref.ID
+			continue
+		}
+		if len(page.Candidates) == pageSize {
 			page.NextCursor = &last
 			return page, nil
 		}
@@ -210,6 +236,35 @@ func (s *Firestore) Find(ctx context.Context, repo, key string, probes []Probe, 
 	return out, nil
 }
 
+// storedVetoOnly recognizes only the complete reserved row shape. A damaged
+// pass must never be mistaken for an absent candidate.
+func storedVetoOnly(data map[string]interface{}) (bool, error) {
+	marker, exists := data["veto_only"]
+	if !exists {
+		return false, nil
+	}
+	if marker != true || len(data) != 3 {
+		return false, ErrInvalid
+	}
+	expiry, ok := data["expire_at"].(time.Time)
+	if !ok || expiry.IsZero() {
+		return false, ErrInvalid
+	}
+	origin, ok := data["contested_by"].(map[string]interface{})
+	if !ok {
+		return false, ErrInvalid
+	}
+	run, ok := origin["run_id"].(string)
+	if !ok || run == "" {
+		return false, ErrInvalid
+	}
+	attempt, ok := origin["run_attempt"].(int64)
+	if !ok || attempt <= 0 {
+		return false, ErrInvalid
+	}
+	return true, nil
+}
+
 // requireStoredFields refuses a pass row whose expiry or contest field is absent. DataTo leaves an absent field at its Go zero value, so
 // a veto missing expire_at would read as expired and drop out, and a row missing pass.contested_by would read as explicitly uncontested.
 // Publish always writes both (contested_by as null, inside the pass map), so an absent one means the row was damaged or written by
@@ -262,16 +317,31 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 		if setErr != nil && !notFound(setErr) {
 			return setErr
 		}
+		var contestedBy *Origin
 		if passErr == nil {
-			var old storedPass
-			if err := passSnap.DataTo(&old); err != nil {
+			veto, err := storedVetoOnly(passSnap.Data())
+			if err != nil {
 				return err
 			}
-			if old.ExpireAt.After(now) {
+			if veto {
+				var old storedVeto
+				if err := passSnap.DataTo(&old); err != nil {
+					return err
+				}
+				if old.ExpireAt.After(now) {
+					contestedBy = &old.ContestedBy
+				}
+			} else {
 				if err := requireStoredFields(passSnap.Data()); err != nil {
 					return err
 				}
-				return tx.Update(passRef, duplicateUpdates(old, env, origin, duration))
+				var old storedPass
+				if err := passSnap.DataTo(&old); err != nil {
+					return err
+				}
+				if old.ExpireAt.After(now) {
+					return tx.Update(passRef, duplicateUpdates(old, env, origin, duration))
+				}
 			}
 		}
 		if setErr == nil {
@@ -287,7 +357,7 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 			return err
 		}
 		confirmed := env.logConfirmed
-		return tx.Set(passRef, storedPass{Pass: Pass{Signature: env.Signature, ProofHash: env.ProofHash, Origin: origin}, Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, ExpireAt: now.Add(Retention), LogVerified: &confirmed})
+		return tx.Set(passRef, storedPass{Pass: Pass{Signature: env.Signature, ProofHash: env.ProofHash, Origin: origin, ContestedBy: contestedBy}, Pathset: env.Pathset.ID, Content: env.Content, DurationMS: duration, ExpireAt: now.Add(Retention), LogVerified: &confirmed})
 	})
 }
 
@@ -296,9 +366,29 @@ func (s *Firestore) Contradict(ctx context.Context, repo, key, signature string,
 	return s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		doc, err := tx.Get(ref)
 		if notFound(err) {
-			return ErrNotFound
+			return tx.Set(ref, storedVeto{VetoOnly: true, ContestedBy: origin, ExpireAt: now.Add(Retention)})
 		}
 		if err != nil {
+			return err
+		}
+		veto, err := storedVetoOnly(doc.Data())
+		if err != nil {
+			return err
+		}
+		if veto {
+			var item storedVeto
+			if err := doc.DataTo(&item); err != nil {
+				return err
+			}
+			if item.ExpireAt.After(now) {
+				if item.ExpireAt.Before(now.Add(Retention)) {
+					return tx.Update(ref, []firestore.Update{{Path: "expire_at", Value: now.Add(Retention)}})
+				}
+				return nil
+			}
+			return tx.Set(ref, storedVeto{VetoOnly: true, ContestedBy: origin, ExpireAt: now.Add(Retention)})
+		}
+		if err := requireStoredFields(doc.Data()); err != nil {
 			return err
 		}
 		var item storedPass
@@ -306,7 +396,7 @@ func (s *Firestore) Contradict(ctx context.Context, repo, key, signature string,
 			return err
 		}
 		if !item.ExpireAt.After(now) {
-			return ErrNotFound
+			return tx.Set(ref, storedVeto{VetoOnly: true, ContestedBy: origin, ExpireAt: now.Add(Retention)})
 		}
 		if item.Pass.ContestedBy != nil {
 			return nil

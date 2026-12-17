@@ -61,6 +61,148 @@ func loopback(t *testing.T, addr string, isURL bool) {
 	}
 }
 
+func TestFirestoreContradictionOrdering(t *testing.T) {
+	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
+	if fire == "" {
+		t.Skip("Firestore emulator is required")
+	}
+	loopback(t, fire, false)
+	ctx := context.Background()
+	db, err := firestore.NewClient(ctx, fmt.Sprintf("stoop-veto-test-%d", time.Now().UnixNano()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := &Firestore{Client: db}
+	now := time.Now().UTC().Truncate(time.Second)
+	publisher := Origin{RunID: "11", RunAttempt: 1}
+	failure := Origin{RunID: "22", RunAttempt: 1}
+	hash := strings.Repeat("a", 64)
+	env := Envelope{
+		Key: "command", Signature: "s-" + strings.Repeat("1", 64), ProofHash: hash,
+		Pathset: Pathset{ID: "ps-" + hash, BlobHash: hash}, Content: "c-" + hash,
+	}
+	probe := []Probe{{Pathset: env.Pathset.ID, Content: env.Content}}
+
+	if err := store.Contradict(ctx, "100", env.Key, env.Signature, failure, now); err != nil {
+		t.Fatal(err)
+	}
+	page, err := store.Candidates(ctx, "100", env.Key, "", now)
+	if err != nil || len(page.Candidates) != 0 || page.NextCursor != nil {
+		t.Fatalf("reserved veto exposed as candidate: %+v %v", page, err)
+	}
+	found, err := store.Find(ctx, "100", env.Key, probe, now)
+	if err != nil || len(found) != 0 {
+		t.Fatalf("reserved veto exposed as pass: %+v %v", found, err)
+	}
+	if err := store.Publish(ctx, "100", env, publisher, now); err != nil {
+		t.Fatal(err)
+	}
+	sibling := env
+	sibling.Signature = "s-" + strings.Repeat("2", 64)
+	if err := store.Publish(ctx, "100", sibling, publisher, now); err != nil {
+		t.Fatal(err)
+	}
+	otherKey := env
+	otherKey.Key = "other-command"
+	if err := store.Publish(ctx, "100", otherKey, publisher, now); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.Candidates(ctx, "100", env.Key, "", now)
+	if err != nil || len(page.Candidates) != 2 || page.Candidates[0].ContestedBy == nil ||
+		page.Candidates[0].ContestedBy.RunID != failure.RunID || page.Candidates[1].ContestedBy != nil {
+		t.Fatalf("contradict then publish: %+v %v", page, err)
+	}
+	found, err = store.Find(ctx, "100", env.Key, probe, now)
+	if err != nil || len(found) != 2 {
+		t.Fatalf("find candidates: %+v %v", found, err)
+	}
+	contested, uncontested := 0, 0
+	for _, pass := range found {
+		if pass.ContestedBy != nil {
+			contested++
+		} else {
+			uncontested++
+		}
+	}
+	if contested != 1 || uncontested != 1 {
+		t.Fatalf("find returned incorrect contest states: %+v", found)
+	}
+	if err := store.Contradict(ctx, "100", sibling.Key, sibling.Signature, failure, now); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.Candidates(ctx, "100", env.Key, "", now)
+	if err != nil || len(page.Candidates) != 2 || page.Candidates[1].ContestedBy == nil {
+		t.Fatalf("publish then contradict: %+v %v", page, err)
+	}
+	page, err = store.Candidates(ctx, "100", otherKey.Key, "", now)
+	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].ContestedBy != nil {
+		t.Fatalf("other key affected: %+v %v", page, err)
+	}
+
+	expired := env
+	expired.Key = "expired-veto"
+	if err := store.Contradict(ctx, "100", expired.Key, expired.Signature, failure, now); err != nil {
+		t.Fatal(err)
+	}
+	later := now.Add(Retention + time.Second)
+	if err := store.Publish(ctx, "100", expired, publisher, later); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.Candidates(ctx, "100", expired.Key, "", later)
+	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].ContestedBy != nil {
+		t.Fatalf("expired veto affected new pass: %+v %v", page, err)
+	}
+
+	// Veto-only documents sort before the live pass and must not consume
+	// candidate slots or become visible as proof.
+	paged := env
+	paged.Key = "pagination"
+	paged.Signature = "s-" + strings.Repeat("f", 64)
+	for i := range 260 {
+		if err := store.Contradict(ctx, "100", paged.Key, fmt.Sprintf("s-%064x", i), failure, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.Publish(ctx, "100", paged, publisher, now); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.Candidates(ctx, "100", paged.Key, "", now)
+	if err != nil || len(page.Candidates) != 0 || page.NextCursor == nil {
+		t.Fatalf("veto-only page: %+v %v", page, err)
+	}
+	page, err = store.Candidates(ctx, "100", paged.Key, *page.NextCursor, now)
+	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].Signature != paged.Signature || page.NextCursor != nil {
+		t.Fatalf("veto pagination: %+v %v", page, err)
+	}
+	if err := store.Publish(ctx, "100", paged, publisher, later); err != nil {
+		t.Fatal(err)
+	}
+	page, err = store.Candidates(ctx, "100", paged.Key, "", later)
+	if err != nil || len(page.Candidates) != 0 || page.NextCursor == nil {
+		t.Fatalf("expired-only page: %+v %v", page, err)
+	}
+	page, err = store.Candidates(ctx, "100", paged.Key, *page.NextCursor, later)
+	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].Signature != paged.Signature {
+		t.Fatalf("expired pagination: %+v %v", page, err)
+	}
+
+	race := env
+	race.Key = "concurrent"
+	result := make(chan error, 2)
+	go func() { result <- store.Publish(ctx, "100", race, publisher, now) }()
+	go func() { result <- store.Contradict(ctx, "100", race.Key, race.Signature, failure, now) }()
+	for range 2 {
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, err = store.Candidates(ctx, "100", race.Key, "", now)
+	if err != nil || len(page.Candidates) != 1 || page.Candidates[0].ContestedBy == nil {
+		t.Fatalf("concurrent publish and contradict: %+v %v", page, err)
+	}
+}
+
 func TestSharedPassEmulators(t *testing.T) {
 	fire := os.Getenv("FIRESTORE_EMULATOR_HOST")
 	objects := os.Getenv("STORAGE_EMULATOR_HOST")
