@@ -427,7 +427,7 @@ case "$6" in
   /rate_limit) if [ -f "$HOME/zero-rate-limit" ]; then printf '{"resources":{"core":{"limit":5000,"remaining":0}}}\n'; else printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; fi; exit 0;;
   */actions/jobs/20/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log;;
   */actions/jobs/21/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log11;;
-  */actions/runs/11/attempts/1/jobs\?*) name=jobs11;;
+  */actions/runs/11/attempts/[12]/jobs\?*) name=jobs11;;
   */actions/runs/10/attempts/[12]/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
   */actions/workflows/5) name=workflow;;
@@ -710,6 +710,22 @@ exec cat "$HOME/$name"
     assert!(fs::read_to_string(dir.0.join("gh-calls"))
         .unwrap()
         .contains("/actions/jobs/21/logs"));
+
+    // A second attempt says nothing about the first attempt's outcome.
+    // An unassigned retry must not make that missing history look safe.
+    canceled["run_attempt"] = json!(2);
+    queued["runner_name"] = json!("");
+    queued["run_attempt"] = json!(2);
+    write_canceled(&queued);
+    fs::write(dir.0.join("run11"), canceled.to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[canceled, pr_run]}).to_string(),
+    )
+    .unwrap();
+    let retry = managed_plan("pr-unassigned-retry", &next);
+    assert_eq!(retry["skip"], ",", "{retry}");
+
     fs::write(
         dir.0.join("runs"),
         json!({"total_count":1,"workflow_runs":[pr_run]}).to_string(),

@@ -177,14 +177,17 @@ const queueGroup = {
   head_commit: {id: 'b'.repeat(40)},
 };
 const token = 'setup-only-token';
-const repositoryUrl = 'https://api.github.com/repos/owner/repo';
 const policyPath = '.github/stoop-merge-group-senders';
+const batchPath = '.github/stoop-batch-senders';
 const pin = String(queueSender.id);
 const unix = {skip: process.platform === 'win32'};
 
 function policy(text = pin) {
-  return {type: 'file', path: policyPath, name: 'stoop-merge-group-senders', encoding: 'base64',
-    size: Buffer.byteLength(text), content: Buffer.from(text).toString('base64') + '\n'};
+  return {__typename: 'Blob', byteSize: Buffer.byteLength(text), isBinary: false, isTruncated: false, text};
+}
+
+function merge(oid, first, second) {
+  return {oid, parents: {totalCount: 2, nodes: [{oid: first}, {oid: second}]}};
 }
 
 async function queueFixture(t) {
@@ -194,15 +197,46 @@ async function queueFixture(t) {
     GITHUB_SHA: queueGroup.head_sha, GITHUB_REF: queueGroup.head_ref, 'INPUT_GITHUB-TOKEN': token,
     GITHUB_API_URL: 'https://example.invalid', STOOP_MERGE_GROUP_SENDERS: pin});
   f.requests = [];
-  f.current = () => Response.json(queueRepo);
-  f.policy = () => Response.json(policy());
+  f.current = {
+    databaseId: queueRepo.id, nameWithOwner: queueRepo.full_name, isFork: false,
+    owner: {login: queueRepo.owner.login, databaseId: queueRepo.owner.id},
+    defaultBranchRef: {name: queueRepo.default_branch, target: {oid: 'd'.repeat(40)}},
+    merge: merge(queueGroup.head_sha, 'c'.repeat(40), 'e'.repeat(40)), policy: policy(),
+  };
+  f.read = () => Response.json({data: {repository: f.current}});
   f.options.payload = {action: 'checks_requested', repository: queueRepo, sender: queueSender, merge_group: queueGroup};
   f.options.inputToken = token;
   f.options.fetcher = async (url, init) => {
     f.requests.push({url, init});
-    return url === repositoryUrl ? f.current() : f.policy();
+    return f.read(JSON.parse(init.body).variables);
   };
   return f;
+}
+
+async function batchFixture(t, action = 'opened') {
+  const f = await queueFixture(t);
+  const head = {ref: `merge-batch/v1/${'f'.repeat(64)}`, sha: '3'.repeat(40), repo: queueRepo};
+  const base = {ref: queueRepo.default_branch, sha: '2'.repeat(40), repo: queueRepo};
+  Object.assign(f.env, {
+    GITHUB_EVENT_NAME: 'pull_request', GITHUB_REF: 'refs/pull/17/merge', GITHUB_SHA: '1'.repeat(40),
+    GITHUB_HEAD_REF: head.ref, GITHUB_BASE_REF: base.ref, STOOP_BATCH_SENDERS: pin,
+  });
+  f.options.payload = {action, repository: queueRepo, sender: queueSender, number: 17,
+    pull_request: {number: 17, state: 'open', draft: false, user: queueSender, head, base}};
+  f.current.merge = merge(f.env.GITHUB_SHA, base.sha, head.sha);
+  return f;
+}
+
+function checkQuery(f, expectedPath) {
+  assert.equal(f.requests.length, 1);
+  const [{url, init}] = f.requests;
+  assert.equal(url, 'https://api.github.com/graphql');
+  assert.equal(init.method, 'POST');
+  assert.equal(init.redirect, 'error');
+  assert.equal(init.headers.authorization, `Bearer ${token}`);
+  const {variables} = JSON.parse(init.body);
+  assert.deepEqual(variables, {owner: 'owner', name: 'repo', at: f.env.GITHUB_SHA,
+    path: `refs/heads/release/v1.2:${expectedPath}`});
 }
 
 async function expectLocal(f, requests, reason) {
@@ -224,24 +258,104 @@ test('custom queue bots read pins only on the current default branch with the se
     f.env.GITHUB_EVENT_PATH = path.join(f.env.RUNNER_TEMP, 'event.json');
     await writeFile(f.env.GITHUB_EVENT_PATH, JSON.stringify(f.options.payload));
     delete f.options.payload;
-    f.policy = () => Response.json(policy(text));
+    f.current.policy = policy(text);
     const state = await setup(f.options);
     assert.equal(state.role, 'record');
     assert.equal(state.managedStarted, true);
     assert.equal(f.vars.STOOP_PASS_MODE, 'on');
-    assert.deepEqual(f.requests.map(({url}) => url), [
-      repositoryUrl, `${repositoryUrl}/contents/${policyPath}?ref=refs%2Fheads%2Frelease%2Fv1.2`,
-    ]);
-    for (const {init} of f.requests) {
-      assert.equal(init.method, 'GET');
-      assert.equal(init.redirect, 'error');
-      assert.equal(init.headers.authorization, `Bearer ${token}`);
-      assert.equal(init.signal, f.requests[0].init.signal);
-    }
+    checkQuery(f, policyPath);
     const calls = await records(f.trace);
     assert.deepEqual(calls.filter((call) => call.key).map((call) => call.args), [['relay', 'start', '--managed']]);
     assert.ok(calls.every((call) => !call.token));
     assert.ok(!JSON.stringify(f.saved).includes(token));
+  }
+});
+
+test('a pinned batch author can create and repair a verified synthetic pull checkout', unix, async (t) => {
+  for (const action of ['opened', 'synchronize']) {
+    const f = await batchFixture(t, action);
+    assert.equal(trustedManagedJob(f.env, f.options.payload), false);
+    const state = await setup(f.options);
+    assert.equal(state.role, 'record');
+    assert.equal(state.managedStarted, true);
+    assert.equal(f.vars.STOOP_PASS_MODE, 'on');
+    checkQuery(f, batchPath);
+    const calls = await records(f.trace);
+    assert.deepEqual(calls.filter((call) => call.key).map((call) => call.args), [['relay', 'start', '--managed']]);
+    assert.ok(calls.every((call) => !call.token));
+  }
+});
+
+test('merge groups and batch PRs require separate sender policies', unix, async (t) => {
+  for (const [make, wrongPath] of [[queueFixture, batchPath], [batchFixture, policyPath]]) {
+    const f = await make(t);
+    f.read = ({path}) => Response.json({data: {repository: {...f.current,
+      policy: path === `refs/heads/${queueRepo.default_branch}:${wrongPath}` ? policy() : null}}});
+    await expectLocal(f, 1, wrongPath);
+  }
+});
+
+test('a bot cannot turn an ordinary PR or an unverified repair into a batch', unix, async (t) => {
+  for (const [reason, patch] of [
+    ['reopened', (e, p) => { p.action = 'reopened'; }],
+    ['pull_request_target', (e) => { e.GITHUB_EVENT_NAME = 'pull_request_target'; }],
+    ['human rerun', (e) => { e.GITHUB_TRIGGERING_ACTOR = 'developer'; }],
+    ['wrong actor id', (e) => { e.GITHUB_ACTOR_ID = '111'; }],
+    ['wrong actor', (e) => { e.GITHUB_ACTOR = 'other[bot]'; }],
+    ['sender', (e, p) => { p.sender = {...queueSender, id: 7}; }],
+    ['spoofed user', (e, p) => { p.sender = {...queueSender, type: 'User'}; }],
+    ['wrong author', (e, p, pr) => { pr.user = {...queueSender, id: 12}; }],
+    ['wrong author login', (e, p, pr) => { pr.user = {...queueSender, login: 'other[bot]'}; }],
+    ['wrong author type', (e, p, pr) => { pr.user = {...queueSender, type: 'User'}; }],
+    ['draft', (e, p, pr) => { pr.draft = true; }],
+    ['closed', (e, p, pr) => { pr.state = 'closed'; }],
+    ['payload number', (e, p) => { p.number = 18; }],
+    ['PR number', (e, p, pr) => { pr.number = '17'; }],
+    ['nonpositive number', (e, p, pr) => { e.GITHUB_REF = 'refs/pull/0/merge'; p.number = pr.number = 0; }],
+    ['pull head', (e) => { e.GITHUB_REF = 'refs/pull/17/head'; }],
+    ['another merge', (e) => { e.GITHUB_REF = 'refs/pull/9/merge'; }],
+    ['base mismatch', (e) => { e.GITHUB_BASE_REF = 'dev'; }],
+    ['other base', (e, p, pr) => { pr.base.ref = e.GITHUB_BASE_REF = 'dev'; }],
+    ['head mismatch', (e) => { e.GITHUB_HEAD_REF = `merge-batch/v1/${'1'.repeat(64)}`; }],
+    ['non-batch', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = 'feature'; }],
+    ['uppercase hash', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = `merge-batch/v1/${'F'.repeat(64)}`; }],
+    ['truncated hash', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = pr.head.ref.slice(0, -1); }],
+    ['alternate version', (e, p, pr) => { pr.head.ref = e.GITHUB_HEAD_REF = pr.head.ref.replace('/v1/', '/v2/'); }],
+    ['fork head', (e, p, pr) => { pr.head.repo = {...queueRepo, fork: true}; }],
+    ['cross-repo base', (e, p, pr) => { pr.base.repo = {...queueRepo, id: 999}; }],
+    ['changed head owner', (e, p, pr) => { pr.head.repo = {...queueRepo, owner: {...queueRepo.owner, id: 9}}; }],
+    ['head SHA', (e, p, pr) => { pr.head.sha = 'abcdef'; }],
+    ['base SHA', (e, p, pr) => { pr.base.sha = pr.head.sha; }],
+    ['not synthetic', (e, p, pr) => { e.GITHUB_SHA = pr.head.sha; }],
+  ]) {
+    const f = await batchFixture(t, 'synchronize');
+    patch(f.env, f.options.payload, f.options.payload.pull_request);
+    await expectLocal(f, 0, reason);
+  }
+});
+
+test('the checked merge must have exactly the expected parents in GitHub order', unix, async (t) => {
+  for (const [reason, change] of [
+    ['other checkout', (m) => { m.oid = '6'.repeat(40); }],
+    ['wrong base', (m) => { m.parents.nodes[0].oid = '6'.repeat(40); }],
+    ['wrong head', (m) => { m.parents.nodes[1].oid = '6'.repeat(40); }],
+    ['reversed', (m) => { m.parents.nodes.reverse(); }],
+    ['extra parent', (m) => { m.parents.totalCount = 3; }],
+    ['missing parent', (m) => { m.parents.nodes.pop(); }],
+    ['missing commit', (m) => { delete m.parents; }],
+  ]) {
+    const f = await batchFixture(t);
+    change(f.current.merge);
+    await expectLocal(f, 1, reason);
+  }
+  for (const [reason, first, second] of [
+    ['wrong queue predecessor', queueGroup.base_sha, 'e'.repeat(40)],
+    ['duplicate queue parents', 'c'.repeat(40), 'c'.repeat(40)],
+    ['bad parent SHA', 'c'.repeat(40), 'bad'],
+  ]) {
+    const f = await queueFixture(t);
+    f.current.merge = merge(queueGroup.head_sha, first, second);
+    await expectLocal(f, 1, reason);
   }
 });
 
@@ -314,30 +428,36 @@ test('invalid event, identity, credentials or queue checkout never send a reques
 });
 
 test('missing, malformed or stale repository policy cannot turn on managed sharing', unix, async (t) => {
-  for (const patch of [{id: 98}, {full_name: 'owner/other'}, {fork: true}, {owner: {id: 77}}, {default_branch: 'main'}]) {
+  for (const patch of [{databaseId: 98}, {nameWithOwner: 'owner/other'}, {isFork: true},
+    {owner: {login: 'owner', databaseId: 77}}, {owner: {login: 'other', databaseId: queueRepo.owner.id}},
+    {defaultBranchRef: {name: 'main', target: {oid: 'd'.repeat(40)}}},
+    {defaultBranchRef: {name: queueRepo.default_branch, target: {oid: 'invalid'}}}, {policy: null}, {merge: null}]) {
     const f = await queueFixture(t);
-    f.current = () => Response.json({...queueRepo, ...patch});
+    Object.assign(f.current, patch);
     await expectLocal(f, 1, JSON.stringify(patch));
   }
+  const partial = await batchFixture(t);
+  partial.read = () => Response.json({errors: [{message: 'incomplete'}], data: {repository: partial.current}});
+  await expectLocal(partial, 1, 'GraphQL errors alongside otherwise valid data');
   for (const text of ['', '42', '*', `*\n${pin}`, `${pin}\n0`, `0${pin}`, `${pin}\n01`, `${pin}\n${pin}`,
     `${pin}\n1\n2\n3\n4`, `${pin}\n9007199254740992`, `${pin}\n\n`, `${pin}\r\n`, `${pin} `, `${pin}\n${'1'.repeat(1024)}`]) {
     const f = await queueFixture(t);
-    f.policy = () => Response.json(policy(text));
-    await expectLocal(f, 2, JSON.stringify(text));
+    f.current.policy = policy(text);
+    await expectLocal(f, 1, JSON.stringify(text));
   }
-  for (const patch of [{type: 'symlink'}, {target: '../other'}, {mode: '120000'}, {submodule_git_url: 'other'},
-    {path: 'other'}, {encoding: 'none'}, {size: 1}, {content: `!${policy().content}`}]) {
+  for (const patch of [{__typename: 'Tree'}, {byteSize: 1}, {isBinary: true}, {isTruncated: true},
+    {isBinary: null}, {isTruncated: undefined}, {text: null}]) {
     const f = await queueFixture(t);
-    f.policy = () => Response.json({...policy(), ...patch});
-    await expectLocal(f, 2, JSON.stringify(patch));
+    Object.assign(f.current.policy, patch);
+    await expectLocal(f, 1, JSON.stringify(patch));
   }
   const malformed = await queueFixture(t);
-  malformed.policy = () => new Response(JSON.stringify(policy()) + 'trailing data');
-  await expectLocal(malformed, 2, 'malformed document');
+  malformed.read = () => new Response(JSON.stringify({data: {repository: malformed.current}}) + 'trailing data');
+  await expectLocal(malformed, 1, 'malformed document');
   for (const status of [206, 302, 401, 404, 503]) {
     const f = await queueFixture(t);
-    f.policy = () => Response.json(policy(), {status});
-    await expectLocal(f, 2, `HTTP ${status}`);
+    f.read = () => Response.json({data: {repository: f.current}}, {status});
+    await expectLocal(f, 1, `HTTP ${status}`);
   }
 });
 
@@ -356,8 +476,8 @@ test('policy errors expose no credentials, cached store, pins or provider messag
   await writeFile(path.join(stale, 'prior'), 'old');
   await mkdir(path.join(f.env.GITHUB_WORKSPACE, '.github'));
   await writeFile(path.join(f.env.GITHUB_WORKSPACE, policyPath), pin);
-  f.policy = () => { throw Error(`private-response ${token} ${pin} ${key}`); };
-  await expectLocal(f, 2, 'network failure');
+  f.read = () => { throw Error(`private-response ${token} ${pin} ${key}`); };
+  await expectLocal(f, 1, 'network failure');
   assert.equal(f.vars.STOOP_PEER_RELAY, '');
   await assert.rejects(readFile(path.join(stale, 'prior')), {code: 'ENOENT'});
   await finish({env: f.env, coreApi: f.options.coreApi, cacheApi: f.options.cacheApi});
@@ -369,33 +489,32 @@ test('policy errors expose no credentials, cached store, pins or provider messag
 test('policy reads stop on a streamed size overrun and share one deadline through the final body', unix, async (t) => {
   const large = await queueFixture(t);
   let cancelled = false;
-  large.policy = () => new Response(new ReadableStream({
+  large.read = () => new Response(new ReadableStream({
     start(controller) {
       controller.enqueue(Buffer.alloc(5000, 32));
       controller.enqueue(Buffer.alloc(5000, 32));
-      controller.enqueue(Buffer.from(JSON.stringify(policy())));
+      controller.enqueue(Buffer.from(JSON.stringify({data: {repository: large.current}})));
     },
     pull(controller) { controller.close(); },
     cancel() { cancelled = true; },
   }));
-  await expectLocal(large, 2, 'stream over budget');
+  await expectLocal(large, 1, 'stream over budget');
   assert.equal(cancelled, true);
 
   const slow = await queueFixture(t);
   let aborted = false;
   t.mock.timers.enable({apis: ['setTimeout']});
-  slow.current = () => {
+  slow.read = () => {
     t.mock.timers.tick(6000);
-    return Response.json(queueRepo);
+    return new Response(new ReadableStream({
+      pull(controller) {
+        t.mock.timers.tick(4000);
+        aborted = slow.requests[0].init.signal.aborted;
+        controller.enqueue(Buffer.from(JSON.stringify({data: {repository: slow.current}})));
+        controller.close();
+      },
+    }));
   };
-  slow.policy = () => new Response(new ReadableStream({
-    pull(controller) {
-      t.mock.timers.tick(4000);
-      aborted = slow.requests[1].init.signal.aborted;
-      controller.enqueue(Buffer.from(JSON.stringify(policy())));
-      controller.close();
-    },
-  }));
-  await expectLocal(slow, 2, 'read deadline');
+  await expectLocal(slow, 1, 'read deadline');
   assert.equal(aborted, true);
 });

@@ -9,7 +9,7 @@ import {exitAfterDrain} from './lib/exit.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {cacheKeys, matchesCacheKey, validScope} from './lib/key.js';
 import {install, installShim, runBinary} from './lib/install.js';
-import {pinnedMergeGroupSender} from './lib/merge-group-senders.js';
+import {pinnedManagedSender} from './lib/merge-group-senders.js';
 import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
 import {
@@ -250,8 +250,11 @@ function managedAdmission(env, payload) {
       env.GITHUB_REF === `refs/heads/${branch}` && payload.ref === env.GITHUB_REF &&
       /^[0-9a-f]{40}$/.test(env.GITHUB_SHA) && payload.after === env.GITHUB_SHA && !payload.deleted ? 'trusted' : undefined;
   }
-  if (event === 'merge_group' && payload.sender.type === 'Bot') {
-    return /^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor) ? 'trusted' : 'check-policy';
+  if (payload.sender.type === 'Bot') {
+    if (/^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor)) {
+      return event === 'merge_group' ? 'trusted' : undefined;
+    }
+    return event === 'merge_group' || event === 'pull_request' ? 'check-policy' : undefined;
   }
   if (payload.sender.type !== 'User' || /\[bot\]/i.test(actor)) return;
   if (event === 'pull_request') {
@@ -464,8 +467,8 @@ export async function setup(options) {
     throw error;
   }
   if (admission === 'check-policy' && validScope(scope) && validManagedKey(key)) {
-    // One deadline covers both requests and both bodies. Never print a provider error or the pins.
-    trusted = await bounded((signal) => pinnedMergeGroupSender(env, payload, options.inputToken, signal, options.fetcher),
+    // Cover the request and the streamed body. Never print a provider error or the pins.
+    trusted = await bounded((signal) => pinnedManagedSender(env, payload, options.inputToken, signal, options.fetcher),
       10000).catch(() => false);
   }
   const role = resolveRole(env);

@@ -799,6 +799,7 @@ where
             return Err("Invalid GitHub response".into());
         }
         let mut older = false;
+        let mut cancelled_rerun = false;
         for run in runs {
             let created_at = text(run, "created_at")?;
             let created = timestamp(created_at).ok_or("Invalid GitHub timestamp")?;
@@ -817,7 +818,7 @@ where
                 older = true;
                 continue;
             }
-            if id == current_run {
+            if id == current_run || cancelled_rerun {
                 continue;
             }
             let event = text(run, "event")?;
@@ -845,6 +846,7 @@ where
             let attempt = num(run, "run_attempt")?;
             let commit = sha(run)?;
             let conclusion = text(run, "conclusion")?;
+            let mut cancelled = conclusion == "cancelled";
             let mut ids = HashSet::new();
             let mut fetched = 0usize;
             let mut expected = None;
@@ -880,6 +882,7 @@ where
                     let status = text(job, "status")?;
                     let job_conclusion =
                         job.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                    cancelled |= job_conclusion == "cancelled";
                     // Skipped matrices can share an unevaluated name. Their IDs still
                     // count for pagination, but none can supply execution evidence.
                     if status == "completed" && job_conclusion == "skipped" {
@@ -916,7 +919,8 @@ where
                         && job_conclusion == "success"
                         && steps_success
                         && !step_names.is_empty();
-                    let inert = status == "completed"
+                    let inert = attempt == 1
+                        && status == "completed"
                         && job_conclusion == "cancelled"
                         && steps.is_empty()
                         && unassigned(job);
@@ -962,6 +966,13 @@ where
             {
                 return Err("GitHub run changed during lookup".into());
             }
+            // The latest attempt can omit a job that failed on an earlier attempt.
+            // Keep this attempt's verified rows, but never look past a cancelled
+            // rerun for an older pass. Still validate the rest of this run page.
+            if attempt > 1 && cancelled {
+                cancelled_rerun = true;
+                continue;
+            }
             // Give back a slot only after checking every page and the final
             // identity. Even one started job counts, regardless of its name.
             if all_idle && fetched > 0 && idle_runs < MAX_SOURCE_RUNS {
@@ -982,6 +993,10 @@ where
             if total > ((page - 1) * RUNS_PER_PAGE + runs.len()) as u64 {
                 return Err("Incomplete GitHub runs".into());
             }
+            finished = true;
+            break;
+        }
+        if cancelled_rerun {
             finished = true;
             break;
         }
@@ -1312,12 +1327,16 @@ mod tests {
     }
 
     fn fixtures() -> HashMap<String, Value> {
+        fixtures_with_attempt(2)
+    }
+
+    fn fixtures_with_attempt(attempt: u64) -> HashMap<String, Value> {
         let base = format!("/repos/{REPO}");
         let run = json!({
             "id": 10, "workflow_id": 5, "path": WORKFLOW,
             "created_at": "2024-01-01T00:00:00Z", "event": "push",
             "repository": {"id": 1}, "head_repository": {"id": 1},
-            "status": "completed", "conclusion": "success", "run_attempt": 2,
+            "status": "completed", "conclusion": "success", "run_attempt": attempt,
             "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         });
         HashMap::from([
@@ -1338,10 +1357,10 @@ mod tests {
             ),
             (format!("{base}/actions/runs/10"), run),
             (
-                format!("{base}/actions/runs/10/attempts/2/jobs?per_page=50&page=1"),
+                format!("{base}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"),
                 json!({
                     "total_count": 1, "jobs": [{
-                        "id": 20, "run_id": 10, "run_attempt": 2, "name": "test (linux)",
+                        "id": 20, "run_id": 10, "run_attempt": attempt, "name": "test (linux)",
                         "status": "completed", "conclusion": "success",
                         "steps": [{"number": 1, "name": "test", "status": "completed", "conclusion": "success"}]
                     }]
@@ -1383,8 +1402,11 @@ mod tests {
     }
 
     fn jobs(f: &mut HashMap<String, Value>) -> &mut Value {
+        let attempt = f[&format!("/repos/{REPO}/actions/runs/10")]["run_attempt"]
+            .as_u64()
+            .unwrap();
         f.get_mut(&format!(
-            "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page=1"
+            "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"
         ))
         .unwrap()
     }
@@ -1881,7 +1903,7 @@ mod tests {
 
     #[test]
     fn only_confirmed_unassigned_cancelled_jobs_are_inert() {
-        let mut f = fixtures();
+        let mut f = fixtures_with_attempt(1);
         jobs(&mut f)["jobs"][0]["conclusion"] = json!("cancelled");
         jobs(&mut f)["jobs"][0]["steps"] = json!([]);
         jobs(&mut f)["jobs"][0]["runner_id"] = Value::Null;
@@ -1900,7 +1922,7 @@ mod tests {
 
     fn unstarted_job() -> Value {
         json!({
-            "id": 20, "run_id": 10, "run_attempt": 2, "name": "test (linux)",
+            "id": 20, "run_id": 10, "run_attempt": 1, "name": "test (linux)",
             "status": "completed", "conclusion": "cancelled", "steps": [],
             "runner_id": 0, "runner_group_id": 0, "runner_name": "", "runner_group_name": ""
         })
@@ -1908,7 +1930,7 @@ mod tests {
 
     #[test]
     fn zero_runner_id_needs_explicit_unassigned_metadata_and_no_steps() {
-        let mut f = fixtures();
+        let mut f = fixtures_with_attempt(1);
         jobs(&mut f)["jobs"][0] = unstarted_job();
         assert!(run(&f, 100_000).unwrap()[0].inert);
         for field in ["runner_name", "runner_group_name", "runner_group_id"] {
@@ -1948,7 +1970,7 @@ mod tests {
         }
     }
 
-    fn cancelled_prefix(count: u64) -> HashMap<String, Value> {
+    fn cancelled_prefix(count: u64, attempt: u64) -> HashMap<String, Value> {
         let mut f = fixtures();
         let producer = run_list(&mut f)["workflow_runs"][0].clone();
         let mut runs = Vec::new();
@@ -1956,12 +1978,16 @@ mod tests {
             let mut row = producer.clone();
             row["id"] = json!(id);
             row["conclusion"] = json!("cancelled");
+            row["run_attempt"] = json!(attempt);
             let mut job = unstarted_job();
             job["id"] = json!(100 + id);
             job["run_id"] = json!(id);
+            job["run_attempt"] = json!(attempt);
             f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
             f.insert(
-                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1"),
+                format!(
+                    "/repos/{REPO}/actions/runs/{id}/attempts/{attempt}/jobs?per_page=50&page=1"
+                ),
                 json!({"total_count":1,"jobs":[job]}),
             );
             runs.push(row);
@@ -1972,9 +1998,77 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_rerun_cannot_hide_an_earlier_failure_behind_an_older_pass() {
+        for attempt in [2, 3] {
+            let f = cancelled_prefix(1, attempt);
+            let path =
+                format!("/repos/{REPO}/actions/runs/11/attempts/{attempt}/jobs?per_page=50&page=1");
+            for runner_id in [Value::Null, json!(0)] {
+                let mut changed = f.clone();
+                changed.get_mut(&path).unwrap()["jobs"][0]["runner_id"] = runner_id;
+                let rows = run_managed(&changed, 100_000, true).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!((rows[0].run_id, rows[0].attempt), (11, attempt));
+                assert!(!rows[0].inert && !rows[0].success);
+            }
+
+            // The attempt may omit the failed job entirely or list only a
+            // different job. Its successful sibling is still usable on its own.
+            let mut omitted = f.clone();
+            omitted.insert(path.clone(), json!({"total_count":0,"jobs":[]}));
+            assert!(run_managed(&omitted, 100_000, true).unwrap().is_empty());
+            let sibling = json!({
+                "id": 201, "run_id": 11, "run_attempt": attempt, "name": "other",
+                "status": "completed", "conclusion": "success",
+                "steps": [{"number":1,"name":"test","status":"completed","conclusion":"success"}]
+            });
+            omitted.insert(path.clone(), json!({"total_count":1,"jobs":[sibling]}));
+            let rows = run_managed(&omitted, 100_000, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "other");
+            assert!(rows[0].success);
+
+            let mut missing_steps = f.clone();
+            missing_steps.get_mut(&path).unwrap()["jobs"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("steps");
+            assert_eq!(
+                run_managed(&missing_steps, 100_000, true).unwrap_err(),
+                "Incomplete GitHub steps"
+            );
+
+            // The run conclusion alone can also miss a cancelled job.
+            let mut failed = f;
+            run_list(&mut failed)["workflow_runs"][0]["conclusion"] = json!("failure");
+            failed
+                .get_mut(&format!("/repos/{REPO}/actions/runs/11"))
+                .unwrap()["conclusion"] = json!("failure");
+            let rows = run_managed(&failed, 100_000, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].run_id, 11);
+            assert!(!rows[0].inert);
+        }
+    }
+
+    #[test]
+    fn cancelled_reruns_still_require_complete_history_and_a_stable_attempt() {
+        let mut f = cancelled_prefix(1, 2);
+        run_list(&mut f)["total_count"] = json!(3);
+        assert_eq!(run(&f, 100_000).unwrap_err(), "Incomplete GitHub runs");
+        run_list(&mut f)["total_count"] = json!(2);
+        f.get_mut(&format!("/repos/{REPO}/actions/runs/11"))
+            .unwrap()["run_attempt"] = json!(3);
+        assert_eq!(
+            run(&f, 100_000).unwrap_err(),
+            "GitHub run changed during lookup"
+        );
+    }
+
+    #[test]
     fn idle_runs_use_at_most_eight_extra_slots() {
         for count in [8, 15, 16] {
-            let f = cancelled_prefix(count);
+            let f = cancelled_prefix(count, 1);
             let result = run_managed(&f, 100_000, true).unwrap();
             assert_eq!(result.iter().filter(|j| j.inert).count() as u64, count);
             assert_eq!(
@@ -1982,10 +2076,10 @@ mod tests {
                 count < 16
             );
         }
-        let mut f = cancelled_prefix(8);
+        let mut f = cancelled_prefix(8, 1);
         for id in 11..19 {
             let path =
-                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1");
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
             f.get_mut(&path).unwrap()["jobs"][0]["conclusion"] = json!("skipped");
         }
         let result = run_managed(&f, 100_000, true).unwrap();
@@ -1995,14 +2089,14 @@ mod tests {
 
     #[test]
     fn a_started_job_in_a_cancelled_run_counts_even_when_its_name_differs() {
-        let mut f = cancelled_prefix(8);
+        let mut f = cancelled_prefix(8, 1);
         for id in 11..19 {
             let path =
-                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1");
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
             let page = f.get_mut(&path).unwrap();
             page["total_count"] = json!(2);
             page["jobs"].as_array_mut().unwrap().push(json!({
-                "id":200+id,"run_id":id,"run_attempt":2,"name":"setup",
+                "id":200+id,"run_id":id,"run_attempt":1,"name":"setup",
                 "status":"completed","conclusion":"cancelled","runner_id":9,
                 "steps":[{"number":1,"name":"checkout","status":"completed","conclusion":"success"}]
             }));
