@@ -363,6 +363,8 @@ func TestSharedPassEmulators(t *testing.T) {
 			t.Fatalf("publish: %d proof=%s read=%v store=%v", w.Code, proof, readErr, storeErr)
 		}
 	}
+	h.Allowlist["110"] = RepoQuota
+	checkIdleObjects(t, db, blobs, now, makeEnv("idle-objects", "idle", "110", "11"))
 	// Exercise identical keys, pathsets and signatures through both real
 	// emulator stores. A provider mix-up would return another job's proof.
 	org := "12345678-1234-1234-1234-123456789abc"
@@ -714,6 +716,25 @@ func TestSharedPassEmulators(t *testing.T) {
 	}
 	if allowed, err := otherProcess.Allow(ctx, "777", now); err != nil || allowed {
 		t.Fatalf("shared rate budget reset across handlers: %v %v", allowed, err)
+	}
+	// An exhausted ordinary bucket still admits a notice. Bad requests and
+	// missing proofs consume only the tenant's separate, shared use budget.
+	h.Allowlist["777"], h.Allowlist["778"] = RepoQuota, RepoQuota
+	use := Usage{Key: "rate", Signature: "s-" + idleHash(1), ProofHash: idleHash(2)}
+	findRate := map[string]string{"key": use.Key}
+	idleRequest(t, h, "777", "POST", "/v1/passes:find", findRate, 429)
+	idleRequest(t, h, "777", "POST", "/v1/passes:use", use, 404)
+	for range 59 {
+		idleRequest(t, h, "778", "POST", "/v1/passes:use", nil, 400)
+	}
+	idleRequest(t, h, "778", "POST", "/v1/passes:use", use, 404)
+	h.Index = otherProcess
+	idleRequest(t, h, "778", "POST", "/v1/passes:use", use, 429)
+	idleRequest(t, h, "777", "POST", "/v1/passes:use", use, 404)
+	idleRequest(t, h, "778", "POST", "/v1/passes:find", findRate, 200)
+	idleRequest(t, h, "778", "POST", "/v1/contradictions", map[string]string{"key": use.Key, "signature": use.Signature}, 204)
+	if allowed, err := h.Index.AllowUse(ctx, "778", now.Add(100*time.Millisecond)); err != nil || !allowed {
+		t.Fatalf("use budget did not refill: %v %v", allowed, err)
 	}
 	if allowed, err := h.Index.Allow(ctx, "777", now.Add(100*time.Millisecond)); err != nil || !allowed {
 		t.Fatalf("shared rate did not refill: %v %v", allowed, err)

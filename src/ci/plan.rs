@@ -430,9 +430,10 @@ struct Proven {
     // In command order. Missing duration is different from a measured zero.
     durations: Vec<Option<u64>>,
     managed: Vec<ManagedSelection>,
+    // Revalidate these receipts for conflicts, but never count them as used.
+    later_managed: Vec<ManagedSelection>,
 }
 
-// Includes later receipts used to rule out a conflicting result.
 struct ManagedSelection {
     key: String,
     run_id: String,
@@ -1099,6 +1100,7 @@ impl Sources<'_> {
                 }
             }
         }
+        let mut later_managed = Vec::new();
         for (newer, outcomes) in later {
             for (i, key) in keys.iter().enumerate() {
                 for outcome in outcomes.get(key).into_iter().flatten() {
@@ -1116,7 +1118,7 @@ impl Sources<'_> {
                         }
                         LaterOutcome::Passed(digest) => {
                             if self
-                                .load_pass(id, leg, newer, i, digest, &mut managed_selected)
+                                .load_pass(id, leg, newer, i, digest, &mut later_managed)
                                 .is_err()
                             {
                                 return Err("later-outcome-unknown".into());
@@ -1134,6 +1136,7 @@ impl Sources<'_> {
             url: job.url.clone(),
             durations,
             managed: managed_selected,
+            later_managed,
         })
     }
 
@@ -1147,7 +1150,7 @@ impl Sources<'_> {
             .managed
             .as_ref()
             .ok_or("hosted pass service unavailable")?;
-        for selection in &proven.managed {
+        for selection in proven.managed.iter().chain(&proven.later_managed) {
             let key = &selection.key;
             if self.candidate_failures.blocks(key) {
                 return Err("hosted pass service unavailable".into());
@@ -1252,6 +1255,7 @@ struct Plan {
     outputs: String,
     summary: String,
     log: Vec<Value>,
+    used: BTreeSet<(String, String, String)>,
 }
 
 // Keep the original literal universe unless at least one leg has a positive
@@ -1259,6 +1263,7 @@ struct Plan {
 fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven, String>) -> Plan {
     let mut jobs = Vec::new();
     let mut logs = Vec::new();
+    let mut used = BTreeSet::new();
     let mut skip = String::from(",");
     let mut outputs = String::new();
     let mut summary = String::from("### Stoop job plan\n\n");
@@ -1268,15 +1273,23 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
         let mut run = Vec::new();
         let mut rows = Vec::new();
         for leg in &job.legs {
-            let result = match (&job.reason, &leg.unresolved) {
+            let mut result = match (&job.reason, &leg.unresolved) {
                 (Some(reason), _) | (_, Some(reason)) => Err(reason.clone()),
                 _ if !job.gated => Err("not gated".into()),
                 _ => check(&job.id, leg),
             };
-            let omit = result.is_ok() && job.gated;
-            if !omit {
-                run.push(&leg.value);
-            }
+            let omit = match &mut result {
+                Ok(pass) if job.gated => {
+                    for selected in pass.managed.drain(..) {
+                        used.insert((selected.key, selected.signature, selected.hash));
+                    }
+                    true
+                }
+                _ => {
+                    run.push(&leg.value);
+                    false
+                }
+            };
             let action = if omit { "skip" } else { "run" };
             let reason = result.as_ref().err().map_or("proved", String::as_str);
             let source = result.as_ref().ok().map(|pass| pass.url.as_str());
@@ -1355,6 +1368,7 @@ fn select(entries: &[Entry], mut check: impl FnMut(&str, &Leg) -> Result<Proven,
         outputs,
         summary,
         log: logs,
+        used,
     }
 }
 
@@ -1595,6 +1609,7 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
             };
         }
     };
+    let use_deadline = Instant::now() + Duration::from_secs(o.budget);
     let plan = match execute(&o) {
         Ok(plan) => plan,
         Err(message) => {
@@ -1604,13 +1619,24 @@ pub(crate) fn cmd(args: &[OsString]) -> i32 {
     };
     // A failed write may have emitted only part of a matrix. Consumers
     // ignore *all* outputs when the producer didn't finish successfully.
-    match publish(&o, &plan) {
-        Ok(()) => 0,
-        Err(message) => {
-            eprintln!("stoop plan --ci: {}", run::safe(&message));
-            1
+    if let Err(message) = publish(&o, &plan) {
+        eprintln!("stoop plan --ci: {}", run::safe(&message));
+        return 1;
+    }
+    // Only a committed GitHub omission used a pass. Spend at most the
+    // remaining planning budget on best-effort local relay notifications.
+    if o.format != "github" || plan.used.is_empty() {
+        return 0;
+    }
+    if let Some(client) = crate::pass::Client::configured() {
+        for (key, signature, hash) in plan.used {
+            if Instant::now() >= use_deadline {
+                break;
+            }
+            let _ = client.record_use(&key, &signature, &hash);
         }
     }
+    0
 }
 
 #[cfg(test)]
@@ -1715,6 +1741,7 @@ jobs:
             url: url.to_owned(),
             durations: vec![Some(1_200); leg.commands.len()],
             managed: Vec::new(),
+            later_managed: Vec::new(),
         }
     }
 
@@ -1729,6 +1756,7 @@ jobs:
                     url: url.into(),
                     durations: vec![Some(0), None],
                     managed: Vec::new(),
+                    later_managed: Vec::new(),
                 })
             } else {
                 Err("budget exhausted".into())

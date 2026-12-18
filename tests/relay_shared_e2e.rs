@@ -4,7 +4,7 @@ mod support;
 use support::ClearStoopEnv;
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -41,20 +41,15 @@ struct FakeService {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     candidate_events: Arc<Mutex<Vec<(String, u16, usize)>>>,
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
-    published_passes: Arc<Mutex<Vec<(String, String, String)>>>,
+    published_passes: Arc<Mutex<Vec<Value>>>,
+    reject_blobs: Arc<AtomicU16>,
+    use_requests: Arc<Mutex<Vec<Value>>>,
+    use_status: Arc<AtomicU16>,
     #[cfg(all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     blob_get_requests: Arc<AtomicU64>,
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64")
-    ))]
     pass_publish_requests: Arc<AtomicU64>,
     candidate_contested: Arc<AtomicBool>,
     contradiction_requests: Arc<Mutex<Vec<Value>>>,
@@ -97,6 +92,12 @@ impl FakeService {
         let server_candidate_events = Arc::clone(&candidate_events);
         let published_passes = Arc::new(Mutex::new(Vec::new()));
         let server_published_passes = Arc::clone(&published_passes);
+        let reject_blobs = Arc::new(AtomicU16::new(0));
+        let server_reject_blobs = Arc::clone(&reject_blobs);
+        let use_requests = Arc::new(Mutex::new(Vec::new()));
+        let server_use_requests = Arc::clone(&use_requests);
+        let use_status = Arc::new(AtomicU16::new(204));
+        let server_use_status = Arc::clone(&use_status);
         let blob_get_requests = Arc::new(AtomicU64::new(0));
         let server_blob_get_requests = Arc::clone(&blob_get_requests);
         let pass_publish_requests = Arc::new(AtomicU64::new(0));
@@ -308,6 +309,10 @@ impl FakeService {
                             (200, serde_json::to_vec(&json!({"passes":found})).unwrap())
                         }
                     }
+                    ("POST", "/v1/passes:use") => {
+                        server_use_requests.lock().unwrap().push(parsed());
+                        (server_use_status.load(Ordering::Acquire), Vec::new())
+                    }
                     ("PUT", "/v1/passes") => {
                         server_pass_publish_requests.fetch_add(1, Ordering::AcqRel);
                         let envelope = parsed();
@@ -323,6 +328,24 @@ impl FakeService {
                                 envelope["pathset"]["blob_hash"].as_str().unwrap(),
                             )
                         };
+                        if let Some(list) = envelope.get("blobs") {
+                            let mut seen = HashSet::new();
+                            for hash in list.as_array().unwrap() {
+                                let address = hash.as_str().unwrap();
+                                assert!(blobs.contains_key(address) && seen.insert(address));
+                            }
+                            assert!(seen.contains(proof) && seen.contains(pathset));
+                            if sealed {
+                                assert!(!seen.contains(envelope["proof_hash"].as_str().unwrap()));
+                                let clear = envelope["pathset"]["blob_hash"].as_str().unwrap();
+                                assert!(!seen.contains(clear));
+                            }
+                            let status = server_reject_blobs.load(Ordering::Acquire);
+                            if status != 0 {
+                                reply(&mut stream, status, b"");
+                                continue;
+                            }
+                        }
                         if !blobs.contains_key(proof) || !blobs.contains_key(pathset) {
                             (422, Vec::new())
                         } else {
@@ -334,17 +357,10 @@ impl FakeService {
                                     *server_log_hash.lock().unwrap() = Some(hash.to_owned());
                                 }
                             }
-                            server_published_passes.lock().unwrap().push((
-                                envelope["key"].as_str().unwrap_or("<missing>").to_owned(),
-                                envelope["signature"]
-                                    .as_str()
-                                    .unwrap_or("<missing>")
-                                    .to_owned(),
-                                envelope["proof_hash"]
-                                    .as_str()
-                                    .unwrap_or("<missing>")
-                                    .to_owned(),
-                            ));
+                            server_published_passes
+                                .lock()
+                                .unwrap()
+                                .push(envelope.clone());
                             passes.push(envelope);
                             (204, Vec::new())
                         }
@@ -422,20 +438,15 @@ impl FakeService {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             candidate_events,
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
             published_passes,
+            reject_blobs,
+            use_requests,
+            use_status,
             #[cfg(all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             blob_get_requests,
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
             pass_publish_requests,
             candidate_contested,
             contradiction_requests,
@@ -706,6 +717,12 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
         "{}",
         String::from_utf8_lossy(&flushed.stderr)
     );
+    let mut required = [pathset_hash.as_str(), proof_hash.as_str()];
+    required.sort_unstable();
+    assert_eq!(
+        service.published_passes.lock().unwrap()[0]["blobs"],
+        json!(required)
+    );
     fixture.restart(&service.origin);
     let indexed = fixture.request(json!({"op":"pathsets","key":"key","cursor":null}));
     assert_eq!(indexed["pathsets"][0]["blob_hash"], pathset_hash);
@@ -744,6 +761,67 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
     let blob = fixture.request(json!({"op":"blob_get","hash":proof_hash,"offset":0,"length":32}));
     assert_eq!(blob["type"], "blob");
     assert_eq!(blob["data"], "cHJvb2Y");
+    assert!(service.use_requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn legacy_publish_retry_recovers_after_an_upgrade_on_the_same_relay() {
+    let service = FakeService::with_sealing(true);
+    service.reject_blobs.store(400, Ordering::Release);
+    service.use_status.store(404, Ordering::Release);
+    let key = format!("stoopsk1_{}", "A".repeat(43));
+    let fixture = Fixture::configured(&service.origin, true, Some(&key));
+    let flush = |published| {
+        let output = fixture.cli().args(["relay", "flush"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains(&format!(
+            "queued {published}, published {published}, failed 0, pending 0"
+        )));
+    };
+    let (_, hash, _) = fixture.queue_pass();
+    flush(1);
+    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 2);
+    let legacy = service.published_passes.lock().unwrap()[0].clone();
+    assert!(legacy.get("blobs").is_none());
+    let signature = &legacy["signature"];
+    let notice = json!({"op":"use", "key":"key", "signature":signature, "proof_hash":hash});
+    assert_eq!(fixture.request(notice.clone())["type"], "queued");
+    flush(1);
+    assert_eq!(service.use_requests.lock().unwrap().len(), 1);
+
+    service.reject_blobs.store(0, Ordering::Release);
+    service.use_status.store(204, Ordering::Release);
+    fixture.queue_pass();
+    flush(2);
+    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 3);
+    let upgraded = service.published_passes.lock().unwrap()[1].clone();
+    assert_eq!(upgraded["key"], legacy["key"]);
+    assert_eq!(upgraded["blobs"].as_array().unwrap().len(), 2);
+    assert_eq!(fixture.request(notice)["type"], "queued");
+    flush(2);
+    let expected = json!({"key":legacy["key"], "signature":signature, "proof_hash":hash});
+    assert_eq!(
+        *service.use_requests.lock().unwrap(),
+        [expected.clone(), expected]
+    );
+}
+
+#[test]
+fn transient_service_errors_do_not_downgrade_the_publish_payload() {
+    let service = FakeService::start();
+    service.reject_blobs.store(503, Ordering::Release);
+    let fixture = Fixture::start_with(&service.origin, true);
+    fixture.queue_pass();
+    let first = fixture.request(json!({"op":"flush","deadline_ms":10000}));
+    assert_eq!(first["publish_failed"], 1);
+    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 1);
+    service.reject_blobs.store(0, Ordering::Release);
+    fixture.queue_pass();
+    let second = fixture.request(json!({"op":"flush","deadline_ms":10000}));
+    assert_eq!(second["published"], 1);
+    assert_eq!(second["publish_failed"], 1);
+    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 2);
+    assert!(service.published_passes.lock().unwrap()[0]["blobs"].is_array());
 }
 
 #[test]
@@ -895,15 +973,37 @@ fn encrypted_cold_store_restores_file_and_log_only_with_valid_evidence() {
         );
         if expect_skip {
             assert!(!log.contains("stoop: recorded"), "{log}");
+            assert!(log.contains("pass from run 42 attempt 1"), "{log}");
+            let flush = runner.cli().args(["relay", "flush"]).output().unwrap();
+            assert!(flush.status.success(), "{flush:?}");
+            assert!(String::from_utf8_lossy(&flush.stdout)
+                .contains("queued 0, published 0, failed 0, pending 0"));
         }
     };
     run(&key, "42", false);
-    assert!(server.sealed_uploads.load(Ordering::Acquire) >= 4);
+    let uploaded = server.sealed_uploads.load(Ordering::Acquire);
+    assert!(uploaded >= 4);
+    assert!(server.use_requests.lock().unwrap().is_empty());
+    let pass = server.published_passes.lock().unwrap()[0].clone();
+    assert_eq!(pass["blobs"].as_array().unwrap().len() as u64, uploaded);
+    let expected = json!({
+        "key":pass["key"], "signature":pass["signature"], "proof_hash":pass["proof_hash"]
+    });
+    run(&key, "42", true);
+    assert_eq!(
+        server.use_requests.lock().unwrap().as_slice(),
+        std::slice::from_ref(&expected)
+    );
+    server.use_status.store(503, Ordering::Release);
     run(&key, "42", true);
     run(&key, "43", false);
     run(&format!("stoopsk1_{}A", "B".repeat(42)), "42", false);
     *server.corrupt.lock().unwrap() = Some("*".to_owned());
     run(&key, "42", false);
+    assert_eq!(
+        *server.use_requests.lock().unwrap(),
+        [expected.clone(), expected]
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -963,6 +1063,8 @@ fn encrypted_many_file_output_crosses_a_cold_relay_in_one_pack() {
             // Manifest, file pack, log, pathset, proof. An upload per file
             // would exhaust the relay's open-file budget before publication.
             assert_eq!(server.sealed_uploads.load(Ordering::Acquire), 5);
+            let published = server.published_passes.lock().unwrap();
+            assert_eq!(published[0]["blobs"].as_array().unwrap().len(), 5);
         }
         for i in 0..650 {
             assert_eq!(
@@ -1033,7 +1135,9 @@ fn fixed_token_replays_logs_and_outputs_in_cold_stores() {
         .unwrap()
         .clone()
         .expect("published log");
-    for root in &roots[1..3] {
+    // The first skip's notice fails. A later skip of the same proof must retry.
+    for (root, status) in roots[1..3].iter().zip([503, 204]) {
+        service.use_status.store(status, Ordering::Release);
         let result = run(root);
         assert!(
             result.status.success(),
@@ -1044,6 +1148,15 @@ fn fixed_token_replays_logs_and_outputs_in_cold_stores() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("captured stderr"));
         assert_eq!(result.stdout, b"captured stdout\n");
         assert_eq!(fs::read(root.join("output/file")).unwrap(), b"payload");
+        let flush = fixture.cli().args(["relay", "flush"]).output().unwrap();
+        assert!(flush.status.success(), "{flush:?}");
+        assert!(String::from_utf8_lossy(&flush.stdout)
+            .contains("queued 1, published 1, failed 0, pending 0"));
+    }
+    {
+        let uses = service.use_requests.lock().unwrap();
+        assert_eq!(uses.len(), 2);
+        assert_eq!(uses[0], uses[1]);
     }
     *service.corrupt.lock().unwrap() = Some(log_hash);
     fixture.restart(&service.origin);
@@ -1216,6 +1329,7 @@ fn hosted_winner_wakes_cold_peers_without_trusting_notification() {
         .unwrap();
     assert!(flushed.status.success(), "{flushed:?}");
     assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 1);
+    assert!(service.use_requests.lock().unwrap().is_empty());
 
     // The mismatching workspace remains running and an unchanged candidate
     // index does not repeatedly fetch old proof blobs.

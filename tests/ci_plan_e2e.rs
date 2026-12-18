@@ -26,7 +26,7 @@ impl Drop for Scratch {
 
 #[derive(Default)]
 struct ManagedFixture {
-    envelope: Option<Value>,
+    envelopes: BTreeMap<String, Value>,
     second_envelope: Option<Value>,
     pr_envelope: Option<Value>,
     blobs: BTreeMap<String, (String, u64)>,
@@ -35,6 +35,16 @@ struct ManagedFixture {
     requests: usize,
     candidate_reads: usize,
     proof_read: bool,
+    uses: Vec<Value>,
+}
+
+fn use_request(envelope: &Value) -> Value {
+    json!({
+        "op": "use",
+        "key": envelope["key"],
+        "signature": envelope["signature"],
+        "proof_hash": envelope["proof_hash"],
+    })
 }
 
 fn managed_relay(
@@ -62,7 +72,7 @@ fn managed_relay(
                     let envelope = if state.pr_checkout.is_some() {
                         state.pr_envelope.as_ref()
                     } else {
-                        state.envelope.as_ref()
+                        state.envelopes.get(request["key"].as_str().unwrap())
                     };
                     let candidate = envelope.and_then(|envelope| {
                         if matches!(state.scenario.as_str(), "force-miss" | "pr-record")
@@ -169,9 +179,19 @@ fn managed_relay(
                     } else if state.scenario == "pr-record" {
                         state.pr_envelope = Some(request["envelope"].clone());
                     } else {
-                        state.envelope = Some(request["envelope"].clone());
+                        let envelope = &request["envelope"];
+                        let key = envelope["key"].as_str().unwrap().to_owned();
+                        state.envelopes.insert(key, envelope.clone());
                     }
                     json!({"type":"queued", "instance_id":"0123456789abcdef0123456789abcdef"})
+                }
+                "use" => {
+                    state.uses.push(request);
+                    if state.scenario == "use-unavailable" {
+                        json!({"type":"error", "code":"unavailable", "message":"usage refused by fixture"})
+                    } else {
+                        json!({"type":"ok"})
+                    }
                 }
                 _ => json!({"type":"error", "code":"unavailable", "message":"fixture unsupported"}),
             };
@@ -300,6 +320,7 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
         .find(|s| s.starts_with("stoop: ci-pass-v1 "))
         .unwrap_or_else(|| panic!("{stderr}"));
     assert_eq!(record.stdout, b"checked\n");
+    let key = receipt.split_ascii_whitespace().nth(4).unwrap();
     managed_state.lock().unwrap().scenario = "force-miss".into();
     let second = stoop()
         .env("STOOP_STORE", dir.0.join("second-producer-store"))
@@ -321,7 +342,7 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
     );
     {
         let state = managed_state.lock().unwrap();
-        let first = state.envelope.as_ref().expect("first published pass");
+        let first = &state.envelopes[key];
         let second = state
             .second_envelope
             .as_ref()
@@ -362,10 +383,7 @@ fn original_log_and_inputs_are_both_required_before_skipping_a_runner() {
 
     let inventory: Value = serde_json::from_slice(&setup.stdout).unwrap();
     assert_eq!(inventory[0]["repository"], "example/project");
-    assert_eq!(
-        inventory[0]["jobs"][0]["legs"][0]["commands"][0],
-        receipt.split_ascii_whitespace().nth(4).unwrap()
-    );
+    assert_eq!(inventory[0]["jobs"][0]["legs"][0]["commands"][0], key);
     let log = dir.0.join("log");
     let recorded =
         format!("2026-01-01T00:00:00.000Z checked\n2026-01-01T00:00:00.001Z {receipt}\n");
@@ -504,24 +522,22 @@ exec cat "$HOME/$name"
         "https://github.com/example/project/actions/runs/10/job/20"
     );
 
-    assert!(
-        managed_state.lock().unwrap().envelope.is_some(),
-        "recording must publish a managed pass"
-    );
-    let managed_plan = |scenario: &str, sha: &str| {
+    assert!(managed_state.lock().unwrap().uses.is_empty());
+    let managed_command = |scenario: &str, sha: &str| {
         {
             let mut state = managed_state.lock().unwrap();
             state.scenario = scenario.to_owned();
             state.proof_read = false;
             state.candidate_reads = 0;
+            state.uses.clear();
         }
         let output_file = dir.0.join("managed-result");
         let summary_file = dir.0.join("managed-summary");
         fs::write(&output_file, "").unwrap();
         fs::write(&summary_file, "").unwrap();
         let fresh = dir.0.join(format!("managed-store-{scenario}"));
-        let result = stoop()
-            .env("STOOP_STORE", &fresh)
+        let mut cmd = stoop();
+        cmd.env("STOOP_STORE", &fresh)
             .env(
                 "GITHUB_EVENT_NAME",
                 if dir.0.join("merge-group").exists() {
@@ -542,7 +558,12 @@ exec cat "$HOME/$name"
             .env("STOOP_PASS_SEALED", "1")
             .env("STOOP_PASS_MODE", "on")
             .env("STOOP_PASS", &managed_socket)
-            .args(["plan", "--ci", "--format", "github"])
+            .args(["plan", "--ci"]);
+        cmd
+    };
+    let managed_plan = |scenario: &str, sha: &str| {
+        let result = managed_command(scenario, sha)
+            .args(["--format", "github"])
             .output()
             .unwrap();
         assert!(
@@ -550,16 +571,69 @@ exec cat "$HOME/$name"
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let contents = fs::read_to_string(output_file).unwrap();
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("usage refused by fixture"));
+        let contents = fs::read_to_string(dir.0.join("managed-result")).unwrap();
         let report = contents
             .lines()
             .find_map(|line| line.strip_prefix("report="))
             .unwrap();
-        serde_json::from_str::<Value>(report).unwrap()
+        let report: Value = serde_json::from_str(report).unwrap();
+        let state = managed_state.lock().unwrap();
+        if report["skip"] == ",test," {
+            // The log always selects run 10, even when run 11 is the winner
+            // or its receipt was also fetched to rule out a later conflict.
+            let selected = if state.pr_checkout.is_some() {
+                state.pr_envelope.as_ref().unwrap()
+            } else {
+                &state.envelopes[key]
+            };
+            assert_eq!(state.uses, [use_request(selected)], "{scenario}");
+        } else {
+            assert!(state.uses.is_empty(), "{scenario}: {:?}", state.uses);
+        }
+        report
     };
     let managed_hit = managed_plan("good", &next);
     assert_eq!(managed_hit["skip"], ",test,", "{managed_hit}");
     assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+    assert_eq!(managed_plan("use-unavailable", &next), managed_hit);
+
+    // The summary already contains a positive decision, but GitHub cannot
+    // consume it because writing the scheduler outputs failed.
+    let failed = managed_command("write-failed", &next)
+        .args(["--format", "github"])
+        .env("GITHUB_OUTPUT", &dir.0)
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("cannot write GITHUB_OUTPUT"));
+    assert!(fs::read_to_string(dir.0.join("managed-summary"))
+        .unwrap()
+        .contains(": skip,"));
+    assert!(managed_state.lock().unwrap().uses.is_empty());
+
+    for format in ["json", "text"] {
+        let diagnostic = managed_command(format, &next)
+            .args(["--format", format])
+            .output()
+            .unwrap();
+        assert!(diagnostic.status.success());
+        assert!(!diagnostic.stdout.is_empty());
+        assert!(managed_state.lock().unwrap().uses.is_empty());
+    }
+    for mode in ["STOOP_FULL", "STOOP_OFF", "STOOP_SHADOW"] {
+        let forced = managed_command(mode, &next)
+            .args(["--format", "github"])
+            .env(mode, "1")
+            .output()
+            .unwrap();
+        assert!(forced.status.success());
+        assert!(fs::read_to_string(dir.0.join("managed-result"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "skip=,"));
+        assert!(managed_state.lock().unwrap().uses.is_empty(), "{mode}");
+    }
 
     // A pull request's API head is H, while its verified job checkout and
     // recorded receipt identify M. The consumer is a merge-group run.
@@ -906,9 +980,6 @@ exec cat "$HOME/$name"
         "https://github.com/example/project/actions/runs/10/job/20"
     );
 
-    let key = inventory[0]["jobs"][0]["legs"][0]["commands"][0]
-        .as_str()
-        .unwrap();
     fs::write(
         dir.0.join("log11"),
         format!("2026-01-01T00:00:00.000Z stoop: run {key}: no pass\n"),
@@ -1193,9 +1264,15 @@ jobs:
             );
         c
     };
+    let managed_socket = dir.0.join("managed.sock");
+    let (managed_state, managed_worker) = managed_relay(&managed_socket);
+    let mut expected_uses = Vec::new();
     for (index, leg) in legs.iter().enumerate() {
         let id = leg["leg"]["id"].as_str().unwrap();
         let recorded = stoop()
+            .env("STOOP_PASS_SEALED", "1")
+            .env("STOOP_PASS_MODE", "on")
+            .env("STOOP_PASS", &managed_socket)
             .env("GITHUB_JOB", "test")
             .env("GITHUB_RUN_ID", "10")
             .env("GITHUB_RUN_ATTEMPT", "1")
@@ -1216,6 +1293,8 @@ jobs:
             .lines()
             .find(|line| line.starts_with("stoop: ci-pass-v2 "))
             .unwrap_or_else(|| panic!("{stderr}"));
+        let key = receipt.split_ascii_whitespace().nth(4).unwrap();
+        expected_uses.push(use_request(&managed_state.lock().unwrap().envelopes[key]));
         fs::write(
             dir.0.join(format!("log{}", 20 + index)),
             format!("2026-01-01T00:00:00.001Z {receipt}\n"),
@@ -1258,6 +1337,7 @@ jobs:
         &gh,
         r#"#!/bin/sh
 case "$6" in
+  /rate_limit) printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; exit 0;;
   */actions/jobs/20/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log20;;
   */actions/jobs/21/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log21;;
   */actions/jobs/22/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log22;;
@@ -1300,7 +1380,7 @@ exec cat "$HOME/$name"
     let matrix = root.join("matrix.json");
     let output = dir.0.join("output");
     let summary = dir.0.join("summary");
-    let plan = |universe: &[Value], stale_shadow: bool| {
+    let plan = |universe: &[Value], stale_shadow: bool, relay: Option<&std::path::Path>| {
         let current = git(&["rev-parse", "HEAD"]);
         fs::write(&matrix, json!({"include":universe}).to_string()).unwrap();
         fs::write(&output, "").unwrap();
@@ -1331,6 +1411,12 @@ exec cat "$HOME/$name"
             ]);
         if stale_shadow {
             cmd.env("STOOP_SHADOW", "1");
+        }
+        if let Some(socket) = relay {
+            cmd.env("STOOP_PASS_SEALED", "1")
+                .env("STOOP_PASS_MODE", "on")
+                .env("STOOP_PASS", socket)
+                .env("STOOP_STORE", dir.0.join("managed-store"));
         }
         let process = cmd.output().unwrap();
         assert!(
@@ -1376,7 +1462,7 @@ exec cat "$HOME/$name"
             .map(|s| serde_json::from_str::<Value>(s).unwrap());
         (report, emitted)
     };
-    let (partial, emitted) = plan(&legs, false);
+    let (partial, emitted) = plan(&legs, false, None);
     assert_eq!(partial["skip"], ",", "{partial}");
     assert_eq!(emitted.unwrap()["include"], json!([legs[2]]));
     assert_eq!(partial["jobs"][0]["legs"][0]["decision"], "skip");
@@ -1386,19 +1472,19 @@ exec cat "$HOME/$name"
         partial["jobs"][0]["legs"][0]["log"],
         "https://github.com/example/project/actions/runs/10/job/20"
     );
-    let (forced, forced_matrix) = plan(&legs, true);
+    let (forced, forced_matrix) = plan(&legs, true, None);
     assert_eq!(forced["skip"], ",");
     assert_eq!(forced["what_if"], false);
     assert_eq!(forced["jobs"][0]["legs"][0]["would_skip"], false);
     assert_eq!(forced["jobs"][0]["legs"][0]["decision"], "run");
     assert_eq!(forced_matrix.unwrap()["include"], json!(legs));
     write_jobs(3);
-    let (all, emitted) = plan(&legs, false);
+    let (all, emitted) = plan(&legs, false, None);
     assert_eq!(all["skip"], ",test,", "{all}");
     assert!(emitted.is_none());
     let mut changed = legs.clone();
     changed[0]["leg"]["install"] = json!("changed");
-    let (changed_plan, emitted) = plan(&changed, false);
+    let (changed_plan, emitted) = plan(&changed, false, None);
     assert_eq!(changed_plan["skip"], ",");
     assert_eq!(emitted.unwrap()["include"], json!([changed[0]]));
     assert_eq!(
@@ -1406,12 +1492,27 @@ exec cat "$HOME/$name"
         "leg value changed"
     );
     assert_eq!(changed_plan["jobs"][0]["legs"][1]["decision"], "skip");
+
+    // All three commands have hosted passes. Only b and c are omitted.
+    assert!(managed_state.lock().unwrap().uses.is_empty());
+    let (managed, emitted) = plan(&changed, false, Some(&managed_socket));
+    assert_eq!(managed, changed_plan);
+    assert_eq!(emitted.unwrap()["include"], json!([changed[0]]));
+    {
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.uses.len(), 2);
+        assert!(state.uses.contains(&expected_uses[1]));
+        assert!(state.uses.contains(&expected_uses[2]));
+    }
+    drop(UnixStream::connect(&managed_socket).unwrap());
+    managed_worker.join().unwrap();
+
     // The primary check never reads setup.sh. Its committed change still
     // invalidates every leg that relied on the old setup.
     fs::write(root.join("setup.sh"), "echo different\n").unwrap();
     git(&["add", "setup.sh"]);
     git(&["commit", "-qm", "change only setup"]);
-    let (setup_change, emitted) = plan(&legs, false);
+    let (setup_change, emitted) = plan(&legs, false, None);
     assert_eq!(emitted.unwrap()["include"], json!(legs));
     assert_eq!(
         setup_change["jobs"][0]["legs"][0]["reason"],
@@ -1430,7 +1531,7 @@ exec cat "$HOME/$name"
             .replace("\"run_id\":10", "\"run_id\":11");
         fs::write(path, data).unwrap();
     }
-    let (wrong_origin, emitted) = plan(&legs, false);
+    let (wrong_origin, emitted) = plan(&legs, false, None);
     assert_eq!(wrong_origin["skip"], ",");
     assert_eq!(emitted.unwrap()["include"], json!(legs));
     assert_eq!(

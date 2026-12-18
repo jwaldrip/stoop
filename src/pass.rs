@@ -322,6 +322,11 @@ pub(crate) enum Request {
         key: String,
         probes: Vec<Probe>,
     },
+    Use {
+        key: String,
+        signature: String,
+        proof_hash: String,
+    },
     Publish {
         publication_id: String,
         envelope: Envelope,
@@ -705,6 +710,28 @@ impl Client {
             }
         }
         Err(invalid_response())
+    }
+
+    /// Best effort: only wait for the local relay to accept the notice.
+    pub(crate) fn record_use(
+        &self,
+        key: &str,
+        signature: &str,
+        proof_hash: &str,
+    ) -> Result<(), CallError> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        match self.call(
+            &Request::Use {
+                key: key.into(),
+                signature: signature.into(),
+                proof_hash: proof_hash.into(),
+            },
+            Some(deadline),
+        )? {
+            Response::Ok => Ok(()),
+            Response::Queued { instance_id } if valid_instance(&instance_id) => Ok(()),
+            _ => Err(invalid_response()),
+        }
     }
 
     pub(crate) fn contradict(&self, key: &str, signature: &str) -> Result<(), CallError> {

@@ -6,7 +6,7 @@ use crate::metrics::send::{self, Credentials};
 use crate::pass::{self, Envelope, PathsetRef, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 #[cfg(test)]
@@ -28,6 +28,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FLUSH_MS: u64 = 120_000;
 const QUEUE_LIMIT: usize = 256;
+const USE_QUEUE_LIMIT: usize = QUEUE_LIMIT - 64;
 const MAX_CLIENTS: usize = 64;
 const MAX_BLOB_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BLOB_CACHE_FILES: usize = 128;
@@ -431,6 +432,7 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     std::thread::spawn(move || work_queue(rx, worker_service, worker_progress, worker_blobs));
     let instance_id = new_instance_id()?;
     let server = Arc::new(Server {
+        uses: use_queue(&service, &progress),
         service,
         queue: tx,
         directory,
@@ -616,7 +618,12 @@ struct Service {
 }
 
 impl Service {
-    fn bearer(&self, deadline: Instant, refresh: bool) -> Result<String, &'static str> {
+    fn bearer(
+        &self,
+        deadline: Instant,
+        refresh: bool,
+        notice: bool,
+    ) -> Result<String, &'static str> {
         let credentials = self.credentials.as_ref().ok_or("unauthenticated")?;
         let credentials = match credentials {
             Auth::Fixed(value) => {
@@ -636,8 +643,16 @@ impl Service {
                 }
             }
         }
-        let value = send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
-            .map_err(|_| "unavailable")?;
+        let fetch = || {
+            send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
+                .map_err(|_| "unavailable")
+        };
+        if notice {
+            // Never hold up a publication or veto while renewing a notice's credentials.
+            drop(token);
+            return fetch();
+        }
+        let value = fetch()?;
         *token = Some((value.clone(), Instant::now() + Duration::from_secs(180)));
         Ok(value)
     }
@@ -646,16 +661,16 @@ impl Service {
         &self,
         method: &str,
         endpoint: &str,
-        body: &Value,
+        mut document: Value,
         deadline: Instant,
     ) -> Result<(u16, Value), &'static str> {
-        let mut document = body.clone();
         if let Some(key) = &self.sealed {
             if matches!(
                 endpoint,
                 "/v1/pathsets"
                     | "/v1/passes:candidates"
                     | "/v1/passes:find"
+                    | "/v1/passes:use"
                     | "/v1/passes"
                     | "/v1/contradictions"
             ) {
@@ -680,13 +695,21 @@ impl Service {
                     object.remove("repair_logless");
                     object.insert("sealed_proof".into(), Value::String(sealed_proof));
                     object.insert("sealed_pathset".into(), Value::String(sealed_pathset));
+                    if let Some(blobs) = object.get_mut("blobs") {
+                        for hash in blobs.as_array_mut().ok_or("invalid request")? {
+                            let address = key
+                                .address(hash.as_str().ok_or("invalid request")?)
+                                .map_err(|_| "invalid request")?;
+                            *hash = Value::String(address);
+                        }
+                    }
                 }
             }
         }
         let body = serde_json::to_string(&document).map_err(|_| "invalid request")?;
         let url = format!("{}{endpoint}", self.origin);
         for refresh in [false, true] {
-            let bearer = self.bearer(deadline, refresh)?;
+            let bearer = self.bearer(deadline, refresh, endpoint == "/v1/passes:use")?;
             let authorization = format!("Bearer {bearer}");
             let headers = [
                 ("Authorization", authorization.as_str()),
@@ -732,6 +755,29 @@ impl Service {
         Err("unauthenticated")
     }
 
+    fn publish(&self, envelope: Envelope, required_blobs: Vec<String>) -> Result<(), &'static str> {
+        let deadline = Instant::now() + TRANSFER_TIMEOUT;
+        let encode = || serde_json::to_value(&envelope).map_err(|_| "invalid request");
+        let mut body = encode()?;
+        // Larger publications still use all pages to verify delivery locally.
+        // Never send a partial dependency list as if it covered the whole pass.
+        let tracked = (1..=pass::MAX_PUBLISH_HASHES_PER_PAGE).contains(&required_blobs.len());
+        if tracked {
+            body["blobs"] = Value::Array(required_blobs.into_iter().map(Value::String).collect());
+        }
+        let (mut status, _) = self.api("PUT", "/v1/passes", body, deadline)?;
+        if tracked && status == 400 {
+            // An older revision can reject unknown fields during a rolling upgrade.
+            // Retry this publication alone. The next one may reach a newer revision.
+            status = self.api("PUT", "/v1/passes", encode()?, deadline)?.0;
+        }
+        if status == 204 {
+            Ok(())
+        } else {
+            Err(status_reason(status))
+        }
+    }
+
     fn upload(&self, hash: &str, size: u64, file: &File) -> Result<(), &'static str> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
         // Ask by the keyed address first. Even a large output already present
@@ -752,7 +798,7 @@ impl Service {
         } else {
             json!({"hash": address, "size": wire_size})
         };
-        let (status, answer) = self.api("POST", "/v1/blobs:missing", &request, deadline)?;
+        let (status, answer) = self.api("POST", "/v1/blobs:missing", request, deadline)?;
         if status == 413 {
             return Err("too_large");
         }
@@ -836,7 +882,7 @@ impl Service {
             Some(digest) => json!({"hash": address, "sealed": true, "digest": digest}),
             None => json!({"hash": address}),
         };
-        let (status, _) = self.api("POST", "/v1/blobs:finalize", &finalize, deadline)?;
+        let (status, _) = self.api("POST", "/v1/blobs:finalize", finalize, deadline)?;
         if status == 204 {
             Ok(())
         } else {
@@ -854,7 +900,7 @@ impl Service {
             match self.api(
                 "POST",
                 "/v1/blobs:get",
-                &json!({"hash": address, "sealed": true}),
+                json!({"hash": address, "sealed": true}),
                 deadline,
             ) {
                 Ok((200, answer))
@@ -886,7 +932,7 @@ impl Service {
         } else {
             json!({"hash": hash})
         };
-        let (status, answer) = self.api("POST", "/v1/blobs:get", &request, deadline)?;
+        let (status, answer) = self.api("POST", "/v1/blobs:get", request, deadline)?;
         if status != 200 {
             return Err("blob unavailable");
         }
@@ -1069,10 +1115,13 @@ struct CachedPathsets {
     next_cursor: Option<String>,
 }
 
+type UseIdentity = (String, String, String);
+
 struct Server {
     instance_id: String,
     service: Arc<Service>,
     queue: mpsc::SyncSender<Work>,
+    uses: mpsc::SyncSender<Arc<UseIdentity>>,
     progress: Arc<Progress>,
     directory: File,
     pathsets: Mutex<HashMap<(String, Option<String>), CachedPathsets>>,
@@ -1106,6 +1155,9 @@ enum Work {
 struct Counts {
     queued: u64,
     done: u64,
+    uses_in_flight: HashSet<Arc<UseIdentity>>,
+    uses_queued: u64,
+    uses_done: u64,
     publish_queued: u64,
     published: u64,
     publish_failed: u64,
@@ -1149,6 +1201,66 @@ fn enqueue(server: &Server, work: Work) -> Response {
             }
         }
         Err(_) => failure("unavailable", "publish queue is full or unavailable"),
+    }
+}
+
+// A slow or unsupported use endpoint must never hold up a blob, publication or veto.
+fn use_queue(
+    service: &Arc<Service>,
+    progress: &Arc<Progress>,
+) -> mpsc::SyncSender<Arc<UseIdentity>> {
+    let (tx, rx) = mpsc::sync_channel::<Arc<UseIdentity>>(USE_QUEUE_LIMIT);
+    let service = Arc::clone(service);
+    let progress = Arc::clone(progress);
+    std::thread::spawn(move || {
+        while let Ok(identity) = rx.recv() {
+            let (key, signature, proof_hash) = identity.as_ref();
+            let _ = service.api(
+                "POST",
+                "/v1/passes:use",
+                json!({"key":key, "signature":signature, "proof_hash":proof_hash}),
+                // The service has a 25-second deadline for protecting shared files.
+                Instant::now() + Duration::from_secs(25),
+            );
+            if let Ok(mut counts) = progress.counts.lock() {
+                // A later skip may refresh this proof again, even if this delivery failed.
+                counts.uses_in_flight.remove(&identity);
+                counts.uses_done += 1;
+                progress.changed.notify_all();
+            }
+        }
+    });
+    tx
+}
+
+fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: String) -> Response {
+    if key.is_empty()
+        || key.len() > 250
+        || !signature.strip_prefix("s-").is_some_and(valid_hash)
+        || !valid_hash(&proof_hash)
+    {
+        return failure("invalid", "invalid pass identity");
+    }
+    let Ok(mut counts) = server.progress.counts.lock() else {
+        return failure("unavailable", "use queue unavailable");
+    };
+    if counts.stopping {
+        return failure("unavailable", "relay is stopping");
+    }
+    let identity = (key, signature, proof_hash);
+    if !counts.uses_in_flight.contains(&identity) {
+        if counts.queued - counts.done >= USE_QUEUE_LIMIT as u64 {
+            return failure("unavailable", "use queue limit exceeded");
+        }
+        let identity = Arc::new(identity);
+        if server.uses.try_send(Arc::clone(&identity)).is_err() {
+            return failure("unavailable", "use queue is full or unavailable");
+        }
+        counts.uses_in_flight.insert(identity);
+        counts.uses_queued += 1;
+    }
+    Response::Queued {
+        instance_id: server.instance_id.clone(),
     }
 }
 
@@ -1317,26 +1429,15 @@ fn work_queue(
                 }) {
                     Err("an earlier blob failed")
                 } else {
-                    let result = service.api(
-                        "PUT",
-                        "/v1/passes",
-                        &serde_json::to_value(envelope).unwrap_or(Value::Null),
-                        Instant::now() + TRANSFER_TIMEOUT,
-                    );
-                    match result {
-                        Ok((204, _)) => {
-                            published = true;
-                            Ok(())
-                        }
-                        Ok((status, _)) => Err(status_reason(status)),
-                        Err(_) => Err("unavailable"),
-                    }
+                    let result = service.publish(envelope, required_blobs);
+                    published = result.is_ok();
+                    result
                 }
             }
             Work::Contradict { key, signature } => match service.api(
                 "POST",
                 "/v1/contradictions",
-                &json!({"key":key,"signature":signature}),
+                json!({"key":key,"signature":signature}),
                 Instant::now() + TRANSFER_TIMEOUT,
             ) {
                 Ok((204, _)) => Ok(()),
@@ -1384,7 +1485,10 @@ fn flush(server: &Server, ms: u64) -> Response {
         return failure("unavailable", "publish queue unavailable");
     };
     let target = counts.queued;
-    while counts.done < target {
+    // Each worker drains the work it had accepted at the start of this flush.
+    // Notices share the caller's deadline but never affect the delivery verdict.
+    let uses = counts.uses_queued;
+    while counts.done < target || counts.uses_done < uses {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -1445,6 +1549,11 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             total,
             required_blobs,
         ),
+        Request::Use {
+            key,
+            signature,
+            proof_hash,
+        } => enqueue_use(server, key, signature, proof_hash),
         Request::Contradict { key, signature } => {
             if let Ok(mut cache) = server.pathsets.lock() {
                 cache.retain(|(cached, _), _| cached != &key);
@@ -1485,7 +1594,7 @@ fn candidates(server: &Server, key: String, cursor: Option<String>) -> Response 
     match server.service.api(
         "POST",
         "/v1/passes:candidates",
-        &json!({"key": key, "cursor": cursor}),
+        json!({"key": key, "cursor": cursor}),
         Instant::now() + CALL_TIMEOUT,
     ) {
         Ok((200, value)) => match serde_json::from_value::<pass::CandidatePage>(value) {
@@ -1520,7 +1629,7 @@ fn find(server: &Server, key: String, probes: Vec<pass::Probe>) -> Response {
     match server.service.api(
         "POST",
         "/v1/passes:find",
-        &json!({"key":key,"probes":probes}),
+        json!({"key":key,"probes":probes}),
         Instant::now() + CALL_TIMEOUT,
     ) {
         Ok((200, value)) => match serde_json::from_value::<Vec<pass::Pass>>(
@@ -1562,7 +1671,7 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
     };
     match server
         .service
-        .api("POST", "/v1/pathsets", &body, Instant::now() + CALL_TIMEOUT)
+        .api("POST", "/v1/pathsets", body, Instant::now() + CALL_TIMEOUT)
     {
         Ok((200, value)) => {
             let pathsets = match serde_json::from_value::<Vec<PathsetRef>>(
@@ -2014,7 +2123,7 @@ mod tests {
             service.api(
                 "POST",
                 "/v1/passes:find",
-                &json!({}),
+                json!({}),
                 Instant::now() + CALL_TIMEOUT
             ),
             Err("unauthenticated")
@@ -2070,6 +2179,7 @@ mod tests {
         });
         Server {
             instance_id: "0".repeat(32),
+            uses: use_queue(&service, &progress),
             service,
             queue,
             progress,
@@ -2142,17 +2252,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn paged_publication_handles_more_than_one_frame_of_hashes() {
+    fn request_body(request: &[u8]) -> Value {
+        let (_, body) = std::str::from_utf8(request)
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    fn published_body(hashes: &[String]) -> Value {
         let (origin, service) = fake_service(204, Duration::ZERO);
         let server = fixture(origin);
-        let hashes: Vec<String> = (0..131_073u32)
-            .map(|value| format!("{value:064x}"))
-            .collect();
-        assert!(serde_json::to_vec(&hashes).unwrap().len() > pass::MAX_FRAME);
         {
             let mut states = server.blob_states.lock().unwrap();
-            for hash in &hashes {
+            for hash in hashes {
                 states.insert(hash.clone(), true);
             }
         }
@@ -2178,7 +2291,26 @@ mod tests {
         }
         assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
         assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
-        assert!(service.join().unwrap().starts_with(b"PUT /v1/passes "));
+        let request = service.join().unwrap();
+        assert!(request.starts_with(b"PUT /v1/passes "));
+        request_body(&request)
+    }
+
+    #[test]
+    fn a_full_dependency_page_is_sent_to_the_service() {
+        let hashes: Vec<String> = (0..pass::MAX_PUBLISH_HASHES_PER_PAGE)
+            .map(|value| format!("{value:064x}"))
+            .collect();
+        assert_eq!(published_body(&hashes)["blobs"], json!(hashes));
+    }
+
+    #[test]
+    fn paged_publication_handles_more_than_one_frame_of_hashes() {
+        let hashes: Vec<String> = (0..131_073u32)
+            .map(|value| format!("{value:064x}"))
+            .collect();
+        assert!(serde_json::to_vec(&hashes).unwrap().len() > pass::MAX_FRAME);
+        assert!(published_body(&hashes).get("blobs").is_none());
     }
 
     #[test]
@@ -2328,6 +2460,67 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_or_failed_use_does_not_count_as_a_delivery() {
+        let (origin, service) = fake_service(503, Duration::from_millis(250));
+        let server = fixture(origin);
+        let pass = envelope();
+        assert_eq!(
+            enqueue_use(&server, pass.key, pass.signature, pass.proof_hash),
+            queued(&server)
+        );
+        assert_eq!(flush(&server, 0), flushed(&server, 0, 0, 0, 0, 0));
+        assert_eq!(flush(&server, 3000), flushed(&server, 0, 0, 0, 0, 0));
+        let request = service.join().unwrap();
+        assert!(request.starts_with(b"POST /v1/passes:use "));
+    }
+
+    #[test]
+    fn flush_drains_distinct_slow_uses_while_publication_proceeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let notice = |hash: &str| {
+            let pass = envelope();
+            assert_eq!(
+                enqueue_use(&server, pass.key, pass.signature, hash.repeat(64)),
+                queued(&server)
+            );
+        };
+        notice("1");
+        let (mut first, _) = listener.accept().unwrap();
+        assert!(read_request(&mut first).starts_with(b"POST /v1/passes:use "));
+        notice("1"); // Already in flight.
+        notice("2");
+        assert_eq!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
+        );
+        let (mut publish, _) = listener.accept().unwrap();
+        assert!(read_request(&mut publish).starts_with(b"PUT /v1/passes "));
+        let success = b"HTTP/1.1 204 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        publish.write_all(success).unwrap();
+
+        // Each request fits its timeout; together they need more than one.
+        let service = std::thread::spawn(move || {
+            let delay = CALL_TIMEOUT * 3 / 5;
+            std::thread::sleep(delay);
+            first.write_all(success).unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            assert_eq!(
+                request_body(&read_request(&mut second))["proof_hash"],
+                "2".repeat(64)
+            );
+            std::thread::sleep(delay);
+            second.write_all(success).unwrap();
+        });
+        assert_eq!(flush(&server, 10_000), flushed(&server, 1, 1, 0, 0, 0));
+        let counts = server.progress.counts.lock().unwrap();
+        assert_eq!((counts.uses_queued, counts.uses_done), (2, 2));
+        assert!(counts.uses_in_flight.is_empty());
+        drop(counts);
+        service.join().unwrap();
+    }
+
+    #[test]
     fn slow_publish_stays_queued_after_flush_timeout() {
         let (origin, service) = fake_service(204, Duration::from_millis(250));
         let server = fixture(origin);
@@ -2390,7 +2583,7 @@ mod tests {
                 server.service.api(
                     "PUT",
                     "/v1/passes",
-                    &json!({}),
+                    json!({}),
                     Instant::now() + CALL_TIMEOUT
                 ),
                 Ok((204, _))
@@ -2768,6 +2961,10 @@ mod tests {
             .contains("authorization:"));
         assert!(requests[2].starts_with(b"POST /v1/blobs:finalize "));
         assert!(requests[3].starts_with(b"PUT /v1/passes "));
+        assert_eq!(
+            request_body(&requests[3])["blobs"],
+            json!([blake3::hash(payload).to_hex().as_str()])
+        );
     }
 
     #[test]

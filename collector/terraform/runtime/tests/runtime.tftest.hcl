@@ -182,6 +182,10 @@ run "hosted_repository_upload_limits" {
     condition     = module.passes[0].repositories_env == jsonencode({ "1278135054" = 50000000000, "1461965814" = 50000000000 })
     error_message = "Each approved hosted repository must have its own 50 GB upload allowance."
   }
+  assert {
+    condition     = module.passes[0].idle_days_env == "7"
+    error_message = "Keep the full lifetime until the rollback revision can renew shared files."
+  }
 }
 
 run "passes_on_with_repository_quotas" {

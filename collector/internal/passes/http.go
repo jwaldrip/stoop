@@ -29,6 +29,7 @@ var (
 type Handler struct {
 	Enabled    bool
 	Sealed     bool
+	Idle       time.Duration
 	Verifier   Verifier
 	Index      Index
 	Blobs      Blobs
@@ -93,7 +94,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	allowed, err := h.Index.Allow(ctx, id.Tenant, now)
+	allow := h.Index.Allow
+	if r.URL.Path == "/v1/passes:use" {
+		allow = h.Index.AllowUse
+	}
+	allowed, err := allow(ctx, id.Tenant, now)
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -264,13 +269,6 @@ func (h *Handler) verifyProof(ctx context.Context, repo string, env *Envelope) e
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	exists, err := h.Blobs.Exists(ctx, repo, env.Pathset.BlobHash)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return ErrNotFound
-	}
 	proof, err := h.Blobs.Read(ctx, repo, env.ProofHash, MaxBlobSize)
 	if err != nil {
 		return err
@@ -392,9 +390,28 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		respond(w, struct {
 			Passes []Pass `json:"passes"`
 		}{found}, err)
+	case "/v1/passes:use":
+		var req Usage
+		if !decode(w, r, &req) {
+			return
+		}
+		if !h.validKey(req.Key) || !sigPattern.MatchString(req.Signature) || !hashPattern.MatchString(req.ProofHash) {
+			bad(w)
+			return
+		}
+		req.idle, req.now = idleWindow(h.Idle), h.now
+		err := h.Index.Use(ctx, repo, req, func(hashes map[string]struct{}, until time.Time) error {
+			return h.retainAll(ctx, repo, hashes, until)
+		})
+		if err != nil {
+			replyError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case "/v1/passes":
 		var wire struct {
 			Envelope
+			Blobs         json.RawMessage `json:"blobs"`
 			RepairLogless json.RawMessage `json:"repair_logless"`
 			SealedProof   json.RawMessage `json:"sealed_proof"`
 			SealedPathset json.RawMessage `json:"sealed_pathset"`
@@ -403,14 +420,15 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		env := wire.Envelope
-		env.sealed = h.Sealed
-		var sealedProof, sealedPathset string
+		env.sealed, env.idle = h.Sealed, idleWindow(h.Idle)
+		var proof, pathset string
 		if h.Sealed {
-			if wire.RepairLogless != nil || json.Unmarshal(wire.SealedProof, &sealedProof) != nil || json.Unmarshal(wire.SealedPathset, &sealedPathset) != nil || !hashPattern.MatchString(sealedProof) || !hashPattern.MatchString(sealedPathset) {
+			if wire.RepairLogless != nil || json.Unmarshal(wire.SealedProof, &proof) != nil || json.Unmarshal(wire.SealedPathset, &pathset) != nil || !hashPattern.MatchString(proof) || !hashPattern.MatchString(pathset) {
 				bad(w)
 				return
 			}
 		} else {
+			proof, pathset = env.ProofHash, env.Pathset.BlobHash
 			if wire.SealedProof != nil || wire.SealedPathset != nil || (wire.RepairLogless != nil && json.Unmarshal(wire.RepairLogless, &env.RepairLogless) != nil) {
 				bad(w)
 				return
@@ -420,19 +438,24 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			bad(w)
 			return
 		}
-		if h.Sealed {
-			for _, address := range []string{sealedPathset, sealedProof} {
-				exists, err := h.Blobs.Exists(ctx, repo, address)
-				if err != nil {
-					replyError(w, err)
-					return
-				}
-				if !exists {
-					replyError(w, ErrNotFound)
-					return
-				}
+		hashes := env.trackBlobs(wire.Blobs, proof, pathset)
+		if hashes == nil {
+			bad(w)
+			return
+		}
+		if !h.Sealed {
+			if err := h.verifyProof(ctx, repo, &env); err != nil {
+				replyError(w, err)
+				return
 			}
-		} else if err := h.verifyProof(ctx, repo, &env); err != nil {
+		}
+		// Probes only bridge the upload. Protect this publication even if
+		// the upload ran on another revision or crossed a UTC boundary.
+		env.protected = now.Add(env.idle)
+		if len(hashes) > maxRenewableBlobs {
+			env.protected = now.Add(Retention)
+		}
+		if err := h.retainAll(ctx, repo, hashes, env.protected); err != nil {
 			replyError(w, err)
 			return
 		}
@@ -475,7 +498,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
-		exists, err := h.Blobs.Exists(ctx, repo, req.Hash)
+		exists, err := h.Blobs.Retain(ctx, repo, req.Hash, now.Add(uploadBridge))
 		if err != nil {
 			replyError(w, err)
 			return
@@ -510,7 +533,11 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		size, err := h.Index.Reservation(ctx, repo, req.Hash, now)
 		if errors.Is(err, ErrNotFound) {
 			// A promoted object stays idempotent after its reservation expires.
-			_, err = h.Blobs.Get(ctx, repo, req.Hash)
+			var exists bool
+			exists, err = h.Blobs.Retain(ctx, repo, req.Hash, now.Add(uploadBridge))
+			if err == nil && !exists {
+				err = ErrNotFound
+			}
 		} else if err == nil {
 			if h.Sealed {
 				finalizer, ok := h.Blobs.(interface {

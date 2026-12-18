@@ -14,6 +14,7 @@ import (
 
 	"cloud.google.com/go/storage"
 	"github.com/zeebo/blake3"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iamcredentials/v1"
 )
 
@@ -22,6 +23,7 @@ type GCS struct {
 	Client         *storage.Client
 	Bucket         string
 	Sealed         bool
+	Idle           time.Duration
 	ServiceAccount string
 	IAM            *iamcredentials.Service
 	// Sign is injected by emulator tests. Production uses IAM signBlob.
@@ -88,20 +90,46 @@ func (g *GCS) signed(ctx context.Context, method, name string, size int64, expir
 	return SignedURL{URL: &u, Headers: headers}, nil
 }
 
-func (g *GCS) exists(ctx context.Context, name string) (bool, error) {
-	_, err := g.object(name).Attrs(ctx)
-	if errors.Is(err, storage.ErrObjectNotExist) {
-		return false, nil
+// The bucket deletes after eight UTC date boundaries. Backdate by seven
+// days so eligibility starts the day after expiry. Near midnight leave room
+// for publication, which accepts a creation time ten minutes either way.
+func blobCustomTime(until time.Time) time.Time {
+	at := until.UTC().Add(-Retention)
+	if midnight := at.Add(20 * time.Minute).Truncate(24 * time.Hour); midnight.After(at) {
+		return midnight
 	}
-	return err == nil, err
+	return at
 }
 
-func (g *GCS) Exists(ctx context.Context, repo, hash string) (bool, error) {
-	return g.exists(ctx, g.blobName(repo, hash))
+// Retain advances the verified object's lifecycle date without touching its
+// contents. A new generation or another pass's renewal invalidates the patch.
+func (g *GCS) Retain(ctx context.Context, repo, hash string, until time.Time) (bool, error) {
+	obj := g.object(g.blobName(repo, hash))
+	target := blobCustomTime(until)
+	day := target.Truncate(24 * time.Hour)
+	for attempt := 0; ; attempt++ {
+		attrs, err := obj.Attrs(ctx)
+		if err == nil && attrs.CustomTime.Before(day) {
+			// A zero value would silently omit the corresponding precondition.
+			if attrs.Generation == 0 || attrs.Metageneration == 0 {
+				return false, errors.New("missing verified object generation")
+			}
+			pinned := obj.If(storage.Conditions{GenerationMatch: attrs.Generation, MetagenerationMatch: attrs.Metageneration})
+			_, err = pinned.Update(ctx, storage.ObjectAttrsToUpdate{CustomTime: target})
+			var apiErr *googleapi.Error
+			if attempt < 2 && errors.As(err, &apiErr) && apiErr.Code == http.StatusPreconditionFailed {
+				continue // Re-read the winner before deciding whether to patch again.
+			}
+		}
+		if errors.Is(err, storage.ErrObjectNotExist) {
+			return false, nil
+		}
+		return err == nil, err
+	}
 }
 
 func (g *GCS) Missing(ctx context.Context, repo, hash string, reservation UploadReservation) (SignedURL, error) {
-	exists, err := g.exists(ctx, g.blobName(repo, hash))
+	exists, err := g.Retain(ctx, repo, hash, g.clock().Add(uploadBridge))
 	if err != nil {
 		return SignedURL{}, err
 	}
@@ -151,20 +179,18 @@ func verifyUpload(reader io.Reader, size int64, digest string, sealed bool) erro
 }
 
 func (g *GCS) finalize(ctx context.Context, repo, hash, digest string, reservation UploadReservation, sealed bool) error {
-	finalName := g.blobName(repo, hash)
-	final := g.object(finalName)
-	if exists, err := g.exists(ctx, finalName); err != nil {
-		return err
-	} else if exists && !sealed {
-		return nil
-	}
-	afterRace := func(original error) error {
-		exists, err := g.exists(ctx, finalName)
-		if err != nil {
+	now := g.clock()
+	// Only a new copy earns the idle window here. Bridge an existing
+	// generation until the publisher commits a pass that needs it.
+	bridge := now.Add(uploadBridge)
+	if !sealed {
+		if exists, err := g.Retain(ctx, repo, hash, bridge); err != nil || exists {
 			return err
 		}
-		if exists {
-			return nil
+	}
+	afterRace := func(original error) error {
+		if exists, err := g.Retain(ctx, repo, hash, bridge); err != nil || exists {
+			return err
 		}
 		return original
 	}
@@ -198,8 +224,9 @@ func (g *GCS) finalize(ctx context.Context, repo, hash, digest string, reservati
 	if closeErr != nil {
 		return afterRace(closeErr)
 	}
+	final := g.object(g.blobName(repo, hash))
 	copyOp := final.If(storage.Conditions{DoesNotExist: true}).CopierFrom(pinned)
-	copyOp.CustomTime = g.clock().UTC()
+	copyOp.CustomTime = blobCustomTime(now.Add(idleWindow(g.Idle)))
 	copyOp.ContentType = "application/octet-stream"
 	copyOp.ContentDisposition = "attachment"
 	copyOp.CacheControl = "private, no-store, no-transform"
@@ -213,14 +240,15 @@ func (g *GCS) finalize(ctx context.Context, repo, hash, digest string, reservati
 }
 
 func (g *GCS) Get(ctx context.Context, repo, hash string) (SignedURL, error) {
-	exists, err := g.exists(ctx, g.blobName(repo, hash))
+	name := g.blobName(repo, hash)
+	_, err := g.object(name).Attrs(ctx)
+	if errors.Is(err, storage.ErrObjectNotExist) {
+		return SignedURL{}, ErrNotFound
+	}
 	if err != nil {
 		return SignedURL{}, err
 	}
-	if !exists {
-		return SignedURL{}, ErrNotFound
-	}
-	return g.signed(ctx, http.MethodGet, g.blobName(repo, hash), 0, g.clock().Add(5*time.Minute))
+	return g.signed(ctx, http.MethodGet, name, 0, g.clock().Add(5*time.Minute))
 }
 
 func (g *GCS) Read(ctx context.Context, repo, hash string, max int64) ([]byte, error) {
