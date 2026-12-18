@@ -626,7 +626,7 @@ class PassesPlanGuardTest(unittest.TestCase):
             "PASSES_ORIGIN": "https://stoop-passes-123456.us-central1.run.app",
             "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{PROJECT}.iam.gserviceaccount.com",
             "PASSES_REPOSITORIES": '{"1278135054":50000000000,"1461965814":50000000000}',
-            "PASSES_IDLE_DAYS": "7",
+            "PASSES_IDLE_DAYS": "5",
             "PASSES_ENABLED": "false",
             "PASSES_SEALED": "true",
         }
@@ -697,7 +697,7 @@ class PassesPlanGuardTest(unittest.TestCase):
             lambda c: c["variables"]["passes_repositories"]["value"].pop("1278135054"),
             lambda c: c["variables"]["passes_repositories"]["value"].update({"123": {"quota_bytes": None}}),
             lambda c: next(e for e in c["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"] if e["name"] == "PASSES_SEALED").update(value="false"),
-            lambda c: next(e for e in c["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"] if e["name"] == "PASSES_IDLE_DAYS").update(value="4"),
+            lambda c: next(e for e in c["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"] if e["name"] == "PASSES_IDLE_DAYS").update(value="7"),
         ):
             bad = copy.deepcopy(candidate)
             mutate(bad)
