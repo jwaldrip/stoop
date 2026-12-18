@@ -7,6 +7,8 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
 pub(crate) const MAX_FRAME: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_BLOB_CHUNK: usize = 2 * 1024 * 1024;
@@ -510,6 +512,65 @@ impl From<io::Error> for CallError {
 }
 
 #[cfg(unix)]
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum CandidateRead {
+    Lookup,
+    #[cfg(any(target_os = "linux", test))]
+    Watch,
+}
+
+#[cfg(unix)]
+impl CandidateRead {
+    fn page(
+        self,
+        overall: Option<Instant>,
+        mut read: impl FnMut(Instant) -> Result<CandidatePage, CallError>,
+    ) -> Result<CandidatePage, CallError> {
+        use ring::rand::SecureRandom;
+
+        let start = Instant::now();
+        let end = overall.map_or(start + CALL_TIMEOUT, |d| d.min(start + CALL_TIMEOUT));
+        let mut refused = match read(end) {
+            Err(err) if matches!(self, Self::Lookup) && err.code == "rate_limited" => err,
+            result => return result,
+        };
+
+        // The service refills one token per 100 ms. Spread competing jobs
+        // across the next second, leaving room for another round trip.
+        let mut bytes = [0; 4];
+        if ring::rand::SystemRandom::new().fill(&mut bytes).is_err() {
+            return Err(refused);
+        }
+        let wait = Duration::from_micros(100_000 + u64::from(u32::from_ne_bytes(bytes)) % 900_000);
+        let now = Instant::now();
+        if end.saturating_duration_since(now) <= wait + now.duration_since(start) {
+            return Err(refused);
+        }
+        std::thread::sleep(wait);
+        if Instant::now() >= end {
+            return Err(refused);
+        }
+        match read(end) {
+            // An authentication failure must still prevent publication.
+            Err(err) if err.code == "unauthenticated" => Err(err),
+            Err(err) => {
+                // Preserve the throttle for the planner's circuit breaker.
+                refused.message = if err.code == "rate_limited" {
+                    "pass service rate limit exceeded after one retry".into()
+                } else {
+                    "pass service rate limit exceeded; retry failed".into()
+                };
+                Err(refused)
+            }
+            ok => ok,
+        }
+    }
+}
+
+#[cfg(unix)]
 impl Client {
     pub(crate) fn configured() -> Option<Self> {
         if std::env::var("STOOP_PASS_MODE").as_deref() != Ok("on") {
@@ -532,8 +593,15 @@ impl Client {
         request: &T,
         overall: Option<std::time::Instant>,
     ) -> Result<Response, CallError> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let deadline = overall.map_or(deadline, |end| end.min(deadline));
+        let deadline = Instant::now() + CALL_TIMEOUT;
+        self.call_until(request, overall.map_or(deadline, |end| end.min(deadline)))
+    }
+
+    fn call_until<T: Serialize>(
+        &self,
+        request: &T,
+        deadline: Instant,
+    ) -> Result<Response, CallError> {
         let response = exchange(&self.socket, request, deadline)?;
         match response {
             Response::Error { code, message } => Err(CallError { code, message }),
@@ -545,7 +613,7 @@ impl Client {
         &self,
         key: &str,
         cursor: Option<&str>,
-        deadline: Option<std::time::Instant>,
+        deadline: Instant,
     ) -> Result<CandidatePage, CallError> {
         #[derive(Serialize)]
         struct CandidateRequest<'a> {
@@ -554,7 +622,7 @@ impl Client {
             #[serde(skip_serializing_if = "Option::is_none")]
             cursor: Option<&'a str>,
         }
-        let response = self.call(
+        let response = self.call_until(
             &CandidateRequest {
                 op: "candidates",
                 key,
@@ -584,19 +652,42 @@ impl Client {
         key: &str,
         deadline: Option<std::time::Instant>,
     ) -> Result<(), CallError> {
-        self.candidate_page(key, None, deadline).map(|_| ())
+        CandidateRead::Lookup
+            .page(deadline, |end| self.candidate_page(key, None, end))
+            .map(|_| ())
     }
 
     #[allow(dead_code)] // Used by the shared-pass consumer in the companion core change.
     pub(crate) fn candidates(
         &self,
         key: &str,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Candidate>, CallError> {
+        self.scan_candidates(key, deadline, CandidateRead::Lookup)
+    }
+
+    // The watcher already polls. A throttle should shed this poll's work.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn watch_candidates(
+        &self,
+        key: &str,
+        deadline: Instant,
+    ) -> Result<Vec<Candidate>, CallError> {
+        self.scan_candidates(key, Some(deadline), CandidateRead::Watch)
+    }
+
+    fn scan_candidates(
+        &self,
+        key: &str,
+        deadline: Option<Instant>,
+        read: CandidateRead,
     ) -> Result<Vec<Candidate>, CallError> {
         let mut cursor: Option<String> = None;
         let mut all = Vec::new();
         for _ in 0..MAX_CANDIDATE_PAGES {
-            let page = self.candidate_page(key, cursor.as_deref(), deadline)?;
+            let page = read.page(deadline, |end| {
+                self.candidate_page(key, cursor.as_deref(), end)
+            })?;
             all.extend(page.candidates);
             let Some(next) = page.next_cursor else {
                 return Ok(all);
@@ -1423,6 +1514,123 @@ mod tests {
             assert_eq!(server.join().unwrap().len(), 1);
             std::fs::remove_dir_all(root).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_foreground_throttle_can_retry_within_the_original_deadline() {
+        let refused = |code: &str| CallError {
+            code: code.into(),
+            message: "denied".into(),
+        };
+        for (kind, code, remaining) in [
+            (
+                CandidateRead::Lookup,
+                "rate_limited",
+                Duration::from_millis(50),
+            ),
+            (CandidateRead::Watch, "rate_limited", CALL_TIMEOUT),
+            (CandidateRead::Lookup, "unauthenticated", CALL_TIMEOUT),
+            (CandidateRead::Lookup, "invalid", CALL_TIMEOUT),
+            (CandidateRead::Lookup, "too_large", CALL_TIMEOUT),
+            (CandidateRead::Lookup, "unavailable", CALL_TIMEOUT),
+        ] {
+            let mut calls = 0;
+            let Err(err) = kind.page(Some(Instant::now() + remaining), |_| {
+                calls += 1;
+                Err(refused(code))
+            }) else {
+                panic!("unexpected successful page")
+            };
+            assert_eq!((err.code.as_str(), calls), (code, 1));
+        }
+
+        for next in ["rate_limited", "unavailable", "unauthenticated"] {
+            let mut deadlines = Vec::new();
+            let start = Instant::now();
+            let Err(err) = CandidateRead::Lookup.page(None, |end| {
+                deadlines.push(end);
+                assert!(deadlines.len() <= 2);
+                Err(refused(if deadlines.len() == 1 {
+                    "rate_limited"
+                } else {
+                    next
+                }))
+            }) else {
+                panic!("unexpected successful retry")
+            };
+            assert_eq!(deadlines.len(), 2);
+            assert_eq!(deadlines[0], deadlines[1]);
+            assert!(start.elapsed() >= Duration::from_millis(100));
+            assert_eq!(
+                err.code,
+                if next == "unauthenticated" {
+                    next
+                } else {
+                    "rate_limited"
+                }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn throttled_candidate_reads_resume_at_the_same_cursor() {
+        let cursor = format!("s-{:064x}", 1);
+        let limited =
+            serde_json::json!({"type":"error","code":"rate_limited","message":"slow down"});
+        let (client, server, root) = candidate_page_server(
+            "retry",
+            vec![
+                limited.clone(),
+                serde_json::json!({"type":"candidates","candidates":[],"next_cursor":null}),
+                serde_json::json!({"type":"candidates","candidates":[candidate_json(1)],"next_cursor":cursor}),
+                limited,
+                serde_json::json!({"type":"candidates","candidates":[candidate_json(2)],"next_cursor":null}),
+            ],
+        );
+        client.preflight("command-key", None).unwrap();
+        let found = client.candidates("command-key", None).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].pass.signature, cursor);
+        assert_eq!(found[1].pass.signature, format!("s-{:064x}", 2));
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests,
+            [None, None, None, Some(cursor.clone()), Some(cursor)].map(|cursor| {
+                Request::Candidates {
+                    key: "command-key".into(),
+                    cursor,
+                }
+            })
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_defers_a_throttled_page_until_its_next_poll() {
+        let (client, server, root) = candidate_page_server(
+            "watch",
+            vec![
+                serde_json::json!({"type":"error","code":"rate_limited","message":"slow down"}),
+                serde_json::json!({"type":"candidates","candidates":[],"next_cursor":null}),
+            ],
+        );
+        let end = Instant::now() + CALL_TIMEOUT;
+        assert_eq!(
+            client
+                .watch_candidates("command-key", end)
+                .unwrap_err()
+                .code,
+            "rate_limited"
+        );
+        assert!(client
+            .watch_candidates("command-key", end)
+            .unwrap()
+            .is_empty());
+        server.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

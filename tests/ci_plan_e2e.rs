@@ -65,9 +65,23 @@ fn managed_relay(
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             let mut state = worker_state.lock().unwrap();
             state.requests += 1;
-            let response = match request["op"].as_str().unwrap() {
+            let op = request["op"].as_str().unwrap();
+            if op == "candidates" {
+                state.candidate_reads += 1;
+            }
+            let response = match op {
+                "candidates"
+                    if matches!(
+                        (state.scenario.as_str(), state.candidate_reads),
+                        ("throttle-once", 1)
+                            | ("throttle-twice", 1 | 2)
+                            | ("throttle-once-after-fetch" | "throttle-then-contest", 2)
+                            | ("throttle-twice-after-fetch", 2 | 3)
+                    ) =>
+                {
+                    json!({"type":"error", "code":"rate_limited", "message":"rate limit exceeded"})
+                }
                 "candidates" => {
-                    state.candidate_reads += 1;
                     let changed = state.proof_read;
                     let envelope = if state.pr_checkout.is_some() {
                         state.pr_envelope.as_ref()
@@ -87,7 +101,7 @@ fn managed_relay(
                             origin["run_id"] = json!("11");
                         }
                         let contested = if state.scenario == "contested"
-                            || (changed && state.scenario == "contest-after-fetch") {
+                            || (changed && matches!(state.scenario.as_str(), "contest-after-fetch" | "throttle-then-contest")) {
                             json!({"run_id":"12","run_attempt":1})
                         } else {
                             Value::Null
@@ -862,6 +876,30 @@ exec cat "$HOME/$name"
         assert!(!fs::read_to_string(dir.0.join("gh-calls"))
             .unwrap()
             .contains("/logs"));
+    }
+
+    let limited = "hosted pass service unavailable: rate limited";
+    for (scenario, reads, reason) in [
+        ("throttle-once", 3, None),
+        ("throttle-twice", 2, Some(limited)),
+        ("throttle-once-after-fetch", 3, None),
+        ("throttle-twice-after-fetch", 3, Some(limited)),
+        (
+            "throttle-then-contest",
+            3,
+            Some("hosted pass unavailable or contested"),
+        ),
+    ] {
+        let report = managed_plan(scenario, &next);
+        let state = managed_state.lock().unwrap();
+        assert_eq!(state.candidate_reads, reads, "{scenario}: {report}");
+        assert_eq!(state.proof_read, scenario != "throttle-twice", "{scenario}");
+        if let Some(reason) = reason {
+            assert_eq!(report["skip"], ",", "{scenario}: {report}");
+            assert_eq!(report["jobs"][0]["legs"][0]["reason"], reason, "{scenario}");
+        } else {
+            assert_eq!(report["skip"], ",test,", "{scenario}: {report}");
+        }
     }
 
     // The unrelated cancelled jobs above don't veto the pass. A second

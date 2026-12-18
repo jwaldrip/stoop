@@ -399,16 +399,31 @@ struct CandidateFailures {
 }
 
 impl CandidateFailures {
-    fn blocks(&self, key: &str) -> bool {
-        self.throttled || self.refused.contains(key)
+    const UNAVAILABLE: &'static str = "hosted pass service unavailable";
+
+    fn blocked(&self, key: &str) -> Option<&'static str> {
+        if self.refused.contains(key) {
+            return Some(Self::UNAVAILABLE);
+        }
+        self.throttled
+            .then_some("hosted pass service unavailable: rate limited earlier in this plan")
     }
 
-    fn record(&mut self, key: &str, error: &crate::pass::CallError) {
+    fn reason(error: &crate::pass::CallError) -> &'static str {
+        if error.code == "rate_limited" {
+            "hosted pass service unavailable: rate limited"
+        } else {
+            Self::UNAVAILABLE
+        }
+    }
+
+    fn record(&mut self, key: &str, error: &crate::pass::CallError) -> &'static str {
         if error.code == "rate_limited" {
             self.throttled = true;
         } else {
             self.refused.insert(key.to_owned());
         }
+        Self::reason(error)
     }
 }
 
@@ -830,18 +845,18 @@ impl Sources<'_> {
             if Instant::now() >= self.deadline {
                 return Err("budget exhausted".into());
             }
-            if self.candidate_failures.blocks(key) {
-                return Err("hosted pass service unavailable".into());
+            if let Some(reason) = self.candidate_failures.blocked(key) {
+                return Err(reason.into());
             }
             if !self.managed_candidates.contains_key(key) {
                 let candidates = client
                     .candidates(key, Some(self.deadline))
                     .map_err(|error| {
-                        self.candidate_failures.record(key, &error);
+                        let reason = self.candidate_failures.record(key, &error);
                         if Instant::now() >= self.deadline {
                             "budget exhausted"
                         } else {
-                            "hosted pass service unavailable"
+                            reason
                         }
                     })?;
                 self.managed_candidates.insert(key.clone(), candidates);
@@ -1098,7 +1113,7 @@ impl Sources<'_> {
                 if !self.managed_candidates.contains_key(key) {
                     let candidates = client
                         .candidates(key, Some(self.deadline))
-                        .map_err(|_| "hosted pass service unavailable")?;
+                        .map_err(|error| CandidateFailures::reason(&error))?;
                     self.managed_candidates.insert(key.clone(), candidates);
                 }
                 let found = self.managed_candidates[key].iter().any(|candidate| {
@@ -1175,18 +1190,15 @@ impl Sources<'_> {
             .ok_or("hosted pass service unavailable")?;
         for selection in proven.managed.iter().chain(&proven.later_managed) {
             let key = &selection.key;
-            if self.candidate_failures.blocks(key) {
-                return Err("hosted pass service unavailable".into());
+            if let Some(reason) = self.candidate_failures.blocked(key) {
+                return Err(reason.into());
             }
             let candidates = refreshed
                 .entry(key.clone())
                 .or_insert_with(|| {
                     client
                         .candidates(key, Some(self.deadline))
-                        .map_err(|error| {
-                            self.candidate_failures.record(key, &error);
-                            "hosted pass service unavailable".to_owned()
-                        })
+                        .map_err(|error| self.candidate_failures.record(key, &error).to_owned())
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
@@ -1809,26 +1821,28 @@ jobs:
 
     #[test]
     fn candidate_refusals_are_per_command_except_explicit_throttles() {
+        let error = |code: &str| crate::pass::CallError {
+            code: code.into(),
+            message: String::new(),
+        };
         let mut failures = CandidateFailures::default();
+        let unavailable = "hosted pass service unavailable";
         for code in ["too_large", "unavailable", "invalid"] {
-            failures.record(
-                "busy",
-                &crate::pass::CallError {
-                    code: code.into(),
-                    message: String::new(),
-                },
-            );
-            assert!(failures.blocks("busy"));
-            assert!(!failures.blocks("independent"));
+            assert_eq!(failures.record(code, &error(code)), unavailable);
+            assert_eq!(failures.blocked(code), Some(unavailable));
+            assert_eq!(failures.blocked("independent"), None);
         }
-        failures.record(
-            "third",
-            &crate::pass::CallError {
-                code: "rate_limited".into(),
-                message: String::new(),
-            },
+        assert_eq!(
+            failures.record("third", &error("rate_limited")),
+            "hosted pass service unavailable: rate limited"
         );
-        assert!(failures.blocks("independent"));
+        for key in ["third", "independent"] {
+            assert_eq!(
+                failures.blocked(key),
+                Some("hosted pass service unavailable: rate limited earlier in this plan")
+            );
+        }
+        assert_eq!(failures.blocked("invalid"), Some(unavailable));
     }
 
     #[test]

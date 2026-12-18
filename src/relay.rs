@@ -2647,12 +2647,17 @@ mod tests {
             }
         );
         service.join().unwrap();
-        for status in [403, 404, 500] {
+        for (status, expected) in [
+            (403, "unavailable"),
+            (404, "unavailable"),
+            (429, "rate_limited"),
+            (500, "unavailable"),
+        ] {
             let (origin, service) = fake_service(status, Duration::ZERO);
             let server = fixture(origin);
             assert!(matches!(
                 candidates(&server, "key".into(), None),
-                Response::Error { code, .. } if code == "unavailable"
+                Response::Error { code, .. } if code == expected
             ));
             service.join().unwrap();
         }

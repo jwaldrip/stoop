@@ -189,7 +189,7 @@ pub(super) mod race {
                 // cannot consume a newly published pass without checking it.
                 let changed = self.service.as_ref().is_some_and(|service| {
                     let Ok(candidates) =
-                        service.candidates(key, Some(Instant::now() + Duration::from_secs(5)))
+                        service.watch_candidates(key, Instant::now() + Duration::from_secs(5))
                     else {
                         return false;
                     };
