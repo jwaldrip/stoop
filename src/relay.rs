@@ -29,7 +29,6 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FLUSH_MS: u64 = 120_000;
 const QUEUE_LIMIT: usize = 256;
 const USE_QUEUE_LIMIT: usize = QUEUE_LIMIT - 64;
-const MAX_PASS_USES: usize = 4096;
 const MAX_CLIENTS: usize = 64;
 const MAX_BLOB_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BLOB_CACHE_FILES: usize = 128;
@@ -619,7 +618,12 @@ struct Service {
 }
 
 impl Service {
-    fn bearer(&self, deadline: Instant, refresh: bool) -> Result<String, &'static str> {
+    fn bearer(
+        &self,
+        deadline: Instant,
+        refresh: bool,
+        notice: bool,
+    ) -> Result<String, &'static str> {
         let credentials = self.credentials.as_ref().ok_or("unauthenticated")?;
         let credentials = match credentials {
             Auth::Fixed(value) => {
@@ -639,8 +643,16 @@ impl Service {
                 }
             }
         }
-        let value = send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
-            .map_err(|_| "unavailable")?;
+        let fetch = || {
+            send::token_with_curl(credentials, &self.origin, deadline, &self.curl)
+                .map_err(|_| "unavailable")
+        };
+        if notice {
+            // Never hold up a publication or veto while renewing a notice's credentials.
+            drop(token);
+            return fetch();
+        }
+        let value = fetch()?;
         *token = Some((value.clone(), Instant::now() + Duration::from_secs(180)));
         Ok(value)
     }
@@ -697,7 +709,7 @@ impl Service {
         let body = serde_json::to_string(&document).map_err(|_| "invalid request")?;
         let url = format!("{}{endpoint}", self.origin);
         for refresh in [false, true] {
-            let bearer = self.bearer(deadline, refresh)?;
+            let bearer = self.bearer(deadline, refresh, endpoint == "/v1/passes:use")?;
             let authorization = format!("Bearer {bearer}");
             let headers = [
                 ("Authorization", authorization.as_str()),
@@ -743,27 +755,21 @@ impl Service {
         Err("unauthenticated")
     }
 
-    fn publish(
-        &self,
-        envelope: Envelope,
-        required_blobs: Vec<String>,
-        legacy: &mut bool,
-    ) -> Result<(), &'static str> {
+    fn publish(&self, envelope: Envelope, required_blobs: Vec<String>) -> Result<(), &'static str> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
         let encode = || serde_json::to_value(&envelope).map_err(|_| "invalid request");
         let mut body = encode()?;
         // Larger publications still use all pages to verify delivery locally.
         // Never send a partial dependency list as if it covered the whole pass.
-        let tracked =
-            !*legacy && (1..=pass::MAX_PUBLISH_HASHES_PER_PAGE).contains(&required_blobs.len());
+        let tracked = (1..=pass::MAX_PUBLISH_HASHES_PER_PAGE).contains(&required_blobs.len());
         if tracked {
             body["blobs"] = Value::Array(required_blobs.into_iter().map(Value::String).collect());
         }
         let (mut status, _) = self.api("PUT", "/v1/passes", body, deadline)?;
         if tracked && status == 400 {
-            // Older services reject unknown fields. Only remember a confirmed downgrade.
+            // An older revision can reject unknown fields during a rolling upgrade.
+            // Retry this publication alone. The next one may reach a newer revision.
             status = self.api("PUT", "/v1/passes", encode()?, deadline)?.0;
-            *legacy = status == 204;
         }
         if status == 204 {
             Ok(())
@@ -1109,11 +1115,13 @@ struct CachedPathsets {
     next_cursor: Option<String>,
 }
 
+type UseIdentity = (String, String, String);
+
 struct Server {
     instance_id: String,
     service: Arc<Service>,
     queue: mpsc::SyncSender<Work>,
-    uses: mpsc::SyncSender<Value>,
+    uses: mpsc::SyncSender<Arc<UseIdentity>>,
     progress: Arc<Progress>,
     directory: File,
     pathsets: Mutex<HashMap<(String, Option<String>), CachedPathsets>>,
@@ -1147,8 +1155,9 @@ enum Work {
 struct Counts {
     queued: u64,
     done: u64,
-    uses: HashSet<(String, String, String)>,
-    uses_done: usize,
+    uses_in_flight: HashSet<Arc<UseIdentity>>,
+    uses_queued: u64,
+    uses_done: u64,
     publish_queued: u64,
     published: u64,
     publish_failed: u64,
@@ -1196,19 +1205,26 @@ fn enqueue(server: &Server, work: Work) -> Response {
 }
 
 // A slow or unsupported use endpoint must never hold up a blob, publication or veto.
-fn use_queue(service: &Arc<Service>, progress: &Arc<Progress>) -> mpsc::SyncSender<Value> {
-    let (tx, rx) = mpsc::sync_channel(USE_QUEUE_LIMIT);
+fn use_queue(
+    service: &Arc<Service>,
+    progress: &Arc<Progress>,
+) -> mpsc::SyncSender<Arc<UseIdentity>> {
+    let (tx, rx) = mpsc::sync_channel::<Arc<UseIdentity>>(USE_QUEUE_LIMIT);
     let service = Arc::clone(service);
     let progress = Arc::clone(progress);
     std::thread::spawn(move || {
-        while let Ok(body) = rx.recv() {
+        while let Ok(identity) = rx.recv() {
+            let (key, signature, proof_hash) = identity.as_ref();
             let _ = service.api(
                 "POST",
                 "/v1/passes:use",
-                body,
-                Instant::now() + CALL_TIMEOUT,
+                json!({"key":key, "signature":signature, "proof_hash":proof_hash}),
+                // The service has a 25-second deadline for protecting shared files.
+                Instant::now() + Duration::from_secs(25),
             );
             if let Ok(mut counts) = progress.counts.lock() {
+                // A later skip may refresh this proof again, even if this delivery failed.
+                counts.uses_in_flight.remove(&identity);
                 counts.uses_done += 1;
                 progress.changed.notify_all();
             }
@@ -1232,18 +1248,16 @@ fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: Stri
         return failure("unavailable", "relay is stopping");
     }
     let identity = (key, signature, proof_hash);
-    if !counts.uses.contains(&identity) {
-        if counts.uses.len() >= MAX_PASS_USES
-            || counts.queued - counts.done >= USE_QUEUE_LIMIT as u64
-        {
+    if !counts.uses_in_flight.contains(&identity) {
+        if counts.queued - counts.done >= USE_QUEUE_LIMIT as u64 {
             return failure("unavailable", "use queue limit exceeded");
         }
-        let (key, signature, proof_hash) = &identity;
-        let body = json!({"key":key, "signature":signature, "proof_hash":proof_hash});
-        if server.uses.try_send(body).is_err() {
+        let identity = Arc::new(identity);
+        if server.uses.try_send(Arc::clone(&identity)).is_err() {
             return failure("unavailable", "use queue is full or unavailable");
         }
-        counts.uses.insert(identity);
+        counts.uses_in_flight.insert(identity);
+        counts.uses_queued += 1;
     }
     Response::Queued {
         instance_id: server.instance_id.clone(),
@@ -1392,7 +1406,6 @@ fn work_queue(
     progress: Arc<Progress>,
     blob_states: Arc<Mutex<HashMap<String, bool>>>,
 ) {
-    let mut legacy_publish = false;
     while let Ok(work) = rx.recv() {
         let is_publish = matches!(&work, Work::Publish { .. });
         let mut published = false;
@@ -1416,7 +1429,7 @@ fn work_queue(
                 }) {
                     Err("an earlier blob failed")
                 } else {
-                    let result = service.publish(envelope, required_blobs, &mut legacy_publish);
+                    let result = service.publish(envelope, required_blobs);
                     published = result.is_ok();
                     result
                 }
@@ -1472,17 +1485,11 @@ fn flush(server: &Server, ms: u64) -> Response {
         return failure("unavailable", "publish queue unavailable");
     };
     let target = counts.queued;
-    let uses = counts.uses.len();
-    // Give notices a bounded chance to drain before stop. Only real deliveries
-    // count in the snapshot, even when the caller has no time left to wait.
-    let use_deadline = deadline.min(Instant::now() + CALL_TIMEOUT);
+    // Each worker drains the work it had accepted at the start of this flush.
+    // Notices share the caller's deadline but never affect the delivery verdict.
+    let uses = counts.uses_queued;
     while counts.done < target || counts.uses_done < uses {
-        let until = if counts.done < target {
-            deadline
-        } else {
-            use_deadline
-        };
-        let remaining = until.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
@@ -2465,6 +2472,52 @@ mod tests {
         assert_eq!(flush(&server, 3000), flushed(&server, 0, 0, 0, 0, 0));
         let request = service.join().unwrap();
         assert!(request.starts_with(b"POST /v1/passes:use "));
+    }
+
+    #[test]
+    fn flush_drains_distinct_slow_uses_while_publication_proceeds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = fixture(format!("http://{}", listener.local_addr().unwrap()));
+        let notice = |hash: &str| {
+            let pass = envelope();
+            assert_eq!(
+                enqueue_use(&server, pass.key, pass.signature, hash.repeat(64)),
+                queued(&server)
+            );
+        };
+        notice("1");
+        let (mut first, _) = listener.accept().unwrap();
+        assert!(read_request(&mut first).starts_with(b"POST /v1/passes:use "));
+        notice("1"); // Already in flight.
+        notice("2");
+        assert_eq!(
+            enqueue(&server, publication(&server, envelope(), Vec::new())),
+            queued(&server)
+        );
+        let (mut publish, _) = listener.accept().unwrap();
+        assert!(read_request(&mut publish).starts_with(b"PUT /v1/passes "));
+        let success = b"HTTP/1.1 204 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        publish.write_all(success).unwrap();
+
+        // Each request fits its timeout; together they need more than one.
+        let service = std::thread::spawn(move || {
+            let delay = CALL_TIMEOUT * 3 / 5;
+            std::thread::sleep(delay);
+            first.write_all(success).unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            assert_eq!(
+                request_body(&read_request(&mut second))["proof_hash"],
+                "2".repeat(64)
+            );
+            std::thread::sleep(delay);
+            second.write_all(success).unwrap();
+        });
+        assert_eq!(flush(&server, 10_000), flushed(&server, 1, 1, 0, 0, 0));
+        let counts = server.progress.counts.lock().unwrap();
+        assert_eq!((counts.uses_queued, counts.uses_done), (2, 2));
+        assert!(counts.uses_in_flight.is_empty());
+        drop(counts);
+        service.join().unwrap();
     }
 
     #[test]

@@ -94,7 +94,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	allowed, err := h.Index.Allow(ctx, id.Tenant, now)
+	allow := h.Index.Allow
+	if r.URL.Path == "/v1/passes:use" {
+		allow = h.Index.AllowUse
+	}
+	allowed, err := allow(ctx, id.Tenant, now)
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
@@ -265,13 +269,6 @@ func (h *Handler) verifyProof(ctx context.Context, repo string, env *Envelope) e
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	exists, err := h.Blobs.Exists(ctx, repo, env.Pathset.BlobHash)
-	if err != nil {
-		return err
-	}
-	if !exists {
-		return ErrNotFound
-	}
 	proof, err := h.Blobs.Read(ctx, repo, env.ProofHash, MaxBlobSize)
 	if err != nil {
 		return err
@@ -441,23 +438,24 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			bad(w)
 			return
 		}
-		if wire.Blobs != nil && !env.trackBlobs(wire.Blobs, proof, pathset) {
+		hashes := env.trackBlobs(wire.Blobs, proof, pathset)
+		if hashes == nil {
 			bad(w)
 			return
 		}
-		if h.Sealed {
-			for _, address := range []string{pathset, proof} {
-				exists, err := h.Blobs.Exists(ctx, repo, address)
-				if err != nil {
-					replyError(w, err)
-					return
-				}
-				if !exists {
-					replyError(w, ErrNotFound)
-					return
-				}
+		if !h.Sealed {
+			if err := h.verifyProof(ctx, repo, &env); err != nil {
+				replyError(w, err)
+				return
 			}
-		} else if err := h.verifyProof(ctx, repo, &env); err != nil {
+		}
+		// Probes only bridge the upload. Protect this publication even if
+		// the upload ran on another revision or crossed a UTC boundary.
+		env.protected = now.Add(env.idle)
+		if len(hashes) > maxRenewableBlobs {
+			env.protected = now.Add(Retention)
+		}
+		if err := h.retainAll(ctx, repo, hashes, env.protected); err != nil {
 			replyError(w, err)
 			return
 		}
@@ -500,7 +498,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
-		exists, err := h.Blobs.Retain(ctx, repo, req.Hash, now.Add(idleWindow(h.Idle)))
+		exists, err := h.Blobs.Retain(ctx, repo, req.Hash, now.Add(uploadBridge))
 		if err != nil {
 			replyError(w, err)
 			return
@@ -536,7 +534,7 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 		if errors.Is(err, ErrNotFound) {
 			// A promoted object stays idempotent after its reservation expires.
 			var exists bool
-			exists, err = h.Blobs.Retain(ctx, repo, req.Hash, now.Add(idleWindow(h.Idle)))
+			exists, err = h.Blobs.Retain(ctx, repo, req.Hash, now.Add(uploadBridge))
 			if err == nil && !exists {
 				err = ErrNotFound
 			}

@@ -30,6 +30,6 @@ module "passes" {
   commit_sha     = var.commit_sha
   enabled        = var.passes_enabled
   sealed         = true
-  idle_days      = 5
+  idle_days      = 7
   repositories   = var.passes_repositories
 }

@@ -765,7 +765,7 @@ fn real_relay_roundtrips_verified_blobs_and_pass_index() {
 }
 
 #[test]
-fn legacy_publish_retry_and_missing_use_route_leave_flush_counts_intact() {
+fn legacy_publish_retry_recovers_after_an_upgrade_on_the_same_relay() {
     let service = FakeService::with_sealing(true);
     service.reject_blobs.store(400, Ordering::Release);
     service.use_status.store(404, Ordering::Release);
@@ -780,28 +780,30 @@ fn legacy_publish_retry_and_missing_use_route_leave_flush_counts_intact() {
     };
     let (_, hash, _) = fixture.queue_pass();
     flush(1);
-    fixture.queue_pass();
-    flush(2);
-    // Only the first publish probes for support. Both legacy envelopes are sealed.
-    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 3);
-    let published = service.published_passes.lock().unwrap();
-    assert_eq!(published.len(), 2);
-    assert!(published.iter().all(|pass| pass.get("blobs").is_none()));
-    let signature = &published[0]["signature"];
+    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 2);
+    let legacy = service.published_passes.lock().unwrap()[0].clone();
+    assert!(legacy.get("blobs").is_none());
+    let signature = &legacy["signature"];
     let notice = json!({"op":"use", "key":"key", "signature":signature, "proof_hash":hash});
     assert_eq!(fixture.request(notice.clone())["type"], "queued");
-    assert_eq!(fixture.request(notice.clone())["type"], "queued");
-    let mut other = notice;
-    other["proof_hash"] = json!("9".repeat(64));
-    assert_eq!(fixture.request(other)["type"], "queued");
+    flush(1);
+    assert_eq!(service.use_requests.lock().unwrap().len(), 1);
+
+    service.reject_blobs.store(0, Ordering::Release);
+    service.use_status.store(204, Ordering::Release);
+    fixture.queue_pass();
     flush(2);
-    let uses = service.use_requests.lock().unwrap();
-    assert_eq!(uses.len(), 2);
+    assert_eq!(service.pass_publish_requests.load(Ordering::Acquire), 3);
+    let upgraded = service.published_passes.lock().unwrap()[1].clone();
+    assert_eq!(upgraded["key"], legacy["key"]);
+    assert_eq!(upgraded["blobs"].as_array().unwrap().len(), 2);
+    assert_eq!(fixture.request(notice)["type"], "queued");
+    flush(2);
+    let expected = json!({"key":legacy["key"], "signature":signature, "proof_hash":hash});
     assert_eq!(
-        uses[0],
-        json!({"key":published[0]["key"], "signature":signature, "proof_hash":hash})
+        *service.use_requests.lock().unwrap(),
+        [expected.clone(), expected]
     );
-    assert_eq!(uses[1]["proof_hash"], "9".repeat(64));
 }
 
 #[test]
@@ -1133,7 +1135,9 @@ fn fixed_token_replays_logs_and_outputs_in_cold_stores() {
         .unwrap()
         .clone()
         .expect("published log");
-    for root in &roots[1..3] {
+    // The first skip's notice fails. A later skip of the same proof must retry.
+    for (root, status) in roots[1..3].iter().zip([503, 204]) {
+        service.use_status.store(status, Ordering::Release);
         let result = run(root);
         assert!(
             result.status.success(),
@@ -1144,6 +1148,15 @@ fn fixed_token_replays_logs_and_outputs_in_cold_stores() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("captured stderr"));
         assert_eq!(result.stdout, b"captured stdout\n");
         assert_eq!(fs::read(root.join("output/file")).unwrap(), b"payload");
+        let flush = fixture.cli().args(["relay", "flush"]).output().unwrap();
+        assert!(flush.status.success(), "{flush:?}");
+        assert!(String::from_utf8_lossy(&flush.stdout)
+            .contains("queued 1, published 1, failed 0, pending 0"));
+    }
+    {
+        let uses = service.use_requests.lock().unwrap();
+        assert_eq!(uses.len(), 2);
+        assert_eq!(uses[0], uses[1]);
     }
     *service.corrupt.lock().unwrap() = Some(log_hash);
     fixture.restart(&service.origin);

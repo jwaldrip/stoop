@@ -34,8 +34,14 @@ func checkIdleObjects(t *testing.T, db *firestore.Client, storage *GCS, start ti
 		Blobs []string `json:"blobs"`
 	}{env, []string{env.ProofHash, env.Pathset.BlobHash}}
 	idleRequest(t, h, "110", "PUT", "/v1/passes", body, 204)
+	for _, address := range body.Blobs {
+		if !blobs.retained["110/"+address].Equal(start.Add(5 * day)) {
+			t.Fatalf("publication did not retain %s: %v", address, blobs.retained)
+		}
+	}
 	now = start.Add(5 * time.Minute)
 	idleRequest(t, h, "110", "PUT", "/v1/passes", body, 204)
+	clear(blobs.retained)
 	now = start.Add(day + time.Hour)
 	idleRequest(t, h, "110", "POST", "/v1/pathsets", map[string]string{"key": env.Key}, 200)
 	idleRequest(t, h, "110", "POST", "/v1/passes:candidates", map[string]string{"key": env.Key}, 200)
@@ -50,17 +56,24 @@ func checkIdleObjects(t *testing.T, db *firestore.Client, storage *GCS, start ti
 	use := Usage{Key: env.Key, Signature: env.Signature, ProofHash: env.ProofHash}
 	idleRequest(t, h, "110", "POST", "/v1/passes:use", use, 204)
 	readIdleRow(t, ref, &row)
-	until := now.Add(5 * day)
-	if !row.ExpireAt.Equal(until) || !blobs.retained["110/"+env.ProofHash].Equal(until) || !blobs.retained["110/"+env.Pathset.BlobHash].Equal(until) {
-		t.Fatalf("storage and pass deadlines differ: %v %v", row.ExpireAt, blobs.retained)
+	hard := start.Add(Retention)
+	if !row.ExpireAt.Equal(now.Add(5*day)) || !blobs.retained["110/"+env.ProofHash].Equal(hard) || !blobs.retained["110/"+env.Pathset.BlobHash].Equal(hard) {
+		t.Fatalf("use failed to protect through ceiling: %v %v", row.ExpireAt, blobs.retained)
 	}
+	clear(blobs.retained)
 	now = now.Add(time.Hour)
+	h.Idle = 0
+	idleRequest(t, h, "110", "POST", "/v1/passes:use", use, 204)
+	readIdleRow(t, ref, &row)
+	if !row.ExpireAt.Equal(hard) || len(blobs.retained) != 0 {
+		t.Fatalf("rollback refreshed already covered objects or exceeded the ceiling: %v %v", row.ExpireAt, blobs.retained)
+	}
 	idleRequest(t, h, "110", "POST", "/v1/blobs:missing", map[string]any{"hash": env.ProofHash, "size": 1}, 200)
 	idleRequest(t, h, "110", "POST", "/v1/blobs:finalize", map[string]string{"hash": env.Pathset.BlobHash}, 204)
 	idleRequest(t, h, "110", "POST", "/v1/blobs:finalize", map[string]string{"hash": idleHash(999)}, 404)
 	for _, address := range body.Blobs {
-		if !blobs.retained["110/"+address].Equal(now.Add(5 * day)) {
-			t.Fatalf("reused object %s was not renewed: %v", address, blobs.retained)
+		if !blobs.retained["110/"+address].Equal(now.Add(day)) {
+			t.Fatalf("reused object %s did not get the short bridge: %v", address, blobs.retained)
 		}
 	}
 }
@@ -81,7 +94,7 @@ func TestIdlePassEmulator(t *testing.T) {
 	}
 	defer db.Close()
 	store := &Firestore{Client: db}
-	start := time.Now().UTC().Truncate(time.Second)
+	start := time.Now().UTC().Truncate(day).Add(time.Hour)
 	now := start
 	objects := map[string][]byte{}
 	for i := 6; i < 30; i++ {
@@ -131,9 +144,14 @@ func TestIdlePassEmulator(t *testing.T) {
 		hashes[0], hashes[1] = idleHash(6+n*3), idleHash(7)
 		for i := 2; i < len(hashes); i++ {
 			hashes[i] = idleHash(100 + n*len(hashes) + i)
+			objects[hashes[i]] = nil
 		}
 		large["blobs"], large["proof_hash"], large["sealed_proof"] = hashes, idleHash(51+n), hashes[0]
+		clear(blobs.retained)
 		put(large)
+		if len(blobs.retained) != maxTrackedBlobs {
+			t.Fatalf("published %d of %d objects", len(blobs.retained), maxTrackedBlobs)
+		}
 	}
 	big := check(large["signature"].(string), initial, hard)
 	if len(big.Producers) != 1 {
@@ -142,7 +160,7 @@ func TestIdlePassEmulator(t *testing.T) {
 	for _, id := range []string{big.Manifest, big.Producers[0].Manifest} {
 		var m storedManifest
 		readIdleRow(t, key.Collection("passes").Doc(big.Pass.Signature).Collection("passes").Doc(id), &m)
-		if len(m.Blobs) != maxTrackedBlobs*32 || !m.ExpireAt.Equal(initial) {
+		if len(m.Blobs) != maxTrackedBlobs*32 || !m.ExpireAt.Equal(initial) || !m.ProtectedUntil.Equal(hard) {
 			t.Fatalf("incomplete manifest: %d, %v", len(m.Blobs), m.ExpireAt)
 		}
 	}
@@ -185,6 +203,7 @@ func TestIdlePassEmulator(t *testing.T) {
 			rotated = row.Producers[0].Manifest
 		}
 	}
+	clear(blobs.retained)
 	page := idleRequest(t, h, "100", "POST", "/v1/passes:candidates", map[string]string{"key": use.Key}, 200)
 	if bytes.Contains(page.Body.Bytes(), []byte("manifest")) || bytes.Contains(page.Body.Bytes(), []byte("retain_until")) || bytes.Contains(page.Body.Bytes(), []byte(idleHash(27))) {
 		t.Fatal("internal retention state escaped in candidates")
@@ -193,7 +212,7 @@ func TestIdlePassEmulator(t *testing.T) {
 	alt.ProofHash = idleHash(100)
 	post("/v1/passes:use", alt, 404)
 	if len(blobs.retained) != 0 {
-		t.Fatal("lookup, duplicate or ineligible use refreshed files")
+		t.Fatal("lookup or ineligible use refreshed files")
 	}
 	alt.ProofHash = idleHash(107)
 	manifest := ref.Collection("passes").Doc(first.Manifest)
@@ -212,31 +231,53 @@ func TestIdlePassEmulator(t *testing.T) {
 	check(use.Signature, initial, hard)
 	checkPathset(initial)
 	objects[idleHash(8)] = nil
+	blobs.err = context.DeadlineExceeded
+	post("/v1/passes:use", alt, 503)
+	blobs.err = nil
+	check(use.Signature, initial, hard)
+	checkPathset(initial)
 	clear(blobs.retained)
 	post("/v1/passes:use", alt, 204)
 	until := now.Add(5 * day)
 	row := check(use.Signature, until, hard)
 	checkPathset(until)
-	if len(blobs.retained) != 17 || !blobs.retained["100/"+idleHash(8)].Equal(until) || !blobs.retained["100/"+idleHash(27)].Equal(until) || !blobs.retained["100/"+idleHash(20)].IsZero() {
+	// Only the original winner lacks coverage for this date. Its alternates
+	// were published a day later and already have it.
+	if len(blobs.retained) != 3 || !blobs.retained["100/"+idleHash(8)].Equal(hard) {
 		t.Fatalf("wrong dependency set: %v", blobs.retained)
 	}
 	for id, want := range map[string]time.Time{first.Manifest: until, row.Producers[0].Manifest: until, rotated: initial} {
 		var m storedManifest
 		readIdleRow(t, ref.Collection("passes").Doc(id), &m)
-		if !m.ExpireAt.Equal(want) {
-			t.Fatalf("manifest %s expiry %v want %v", id, m.ExpireAt, want)
+		if !m.ExpireAt.Equal(want) || (id == first.Manifest && !m.ProtectedUntil.Equal(hard)) {
+			t.Fatalf("manifest %s expiry %v want %v, coverage %v", id, m.ExpireAt, want, m.ProtectedUntil)
 		}
+	}
+	clear(blobs.retained)
+	largeUse := Usage{Key: use.Key, Signature: big.Pass.Signature, ProofHash: big.Pass.ProofHash}
+	post("/v1/passes:use", largeUse, 204)
+	check(largeUse.Signature, until, hard)
+	now = now.Add(time.Hour)
+	post("/v1/passes:use", use, 204)
+	check(use.Signature, now.Add(5*day), hard)
+	if len(blobs.retained) != 0 {
+		t.Fatalf("large or same-day use renewed %d protected objects", len(blobs.retained))
 	}
 	now = start.Add(3 * day)
 	sibling := sealedPublication(now)
 	sibling["signature"] = "s-" + idleHash(80)
 	put(sibling)
+	clear(blobs.retained)
 	post("/v1/passes:use", use, 204)
 	check(use.Signature, hard, hard)
+	if len(blobs.retained) != 15 || !blobs.retained["100/"+idleHash(27)].Equal(hard) ||
+		!blobs.retained["100/"+idleHash(8)].IsZero() || !blobs.retained["100/"+idleHash(20)].IsZero() {
+		t.Fatalf("use did not renew just the seven live alternates: %v", blobs.retained)
+	}
 	checkPathset(now.Add(5 * day)) // sibling lives longer
 	other := use
 	other.Signature = sibling["signature"].(string)
-	now = now.Add(time.Hour)
+	now = now.Add(day)
 	// A contradiction arriving while storage is being renewed wins.
 	err = store.Use(ctx, "100", other, func(_ map[string]struct{}, _ time.Time) error {
 		return store.Contradict(ctx, "100", other.Key, other.Signature, Origin{RunID: "22", RunAttempt: 1}, now)
@@ -255,9 +296,9 @@ func TestIdlePassEmulator(t *testing.T) {
 	put(sibling)
 	post("/v1/passes:use", veto, 409)
 	check(veto.Signature, now.Add(Retention), now.Add(Retention))
-	now = initial
+	now = until
 	clear(blobs.retained)
-	post("/v1/passes:use", Usage{Key: use.Key, Signature: big.Pass.Signature, ProofHash: big.Pass.ProofHash}, 404)
+	post("/v1/passes:use", largeUse, 404)
 	page = idleRequest(t, h, "100", "POST", "/v1/passes:candidates", map[string]string{"key": use.Key}, 200)
 	if bytes.Contains(page.Body.Bytes(), []byte(big.Pass.Signature)) || !bytes.Contains(page.Body.Bytes(), []byte(use.Signature)) || len(blobs.retained) != 0 {
 		t.Fatal("idle pass remained usable or hid the refreshed pass")
@@ -287,4 +328,51 @@ func TestIdlePassEmulator(t *testing.T) {
 		t.Fatalf("use resurrected a pass that expired during retention: %v", err)
 	}
 	check(use.Signature, now, now.Add(2*day))
+
+	h.Idle = 0
+	put(fresh)
+	rollbackExpiry := now.Add(Retention)
+	check(use.Signature, rollbackExpiry, rollbackExpiry)
+	if !blobs.retained["100/"+idleHash(8)].Equal(rollbackExpiry) {
+		t.Fatal("rollback did not protect the new publication for seven days")
+	}
+	h.Idle = 5 * day
+	now = now.Add(day)
+	fresh["proof_hash"], fresh["sealed_proof"] = idleHash(80), idleHash(10)
+	fresh["blobs"] = []string{idleHash(10), idleHash(7)}
+	put(fresh)
+	if got := check(use.Signature, rollbackExpiry, rollbackExpiry); len(got.Producers) != 0 {
+		t.Fatal("shorter revision attached an underprotected producer")
+	}
+
+	// Exercise the largest renewable set: eight full manifests sharing
+	// only their pathset. A second extension needs no storage requests.
+	batch := sealedPublication(now)
+	batch["signature"] = "s-" + idleHash(900)
+	for n := range 8 {
+		hashes := make([]string, 1024)
+		hashes[0] = idleHash(7)
+		for i := 1; i < len(hashes); i++ {
+			hashes[i] = idleHash(20000 + n*len(hashes) + i)
+			objects[hashes[i]] = nil
+		}
+		batch["blobs"], batch["proof_hash"], batch["sealed_proof"] = hashes, idleHash(901+n), hashes[1]
+		put(batch)
+	}
+	batchUse := Usage{Key: use.Key, Signature: batch["signature"].(string), ProofHash: idleHash(908)}
+	batchHard := now.Add(Retention)
+	clear(blobs.retained)
+	now = now.Add(day)
+	post("/v1/passes:use", batchUse, 204)
+	check(batchUse.Signature, now.Add(5*day), batchHard)
+	if len(blobs.retained) != 8*1023+1 {
+		t.Fatalf("renewed %d unique dependencies at the limit", len(blobs.retained))
+	}
+	clear(blobs.retained)
+	now = now.Add(day)
+	post("/v1/passes:use", batchUse, 204)
+	check(batchUse.Signature, batchHard, batchHard)
+	if len(blobs.retained) != 0 {
+		t.Fatalf("repeated %d renewals despite hard coverage", len(blobs.retained))
+	}
 }

@@ -51,7 +51,8 @@ type sealedIndex struct {
 	reservedSize, quota int64
 }
 
-func (i *sealedIndex) Allow(context.Context, string, time.Time) (bool, error) { return true, nil }
+func (i *sealedIndex) Allow(context.Context, string, time.Time) (bool, error)    { return true, nil }
+func (i *sealedIndex) AllowUse(context.Context, string, time.Time) (bool, error) { return true, nil }
 func (i *sealedIndex) Publish(_ context.Context, _ string, env Envelope, _ Origin, _ time.Time) error {
 	i.published++
 	i.last = env
@@ -74,13 +75,9 @@ type sealedBlobs struct {
 	digest  string
 }
 
-func (b *sealedBlobs) Exists(_ context.Context, repo, hash string) (bool, error) {
+func (b *sealedBlobs) Retain(_ context.Context, repo, hash string, _ time.Time) (bool, error) {
 	_, ok := b.objects[repo][hash]
 	return ok, nil
-}
-
-func (b *sealedBlobs) Retain(ctx context.Context, repo, hash string, _ time.Time) (bool, error) {
-	return b.Exists(ctx, repo, hash)
 }
 
 func (b *sealedBlobs) Missing(context.Context, string, string, UploadReservation) (SignedURL, error) {

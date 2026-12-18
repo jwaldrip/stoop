@@ -63,6 +63,7 @@ type Envelope struct {
 	logConfirmed  bool
 	sealed        bool
 	idle          time.Duration
+	protected     time.Time
 	manifest      string
 	blobs         []byte
 }
@@ -109,6 +110,7 @@ type UploadReservation struct {
 }
 type Index interface {
 	Allow(context.Context, string, time.Time) (bool, error)
+	AllowUse(context.Context, string, time.Time) (bool, error)
 	Pathsets(context.Context, string, string, string, time.Time) (PathsetPage, error)
 	Candidates(context.Context, string, string, string, time.Time) (CandidatePage, error)
 	Find(context.Context, string, string, []Probe, time.Time) ([]Pass, error)
@@ -124,7 +126,6 @@ type SignedURL struct {
 	Headers map[string]string `json:"headers"`
 }
 type Blobs interface {
-	Exists(context.Context, string, string) (bool, error)
 	Retain(context.Context, string, string, time.Time) (bool, error)
 	Missing(context.Context, string, string, UploadReservation) (SignedURL, error)
 	Finalize(context.Context, string, string, UploadReservation) error

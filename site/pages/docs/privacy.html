@@ -91,7 +91,7 @@
 
 <h2 id="passes">Shared passes</h2>
 <p>In the closed GitHub Actions pilot, runners encrypt proofs, path lists, saved outputs and replay logs before sending them to Stoop. The service receives repository identity, timing, hashes and pass index information. It cannot decrypt the objects without the repository's CI key. Treat every job with that key or access to its relay as trusted.</p>
-<p>The relay reports which shared pass a skip used. The service keeps references to its encrypted files so it can retain files that another pass still needs. New managed passes <a href="ci.html#service-limits">expire after five idle days</a>. Firestore and Cloud Storage remove expired data asynchronously.</p>
+<p>The relay reports which shared pass a skip used. The service keeps references to encrypted files so it can retain files another pass still needs. Passes <a href="ci.html#service-limits">expire when idle</a>. Firestore and Cloud Storage remove expired data asynchronously.</p>
 <p>Local job files remain plaintext and processes running as the job user can use the relay socket. Keep the key in the scoped action step, not in wrapped commands, logs or job-wide environment. The managed action disables Actions caches and peer artifacts, and does not fall back to plaintext sharing. Metrics and opted-in history remain separate.</p>
 <p>A customer-operated pass service is also available. Its storage holds proofs, path lists, output files and logs under the operator's control; the plaintext relay refuses Stoop-operated origins. Actions cache and artifact relay payloads have their own <a href="ci.html#artifact-privacy">plaintext access rules</a>.</p>
 <h2 id="provider">Hosting and request metadata</h2>

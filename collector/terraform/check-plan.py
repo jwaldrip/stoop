@@ -270,7 +270,7 @@ def check_pass_run(after, change, project, plan):
         "PASSES_ORIGIN": f"https://stoop-passes-{number}.us-central1.run.app",
         "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{project}.iam.gserviceaccount.com",
         "PASSES_REPOSITORIES": encoded_quotas,
-        "PASSES_IDLE_DAYS": "5",
+        "PASSES_IDLE_DAYS": "7",
         "PASSES_ENABLED": str(enabled).lower(),
         "PASSES_SEALED": "true",
     }

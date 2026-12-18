@@ -33,7 +33,7 @@ output "pass_origin" { value = module.passes.origin }
 
 Supply `repositories` and `ci_issuers` as input values, for example in a `.tfvars` file. Keep only the projects and providers you use. GitHub needs no issuer entry. Use `ci_issuers = {}` for GitHub alone. With direct service configuration the corresponding variables are `PASSES_REPOSITORIES` (keys mapped to byte quotas or `null`) and `PASSES_PROVIDERS` (JSON objects as below).
 
-Set `idle_days` in the passes module or `PASSES_IDLE_DAYS` directly on the service to a whole number from 1 through 7. Self-hosted deployments default to 7. The managed service uses 5.
+Set `idle_days` in the passes module or `PASSES_IDLE_DAYS` directly on the service to a whole number from 1 through 7. Self-hosted deployments default to 7.
 
 ```hcl
 ci_issuers = {
@@ -91,6 +91,8 @@ The service stops serving an idle pass at its expiry, even while Firestore is st
 Passes published before the upgrade keep their existing deadline. Starting with 0.21.5, the relay sends up to 8,192 object references per publication. Larger sets still publish without a reference list. If any retained producer lacks a complete list, or a referenced file is missing, the service keeps the previous deadline rather than extending a pass beyond its files.
 
 Keep both bucket rules in place. Staging objects age out after one day. Cloud Storage removes verified objects asynchronously based on their custom time. The service sets this timestamp to cover the idle period and advances it when a live reference needs the file longer. Shared files can outlive an individual pass. Neither Firestore nor Cloud Storage guarantees immediate physical deletion.
+
+Deploy the renewal-capable image at seven days and verify it serves all traffic before shortening the window. That gives the next deployment a safe rollback revision. To roll back the policy, restore seven days on a renewal-capable revision through CI. Never send traffic to older code that cannot renew a reused file while shortened deadlines remain in storage. If that code is necessary, disable sharing first and keep it disabled for at least eight UTC date boundaries after the last shortened write. Verify the disabled route returns HTTP 410.
 
 An empty bucket, empty Firestore collections, and a Cloud Run service with zero instances incur no storage or idle-instance charge. Uploads, Firestore operations, request handling, and retained bytes are billed under [Cloud Storage](https://cloud.google.com/storage/pricing), [Firestore](https://cloud.google.com/firestore/pricing), and [Cloud Run](https://cloud.google.com/run/pricing) pricing. The fake GCS emulator does not validate signed URL signatures or XML precondition headers. The tests adapt the header to an emulator precondition; production GCS and IAM enforcement remain unproven until owner setup, `passes-verify`, and a live probe.
 

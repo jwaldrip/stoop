@@ -17,7 +17,7 @@ type repairBlobs struct {
 	blobs map[string][]byte
 }
 
-func (b *repairBlobs) Exists(_ context.Context, _, hash string) (bool, error) {
+func (b *repairBlobs) Retain(_ context.Context, _, hash string, _ time.Time) (bool, error) {
 	_, ok := b.blobs[hash]
 	return ok, nil
 }
@@ -91,7 +91,7 @@ func TestLogRepairThroughHandler(t *testing.T) {
 		if object != nil {
 			data[logHash] = object
 		}
-		h := &Handler{Enabled: true, Verifier: testVerifier{&now}, Index: index, Blobs: &repairBlobs{blobs: data}, Allowlist: map[string]int64{"42": RepoQuota}, Now: func() time.Time { return now }}
+		h := &Handler{Enabled: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: index, Blobs: &repairBlobs{blobs: data}, Allowlist: map[string]int64{"42": RepoQuota}, Now: func() time.Time { return now }}
 		body, e := json.Marshal(env)
 		if e != nil {
 			t.Fatal(e)
@@ -147,6 +147,16 @@ func TestLogRepairThroughHandler(t *testing.T) {
 			}
 		})
 	}
+	t.Run("repair cannot shorten coverage", func(t *testing.T) {
+		old := original
+		old.ExpireAt = now.Add(6 * day)
+		e := env
+		e.RepairLogless = true
+		w, i := run(e, valid, []byte("log"), old)
+		if w.Code != 204 || i.old.Pass.ProofHash != oldHash || i.old.LogVerified != nil || !i.old.ExpireAt.Equal(old.ExpireAt) {
+			t.Fatalf("status=%d record=%+v", w.Code, i.old)
+		}
+	})
 	t.Run("contested remains vetoed", func(t *testing.T) {
 		old := original
 		old.Pass.ContestedBy = &Origin{RunID: "3", RunAttempt: 1}

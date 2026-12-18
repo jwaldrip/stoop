@@ -52,10 +52,18 @@ func (s *Firestore) key(repo, key string) *firestore.DocumentRef {
 	return s.repo(repo).Collection("keys").Doc(key)
 }
 
-// Allow uses a shared token bucket, so overlapping Cloud Run revisions and
-// cold starts do not each reset the repository's request budget.
 func (s *Firestore) Allow(ctx context.Context, repo string, now time.Time) (bool, error) {
-	ref := s.repo(repo).Collection("quota").Doc("rate")
+	return s.allow(ctx, repo, "rate", now)
+}
+
+// AllowUse cannot spend tokens needed by reads, publications or vetoes.
+func (s *Firestore) AllowUse(ctx context.Context, repo string, now time.Time) (bool, error) {
+	return s.allow(ctx, repo, "use_rate", now)
+}
+
+// Each bucket is shared across Cloud Run revisions and cold starts.
+func (s *Firestore) allow(ctx context.Context, repo, bucketID string, now time.Time) (bool, error) {
+	ref := s.repo(repo).Collection("quota").Doc(bucketID)
 	type bucket struct {
 		Tokens float64   `firestore:"tokens"`
 		Last   time.Time `firestore:"last"`
@@ -351,6 +359,11 @@ func notFound(err error) bool { return status.Code(err) == codes.NotFound }
 // an accepted proof gets a manifest; neither operation resets the deadline.
 func publishDuplicateUpdates(old storedPass, env Envelope, origin Origin, duration *int64) ([]firestore.Update, bool, error) {
 	updates := []firestore.Update{{Path: "duration_ms", Value: duration}}
+	// A duplicate can come from a revision with a shorter idle window.
+	// Its files must cover the current pass before we advertise them.
+	if env.protected.Before(old.ExpireAt) {
+		return updates, false, nil
+	}
 	if old.RetainUntil == nil {
 		env.manifest = ""
 	}
@@ -359,10 +372,18 @@ func publishDuplicateUpdates(old storedPass, env Envelope, origin Origin, durati
 		if err != nil {
 			return nil, false, err
 		}
-		if changed {
-			updates = append(updates, firestore.Update{Path: "producers", Value: producers})
+		if !changed {
+			return updates, false, nil
 		}
-		return updates, changed && env.manifest != "", nil
+		updates = append(updates, firestore.Update{Path: "producers", Value: producers})
+		// Multiple runs can share one manifest. Replacing it would lose
+		// protection already recorded by an earlier skip.
+		for _, prior := range old.Producers {
+			if prior.Manifest == env.manifest {
+				return updates, false, nil
+			}
+		}
+		return updates, env.manifest != "" && env.manifest != old.Manifest, nil
 	}
 	if env.RepairLogless && env.logConfirmed && old.LogVerified == nil && old.Pass.ContestedBy == nil &&
 		old.Pathset == env.Pathset.ID && old.Content == env.Content {
@@ -373,7 +394,7 @@ func publishDuplicateUpdates(old storedPass, env Envelope, origin Origin, durati
 		if old.Manifest != env.manifest {
 			updates = append(updates, firestore.Update{Path: "manifest", Value: env.manifest})
 		}
-		return updates, env.manifest != "", nil
+		return updates, env.manifest != "" && env.manifest != old.Manifest, nil
 	}
 	return updates, false, nil
 }
@@ -459,11 +480,12 @@ func (s *Firestore) Publish(ctx context.Context, repo string, env Envelope, orig
 		}
 		if contestedBy != nil {
 			item.ExpireAt = ceiling
+			item.Manifest = ""
 		}
 		if err := keepPathset(tx, key, env.Pathset, now, item.ExpireAt); err != nil {
 			return err
 		}
-		if env.manifest != "" {
+		if item.Manifest != "" {
 			if err := env.saveManifest(tx, passRef, item); err != nil {
 				return err
 			}

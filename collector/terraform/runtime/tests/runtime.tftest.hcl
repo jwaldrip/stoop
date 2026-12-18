@@ -183,8 +183,8 @@ run "hosted_repository_upload_limits" {
     error_message = "Each approved hosted repository must have its own 50 GB upload allowance."
   }
   assert {
-    condition     = module.passes[0].idle_days_env == "5"
-    error_message = "The hosted service must expire passes after five days without a skip."
+    condition     = module.passes[0].idle_days_env == "7"
+    error_message = "Keep the full lifetime until the rollback revision can renew shared files."
   }
 }
 

@@ -45,7 +45,7 @@ func TestSealedDuplicateProducersMergeAndRead(t *testing.T) {
 		Pass:    Pass{Signature: sig, ProofHash: hash(4), Origin: primary},
 		Pathset: path.ID, Content: content, ExpireAt: now.Add(Retention),
 	}
-	env := Envelope{Pathset: path, Content: content, sealed: true}
+	env := Envelope{Pathset: path, Content: content, sealed: true, protected: old.ExpireAt}
 	apply := func(env Envelope, origin Origin) bool {
 		t.Helper()
 		updates, _, err := publishDuplicateUpdates(old, env, origin, nil)
@@ -63,6 +63,11 @@ func TestSealedDuplicateProducersMergeAndRead(t *testing.T) {
 			}
 		}
 		return changed
+	}
+	short := env
+	short.ProofHash, short.protected = hash(999), old.ExpireAt.Add(-time.Second)
+	if apply(short, Origin{RunID: "short", RunAttempt: 1}) {
+		t.Fatal("attached producer with insufficient storage coverage")
 	}
 	env.ProofHash = old.Pass.ProofHash
 	if apply(env, primary) {

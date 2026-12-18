@@ -134,7 +134,7 @@ func TestGCSVerifiedPromotion(t *testing.T) {
 				}},
 			)
 			if tc.race {
-				steps = append(steps, verifiedAttrs(testObjects+final, 19, 3, "2026-03-04T01:00:00Z"), renewRequest(t, testObjects+final, 19, 3, tc.custom, 200))
+				steps = append(steps, verifiedAttrs(testObjects+final, 19, 3, "2026-03-04T01:00:00Z"), renewRequest(t, testObjects+final, 19, 3, "2026-03-05T22:30:00Z", 200))
 			}
 			g := lifecycleGCS(t, steps...)
 			g.Idle, g.Sealed, g.Now = tc.idle, tc.sealed, func() time.Time { return tc.at }
@@ -193,17 +193,43 @@ func TestGCSReuseBeforePublication(t *testing.T) {
 	now := time.Date(2026, 3, 11, 12, 30, 0, 0, time.UTC)
 	g := lifecycleGCS(t,
 		verifiedAttrs(path, 7, 3, "2026-03-04T12:00:00Z"),
-		renewRequest(t, path, 7, 3, "2026-03-09T12:30:00Z", 200),
-		verifiedAttrs(path, 7, 4, "2026-03-09T12:30:00Z"),
-		renewRequest(t, path, 7, 4, "2026-03-10T12:30:00Z", 200),
+		renewRequest(t, path, 7, 3, "2026-03-05T12:30:00Z", 200),
+		verifiedAttrs(path, 7, 4, "2026-03-05T12:30:00Z"),
+		verifiedAttrs(path, 7, 4, "2026-03-05T12:30:00Z"),
+		renewRequest(t, path, 7, 4, "2026-03-06T12:30:00Z", 200),
 	)
 	g.Idle, g.Now = 5*24*time.Hour, func() time.Time { return now }
-	result, err := g.Missing(t.Context(), "42", "hash", UploadReservation{})
-	if err != nil || !result.Exists || result.URL != nil {
-		t.Fatalf("Missing = %+v, %v", result, err)
+	for range 2 {
+		result, err := g.Missing(t.Context(), "42", "hash", UploadReservation{})
+		if err != nil || !result.Exists || result.URL != nil {
+			t.Fatalf("Missing = %+v, %v", result, err)
+		}
 	}
 	now = now.Add(24 * time.Hour)
 	if err := g.Finalize(t.Context(), "42", "hash", UploadReservation{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGCSRollbackToSevenDays(t *testing.T) {
+	path := testObjects + "verified/42/hash"
+	now := time.Date(2026, 3, 11, 12, 30, 0, 0, time.UTC)
+	// A five-day copy still covers the upload bridge. Only the actual
+	// seven-day publication needs to advance its lifecycle date.
+	g := lifecycleGCS(t,
+		verifiedAttrs(path, 7, 1, "2026-03-09T12:30:00Z"),
+		verifiedAttrs(path, 7, 1, "2026-03-09T12:30:00Z"),
+		renewRequest(t, path, 7, 1, "2026-03-11T12:30:00Z", 200),
+		verifiedAttrs(path, 7, 2, "2026-03-11T12:30:00Z"),
+	)
+	g.Now = func() time.Time { return now }
+	if err := g.Finalize(t.Context(), "42", "hash", UploadReservation{}); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := g.Retain(t.Context(), "42", "hash", now.Add(7*24*time.Hour)); err != nil || !found {
+		t.Fatalf("Retain = %v, %v", found, err)
+	}
+	if result, err := g.Missing(t.Context(), "42", "hash", UploadReservation{}); err != nil || !result.Exists {
+		t.Fatalf("Missing = %+v, %v", result, err)
 	}
 }

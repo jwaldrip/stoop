@@ -43,36 +43,71 @@ func sealedPublication(now time.Time) map[string]any {
 }
 
 func TestPublishManifestThroughHandler(t *testing.T) {
-	now := time.Now().UTC().Truncate(time.Second)
+	now := time.Date(2026, 12, 1, 23, 30, 0, 0, time.UTC)
 	index := &sealedIndex{}
-	blobs := &sealedBlobs{objects: map[string]map[string][]byte{"100": {idleHash(6): {}, idleHash(7): {}}}}
+	objects := map[string][]byte{idleHash(6): {}, idleHash(7): {}}
+	blobs := &recordingBlobs{Blobs: &sealedBlobs{objects: map[string]map[string][]byte{"100": objects}}, retained: map[string]time.Time{}}
 	h := &Handler{Enabled: true, Sealed: true, Idle: 5 * day, Verifier: testVerifier{&now}, Index: index, Blobs: blobs, Allowlist: map[string]int64{"100": RepoQuota}, Now: func() time.Time { return now }}
+	probe := map[string]any{"hash": idleHash(6), "sealed": true, "size": 40}
+	idleRequest(t, h, "100", "POST", "/v1/blobs:missing", probe, 200)
+	if !blobs.retained["100/"+idleHash(6)].Equal(now.Add(day)) {
+		t.Fatalf("probe exceeded upload bridge: %v", blobs.retained)
+	}
+	now = now.Add(70 * time.Minute)
 	body := sealedPublication(now)
 	put := func(code int) { idleRequest(t, h, "100", "PUT", "/v1/passes", body, code) }
 	body["blobs"] = []string{idleHash(8)}
+	put(404)
+	objects[idleHash(8)] = nil
+	blobs.err = context.DeadlineExceeded
+	put(503)
+	blobs.err = nil
+	if index.published != 0 {
+		t.Fatal("missing or timed out dependency published a pass")
+	}
+	clear(blobs.retained)
 	put(204)
+	for _, hash := range []string{idleHash(6), idleHash(7), idleHash(8)} {
+		if !blobs.retained["100/"+hash].Equal(now.Add(5 * day)) {
+			t.Fatalf("publication did not protect %s across midnight: %v", hash, blobs.retained)
+		}
+	}
 	if got := hex.EncodeToString(index.last.blobs); got != idleHash(6)+idleHash(7)+idleHash(8) || index.last.manifest == "" || index.last.idle != 5*day {
 		t.Fatalf("wrong sealed dependencies or deadline: %s %v", got, index.last.idle)
 	}
-	// Even at the limit, publication checks only the two anchors. The other
-	// objects are verified on upload and must be retained before an extension.
 	hashes := make([]string, maxTrackedBlobs)
 	for i := range hashes {
 		hashes[i] = idleHash(i + 6)
+		objects[hashes[i]] = nil
 	}
-	body["blobs"] = hashes
-	put(204)
-	if len(index.last.blobs) != 32*maxTrackedBlobs {
-		t.Fatalf("truncated manifest: %d bytes", len(index.last.blobs))
+	for _, size := range []int{1024, 1025, 8192} {
+		clear(blobs.retained)
+		body["blobs"] = hashes[:size]
+		put(204)
+		want := now.Add(5 * day)
+		if size > 1024 {
+			want = now.Add(7 * day)
+		}
+		if len(index.last.blobs) != 32*size || len(blobs.retained) != size {
+			t.Fatalf("size %d: manifest bytes=%d retained=%d", size, len(index.last.blobs), len(blobs.retained))
+		}
+		for _, hash := range hashes[:size] {
+			if !blobs.retained["100/"+hash].Equal(want) {
+				t.Fatalf("size %d: missing protection for %s through %v", size, hash, want)
+			}
+		}
 	}
 	for _, invalid := range []any{nil, []string{}, "hash", []any{nil}, []string{"../bad"}, []string{idleHash(6), "bad"}, append(hashes, idleHash(99999))} {
 		body["blobs"] = invalid
 		put(400)
 	}
 	delete(body, "blobs")
+	clear(blobs.retained)
+	h.Idle = 0
 	put(204)
-	if index.last.manifest != "" || index.last.blobs != nil || index.published != 3 {
-		t.Fatalf("legacy publisher or rejected input wrote unexpected state: %+v", index)
+	if index.last.manifest != "" || index.last.blobs != nil || index.published != 5 || len(blobs.retained) != 2 ||
+		!blobs.retained["100/"+idleHash(6)].Equal(now.Add(7*day)) || !blobs.retained["100/"+idleHash(7)].Equal(now.Add(7*day)) {
+		t.Fatalf("legacy publisher or rollback retained unexpected state: %+v %v", index, blobs.retained)
 	}
 	body["sealed_proof"] = nil
 	put(400)
@@ -112,7 +147,7 @@ func (i *usageIndex) Use(_ context.Context, repo string, u Usage, retain func(ma
 	if err != nil || !until.After(i.item.ExpireAt) {
 		return err
 	}
-	if err := retain(map[string]struct{}{idleHash(6): {}, idleHash(7): {}}, until); err != nil {
+	if err := retain(map[string]struct{}{idleHash(6): {}, idleHash(7): {}}, *i.item.RetainUntil); err != nil {
 		return err
 	}
 	i.item.ExpireAt = until
