@@ -82,6 +82,10 @@ To disable sharing, set `STOOP_PASSES_ENABLED=false` and use the same deployment
 
 The service trusts the job. It cannot tell stoop from other code running as the job's user. Its boundaries include verified GitHub repository claims, cross-repository isolation, the pinned allowlist, size and rate limits, create-only objects, integrity verification and expiry. In sealed mode, saved outputs and replay logs are encrypted by the client with a repository secret unavailable to the service. A repository's own authorized jobs can publish or contest its passes.
 
+Each repository can burst to 60 requests and earns one more request every 100 ms. Reads and writes share this budget. When the bucket is empty, a request can reserve a refill up to one second ahead. A contradiction can reserve up to two seconds ahead, so it can still get through a full ordinary queue. The service returns HTTP 429 if no slot is available. Canceling a reserved request does not refund the slot. Skip notices use a separate bucket.
+
+Reservations need no migration. A zero balance with a future refill timestamp means all slots through that timestamp are taken. Older revisions treat the bucket as empty until it refills.
+
 Each hosted repository has a separate 50 GB (50,000,000,000 byte) upload allowance. A self-hosted service defaults to 1 GiB when the operator omits a quota. Each object is capped at 64 MiB. Changing the hosted allowlist or its quotas requires a separately reviewed change to the plan guard's digest.
 
 The allowance covers the current and preceding nine UTC calendar dates, with a 64 KiB minimum charge per attempt. Each attempt uses a unique create-only staging key and remains charged for the whole window, even if the upload never finishes or the object expires. The upload allowance does not bound the number of bytes in storage.

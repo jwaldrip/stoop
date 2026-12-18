@@ -35,7 +35,9 @@ type Handler struct {
 	Blobs      Blobs
 	Allowlist  map[string]int64
 	Now        func() time.Time
+	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
+	waiters    int
 	proofSlots chan struct{}
 }
 
@@ -94,21 +96,113 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	allow := h.Index.Allow
-	if r.URL.Path == "/v1/passes:use" {
-		allow = h.Index.AllowUse
-	}
-	allowed, err := allow(ctx, id.Tenant, now)
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
-	}
-	if !allowed {
-		w.WriteHeader(http.StatusTooManyRequests)
+	now, code := h.admit(ctx, r, id, now)
+	if code != 0 {
+		w.WriteHeader(code)
 		return
 	}
 	origin := Origin{RepositoryID: id.Tenant, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
 	h.route(ctx, w, r, id.Tenant, quota, origin, now)
+}
+
+// All normal operations compete for the same refills. Giving only candidate
+// reads a queue would let them starve publication. A veto may wait behind
+// an already full ordinary queue without borrowing any extra tokens.
+const (
+	ordinaryWait = time.Second
+	vetoWait     = 2 * time.Second
+	// The managed instance has ten request slots. Keep one for vetoes
+	// and one for requests such as skip notices that never queue.
+	ordinarySlots = 8
+)
+
+type rateReservations interface {
+	reserveRate(context.Context, string, time.Time, time.Duration) (time.Time, bool, error)
+}
+
+func queueLimit(r *http.Request) time.Duration {
+	if r.Method == http.MethodPut && r.URL.Path == "/v1/passes" {
+		return ordinaryWait
+	}
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/v1/contradictions":
+			return vetoWait
+		case "/v1/pathsets", "/v1/passes:candidates", "/v1/passes:find",
+			"/v1/blobs:missing", "/v1/blobs:finalize", "/v1/blobs:get":
+			return ordinaryWait
+		}
+	}
+	return 0
+}
+
+func (h *Handler) admit(ctx context.Context, r *http.Request, id ciauth.Identity, now time.Time) (time.Time, int) {
+	if r.URL.Path == "/v1/passes:use" {
+		return now, admissionStatus(h.Index.AllowUse(ctx, id.Tenant, now))
+	}
+	index, supportsWait := h.Index.(rateReservations)
+	limit := queueLimit(r)
+	slots := ordinarySlots
+	if limit == vetoWait {
+		slots++
+	}
+	limit = min(limit, time.Unix(id.ExpiresAt, 0).Sub(now)-time.Nanosecond)
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline))
+	}
+	if !supportsWait || limit <= 0 || !h.tryWaiter(slots) {
+		return now, admissionStatus(h.Index.Allow(ctx, id.Tenant, now))
+	}
+	defer func() {
+		h.mu.Lock()
+		h.waiters--
+		h.mu.Unlock()
+	}()
+
+	start, allowed, err := index.reserveRate(ctx, id.Tenant, now, limit)
+	if code := admissionStatus(allowed, err); code != 0 {
+		return now, code
+	}
+	// The transaction is over. Wait only the remaining time, without
+	// holding a lock. A canceled client forfeits its reserved slot.
+	if delay := start.Sub(h.now()); delay > 0 {
+		if h.pause != nil {
+			err = h.pause(ctx, delay)
+		} else {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+			}
+		}
+	}
+	now = h.now()
+	if err != nil || ctx.Err() != nil || now.Before(start) {
+		return now, http.StatusServiceUnavailable
+	}
+	if id.ExpiresAt <= now.Unix() {
+		return now, http.StatusUnauthorized
+	}
+	return now, 0
+}
+
+func (h *Handler) tryWaiter(slots int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.waiters >= slots {
+		return false
+	}
+	h.waiters++
+	return true
+}
+
+func admissionStatus(allowed bool, err error) int {
+	if err != nil {
+		return http.StatusServiceUnavailable
+	}
+	if !allowed {
+		return http.StatusTooManyRequests
+	}
+	return 0
 }
 
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {

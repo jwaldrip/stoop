@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"math"
 	"strconv"
 	"time"
 
@@ -53,25 +54,36 @@ func (s *Firestore) key(repo, key string) *firestore.DocumentRef {
 }
 
 func (s *Firestore) Allow(ctx context.Context, repo string, now time.Time) (bool, error) {
-	return s.allow(ctx, repo, "rate", now)
+	_, ok, err := s.reserveRate(ctx, repo, now, 0)
+	return ok, err
 }
 
 // AllowUse cannot spend tokens needed by reads, publications or vetoes.
 func (s *Firestore) AllowUse(ctx context.Context, repo string, now time.Time) (bool, error) {
-	return s.allow(ctx, repo, "use_rate", now)
+	_, ok, err := s.take(ctx, repo, "use_rate", now, 0)
+	return ok, err
 }
 
-// Each bucket is shared across Cloud Run revisions and cold starts.
-func (s *Firestore) allow(ctx context.Context, repo, bucketID string, now time.Time) (bool, error) {
+func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time, limit time.Duration) (time.Time, bool, error) {
+	return s.take(ctx, repo, "rate", now, limit)
+}
+
+// A future Last with zero tokens reserves all refills through Last. Older
+// revisions already treat this state as empty and cannot spend those slots.
+func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, limit time.Duration) (time.Time, bool, error) {
+	const burst, interval = 60, time.Second / 10
 	ref := s.repo(repo).Collection("quota").Doc(bucketID)
 	type bucket struct {
 		Tokens float64   `firestore:"tokens"`
 		Last   time.Time `firestore:"last"`
 	}
-	allowed := false
+	var start time.Time
+	var allowed bool
 	err := s.Client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		// Only the transaction attempt that commits can grant admission.
+		start, allowed = now, false
 		snap, err := tx.Get(ref)
-		b := bucket{Tokens: 60, Last: now}
+		b := bucket{Tokens: burst, Last: now}
 		if err != nil && !notFound(err) {
 			return err
 		}
@@ -79,26 +91,33 @@ func (s *Firestore) allow(ctx context.Context, repo, bucketID string, now time.T
 			if err := snap.DataTo(&b); err != nil {
 				return err
 			}
-			if b.Tokens < 0 || b.Tokens > 60 || b.Last.IsZero() {
+			if !(b.Tokens >= 0 && b.Tokens <= burst) || b.Last.IsZero() {
 				return ErrInvalid
 			}
-			if elapsed := now.Sub(b.Last).Seconds(); elapsed > 0 {
-				b.Tokens += elapsed * 10
-				if b.Tokens > 60 {
-					b.Tokens = 60
-				}
+			if elapsed := now.Sub(b.Last); elapsed > 0 {
+				b.Tokens = min(burst, b.Tokens+float64(elapsed)/float64(interval))
 				b.Last = now
 			}
 		}
-		if b.Tokens < 1 {
-			allowed = false
-			return nil
+		if b.Tokens >= 1 {
+			b.Tokens--
+		} else {
+			if limit <= 0 {
+				return nil
+			}
+			// Firestore timestamps have microsecond precision. Never round
+			// down a partial refill and let another request spend it early.
+			next := b.Last.Add(time.Duration(math.Ceil((1 - b.Tokens) * float64(interval))))
+			next = next.Add(time.Microsecond - 1).Truncate(time.Microsecond)
+			if next.Sub(now) > limit {
+				return nil
+			}
+			start, b = next, bucket{Last: next}
 		}
-		b.Tokens--
 		allowed = true
 		return tx.Set(ref, b)
 	})
-	return allowed, err
+	return start, allowed && err == nil, err
 }
 
 func (s *Firestore) Pathsets(ctx context.Context, repo, key, cursor string, now time.Time) (PathsetPage, error) {

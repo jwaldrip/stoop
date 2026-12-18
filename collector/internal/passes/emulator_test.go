@@ -717,7 +717,22 @@ func TestSharedPassEmulators(t *testing.T) {
 	if allowed, err := otherProcess.Allow(ctx, "777", now); err != nil || allowed {
 		t.Fatalf("shared rate budget reset across handlers: %v %v", allowed, err)
 	}
-	// An exhausted ordinary bucket still admits a notice. Bad requests and
+	// Both handlers must see the same future refills. A client that makes
+	// an immediate decision (including an old revision) cannot spend one.
+	for i := 1; i <= 10; i++ {
+		index := otherProcess
+		if i%2 == 1 {
+			index = h.Index.(*Firestore)
+		}
+		start, ok, err := index.reserveRate(ctx, "777", now, ordinaryWait)
+		if err != nil || !ok || start.Sub(now) != time.Duration(i)*100*time.Millisecond {
+			t.Fatalf("slot %d: %v %v %v", i, start.Sub(now), ok, err)
+		}
+	}
+	if ok, err := otherProcess.Allow(ctx, "777", now.Add(900*time.Millisecond)); err != nil || ok {
+		t.Fatalf("immediate admission jumped a reservation: %v %v", ok, err)
+	}
+	// A full ordinary queue still admits a notice. Bad requests and
 	// missing proofs consume only the tenant's separate, shared use budget.
 	h.Allowlist["777"], h.Allowlist["778"] = RepoQuota, RepoQuota
 	use := Usage{Key: "rate", Signature: "s-" + idleHash(1), ProofHash: idleHash(2)}
@@ -736,10 +751,15 @@ func TestSharedPassEmulators(t *testing.T) {
 	if allowed, err := h.Index.AllowUse(ctx, "778", now.Add(100*time.Millisecond)); err != nil || !allowed {
 		t.Fatalf("use budget did not refill: %v %v", allowed, err)
 	}
-	if allowed, err := h.Index.Allow(ctx, "777", now.Add(100*time.Millisecond)); err != nil || !allowed {
-		t.Fatalf("shared rate did not refill: %v %v", allowed, err)
+	start, ok, err := otherProcess.reserveRate(ctx, "777", now, vetoWait)
+	if err != nil || !ok || start.Sub(now) != 1100*time.Millisecond {
+		t.Fatalf("veto behind a full ordinary queue: %v %v %v", start.Sub(now), ok, err)
+	}
+	if allowed, err := h.Index.Allow(ctx, "777", start.Add(100*time.Millisecond)); err != nil || !allowed {
+		t.Fatalf("shared rate did not refill after the last reservation: %v %v", allowed, err)
 	}
 	if allowed, err := h.Index.Allow(ctx, "778", now); err != nil || !allowed {
 		t.Fatalf("other repository was rate limited: %v %v", allowed, err)
 	}
+	t.Run("queued requests", func(t *testing.T) { checkQueuedRequests(t, db, now) })
 }
