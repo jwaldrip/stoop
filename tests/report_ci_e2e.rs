@@ -32,9 +32,9 @@ case "$endpoint" in
     printf '%s' '{"id":101,"run_attempt":1,"repository":{"full_name":"example/project"},"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/check.yml","name":"Checks","event":"pull_request","status":"in_progress","conclusion":null,"workflow_id":8,"head_branch":"feature","pull_requests":[{"number":12}],"run_started_at":"2024-01-01T00:00:00Z","updated_at":"2024-01-01T00:01:00Z"}' ;;
   /repos/example/project/actions/runs/102|/repos/example/project/actions/runs/102/attempts/1)
     printf '%s' '{"id":102,"run_attempt":1,"repository":{"full_name":"example/project"},"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/check.yml","name":"Checks","event":"merge_group","conclusion":"success","run_started_at":"2024-01-01T00:00:00Z","updated_at":"2024-01-01T00:01:00Z"}' ;;
-  '/repos/example/project/actions/runs/101/attempts/1/jobs?per_page=100&page=1')
+  '/repos/example/project/actions/runs/101/attempts/1/jobs?per_page=50&page=1')
     printf '%s' '{"total_count":3,"jobs":[{"id":201,"run_id":101,"run_attempt":1,"name":"Build","status":"completed","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:02Z"},{"id":202,"run_id":101,"run_attempt":1,"name":"Unknown","status":"completed","conclusion":"success"},{"id":204,"run_id":101,"run_attempt":1,"name":"Report","status":"in_progress","conclusion":null}]}' ;;
-  '/repos/example/project/actions/runs/102/attempts/1/jobs?per_page=100&page=1')
+  '/repos/example/project/actions/runs/102/attempts/1/jobs?per_page=50&page=1')
     printf '%s' '{"total_count":1,"jobs":[{"id":203,"run_id":102,"run_attempt":1,"name":"Build","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:03Z"}]}' ;;
   /repos/example/project/actions/jobs/204/logs) touch "$PROBE"; exit 1 ;;
   /repos/example/project/actions/jobs/201/logs)

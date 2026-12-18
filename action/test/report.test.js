@@ -162,6 +162,34 @@ test('metrics reporter forwards the same job record across transport configurati
   } finally { await rm(dir, {recursive: true, force: true}); }
 });
 
+test('a metrics job beyond a full page survives a provider limit on response size', async (t) => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'stoop-report-pages-'));
+  t.after(() => rm(dir, {recursive: true, force: true}));
+  const event = path.join(dir, 'event');
+  await writeFile(event, JSON.stringify({repository: {full_name: 'owner/repo'}, workflow_run: {
+    id: 12, run_attempt: 3, head_repository: {full_name: 'owner/repo'}}}));
+  const env = {GITHUB_EVENT_NAME: 'workflow_run', GITHUB_EVENT_PATH: event, GITHUB_REPOSITORY: 'owner/repo'};
+  const posted = [];
+  const fetcher = async (url, options) => {
+    const {pathname, searchParams} = new URL(url);
+    if (pathname.endsWith('/attempts/3/jobs')) {
+      if (Number(searchParams.get('per_page')) > 50) return new Response(null, {status: 502});
+      if (searchParams.get('page') === '1') {
+        return Response.json({jobs: Array.from({length: 50}, (_, id) => ({id: id + 1, status: 'completed', conclusion: 'skipped'}))});
+      }
+      return Response.json({jobs: [{id: 51, status: 'completed', conclusion: 'success',
+        check_run_url: 'https://api.github.com/repos/owner/repo/check-runs/51'}]});
+    }
+    if (pathname.endsWith('/jobs/51/logs')) return new Response(`stoop: metrics-v1 ${body()}`);
+    posted.push(options.headers['X-Stoop-Source-Check-Run-Id']);
+    return new Response(null, {status: 204});
+  };
+  const coreApi = {getInput: () => '', warning() {}, async getIDToken() { return 'oidc'; },
+    summary: {addTable() { return this; }, async write() {}}};
+  await report({env, coreApi, fetcher});
+  assert.deepEqual(posted, ['51']);
+});
+
 test('metrics opt-outs suppress GitHub and collector requests', async () => {
   for (const optOut of [{STOOP_REPORT: 'off'}, {DO_NOT_TRACK: '1'}]) {
     let calls = 0;

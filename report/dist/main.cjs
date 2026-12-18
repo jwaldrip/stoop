@@ -106486,13 +106486,14 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
       return response;
     };
     const jobs = [];
+    const pageSize = 50;
     for (let page = 1; jobs.length < max; page++) {
-      const response = await api(`${base}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
+      const response = await api(`${base}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=${pageSize}&page=${page}`);
       if (!response) break;
       const data = await response.json();
       if (!Array.isArray(data.jobs)) throw new Error("invalid jobs response");
       jobs.push(...data.jobs);
-      if (data.jobs.length < 100) break;
+      if (data.jobs.length < pageSize) break;
     }
     const completed = jobs.filter((job) => job.status === "completed" && ["success", "failure"].includes(job.conclusion));
     const seen = /* @__PURE__ */ new Set();

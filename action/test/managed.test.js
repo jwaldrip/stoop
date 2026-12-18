@@ -95,6 +95,36 @@ test('managed action keeps credentials in the sealed relay and unsupported runne
   assert.ok(calls.some((call) => call.args.join(' ') === 'relay stop'));
 });
 
+test('the GitHub queue can share its default-branch push, not arbitrary bot work', async (t) => {
+  const sender = {login: 'github-merge-queue[bot]', id: 118344674, type: 'Bot'};
+  const after = 'a'.repeat(40);
+  const f = await fixture(t, {GITHUB_ACTOR: sender.login, GITHUB_ACTOR_ID: String(sender.id), GITHUB_SHA: after});
+  const event = {sender, after, repository: repo, ref: f.env.GITHUB_REF, deleted: false};
+  f.options.payload = event;
+  const allowed = (env, patch) => trustedManagedJob({...f.env, ...env}, {...event, ...patch});
+  assert.equal(allowed({}, {}), true);
+  assert.equal(allowed({GITHUB_EVENT_NAME: 'merge_group'}, {}), true);
+  for (const type of ['User', 'App']) assert.equal(allowed({}, {sender: {...sender, type}}), false);
+  for (const login of ['github-actions[bot]', 'other[bot]']) {
+    assert.equal(allowed({GITHUB_ACTOR: login}, {sender: {...sender, login}}), false);
+  }
+  for (const ref of ['refs/heads/other', 'refs/tags/main', 'refs/heads/gh-readonly-queue/main/pr-1']) {
+    assert.equal(allowed({GITHUB_REF: ref}, {ref}), false);
+  }
+  assert.equal(allowed({GITHUB_SERVER_URL: 'https://example.invalid'}, {}), false);
+  assert.equal(allowed({GITHUB_ACTOR_ID: '321'}, {}), false);
+  assert.equal(allowed({GITHUB_TRIGGERING_ACTOR: 'dependabot[bot]'}, {}), false);
+  assert.equal(allowed({}, {sender: {...sender, id: 321}}), false);
+  assert.equal(allowed({}, {repository: {...repo, default_branch: ''}}), false);
+  assert.equal(allowed({}, {repository: {...repo, id: 456}}), false);
+  assert.equal(allowed({}, {ref: 'refs/heads/other'}), false);
+  assert.equal(allowed({}, {after: 'b'.repeat(40)}), false);
+  assert.equal(allowed({}, {deleted: true}), false);
+  const state = await setup(f.options);
+  assert.equal(state.managedStarted, process.platform !== 'win32');
+  assert.equal(f.vars.STOOP_PASS_MODE, process.platform === 'win32' ? 'off' : 'on');
+});
+
 test('failed managed startup and ineligible jobs never access cache or peer sharing', async (t) => {
   for (const scenario of ['failed', 'fork']) {
     const f = await fixture(t, scenario === 'failed' ? {FAIL_START: '1'} : {});
