@@ -33,6 +33,55 @@ test('respects quota and skips cross-repository runs', () => fixture(async ({env
   assert.equal(calls, 1);
 }));
 
+test('a complete 50-job page leaves the last available read for its log', () => fixture(async ({env, coreApi}) => {
+  let pages = 0;
+  const fetcher = async (url) => {
+    if (url.includes('/attempts/')) {
+      pages++;
+      const jobs = Array.from({length: 50}, (_, i) => ({id: i + 1, status: 'completed', conclusion: 'skipped'}));
+      Object.assign(jobs[49], {conclusion: 'success', check_run_url: 'https://api.github.com/check-runs/50'});
+      return Response.json({total_count: 50, jobs: pages === 1 ? jobs : []},
+        {headers: {'x-ratelimit-remaining': String(301 - pages)}});
+    }
+    if (url.endsWith('/jobs/50/logs')) return new Response(`stoop: metrics-v1 ${body}`);
+    return new Response(null, {status: 204});
+  };
+  const result = await report({env, coreApi, fetcher});
+  assert.equal(result.reported, 1);
+  assert.equal(pages, 1);
+}));
+
+test('the summary distinguishes an API reserve stop from no eligible jobs', () => fixture(async ({env, coreApi}) => {
+  const warnings = [];
+  let table;
+  coreApi.warning = text => warnings.push(text);
+  coreApi.summary.addTable = function (rows) { table = rows; return this; };
+  for (const total of [50, 51]) {
+    let reads = 0;
+    const fetcher = async () => {
+      reads++;
+      const jobs = Array.from({length: 50}, (_, i) => ({id: i + 1, status: 'completed', conclusion: 'success'}));
+      return Response.json({total_count: total, jobs}, {headers: {'x-ratelimit-remaining': '299'}});
+    };
+    await report({env, coreApi, fetcher});
+    assert.equal(reads, 1);
+    assert.equal(table[0].at(-1), 'Incomplete coverage');
+    assert.equal(table[1].at(-1), 'GitHub API reserve reached');
+  }
+  assert.equal(warnings.length, 2);
+}));
+
+test('a failed second page reports incomplete coverage instead of a clean zero', () => fixture(async ({env, coreApi}) => {
+  const warnings = [];
+  coreApi.warning = text => warnings.push(text);
+  const result = await report({env, coreApi, fetcher: async url => {
+    if (url.endsWith('&page=1')) return Response.json({total_count: 51, jobs: Array.from({length: 50}, (_, id) => ({id}))});
+    return new Response(null, {status: 502});
+  }});
+  assert.equal(result.failed, 1);
+  assert.match(warnings[0], /incomplete coverage/);
+}));
+
 test('refreshes a rejected OIDC token once', () => fixture(async ({env, coreApi, calls}) => {
   let posts = 0;
   const fetcher = async (url) => {

@@ -106443,6 +106443,7 @@ function collectorOrigin(value) {
 }
 async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArtifactClient(), sleep = pause }) {
   const counts = { reported: 0, timed: 0, skipped: 0, refused: 0, failed: 0 };
+  let incomplete;
   const request2 = async (url2, token, options = {}) => fetcher(url2, { ...options, signal: AbortSignal.timeout(3e4), headers: {
     accept: "application/vnd.github+json",
     "x-github-api-version": "2022-11-28",
@@ -106485,25 +106486,52 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
       if (!response.ok && !(response.status >= 300 && response.status < 400)) throw new Error(`GitHub API HTTP ${response.status}`);
       return response;
     };
-    const jobs = [];
+    const completed = [];
     const pageSize = 50;
-    for (let page = 1; jobs.length < max; page++) {
+    const scanLimit = Math.max(1e4, max);
+    let listed = 0, expected;
+    for (let page = 1; max > 0; page++) {
       const response = await api(`${base}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=${pageSize}&page=${page}`);
-      if (!response) break;
-      const data = await response.json();
-      if (!Array.isArray(data.jobs)) throw new Error("invalid jobs response");
-      jobs.push(...data.jobs);
-      if (data.jobs.length < pageSize) break;
+      if (!response) {
+        incomplete = "GitHub API reserve reached";
+        break;
+      }
+      const { jobs, total_count: total } = await response.json();
+      if (!Array.isArray(jobs) || jobs.length > pageSize || page > 1 && total !== expected || total !== void 0 && (!Number.isSafeInteger(total) || total < listed + jobs.length)) {
+        throw new Error("invalid jobs response");
+      }
+      expected = total;
+      listed += jobs.length;
+      for (const job of jobs) {
+        if (job.status === "completed" && ["success", "failure"].includes(job.conclusion)) completed.push(job);
+      }
+      const last = expected === void 0 ? jobs.length < pageSize : listed === expected;
+      if (!last && jobs.length < pageSize) throw new Error("incomplete job listing");
+      if (completed.length > max || completed.length === max && !last) {
+        incomplete = "max-jobs reached";
+        break;
+      }
+      if (last) break;
+      if (listed >= scanLimit) {
+        incomplete = "job listing limit reached";
+        break;
+      }
     }
-    const completed = jobs.filter((job) => job.status === "completed" && ["success", "failure"].includes(job.conclusion));
     const seen = /* @__PURE__ */ new Set();
     let oidc;
     let consecutive = 0;
-    for (const job of completed.slice(0, max)) {
-      if (remaining < reserve || consecutive >= 5) break;
+    for (let i = 0; i < completed.length && i < max; i++) {
+      if (consecutive >= 5) {
+        incomplete = "five consecutive reporting errors";
+        break;
+      }
+      const job = completed[i];
       try {
         const response = await api(`${base}/actions/jobs/${job.id}/logs`);
-        if (!response) break;
+        if (!response) {
+          incomplete = "GitHub API reserve reached";
+          break;
+        }
         let log2;
         if (response.status >= 300 && response.status < 400) {
           const location = response.headers.get("location");
@@ -106589,10 +106617,17 @@ async function report({ env, coreApi, fetcher = fetch, artifact = new DefaultArt
     }
   } catch {
     counts.failed++;
-    coreApi.warning("stoop report: unable to finish reporting");
+    incomplete = "unable to finish reporting";
   } finally {
+    const headers = ["Reported", "With timing", "Skipped", "Refused", "Failed"];
+    const values = [counts.reported, counts.timed, counts.skipped, counts.refused, counts.failed].map(String);
+    if (incomplete) {
+      coreApi.warning(`stoop report: incomplete coverage: ${incomplete}`);
+      headers.push("Incomplete coverage");
+      values.push(incomplete);
+    }
     try {
-      await coreApi.summary.addTable([["Reported", "With timing", "Skipped", "Refused", "Failed"], [String(counts.reported), String(counts.timed), String(counts.skipped), String(counts.refused), String(counts.failed)]]).write();
+      await coreApi.summary.addTable([headers, values]).write();
     } catch {
       coreApi.warning("stoop report: summary unavailable");
     }

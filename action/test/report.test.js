@@ -184,7 +184,7 @@ test('a metrics job beyond a full page survives a provider limit on response siz
     posted.push(options.headers['X-Stoop-Source-Check-Run-Id']);
     return new Response(null, {status: 204});
   };
-  const coreApi = {getInput: () => '', warning() {}, async getIDToken() { return 'oidc'; },
+  const coreApi = {getInput: (k) => k === 'max-jobs' ? '50' : '', warning() {}, async getIDToken() { return 'oidc'; },
     summary: {addTable() { return this; }, async write() {}}};
   await report({env, coreApi, fetcher});
   assert.deepEqual(posted, ['51']);

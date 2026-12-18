@@ -11,7 +11,7 @@ inputs:
     description: Stop reading logs below this API quota
     default: '300'
   max-jobs:
-    description: Maximum jobs to inspect
+    description: Maximum number of successful or failed job logs to inspect
     default: '256'
   collector-origin:
     description: Metrics collector origin
