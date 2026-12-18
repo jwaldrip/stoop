@@ -988,7 +988,10 @@ fn encrypted_cold_store_restores_file_and_log_only_with_valid_evidence() {
         "key":pass["key"], "signature":pass["signature"], "proof_hash":pass["proof_hash"]
     });
     run(&key, "42", true);
-    assert_eq!(*server.use_requests.lock().unwrap(), [expected.clone()]);
+    assert_eq!(
+        server.use_requests.lock().unwrap().as_slice(),
+        std::slice::from_ref(&expected)
+    );
     server.use_status.store(503, Ordering::Release);
     run(&key, "42", true);
     run(&key, "43", false);
