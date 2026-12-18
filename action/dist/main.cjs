@@ -106326,8 +106326,18 @@ var QUERY = `query($owner:String!, $name:String!, $at:GitObjectID!, $path:String
   repository(owner:$owner, name:$name) {
     databaseId nameWithOwner isFork
     owner { login ... on Organization { databaseId } ... on User { databaseId } }
-    defaultBranchRef { name target { oid } }
-    policy: object(expression:$path) { __typename ... on Blob { byteSize isBinary isTruncated text } }
+    defaultBranchRef {
+      name
+      target {
+        oid
+        ... on Commit {
+          policy: file(path:$path) {
+            path mode
+            object { __typename ... on Blob { byteSize isBinary isTruncated text } }
+          }
+        }
+      }
+    }
     merge: object(oid:$at) { ... on Commit { oid parents(first:2) { totalCount nodes { oid } } } }
   }
 }`;
@@ -106374,7 +106384,9 @@ async function readRepository(fetcher, variables, token, signal) {
   const doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks, size)));
   if (doc && !Object.hasOwn(doc, "errors")) return doc.data?.repository;
 }
-function listsSender(file, id) {
+function listsSender(entry, path23, id) {
+  if (entry?.path !== path23 || entry.mode !== 33188 && entry.mode !== 33261) return false;
+  const file = entry.object;
   if (file?.__typename !== "Blob" || file.isBinary !== false || file.isTruncated !== false || typeof file.text !== "string" || file.byteSize > MAX_POLICY_BYTES || file.byteSize !== Buffer.byteLength(file.text)) return false;
   const ids = file.text.replace(/\n$/, "").split("\n");
   return ids.length <= 4 && new Set(ids).size === ids.length && ids.includes(String(id)) && ids.every((line) => /^[1-9]\d{0,15}$/.test(line) && Number.isSafeInteger(Number(line)));
@@ -106394,17 +106406,18 @@ async function pinnedManagedSender(env, payload, token, signal, fetcher = fetch)
     second = payload.pull_request.head.sha;
     policy = "stoop-batch-senders";
   } else return false;
+  const path23 = `.github/${policy}`;
   const current = await readRepository(fetcher, {
     owner: repository.owner.login,
     name: repository.name,
     at: env.GITHUB_SHA,
-    path: `refs/heads/${branch}:.github/${policy}`
+    path: path23
   }, token, signal);
   if (signal.aborted || current?.isFork !== false || current.databaseId !== repository.id || current.nameWithOwner !== repository.full_name || current.owner?.databaseId !== repository.owner.id || current.owner.login !== repository.owner.login || current.defaultBranchRef?.name !== branch || !validSha(current.defaultBranchRef.target?.oid) || current.merge?.oid !== env.GITHUB_SHA) return false;
   const parents = current.merge.parents;
   if (parents?.totalCount !== 2 || !Array.isArray(parents.nodes) || parents.nodes.length !== 2) return false;
   const parent = parents.nodes[1]?.oid;
-  return parents.nodes[0]?.oid === first && validSha(parent) && parent !== first && parent !== env.GITHUB_SHA && (second === void 0 || parent === second) && listsSender(current.policy, sender.id);
+  return parents.nodes[0]?.oid === first && validSha(parent) && parent !== first && parent !== env.GITHUB_SHA && (second === void 0 || parent === second) && listsSender(current.defaultBranchRef.target.policy, path23, sender.id);
 }
 
 // src/lib/mode.js

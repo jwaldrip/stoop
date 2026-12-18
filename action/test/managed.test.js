@@ -200,8 +200,10 @@ async function queueFixture(t) {
   f.current = {
     databaseId: queueRepo.id, nameWithOwner: queueRepo.full_name, isFork: false,
     owner: {login: queueRepo.owner.login, databaseId: queueRepo.owner.id},
-    defaultBranchRef: {name: queueRepo.default_branch, target: {oid: 'd'.repeat(40)}},
-    merge: merge(queueGroup.head_sha, 'c'.repeat(40), 'e'.repeat(40)), policy: policy(),
+    defaultBranchRef: {name: queueRepo.default_branch, target: {
+      oid: 'd'.repeat(40), policy: {path: policyPath, mode: 0o100644, object: policy()},
+    }},
+    merge: merge(queueGroup.head_sha, 'c'.repeat(40), 'e'.repeat(40)),
   };
   f.read = () => Response.json({data: {repository: f.current}});
   f.options.payload = {action: 'checks_requested', repository: queueRepo, sender: queueSender, merge_group: queueGroup};
@@ -224,6 +226,7 @@ async function batchFixture(t, action = 'opened') {
   f.options.payload = {action, repository: queueRepo, sender: queueSender, number: 17,
     pull_request: {number: 17, state: 'open', draft: false, user: queueSender, head, base}};
   f.current.merge = merge(f.env.GITHUB_SHA, base.sha, head.sha);
+  f.current.defaultBranchRef.target.policy.path = batchPath;
   return f;
 }
 
@@ -236,7 +239,7 @@ function checkQuery(f, expectedPath) {
   assert.equal(init.headers.authorization, `Bearer ${token}`);
   const {variables} = JSON.parse(init.body);
   assert.deepEqual(variables, {owner: 'owner', name: 'repo', at: f.env.GITHUB_SHA,
-    path: `refs/heads/release/v1.2:${expectedPath}`});
+    path: expectedPath});
 }
 
 async function expectLocal(f, requests, reason) {
@@ -258,7 +261,7 @@ test('custom queue bots read pins only on the current default branch with the se
     f.env.GITHUB_EVENT_PATH = path.join(f.env.RUNNER_TEMP, 'event.json');
     await writeFile(f.env.GITHUB_EVENT_PATH, JSON.stringify(f.options.payload));
     delete f.options.payload;
-    f.current.policy = policy(text);
+    f.current.defaultBranchRef.target.policy.object = policy(text);
     const state = await setup(f.options);
     assert.equal(state.role, 'record');
     assert.equal(state.managedStarted, true);
@@ -289,8 +292,12 @@ test('a pinned batch author can create and repair a verified synthetic pull chec
 test('merge groups and batch PRs require separate sender policies', unix, async (t) => {
   for (const [make, wrongPath] of [[queueFixture, batchPath], [batchFixture, policyPath]]) {
     const f = await make(t);
-    f.read = ({path}) => Response.json({data: {repository: {...f.current,
-      policy: path === `refs/heads/${queueRepo.default_branch}:${wrongPath}` ? policy() : null}}});
+    const target = f.current.defaultBranchRef.target;
+    target.policy.path = wrongPath;
+    f.read = ({path}) => {
+      if (path !== wrongPath) target.policy = null;
+      return Response.json({data: {repository: f.current}});
+    };
     await expectLocal(f, 1, wrongPath);
   }
 });
@@ -427,11 +434,28 @@ test('invalid event, identity, credentials or queue checkout never send a reques
   }
 });
 
+test('only regular policy files at the selected default commit can authorize a bot', unix, async (t) => {
+  for (const make of [queueFixture, batchFixture]) {
+    for (const patch of [null, {mode: 0o120000}, {mode: 0o160000}, {mode: undefined},
+      {path: 'elsewhere'}, {object: null}]) {
+      const f = await make(t);
+      const target = f.current.defaultBranchRef.target;
+      // A valid blob resolved independently of the commit must never authorize.
+      f.current.policy = policy();
+      target.policy = patch && {...target.policy, ...patch};
+      await expectLocal(f, 1, JSON.stringify(patch));
+    }
+    const executable = await make(t);
+    executable.current.defaultBranchRef.target.policy.mode = 0o100755;
+    assert.equal((await setup(executable.options)).managedStarted, true);
+  }
+});
+
 test('missing, malformed or stale repository policy cannot turn on managed sharing', unix, async (t) => {
   for (const patch of [{databaseId: 98}, {nameWithOwner: 'owner/other'}, {isFork: true},
     {owner: {login: 'owner', databaseId: 77}}, {owner: {login: 'other', databaseId: queueRepo.owner.id}},
     {defaultBranchRef: {name: 'main', target: {oid: 'd'.repeat(40)}}},
-    {defaultBranchRef: {name: queueRepo.default_branch, target: {oid: 'invalid'}}}, {policy: null}, {merge: null}]) {
+    {defaultBranchRef: {name: queueRepo.default_branch, target: {oid: 'invalid'}}}, {merge: null}]) {
     const f = await queueFixture(t);
     Object.assign(f.current, patch);
     await expectLocal(f, 1, JSON.stringify(patch));
@@ -442,13 +466,13 @@ test('missing, malformed or stale repository policy cannot turn on managed shari
   for (const text of ['', '42', '*', `*\n${pin}`, `${pin}\n0`, `0${pin}`, `${pin}\n01`, `${pin}\n${pin}`,
     `${pin}\n1\n2\n3\n4`, `${pin}\n9007199254740992`, `${pin}\n\n`, `${pin}\r\n`, `${pin} `, `${pin}\n${'1'.repeat(1024)}`]) {
     const f = await queueFixture(t);
-    f.current.policy = policy(text);
+    f.current.defaultBranchRef.target.policy.object = policy(text);
     await expectLocal(f, 1, JSON.stringify(text));
   }
   for (const patch of [{__typename: 'Tree'}, {byteSize: 1}, {isBinary: true}, {isTruncated: true},
     {isBinary: null}, {isTruncated: undefined}, {text: null}]) {
     const f = await queueFixture(t);
-    Object.assign(f.current.policy, patch);
+    Object.assign(f.current.defaultBranchRef.target.policy.object, patch);
     await expectLocal(f, 1, JSON.stringify(patch));
   }
   const malformed = await queueFixture(t);

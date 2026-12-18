@@ -7,8 +7,18 @@ const QUERY = `query($owner:String!, $name:String!, $at:GitObjectID!, $path:Stri
   repository(owner:$owner, name:$name) {
     databaseId nameWithOwner isFork
     owner { login ... on Organization { databaseId } ... on User { databaseId } }
-    defaultBranchRef { name target { oid } }
-    policy: object(expression:$path) { __typename ... on Blob { byteSize isBinary isTruncated text } }
+    defaultBranchRef {
+      name
+      target {
+        oid
+        ... on Commit {
+          policy: file(path:$path) {
+            path mode
+            object { __typename ... on Blob { byteSize isBinary isTruncated text } }
+          }
+        }
+      }
+    }
     merge: object(oid:$at) { ... on Commit { oid parents(first:2) { totalCount nodes { oid } } } }
   }
 }`;
@@ -79,7 +89,10 @@ async function readRepository(fetcher, variables, token, signal) {
   if (doc && !Object.hasOwn(doc, 'errors')) return doc.data?.repository;
 }
 
-function listsSender(file, id) {
+function listsSender(entry, path, id) {
+  // A symlink is also a blob. Never parse its target as a bot ID.
+  if (entry?.path !== path || (entry.mode !== 0o100644 && entry.mode !== 0o100755)) return false;
+  const file = entry.object;
   if (file?.__typename !== 'Blob' || file.isBinary !== false || file.isTruncated !== false ||
       typeof file.text !== 'string' || file.byteSize > MAX_POLICY_BYTES || file.byteSize !== Buffer.byteLength(file.text)) return false;
   const ids = file.text.replace(/\n$/, '').split('\n');
@@ -109,8 +122,9 @@ export async function pinnedManagedSender(env, payload, token, signal, fetcher =
     policy = 'stoop-batch-senders';
   } else return false;
 
+  const path = `.github/${policy}`;
   const current = await readRepository(fetcher, {
-    owner: repository.owner.login, name: repository.name, at: env.GITHUB_SHA, path: `refs/heads/${branch}:.github/${policy}`,
+    owner: repository.owner.login, name: repository.name, at: env.GITHUB_SHA, path,
   }, token, signal);
   if (signal.aborted || current?.isFork !== false || current.databaseId !== repository.id ||
       current.nameWithOwner !== repository.full_name || current.owner?.databaseId !== repository.owner.id ||
@@ -120,5 +134,5 @@ export async function pinnedManagedSender(env, payload, token, signal, fetcher =
   if (parents?.totalCount !== 2 || !Array.isArray(parents.nodes) || parents.nodes.length !== 2) return false;
   const parent = parents.nodes[1]?.oid;
   return parents.nodes[0]?.oid === first && validSha(parent) && parent !== first && parent !== env.GITHUB_SHA &&
-    (second === undefined || parent === second) && listsSender(current.policy, sender.id);
+    (second === undefined || parent === second) && listsSender(current.defaultBranchRef.target.policy, path, sender.id);
 }
