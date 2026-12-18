@@ -1,9 +1,10 @@
 //! Read-only GitHub Actions history. A truncated or inconsistent listing is an error, never an
 //! empty history. Workflow runs are ordered by creation time; at most five pages are examined,
-//! and at most eight eligible source runs are retained. Each run's jobs must fit in five pages.
+//! and at most eight eligible source runs are retained. Each run may have up to 500 jobs.
 //! Older runs end the search only after that order has been checked. API bodies and diagnostic
 //! output are never displayed.
 
+use crate::gh::JOBS_PER_PAGE;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -27,9 +28,10 @@ pub(crate) struct PastJob {
 }
 
 const MAX_BODY: usize = 4 * 1024 * 1024;
-const PER_PAGE: usize = 100;
+const RUNS_PER_PAGE: usize = 100;
 const MAX_RUN_PAGES: usize = 5;
-const MAX_JOB_PAGES: usize = 5;
+const MAX_JOBS: usize = 500;
+const MAX_JOB_PAGES: usize = MAX_JOBS.div_ceil(JOBS_PER_PAGE);
 const MAX_SOURCE_RUNS: usize = 8;
 const BUDGET_EXHAUSTED: &str = "GitHub request budget exhausted";
 
@@ -694,7 +696,7 @@ where
     let mut source_runs = 0usize;
     let mut finished = false;
     'pages: for page in 1..=MAX_RUN_PAGES {
-        let listing = fetch(&format!("{base}/actions/workflows/{workflow_id}/runs?status=completed&per_page={PER_PAGE}&page={page}"))?;
+        let listing = fetch(&format!("{base}/actions/workflows/{workflow_id}/runs?status=completed&per_page={RUNS_PER_PAGE}&page={page}"))?;
         let total = listing
             .get("total_count")
             .and_then(Value::as_u64)
@@ -703,7 +705,7 @@ where
             .get("workflow_runs")
             .and_then(Value::as_array)
             .ok_or("Incomplete GitHub response")?;
-        if runs.len() > PER_PAGE {
+        if runs.len() > RUNS_PER_PAGE {
             return Err("Invalid GitHub response".into());
         }
         let mut older = false;
@@ -756,12 +758,12 @@ where
             let mut fetched = 0usize;
             let mut expected = None;
             for job_page in 1..=MAX_JOB_PAGES {
-                let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={PER_PAGE}&page={job_page}"))?;
+                let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={JOBS_PER_PAGE}&page={job_page}"))?;
                 let total = listing
                     .get("total_count")
                     .and_then(Value::as_u64)
                     .ok_or("Incomplete GitHub response")? as usize;
-                if total > MAX_JOB_PAGES * PER_PAGE || expected.is_some_and(|n| n != total) {
+                if total > MAX_JOBS || expected.is_some_and(|n| n != total) {
                     return Err("Incomplete GitHub jobs".into());
                 }
                 expected = Some(total);
@@ -769,7 +771,7 @@ where
                     .get("jobs")
                     .and_then(Value::as_array)
                     .ok_or("Incomplete GitHub response")?;
-                if jobs.len() > PER_PAGE || fetched + jobs.len() > total {
+                if jobs.len() > JOBS_PER_PAGE || fetched + jobs.len() > total {
                     return Err("Invalid GitHub jobs".into());
                 }
                 for job in jobs {
@@ -869,8 +871,8 @@ where
             finished = true;
             break;
         }
-        if runs.len() < PER_PAGE {
-            if total > ((page - 1) * PER_PAGE + runs.len()) as u64 {
+        if runs.len() < RUNS_PER_PAGE {
+            if total > ((page - 1) * RUNS_PER_PAGE + runs.len()) as u64 {
                 return Err("Incomplete GitHub runs".into());
             }
             finished = true;
@@ -1222,7 +1224,7 @@ mod tests {
             ),
             (format!("{base}/actions/runs/10"), run),
             (
-                format!("{base}/actions/runs/10/attempts/2/jobs?per_page=100&page=1"),
+                format!("{base}/actions/runs/10/attempts/2/jobs?per_page=50&page=1"),
                 json!({
                     "total_count": 1, "jobs": [{
                         "id": 20, "run_id": 10, "run_attempt": 2, "name": "test (linux)",
@@ -1268,7 +1270,7 @@ mod tests {
 
     fn jobs(f: &mut HashMap<String, Value>) -> &mut Value {
         f.get_mut(&format!(
-            "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=1"
+            "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page=1"
         ))
         .unwrap()
     }
@@ -1343,7 +1345,7 @@ mod tests {
             entry["id"] = json!(id + 1000);
             f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
             f.insert(
-                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=100&page=1"),
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1"),
                 json!({"total_count": 1, "jobs": [entry]}),
             );
             runs.push(row);
@@ -1469,19 +1471,26 @@ mod tests {
                 "steps": [{"number": 1, "name": "test", "status": "completed", "conclusion": "success"}]
             })
         };
-        *jobs(&mut f) =
-            json!({"total_count": 101, "jobs": (1..=100).map(make_job).collect::<Vec<_>>()});
-        f.insert(
-            format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=2"),
-            json!({"total_count": 101, "jobs": [make_job(101)]}),
-        );
-        let all = run(&f, 100_000).unwrap();
-        assert_eq!(all.len(), 101);
-        assert_eq!(all[100].job_id, 101);
-        f.remove(&format!(
-            "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=2"
-        ));
+        let path =
+            |page| format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page={page}");
+        for count in [51, 194, 500] {
+            for (index, chunk) in (1..=count).collect::<Vec<_>>().chunks(50).enumerate() {
+                f.insert(
+                    path(index + 1),
+                    json!({"total_count": count, "jobs": chunk.iter().copied().map(make_job).collect::<Vec<_>>()}),
+                );
+            }
+            let all = run(&f, 100_000).unwrap();
+            assert_eq!(all.len() as u64, count);
+            assert_eq!(all.last().unwrap().job_id, count);
+        }
+        f.remove(&path(10));
         assert!(run(&f, 100_000).is_err());
+        jobs(&mut f)["total_count"] = json!(501);
+        assert_eq!(run(&f, 100_000).unwrap_err(), "Incomplete GitHub jobs");
+        *jobs(&mut f) =
+            json!({"total_count": 51, "jobs": (1..=51).map(make_job).collect::<Vec<_>>()});
+        assert_eq!(run(&f, 100_000).unwrap_err(), "Invalid GitHub jobs");
     }
 
     #[test]
@@ -1713,7 +1722,7 @@ mod tests {
             if id < 18 {
                 f.insert(format!("/repos/{REPO}/actions/runs/{id}"), item);
                 let mut job = f
-                    [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=100&page=1")]
+                    [&format!("/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page=1")]
                     .clone();
                 job["jobs"][0]["run_id"] = json!(id);
                 job["jobs"][0]["id"] = json!(id + 100);
@@ -1721,7 +1730,7 @@ mod tests {
                     job["jobs"][0]["conclusion"] = json!("failure");
                 }
                 f.insert(
-                    format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=100&page=1"),
+                    format!("/repos/{REPO}/actions/runs/{id}/attempts/2/jobs?per_page=50&page=1"),
                     job,
                 );
             }

@@ -16,7 +16,13 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.3</h2>
+<h2 id="shipped">Released in 0.21.4</h2>
+<ul>
+  <li>The planner and CI reports read GitHub jobs in smaller batches. Large workflows can now use history that GitHub failed to return in a single page.</li>
+  <li>Managed sharing recognizes the GitHub merge queue's push to the repository's default branch.</li>
+</ul>
+
+<h2 id="release-0-21-3">Released in 0.21.3</h2>
 <ul>
   <li>With managed sharing, <a href="ci.html#preview-planning">the planner</a> can use a passing check from a pull request in the same repository before it starts another runner. GitHub must confirm which commit the check tested.</li>
 </ul>

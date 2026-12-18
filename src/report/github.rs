@@ -1,4 +1,5 @@
 //! Read-only collection of Actions evidence. Logs stay in memory and are never returned.
+use crate::gh::JOBS_PER_PAGE;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -10,7 +11,8 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const MAX_BODY: usize = 16 * 1024 * 1024;
-const MAX_PAGES: usize = 100;
+const MAX_JOBS: usize = 10_000;
+const MAX_PAGES: usize = MAX_JOBS.div_ceil(JOBS_PER_PAGE);
 const WORKERS: usize = 4;
 
 fn valid_repo(repo: &str) -> bool {
@@ -173,21 +175,22 @@ where
     let mut ids = BTreeSet::new();
     let mut expected = None;
     for page in 1..=MAX_PAGES {
-        let endpoint =
-            format!("{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100&page={page}");
+        let endpoint = format!(
+            "{base}/actions/runs/{run}/attempts/{attempt}/jobs?per_page={JOBS_PER_PAGE}&page={page}"
+        );
         let data = fetch(&endpoint)?;
         let n = data
             .get("total_count")
             .and_then(Value::as_u64)
             .ok_or("Incomplete job listing")? as usize;
-        if expected.replace(n).is_some_and(|old| old != n) || n > MAX_PAGES * 100 {
+        if expected.replace(n).is_some_and(|old| old != n) || n > MAX_JOBS {
             return Err("Inconsistent job listing".into());
         }
         let list = data
             .get("jobs")
             .and_then(Value::as_array)
             .ok_or("Incomplete job listing")?;
-        if list.len() > 100 {
+        if list.len() > JOBS_PER_PAGE {
             return Err("Invalid job listing".into());
         }
         for job in list {
@@ -1398,10 +1401,24 @@ mod tests {
     }
     #[test]
     fn pagination_rejects_duplicate_and_incomplete() {
-        let page = |n| json!({"total_count":101,"jobs":(n..n+100).map(|id| json!({"id":id,"run_id":8,"run_attempt":1,"name":"build"})).collect::<Vec<_>>()});
-        let mut i = 0;
-        assert!(jobs_with(8,1,"/repos/a/b", |_| { i+=1; Ok(if i==1 {page(1)} else {json!({"total_count":101,"jobs":[{"id":101,"run_id":8,"run_attempt":1,"name":"test"}]})}) }).is_ok());
-        assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(page(1))).is_err());
+        let page = |start, end, count| {
+            let jobs = (start..=end)
+                .map(|id| json!({"id":id,"run_id":8,"run_attempt":1,"name":"build"}))
+                .collect::<Vec<_>>();
+            json!({"total_count": count, "jobs": jobs})
+        };
+        let mut start = 1;
+        let all = jobs_with(8, 1, "/repos/a/b", |_| {
+            let data = page(start, start + 49, 10_000);
+            start += 50;
+            Ok(data)
+        })
+        .unwrap();
+        assert_eq!(all.len(), 10_000);
+        assert_eq!(all.last().unwrap()["id"], 10_000);
+        for (end, count) in [(50, 101), (51, 51), (1, 10_001)] {
+            assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(page(1, end, count))).is_err());
+        }
         assert!(jobs_with(8, 1, "/repos/a/b", |_| Ok(
             json!({"total_count":1,"jobs":[]})
         ))

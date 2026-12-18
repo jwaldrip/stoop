@@ -3,6 +3,10 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
+// Large Actions attempts can return 502 at 100 jobs per page, even when all
+// of the same jobs are readable in smaller pages. Run listings are separate.
+pub(crate) const JOBS_PER_PAGE: usize = 50;
+
 // Unknown versions keep the existing behavior. Only an explicit older version removes the flag.
 fn escape_flag_supported(bytes: &[u8]) -> bool {
     let Ok(text) = std::str::from_utf8(bytes) else {

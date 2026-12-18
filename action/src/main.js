@@ -234,13 +234,23 @@ export function trustedManagedJob(env, payload) {
   const actor = env.GITHUB_ACTOR;
   if (!actor || /^(?:dependabot)(?:\[bot\])?$/i.test(actor) ||
       /^(?:dependabot)(?:\[bot\])?$/i.test(env.GITHUB_TRIGGERING_ACTOR ?? '') ||
-      !payload?.sender?.login || payload.sender.login !== actor ||
-      (payload.sender.type !== 'User' && !(event === 'merge_group' &&
-        payload.sender.type === 'Bot' && /^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor)))) return false;
+      !payload?.sender?.login || payload.sender.login !== actor) return false;
   const repo = payload.repository;
   const id = env.GITHUB_REPOSITORY_ID;
   if (!id || !/^[1-9]\d*$/.test(id) || String(repo?.id ?? '') !== id ||
       !env.GITHUB_REPOSITORY || repo?.full_name !== env.GITHUB_REPOSITORY) return false;
+  if (event === 'push' && actor === 'github-merge-queue[bot]') {
+    // The queue also pushes the merged commit. Never admit unrelated bot pushes.
+    const branch = repo.default_branch;
+    return env.GITHUB_SERVER_URL === 'https://github.com' &&
+      payload.sender.type === 'Bot' && payload.sender.id === 118344674 &&
+      env.GITHUB_ACTOR_ID === String(payload.sender.id) &&
+      typeof branch === 'string' && branch.length > 0 &&
+      env.GITHUB_REF === `refs/heads/${branch}` && payload.ref === env.GITHUB_REF &&
+      /^[0-9a-f]{40}$/.test(env.GITHUB_SHA) && payload.after === env.GITHUB_SHA && !payload.deleted;
+  }
+  if (payload.sender.type !== 'User' && !(event === 'merge_group' &&
+      payload.sender.type === 'Bot' && /^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor))) return false;
   if (event === 'pull_request') {
     const head = payload.pull_request?.head?.repo;
     const base = payload.pull_request?.base?.repo;
