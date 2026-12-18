@@ -1,6 +1,6 @@
 //! Read-only GitHub Actions history. A truncated or inconsistent listing is an error, never an
-//! empty history. Workflow runs are ordered by creation time; at most five pages are examined,
-//! and at most eight eligible source runs are retained. Each run may have up to 500 jobs.
+//! empty history. Examine at most five pages in creation order, counting eight source runs
+//! plus up to eight runs where no jobs ran. Each run may have up to 500 jobs.
 //! Older runs end the search only after that order has been checked. API bodies and diagnostic
 //! output are never displayed.
 
@@ -33,12 +33,14 @@ const MAX_RUN_PAGES: usize = 5;
 const MAX_JOBS: usize = 500;
 const MAX_JOB_PAGES: usize = MAX_JOBS.div_ceil(JOBS_PER_PAGE);
 const MAX_SOURCE_RUNS: usize = 8;
+const MAX_JOB_RETRIES: u8 = 3;
 const BUDGET_EXHAUSTED: &str = "GitHub request budget exhausted";
 
 /// Shared across all history, source-tree and log requests in one plan.
 pub(crate) struct Budget {
     managed: bool,
     remaining: Cell<u64>,
+    retries_left: Cell<u8>,
 }
 
 impl Budget {
@@ -57,6 +59,7 @@ impl Budget {
             return Ok(Self {
                 managed,
                 remaining: Cell::new(0),
+                retries_left: Cell::new(MAX_JOB_RETRIES),
             });
         }
         let response = fetch().map_err(|err| {
@@ -84,6 +87,7 @@ impl Budget {
         Ok(Self {
             managed,
             remaining: Cell::new(remaining.saturating_sub(reserve).min(400)),
+            retries_left: Cell::new(MAX_JOB_RETRIES),
         })
     }
 
@@ -108,6 +112,27 @@ impl Budget {
         {
             self.remaining.set(0);
             return Err(BUDGET_EXHAUSTED.into());
+        }
+        result
+    }
+
+    // Only a failed job page or log gets a second read. Both attempts spend the
+    // same request budget, and every page and log in the plan shares this cap.
+    fn history_request<T>(
+        &self,
+        deadline: Instant,
+        mut fetch: impl FnMut() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = self.request(&mut fetch);
+        if matches!(
+            result.as_ref().err().map(String::as_str),
+            Some("GitHub job listing: service unavailable" | "GitHub job log: service unavailable")
+        ) && self.retries_left.get() > 0
+            && !self.exhausted()
+            && Instant::now() < deadline
+        {
+            self.retries_left.set(self.retries_left.get() - 1);
+            return self.request(fetch);
         }
         result
     }
@@ -149,11 +174,39 @@ fn valid_workflow(path: &str) -> bool {
     })
 }
 
+fn http_status(code: &str) -> Option<u64> {
+    if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    code.parse().ok()
+}
+
+// gh may receive an error body with a message but no status. Only accept its
+// single-line status diagnostic, never a number embedded in arbitrary text.
+fn gh_status(diagnostic: &str) -> Option<u64> {
+    let line = diagnostic.strip_suffix('\n').unwrap_or(diagnostic);
+    let message = line
+        .strip_suffix('\r')
+        .unwrap_or(line)
+        .strip_prefix("gh: ")?;
+    if message.chars().any(char::is_control) {
+        return None;
+    }
+    if let Some(code) = message.strip_prefix("HTTP ") {
+        return http_status(code);
+    }
+    let (message, code) = message.strip_suffix(')')?.rsplit_once(" (HTTP ")?;
+    if message.is_empty() || message.contains("HTTP ") {
+        return None;
+    }
+    http_status(code)
+}
+
 // Only fixed categories may enter a public plan. Never copy a URL, diagnostic or API body.
-fn request_failure(endpoint: &str, bytes: &[u8]) -> String {
-    let source = if endpoint.ends_with("/logs") {
+fn request_failure(endpoint: &str, bytes: &[u8], diagnostic: &str) -> String {
+    let source = if endpoint.contains("/actions/jobs/") && endpoint.ends_with("/logs") {
         "job log"
-    } else if endpoint.contains("/attempts/") {
+    } else if endpoint.contains("/attempts/") && endpoint.contains("/jobs?") {
         "job listing"
     } else if endpoint.contains("/runs?") {
         "workflow history"
@@ -166,18 +219,27 @@ fn request_failure(endpoint: &str, bytes: &[u8]) -> String {
     };
     let body = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
     let message = body["message"].as_str().unwrap_or_default();
+    let cli_status = gh_status(diagnostic);
+    let status = match body.get("status") {
+        Some(Value::String(code)) => http_status(code),
+        Some(code) => code.as_u64(),
+        None if body.is_object() || bytes.is_empty() => cli_status,
+        None => None,
+    };
     let cause = if message.to_ascii_lowercase().contains("rate limit")
-        || body["status"] == "429"
-        || body["status"].as_u64() == Some(429)
+        || status == Some(429)
+        || cli_status == Some(429)
     {
         "rate limited"
     } else {
-        match body["status"].as_str() {
-            Some("401") => "authentication failed",
-            Some("403") => "access denied",
-            Some("404") => "not found",
-            Some("410") => "gone",
-            Some("500" | "502" | "503" | "504") => "service unavailable",
+        match status {
+            Some(401) => "authentication failed",
+            Some(403) => "access denied",
+            Some(404) => "not found",
+            Some(410) => "gone",
+            Some(500 | 502 | 503 | 504) if diagnostic.is_empty() || cli_status == status => {
+                "service unavailable"
+            }
             _ => "request failed",
         }
     };
@@ -226,10 +288,10 @@ fn get(endpoint: &str, deadline: Instant, detect_rate_limit: bool) -> Result<Vec
     let (err_tx, err_rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let _ = (&mut stderr)
+        let result = (&mut stderr)
             .take((MAX_BODY + 1) as u64)
             .read_to_end(&mut bytes);
-        let _ = err_tx.send(bytes);
+        let _ = err_tx.send(result.map(|_| bytes));
     });
     let (tx, rx) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
@@ -259,20 +321,26 @@ fn get(endpoint: &str, deadline: Instant, detect_rate_limit: bool) -> Result<Vec
     loop {
         match child.0.try_wait() {
             Ok(Some(status)) if status.success() && bytes.len() <= MAX_BODY => return Ok(bytes),
-            Ok(Some(_)) | Err(_) => {
-                let diagnostic = err_rx
+            Ok(Some(status)) if status.code() == Some(1) => {
+                let stderr = err_rx
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or_default();
-                let diagnostic = String::from_utf8_lossy(&diagnostic).to_ascii_lowercase();
-                if detect_rate_limit
-                    && (diagnostic.contains("rate limit")
-                        || diagnostic.contains("http 429")
-                        || diagnostic.contains("status 429"))
+                    .map_err(|_| "GitHub request timed out")?
+                    .map_err(|_| "GitHub request failed")?;
+                if stderr.len() > MAX_BODY {
+                    return Err("GitHub response exceeds limit".into());
+                }
+                let diagnostic =
+                    std::str::from_utf8(&stderr).map_err(|_| "GitHub request failed")?;
+                let lower = diagnostic.to_ascii_lowercase();
+                if lower.contains("rate limit")
+                    || (detect_rate_limit
+                        && (lower.contains("http 429") || lower.contains("status 429")))
                 {
                     return Err("GitHub request: rate limited".into());
                 }
-                return Err(request_failure(endpoint, &bytes));
+                return Err(request_failure(endpoint, &bytes, diagnostic));
             }
+            Ok(Some(_)) | Err(_) => return Err("GitHub request failed".into()),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
                 let _ = child.0.kill();
@@ -306,7 +374,9 @@ fn source_path(path: &str) -> bool {
 
 // Read only immutable local objects. No lazy fetch, replacement objects, shell, or working-tree
 // files participate in this comparison. Bound the subprocess just like the GitHub request.
-fn local_source_tree(
+// A readable tree with missing paths returns Some with partial or empty output;
+// callers must reject that mismatch, not fall back to a remote lookup.
+pub(super) fn local_source_tree(
     current: &str,
     paths: &BTreeSet<String>,
     deadline: Instant,
@@ -566,6 +636,25 @@ fn sha(v: &Value) -> Result<String, String> {
     Ok(s.to_ascii_lowercase())
 }
 
+// Older rows can omit the names and group when runner_id is null. A zero
+// sentinel needs all three fields, and neither form can contradict an assignment.
+fn unassigned(job: &Value) -> bool {
+    let allow_missing = match job.get("runner_id") {
+        Some(Value::Null) => true,
+        Some(id) if id.as_u64() == Some(0) => false,
+        _ => return false,
+    };
+    let unnamed = |key: &str| match job.get(key) {
+        Some(name) => name.is_null() || name.as_str() == Some(""),
+        None => allow_missing,
+    };
+    let no_group = match job.get("runner_group_id") {
+        Some(id) => id.is_null() || id.as_u64() == Some(0),
+        None => allow_missing,
+    };
+    no_group && unnamed("runner_name") && unnamed("runner_group_name")
+}
+
 fn trusted_pr_actor(run: &Value) -> bool {
     let eligible = |actor: &Value| {
         text(actor, "login")
@@ -652,7 +741,7 @@ pub(crate) fn recent(
         max_age,
         now,
         budget.managed,
-        |endpoint| budget.request(|| json(endpoint, deadline, budget.managed)),
+        |endpoint| budget.history_request(deadline, || json(endpoint, deadline, budget.managed)),
     )
 }
 
@@ -694,6 +783,7 @@ where
     let mut seen_runs = HashSet::new();
     let mut previous_time = u64::MAX;
     let mut source_runs = 0usize;
+    let mut idle_runs = 0usize;
     let mut finished = false;
     'pages: for page in 1..=MAX_RUN_PAGES {
         let listing = fetch(&format!("{base}/actions/workflows/{workflow_id}/runs?status=completed&per_page={RUNS_PER_PAGE}&page={page}"))?;
@@ -709,8 +799,10 @@ where
             return Err("Invalid GitHub response".into());
         }
         let mut older = false;
+        let mut cancelled_rerun = false;
         for run in runs {
-            let created = timestamp(text(run, "created_at")?).ok_or("Invalid GitHub timestamp")?;
+            let created_at = text(run, "created_at")?;
+            let created = timestamp(created_at).ok_or("Invalid GitHub timestamp")?;
             if created > previous_time {
                 return Err("Unordered GitHub history".into());
             }
@@ -726,7 +818,7 @@ where
                 older = true;
                 continue;
             }
-            if id == current_run {
+            if id == current_run || cancelled_rerun {
                 continue;
             }
             let event = text(run, "event")?;
@@ -754,9 +846,11 @@ where
             let attempt = num(run, "run_attempt")?;
             let commit = sha(run)?;
             let conclusion = text(run, "conclusion")?;
+            let mut cancelled = conclusion == "cancelled";
             let mut ids = HashSet::new();
             let mut fetched = 0usize;
             let mut expected = None;
+            let mut all_idle = true;
             for job_page in 1..=MAX_JOB_PAGES {
                 let listing = fetch(&format!("{base}/actions/runs/{id}/attempts/{attempt}/jobs?per_page={JOBS_PER_PAGE}&page={job_page}"))?;
                 let total = listing
@@ -779,6 +873,8 @@ where
                     if !ids.insert(job_id)
                         || num(job, "run_id")? != id
                         || num(job, "run_attempt")? != attempt
+                        || (job.get("head_sha").is_some()
+                            && !text(job, "head_sha")?.eq_ignore_ascii_case(&commit))
                     {
                         return Err("Inconsistent GitHub job".into());
                     }
@@ -786,9 +882,13 @@ where
                     let status = text(job, "status")?;
                     let job_conclusion =
                         job.get("conclusion").and_then(Value::as_str).unwrap_or("");
+                    cancelled |= job_conclusion == "cancelled";
                     // Skipped matrices can share an unevaluated name. Their IDs still
                     // count for pagination, but none can supply execution evidence.
                     if status == "completed" && job_conclusion == "skipped" {
+                        all_idle &= job
+                            .get("steps")
+                            .is_none_or(|steps| steps.as_array().is_some_and(Vec::is_empty));
                         continue;
                     }
                     let steps = job
@@ -819,6 +919,12 @@ where
                         && job_conclusion == "success"
                         && steps_success
                         && !step_names.is_empty();
+                    let inert = attempt == 1
+                        && status == "completed"
+                        && job_conclusion == "cancelled"
+                        && steps.is_empty()
+                        && unassigned(job);
+                    all_idle &= inert;
                     out.push(PastJob {
                         run_id: id,
                         attempt,
@@ -828,10 +934,7 @@ where
                         name: name.to_owned(),
                         url: format!("https://github.com/{repo}/actions/runs/{id}/job/{job_id}"),
                         success,
-                        inert: status == "completed"
-                            && job_conclusion == "cancelled"
-                            && steps.is_empty()
-                            && job.get("runner_id").is_some_and(Value::is_null),
+                        inert,
                         steps: step_names,
                     });
                 }
@@ -856,10 +959,25 @@ where
                 || repository_id(&final_run, "head_repository")? != repo_id
                 || text(&final_run, "status")? != "completed"
                 || text(&final_run, "conclusion")? != conclusion
+                || text(&final_run, "event")? != event
+                || text(&final_run, "created_at")? != created_at
                 || sha(&final_run)? != commit
-                || (is_pr && (text(&final_run, "event")? != event || !trusted_pr_actor(&final_run)))
+                || (is_pr && !trusted_pr_actor(&final_run))
             {
                 return Err("GitHub run changed during lookup".into());
+            }
+            // The latest attempt can omit a job that failed on an earlier attempt.
+            // Keep this attempt's verified rows, but never look past a cancelled
+            // rerun for an older pass. Still validate the rest of this run page.
+            if attempt > 1 && cancelled {
+                cancelled_rerun = true;
+                continue;
+            }
+            // Give back a slot only after checking every page and the final
+            // identity. Even one started job counts, regardless of its name.
+            if all_idle && fetched > 0 && idle_runs < MAX_SOURCE_RUNS {
+                idle_runs += 1;
+                continue;
             }
             source_runs += 1;
             if source_runs == MAX_SOURCE_RUNS {
@@ -875,6 +993,10 @@ where
             if total > ((page - 1) * RUNS_PER_PAGE + runs.len()) as u64 {
                 return Err("Incomplete GitHub runs".into());
             }
+            finished = true;
+            break;
+        }
+        if cancelled_rerun {
             finished = true;
             break;
         }
@@ -917,7 +1039,7 @@ pub(crate) fn job_log(
     budget: &Budget,
 ) -> Result<String, &'static str> {
     job_log_with(repo, job_id, |endpoint| {
-        budget.request(|| get(endpoint, deadline, budget.managed))
+        budget.history_request(deadline, || get(endpoint, deadline, budget.managed))
     })
 }
 
@@ -1089,6 +1211,13 @@ mod tests {
     fn retired_source_matches_real_local_tree_only_with_complete_remote_evidence() {
         let fixture = SourceFixture::new();
         assert!(fixture.check(&fixture.responses));
+        let missing = BTreeSet::from(["missing".to_owned()]);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            local_source_tree_at(&fixture.sha, &missing, deadline, &fixture.root),
+            Some(Vec::new())
+        );
+        assert!(local_source_tree_at(&"0".repeat(40), &missing, deadline, &fixture.root).is_none());
         let mut requested = HashSet::new();
         assert!(source_matches_with(
             REPO,
@@ -1198,12 +1327,16 @@ mod tests {
     }
 
     fn fixtures() -> HashMap<String, Value> {
+        fixtures_with_attempt(2)
+    }
+
+    fn fixtures_with_attempt(attempt: u64) -> HashMap<String, Value> {
         let base = format!("/repos/{REPO}");
         let run = json!({
             "id": 10, "workflow_id": 5, "path": WORKFLOW,
             "created_at": "2024-01-01T00:00:00Z", "event": "push",
             "repository": {"id": 1}, "head_repository": {"id": 1},
-            "status": "completed", "conclusion": "success", "run_attempt": 2,
+            "status": "completed", "conclusion": "success", "run_attempt": attempt,
             "head_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         });
         HashMap::from([
@@ -1224,10 +1357,10 @@ mod tests {
             ),
             (format!("{base}/actions/runs/10"), run),
             (
-                format!("{base}/actions/runs/10/attempts/2/jobs?per_page=50&page=1"),
+                format!("{base}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"),
                 json!({
                     "total_count": 1, "jobs": [{
-                        "id": 20, "run_id": 10, "run_attempt": 2, "name": "test (linux)",
+                        "id": 20, "run_id": 10, "run_attempt": attempt, "name": "test (linux)",
                         "status": "completed", "conclusion": "success",
                         "steps": [{"number": 1, "name": "test", "status": "completed", "conclusion": "success"}]
                     }]
@@ -1269,8 +1402,11 @@ mod tests {
     }
 
     fn jobs(f: &mut HashMap<String, Value>) -> &mut Value {
+        let attempt = f[&format!("/repos/{REPO}/actions/runs/10")]["run_attempt"]
+            .as_u64()
+            .unwrap();
         f.get_mut(&format!(
-            "/repos/{REPO}/actions/runs/10/attempts/2/jobs?per_page=50&page=1"
+            "/repos/{REPO}/actions/runs/10/attempts/{attempt}/jobs?per_page=50&page=1"
         ))
         .unwrap()
     }
@@ -1444,21 +1580,163 @@ mod tests {
         assert_eq!(
             request_failure(
                 "/repos/private/repo/actions/workflows/5/runs?status=completed",
-                br#"{"status":"403","message":"API rate limit exceeded for private identity"}"#
+                br#"{"status":"403","message":"API rate limit exceeded for private identity"}"#,
+                ""
             ),
             "GitHub workflow history: rate limited"
         );
         assert_eq!(
             request_failure(
                 "/repos/private/repo/actions/runs/9/attempts/2/jobs?page=1",
-                br#"{"status":"403","message":"private diagnostic"}"#
+                br#"{"status":"403","message":"private diagnostic"}"#,
+                ""
             ),
             "GitHub job listing: access denied"
         );
         assert_eq!(
-            request_failure("/repos/private/repo", b"<html>private diagnostic</html>"),
+            request_failure(
+                "/repos/private/repo",
+                b"<html>private diagnostic</html>",
+                ""
+            ),
             "GitHub repository identity: request failed"
         );
+    }
+
+    #[test]
+    fn job_pages_and_logs_share_three_retries_and_charge_each_read() {
+        let budget = Budget::new_with(true, || {
+            Ok(json!({"resources":{"core":{"limit": 40,"remaining": 40}}}))
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let page = "/repos/example/project/actions/runs/10/attempts/2/jobs?page=1";
+        let log = "/repos/example/project/actions/jobs/20/logs";
+        for (endpoint, body, diagnostic) in [
+            (page, r#"{"status":"502"}"#, ""),
+            (
+                log,
+                r#"{"status":503}"#,
+                "gh: Service Unavailable (HTTP 503)\n",
+            ),
+            (
+                page,
+                r#"{"message":"Bad Gateway"}"#,
+                "gh: Bad Gateway (HTTP 502)\n",
+            ),
+            (log, "", "gh: HTTP 504\n"),
+        ] {
+            let mut calls = 0;
+            let result = budget.history_request(deadline, || {
+                calls += 1;
+                if calls == 1 {
+                    Err(request_failure(endpoint, body.as_bytes(), diagnostic))
+                } else {
+                    Ok("second response")
+                }
+            });
+            if body.is_empty() {
+                assert_eq!(calls, 1);
+                assert_eq!(result.unwrap_err(), "GitHub job log: service unavailable");
+            } else {
+                assert_eq!(calls, 2);
+                assert_eq!(result.unwrap(), "second response");
+            }
+        }
+        assert_eq!(budget.remaining.get(), 13);
+    }
+
+    #[test]
+    fn repeated_gateway_failure_stops_at_one_retry_or_the_request_reserve() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for (remaining, expected_calls) in [(6, 1), (10, 2)] {
+            let budget = Budget::new_with(true, || {
+                Ok(json!({"resources":{"core":{"limit":10,"remaining":remaining}}}))
+            })
+            .unwrap();
+            let mut calls = 0;
+            let result = job_log_with(REPO, 20, |endpoint| {
+                budget.history_request(deadline, || {
+                    calls += 1;
+                    Err(request_failure(endpoint, br#"{"status":500}"#, ""))
+                })
+            });
+            assert_eq!(result, Err("GitHub job log: service unavailable"));
+            assert_eq!(calls, expected_calls);
+        }
+    }
+
+    #[test]
+    fn unknown_permanent_and_invalid_responses_are_never_retried() {
+        let page = "/repos/example/project/actions/runs/10/attempts/2/jobs?page=1";
+        let log = "/repos/example/project/actions/jobs/20/logs";
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for error in [
+            request_failure(page, br#"{"status":404}"#, "gh: Bad Gateway (HTTP 502)"),
+            request_failure(log, br#"{"status":"410"}"#, ""),
+            request_failure(page, br#"{"status":403}"#, ""),
+            request_failure(log, br#"{"status":"401"}"#, ""),
+            request_failure(page, br#"{"status":"429"}"#, ""),
+            request_failure(log, br#"{"status":"502"}"#, "gh: Not Found (HTTP 404)"),
+            request_failure(page, br#"{"message":"rate limit","status":503}"#, ""),
+            request_failure(log, br#"{"status":"0502"}"#, "gh: HTTP 502"),
+            request_failure(page, br#"{"status":501}"#, ""),
+            request_failure(page, b"", "unknown error HTTP 502"),
+            request_failure(log, b"", "gh: Bad Gateway (HTTP 502) extra"),
+            request_failure(page, b"", "gh: Not Found (HTTP 404)\ngh: HTTP 502\n"),
+            request_failure(log, br#"{"message":"gh: HTTP 502"}"#, ""),
+            request_failure(page, br#"{"status":"502""#, "gh: HTTP 502"),
+            request_failure(
+                "/repos/example/project/actions/runs/10",
+                b"",
+                "gh: HTTP 502",
+            ),
+            request_failure("/repos/example/logs", b"", "gh: HTTP 502"),
+            "GitHub request timed out".into(),
+            "GitHub response exceeds limit".into(),
+            "Invalid GitHub response".into(),
+            "Incomplete GitHub jobs".into(),
+        ] {
+            let budget = Budget::new_with(true, || {
+                Ok(json!({"resources":{"core":{"limit":10,"remaining":10}}}))
+            })
+            .unwrap();
+            let mut calls = 0;
+            let result = budget.history_request::<()>(deadline, || {
+                calls += 1;
+                Err(error.clone())
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, 1, "{error}");
+        }
+    }
+
+    #[test]
+    fn retries_respect_the_original_deadline_and_still_validate_log_content() {
+        let budget = Budget::new_with(false, || unreachable!()).unwrap();
+        let now = Instant::now();
+        let mut calls = 0;
+        let result = job_log_with(REPO, 20, |endpoint| {
+            budget.history_request(now, || {
+                calls += 1;
+                Err(request_failure(endpoint, b"", "gh: HTTP 502"))
+            })
+        });
+        assert_eq!(result, Err("GitHub job log: service unavailable"));
+        assert_eq!(calls, 1);
+
+        let result = job_log_with(REPO, 20, |endpoint| {
+            budget.history_request(now + Duration::from_secs(10), || {
+                calls += 1;
+                if calls == 2 {
+                    Err(request_failure(endpoint, b"", "gh: HTTP 502"))
+                } else {
+                    Ok(b"<html>failure</html>".to_vec())
+                }
+            })
+        });
+        assert_eq!(result, Err("GitHub job log: invalid content"));
+        assert_eq!(calls, 3);
     }
 
     #[test]
@@ -1534,6 +1812,53 @@ mod tests {
     }
 
     #[test]
+    fn jobs_and_final_run_must_keep_the_listed_identity() {
+        for event in ["push", "merge_group", "pull_request"] {
+            let mut f = pr_fixture();
+            run_list(&mut f)["workflow_runs"][0]["event"] = json!(event);
+            let key = format!("/repos/{REPO}/actions/runs/10");
+            f.get_mut(&key).unwrap()["event"] = json!(event);
+            jobs(&mut f)["jobs"][0]["head_sha"] = json!("a".repeat(40));
+            assert!(run_managed(&f, 100_000, true).unwrap()[0].success);
+
+            for (field, value) in [
+                ("run_id", json!(11)),
+                ("run_attempt", json!(3)),
+                ("head_sha", json!("b".repeat(40))),
+                ("head_sha", Value::Null),
+            ] {
+                let mut changed = f.clone();
+                jobs(&mut changed)["jobs"][0][field] = value;
+                assert!(
+                    run_managed(&changed, 100_000, true).is_err(),
+                    "{event} {field}"
+                );
+            }
+            for (field, value) in [
+                ("id", json!(11)),
+                ("run_attempt", json!(3)),
+                ("head_sha", json!("b".repeat(40))),
+                (
+                    "event",
+                    json!(if event == "push" {
+                        "merge_group"
+                    } else {
+                        "push"
+                    }),
+                ),
+                ("created_at", json!("2024-01-01T00:00:01Z")),
+            ] {
+                let mut changed = f.clone();
+                changed.get_mut(&key).unwrap()[field] = value;
+                assert!(
+                    run_managed(&changed, 100_000, true).is_err(),
+                    "{event} {field}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn incomplete_stale_future_and_rerun_evidence_fails_wide() {
         assert!(run(&fixtures(), 10).unwrap().is_empty());
 
@@ -1578,7 +1903,7 @@ mod tests {
 
     #[test]
     fn only_confirmed_unassigned_cancelled_jobs_are_inert() {
-        let mut f = fixtures();
+        let mut f = fixtures_with_attempt(1);
         jobs(&mut f)["jobs"][0]["conclusion"] = json!("cancelled");
         jobs(&mut f)["jobs"][0]["steps"] = json!([]);
         jobs(&mut f)["jobs"][0]["runner_id"] = Value::Null;
@@ -1593,6 +1918,194 @@ mod tests {
         jobs(&mut f)["jobs"][0]["runner_id"] = Value::Null;
         jobs(&mut f)["jobs"][0]["conclusion"] = json!("failure");
         assert!(!run(&f, 100_000).unwrap()[0].inert);
+    }
+
+    fn unstarted_job() -> Value {
+        json!({
+            "id": 20, "run_id": 10, "run_attempt": 1, "name": "test (linux)",
+            "status": "completed", "conclusion": "cancelled", "steps": [],
+            "runner_id": 0, "runner_group_id": 0, "runner_name": "", "runner_group_name": ""
+        })
+    }
+
+    #[test]
+    fn zero_runner_id_needs_explicit_unassigned_metadata_and_no_steps() {
+        let mut f = fixtures_with_attempt(1);
+        jobs(&mut f)["jobs"][0] = unstarted_job();
+        assert!(run(&f, 100_000).unwrap()[0].inert);
+        for field in ["runner_name", "runner_group_name", "runner_group_id"] {
+            let mut changed = f.clone();
+            jobs(&mut changed)["jobs"][0][field] = Value::Null;
+            assert!(run(&changed, 100_000).unwrap()[0].inert, "{field}");
+            jobs(&mut changed)["jobs"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(!run(&changed, 100_000).unwrap()[0].inert, "{field}");
+        }
+        for (field, value) in [
+            ("runner_id", json!("0")),
+            ("runner_id", json!(0.0)),
+            ("runner_id", json!(42)),
+            ("runner_group_id", json!("0")),
+            ("runner_group_id", json!(13)),
+            ("runner_name", json!("host")),
+            ("runner_name", json!(" ")),
+            ("runner_group_name", json!("group")),
+            ("runner_group_name", json!(false)),
+            ("status", json!("in_progress")),
+            ("conclusion", json!("failure")),
+            (
+                "steps",
+                json!([{"number":1,"name":"setup","status":"completed","conclusion":"success"}]),
+            ),
+        ] {
+            let mut changed = f.clone();
+            jobs(&mut changed)["jobs"][0][field] = value;
+            assert!(!run(&changed, 100_000).unwrap()[0].inert, "{field}");
+            if field != "runner_id" {
+                jobs(&mut changed)["jobs"][0]["runner_id"] = Value::Null;
+                assert!(!run(&changed, 100_000).unwrap()[0].inert, "{field}");
+            }
+        }
+    }
+
+    fn cancelled_prefix(count: u64, attempt: u64) -> HashMap<String, Value> {
+        let mut f = fixtures();
+        let producer = run_list(&mut f)["workflow_runs"][0].clone();
+        let mut runs = Vec::new();
+        for id in 11..11 + count {
+            let mut row = producer.clone();
+            row["id"] = json!(id);
+            row["conclusion"] = json!("cancelled");
+            row["run_attempt"] = json!(attempt);
+            let mut job = unstarted_job();
+            job["id"] = json!(100 + id);
+            job["run_id"] = json!(id);
+            job["run_attempt"] = json!(attempt);
+            f.insert(format!("/repos/{REPO}/actions/runs/{id}"), row.clone());
+            f.insert(
+                format!(
+                    "/repos/{REPO}/actions/runs/{id}/attempts/{attempt}/jobs?per_page=50&page=1"
+                ),
+                json!({"total_count":1,"jobs":[job]}),
+            );
+            runs.push(row);
+        }
+        runs.push(producer);
+        *run_list(&mut f) = json!({"total_count":runs.len(),"workflow_runs":runs});
+        f
+    }
+
+    #[test]
+    fn a_cancelled_rerun_cannot_hide_an_earlier_failure_behind_an_older_pass() {
+        for attempt in [2, 3] {
+            let f = cancelled_prefix(1, attempt);
+            let path =
+                format!("/repos/{REPO}/actions/runs/11/attempts/{attempt}/jobs?per_page=50&page=1");
+            for runner_id in [Value::Null, json!(0)] {
+                let mut changed = f.clone();
+                changed.get_mut(&path).unwrap()["jobs"][0]["runner_id"] = runner_id;
+                let rows = run_managed(&changed, 100_000, true).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!((rows[0].run_id, rows[0].attempt), (11, attempt));
+                assert!(!rows[0].inert && !rows[0].success);
+            }
+
+            // The attempt may omit the failed job entirely or list only a
+            // different job. Its successful sibling is still usable on its own.
+            let mut omitted = f.clone();
+            omitted.insert(path.clone(), json!({"total_count":0,"jobs":[]}));
+            assert!(run_managed(&omitted, 100_000, true).unwrap().is_empty());
+            let sibling = json!({
+                "id": 201, "run_id": 11, "run_attempt": attempt, "name": "other",
+                "status": "completed", "conclusion": "success",
+                "steps": [{"number":1,"name":"test","status":"completed","conclusion":"success"}]
+            });
+            omitted.insert(path.clone(), json!({"total_count":1,"jobs":[sibling]}));
+            let rows = run_managed(&omitted, 100_000, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].name, "other");
+            assert!(rows[0].success);
+
+            let mut missing_steps = f.clone();
+            missing_steps.get_mut(&path).unwrap()["jobs"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("steps");
+            assert_eq!(
+                run_managed(&missing_steps, 100_000, true).unwrap_err(),
+                "Incomplete GitHub steps"
+            );
+
+            // The run conclusion alone can also miss a cancelled job.
+            let mut failed = f;
+            run_list(&mut failed)["workflow_runs"][0]["conclusion"] = json!("failure");
+            failed
+                .get_mut(&format!("/repos/{REPO}/actions/runs/11"))
+                .unwrap()["conclusion"] = json!("failure");
+            let rows = run_managed(&failed, 100_000, true).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].run_id, 11);
+            assert!(!rows[0].inert);
+        }
+    }
+
+    #[test]
+    fn cancelled_reruns_still_require_complete_history_and_a_stable_attempt() {
+        let mut f = cancelled_prefix(1, 2);
+        run_list(&mut f)["total_count"] = json!(3);
+        assert_eq!(run(&f, 100_000).unwrap_err(), "Incomplete GitHub runs");
+        run_list(&mut f)["total_count"] = json!(2);
+        f.get_mut(&format!("/repos/{REPO}/actions/runs/11"))
+            .unwrap()["run_attempt"] = json!(3);
+        assert_eq!(
+            run(&f, 100_000).unwrap_err(),
+            "GitHub run changed during lookup"
+        );
+    }
+
+    #[test]
+    fn idle_runs_use_at_most_eight_extra_slots() {
+        for count in [8, 15, 16] {
+            let f = cancelled_prefix(count, 1);
+            let result = run_managed(&f, 100_000, true).unwrap();
+            assert_eq!(result.iter().filter(|j| j.inert).count() as u64, count);
+            assert_eq!(
+                result.iter().any(|j| j.run_id == 10 && j.success),
+                count < 16
+            );
+        }
+        let mut f = cancelled_prefix(8, 1);
+        for id in 11..19 {
+            let path =
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
+            f.get_mut(&path).unwrap()["jobs"][0]["conclusion"] = json!("skipped");
+        }
+        let result = run_managed(&f, 100_000, true).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].run_id, 10);
+    }
+
+    #[test]
+    fn a_started_job_in_a_cancelled_run_counts_even_when_its_name_differs() {
+        let mut f = cancelled_prefix(8, 1);
+        for id in 11..19 {
+            let path =
+                format!("/repos/{REPO}/actions/runs/{id}/attempts/1/jobs?per_page=50&page=1");
+            let page = f.get_mut(&path).unwrap();
+            page["total_count"] = json!(2);
+            page["jobs"].as_array_mut().unwrap().push(json!({
+                "id":200+id,"run_id":id,"run_attempt":1,"name":"setup",
+                "status":"completed","conclusion":"cancelled","runner_id":9,
+                "steps":[{"number":1,"name":"checkout","status":"completed","conclusion":"success"}]
+            }));
+        }
+        let result = run_managed(&f, 100_000, true).unwrap();
+        assert_eq!(result.len(), 16);
+        assert_eq!(result.iter().filter(|job| job.inert).count(), 8);
+        assert_eq!(result.iter().filter(|job| job.name == "setup").count(), 8);
+        assert!(result.iter().all(|job| job.run_id != 10));
     }
 
     #[test]

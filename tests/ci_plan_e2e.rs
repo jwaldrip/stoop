@@ -427,7 +427,7 @@ case "$6" in
   /rate_limit) if [ -f "$HOME/zero-rate-limit" ]; then printf '{"resources":{"core":{"limit":5000,"remaining":0}}}\n'; else printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; fi; exit 0;;
   */actions/jobs/20/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log;;
   */actions/jobs/21/logs) if [ -f "$HOME/old-gh" ]; then [ -z "$7" ] || exit 2; else [ "$7" = --allow-escape-sequences ] || exit 2; fi; name=log11;;
-  */actions/runs/11/attempts/1/jobs\?*) name=jobs11;;
+  */actions/runs/11/attempts/[12]/jobs\?*) name=jobs11;;
   */actions/runs/10/attempts/[12]/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
   */actions/workflows/5) name=workflow;;
@@ -669,6 +669,68 @@ exec cat "$HOME/$name"
     assert!(calls.matches("/actions/runs/10").count() >= 2, "{calls}");
     assert!(calls.contains("/actions/jobs/20/logs"), "{calls}");
     assert!(managed_state.lock().unwrap().candidate_reads >= 2);
+
+    // GitHub reports zero IDs and empty names for a canceled job that never
+    // acquired a runner. Its nonexistent log cannot veto a verified PR pass.
+    let mut canceled = pr_run.clone();
+    canceled["id"] = json!(11);
+    canceled["conclusion"] = json!("cancelled");
+    fs::write(dir.0.join("run11"), canceled.to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[canceled, pr_run]}).to_string(),
+    )
+    .unwrap();
+    let mut queued = json!({
+        "id":21,"run_id":11,"run_attempt":1,"name":"test",
+        "status":"completed","conclusion":"cancelled","steps":[],
+        "runner_id":0,"runner_group_id":0,"runner_name":"","runner_group_name":""
+    });
+    let write_canceled = |job: &Value| {
+        fs::write(
+            dir.0.join("jobs11"),
+            json!({"total_count":1,"jobs":[job]}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.0.join("gh-calls"), "").unwrap();
+    };
+    write_canceled(&queued);
+    let after_cancel = managed_plan("pr-queued-cancellation", &next);
+    assert_eq!(after_cancel["skip"], ",test,", "{after_cancel}");
+    assert_eq!(after_cancel["jobs"][0]["legs"][0]["log"], url);
+    let calls = fs::read_to_string(dir.0.join("gh-calls")).unwrap();
+    assert!(!calls.contains("/actions/jobs/21/logs"), "{calls}");
+    assert!(calls.contains("/actions/jobs/20/logs"), "{calls}");
+
+    // Any sign of assignment restores the missing-log veto.
+    queued["runner_name"] = json!("assigned");
+    write_canceled(&queued);
+    let assigned = managed_plan("pr-assigned-cancellation", &next);
+    assert_eq!(assigned["skip"], ",", "{assigned}");
+    assert!(fs::read_to_string(dir.0.join("gh-calls"))
+        .unwrap()
+        .contains("/actions/jobs/21/logs"));
+
+    // A second attempt says nothing about the first attempt's outcome.
+    // An unassigned retry must not make that missing history look safe.
+    canceled["run_attempt"] = json!(2);
+    queued["runner_name"] = json!("");
+    queued["run_attempt"] = json!(2);
+    write_canceled(&queued);
+    fs::write(dir.0.join("run11"), canceled.to_string()).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[canceled, pr_run]}).to_string(),
+    )
+    .unwrap();
+    let retry = managed_plan("pr-unassigned-retry", &next);
+    assert_eq!(retry["skip"], ",", "{retry}");
+
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":1,"workflow_runs":[pr_run]}).to_string(),
+    )
+    .unwrap();
 
     for scenario in [
         "pr-missing",
@@ -1276,7 +1338,9 @@ jobs:
             .env("GITHUB_JOB", "test")
             .env("GITHUB_RUN_ID", "10")
             .env("GITHUB_RUN_ATTEMPT", "1")
+            .env("GITHUB_EVENT_NAME", "merge_group")
             .env("GITHUB_SHA", &old)
+            .env("GITHUB_WORKFLOW_SHA", &old)
             .env("STOOP_MATRIX", json!(id).to_string())
             .env("STOOP_MATRIX_CONTEXT", leg.to_string())
             .arg("sh")
@@ -1305,7 +1369,7 @@ jobs:
         .args(["-u", "+%Y-%m-%dT%H:%M:%SZ"])
         .output()
         .unwrap();
-    let run = json!({"id":10,"path":workflow,"workflow_id":5,"head_sha":old,"run_attempt":1,"status":"completed","conclusion":"success","event":"push","created_at":String::from_utf8(now.stdout).unwrap().trim(),"repository":{"id":1},"head_repository":{"id":1}});
+    let run = json!({"id":10,"path":workflow,"workflow_id":5,"head_sha":old,"run_attempt":1,"status":"completed","conclusion":"success","event":"merge_group","created_at":String::from_utf8(now.stdout).unwrap().trim(),"repository":{"id":1},"head_repository":{"id":1}});
     for (name, data) in [
         ("repo", json!({"id":1,"full_name":"example/project"})),
         (
@@ -1374,9 +1438,6 @@ exec cat "$HOME/$name"
             connection.write_all(response).unwrap();
         }
     });
-    fs::write(root.join("unrelated"), "another revision").unwrap();
-    git(&["add", "."]);
-    git(&["commit", "-qm", "later"]);
     let matrix = root.join("matrix.json");
     let output = dir.0.join("output");
     let summary = dir.0.join("summary");
@@ -1462,6 +1523,24 @@ exec cat "$HOME/$name"
             .map(|s| serde_json::from_str::<Value>(s).unwrap());
         (report, emitted)
     };
+    // The push can be the exact commit the merge group just tested.
+    // Only the two checks with source jobs may be omitted on that push.
+    let (on_main, remaining) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(remaining.unwrap()["include"], json!([legs[2]]));
+    assert_eq!(
+        on_main["jobs"][0]["legs"][0]["log"],
+        "https://github.com/example/project/actions/runs/10/job/20"
+    );
+    {
+        let mut state = managed_state.lock().unwrap();
+        assert_eq!(state.uses.len(), 2);
+        assert!(state.uses.contains(&expected_uses[0]));
+        assert!(state.uses.contains(&expected_uses[1]));
+        state.uses.clear();
+    }
+    fs::write(root.join("unrelated"), "another revision").unwrap();
+    git(&["add", "unrelated"]);
+    git(&["commit", "-qm", "later"]);
     let (partial, emitted) = plan(&legs, false, None);
     assert_eq!(partial["skip"], ",", "{partial}");
     assert_eq!(emitted.unwrap()["include"], json!([legs[2]]));

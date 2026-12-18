@@ -9,6 +9,7 @@ import {exitAfterDrain} from './lib/exit.js';
 import {describe, echo, safe, warn} from './lib/log.js';
 import {cacheKeys, matchesCacheKey, validScope} from './lib/key.js';
 import {install, installShim, runBinary} from './lib/install.js';
+import {pinnedManagedSender} from './lib/merge-group-senders.js';
 import {resolveMode} from './lib/mode.js';
 import {resolveRole} from './lib/role.js';
 import {
@@ -227,18 +228,18 @@ async function eventPayload(env) {
   }
 }
 
-/** Fail closed when the runner event does not establish the job and repository identity. */
-export function trustedManagedJob(env, payload) {
+/** A custom queue sender needs repository consent in addition to the runner identity. */
+function managedAdmission(env, payload) {
   const event = env.GITHUB_EVENT_NAME;
-  if (!['push', 'pull_request', 'merge_group'].includes(event)) return false;
+  if (!['push', 'pull_request', 'merge_group'].includes(event)) return;
   const actor = env.GITHUB_ACTOR;
-  if (!actor || /^(?:dependabot)(?:\[bot\])?$/i.test(actor) ||
-      /^(?:dependabot)(?:\[bot\])?$/i.test(env.GITHUB_TRIGGERING_ACTOR ?? '') ||
-      !payload?.sender?.login || payload.sender.login !== actor) return false;
+  if (typeof actor !== 'string' || !actor || /^dependabot(?:\[bot\])?$/i.test(actor) ||
+      /^dependabot(?:\[bot\])?$/i.test(env.GITHUB_TRIGGERING_ACTOR ?? '') ||
+      payload?.sender?.login !== actor) return;
   const repo = payload.repository;
   const id = env.GITHUB_REPOSITORY_ID;
   if (!id || !/^[1-9]\d*$/.test(id) || String(repo?.id ?? '') !== id ||
-      !env.GITHUB_REPOSITORY || repo?.full_name !== env.GITHUB_REPOSITORY) return false;
+      !env.GITHUB_REPOSITORY || repo?.full_name !== env.GITHUB_REPOSITORY) return;
   if (event === 'push' && actor === 'github-merge-queue[bot]') {
     // The queue also pushes the merged commit. Never admit unrelated bot pushes.
     const branch = repo.default_branch;
@@ -247,17 +248,27 @@ export function trustedManagedJob(env, payload) {
       env.GITHUB_ACTOR_ID === String(payload.sender.id) &&
       typeof branch === 'string' && branch.length > 0 &&
       env.GITHUB_REF === `refs/heads/${branch}` && payload.ref === env.GITHUB_REF &&
-      /^[0-9a-f]{40}$/.test(env.GITHUB_SHA) && payload.after === env.GITHUB_SHA && !payload.deleted;
+      /^[0-9a-f]{40}$/.test(env.GITHUB_SHA) && payload.after === env.GITHUB_SHA && !payload.deleted ? 'trusted' : undefined;
   }
-  if (payload.sender.type !== 'User' && !(event === 'merge_group' &&
-      payload.sender.type === 'Bot' && /^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor))) return false;
+  if (payload.sender.type === 'Bot') {
+    if (/^(?:github-actions|github-merge-queue)\[bot\]$/i.test(actor)) {
+      return event === 'merge_group' ? 'trusted' : undefined;
+    }
+    return event === 'merge_group' || event === 'pull_request' ? 'check-policy' : undefined;
+  }
+  if (payload.sender.type !== 'User' || /\[bot\]/i.test(actor)) return;
   if (event === 'pull_request') {
     const head = payload.pull_request?.head?.repo;
     const base = payload.pull_request?.base?.repo;
     if (!head || String(head.id ?? '') !== id || head.full_name !== repo.full_name ||
-        String(base?.id ?? '') !== id || base?.full_name !== repo.full_name) return false;
+        String(base?.id ?? '') !== id || base?.full_name !== repo.full_name) return;
   }
-  return true;
+  return 'trusted';
+}
+
+/** Jobs trusted on the runner evidence alone. Custom bots always need a separate policy read. */
+export function trustedManagedJob(env, payload) {
+  return managedAdmission(env, payload) === 'trusted';
 }
 
 function validManagedKey(key) {
@@ -383,7 +394,8 @@ function exportEnvironment(coreApi, env, state) {
  * @param {{env: NodeJS.ProcessEnv, coreApi: any, cacheApi: any, actionDir: string, inputMode: string,
  *          inputScope: string, inputLookupTimeout?: string, inputDtrace?: string, binary: string,
  *          manifest?: object, testBaseUrl?: string, limits?: object, outputsRelay?: boolean, outputsPublish?: boolean,
- *          startRelay?: Function, relayScript?: string, unpackArchive?: Function}} options
+ *          startRelay?: Function, relayScript?: string, unpackArchive?: Function,
+ *          inputSharedPasses?: string, inputToken?: string, fetcher?: typeof fetch}} options
  */
 export async function setup(options) {
   const {env, coreApi, cacheApi, actionDir, inputMode, binary} = options;
@@ -400,8 +412,6 @@ export async function setup(options) {
     for (const name of ['STOOP_OUTPUTS_RELAY', 'STOOP_OUTPUTS_STORE', 'STOOP_PEER_RELAY',
       'STOOP_PASS', 'STOOP_PASS_MODE', 'STOOP_PASS_SEALED', 'STOOP_PASS_TOKEN', 'STOOP_PASS_ENV']) delete env[name];
   }
-  const payload = managed ? (options.payload ?? await eventPayload(env)) : undefined;
-  const trusted = managed && trustedManagedJob(env, payload);
   const supported = env.RUNNER_OS !== 'Windows' && process.platform !== 'win32';
   const base = path.join(env.RUNNER_TEMP || os.tmpdir(), 'stoop');
   const managedDir = path.join(base, 'managed');
@@ -447,13 +457,22 @@ export async function setup(options) {
     warn(coreApi, 'invalid lookup-timeout: expected an integer from 1 to 300; stoop is off for this job');
     resolved.mode = 'off';
   }
-  if (trusted && supported && resolved.mode !== 'off' && !validManagedKey(key)) {
+  const active = managed && supported && resolved.mode !== 'off';
+  const payload = active ? (options.payload ?? await eventPayload(env)) : undefined;
+  const admission = active && managedAdmission(env, payload);
+  let trusted = admission === 'trusted';
+  if (trusted && !validManagedKey(key)) {
     const error = new Error('managed shared passes require a valid STOOP_SECRET_KEY');
     error.managedConfiguration = true;
     throw error;
   }
+  if (admission === 'check-policy' && validScope(scope) && validManagedKey(key)) {
+    // Cover the request and the streamed body. Never print a provider error or the pins.
+    trusted = await bounded((signal) => pinnedManagedSender(env, payload, options.inputToken, signal, options.fetcher),
+      10000).catch(() => false);
+  }
   const role = resolveRole(env);
-  if (managed && trusted && supported && resolved.mode !== 'off') role.role = 'record';
+  if (trusted) role.role = 'record';
   const common = {mode: resolved.mode, ...role, base, binDir, store, storeState: 'none', fingerprint: '',
     managed, managedStarted: false, matrix, identityEnv, postOutputsStore: env.STOOP_OUTPUTS_STORE || '',
     lookupTimeout: /^\d+$/.test(lookupTimeout) && Number(lookupTimeout) >= 1 && Number(lookupTimeout) <= 300 ? lookupTimeout : '300'};
@@ -513,7 +532,7 @@ export async function setup(options) {
       const outputStore = path.join(managedDir, 'outputs');
       await rm(outputStore, {recursive: true, force: true});
       state.outputs = {store: outputStore};
-      if (trusted && !installed.shim && resolved.mode !== 'off' && validScope(keys.scope) && supported) {
+      if (trusted && !installed.shim && validScope(keys.scope)) {
         // Save cleanup state before startup in case the action is interrupted.
         state.managedStarted = true;
         saveState(coreApi, state);

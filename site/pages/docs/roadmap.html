@@ -16,7 +16,13 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.5</h2>
+<h2 id="shipped">Released in 0.21.6</h2>
+<ul>
+  <li>The planner can look past a canceled job that never received a runner. A missing log from a job that may have started still makes the check run.</li>
+  <li>Repositories can approve a GitHub App for <a href="ci.html#queue-senders">merge groups</a> and separately for <a href="ci.html#batch-senders">batch pull requests</a>. Neither approval covers ordinary bot pushes.</li>
+</ul>
+
+<h2 id="release-0-21-5">Released in 0.21.5</h2>
 <ul>
   <li>The relay tells the <a href="ci.html#service-limits">managed pass service</a> which passes saved work. A command skip or a job omitted by the GitHub planner can refresh the pass up to its original seven-day limit.</li>
 </ul>
