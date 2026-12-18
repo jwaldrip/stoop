@@ -1308,8 +1308,9 @@ fi
         described["spec"]["containers"][0]["env"][1]["value"] = "false"
         self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
         described["spec"]["containers"][0]["env"][1]["value"] = "true"
-        described["spec"]["containers"][0]["env"][2]["value"] = '{"123":null}'
-        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        for wrong in ('{"123":null}', json.dumps(dict.fromkeys(allowlist))):
+            described["spec"]["containers"][0]["env"][2]["value"] = wrong
+            self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
         described["spec"]["containers"][0]["env"][2]["value"] = quotas
         described["spec"]["containers"][0]["env"][0]["value"] = "false"
         for label, kwargs in {

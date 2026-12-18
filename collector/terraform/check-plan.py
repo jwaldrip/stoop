@@ -229,7 +229,7 @@ def check_pass_run(after, change, project, plan):
     encoded_quotas = json.dumps(quotas, sort_keys=True, separators=(",", ":"))
     if enabled:
         require(hashlib.sha256(encoded_quotas.encode("utf-8")).hexdigest()
-                == "0f14f8eea95f8d9ed3271586bd9a2785e22f28ad18fe7435f41b80c99ee06d78",
+                == "6314b07335d4ac16e655f547614278e4ece4b237cd003efe42c155b25c6d34b3",
                 "enabled passes require the approved repository allowlist and quotas")
     require(after.get("project") == project and after.get("name") == "stoop-passes"
             and after.get("location") == "us-central1", "unexpected passes service")

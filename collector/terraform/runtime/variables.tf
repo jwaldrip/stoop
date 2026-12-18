@@ -160,15 +160,15 @@ variable "passes_enabled" {
   default     = false
 }
 
-# The enabled hosted service is pinned to the approved allowlist and quotas by
-# check-plan.py. Omit quota_bytes for the 1 GiB default.
+# Each hosted repository gets 50 GB across ten UTC dates. Both the plan and
+# the serving revision must match the reviewed repository and quota map.
 variable "passes_repositories" {
   type = map(object({
     quota_bytes = optional(number)
   }))
   default = {
-    "1278135054" = {}
-    "1461965814" = {} # jwaldrip/stoop
+    "1278135054" = { quota_bytes = 50000000000 }
+    "1461965814" = { quota_bytes = 50000000000 } # jwaldrip/stoop
   }
   validation {
     condition = length(var.passes_repositories) > 0 && alltrue([

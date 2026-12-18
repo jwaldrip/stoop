@@ -593,7 +593,7 @@ jobs:
           ' <<< "$details" >/dev/null
           if [[ "$enabled" == true ]]; then
             allowlist_digest="$(jq -er '.spec.containers[0].env[] | select(.name == "PASSES_REPOSITORIES") | .value | fromjson | to_entries | sort_by(.key) | from_entries | tojson' <<< "$details" | tr -d '\n' | sha256sum | cut -d' ' -f1)"
-            [[ "$allowlist_digest" == 0f14f8eea95f8d9ed3271586bd9a2785e22f28ad18fe7435f41b80c99ee06d78 ]] || { echo 'Unexpected passes allowlist or quotas.' >&2; exit 1; }
+            [[ "$allowlist_digest" == 6314b07335d4ac16e655f547614278e4ece4b237cd003efe42c155b25c6d34b3 ]] || { echo 'Unexpected passes allowlist or quotas.' >&2; exit 1; }
           fi
           origin="https://stoop-passes-${METRICS_GCP_PROJECT_NUMBER}.us-central1.run.app"
           # /healthz is reserved by Google Frontend on run.app: it answers with Google's own 404 page and never
