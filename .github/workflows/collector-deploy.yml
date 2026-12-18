@@ -588,6 +588,7 @@ jobs:
             .metadata.name == $revision and
             (.spec.containers | length == 1 and .[0].image == $image and
               ([.[0].env[]? | select(.name == "PASSES_SEALED")] | length == 1 and .[0].value == "true") and
+              ([.[0].env[]? | select(.name == "PASSES_IDLE_DAYS")] | length == 1 and .[0].value == "5") and
               ([.[0].env[]? | select(.name == "PASSES_ENABLED")] | length == 1 and .[0].value == $enabled) and
               ([.[0].env[]? | select(.name == "PASSES_REPOSITORIES")] | length == 1))
           ' <<< "$details" >/dev/null

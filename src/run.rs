@@ -2056,6 +2056,7 @@ struct Runtime {
     matched_proof: bool,
     matched: Option<u64>,
     matched_signature: Option<String>,
+    matched_shared_hash: Option<String>,
     failure_signature: Option<String>,
     hook_mode: bool,
     pass_unauthenticated: bool,
@@ -2739,6 +2740,20 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                 How::Untraced => None,
             }
         };
+    }
+    #[cfg(unix)]
+    if runtime.report.decision == Some(Decision::Skipped)
+        && outcome.status == 0
+        && runtime.report.origin.is_some()
+        && !runtime.pass_unauthenticated
+    {
+        if let (Some(signature), Some(hash), Some(client)) = (
+            runtime.matched_signature.as_deref(),
+            runtime.matched_shared_hash.as_deref(),
+            crate::pass::Client::configured(),
+        ) {
+            let _ = client.record_use(&outcome.key, signature, hash);
+        }
     }
     if runtime.launched || matches!(runtime.report.decision, Some(Decision::Skipped)) {
         set_launch_state(LaunchState::Finished {
@@ -4961,10 +4976,11 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
             runtime.report.contested |= !result.contested_signatures.is_empty();
             if let Some(index) = result.lookup.hit_idx {
                 let proof = &result.lookup.proofs[index];
-                runtime.report.origin = result
-                    .shared_origins
-                    .get(&proof.digest())
-                    .map(|source| source.origin.clone());
+                // Retain the exact blob we verified, not the local proof digest.
+                let source = result.shared_origins.remove(&proof.digest());
+                (runtime.report.origin, runtime.matched_shared_hash) = source
+                    .map(|source| (source.origin, source.proof_hash))
+                    .unzip();
                 runtime.matched_signature = Some(proof.signature(key));
             }
         });
@@ -6250,12 +6266,16 @@ fn legacy_finish(cx: &RunCx<'_>, key: String, lookup: &mut Lookup) -> Outcome {
                                 ago(p.log.as_ref().map_or(p.created, |log| log.created))
                             );
                         }
-                        // A closed pipe or a full disk must not fail a skip that already succeeded.
-                        let _ = crate::log::replay::replay(
+                        // A failed replay leaves the skip intact but must not renew the pass.
+                        if crate::log::replay::replay(
                             &body,
                             &mut std::io::stdout().lock(),
                             &mut std::io::stderr().lock(),
-                        );
+                        )
+                        .is_err()
+                        {
+                            RUNTIME.with(|runtime| runtime.borrow_mut().matched_shared_hash = None);
+                        }
                     }
                 }
                 return Outcome {

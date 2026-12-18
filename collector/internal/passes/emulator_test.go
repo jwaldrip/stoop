@@ -363,6 +363,8 @@ func TestSharedPassEmulators(t *testing.T) {
 			t.Fatalf("publish: %d proof=%s read=%v store=%v", w.Code, proof, readErr, storeErr)
 		}
 	}
+	h.Allowlist["110"] = RepoQuota
+	checkIdleObjects(t, db, blobs, now, makeEnv("idle-objects", "idle", "110", "11"))
 	// Exercise identical keys, pathsets and signatures through both real
 	// emulator stores. A provider mix-up would return another job's proof.
 	org := "12345678-1234-1234-1234-123456789abc"

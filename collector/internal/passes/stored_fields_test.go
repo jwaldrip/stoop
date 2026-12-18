@@ -48,7 +48,7 @@ func TestSealedDuplicateProducersMergeAndRead(t *testing.T) {
 	env := Envelope{Pathset: path, Content: content, sealed: true}
 	apply := func(env Envelope, origin Origin) bool {
 		t.Helper()
-		updates, err := publishDuplicateUpdates(old, env, origin, nil)
+		updates, _, err := publishDuplicateUpdates(old, env, origin, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -58,7 +58,7 @@ func TestSealedDuplicateProducersMergeAndRead(t *testing.T) {
 				old.Producers = update.Value.([]Producer)
 				changed = true
 			}
-			if update.Path == "expire_at" || update.Path == "pass" || update.Path == "pass.origin" || update.Path == "pass.proof_hash" {
+			if update.Path == "expire_at" || update.Path == "retain_until" || update.Path == "manifest" || update.Path == "pass" || update.Path == "pass.origin" || update.Path == "pass.proof_hash" {
 				t.Fatalf("duplicate changed primary or expiry: %s", update.Path)
 			}
 		}
@@ -149,6 +149,8 @@ func TestStoredPassRowsMustCarryExpiryAndContestFields(t *testing.T) {
 	}{
 		{"uncontested", map[string]interface{}{"expire_at": now, "pass": map[string]interface{}{"contested_by": nil}}, true},
 		{"contested", map[string]interface{}{"expire_at": now, "pass": map[string]interface{}{"contested_by": map[string]interface{}{"run_id": "1"}}}, true},
+		{"short ceiling", map[string]interface{}{"expire_at": now, "retain_until": now.Add(-time.Hour), "pass": map[string]interface{}{"contested_by": nil}}, false},
+		{"null ceiling", map[string]interface{}{"expire_at": now, "retain_until": nil, "pass": map[string]interface{}{"contested_by": nil}}, false},
 		{"missing expiry", map[string]interface{}{"pass": map[string]interface{}{"contested_by": nil}}, false},
 		{"zero expiry", map[string]interface{}{"expire_at": time.Time{}, "pass": map[string]interface{}{"contested_by": nil}}, false},
 		{"wrong expiry type", map[string]interface{}{"expire_at": "soon", "pass": map[string]interface{}{"contested_by": nil}}, false},

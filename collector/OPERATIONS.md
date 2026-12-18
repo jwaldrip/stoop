@@ -33,6 +33,8 @@ output "pass_origin" { value = module.passes.origin }
 
 Supply `repositories` and `ci_issuers` as input values, for example in a `.tfvars` file. Keep only the projects and providers you use. GitHub needs no issuer entry. Use `ci_issuers = {}` for GitHub alone. With direct service configuration the corresponding variables are `PASSES_REPOSITORIES` (keys mapped to byte quotas or `null`) and `PASSES_PROVIDERS` (JSON objects as below).
 
+Set `idle_days` in the passes module or `PASSES_IDLE_DAYS` directly on the service to a whole number from 1 through 7. Self-hosted deployments default to 7. The managed service uses 5.
+
 ```hcl
 ci_issuers = {
   gitlab    = { issuer = "https://gitlab.example.com" }
@@ -82,9 +84,13 @@ The service trusts the job. It cannot tell stoop from other code running as the 
 
 Each hosted repository has a separate 50 GB (50,000,000,000 byte) upload allowance. A self-hosted service defaults to 1 GiB when the operator omits a quota. Each object is capped at 64 MiB. Changing the hosted allowlist or its quotas requires a separately reviewed change to the plan guard's digest.
 
-The allowance covers the current and preceding nine UTC calendar dates, with a 64 KiB minimum charge per attempt. Each attempt uses a unique create-only staging key and remains charged for the whole window. Staging objects have a one-day lifecycle; verified objects have an eight-day custom-time lifecycle. Finalization may occur up to one day after reservation, so verified data can outlast the shortest effective window. If both lifecycle rules run exactly one day late, up to three times a repository's allowance can coexist as object data. GCS does not bound deletion delay, so stored bytes can exceed that figure by objects whose lifecycle deletion is later.
+The allowance covers the current and preceding nine UTC calendar dates, with a 64 KiB minimum charge per attempt. Each attempt uses a unique create-only staging key and remains charged for the whole window, even if the upload never finishes or the object expires. The upload allowance does not bound the number of bytes in storage.
 
-For the first deployment, a reused blob remains eligible for lifecycle deletion eight days after its original promotion; a newer pass does not extend its lifetime. If it expires first, a missing path-list blob makes shared lookup for the key fail wide, so the command runs instead of skipping. The next successful publication using that path list uploads it again when the service reports it missing, subject to rate and quota limits. A different path list does not repair the missing one.
+The service stops serving an idle pass at its expiry, even while Firestore is still waiting to delete the record. The clock starts at publication. A reported shared command skip or GitHub job omission can extend it to the earlier of the new idle deadline and seven days from first publication. A lookup, duplicate publication or local skip does not extend the pass. A lost notice can cause a later run to miss the cache. Older clients do not send notices. Contradictions retain their full protection.
+
+Passes published before the upgrade keep their existing deadline. Starting with 0.21.5, the relay sends up to 8,192 object references per publication. Larger sets still publish without a reference list. If any retained producer lacks a complete list, or a referenced file is missing, the service keeps the previous deadline rather than extending a pass beyond its files.
+
+Keep both bucket rules in place. Staging objects age out after one day. Cloud Storage removes verified objects asynchronously based on their custom time. The service sets this timestamp to cover the idle period and advances it when a live reference needs the file longer. Shared files can outlive an individual pass. Neither Firestore nor Cloud Storage guarantees immediate physical deletion.
 
 An empty bucket, empty Firestore collections, and a Cloud Run service with zero instances incur no storage or idle-instance charge. Uploads, Firestore operations, request handling, and retained bytes are billed under [Cloud Storage](https://cloud.google.com/storage/pricing), [Firestore](https://cloud.google.com/firestore/pricing), and [Cloud Run](https://cloud.google.com/run/pricing) pricing. The fake GCS emulator does not validate signed URL signatures or XML precondition headers. The tests adapt the header to an emulator precondition; production GCS and IAM enforcement remain unproven until owner setup, `passes-verify`, and a live probe.
 

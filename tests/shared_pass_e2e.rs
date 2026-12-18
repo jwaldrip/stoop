@@ -55,6 +55,7 @@ struct State {
     publish_calls: usize,
     candidate_keys: Vec<String>,
     find_probes: Vec<Vec<wire::Probe>>,
+    uses: Vec<wire::Request>,
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
     rewrite_during_blob: Option<(String, PathBuf, Vec<u8>)>,
     contest_during_blob: Option<String>,
@@ -222,6 +223,11 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 record.contested = true;
             }
         }
+    }
+    if matches!(&request, wire::Request::Use { .. }) {
+        state.uses.push(request);
+        // An older relay has no use operation. It must not invalidate a skip.
+        return error("unsupported");
     }
     if state.unauthenticated {
         return error("unauthenticated");
@@ -461,6 +467,10 @@ fn workspace(parent: &Path, name: &str) -> PathBuf {
     path
 }
 fn command(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
+    invocation("run", root, relay, script, opts)
+}
+
+fn invocation(action: &str, root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
     let mut command = support::stoop();
     command
         .env_clear()
@@ -476,7 +486,7 @@ fn command(root: &Path, relay: &Path, script: &str, opts: &[&str]) -> Command {
         .env("FAIL", "0")
         .current_dir(root)
         .args([
-            "run",
+            action,
             "--root",
             ".",
             "--ignore-env",
@@ -572,6 +582,7 @@ fn shared_log_fetch_rechecks_input_and_contest() {
             stderr(&result)
         );
         let state = relay.state.lock().unwrap();
+        assert!(state.uses.is_empty());
         if contest {
             assert!(state.contest_during_blob.is_none());
             assert!(state.records.values().any(|record| record.contested));
@@ -652,12 +663,27 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
     let a = workspace(&temp.0, "a");
     let b = workspace(&temp.0, "b");
     recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    skipped(&output(&a, &relay.path, SCRIPT, &[]));
+    let explanation = invocation("explain", &a, &relay.path, SCRIPT, &[])
+        .output()
+        .unwrap();
+    assert!(explanation.status.success(), "{}", stderr(&explanation));
+    assert!(relay.state.lock().unwrap().uses.is_empty());
     let second = output(&b, &relay.path, SCRIPT, &[]);
     skipped(&second);
     assert!(stderr(&second).contains("pass from run 42 attempt 1"));
+    assert!(!stderr(&second).contains("unsupported"));
     {
         let state = relay.state.lock().unwrap();
         let published = &state.records.values().next().unwrap().envelope;
+        assert_eq!(
+            state.uses,
+            [wire::Request::Use {
+                key: published.key.clone(),
+                signature: published.signature.clone(),
+                proof_hash: published.proof_hash.clone(),
+            }]
+        );
         assert!(!state.find_probes.is_empty());
         assert!(state.find_probes.iter().flatten().all(|probe| {
             probe.pathset == published.pathset.id && probe.content == published.content
@@ -665,6 +691,52 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
     }
     fs::write(b.join("input"), b"same byteS").unwrap();
     recorded(&output(&b, &relay.path, SCRIPT, &[]));
+    assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+}
+
+#[test]
+fn forcing_a_matching_shared_command_does_not_renew_it() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "producer");
+    let b = workspace(&temp.0, "consumer");
+    recorded(&output(&a, &relay.path, SCRIPT, &[]));
+    let forced = command(&b, &relay.path, SCRIPT, &[])
+        .env("STOOP_FULL", "1")
+        .output()
+        .unwrap();
+    assert!(forced.status.success(), "{}", stderr(&forced));
+    assert_eq!(forced.stdout, b"ran");
+    let state = relay.state.lock().unwrap();
+    assert!(!state.find_probes.is_empty());
+    assert!(state.uses.is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_log_replay_preserves_the_skip_without_renewing_it() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let a = workspace(&temp.0, "producer");
+    let b = workspace(&temp.0, "consumer");
+    let first = command(&a, &relay.path, SCRIPT, &[])
+        .env_remove("STOOP_NO_OUTPUTS")
+        .output()
+        .unwrap();
+    recorded(&first);
+    let full = fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let second = command(&b, &relay.path, SCRIPT, &[])
+        .env_remove("STOOP_NO_OUTPUTS")
+        .stdout(full)
+        .output()
+        .unwrap();
+    skipped(&second);
+    assert!(stderr(&second).contains("pass from run 42 attempt 1"));
+    assert!(stderr(&second).contains("stoop: replaying"));
+    assert!(relay.state.lock().unwrap().uses.is_empty());
 }
 
 #[test]
@@ -1204,6 +1276,7 @@ fn unauthenticated_fork_runs_with_populated_local_store_and_writes_nothing() {
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
     assert_eq!(fs::read(file).unwrap(), before);
     assert_eq!(relay.state.lock().unwrap().publish_calls, 1);
+    assert!(relay.state.lock().unwrap().uses.is_empty());
 }
 
 #[test]
@@ -1249,10 +1322,12 @@ fn damaged_blob_is_rejected_and_remote_output_corruption_runs_command() {
     let good = output(&restored, &relay.path, script, &["--restore", "output"]);
     skipped(&good);
     assert_eq!(fs::read(restored.join("output/file")).unwrap(), b"payload");
+    assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
     relay.state.lock().unwrap().corrupt = Some(blake3::hash(b"payload").to_hex().to_string());
     let result = output(&b, &relay.path, script, &["--restore", "output"]);
     assert_eq!(result.stdout, b"ran", "{}", stderr(&result));
     assert_eq!(fs::read(b.join("output/file")).unwrap(), b"payload");
+    assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
 }
 
 #[test]

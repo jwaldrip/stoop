@@ -62,6 +62,16 @@ type Envelope struct {
 	RepairLogless bool    `json:"repair_logless,omitempty"`
 	logConfirmed  bool
 	sealed        bool
+	idle          time.Duration
+	manifest      string
+	blobs         []byte
+}
+type Usage struct {
+	Key       string `json:"key"`
+	Signature string `json:"signature"`
+	ProofHash string `json:"proof_hash"`
+	idle      time.Duration
+	now       func() time.Time
 }
 type Pass struct {
 	Signature   string  `json:"signature" firestore:"signature"`
@@ -73,6 +83,7 @@ type Pass struct {
 type Producer struct {
 	Origin    Origin `json:"origin" firestore:"origin"`
 	ProofHash string `json:"proof_hash" firestore:"proof_hash"`
+	Manifest  string `json:"-" firestore:"manifest,omitempty"`
 }
 
 type Candidate struct {
@@ -102,6 +113,7 @@ type Index interface {
 	Candidates(context.Context, string, string, string, time.Time) (CandidatePage, error)
 	Find(context.Context, string, string, []Probe, time.Time) ([]Pass, error)
 	Publish(context.Context, string, Envelope, Origin, time.Time) error
+	Use(context.Context, string, Usage, func(map[string]struct{}, time.Time) error) error
 	Contradict(context.Context, string, string, string, Origin, time.Time) error
 	Reserve(context.Context, string, string, int64, int64, time.Time) (UploadReservation, error)
 	Reservation(context.Context, string, string, time.Time) (UploadReservation, error)
@@ -113,6 +125,7 @@ type SignedURL struct {
 }
 type Blobs interface {
 	Exists(context.Context, string, string) (bool, error)
+	Retain(context.Context, string, string, time.Time) (bool, error)
 	Missing(context.Context, string, string, UploadReservation) (SignedURL, error)
 	Finalize(context.Context, string, string, UploadReservation) error
 	Get(context.Context, string, string) (SignedURL, error)

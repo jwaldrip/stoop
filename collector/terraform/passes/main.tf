@@ -13,6 +13,16 @@ variable "sealed" {
   type    = bool
   default = false
 }
+variable "idle_days" {
+  description = "Expire an unused pass this many days after publication or the last reported skip."
+  type        = number
+  default     = 7
+  nullable    = false
+  validation {
+    condition     = var.idle_days >= 1 && var.idle_days <= 7 && floor(var.idle_days) == var.idle_days
+    error_message = "Pass inactivity must be a whole number of days from 1 through 7."
+  }
+}
 variable "repositories" {
   type = map(object({
     quota_bytes = optional(number)
@@ -91,6 +101,10 @@ resource "google_cloud_run_v2_service" "passes" {
         name  = "PASSES_REPOSITORIES"
         value = jsonencode({ for id, repo in var.repositories : id => repo.quota_bytes })
       }
+      env {
+        name  = "PASSES_IDLE_DAYS"
+        value = tostring(var.idle_days)
+      }
       # Preserve the GitHub-only deployment's existing environment.
       dynamic "env" {
         for_each = length(local.ci_issuers) == 0 ? [] : [jsonencode(local.ci_issuers)]
@@ -113,6 +127,9 @@ resource "google_cloud_run_v2_service" "passes" {
 
 output "uri" { value = google_cloud_run_v2_service.passes.uri }
 output "origin" { value = local.origin }
+output "idle_days_env" {
+  value = one([for env in one(one(google_cloud_run_v2_service.passes.template).containers).env : env.value if env.name == "PASSES_IDLE_DAYS"])
+}
 output "repositories_env" {
   value = one([for env in one(one(google_cloud_run_v2_service.passes.template).containers).env : env.value if env.name == "PASSES_REPOSITORIES"])
 }

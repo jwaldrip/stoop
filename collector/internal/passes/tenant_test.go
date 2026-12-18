@@ -46,13 +46,15 @@ type tenantBlobs struct{ Blobs }
 type sealedIndex struct {
 	Index
 	published           int
+	last                Envelope
 	reservedTenant      string
 	reservedSize, quota int64
 }
 
 func (i *sealedIndex) Allow(context.Context, string, time.Time) (bool, error) { return true, nil }
-func (i *sealedIndex) Publish(_ context.Context, _ string, _ Envelope, _ Origin, _ time.Time) error {
+func (i *sealedIndex) Publish(_ context.Context, _ string, env Envelope, _ Origin, _ time.Time) error {
 	i.published++
+	i.last = env
 	return nil
 }
 
@@ -75,6 +77,10 @@ type sealedBlobs struct {
 func (b *sealedBlobs) Exists(_ context.Context, repo, hash string) (bool, error) {
 	_, ok := b.objects[repo][hash]
 	return ok, nil
+}
+
+func (b *sealedBlobs) Retain(ctx context.Context, repo, hash string, _ time.Time) (bool, error) {
+	return b.Exists(ctx, repo, hash)
 }
 
 func (b *sealedBlobs) Missing(context.Context, string, string, UploadReservation) (SignedURL, error) {
@@ -143,6 +149,7 @@ func TestSealedWireIsolation(t *testing.T) {
 		{"/v1/pathsets", map[string]any{"key": "legacy"}},
 		{"/v1/passes:candidates", map[string]any{"key": "legacy"}},
 		{"/v1/passes:find", map[string]any{"key": "legacy", "probes": []any{}}},
+		{"/v1/passes:use", map[string]any{"key": "legacy", "signature": "s-" + hexA, "proof_hash": hexA}},
 		{"/v1/contradictions", map[string]any{"key": "legacy", "signature": "s-" + hexA}},
 	} {
 		if got := call("42", http.MethodPost, tc.endpoint, tc.body); got != 400 {

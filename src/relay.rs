@@ -6,7 +6,7 @@ use crate::metrics::send::{self, Credentials};
 use crate::pass::{self, Envelope, PathsetRef, Request, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 #[cfg(test)]
@@ -28,6 +28,8 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_FLUSH_MS: u64 = 120_000;
 const QUEUE_LIMIT: usize = 256;
+const USE_QUEUE_LIMIT: usize = QUEUE_LIMIT - 64;
+const MAX_PASS_USES: usize = 4096;
 const MAX_CLIENTS: usize = 64;
 const MAX_BLOB_CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_BLOB_CACHE_FILES: usize = 128;
@@ -431,6 +433,7 @@ fn serve(startup: Startup, ready: &mpsc::SyncSender<Result<(), String>>) -> Resu
     std::thread::spawn(move || work_queue(rx, worker_service, worker_progress, worker_blobs));
     let instance_id = new_instance_id()?;
     let server = Arc::new(Server {
+        uses: use_queue(&service, &progress),
         service,
         queue: tx,
         directory,
@@ -646,16 +649,16 @@ impl Service {
         &self,
         method: &str,
         endpoint: &str,
-        body: &Value,
+        mut document: Value,
         deadline: Instant,
     ) -> Result<(u16, Value), &'static str> {
-        let mut document = body.clone();
         if let Some(key) = &self.sealed {
             if matches!(
                 endpoint,
                 "/v1/pathsets"
                     | "/v1/passes:candidates"
                     | "/v1/passes:find"
+                    | "/v1/passes:use"
                     | "/v1/passes"
                     | "/v1/contradictions"
             ) {
@@ -680,6 +683,14 @@ impl Service {
                     object.remove("repair_logless");
                     object.insert("sealed_proof".into(), Value::String(sealed_proof));
                     object.insert("sealed_pathset".into(), Value::String(sealed_pathset));
+                    if let Some(blobs) = object.get_mut("blobs") {
+                        for hash in blobs.as_array_mut().ok_or("invalid request")? {
+                            let address = key
+                                .address(hash.as_str().ok_or("invalid request")?)
+                                .map_err(|_| "invalid request")?;
+                            *hash = Value::String(address);
+                        }
+                    }
                 }
             }
         }
@@ -732,6 +743,35 @@ impl Service {
         Err("unauthenticated")
     }
 
+    fn publish(
+        &self,
+        envelope: Envelope,
+        required_blobs: Vec<String>,
+        legacy: &mut bool,
+    ) -> Result<(), &'static str> {
+        let deadline = Instant::now() + TRANSFER_TIMEOUT;
+        let encode = || serde_json::to_value(&envelope).map_err(|_| "invalid request");
+        let mut body = encode()?;
+        // Larger publications still use all pages to verify delivery locally.
+        // Never send a partial dependency list as if it covered the whole pass.
+        let tracked =
+            !*legacy && (1..=pass::MAX_PUBLISH_HASHES_PER_PAGE).contains(&required_blobs.len());
+        if tracked {
+            body["blobs"] = Value::Array(required_blobs.into_iter().map(Value::String).collect());
+        }
+        let (mut status, _) = self.api("PUT", "/v1/passes", body, deadline)?;
+        if tracked && status == 400 {
+            // Older services reject unknown fields. Only remember a confirmed downgrade.
+            status = self.api("PUT", "/v1/passes", encode()?, deadline)?.0;
+            *legacy = status == 204;
+        }
+        if status == 204 {
+            Ok(())
+        } else {
+            Err(status_reason(status))
+        }
+    }
+
     fn upload(&self, hash: &str, size: u64, file: &File) -> Result<(), &'static str> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
         // Ask by the keyed address first. Even a large output already present
@@ -752,7 +792,7 @@ impl Service {
         } else {
             json!({"hash": address, "size": wire_size})
         };
-        let (status, answer) = self.api("POST", "/v1/blobs:missing", &request, deadline)?;
+        let (status, answer) = self.api("POST", "/v1/blobs:missing", request, deadline)?;
         if status == 413 {
             return Err("too_large");
         }
@@ -836,7 +876,7 @@ impl Service {
             Some(digest) => json!({"hash": address, "sealed": true, "digest": digest}),
             None => json!({"hash": address}),
         };
-        let (status, _) = self.api("POST", "/v1/blobs:finalize", &finalize, deadline)?;
+        let (status, _) = self.api("POST", "/v1/blobs:finalize", finalize, deadline)?;
         if status == 204 {
             Ok(())
         } else {
@@ -854,7 +894,7 @@ impl Service {
             match self.api(
                 "POST",
                 "/v1/blobs:get",
-                &json!({"hash": address, "sealed": true}),
+                json!({"hash": address, "sealed": true}),
                 deadline,
             ) {
                 Ok((200, answer))
@@ -886,7 +926,7 @@ impl Service {
         } else {
             json!({"hash": hash})
         };
-        let (status, answer) = self.api("POST", "/v1/blobs:get", &request, deadline)?;
+        let (status, answer) = self.api("POST", "/v1/blobs:get", request, deadline)?;
         if status != 200 {
             return Err("blob unavailable");
         }
@@ -1073,6 +1113,7 @@ struct Server {
     instance_id: String,
     service: Arc<Service>,
     queue: mpsc::SyncSender<Work>,
+    uses: mpsc::SyncSender<Value>,
     progress: Arc<Progress>,
     directory: File,
     pathsets: Mutex<HashMap<(String, Option<String>), CachedPathsets>>,
@@ -1106,6 +1147,8 @@ enum Work {
 struct Counts {
     queued: u64,
     done: u64,
+    uses: HashSet<(String, String, String)>,
+    uses_done: usize,
     publish_queued: u64,
     published: u64,
     publish_failed: u64,
@@ -1149,6 +1192,61 @@ fn enqueue(server: &Server, work: Work) -> Response {
             }
         }
         Err(_) => failure("unavailable", "publish queue is full or unavailable"),
+    }
+}
+
+// A slow or unsupported use endpoint must never hold up a blob, publication or veto.
+fn use_queue(service: &Arc<Service>, progress: &Arc<Progress>) -> mpsc::SyncSender<Value> {
+    let (tx, rx) = mpsc::sync_channel(USE_QUEUE_LIMIT);
+    let service = Arc::clone(service);
+    let progress = Arc::clone(progress);
+    std::thread::spawn(move || {
+        while let Ok(body) = rx.recv() {
+            let _ = service.api(
+                "POST",
+                "/v1/passes:use",
+                body,
+                Instant::now() + CALL_TIMEOUT,
+            );
+            if let Ok(mut counts) = progress.counts.lock() {
+                counts.uses_done += 1;
+                progress.changed.notify_all();
+            }
+        }
+    });
+    tx
+}
+
+fn enqueue_use(server: &Server, key: String, signature: String, proof_hash: String) -> Response {
+    if key.is_empty()
+        || key.len() > 250
+        || !signature.strip_prefix("s-").is_some_and(valid_hash)
+        || !valid_hash(&proof_hash)
+    {
+        return failure("invalid", "invalid pass identity");
+    }
+    let Ok(mut counts) = server.progress.counts.lock() else {
+        return failure("unavailable", "use queue unavailable");
+    };
+    if counts.stopping {
+        return failure("unavailable", "relay is stopping");
+    }
+    let identity = (key, signature, proof_hash);
+    if !counts.uses.contains(&identity) {
+        if counts.uses.len() >= MAX_PASS_USES
+            || counts.queued - counts.done >= USE_QUEUE_LIMIT as u64
+        {
+            return failure("unavailable", "use queue limit exceeded");
+        }
+        let (key, signature, proof_hash) = &identity;
+        let body = json!({"key":key, "signature":signature, "proof_hash":proof_hash});
+        if server.uses.try_send(body).is_err() {
+            return failure("unavailable", "use queue is full or unavailable");
+        }
+        counts.uses.insert(identity);
+    }
+    Response::Queued {
+        instance_id: server.instance_id.clone(),
     }
 }
 
@@ -1294,6 +1392,7 @@ fn work_queue(
     progress: Arc<Progress>,
     blob_states: Arc<Mutex<HashMap<String, bool>>>,
 ) {
+    let mut legacy_publish = false;
     while let Ok(work) = rx.recv() {
         let is_publish = matches!(&work, Work::Publish { .. });
         let mut published = false;
@@ -1317,26 +1416,15 @@ fn work_queue(
                 }) {
                     Err("an earlier blob failed")
                 } else {
-                    let result = service.api(
-                        "PUT",
-                        "/v1/passes",
-                        &serde_json::to_value(envelope).unwrap_or(Value::Null),
-                        Instant::now() + TRANSFER_TIMEOUT,
-                    );
-                    match result {
-                        Ok((204, _)) => {
-                            published = true;
-                            Ok(())
-                        }
-                        Ok((status, _)) => Err(status_reason(status)),
-                        Err(_) => Err("unavailable"),
-                    }
+                    let result = service.publish(envelope, required_blobs, &mut legacy_publish);
+                    published = result.is_ok();
+                    result
                 }
             }
             Work::Contradict { key, signature } => match service.api(
                 "POST",
                 "/v1/contradictions",
-                &json!({"key":key,"signature":signature}),
+                json!({"key":key,"signature":signature}),
                 Instant::now() + TRANSFER_TIMEOUT,
             ) {
                 Ok((204, _)) => Ok(()),
@@ -1384,8 +1472,17 @@ fn flush(server: &Server, ms: u64) -> Response {
         return failure("unavailable", "publish queue unavailable");
     };
     let target = counts.queued;
-    while counts.done < target {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+    let uses = counts.uses.len();
+    // Give notices a bounded chance to drain before stop. Only real deliveries
+    // count in the snapshot, even when the caller has no time left to wait.
+    let use_deadline = deadline.min(Instant::now() + CALL_TIMEOUT);
+    while counts.done < target || counts.uses_done < uses {
+        let until = if counts.done < target {
+            deadline
+        } else {
+            use_deadline
+        };
+        let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
@@ -1445,6 +1542,11 @@ fn handle(mut stream: UnixStream, server: &Arc<Server>) {
             total,
             required_blobs,
         ),
+        Request::Use {
+            key,
+            signature,
+            proof_hash,
+        } => enqueue_use(server, key, signature, proof_hash),
         Request::Contradict { key, signature } => {
             if let Ok(mut cache) = server.pathsets.lock() {
                 cache.retain(|(cached, _), _| cached != &key);
@@ -1485,7 +1587,7 @@ fn candidates(server: &Server, key: String, cursor: Option<String>) -> Response 
     match server.service.api(
         "POST",
         "/v1/passes:candidates",
-        &json!({"key": key, "cursor": cursor}),
+        json!({"key": key, "cursor": cursor}),
         Instant::now() + CALL_TIMEOUT,
     ) {
         Ok((200, value)) => match serde_json::from_value::<pass::CandidatePage>(value) {
@@ -1520,7 +1622,7 @@ fn find(server: &Server, key: String, probes: Vec<pass::Probe>) -> Response {
     match server.service.api(
         "POST",
         "/v1/passes:find",
-        &json!({"key":key,"probes":probes}),
+        json!({"key":key,"probes":probes}),
         Instant::now() + CALL_TIMEOUT,
     ) {
         Ok((200, value)) => match serde_json::from_value::<Vec<pass::Pass>>(
@@ -1562,7 +1664,7 @@ fn pathsets(server: &Server, key: String, cursor: Option<String>) -> Response {
     };
     match server
         .service
-        .api("POST", "/v1/pathsets", &body, Instant::now() + CALL_TIMEOUT)
+        .api("POST", "/v1/pathsets", body, Instant::now() + CALL_TIMEOUT)
     {
         Ok((200, value)) => {
             let pathsets = match serde_json::from_value::<Vec<PathsetRef>>(
@@ -2014,7 +2116,7 @@ mod tests {
             service.api(
                 "POST",
                 "/v1/passes:find",
-                &json!({}),
+                json!({}),
                 Instant::now() + CALL_TIMEOUT
             ),
             Err("unauthenticated")
@@ -2070,6 +2172,7 @@ mod tests {
         });
         Server {
             instance_id: "0".repeat(32),
+            uses: use_queue(&service, &progress),
             service,
             queue,
             progress,
@@ -2142,17 +2245,20 @@ mod tests {
         }
     }
 
-    #[test]
-    fn paged_publication_handles_more_than_one_frame_of_hashes() {
+    fn request_body(request: &[u8]) -> Value {
+        let (_, body) = std::str::from_utf8(request)
+            .unwrap()
+            .split_once("\r\n\r\n")
+            .unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    fn published_body(hashes: &[String]) -> Value {
         let (origin, service) = fake_service(204, Duration::ZERO);
         let server = fixture(origin);
-        let hashes: Vec<String> = (0..131_073u32)
-            .map(|value| format!("{value:064x}"))
-            .collect();
-        assert!(serde_json::to_vec(&hashes).unwrap().len() > pass::MAX_FRAME);
         {
             let mut states = server.blob_states.lock().unwrap();
-            for hash in &hashes {
+            for hash in hashes {
                 states.insert(hash.clone(), true);
             }
         }
@@ -2178,7 +2284,26 @@ mod tests {
         }
         assert_eq!(flush(&server, 3000), flushed(&server, 1, 1, 0, 0, 0));
         assert_eq!(server.dependency_slots.load(Ordering::Acquire), 0);
-        assert!(service.join().unwrap().starts_with(b"PUT /v1/passes "));
+        let request = service.join().unwrap();
+        assert!(request.starts_with(b"PUT /v1/passes "));
+        request_body(&request)
+    }
+
+    #[test]
+    fn a_full_dependency_page_is_sent_to_the_service() {
+        let hashes: Vec<String> = (0..pass::MAX_PUBLISH_HASHES_PER_PAGE)
+            .map(|value| format!("{value:064x}"))
+            .collect();
+        assert_eq!(published_body(&hashes)["blobs"], json!(hashes));
+    }
+
+    #[test]
+    fn paged_publication_handles_more_than_one_frame_of_hashes() {
+        let hashes: Vec<String> = (0..131_073u32)
+            .map(|value| format!("{value:064x}"))
+            .collect();
+        assert!(serde_json::to_vec(&hashes).unwrap().len() > pass::MAX_FRAME);
+        assert!(published_body(&hashes).get("blobs").is_none());
     }
 
     #[test]
@@ -2328,6 +2453,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_or_failed_use_does_not_count_as_a_delivery() {
+        let (origin, service) = fake_service(503, Duration::from_millis(250));
+        let server = fixture(origin);
+        let pass = envelope();
+        assert_eq!(
+            enqueue_use(&server, pass.key, pass.signature, pass.proof_hash),
+            queued(&server)
+        );
+        assert_eq!(flush(&server, 0), flushed(&server, 0, 0, 0, 0, 0));
+        assert_eq!(flush(&server, 3000), flushed(&server, 0, 0, 0, 0, 0));
+        let request = service.join().unwrap();
+        assert!(request.starts_with(b"POST /v1/passes:use "));
+    }
+
+    #[test]
     fn slow_publish_stays_queued_after_flush_timeout() {
         let (origin, service) = fake_service(204, Duration::from_millis(250));
         let server = fixture(origin);
@@ -2390,7 +2530,7 @@ mod tests {
                 server.service.api(
                     "PUT",
                     "/v1/passes",
-                    &json!({}),
+                    json!({}),
                     Instant::now() + CALL_TIMEOUT
                 ),
                 Ok((204, _))
@@ -2768,6 +2908,10 @@ mod tests {
             .contains("authorization:"));
         assert!(requests[2].starts_with(b"POST /v1/blobs:finalize "));
         assert!(requests[3].starts_with(b"PUT /v1/passes "));
+        assert_eq!(
+            request_body(&requests[3])["blobs"],
+            json!([blake3::hash(payload).to_hex().as_str()])
+        );
     }
 
     #[test]

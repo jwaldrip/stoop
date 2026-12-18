@@ -45,7 +45,11 @@ func (i *repairIndex) Publish(_ context.Context, _ string, env Envelope, origin 
 		v := int64(*env.DurationMS)
 		duration = &v
 	}
-	for _, u := range duplicateUpdates(i.old, env, origin, duration) {
+	updates, _, err := publishDuplicateUpdates(i.old, env, origin, duration)
+	if err != nil {
+		return err
+	}
+	for _, u := range updates {
 		switch u.Path {
 		case "duration_ms":
 			i.old.DurationMS = u.Value.(*int64)
@@ -53,6 +57,8 @@ func (i *repairIndex) Publish(_ context.Context, _ string, env Envelope, origin 
 			i.old.Pass.ProofHash = u.Value.(string)
 		case "pass.origin":
 			i.old.Pass.Origin = u.Value.(Origin)
+		case "manifest":
+			i.old.Manifest = u.Value.(string)
 		case "log_verified":
 			v := u.Value.(bool)
 			i.old.LogVerified = &v

@@ -1259,6 +1259,7 @@ printf '%s\n' "$MOCK_DOMAIN"
             {"name": "PASSES_ENABLED", "value": "false"},
             {"name": "PASSES_SEALED", "value": "true"},
             {"name": "PASSES_REPOSITORIES", "value": quotas},
+            {"name": "PASSES_IDLE_DAYS", "value": "5"},
         ]}]}}
         self._fake("terraform", r'''#!/usr/bin/env bash
 set -eu
@@ -1312,7 +1313,13 @@ fi
             described["spec"]["containers"][0]["env"][2]["value"] = wrong
             self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
         described["spec"]["containers"][0]["env"][2]["value"] = quotas
-        described["spec"]["containers"][0]["env"][0]["value"] = "false"
+        env = described["spec"]["containers"][0]["env"]
+        idle = env.pop()
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        env.append(idle | {"value": "7"})
+        self.assertNotEqual(run(enabled="true", status="401").returncode, 0)
+        env[-1] = idle
+        env[0]["value"] = "false"
         for label, kwargs in {
             "route not gone": {"status": "401"},
             "route missing": {"status": "404", "headers": ""},
