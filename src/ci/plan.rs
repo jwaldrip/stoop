@@ -81,6 +81,33 @@ impl VerifiedJob {
     }
 }
 
+// Both a source and an intervening pass must identify this exact check and
+// matrix value. A different receipt cannot clear an unresolved run marker.
+fn pass_receipt<'a>(
+    job: &PastJob,
+    id: &str,
+    text: &'a str,
+    leg_digest: Option<&str>,
+) -> Option<(&'a str, &'a str)> {
+    let prefix = if leg_digest.is_some() {
+        PREFIX_V2
+    } else {
+        PREFIX
+    };
+    let mut parts = text.strip_prefix(prefix)?.split_ascii_whitespace();
+    if parts.next()? != id || parts.next()? != job.sha {
+        return None;
+    }
+    let (key, digest) = (parts.next()?, parts.next()?);
+    if !digest.strip_prefix("p-").is_some_and(|s| hex(s, 32))
+        || parts.next() != leg_digest
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    Some((key, digest))
+}
+
 fn receipts(
     job: &PastJob,
     id: &str,
@@ -93,41 +120,15 @@ fn receipts(
         let Some((stamp, text)) = line.split_once(' ') else {
             continue;
         };
-        let receipt = if let Some(receipt) = text.strip_prefix(PREFIX_V2) {
-            leg_digest?;
-            receipt
-        } else if let Some(receipt) = text.strip_prefix(PREFIX) {
-            if leg_digest.is_some() {
-                return None;
-            }
-            receipt
-        } else {
+        if !text.starts_with(PREFIX_V2) && !text.starts_with(PREFIX) {
             continue;
-        };
-        if !stamp.ends_with('Z') || !stamp.contains('T') {
-            return None;
         }
-        let mut parts = receipt.split_ascii_whitespace();
-        if parts.next()? != id
-            || parts.next()? != job.sha
-            || keys.get(steps.len())? != parts.next()?
-        {
-            return None;
-        }
-        let digest = parts.next()?;
-        if !digest.strip_prefix("p-").is_some_and(|s| hex(s, 32)) {
-            return None;
-        }
-        if let Some(expected) = leg_digest {
-            if parts.next() != Some(expected) {
-                return None;
-            }
-        }
-        if parts.next().is_some() {
+        let (key, digest) = pass_receipt(job, id, text, leg_digest)?;
+        if !stamp.ends_with('Z') || !stamp.contains('T') || keys.get(steps.len())? != key {
             return None;
         }
         steps.push(StepRecord {
-            key: keys[steps.len()].clone(),
+            key: key.to_owned(),
             proof: digest.to_owned(),
             how: StepHow::Ran,
         });
@@ -239,71 +240,57 @@ fn valid_setup_input(path: &str) -> bool {
     })
 }
 
-// A setup script can change the result without the traced command opening it.
-// Compare the committed paths, modes and blob/tree IDs. Missing entries or
-// objects in a partial checkout must never look like an unchanged setup.
-fn setup_tree(rev: &str, paths: &BTreeSet<String>) -> Option<Vec<u8>> {
+// The current checkout must supply every declared path, mode and object ID.
+// A setup input may be a directory; the workflow must be a regular file.
+struct SourceTree<'a> {
+    paths: &'a BTreeSet<String>,
+    current: Option<Vec<u8>>,
+}
+
+fn current_tree(
+    rev: &str,
+    paths: &BTreeSet<String>,
+    allow_dirs: bool,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
     if paths.is_empty() || !hex(rev, 40) {
         return None;
     }
-    let out = Command::new("git")
-        .args([
-            "--no-replace-objects",
-            "--literal-pathspecs",
-            "ls-tree",
-            "-z",
-            "--full-tree",
-            rev,
-            "--",
-        ])
-        .args(paths)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
+    let bytes = history::local_source_tree(rev, paths, deadline)?;
     let mut found = BTreeSet::new();
-    for row in out.stdout.strip_suffix(&[0])?.split(|b| *b == 0) {
+    for row in bytes.strip_suffix(&[0])?.split(|b| *b == 0) {
         let (entry, path) = std::str::from_utf8(row).ok()?.split_once('\t')?;
-        if !(entry.starts_with("100644 blob ")
-            || entry.starts_with("100755 blob ")
-            || entry.starts_with("040000 tree "))
+        let (kind, oid) = entry.rsplit_once(' ')?;
+        if !(matches!(kind, "100644 blob" | "100755 blob") || allow_dirs && kind == "040000 tree")
+            || !hex(oid, 40)
             || !paths.contains(path)
             || !found.insert(path)
         {
             return None;
         }
     }
-    (found.len() == paths.len()).then_some(out.stdout)
+    (found.len() == paths.len()).then_some(bytes)
 }
 
-fn same_workflow(path: &str, current: &str, earlier: &str) -> bool {
-    if !hex(current, 40) || !hex(earlier, 40) || !valid_path(path) {
-        return false;
+// None permits a verified remote comparison only when historical objects
+// are unreadable. A successful partial listing proves a path is missing.
+fn compare_trees(
+    workflow: &SourceTree<'_>,
+    setup: Option<&SourceTree<'_>>,
+    mut read: impl FnMut(&BTreeSet<String>) -> Option<Vec<u8>>,
+) -> Option<bool> {
+    let mut complete = true;
+    for tree in std::iter::once(workflow).chain(setup) {
+        let Some(current) = &tree.current else {
+            return Some(false);
+        };
+        match read(tree.paths) {
+            Some(earlier) if &earlier != current => return Some(false),
+            None => complete = false,
+            _ => {}
+        }
     }
-    let Ok(output) = Command::new("git")
-        .args([
-            "--no-replace-objects",
-            "rev-parse",
-            "--revs-only",
-            &format!("{current}:{path}"),
-            &format!("{earlier}:{path}"),
-        ])
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .output()
-    else {
-        return false;
-    };
-    let Ok(s) = std::str::from_utf8(&output.stdout) else {
-        return false;
-    };
-    let mut ids = s.lines();
-    let first = ids.next();
-    output.status.success()
-        && first.is_some_and(|s| hex(s, 40))
-        && first == ids.next()
-        && ids.next().is_none()
+    complete.then_some(true)
 }
 
 fn wired(w: &Workflow, entries: &[Entry], plan: &str, argv: &[String]) -> bool {
@@ -398,8 +385,8 @@ struct Sources<'a> {
     scope: String,
     deadline: Instant,
     neutral: &'a BTreeSet<String>,
-    setup_inputs: &'a BTreeSet<String>,
-    current_setup: Option<Vec<u8>>,
+    workflow_tree: SourceTree<'a>,
+    setup_tree: SourceTree<'a>,
     ctx: PlanCtx<'a>,
 }
 
@@ -445,6 +432,43 @@ struct ManagedSelection {
     hash: String,
 }
 
+// History is newest first. Only a strictly later stage can replace the
+// diagnostic; an older candidate must not obscure a more useful refusal.
+#[derive(Debug, PartialEq, Eq)]
+enum Rejection {
+    NoRecording,
+    NoSuccess,
+    MissingStep,
+    Unattested,
+    ChangedSource { setup: bool },
+    NoProducer,
+    Recording(String),
+}
+
+impl Rejection {
+    fn ranked(&self) -> (u8, &str) {
+        match self {
+            Self::NoRecording => (0, "no matching recording"),
+            Self::NoSuccess => (1, "no candidate: no successful prior job"),
+            Self::MissingStep => (2, "primary step missing or ambiguous"),
+            Self::Unattested => (3, "pull request checkout unattested"),
+            Self::ChangedSource { setup: true } => (4, "setup changed or source unavailable"),
+            Self::ChangedSource { setup: false } => (4, "workflow changed or source unavailable"),
+            Self::NoProducer => (
+                5,
+                "no candidate: no hosted pass from a prior run of this job",
+            ),
+            Self::Recording(error) => (6, error),
+        }
+    }
+
+    fn note(&mut self, next: Self) {
+        if next.ranked().0 > self.ranked().0 {
+            *self = next;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LaterOutcome {
     Unknown,
@@ -486,6 +510,7 @@ fn later_outcomes(
     job: &PastJob,
     id: &str,
     keys: &[String],
+    leg_digest: Option<&str>,
 ) -> Result<BTreeMap<String, Vec<LaterOutcome>>, String> {
     let mut outcomes: BTreeMap<String, Vec<LaterOutcome>> = BTreeMap::new();
     for line in log.lines() {
@@ -553,21 +578,13 @@ fn later_outcomes(
             .strip_prefix(PREFIX_V2)
             .or_else(|| text.strip_prefix(PREFIX))
         {
-            let mut parts = rest.split_ascii_whitespace();
-            let (Some(job_id), Some(sha), Some(key), Some(digest)) =
-                (parts.next(), parts.next(), parts.next(), parts.next())
-            else {
+            let Some(key) = rest.split_ascii_whitespace().nth(2) else {
                 continue;
             };
             if keys.iter().any(|k| k == key) {
-                let outcome = if job_id == id
-                    && sha == job.sha
-                    && digest.strip_prefix("p-").is_some_and(|s| hex(s, 32))
-                {
-                    LaterOutcome::Passed(digest.to_owned())
-                } else {
-                    LaterOutcome::Unknown
-                };
+                let outcome = pass_receipt(job, id, text, leg_digest)
+                    .map(|(_, digest)| LaterOutcome::Passed(digest.to_owned()))
+                    .unwrap_or(LaterOutcome::Unknown);
                 complete_outcome(&mut outcomes, key, outcome);
             }
         }
@@ -575,33 +592,90 @@ fn later_outcomes(
     Ok(outcomes)
 }
 
+fn uncontested(
+    candidates: &[crate::pass::Candidate],
+) -> impl Iterator<Item = &crate::pass::Candidate> {
+    let contested = candidates.iter().any(|c| c.pass.contested_by.is_some());
+    candidates.iter().filter(move |candidate| {
+        !contested
+            || !candidates.iter().any(|other| {
+                other.pass.signature == candidate.pass.signature
+                    && other.pass.contested_by.is_some()
+            })
+    })
+}
+
 // A GitHub PR run lists the contributor's HEAD, but Actions normally tested
 // a synthetic merge. Only the service's authenticated check can identify it.
 // A log line, even a valid receipt, is never the source of this SHA.
 fn checked_merge<'a>(
-    candidates: &'a [crate::pass::Candidate],
+    commands: impl IntoIterator<Item = &'a [crate::pass::Candidate]>,
     run: &'a str,
     attempt: u64,
     job_id: &str,
-) -> Option<&'a str> {
+) -> Result<&'a str, Rejection> {
     let mut sha = None;
-    for candidate in candidates {
-        if candidates.iter().any(|other| {
-            other.pass.signature == candidate.pass.signature && other.pass.contested_by.is_some()
-        }) {
-            continue;
-        }
+    let mut missing = Rejection::NoProducer;
+    // Check agreement across the entire job. A conflict within one command
+    // cannot be treated as a cache hit just because another command agrees.
+    for candidate in commands.into_iter().flat_map(uncontested) {
         for (_, checkout) in candidate.evidence_for(run, attempt) {
+            missing = Rejection::Unattested;
             let Some(checkout) = checkout.filter(|c| c.job_id == job_id) else {
                 continue;
             };
             if sha.is_some_and(|previous| previous != checkout.sha) {
-                return None;
+                return Err(Rejection::Unattested);
             }
             sha = Some(checkout.sha.as_str());
         }
     }
-    sha
+    sha.ok_or(missing)
+}
+
+impl ManagedSelection {
+    fn revalidate(&self, candidates: &[crate::pass::Candidate]) -> Result<(), &'static str> {
+        const UNAVAILABLE: &str = "hosted pass unavailable or contested";
+        if let Some(checkout) = &self.checkout {
+            match checked_merge([candidates], &self.run_id, self.attempt, &checkout.job_id) {
+                Ok(sha) if sha == checkout.sha => {}
+                Err(Rejection::NoProducer) => return Err(UNAVAILABLE),
+                _ => return Err("pull request checkout unattested"),
+            }
+        }
+        if !uncontested(candidates).any(|candidate| {
+            candidate.pass.signature == self.signature
+                && candidate.pathset == self.pathset
+                && candidate.content == self.content
+                && candidate
+                    .evidence_for(&self.run_id, self.attempt)
+                    .any(|(hash, checkout)| hash == self.hash && checkout == self.checkout.as_ref())
+        }) {
+            return Err(UNAVAILABLE);
+        }
+        Ok(())
+    }
+}
+
+fn verify_command(
+    p: &proof::Proof,
+    producer: &str,
+    scope: &str,
+    leg: &Leg,
+    i: usize,
+) -> Result<(), &'static str> {
+    let identity = p.shell_identity.as_ref().ok_or("no shell identity")?;
+    if p.actions_source.as_deref() != Some(producer)
+        || p.scope.as_deref() != Some(scope)
+        || p.cwd.as_ref() != Some(&leg.directories[i])
+        || identity.matrix != leg.identities[i]
+        || !identity.matches(&leg.commands[i], &leg.directories[i], Some(scope), &p.argv)
+        || p.command_identity.is_some()
+        || p.view.is_none()
+    {
+        return Err("command proof identity mismatch");
+    }
+    Ok(())
 }
 
 impl Sources<'_> {
@@ -618,24 +692,28 @@ impl Sources<'_> {
         };
         let run = job.run_id.to_string();
         let check = job.job_id.to_string();
-        let mut sha = None;
-        for key in commands {
-            let Some(commit) = candidates
-                .get(key)
-                .and_then(|rows| checked_merge(rows, &run, job.attempt, &check))
-            else {
-                continue;
-            };
-            if commit == head || sha.is_some_and(|previous| previous != commit) {
-                return Cow::Borrowed(job);
-            }
-            sha = Some(commit);
-        }
+        let rows = commands
+            .iter()
+            .filter_map(|key| candidates.get(key).map(Vec::as_slice));
         let mut bound = Cow::Borrowed(job);
-        if let Some(commit) = sha {
-            bound.to_mut().sha = commit.to_owned();
+        if let Ok(commit) = checked_merge(rows, &run, job.attempt, &check) {
+            if commit != head {
+                bound.to_mut().sha = commit.to_owned();
+            }
         }
         bound
+    }
+
+    fn local_source_matches(&self, id: &str, job: &PastJob) -> Option<bool> {
+        if !hex(&job.sha, 40) {
+            return Some(false);
+        }
+        let rev = format!("{}^{{commit}}", job.sha);
+        compare_trees(
+            &self.workflow_tree,
+            self.neutral.contains(id).then_some(&self.setup_tree),
+            |paths| history::local_source_tree(&rev, paths, self.deadline),
+        )
     }
 
     fn source_matches(&mut self, id: &str, job: &PastJob) -> bool {
@@ -644,40 +722,22 @@ impl Sources<'_> {
         if let Some(matched) = self.source_matches.get(&cache_key) {
             return *matched;
         }
-        let current = self.ctx.tree.commit();
-        let available = hex(&job.sha, 40)
-            && Command::new("git")
-                .args([
-                    "--no-replace-objects",
-                    "cat-file",
-                    "-e",
-                    &format!("{}^{{commit}}", job.sha),
-                ])
-                .env("GIT_NO_LAZY_FETCH", "1")
-                .output()
-                .is_ok_and(|output| output.status.success());
-        let matched = if neutral && self.current_setup.is_none() {
-            false
-        } else if available {
-            same_workflow(&self.workflow.path, current, &job.sha)
-                && (!neutral
-                    || self.current_setup.as_deref().is_some_and(|setup| {
-                        setup_tree(&job.sha, self.setup_inputs).as_deref() == Some(setup)
-                    }))
-        } else if hex(&job.sha, 40) {
+        let matched = self.local_source_matches(id, job).unwrap_or_else(|| {
             let empty = BTreeSet::new();
             history::source_matches(
                 self.repo,
                 &job.sha,
                 &self.workflow.path,
-                if neutral { self.setup_inputs } else { &empty },
-                current,
+                if neutral {
+                    self.setup_tree.paths
+                } else {
+                    &empty
+                },
+                self.ctx.tree.commit(),
                 self.deadline,
                 &self.github,
             )
-        } else {
-            false
-        };
+        });
         self.source_matches.insert(cache_key, matched);
         matched
     }
@@ -707,15 +767,7 @@ impl Sources<'_> {
             sha: job.sha.clone(),
             job_id: job.job_id.to_string(),
         });
-        for candidate in candidates {
-            if candidate.pass.contested_by.is_some()
-                || candidates.iter().any(|other| {
-                    other.pass.signature == candidate.pass.signature
-                        && other.pass.contested_by.is_some()
-                })
-            {
-                continue;
-            }
+        for candidate in uncontested(candidates) {
             for (hash, checkout) in candidate.evidence_for(&run_id, job.attempt) {
                 if checkout != expected.as_ref() {
                     continue;
@@ -737,18 +789,9 @@ impl Sources<'_> {
                 let Some(p) = self.managed_blobs[hash].as_ref() else {
                     continue;
                 };
-                let Some(identity) = p.shell_identity.as_ref() else {
-                    continue;
-                };
                 if p.digest() != digest
                     || p.signature(key) != candidate.pass.signature
-                    || p.actions_source.as_ref() != Some(&producer)
-                    || p.scope.as_deref() != Some(&self.scope)
-                    || p.cwd.as_ref() != Some(&leg.directories[i])
-                    || identity.matrix != leg.identities[i]
-                    || !identity.matches(key, &leg.directories[i], Some(&self.scope), &p.argv)
-                    || p.command_identity.is_some()
-                    || p.view.is_none()
+                    || verify_command(p, &producer, &self.scope, leg, i).is_err()
                     || p.shared_index().is_none_or(|(pathset, content)| {
                         pathset.id != candidate.pathset.id || content != candidate.content
                     })
@@ -803,27 +846,11 @@ impl Sources<'_> {
                     })?;
                 self.managed_candidates.insert(key.clone(), candidates);
             }
-            let candidates = &self.managed_candidates[key];
-            let mut usable = false;
-            let found = candidates.iter().any(|candidate| {
-                if candidate.pass.contested_by.is_some()
-                    || candidates.iter().any(|other| {
-                        other.pass.signature == candidate.pass.signature
-                            && other.pass.contested_by.is_some()
-                    })
-                {
-                    return false;
-                }
-                usable = true;
-                candidate
-                    .evidence_for(&run_id, job.attempt)
-                    .next()
-                    .is_some()
-            });
-            if !usable {
+            let mut usable = uncontested(&self.managed_candidates[key]).peekable();
+            if usable.peek().is_none() {
                 return Err("no candidate: no usable hosted pass".into());
             }
-            if !found {
+            if !usable.any(|c| c.evidence_for(&run_id, job.attempt).next().is_some()) {
                 return Ok(false);
             }
         }
@@ -841,7 +868,7 @@ impl Sources<'_> {
             .peekable();
         let mut later = Vec::new();
         let mut pending = Vec::new();
-        let mut reason = "no matching recording".to_owned();
+        let mut reason = Rejection::NoRecording;
         while let Some(job) = jobs.next() {
             if Instant::now() >= self.deadline {
                 return Err("budget exhausted".into());
@@ -851,9 +878,7 @@ impl Sources<'_> {
             if jobs.peek().is_some_and(|next| next.run_id == job.run_id) {
                 return Err("Ambiguous GitHub job names".into());
             }
-            if reason == "no matching recording" {
-                reason = "no candidate: no successful prior job".into();
-            }
+            reason.note(Rejection::NoSuccess);
             if job.inert {
                 continue;
             }
@@ -866,34 +891,31 @@ impl Sources<'_> {
                 .iter()
                 .any(|name| job.steps.iter().filter(|n| *n == name).count() != 1)
             {
-                reason = "primary step missing or ambiguous".into();
+                reason.note(Rejection::MissingStep);
                 continue;
             }
             // PRs need the service first. Push and queue commits can still
             // rule out incompatible workflows before a network lookup.
             if job.pr_head.is_some() && !self.has_producer(leg, job)? {
-                reason = "pull request checkout unattested".into();
+                reason.note(Rejection::NoProducer);
                 continue;
             }
             let source = Self::bound_job(job, &leg.commands, &self.managed_candidates);
             if source.sha.is_empty() {
-                reason = "pull request checkout unattested".into();
+                reason.note(Rejection::Unattested);
                 continue;
             }
             if !self.source_matches(id, &source) {
                 if self.github.exhausted() {
                     return Err("GitHub request budget exhausted".into());
                 }
-                reason = if self.neutral.contains(id) {
-                    "setup changed or source unavailable"
-                } else {
-                    "workflow changed or source unavailable"
-                }
-                .into();
+                reason.note(Rejection::ChangedSource {
+                    setup: self.neutral.contains(id),
+                });
                 continue;
             }
             if job.pr_head.is_none() && !self.has_producer(leg, job)? {
-                reason = "no candidate: no hosted pass from a prior run of this job".into();
+                reason.note(Rejection::NoProducer);
                 continue;
             }
 
@@ -906,7 +928,8 @@ impl Sources<'_> {
                 let log = history::job_log(self.repo, current.job_id, self.deadline, &self.github)
                     .map_err(str::to_owned)?;
                 let current = Self::bound_job(current, &leg.commands, &self.managed_candidates);
-                let outcomes = later_outcomes(&log, &current, id, &leg.commands)?;
+                let outcomes =
+                    later_outcomes(&log, &current, id, &leg.commands, leg.digest.as_deref())?;
                 if current.job_id == job.job_id && current.run_id == job.run_id {
                     match self.check_recording(id, leg, &source, &log, &later) {
                         Ok(proven) => return Ok(proven),
@@ -923,13 +946,13 @@ impl Sources<'_> {
                         {
                             return Err(err)
                         }
-                        Err(err) => reason = err,
+                        Err(err) => reason.note(Rejection::Recording(err)),
                     }
                 }
                 later.push((current, outcomes));
             }
         }
-        Err(reason)
+        Err(reason.ranked().1.to_owned())
     }
 
     fn load_pass(
@@ -966,16 +989,8 @@ impl Sources<'_> {
                 .load_checked(key)
                 .map_err(|_| "unreadable proof")?;
             if let Some(p) = stored.into_iter().find(|p| p.digest() == digest) {
-                let identity = p.shell_identity.as_ref().ok_or("no shell identity")?;
-                if p.actions_source.as_ref() != Some(&producer)
-                    || p.scope.as_deref() != Some(&self.scope)
-                    || p.cwd.as_ref() != Some(&leg.directories[i])
-                    || identity.matrix != leg.identities[i]
-                    || !identity.matches(key, &leg.directories[i], Some(&self.scope), &p.argv)
-                    || p.command_identity.is_some()
-                    || p.view.is_none()
-                    || self.ctx.proofs.is_refused(key).unwrap_or(true)
-                {
+                verify_command(&p, &producer, &self.scope, leg, i)?;
+                if self.ctx.proofs.is_refused(key).unwrap_or(true) {
                     return Err("command proof identity mismatch".into());
                 }
                 return Ok(p);
@@ -1102,6 +1117,13 @@ impl Sources<'_> {
         }
         let mut later_managed = Vec::new();
         for (newer, outcomes) in later {
+            // A PR checkout used to distinguish a failure must also have a
+            // logged producer that we authenticate and revalidate below.
+            let checked = newer.pr_head.is_none()
+                || outcomes
+                    .values()
+                    .flatten()
+                    .any(|o| matches!(o, LaterOutcome::Passed(_)));
             for (i, key) in keys.iter().enumerate() {
                 for outcome in outcomes.get(key).into_iter().flatten() {
                     match outcome {
@@ -1110,6 +1132,7 @@ impl Sources<'_> {
                         }
                         LaterOutcome::Failed(signature) => {
                             let changed = signature != &signatures[i]
+                                && checked
                                 && self.changed_tracked_input(id, newer, &passes[i]);
                             if let Some(reason) = failure_block(signature, &signatures[i], changed)
                             {
@@ -1167,33 +1190,7 @@ impl Sources<'_> {
                 })
                 .as_ref()
                 .map_err(Clone::clone)?;
-            if let Some(checkout) = &selection.checkout {
-                if checked_merge(
-                    candidates,
-                    &selection.run_id,
-                    selection.attempt,
-                    &checkout.job_id,
-                ) != Some(checkout.sha.as_str())
-                {
-                    return Err("pull request checkout unattested".into());
-                }
-            }
-            if !candidates.iter().any(|candidate| {
-                candidate.pass.signature == selection.signature
-                    && candidate.pathset == selection.pathset
-                    && candidate.content == selection.content
-                    && candidate.pass.contested_by.is_none()
-                    && candidate
-                        .evidence_for(&selection.run_id, selection.attempt)
-                        .any(|(found, checkout)| {
-                            found == selection.hash && checkout == selection.checkout.as_ref()
-                        })
-            }) || candidates.iter().any(|candidate| {
-                candidate.pass.signature == selection.signature
-                    && candidate.pass.contested_by.is_some()
-            }) {
-                return Err("hosted pass unavailable or contested".into());
-            }
+            selection.revalidate(candidates)?;
         }
         if Instant::now() >= self.deadline {
             return Err("budget exhausted".into());
@@ -1204,18 +1201,8 @@ impl Sources<'_> {
     // A content-hashed regular-file read from the verified pass must differ
     // at the failed checkout. An unequal failure signature alone proves nothing.
     fn changed_tracked_input(&mut self, id: &str, job: &PastJob, pass: &proof::Proof) -> bool {
-        if job.sha.is_empty()
-            || !same_workflow(&self.workflow.path, self.ctx.tree.commit(), &job.sha)
-        {
+        if self.local_source_matches(id, job) != Some(true) {
             return false;
-        }
-        if self.neutral.contains(id) {
-            let Some(current) = self.current_setup.as_deref() else {
-                return false;
-            };
-            if setup_tree(&job.sha, self.setup_inputs).as_deref() != Some(current) {
-                return false;
-            }
         }
         let Ok(mut failed) = GitTree::load(self.ctx.tree.root(), &job.sha) else {
             return false;
@@ -1475,7 +1462,15 @@ fn execute(o: &Options) -> Result<Plan, String> {
         let gh = GhCtx::from_env()?;
         let proofs = Store::new(dir.clone());
         let jobs = JobStore::new(dir);
-        let current_setup = setup_tree(sha, &o.setup_inputs);
+        let workflow_paths = BTreeSet::from([workflow.path.clone()]);
+        let workflow_tree = SourceTree {
+            paths: &workflow_paths,
+            current: current_tree(sha, &workflow_paths, false, deadline),
+        };
+        let setup_tree = SourceTree {
+            paths: &o.setup_inputs,
+            current: current_tree(sha, &o.setup_inputs, true, deadline),
+        };
         let ctx = PlanCtx {
             tree: &mut tree,
             proofs: &proofs,
@@ -1504,8 +1499,8 @@ fn execute(o: &Options) -> Result<Plan, String> {
             scope,
             deadline,
             neutral: &o.neutral,
-            setup_inputs: &o.setup_inputs,
-            current_setup,
+            workflow_tree,
+            setup_tree,
             ctx,
         };
         if sources.managed.is_none() {
@@ -1837,6 +1832,170 @@ jobs:
     }
 
     #[test]
+    fn rejection_keeps_the_furthest_check_and_the_newest_tie() {
+        let mut reason = Rejection::NoRecording;
+        reason.note(Rejection::NoProducer);
+        reason.note(Rejection::Unattested);
+        reason.note(Rejection::ChangedSource { setup: false });
+        assert_eq!(
+            reason.ranked().1,
+            "no candidate: no hosted pass from a prior run of this job"
+        );
+        reason.note(Rejection::Recording("input-changed".into()));
+        reason.note(Rejection::Recording(
+            "no exact recorded step receipts".into(),
+        ));
+        reason.note(Rejection::MissingStep);
+        assert_eq!(reason.ranked().1, "input-changed");
+    }
+
+    #[test]
+    fn remote_comparison_only_resolves_an_unreadable_prior_tree() {
+        let workflow_paths = BTreeSet::from([".github/workflows/test.yml".to_owned()]);
+        let setup_paths = BTreeSet::from(["prepare".to_owned()]);
+        let listing = |mode: &str, id: char, path: &str| {
+            format!("{mode} blob {}\t{path}\0", id.to_string().repeat(40)).into_bytes()
+        };
+        let workflow = SourceTree {
+            paths: &workflow_paths,
+            current: Some(listing("100644", 'a', ".github/workflows/test.yml")),
+        };
+        let mut setup = SourceTree {
+            paths: &setup_paths,
+            current: Some(listing("100755", 'b', "prepare")),
+        };
+        let compare = |setup: &SourceTree<'_>,
+                       prior_workflow: Option<Vec<u8>>,
+                       prior_setup: Option<Vec<u8>>| {
+            compare_trees(&workflow, Some(setup), |paths| {
+                if paths == &workflow_paths {
+                    prior_workflow.clone()
+                } else {
+                    prior_setup.clone()
+                }
+            })
+        };
+        let wf = || workflow.current.clone();
+        let script = || Some(listing("100755", 'b', "prepare"));
+        assert_eq!(compare(&setup, wf(), script()), Some(true));
+        assert_eq!(compare(&setup, None, script()), None);
+        assert_eq!(compare(&setup, wf(), None), None);
+        assert_eq!(compare(&setup, Some(Vec::new()), None), Some(false));
+        assert_eq!(
+            compare(
+                &setup,
+                Some(listing("100755", 'a', ".github/workflows/test.yml")),
+                None
+            ),
+            Some(false)
+        );
+        for mismatch in [
+            Vec::new(),
+            listing("100644", 'b', "prepare"),
+            listing("100755", 'c', "prepare"),
+            listing("100755", 'b', "other"),
+        ] {
+            assert_eq!(compare(&setup, None, Some(mismatch)), Some(false));
+        }
+        setup.current = None;
+        assert_eq!(compare(&setup, None, None), Some(false));
+    }
+
+    #[test]
+    fn shell_proof_requires_the_same_repository_job_attempt_and_revision() {
+        let scope = "example/project";
+        let mut inventory = inventory();
+        let leg = &mut inventory[0].legs[0];
+        let identity = stepkey::ShellIdentity::new(
+            &blake3::hash(b"cargo test"),
+            leg.directories[0].clone(),
+            &[],
+            leg.identities[0].clone(),
+        );
+        leg.commands[0] = identity.key(Some(scope)).unwrap();
+        let sha = "a".repeat(40);
+        let source = proof::actions_source(scope, 10, 1, "test", &sha);
+        let p: proof::Proof = serde_json::from_value(json!({
+            "created":1, "env":{}, "inputs":[], "cwd":leg.directories[0],
+            "scope":scope, "actions_source":source, "shell_identity":identity, "view":"view",
+            "argv":["bash","--noprofile","--norc","-eo","pipefail","--","script"]
+        }))
+        .unwrap();
+        assert_eq!(verify_command(&p, &source, scope, leg, 0), Ok(()));
+        for wrong in [
+            proof::actions_source("example/fork", 10, 1, "test", &sha),
+            proof::actions_source(scope, 11, 1, "test", &sha),
+            proof::actions_source(scope, 10, 2, "test", &sha),
+            proof::actions_source(scope, 10, 1, "lint", &sha),
+            proof::actions_source(scope, 10, 1, "test", &"b".repeat(40)),
+        ] {
+            assert!(verify_command(&p, &wrong, scope, leg, 0).is_err());
+        }
+        assert!(verify_command(&p, &source, "example/fork", leg, 0).is_err());
+    }
+
+    #[test]
+    fn retained_pr_checkout_is_bound_and_must_survive_the_final_read() {
+        let sha = "a".repeat(40);
+        let hash = "5".repeat(64);
+        let row: crate::pass::Candidate = serde_json::from_value(json!({
+            "signature":format!("s-{}", "1".repeat(64)),
+            "origin":{"run_id":"11","run_attempt":1},
+            "proof_hash":"2".repeat(64),
+            "contested_by":null,
+            "pathset":{"id":format!("ps-{}", "3".repeat(64)), "blob_hash":"3".repeat(64)},
+            "content":format!("c-{}", "4".repeat(64)),
+            "producers":[{
+                "origin":{"run_id":"10","run_attempt":2},
+                "proof_hash":hash,
+                "pr_checkout":{"sha":sha, "job_id":"20"}
+            }]
+        }))
+        .unwrap();
+        let rows = [std::slice::from_ref(&row)];
+        assert_eq!(checked_merge(rows, "10", 2, "20"), Ok(sha.as_str()));
+        assert_eq!(
+            checked_merge(rows, "10", 1, "20"),
+            Err(Rejection::NoProducer)
+        );
+        assert_eq!(
+            checked_merge(rows, "10", 2, "21"),
+            Err(Rejection::Unattested)
+        );
+        let mut selection = ManagedSelection {
+            key: "sh-test".into(),
+            run_id: "10".into(),
+            attempt: 2,
+            checkout: Some(crate::pass::PrCheckout {
+                sha,
+                job_id: "20".into(),
+            }),
+            signature: row.pass.signature.clone(),
+            pathset: row.pathset.clone(),
+            content: row.content.clone(),
+            hash,
+        };
+        assert!(selection.revalidate(rows[0]).is_ok());
+        let mut updated = row.clone();
+        updated.producers.clear();
+        assert_eq!(
+            selection.revalidate(&[updated]),
+            Err("hosted pass unavailable or contested")
+        );
+        let mut contested = row.clone();
+        contested.pass.contested_by = Some(row.pass.origin.clone());
+        assert!(selection.revalidate(&[row.clone(), contested]).is_err());
+        selection.hash = row.pass.proof_hash.clone();
+        assert!(selection.revalidate(rows[0]).is_err());
+        selection.checkout = None;
+        selection.run_id = "11".into();
+        selection.attempt = 1;
+        assert!(selection.revalidate(rows[0]).is_ok());
+        selection.attempt = 2;
+        assert!(selection.revalidate(rows[0]).is_err());
+    }
+
+    #[test]
     fn pr_checkout_requires_agreement_for_the_exact_attempt_and_check() {
         let row = |sha: &str, job_id: &str| {
             serde_json::from_value::<crate::pass::Candidate>(json!({
@@ -1872,20 +2031,42 @@ jobs:
         let log = format!(
             "2026-01-01T00:00:00Z {PREFIX}test {merge} sh-first {digest}\n2026-01-01T00:00:01Z stoop: skip sh-cached: unchanged\n"
         );
-        let outcomes = later_outcomes(&log, &bound, "test", &keys).unwrap();
+        let outcomes = later_outcomes(&log, &bound, "test", &keys, None).unwrap();
         assert_eq!(outcomes["sh-first"], [LaterOutcome::Passed(digest)]);
         assert_eq!(outcomes["sh-cached"], [LaterOutcome::Skipped]);
         assert!(receipts(&bound, "test", &keys, &log, None).is_none());
         index.insert(keys[1].clone(), vec![row(&other, "20")]);
         assert!(Sources::bound_job(&job, &keys, &index).sha.is_empty());
-        assert_eq!(checked_merge(&rows, "10", 1, "20"), Some(merge.as_str()));
-        assert_eq!(checked_merge(&rows, "10", 2, "20"), None);
-        assert_eq!(checked_merge(&rows, "11", 1, "20"), None);
+        assert_eq!(
+            checked_merge([rows.as_slice()], "10", 1, "20"),
+            Ok(merge.as_str())
+        );
+        assert_eq!(
+            checked_merge([rows.as_slice()], "10", 2, "20"),
+            Err(Rejection::NoProducer)
+        );
+        assert_eq!(
+            checked_merge([rows.as_slice()], "11", 1, "20"),
+            Err(Rejection::NoProducer)
+        );
         rows.push(row(&other, "20"));
-        assert_eq!(checked_merge(&rows, "10", 1, "20"), None);
+        index.insert(keys[0].clone(), rows.clone());
+        assert!(Sources::bound_job(&job, &keys, &index).sha.is_empty());
         rows.pop();
         rows[0].pass.contested_by = Some(rows[1].pass.origin.clone());
-        assert_eq!(checked_merge(&rows, "10", 1, "20"), None);
+        assert_eq!(
+            checked_merge([rows.as_slice()], "10", 1, "20"),
+            Err(Rejection::NoProducer)
+        );
+        let mut head = job.clone();
+        head.pr_head = Some(merge.clone());
+        index.clear();
+        index.insert(keys[0].clone(), vec![row(&merge, "20")]);
+        assert!(Sources::bound_job(&head, &keys, &index).sha.is_empty());
+        let mut queue = job;
+        queue.pr_head = None;
+        queue.sha = other;
+        assert_eq!(Sources::bound_job(&queue, &keys, &index).sha, queue.sha);
     }
 
     #[test]
@@ -1916,6 +2097,7 @@ jobs:
             &job,
             "test",
             &keys,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1932,18 +2114,19 @@ jobs:
         );
         assert_eq!(failure_block(&signature, &different, true), None);
         let outcomes =
-            later_outcomes(&line(&fail(&other, &signature)), &job, "test", &keys).unwrap();
+            later_outcomes(&line(&fail(&other, &signature)), &job, "test", &keys, None).unwrap();
         assert!(outcomes.is_empty());
         let outcomes = later_outcomes(
             &line(&format!("stoop: run {key}: no pass")),
             &job,
             "test",
             &keys,
+            None,
         )
         .unwrap();
         assert_eq!(outcomes[&key], vec![LaterOutcome::Unknown]);
         let retried = line(&fail(&key, &signature)) + &line(&format!("stoop: run {key}: retry"));
-        let outcomes = later_outcomes(&retried, &job, "test", &keys).unwrap();
+        let outcomes = later_outcomes(&retried, &job, "test", &keys, None).unwrap();
         assert_eq!(
             outcomes[&key],
             vec![
@@ -1951,7 +2134,7 @@ jobs:
                 LaterOutcome::Unknown
             ]
         );
-        assert!(later_outcomes(&line(&fail(&key, "invalid")), &job, "test", &keys).is_err());
+        assert!(later_outcomes(&line(&fail(&key, "invalid")), &job, "test", &keys, None).is_err());
     }
 
     #[test]
@@ -2001,6 +2184,21 @@ jobs:
         assert!(receipts(&job, "test", &keys, &v2, None).is_none());
         let changed = model::leg_digest(&json!({"leg":{"id":"one","flags":["b"]}}));
         assert!(receipts(&job, "test", &keys, &v2, Some(&changed)).is_none());
+        for wrong in [
+            v2.replace(&digest, &changed),
+            v2.replace(&job.sha, &"c".repeat(40)),
+            v2.replace("test ", "lint "),
+            v2.replace(&digest, &format!("{digest} extra")),
+            log,
+        ] {
+            let outcomes = later_outcomes(&wrong, &job, "test", &keys, Some(&digest)).unwrap();
+            assert_eq!(outcomes["sh-one"], [LaterOutcome::Unknown]);
+        }
+        let outcomes = later_outcomes(&v2, &job, "test", &keys, Some(&digest)).unwrap();
+        assert_eq!(
+            outcomes["sh-one"],
+            [LaterOutcome::Passed(format!("p-{}", "b".repeat(32)))]
+        );
     }
 
     #[test]

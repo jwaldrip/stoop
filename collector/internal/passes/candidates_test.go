@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/firestore"
+	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 )
 
 func TestCandidateDiscoveryEmulator(t *testing.T) {
@@ -185,6 +186,98 @@ func TestCandidateDiscoveryEmulator(t *testing.T) {
 		w = call("100", "11", "POST", "/v1/passes:candidates", map[string]any{"key": "paged", "cursor": signature(16)})
 		if w.Code != 200 || bytes.Contains(w.Body.Bytes(), []byte(other.Pass.ProofHash)) {
 			t.Fatalf("repository data crossed boundary: %d %s", w.Code, w.Body.String())
+		}
+	})
+	t.Run("sealed GitHub producers keep their own checkout evidence", func(t *testing.T) {
+		github := func(run, check, event, ref, actor, sha string) ciauth.Identity {
+			workflow := "example/widgets/.github/workflows/ci.yml@" + ref
+			return ciauth.Identity{
+				Provider: ciauth.GitHub, Issuer: "https://token.actions.githubusercontent.com",
+				Tenant: "100", RunID: run, RunAttempt: 1, JobID: check, ExpiresAt: now.Add(time.Hour).Unix(),
+				Event: event, Ref: ref, Actor: actor, Config: workflow, JobWorkflowRef: workflow, SHA: sha, WorkflowSHA: sha,
+			}
+		}
+		push := github("101", "501", "push", "refs/heads/main", "developer", strings.Repeat("a", 40))
+		pr := github("102", "502", "pull_request", "refs/pull/17/merge", "developer", strings.Repeat("b", 40))
+		pr.RunAttempt = 2
+		group := github("103", "503", "merge_group", "refs/heads/gh-readonly-queue/main/pr-17-"+push.SHA, "queue-app[bot]", strings.Repeat("c", 40))
+		mismatch := pr
+		mismatch.RunID, mismatch.JobID, mismatch.WorkflowSHA = "104", "504", push.SHA
+		other := push
+		other.Tenant, other.RunID, other.JobID = "200", "105", "505"
+		ids := tenantVerifier{}
+		for _, id := range []ciauth.Identity{push, pr, group, mismatch, other} {
+			ids[id.Tenant+":"+id.RunID] = id
+		}
+		objects := map[string][]byte{idleHash(7): nil, idleHash(8): nil}
+		plain := h
+		defer func() { h = plain }()
+		h = &Handler{
+			Enabled: true, Sealed: true, Verifier: ids, Index: index, Now: plain.Now, Allowlist: plain.Allowlist,
+			Blobs: &sealedBlobs{objects: map[string]map[string][]byte{"100": objects}},
+		}
+		body := sealedPublication(now)
+		publish := func(id ciauth.Identity, n int) {
+			t.Helper()
+			sealed := idleHash(n + 100)
+			objects[sealed] = nil
+			body["proof_hash"], body["sealed_proof"] = idleHash(n), sealed
+			body["blobs"] = []string{sealed, idleHash(7), idleHash(8)}
+			if w := call(id.Tenant, id.RunID, "PUT", "/v1/passes", body); w.Code != 204 {
+				t.Fatalf("publish run %s: %d %s", id.RunID, w.Code, w.Body.String())
+			}
+		}
+		read := func(id ciauth.Identity) []candidateResponse {
+			t.Helper()
+			w := call(id.Tenant, id.RunID, "POST", "/v1/passes:candidates", map[string]any{"key": body["key"]})
+			var page candidatePageResponse
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || page.Candidates == nil || page.NextCursor != nil {
+				t.Fatalf("sealed candidates: %d %s", w.Code, w.Body.String())
+			}
+			return page.Candidates
+		}
+
+		// One input signature, distinct commits. A later queue run must not
+		// replace the PR's synthetic SHA or associate it with another check.
+		publish(push, 10)
+		publish(pr, 11)
+		publish(mismatch, 12)
+		publish(group, 13)
+		if got := read(other); len(got) != 0 {
+			t.Fatalf("another tenant saw producers: %+v", got)
+		}
+		got := read(group)
+		if len(got) != 1 || got[0].Signature != body["signature"] || got[0].ContestedBy != nil || len(got[0].Producers) != 3 {
+			t.Fatalf("expected one uncontested signature with three alternates: %+v", got)
+		}
+		row := got[0]
+		check := func(id ciauth.Identity, n int, origin Origin, hash string, checkout *candidateCheckout) {
+			t.Helper()
+			if origin.RunID != id.RunID || origin.RunAttempt != id.RunAttempt || hash != idleHash(n) {
+				t.Fatalf("wrong receipt for run %s: %+v %s", id.RunID, origin, hash)
+			}
+			if id == pr {
+				if checkout == nil || checkout.SHA != pr.SHA || checkout.JobID != pr.JobID {
+					t.Fatalf("wrong synthetic checkout for PR attempt %d: %+v", pr.RunAttempt, checkout)
+				}
+			} else if checkout != nil {
+				t.Fatalf("run %s acquired PR checkout evidence: %+v", id.RunID, checkout)
+			}
+		}
+		check(push, 10, row.Origin, row.ProofHash, row.PRCheckout)
+		for i, id := range []ciauth.Identity{group, mismatch, pr} {
+			p := row.Producers[i]
+			check(id, 13-i, p.Origin, p.ProofHash, p.PRCheckout)
+		}
+
+		veto := map[string]any{"key": body["key"], "signature": body["signature"]}
+		if w := call(pr.Tenant, pr.RunID, "POST", "/v1/contradictions", veto); w.Code != 204 {
+			t.Fatalf("contradiction: %d %s", w.Code, w.Body.String())
+		}
+		publish(group, 14)
+		got = read(push)
+		if len(got) != 1 || got[0].ContestedBy == nil || got[0].ContestedBy.RunID != pr.RunID || got[0].ContestedBy.RunAttempt != pr.RunAttempt || len(got[0].Producers) != 3 {
+			t.Fatalf("later publication bypassed PR veto: %+v", got)
 		}
 	})
 	t.Run("corrupt stored rows fail wide", func(t *testing.T) {
