@@ -19,6 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 const SCRIPT: &str = "cat input >/dev/null; printf ran; test \"$FAIL\" != 1";
+const THROTTLE_DETAIL: &str = "private-relay-error-detail";
 
 struct Temp(PathBuf);
 impl Temp {
@@ -54,6 +55,7 @@ struct State {
     corrupt: Option<String>,
     publish_calls: usize,
     candidate_keys: Vec<String>,
+    throttles_after_preflight: usize,
     find_probes: Vec<Vec<wire::Probe>>,
     uses: Vec<wire::Request>,
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
@@ -199,6 +201,13 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
     let mut state = state.lock().unwrap();
     if let wire::Request::Candidates { key, .. } = &request {
         state.candidate_keys.push(key.clone());
+        if state.candidate_keys.len() > 1 && state.throttles_after_preflight > 0 {
+            state.throttles_after_preflight -= 1;
+            return wire::Response::Error {
+                code: "rate_limited".into(),
+                message: THROTTLE_DETAIL.into(),
+            };
+        }
     }
     if let wire::Request::Find { probes, .. } = &request {
         state.find_probes.push(probes.clone());
@@ -692,6 +701,43 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
     fs::write(b.join("input"), b"same byteS").unwrap();
     recorded(&output(&b, &relay.path, SCRIPT, &[]));
     assert_eq!(relay.state.lock().unwrap().uses.len(), 1);
+}
+
+#[test]
+fn throttled_command_lookup_retries_once_then_runs_if_still_limited() {
+    for throttles in [1, 2] {
+        let temp = Temp::new();
+        let relay = Relay::new(temp.0.join("relay.sock"));
+        let producer = workspace(&temp.0, "producer");
+        let consumer = workspace(&temp.0, "consumer");
+        recorded(&output(&producer, &relay.path, SCRIPT, &[]));
+        let key = {
+            let mut state = relay.state.lock().unwrap();
+            state.candidate_keys.clear();
+            state.throttles_after_preflight = throttles;
+            state.records.values().next().unwrap().envelope.key.clone()
+        };
+
+        let result = output(&consumer, &relay.path, SCRIPT, &[]);
+        let log = stderr(&result);
+        assert!(!log.contains(THROTTLE_DETAIL));
+        if throttles == 1 {
+            skipped(&result);
+            assert!(!log.contains("pass store unavailable"), "{log}");
+        } else {
+            assert!(result.status.success(), "{log}");
+            assert_eq!(result.stdout, b"ran", "{log}");
+            assert!(
+                log.contains("rate_limited: pass service rate limit exceeded after one retry"),
+                "{log}"
+            );
+        }
+        // Preflight, lookup, retry. A third lookup would get the valid pass.
+        let state = relay.state.lock().unwrap();
+        assert_eq!(state.candidate_keys.len(), 3, "{log}");
+        assert_eq!(state.candidate_keys[1], key);
+        assert_eq!(state.candidate_keys[2], key);
+    }
 }
 
 #[test]

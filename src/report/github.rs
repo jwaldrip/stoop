@@ -1554,6 +1554,16 @@ mod tests {
         assert!(e.commands.iter().all(|c| c["ms"].is_null()));
     }
     #[test]
+    fn rate_limited_lookups_are_counted_as_unavailable() {
+        for detail in [
+            "hosted pass service unavailable: rate limited",
+            "hosted pass service unavailable: rate limited earlier in this plan",
+        ] {
+            assert_eq!(reason(detail), "proof unavailable");
+        }
+    }
+
+    #[test]
     fn plan_receipts_are_sanitized_and_shadow_is_retained() {
         let l = b"stoop: ci-plan-v1 {\"what_if\":true,\"entry\":{\"job\":\"test\",\"name\":\"test\",\"key\":\"job-1\",\"decision\":\"run\",\"would_skip\":true,\"reason\":\"changed /private\",\"log\":\"https://evil.example/token\"}}\n";
         let e = parse_log(l, "example/project");
