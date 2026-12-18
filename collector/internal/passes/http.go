@@ -35,7 +35,9 @@ type Handler struct {
 	Blobs      Blobs
 	Allowlist  map[string]int64
 	Now        func() time.Time
+	pause      func(context.Context, time.Duration) error
 	mu         sync.Mutex
+	waiters    int
 	proofSlots chan struct{}
 }
 
@@ -94,41 +96,182 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	allow := h.Index.Allow
-	if r.URL.Path == "/v1/passes:use" {
-		allow = h.Index.AllowUse
+	// Invalid requests still spend the normal budget, but must not take
+	// the extra reservation capacity reserved for a valid contradiction.
+	var veto struct {
+		Key       string `json:"key"`
+		Signature string `json:"signature"`
 	}
-	allowed, err := allow(ctx, id.Tenant, now)
-	if err != nil {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+	isVeto := r.Method == http.MethodPost && r.URL.Path == "/v1/contradictions"
+	if isVeto {
+		status := decodeStatus(w, r, &veto)
+		if status == 0 && (!h.validKey(veto.Key) || !sigPattern.MatchString(veto.Signature)) {
+			status = http.StatusBadRequest
+		}
+		now = h.now()
+		if id.ExpiresAt <= now.Unix() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if status != 0 {
+			if code := admissionStatus(h.Index.Allow(ctx, id.Tenant, now)); code != 0 {
+				status = code
+			}
+			w.WriteHeader(status)
+			return
+		}
 	}
-	if !allowed {
-		w.WriteHeader(http.StatusTooManyRequests)
+	now, code := h.admit(ctx, r, id, now)
+	if code != 0 {
+		w.WriteHeader(code)
 		return
 	}
 	origin := Origin{RepositoryID: id.Tenant, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
+	if isVeto {
+		if err := h.Index.Contradict(ctx, id.Tenant, veto.Key, veto.Signature, origin, now); err != nil {
+			replyError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	h.route(ctx, w, r, id.Tenant, quota, origin, now)
 }
 
+// All normal operations compete for the same refills. Giving only candidate
+// reads a queue would let them starve publication. A veto may wait behind
+// an already full ordinary queue without borrowing any extra tokens.
+const (
+	ordinaryWait = time.Second
+	vetoWait     = 2 * time.Second
+	// The managed instance has ten request slots. Keep one for vetoes
+	// and one for requests such as skip notices that never queue.
+	ordinarySlots = 8
+)
+
+type rateReservations interface {
+	reserveRate(context.Context, string, time.Time, time.Duration, func() bool) (time.Time, bool, error)
+}
+
+func queueLimit(r *http.Request) time.Duration {
+	if r.Method == http.MethodPut && r.URL.Path == "/v1/passes" {
+		return ordinaryWait
+	}
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/v1/contradictions":
+			return vetoWait
+		case "/v1/pathsets", "/v1/passes:candidates", "/v1/passes:find",
+			"/v1/blobs:missing", "/v1/blobs:finalize", "/v1/blobs:get":
+			return ordinaryWait
+		}
+	}
+	return 0
+}
+
+func (h *Handler) admit(ctx context.Context, r *http.Request, id ciauth.Identity, now time.Time) (time.Time, int) {
+	if r.URL.Path == "/v1/passes:use" {
+		return now, admissionStatus(h.Index.AllowUse(ctx, id.Tenant, now))
+	}
+	index, supportsWait := h.Index.(rateReservations)
+	limit := queueLimit(r)
+	slots := ordinarySlots
+	if limit == vetoWait {
+		slots++
+	}
+	limit = min(limit, time.Unix(id.ExpiresAt, 0).Sub(now)-time.Nanosecond)
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline))
+	}
+	if !supportsWait || limit <= 0 {
+		return now, admissionStatus(h.Index.Allow(ctx, id.Tenant, now))
+	}
+	// Immediate admissions never occupy a wait slot. A transaction retry
+	// for this request reuses the same slot, including on an aborted write.
+	held := false
+	claim := func() bool {
+		if !held {
+			held = h.tryWaiter(slots)
+		}
+		return held
+	}
+	defer func() {
+		if held {
+			h.mu.Lock()
+			h.waiters--
+			h.mu.Unlock()
+		}
+	}()
+
+	start, allowed, err := index.reserveRate(ctx, id.Tenant, now, limit, claim)
+	if code := admissionStatus(allowed, err); code != 0 {
+		return now, code
+	}
+	// The transaction is over. Wait only the remaining time, without
+	// holding a lock. A canceled client forfeits its reserved slot.
+	if delay := start.Sub(h.now()); delay > 0 {
+		if h.pause != nil {
+			err = h.pause(ctx, delay)
+		} else {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+			}
+		}
+	}
+	now = h.now()
+	if err != nil || ctx.Err() != nil || now.Before(start) {
+		return now, http.StatusServiceUnavailable
+	}
+	if id.ExpiresAt <= now.Unix() {
+		return now, http.StatusUnauthorized
+	}
+	return now, 0
+}
+
+func (h *Handler) tryWaiter(slots int) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.waiters >= slots {
+		return false
+	}
+	h.waiters++
+	return true
+}
+
+func admissionStatus(allowed bool, err error) int {
+	if err != nil {
+		return http.StatusServiceUnavailable
+	}
+	if !allowed {
+		return http.StatusTooManyRequests
+	}
+	return 0
+}
+
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {
+	if status := decodeStatus(w, r, target); status != 0 {
+		w.WriteHeader(status)
+		return false
+	}
+	return true
+}
+
+func decodeStatus(w http.ResponseWriter, r *http.Request, target any) int {
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBodySize)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(target); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-		} else {
-			w.WriteHeader(http.StatusBadRequest)
+			return http.StatusRequestEntityTooLarge
 		}
-		return false
+		return http.StatusBadRequest
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
-		w.WriteHeader(http.StatusBadRequest)
-		return false
+		return http.StatusBadRequest
 	}
-	return true
+	return 0
 }
 
 // candidateCheckout is a response-only projection of verified producer claims.
@@ -460,23 +603,6 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		if err := h.Index.Publish(ctx, repo, env, origin, now); err != nil {
-			replyError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	case "/v1/contradictions":
-		var req struct {
-			Key       string `json:"key"`
-			Signature string `json:"signature"`
-		}
-		if !decode(w, r, &req) {
-			return
-		}
-		if !h.validKey(req.Key) || !sigPattern.MatchString(req.Signature) {
-			bad(w)
-			return
-		}
-		if err := h.Index.Contradict(ctx, repo, req.Key, req.Signature, origin, now); err != nil {
 			replyError(w, err)
 			return
 		}
