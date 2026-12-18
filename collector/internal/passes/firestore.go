@@ -54,23 +54,23 @@ func (s *Firestore) key(repo, key string) *firestore.DocumentRef {
 }
 
 func (s *Firestore) Allow(ctx context.Context, repo string, now time.Time) (bool, error) {
-	_, ok, err := s.reserveRate(ctx, repo, now, 0)
+	_, ok, err := s.reserveRate(ctx, repo, now, 0, nil)
 	return ok, err
 }
 
 // AllowUse cannot spend tokens needed by reads, publications or vetoes.
 func (s *Firestore) AllowUse(ctx context.Context, repo string, now time.Time) (bool, error) {
-	_, ok, err := s.take(ctx, repo, "use_rate", now, 0)
+	_, ok, err := s.take(ctx, repo, "use_rate", now, 0, nil)
 	return ok, err
 }
 
-func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time, limit time.Duration) (time.Time, bool, error) {
-	return s.take(ctx, repo, "rate", now, limit)
+func (s *Firestore) reserveRate(ctx context.Context, repo string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
+	return s.take(ctx, repo, "rate", now, limit, claim)
 }
 
 // A future Last with zero tokens reserves all refills through Last. Older
 // revisions already treat this state as empty and cannot spend those slots.
-func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, limit time.Duration) (time.Time, bool, error) {
+func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
 	const burst, interval = 60, time.Second / 10
 	ref := s.repo(repo).Collection("quota").Doc(bucketID)
 	type bucket struct {
@@ -109,7 +109,7 @@ func (s *Firestore) take(ctx context.Context, repo, bucketID string, now time.Ti
 			// down a partial refill and let another request spend it early.
 			next := b.Last.Add(time.Duration(math.Ceil((1 - b.Tokens) * float64(interval))))
 			next = next.Add(time.Microsecond - 1).Truncate(time.Microsecond)
-			if next.Sub(now) > limit {
+			if next.Sub(now) > limit || (claim != nil && !claim()) {
 				return nil
 			}
 			start, b = next, bucket{Last: next}

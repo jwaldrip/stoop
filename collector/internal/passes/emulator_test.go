@@ -724,7 +724,7 @@ func TestSharedPassEmulators(t *testing.T) {
 		if i%2 == 1 {
 			index = h.Index.(*Firestore)
 		}
-		start, ok, err := index.reserveRate(ctx, "777", now, ordinaryWait)
+		start, ok, err := index.reserveRate(ctx, "777", now, ordinaryWait, nil)
 		if err != nil || !ok || start.Sub(now) != time.Duration(i)*100*time.Millisecond {
 			t.Fatalf("slot %d: %v %v %v", i, start.Sub(now), ok, err)
 		}
@@ -751,7 +751,7 @@ func TestSharedPassEmulators(t *testing.T) {
 	if allowed, err := h.Index.AllowUse(ctx, "778", now.Add(100*time.Millisecond)); err != nil || !allowed {
 		t.Fatalf("use budget did not refill: %v %v", allowed, err)
 	}
-	start, ok, err := otherProcess.reserveRate(ctx, "777", now, vetoWait)
+	start, ok, err := otherProcess.reserveRate(ctx, "777", now, vetoWait, nil)
 	if err != nil || !ok || start.Sub(now) != 1100*time.Millisecond {
 		t.Fatalf("veto behind a full ordinary queue: %v %v %v", start.Sub(now), ok, err)
 	}

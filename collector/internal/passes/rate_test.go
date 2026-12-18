@@ -12,6 +12,62 @@ import (
 	"github.com/jwaldrip/stoop/collector/internal/ciauth"
 )
 
+// Keep immediate admissions in flight while another tenant needs a refill.
+type overlappingIndex struct {
+	Index
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (i *overlappingIndex) reserveRate(ctx context.Context, repo string, now time.Time, limit time.Duration, claim func() bool) (time.Time, bool, error) {
+	if repo == "busy" {
+		i.entered <- struct{}{}
+		select {
+		case <-i.release:
+			return now, true, nil
+		case <-ctx.Done():
+			return now, false, ctx.Err()
+		}
+	}
+	// A Firestore transaction can invoke the callback more than once.
+	return now.Add(100 * time.Millisecond), claim() && claim(), nil
+}
+
+func TestImmediateAdmissionsDoNotUseWaitSlots(t *testing.T) {
+	index := &overlappingIndex{entered: make(chan struct{}, ordinarySlots), release: make(chan struct{})}
+	h := &Handler{Index: index}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r := httptest.NewRequest("POST", "/v1/passes:candidates", nil)
+	now := time.Now().UTC()
+	id := ciauth.Identity{Tenant: "busy", ExpiresAt: now.Add(time.Hour).Unix()}
+	done := make(chan int, ordinarySlots)
+	for range ordinarySlots {
+		go func() {
+			_, code := h.admit(ctx, r, id, now)
+			done <- code
+		}()
+	}
+	for range ordinarySlots {
+		select {
+		case <-index.entered:
+		case <-ctx.Done():
+			t.Fatal("immediate admission stalled")
+		}
+	}
+	waiter := ciauth.Identity{Tenant: "empty", ExpiresAt: id.ExpiresAt}
+	at, code := h.admit(ctx, r, waiter, now)
+	close(index.release)
+	for range ordinarySlots {
+		if status := <-done; status != 0 {
+			t.Fatalf("immediate request refused: %d", status)
+		}
+	}
+	if code != 0 || at.Before(now.Add(100*time.Millisecond)) || h.waiters != 0 {
+		t.Fatalf("refill: status %d at %v, waiters %d", code, at.Sub(now), h.waiters)
+	}
+}
+
 // Called with the loopback database from TestSharedPassEmulators.
 func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 	ctx := t.Context()
@@ -60,7 +116,7 @@ func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 			t.Fatalf("fractional refill: %v", delay)
 		}
 		// Another process can reserve the next slot during this wait.
-		when, ok, err := (&Firestore{Client: db}).reserveRate(ctx, repo, clock, ordinaryWait)
+		when, ok, err := (&Firestore{Client: db}).reserveRate(ctx, repo, clock, ordinaryWait, nil)
 		if err != nil || !ok || when.Sub(start) != 175*time.Millisecond {
 			t.Fatalf("second reservation: %v %v %v", when, ok, err)
 		}
@@ -125,6 +181,9 @@ func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 	// Leave room for a veto and keep skip notices independent.
 	h.waiters = ordinarySlots
 	idleRequest(t, h, repo, "POST", lookup, key, 429)
+	idleRequest(t, h, repo, "POST", vetoRoute, key, 429)
+	idleRequest(t, h, repo, "POST", vetoRoute, map[string]string{"unknown": "bad"}, 429)
+	checkEmpty(clock.Add(100 * time.Millisecond))
 	idleRequest(t, h, repo, "POST", "/v1/passes:use", nil, 400)
 	h.pause = func(_ context.Context, delay time.Duration) error {
 		if h.waiters != ordinarySlots+1 || delay != 200*time.Millisecond {
@@ -137,4 +196,7 @@ func checkQueuedRequests(t *testing.T, db *firestore.Client, clock time.Time) {
 	if h.waiters != ordinarySlots {
 		t.Fatalf("leaked wait slot after veto: %d", h.waiters)
 	}
+	prime(1, clock)
+	idleRequest(t, h, repo, "POST", vetoRoute, key, 400)
+	checkEmpty(clock)
 }

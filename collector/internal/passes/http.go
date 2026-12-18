@@ -96,12 +96,45 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	// Invalid requests still spend the normal budget, but must not take
+	// the extra reservation capacity reserved for a valid contradiction.
+	var veto struct {
+		Key       string `json:"key"`
+		Signature string `json:"signature"`
+	}
+	isVeto := r.Method == http.MethodPost && r.URL.Path == "/v1/contradictions"
+	if isVeto {
+		status := decodeStatus(w, r, &veto)
+		if status == 0 && (!h.validKey(veto.Key) || !sigPattern.MatchString(veto.Signature)) {
+			status = http.StatusBadRequest
+		}
+		now = h.now()
+		if id.ExpiresAt <= now.Unix() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if status != 0 {
+			if code := admissionStatus(h.Index.Allow(ctx, id.Tenant, now)); code != 0 {
+				status = code
+			}
+			w.WriteHeader(status)
+			return
+		}
+	}
 	now, code := h.admit(ctx, r, id, now)
 	if code != 0 {
 		w.WriteHeader(code)
 		return
 	}
 	origin := Origin{RepositoryID: id.Tenant, RunID: id.RunID, RunAttempt: id.RunAttempt, Provider: id.Provider, Issuer: id.Issuer, JobID: id.JobID, ConfigRef: id.Config, JobWorkflowRef: id.JobWorkflowRef, WorkflowSHA: id.WorkflowSHA, Event: id.Event, Ref: id.Ref, SHA: id.SHA, Actor: id.Actor}
+	if isVeto {
+		if err := h.Index.Contradict(ctx, id.Tenant, veto.Key, veto.Signature, origin, now); err != nil {
+			replyError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	h.route(ctx, w, r, id.Tenant, quota, origin, now)
 }
 
@@ -117,7 +150,7 @@ const (
 )
 
 type rateReservations interface {
-	reserveRate(context.Context, string, time.Time, time.Duration) (time.Time, bool, error)
+	reserveRate(context.Context, string, time.Time, time.Duration, func() bool) (time.Time, bool, error)
 }
 
 func queueLimit(r *http.Request) time.Duration {
@@ -150,16 +183,27 @@ func (h *Handler) admit(ctx context.Context, r *http.Request, id ciauth.Identity
 	if deadline, ok := ctx.Deadline(); ok {
 		limit = min(limit, time.Until(deadline))
 	}
-	if !supportsWait || limit <= 0 || !h.tryWaiter(slots) {
+	if !supportsWait || limit <= 0 {
 		return now, admissionStatus(h.Index.Allow(ctx, id.Tenant, now))
 	}
+	// Immediate admissions never occupy a wait slot. A transaction retry
+	// for this request reuses the same slot, including on an aborted write.
+	held := false
+	claim := func() bool {
+		if !held {
+			held = h.tryWaiter(slots)
+		}
+		return held
+	}
 	defer func() {
-		h.mu.Lock()
-		h.waiters--
-		h.mu.Unlock()
+		if held {
+			h.mu.Lock()
+			h.waiters--
+			h.mu.Unlock()
+		}
 	}()
 
-	start, allowed, err := index.reserveRate(ctx, id.Tenant, now, limit)
+	start, allowed, err := index.reserveRate(ctx, id.Tenant, now, limit, claim)
 	if code := admissionStatus(allowed, err); code != 0 {
 		return now, code
 	}
@@ -206,23 +250,28 @@ func admissionStatus(allowed bool, err error) int {
 }
 
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {
+	if status := decodeStatus(w, r, target); status != 0 {
+		w.WriteHeader(status)
+		return false
+	}
+	return true
+}
+
+func decodeStatus(w http.ResponseWriter, r *http.Request, target any) int {
 	r.Body = http.MaxBytesReader(w, r.Body, MaxBodySize)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
 	if err := d.Decode(target); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-		} else {
-			w.WriteHeader(http.StatusBadRequest)
+			return http.StatusRequestEntityTooLarge
 		}
-		return false
+		return http.StatusBadRequest
 	}
 	if err := d.Decode(new(any)); err != io.EOF {
-		w.WriteHeader(http.StatusBadRequest)
-		return false
+		return http.StatusBadRequest
 	}
-	return true
+	return 0
 }
 
 // candidateCheckout is a response-only projection of verified producer claims.
@@ -554,23 +603,6 @@ func (h *Handler) route(ctx context.Context, w http.ResponseWriter, r *http.Requ
 			return
 		}
 		if err := h.Index.Publish(ctx, repo, env, origin, now); err != nil {
-			replyError(w, err)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	case "/v1/contradictions":
-		var req struct {
-			Key       string `json:"key"`
-			Signature string `json:"signature"`
-		}
-		if !decode(w, r, &req) {
-			return
-		}
-		if !h.validKey(req.Key) || !sigPattern.MatchString(req.Signature) {
-			bad(w)
-			return
-		}
-		if err := h.Index.Contradict(ctx, repo, req.Key, req.Signature, origin, now); err != nil {
 			replyError(w, err)
 			return
 		}
