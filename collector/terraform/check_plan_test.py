@@ -617,7 +617,7 @@ class PassesPlanGuardTest(unittest.TestCase):
                                       passes_enabled={"value": False}, commit_sha={"value": "a"*40},
                                       image={"value": f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"})
         candidate["variables"]["passes_repositories"] = {"value": {
-            "1278135054": {"quota_bytes": None}, "1461965814": {"quota_bytes": None},
+            "1278135054": {"quota_bytes": 50_000_000_000}, "1461965814": {"quota_bytes": 50_000_000_000},
         }}
         values = {
             "GOOGLE_CLOUD_PROJECT": PROJECT,
@@ -625,7 +625,7 @@ class PassesPlanGuardTest(unittest.TestCase):
             "PASSES_BUCKET": f"{PROJECT}-passes",
             "PASSES_ORIGIN": "https://stoop-passes-123456.us-central1.run.app",
             "PASSES_ACCOUNT": f"stoop-metrics-passes-run@{PROJECT}.iam.gserviceaccount.com",
-            "PASSES_REPOSITORIES": '{"1278135054":null,"1461965814":null}',
+            "PASSES_REPOSITORIES": '{"1278135054":50000000000,"1461965814":50000000000}',
             "PASSES_ENABLED": "false",
             "PASSES_SEALED": "true",
         }
@@ -700,11 +700,22 @@ class PassesPlanGuardTest(unittest.TestCase):
             bad = copy.deepcopy(candidate)
             mutate(bad)
             self.assertNotEqual(check("runtime", bad).returncode, 0)
+        # Even if the environment matches the inputs, a different limit needs review.
+        for quota in (None, 50_000_000_001):
+            bad = copy.deepcopy(candidate)
+            repos = bad["variables"]["passes_repositories"]["value"]
+            repos["1461965814"]["quota_bytes"] = quota
+            bad_env = bad["resource_changes"][-1]["change"]["after"]["template"][0]["containers"][0]["env"]
+            next(e for e in bad_env if e["name"] == "PASSES_REPOSITORIES")["value"] = json.dumps(
+                {k: v["quota_bytes"] for k, v in repos.items()}, sort_keys=True, separators=(",", ":"))
+            result = check("runtime", bad)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("approved repository allowlist and quotas", result.stderr)
         # Rollback must remain available even if the configured quotas changed.
         candidate["variables"]["passes_enabled"]["value"] = False
         candidate["variables"]["passes_repositories"]["value"]["1278135054"]["quota_bytes"] = 2147483648
         next(item for item in env if item["name"] == "PASSES_ENABLED")["value"] = "false"
-        next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":null}'
+        next(item for item in env if item["name"] == "PASSES_REPOSITORIES")["value"] = '{"1278135054":2147483648,"1461965814":50000000000}'
         self.assertEqual(check("runtime", candidate).returncode, 0)
 
     def test_no_storage_resource_is_allowed_for_passes(self):
