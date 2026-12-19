@@ -324,9 +324,11 @@ def check_hosted_reports_run(after, change, project, plan):
     require(isinstance(app_id, str) and re.fullmatch(r"[1-9][0-9]*", app_id)
             and isinstance(client_id, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", client_id),
             "reports GitHub App identifiers must be configured")
-    repositories = variable(plan, "reports_repositories")
-    require(isinstance(repositories, str) and re.fullmatch(r"[1-9][0-9]*,[1-9][0-9]*", repositories)
-            and len(set(repositories.split(","))) == 2, "invalid reports repository allowlist")
+    owners = variable(plan, "reports_owners")
+    ids = owners.split(",") if isinstance(owners, str) else []
+    require(1 <= len(ids) <= 100 and len(set(ids)) == len(ids)
+            and all(re.fullmatch(r"[1-9][0-9]{0,15}", owner) for owner in ids),
+            "invalid reports owner allowlist")
     expected = {
         "GOOGLE_CLOUD_PROJECT": project,
         "FIRESTORE_DATABASE": "reports",
@@ -336,7 +338,7 @@ def check_hosted_reports_run(after, change, project, plan):
         "VIEWS_ACCEPTED": str(views).lower(),
         "GITHUB_APP_ID": app_id,
         "GITHUB_CLIENT_ID": client_id,
-        "REPORTS_REPOSITORIES": repositories,
+        "REPORTS_OWNERS": owners,
     }
     secrets = {
         "APP_KEY": "stoop-reports-app-key",
@@ -690,7 +692,7 @@ def check_plan(root, plan):
                 "reports switches must be known booleans")
         if not provisioned:
             require(not publish and not views, "reports switches require provisioned resources")
-            require(variable(plan, "reports_repositories") == "", "reports allowlist requires provisioned resources")
+            require(variable(plan, "reports_owners") == "", "reports allowlist requires provisioned resources")
     if root == "runtime" and (switches["reports_accepted"] or switches["reads_accepted"]):
         require(("google_cloud_run_v2_service", "stoop-metrics") in singletons,
                 "enabling reports or totals requires an existing Cloud Run service in the plan")

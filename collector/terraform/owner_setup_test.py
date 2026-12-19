@@ -133,7 +133,7 @@ if name == "gh":
         payload = sys.stdin.read()
         if args[2] == "METRICS_OWNER_PRINCIPAL_SHA256" and payload == data["owner_sha256"]:
             pass
-        elif args[2] == "METRICS_REPORTS_REPOSITORIES" and payload == "123,456":
+        elif args[2] == "METRICS_REPORTS_OWNERS" and payload == (dir / "expected-owners").read_text():
             pass
         else:
             sys.exit(1)
@@ -159,7 +159,12 @@ if name == "gh":
             emit({"use_default": True, "use_immutable_subject": True,
                   "sub_claim_prefix": "repo:jwaldrip@43164/stoop@1461965814"})
         elif "/actions/workflows/collector.yml/runs?" in path:
-            active = os.environ.get("FAKE_COLLECTOR_ACTIVE") == "1" and "status=queued" in path
+            busy = os.environ.get("FAKE_COLLECTOR_ACTIVE")
+            active = busy == "1" and "status=queued" in path
+            if busy == "during-preflight" and "status=queued" in path:
+                checked = dir / "collector-checked"
+                active = checked.exists()
+                checked.touch()
             emit({"total_count": int(active), "workflow_runs": [{"status": "queued"}] if active else []})
         elif "/actions/variables?" in path:
             variables = json.loads((dir / "variables.json").read_text())
@@ -832,6 +837,7 @@ class ReportsOwnerSetupTest(unittest.TestCase):
         ])
         (self.rail.directory / "secrets.json").write_text(json.dumps([{"name": "METRICS_OWNER_PRINCIPAL_SHA256"}]))
         (self.rail.directory / "reports-complete.json").write_text(json.dumps(fixtures.HostedReportsTrustTest().candidate()))
+        (self.rail.directory / "expected-owners").write_text("123,456")
         self.args = {"FAKE_REPORTS_VERSIONS": "1", "STOOP_REPORTS_GITHUB_APP_ID": "987",
                      "STOOP_REPORTS_GITHUB_CLIENT_ID": "Iv1.example"}
 
@@ -843,6 +849,9 @@ class ReportsOwnerSetupTest(unittest.TestCase):
         self.assertEqual(printed.returncode, 0, printed.stderr)
         self.assertEqual(self.rail.calls(), [])
         self.assertLess(printed.stdout.index("complete cloud trust"), printed.stdout.index("STOOP_REPORTS_PROVISIONED=true"))
+        self.assertIn("repository_owner_id", printed.stdout)
+        self.assertIn("on stdin", printed.stdout)
+        self.assertIn("METRICS_REPORTS_OWNERS", printed.stdout)
         prepared = self.rail.run("reports-prepare")
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
         self.assertEqual([c[3] for c in writes(self.rail.calls()) if c[:3] == ["gcloud", "secrets", "create"]], self.names)
@@ -852,13 +861,37 @@ class ReportsOwnerSetupTest(unittest.TestCase):
         operations = writes(self.rail.calls())
         github = [c for c in operations if c[0] == "gh"]
         self.assertEqual([c[3] for c in github], ["STOOP_REPORTS_GITHUB_APP_ID", "STOOP_REPORTS_GITHUB_CLIENT_ID",
-                                                 "METRICS_REPORTS_REPOSITORIES", "STOOP_REPORTS_PROVISIONED"])
+                                                 "METRICS_REPORTS_OWNERS", "STOOP_REPORTS_PROVISIONED"])
         self.assertNotIn("123,456", applied.stdout + applied.stderr + json.dumps(self.rail.calls()))
         self.assertFalse(any(c[:4] in (["gcloud", "secrets", "versions", "access"],
                                       ["gcloud", "secrets", "versions", "add"])
                              for c in self.rail.calls()))
         verified = self.rail.run("reports-verify", FAKE_REPORTS_VERSIONS="1")
         self.assertEqual(verified.returncode, 0, verified.stderr)
+        (self.rail.directory / "secrets.json").write_text(json.dumps([{"name": "METRICS_OWNER_PRINCIPAL_SHA256"}]))
+        missing = self.rail.run("reports-verify", FAKE_REPORTS_VERSIONS="1")
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), operations)
+
+    def test_collector_started_during_preflight(self):
+        self.prepared()
+        result = self.rail.run("reports-apply", input_text="123,456", **self.args,
+                               FAKE_COLLECTOR_ACTIVE="during-preflight")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(writes(self.rail.calls()), [])
+
+    def apply_owners(self, owners):
+        self.prepared()
+        (self.rail.directory / "expected-owners").write_text(owners)
+        applied = self.rail.run("reports-apply", input_text=owners + "\n", **self.args)
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertNotIn(owners, applied.stdout + applied.stderr + json.dumps(self.rail.calls()))
+
+    def test_single_owner(self):
+        self.apply_owners("9876543210123456")
+
+    def test_maximum_owner_line(self):
+        self.apply_owners(",".join(str(10**15 + i) for i in range(100)))
 
     def test_missing_version_refuses_without_writes(self):
         self.prepared()
@@ -884,10 +917,13 @@ class ReportsOwnerSetupTest(unittest.TestCase):
 
     def test_invalid_ids_refuse_without_writes(self):
         self.prepared()
-        for ids in ("123,123", "0,456", "123,456\n789"):
+        for ids in ("", "\n", "0", "01", "1,0", "1,01", "-1", "1, 2", "1\t", "1,", ",2",
+                    "1,,2", "123,123", "1,2,1", "123,456\n789", "123\n\n", "123\r\n",
+                    "1\x002", "1" * 17, ",".join(map(str, range(1, 102)))):
             with self.subTest(ids=ids):
                 result = self.rail.run("reports-apply", input_text=ids, **self.args)
                 self.assertNotEqual(result.returncode, 0)
+                self.assertIn("GitHub owner account IDs on stdin", result.stderr)
         self.assertEqual(writes(self.rail.calls()), [])
 
     def test_trust_failure_precedes_github_writes(self):
@@ -900,11 +936,15 @@ class ReportsOwnerSetupTest(unittest.TestCase):
     def test_existing_secret_requires_explicit_resume(self):
         self.prepared()
         (self.rail.directory / "secrets.json").write_text(json.dumps([
-            {"name": "METRICS_OWNER_PRINCIPAL_SHA256"}, {"name": "METRICS_REPORTS_REPOSITORIES"}]))
+            {"name": "METRICS_OWNER_PRINCIPAL_SHA256"}, {"name": "METRICS_REPORTS_OWNERS"}]))
         result = self.rail.run("reports-apply", input_text="123,456", **self.args)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("STOOP_REPORTS_RESUME_SECRET=confirmed", result.stderr)
         self.assertEqual(writes(self.rail.calls()), [])
+        resumed = self.rail.run("reports-apply", input_text="123,456", **self.args,
+                                STOOP_REPORTS_RESUME_SECRET="confirmed")
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        self.assertNotIn("123,456", resumed.stdout + resumed.stderr + json.dumps(self.rail.calls()))
 
     def test_partial_cloud_state_refused(self):
         self.prepared()

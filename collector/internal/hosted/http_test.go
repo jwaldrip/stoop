@@ -114,6 +114,7 @@ type fakeGitHub struct {
 	wrapper, source              githubRun
 	err, errorActions, errorUser error
 	errorJobs                    error
+	actionsToken                 string
 	calls                        int
 }
 
@@ -122,7 +123,10 @@ func (f *fakeGitHub) Installation(context.Context, string, string) (string, gith
 	return "3:token", f.repo, f.err
 }
 
-func (f *fakeGitHub) Run(_ context.Context, _ string, _ string, id, attempt int64) (githubRun, error) {
+func (f *fakeGitHub) Run(_ context.Context, _ string, token string, id, attempt int64) (githubRun, error) {
+	if f.actionsToken != "" && token != f.actionsToken {
+		return githubRun{}, errDenied
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	key := fmt.Sprintf("%d/%d", id, attempt)
@@ -142,11 +146,20 @@ func (f *fakeGitHub) Run(_ context.Context, _ string, _ string, id, attempt int6
 	return f.source, nil
 }
 
-func (f *fakeGitHub) History(context.Context, string, string) (map[string]githubRun, error) {
+func (f *fakeGitHub) History(_ context.Context, _ string, token string) (map[string]githubRun, error) {
+	if f.actionsToken != "" && token != f.actionsToken {
+		return nil, errDenied
+	}
 	return f.recent, f.errorActions
 }
-func (f *fakeGitHub) Jobs(context.Context, string, string, int64, int64) error { return f.errorJobs }
-func (f *fakeGitHub) User(context.Context, string) (int64, error)              { return 5, f.errorUser }
+
+func (f *fakeGitHub) Jobs(_ context.Context, _ string, token string, _, _ int64) error {
+	if f.actionsToken != "" && token != f.actionsToken {
+		return errDenied
+	}
+	return f.errorJobs
+}
+func (f *fakeGitHub) User(context.Context, string) (int64, error) { return 5, f.errorUser }
 func (f *fakeGitHub) Exchange(context.Context, string, string) (string, time.Time, error) {
 	return "user-token", time.Now().Add(time.Hour), f.err
 }
@@ -171,7 +184,7 @@ func fixture(t *testing.T) (*Handler, *fakeStore, *fakeGitHub, oidc.Identity) {
 		t.Fatal(err)
 	}
 	id := oidc.Identity{Repository: "example/project", RepositoryID: "1", OwnerID: "2", Visibility: "public", Ref: "refs/heads/main", EventName: "workflow_run", WorkflowRef: "example/project/.github/workflows/stoop-report.yml@refs/heads/main", RunID: "99", RunAttempt: "1", SHA: strings.Repeat("a", 40)}
-	return &Handler{PublishAccepted: true, ViewsAccepted: true, Store: s, Verifier: fakeVerifier{id: id}, GitHub: g, Sessions: session, ClientID: "client", Repositories: map[string]string{"1": "public", "2": "private"}}, s, g, id
+	return &Handler{PublishAccepted: true, ViewsAccepted: true, Store: s, Verifier: fakeVerifier{id: id}, GitHub: g, Sessions: session, ClientID: "client", Owners: map[string]struct{}{"2": {}, "7": {}}}, s, g, id
 }
 
 func request(h http.Handler, method, path string, body io.Reader, c *http.Cookie) *httptest.ResponseRecorder {
@@ -194,11 +207,19 @@ func TestPublishChecks(t *testing.T) {
 		t.Fatalf("publish: %d %s", w.Code, w.Body.String())
 	}
 	s.published = false
-	delete(h.Repositories, id.RepositoryID)
-	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 || s.published {
-		t.Fatal("non-pilot repository accepted")
+	// A different owner, even one with the same numeric ID as this repo, cannot authorize it.
+	h.Owners = map[string]struct{}{id.RepositoryID: {}}
+	body := bytes.NewReader(raw)
+	calls := g.calls
+	if w := request(h, "POST", "/v1/runs", body, nil); w.Code != 403 || s.published || g.calls != calls || body.Len() != len(raw) {
+		t.Fatal("unapproved owner was not rejected before reading the body or contacting GitHub")
 	}
-	h.Repositories[id.RepositoryID] = "public"
+	h.Owners = map[string]struct{}{id.OwnerID: {}}
+	g.repo.Owner.ID = 7
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 || s.published {
+		t.Fatal("transferred repository accepted")
+	}
+	g.repo.Owner.ID = 2
 	h.Verifier = fakeVerifier{err: oidc.ErrInvalid}
 	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 401 || s.published {
 		t.Fatal("invalid token accepted")
@@ -209,6 +230,12 @@ func TestPublishChecks(t *testing.T) {
 		t.Fatal("untrusted workflow accepted")
 	}
 	id.EventName = "workflow_run"
+	id.JobWorkflowRef = "example/project/.github/workflows/other.yml@refs/heads/main"
+	h.Verifier = fakeVerifier{id: id}
+	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 || s.published {
+		t.Fatal("untrusted job workflow accepted")
+	}
+	id.JobWorkflowRef = ""
 	id.Visibility = "private"
 	h.Verifier = fakeVerifier{id: id}
 	if w := request(h, "POST", "/v1/runs", bytes.NewReader(raw), nil); w.Code != 403 {
@@ -246,26 +273,34 @@ func TestPublishChecks(t *testing.T) {
 	}
 }
 
-func TestPilotPublicationModeAndVisibility(t *testing.T) {
+func TestPublicationModeAndVisibility(t *testing.T) {
 	for _, tc := range []struct {
-		name, repoID, mode, signedVisibility, liveVisibility string
-		want                                                 int
+		name                                   string
+		ownerID, repoID                        int64
+		mode, signedVisibility, liveVisibility string
+		want                                   int
 	}{
-		{"public accepted", "1", "public", "public", "public", 204},
-		{"public pilot private mode", "1", "private", "public", "public", 403},
-		{"public pilot private signed", "1", "public", "private", "public", 403},
-		{"public pilot changed live", "1", "public", "public", "private", 403},
-		{"private accepted", "2", "private", "private", "private", 204},
-		{"private pilot public mode", "2", "public", "private", "private", 403},
-		{"private pilot public signed", "2", "private", "public", "private", 403},
-		{"private pilot changed live", "2", "private", "private", "public", 403},
+		{"public", 2, 1, "public", "public", "public", 204},
+		{"another repo same owner", 2, 18, "private", "private", "private", 204},
+		{"second owner", 7, 19, "public", "public", "public", 204},
+		{"private mode on public", 2, 1, "private", "public", "public", 204},
+		{"public mode on private", 2, 18, "public", "private", "private", 403},
+		{"private signed public live", 2, 1, "public", "private", "public", 403},
+		{"public signed private live", 2, 18, "private", "public", "private", 403},
+		{"public became private", 2, 1, "public", "public", "private", 403},
+		{"private became public", 2, 18, "private", "private", "public", 403},
+		{"private mode on internal", 2, 18, "private", "internal", "internal", 204},
+		{"public mode on internal", 2, 18, "public", "internal", "internal", 403},
+		{"unknown signed visibility", 2, 18, "private", "unknown", "unknown", 403},
+		{"unknown live visibility", 2, 18, "private", "private", "", 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, s, g, id := fixture(t)
-			id.RepositoryID = tc.repoID
+			id.RepositoryID = strconv.FormatInt(tc.repoID, 10)
+			id.OwnerID = strconv.FormatInt(tc.ownerID, 10)
 			id.Visibility = tc.signedVisibility
 			h.Verifier = fakeVerifier{id: id}
-			g.repo.ID, _ = strconv.ParseInt(tc.repoID, 10, 64)
+			g.repo.ID, g.repo.Owner.ID = tc.repoID, tc.ownerID
 			g.repo.Visibility = tc.liveVisibility
 			rec := s.rec
 			rec.Mode = tc.mode
@@ -277,41 +312,71 @@ func TestPilotPublicationModeAndVisibility(t *testing.T) {
 			if w.Code != tc.want || s.published != (tc.want == 204) {
 				t.Fatalf("status=%d published=%t", w.Code, s.published)
 			}
+			if s.published {
+				if s.repo.ID != id.RepositoryID || s.repo.OwnerID != id.OwnerID || s.repo.Mode != tc.mode || s.repo.Visibility != tc.liveVisibility {
+					t.Fatalf("wrong publication identity: %+v", s.repo)
+				}
+				path := "/example/project/data.json"
+				var cookie *http.Cookie
+				if tc.mode == "private" {
+					if w := request(h, "GET", path, nil, nil); w.Code != 401 {
+						t.Fatalf("signed out private history: %d", w.Code)
+					}
+					cookie = userCookie(t, h)
+					g.actionsToken = "user"
+				}
+				w := request(h, "GET", path, nil, cookie)
+				var data historyData
+				if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &data) != nil || data.Mode != tc.mode || len(data.Rows) != 1 || data.Rows[0].Run.ID != rec.Run.ID {
+					t.Fatalf("published history: %d %s", w.Code, w.Body.String())
+				}
+			}
 		})
 	}
 }
 
-func TestPilotViewModeAndVisibility(t *testing.T) {
-	h, s, g, _ := fixture(t)
-	paths := []string{"/example/project", "/example/project/data.json", "/example/project/runs/123/attempts/1", "/example/project/runs/123/attempts/1/data.json"}
-	s.repo.Mode = "private"
-	for _, path := range paths {
-		expected := http.StatusFound
-		if strings.HasSuffix(path, "/data.json") {
-			expected = http.StatusUnauthorized
-		}
-		if w := request(h, "GET", path, nil, nil); w.Code != expected {
-			t.Fatalf("%s public pilot stored private mode: %d", path, w.Code)
-		}
-	}
-	s.repo.ID, s.repo.Mode, s.repo.Visibility = "2", "public", "public"
-	g.repo.ID = 2
-	for _, path := range paths {
-		if w := request(h, "GET", path, nil, nil); w.Code != 404 {
-			t.Fatalf("%s private pilot stored public mode: %d", path, w.Code)
-		}
-	}
-	s.repo.Mode, s.repo.Visibility = "private", "private"
-	g.repo.Visibility = "public"
+func userCookie(t *testing.T, h *Handler) *http.Cookie {
+	t.Helper()
 	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	cookie := &http.Cookie{Name: "__session", Value: value}
-	for _, path := range paths {
-		if w := request(h, "GET", path, nil, cookie); w.Code != 404 {
-			t.Fatalf("%s private pilot changed live visibility: %d", path, w.Code)
-		}
+	return &http.Cookie{Name: "__session", Value: value}
+}
+
+func TestViewModeAndVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, stored, live, record string
+	}{
+		{"private became public", "private", "private", "public", "private"},
+		{"stored public on private", "public", "private", "public", "public"},
+		{"stored public on internal", "public", "internal", "internal", "public"},
+		{"private changed to internal", "private", "private", "internal", "private"},
+		{"internal changed to public", "private", "internal", "public", "private"},
+		{"unknown mode", "internal", "internal", "internal", "internal"},
+		{"stale private record", "public", "public", "public", "private"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, s, g, _ := fixture(t)
+			s.repo.Mode, s.repo.Visibility, s.rec.Mode = tc.mode, tc.stored, tc.record
+			g.repo.Visibility = tc.live
+			cookie := userCookie(t, h)
+			run := fmt.Sprintf("/example/project/runs/%d/attempts/%d", s.rec.Run.ID, s.rec.Run.Attempt)
+			for _, path := range []string{"/example/project", "/example/project/data.json", run, run + "/data.json"} {
+				if tc.mode == "private" {
+					expected := http.StatusFound
+					if strings.HasSuffix(path, "/data.json") {
+						expected = http.StatusUnauthorized
+					}
+					if w := request(h, "GET", path, nil, nil); w.Code != expected {
+						t.Fatalf("%s signed out: %d", path, w.Code)
+					}
+				}
+				if w := request(h, "GET", path, nil, cookie); w.Code != 404 || w.Body.String() != "Not Found\n" {
+					t.Fatalf("%s signed in: %d %s", path, w.Code, w.Body.String())
+				}
+			}
+		})
 	}
 }
 
@@ -325,11 +390,11 @@ func TestViewAccessAndWithdrawal(t *testing.T) {
 	if w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("cacheable")
 	}
-	delete(h.Repositories, s.repo.ID)
+	delete(h.Owners, s.repo.OwnerID)
 	if w = request(h, "GET", path, nil, nil); w.Code != 401 {
-		t.Fatal("removed repository exposed")
+		t.Fatal("removed owner exposed")
 	}
-	h.Repositories[s.repo.ID] = "public"
+	h.Owners[s.repo.OwnerID] = struct{}{}
 	g.repo.Visibility = "private"
 	w = request(h, "GET", path, nil, nil)
 	if w.Code != 404 || !s.withdrawn {
@@ -339,7 +404,8 @@ func TestViewAccessAndWithdrawal(t *testing.T) {
 	g.repo.Visibility = "private"
 	s.repo.ID = "2"
 	s.repo.Visibility = "private"
-	s.repo.Mode = "private"
+	s.repo.Mode, s.rec.Mode = "private", "private"
+	g.actionsToken = "user"
 	if w = request(h, "GET", path, nil, nil); w.Code != 401 {
 		t.Fatal("private without session")
 	}
@@ -348,11 +414,7 @@ func TestViewAccessAndWithdrawal(t *testing.T) {
 		t.Fatal("lookup distinguishes private")
 	}
 	s.missing = false
-	cookieValue, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookie := &http.Cookie{Name: "__session", Value: cookieValue}
+	cookie := userCookie(t, h)
 	if w = request(h, "GET", path, nil, cookie); w.Code != 200 {
 		t.Fatalf("private authorized %d %s", w.Code, w.Body.String())
 	}
@@ -379,6 +441,16 @@ func TestViewAccessAndWithdrawal(t *testing.T) {
 		t.Fatal("repository transfer accepted")
 	}
 	g.repo.ID = 2
+	g.repo.Owner.ID = 7
+	if w = request(h, "GET", path, nil, cookie); w.Code != 404 {
+		t.Fatal("transferred history exposed to another admitted owner")
+	}
+	g.repo.Owner.ID = 2
+	s.repo.InstallationID = "9"
+	if w = request(h, "GET", path, nil, cookie); w.Code != 404 {
+		t.Fatal("different installation accepted")
+	}
+	s.repo.InstallationID = "3"
 	g.err = errGitHubNotFound
 	s.withdrawn = false
 	if w = request(h, "GET", path, nil, cookie); w.Code != 404 || !s.withdrawn {
@@ -399,15 +471,12 @@ func TestViewAccessAndWithdrawal(t *testing.T) {
 func TestRunViewChecksJobs(t *testing.T) {
 	h, s, g, _ := fixture(t)
 	s.repo.ID = "2"
-	s.repo.Mode = "private"
+	s.repo.Mode, s.rec.Mode = "private", "private"
 	s.repo.Visibility = "private"
 	g.repo.ID = 2
 	g.repo.Visibility = "private"
-	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookie := &http.Cookie{Name: "__session", Value: value}
+	g.actionsToken = "user"
+	cookie := userCookie(t, h)
 	path := fmt.Sprintf("/example/project/runs/%d/attempts/%d/data.json", s.rec.Run.ID, s.rec.Run.Attempt)
 	if w := request(h, "GET", path, nil, cookie); w.Code != 200 {
 		t.Fatalf("authorized run: %d", w.Code)
@@ -502,12 +571,9 @@ func TestHistoryTransientAndCursorErrors(t *testing.T) {
 	}
 	s.listErr = nil
 	s.repo.ID, s.repo.Mode, s.repo.Visibility = "2", "private", "private"
+	s.rec.Mode = "private"
 	g.repo.ID, g.repo.Visibility = 2, "private"
-	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookie := &http.Cookie{Name: "__session", Value: value}
+	cookie := userCookie(t, h)
 	g.runErrors = map[string]error{key: errGitHubTransient}
 	if w := request(h, "GET", path, nil, cookie); w.Code != 503 {
 		t.Fatalf("private attempt enrichment outage: %d", w.Code)
@@ -524,18 +590,15 @@ func TestHistoryTransientAndCursorErrors(t *testing.T) {
 }
 
 func TestMissingHistoryStopsSignedInLoop(t *testing.T) {
-	h, s, _, _ := fixture(t)
-	value, err := h.Sessions.seal(sessionData{Kind: "session", UserID: 5, Token: "user", Expiry: time.Now().Add(time.Hour).Unix()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cookie := &http.Cookie{Name: "__session", Value: value}
+	h, s, g, _ := fixture(t)
+	cookie := userCookie(t, h)
+	run := fmt.Sprintf("/example/project/runs/%d/attempts/%d", s.rec.Run.ID, s.rec.Run.Attempt)
 	for _, missing := range []bool{true, false} {
 		s.missing = missing
 		if !missing {
-			delete(h.Repositories, s.repo.ID)
+			delete(h.Owners, s.repo.OwnerID)
 		}
-		for _, p := range []string{"/example/project", "/example/project/data.json"} {
+		for _, p := range []string{"/example/project", "/example/project/data.json", run, run + "/data.json"} {
 			if w := request(h, "GET", p, nil, cookie); w.Code != 404 {
 				t.Fatalf("signed-in missing %s: %d", p, w.Code)
 			}
@@ -543,10 +606,13 @@ func TestMissingHistoryStopsSignedInLoop(t *testing.T) {
 			if strings.HasSuffix(p, ".json") && w.Code != 401 {
 				t.Fatalf("anonymous missing JSON: %d", w.Code)
 			}
-			if !strings.HasSuffix(p, ".json") && w.Code != 302 {
+			if !strings.HasSuffix(p, ".json") && (w.Code != 302 || !strings.HasPrefix(w.Header().Get("Location"), "/auth/login?return=")) {
 				t.Fatalf("anonymous missing HTML: %d", w.Code)
 			}
 		}
+	}
+	if g.calls != 0 || len(g.runCalls) != 0 || s.withdrawn {
+		t.Fatal("missing or removed history reached GitHub or changed the store")
 	}
 }
 

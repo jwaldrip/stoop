@@ -267,20 +267,21 @@ reports_verify() {
   reports_inspect_secrets verify
   check_cloud_trust gcp true
   capture "$tmp/reports-actions-secrets.json" gh secret list --repo "$repo" --json name
-  run jq -e 'type == "array" and ([.[].name] | length == (unique | length)) and ([.[] | select(.name == "METRICS_REPORTS_REPOSITORIES")] | length) == 1' "$tmp/reports-actions-secrets.json"
+  run jq -e 'type == "array" and ([.[].name] | length == (unique | length)) and ([.[] | select(.name == "METRICS_REPORTS_OWNERS")] | length) == 1' "$tmp/reports-actions-secrets.json"
   run jq -e '[.variables[] | select(.name == "STOOP_REPORTS_GITHUB_APP_ID") | .value] as $a | [.variables[] | select(.name == "STOOP_REPORTS_GITHUB_CLIENT_ID") | .value] as $c | ($a | length) == 1 and ($c | length) == 1 and ($a[0] | test("^[1-9][0-9]*$")) and ($c[0] | test("^[A-Za-z0-9_][A-Za-z0-9_.-]*$"))' "$tmp/reports-variables.json"
 }
 
 if [[ $reports_mode == true ]]; then
   if [[ $mode == print ]]; then
-    notice 'Review only. Keep collector-path merges held and confirm no collector run is active throughout setup.'
+    notice 'Review only. Prepare and apply refuse active collector runs. Retry setup after the run finishes.'
     notice 'Run reports-prepare to create only missing empty automatic-replication containers.'
     show "$script_dir/owner-setup.sh" reports-prepare "$project" "$number" "$bucket"
     for name in "${reports_secrets[@]}"; do
       show gcloud secrets create "$name" --project="$project" --replication-policy=automatic --quiet
     done
     notice 'After App enrollment, the owner adds exactly version 1 to each container separately.'
-    notice 'For reports-apply, provide public App and client IDs in STOOP_REPORTS_GITHUB_APP_ID and STOOP_REPORTS_GITHUB_CLIENT_ID; provide two distinct positive numeric repository IDs on stdin, public first.'
+    notice 'For reports-apply, provide public App and client IDs in STOOP_REPORTS_GITHUB_APP_ID and STOOP_REPORTS_GITHUB_CLIENT_ID.'
+    notice 'Pipe 1 to 100 distinct GitHub owner account IDs (repository_owner_id) on stdin as one comma-separated line. Use 1 to 16 digits per ID, no leading zeros or spaces.'
     show "$script_dir/owner-setup.sh" reports-apply "$project" "$number" "$bucket"
     notice 'The apply verifies owner and cloud trust, existing resources, metadata, and no active collector run before writes.'
     notice 'It creates the reports identity if absent, then writes only these grants:'
@@ -292,19 +293,35 @@ if [[ $reports_mode == true ]]; then
     done
     notice 'Run the complete cloud trust check with reports provisioned true before any GitHub write.'
     check_cloud_trust gcp true
-    notice 'Set STOOP_REPORTS_GITHUB_APP_ID and STOOP_REPORTS_GITHUB_CLIENT_ID, then send the pilot CSV through stdin to gh secret set METRICS_REPORTS_REPOSITORIES.'
+    notice 'Set STOOP_REPORTS_GITHUB_APP_ID and STOOP_REPORTS_GITHUB_CLIENT_ID, then send the owner CSV through stdin to gh secret set METRICS_REPORTS_OWNERS.'
     echo '# gh variable set STOOP_REPORTS_GITHUB_APP_ID --repo jwaldrip/stoop --body "$STOOP_REPORTS_GITHUB_APP_ID"'
     echo '# gh variable set STOOP_REPORTS_GITHUB_CLIENT_ID --repo jwaldrip/stoop --body "$STOOP_REPORTS_GITHUB_CLIENT_ID"'
-    echo '# printf %s "$pilot_ids" | gh secret set METRICS_REPORTS_REPOSITORIES --repo jwaldrip/stoop'
+    echo '# printf %s "$reports_owners" | gh secret set METRICS_REPORTS_OWNERS --repo jwaldrip/stoop'
     notice 'Set STOOP_REPORTS_PROVISIONED=true last; then run reports-verify. Activation remains separately controlled.'
     show gh variable set STOOP_REPORTS_PROVISIONED --repo "$repo" --body true
     show "$script_dir/owner-setup.sh" reports-verify "$project" "$number" "$bucket"
-    notice 'If the pilot secret already exists, inspect the interrupted state and set STOOP_REPORTS_RESUME_SECRET=confirmed only when its replacement is intended.'
+    notice 'If the owner list already exists, inspect the interrupted setup and set STOOP_REPORTS_RESUME_SECRET=confirmed only when its replacement is intended.'
     notice 'Do not run these individual lines as a batch; use the reviewed owner-setup modes.'
     notice 'Interrupted partial cloud setup requires an explicit owner inspection of the account, project IAM, account IAM, keys, and three secret policies; this script will stop rather than alter partial state.'
     exit 0
   fi
 
+  if [[ $mode == apply ]]; then
+    [[ ! -t 0 ]] || { echo 'Pipe the owner list on stdin to avoid terminal echo.' >&2; exit 1; }
+    unset reports_owners
+    reports_owners=$(python3 -c '
+import re
+import sys
+
+# At most 100 16-digit IDs, 99 commas and one optional line feed.
+line = sys.stdin.buffer.read(1701)
+ids = line.removesuffix(b"\n").split(b",")
+if not (1 <= len(ids) <= 100 and len(set(ids)) == len(ids)
+        and all(re.fullmatch(rb"[1-9][0-9]{0,15}", item) for item in ids)):
+    sys.exit("Expected 1 to 100 distinct GitHub owner account IDs on stdin.")
+sys.stdout.buffer.write(b",".join(ids))
+')
+  fi
   owner_identity
   check_variables verify
   check_owner_secret present
@@ -329,18 +346,14 @@ if [[ $reports_mode == true ]]; then
     [[ ${STOOP_REPORTS_GITHUB_APP_ID:-} =~ ^[1-9][0-9]*$ && ${STOOP_REPORTS_GITHUB_CLIENT_ID:-} =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]] || {
       echo 'Set valid public App and client IDs in the environment.' >&2; exit 1;
     }
-    IFS= read -r pilot_ids || [[ -n ${pilot_ids:-} ]]
-    [[ $pilot_ids =~ ^([1-9][0-9]*),([1-9][0-9]*)$ && ${BASH_REMATCH[1]} != "${BASH_REMATCH[2]}" ]] || {
-      echo 'Expected exactly two distinct positive numeric repository IDs on stdin.' >&2; exit 1;
-    }
-    if IFS= read -r extra || [[ -n ${extra:-} ]]; then echo 'Unexpected additional stdin.' >&2; exit 1; fi
     reports_metadata partial
     capture "$tmp/reports-actions-secrets.json" gh secret list --repo "$repo" --json name
     run jq -e 'type == "array" and all(.[]; (.name | type) == "string") and ([.[].name] | length == (unique | length))' "$tmp/reports-actions-secrets.json"
-    if jq -e 'any(.[]; .name == "METRICS_REPORTS_REPOSITORIES")' "$tmp/reports-actions-secrets.json" >/dev/null &&
-       [[ ${STOOP_REPORTS_RESUME_SECRET:-} != confirmed ]]; then
-      echo 'Reports repository secret already exists. Inspect the interrupted setup, then set STOOP_REPORTS_RESUME_SECRET=confirmed to replace it.' >&2
-      exit 1
+    if [[ ${STOOP_REPORTS_RESUME_SECRET:-} != confirmed ]]; then
+      run jq -e 'all(.[]; .name != "METRICS_REPORTS_OWNERS")' "$tmp/reports-actions-secrets.json" || {
+        echo 'Reports owner list already exists. Inspect the interrupted setup, then set STOOP_REPORTS_RESUME_SECRET=confirmed to replace it.' >&2
+        exit 1
+      }
     fi
   fi
   reports_inspect_secrets "$mode"
@@ -362,6 +375,9 @@ if [[ $reports_mode == true ]]; then
     reports_inspect_secrets prepare
     exit 0
   fi
+  # The identity and policy reads above can outlast the initial idle check.
+  # Recheck immediately before the provisioning writes. This is not a lock.
+  reports_no_runs
   if [[ $reports_account_present == false ]]; then
     run gcloud iam service-accounts create stoop-metrics-reports-run --project="$project" --display-name='Stoop reports runtime' --quiet
     retry gcloud projects add-iam-policy-binding "$project" --member="serviceAccount:$reports_account" --role=roles/datastore.user "--condition=expression=resource.name=='projects/$project/databases/reports',title=stoop-reports-database" --quiet
@@ -373,8 +389,8 @@ if [[ $reports_mode == true ]]; then
   check_cloud_trust gcp true
   run gh variable set STOOP_REPORTS_GITHUB_APP_ID --repo "$repo" --body "$STOOP_REPORTS_GITHUB_APP_ID"
   run gh variable set STOOP_REPORTS_GITHUB_CLIENT_ID --repo "$repo" --body "$STOOP_REPORTS_GITHUB_CLIENT_ID"
-  printf '%s' "$pilot_ids" | gh secret set METRICS_REPORTS_REPOSITORIES --repo "$repo"
-  unset pilot_ids
+  printf '%s' "$reports_owners" | gh secret set METRICS_REPORTS_OWNERS --repo "$repo"
+  unset reports_owners
   run gh variable set STOOP_REPORTS_PROVISIONED --repo "$repo" --body true
   reports_verify
   exit 0

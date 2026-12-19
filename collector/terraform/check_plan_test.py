@@ -739,13 +739,13 @@ class PassesPlanGuardTest(unittest.TestCase):
 
 
 class HostedReportsPlanGuardTest(unittest.TestCase):
-    def candidate(self):
+    def candidate(self, owners="1,2"):
         candidate = plan("runtime", existing=True)
         image = f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"
         values = {
             "reports_provisioned": True, "reports_publish_accepted": False,
             "reports_views_accepted": False, "reports_github_app_id": "123",
-            "reports_github_client_id": "Iv1.example", "reports_repositories": "1,2",
+            "reports_github_client_id": "Iv1.example", "reports_owners": owners,
             "commit_sha": "a" * 40, "image": image,
         }
         candidate["variables"].update({key: {"value": value} for key, value in values.items()})
@@ -754,7 +754,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "PUBLIC_ORIGIN": "https://reports.stoop.build",
             "PUBLISH_AUDIENCE": "https://reports.stoop.build/v1/runs",
             "PUBLISH_ACCEPTED": "false", "VIEWS_ACCEPTED": "false",
-            "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "Iv1.example", "REPORTS_REPOSITORIES": "1,2",
+            "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "Iv1.example", "REPORTS_OWNERS": owners,
         }
         env = [{"name": name, "value": value} for name, value in env_values.items()]
         for name, secret in (("APP_KEY", "stoop-reports-app-key"),
@@ -804,7 +804,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
 
     def test_denies_environment_and_isolation_drift(self):
         for name, value in (("FIRESTORE_DATABASE", "(default)"), ("PUBLISH_ACCEPTED", "true"),
-                            ("PUBLIC_ORIGIN", "https://metrics.stoop.build")):
+                            ("REPORTS_OWNERS", "1,3"), ("PUBLIC_ORIGIN", "https://metrics.stoop.build")):
             with self.subTest(name=name):
                 candidate = self.candidate()
                 env = candidate["resource_changes"][-3]["change"]["after"]["template"][0]["containers"][0]["env"]
@@ -893,12 +893,19 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         metrics["image"] = f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{'b' * 64}"
         self.assertNotEqual(check("runtime", candidate).returncode, 0)
 
-    def test_invalid_allowlist_is_rejected(self):
-        for value in ("1", "1,1", "01,2", "1,2,3", ""):
+    def test_owner_allowlist_boundaries(self):
+        for value in ("9999999999999999", "1,2,3", ",".join(map(str, range(1, 101)))):
             with self.subTest(value=value):
-                candidate = self.candidate()
-                candidate["variables"]["reports_repositories"]["value"] = value
-                self.assertNotEqual(check("runtime", candidate).returncode, 0)
+                result = check("runtime", self.candidate(value))
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_allowlist_is_rejected(self):
+        for value in ("", "0", "1,2,1", "01,2", "1, 2", "1,2\n", "1,", ",1", "1,,2",
+                      "10000000000000000", ",".join(map(str, range(1, 102)))):
+            with self.subTest(value=value):
+                result = check("runtime", self.candidate(value))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("invalid reports owner allowlist", result.stderr)
 
     def test_existing_service_cannot_enable_until_logging_is_verified(self):
         for switch in ("reports_publish_accepted", "reports_views_accepted"):

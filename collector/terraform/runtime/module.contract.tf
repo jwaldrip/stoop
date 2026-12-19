@@ -13,7 +13,7 @@ module "hosted_reports" {
   views_accepted   = var.reports_views_accepted
   github_app_id    = var.reports_github_app_id
   github_client_id = var.reports_github_client_id
-  repositories     = var.reports_repositories
+  owners           = var.reports_owners
 
   providers = {
     google      = google
