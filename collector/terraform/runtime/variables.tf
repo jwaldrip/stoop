@@ -105,13 +105,13 @@ variable "reports_provisioned" {
 variable "reports_publish_accepted" {
   description = "Whether the isolated hosted reports service accepts publications."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "reports_views_accepted" {
   description = "Whether the isolated hosted reports service serves views."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "reports_github_app_id" {

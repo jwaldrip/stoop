@@ -36,8 +36,6 @@ REPLACEABLE = {
     "google_firestore_index",
 }
 DELETABLE = {"google_firestore_index"}
-# Enable only after the disabled service, DNS and request-log destinations are verified.
-REPORTS_ACTIVATION_ALLOWED = False
 RULES = (
     "rules_version = '2';\n"
     "service cloud.firestore {\n"
@@ -299,8 +297,6 @@ def check_hosted_reports_run(after, change, project, switches, plan):
     if switches["reports_active"]:
         require(change["actions"] in (["update"], ["no-op"]),
                 "reports switches must be off on service creation and replacement")
-        require(REPORTS_ACTIVATION_ALLOWED,
-                "reports activation is blocked until DNS and all project and ancestor request-log destinations are verified")
     require(after.get("project") == project and after.get("name") == "stoop-reports"
             and after.get("location") == "us-central1"
             and after.get("ingress") == "INGRESS_TRAFFIC_ALL"

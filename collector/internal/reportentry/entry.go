@@ -24,9 +24,9 @@ var logo string
 
 const legacy = `<div class="entry-nav">
 <h1>Repository reports</h1>
-<p>This link came from a Stoop badge. The badge shows net time saved. It can’t tell us whether you have access to the repository.</p>
-<p>For a run report, open the workflow in GitHub Actions and download its Stoop artifact. Private repositories require GitHub access.</p>
-<a href="https://stoop.build/docs/ci.html#ci-report-action">How to find a run report</a>
+<p>This older badge link doesn’t identify the repository. Enter the GitHub owner and repository name on Stoop Reports to find its published runs.</p>
+<p>Private reports require GitHub sign-in and permission to read the repository’s Actions runs.</p>
+<a href="https://reports.stoop.build/">Find a repository report</a>
 </div>`
 
 const chooser = `<div class="entry-nav">
