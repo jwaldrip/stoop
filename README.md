@@ -19,7 +19,7 @@
 
 <p align="center">
   <a href="https://github.com/jwaldrip/stoop/actions/workflows/ci.yml"><img src="https://github.com/jwaldrip/stoop/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://reports.stoop.build/jwaldrip/stoop"><img src="https://metrics.stoop.build/b/w62jzlh2cyxatx6qmrkvehe5ap.svg" alt="Net CI time saved in this repository over the last 30 days"></a>
+  <a href="https://github.com/jwaldrip/stoop/actions/workflows/stoop-report.yml"><img src="https://metrics.stoop.build/b/w62jzlh2cyxatx6qmrkvehe5ap.svg" alt="Net CI time saved in this repository over the last 30 days"></a>
   <img src="https://img.shields.io/badge/overlay-Linux%20%7C%20macOS%20%7C%20Windows%20source-4b5868" alt="Overlay: Linux, macOS and Windows source builds">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4b5868" alt="MIT license"></a>
 </p>

@@ -514,15 +514,8 @@ jobs:
           post="$RUNNER_TEMP/stoop-runtime-post.tfplan"
           provisioning="$RUNNER_TEMP/stoop-runtime-provisioning.tfvars.json"
           trap 'rm -f "$plan" "$planjson" "$runlog" "$summary" "$post" "$provisioning"' EXIT
-          [[ $STOOP_PASSES_PROVISIONED == true || $STOOP_PASSES_PROVISIONED == false ]] || { echo 'Invalid passes provisioning switch.' >&2; exit 1; }
-          [[ $STOOP_PASSES_ENABLED == true || $STOOP_PASSES_ENABLED == false ]] || { echo 'Invalid passes activation switch.' >&2; exit 1; }
-          [[ $TF_VAR_reports_provisioned == true || $TF_VAR_reports_provisioned == false ]] || { echo 'Invalid reports provisioning switch.' >&2; exit 1; }
-          if [[ $TF_VAR_reports_provisioned == false ]]; then
-            export TF_VAR_reports_owners=""
-          fi
-          # Terraform records environment inputs as strings in the plan JSON.
-          printf '{"passes_provisioned": %s, "passes_enabled": %s, "reports_provisioned": %s}\n' \
-            "$STOOP_PASSES_PROVISIONED" "$STOOP_PASSES_ENABLED" "$TF_VAR_reports_provisioned" > "$provisioning"
+          source collector/scripts/runtime-inputs.sh
+          write_runtime_inputs "$provisioning"
           root=collector/terraform/runtime
           terraform -chdir="$root" init -input=false -no-color -lockfile=readonly \
             -backend-config="bucket=$METRICS_TF_STATE_BUCKET" -backend-config=prefix=collector/runtime > "$runlog" 2>&1 || { echo 'Runtime initialization failed.' >&2; exit 1; }
@@ -542,6 +535,9 @@ jobs:
             exit 1
           fi
           echo 'Runtime action counts match the preview; the image digest differs from the sentinel.' >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$activation" == reports_active=true ]]; then
+            collector/scripts/check-domain-ready.sh "$METRICS_GCP_PROJECT" reports
+          fi
           terraform -chdir="$root" apply -json -input=false -no-color -lock-timeout=5m "$plan" > "$runlog" 2>&1 || { echo 'Runtime apply failed.' >&2; python3 collector/terraform/plan-report.py diagnostics "$runlog" >&2; exit 1; }
           rc=0
           terraform -chdir="$root" plan -json -input=false -no-color -lock-timeout=5m -detailed-exitcode \
