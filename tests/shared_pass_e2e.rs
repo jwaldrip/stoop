@@ -1497,6 +1497,74 @@ fn changed_input_during_blob_fetch_runs_without_stale_restore() {
 }
 
 #[test]
+fn a_later_recording_uses_the_probe_observed_after_its_download() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let options = ["--probe", "cat probe"];
+    let mut ids = Vec::new();
+    for (name, run) in [("first", "102"), ("second", "101")] {
+        let root = workspace(&temp.0, name);
+        fs::write(root.join("probe"), name).unwrap();
+        recorded(&output(&root, &relay.path, SCRIPT, &options));
+        let mut state = relay.state.lock().unwrap();
+        let row = state
+            .records
+            .values_mut()
+            .find(|r| r.origin == origin())
+            .unwrap();
+        row.origin.run_id = run.into();
+        ids.push(row.envelope.proof_hash.clone());
+    }
+    let consumer = workspace(&temp.0, "consumer");
+    fs::write(consumer.join("probe"), "neither").unwrap();
+    {
+        let mut state = relay.state.lock().unwrap();
+        state.blob_reads.clear();
+        state.rewrite_during_blob =
+            Some((ids[1].clone(), consumer.join("probe"), b"second".to_vec()));
+    }
+    skipped(&output(&consumer, &relay.path, SCRIPT, &options));
+    assert_eq!(relay.state.lock().unwrap().blob_reads, ids);
+}
+
+#[test]
+fn a_changed_workspace_invalidates_an_earlier_pathset_miss() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let consumer = workspace(&temp.0, "consumer");
+    fs::write(consumer.join("input"), b"neither").unwrap();
+    for (name, run) in [("first", "103"), ("second", "101")] {
+        let root = workspace(&temp.0, name);
+        fs::write(root.join("input"), name).unwrap();
+        recorded(&output(&root, &relay.path, SCRIPT, &[]));
+        let mut state = relay.state.lock().unwrap();
+        let row = state
+            .records
+            .values_mut()
+            .find(|r| r.origin == origin())
+            .unwrap();
+        row.origin.run_id = run.into();
+    }
+    {
+        let mut state = relay.state.lock().unwrap();
+        // An intervening recording for a different path list is unusable,
+        // but the matching input arrives while its bytes are in flight.
+        let mut row = state.records.values().next().unwrap().clone();
+        let hash = blake3::hash(b"invalid").to_hex().to_string();
+        row.origin.run_id = "102".into();
+        row.envelope.pathset.id = format!("ps-{hash}");
+        row.envelope.pathset.blob_hash = hash.clone();
+        row.envelope.signature = format!("s-{hash}");
+        row.envelope.proof_hash = hash.clone();
+        state.records.insert(row.envelope.signature.clone(), row);
+        state.blobs.insert(hash.clone(), b"invalid".to_vec());
+        state.rewrite_during_blob = Some((hash, consumer.join("input"), b"second".to_vec()));
+    }
+    skipped(&output(&consumer, &relay.path, SCRIPT, &[]));
+    assert_eq!(fs::read(consumer.join("input")).unwrap(), b"second");
+}
+
+#[test]
 fn changed_probe_during_blob_fetch_runs_without_stale_restore() {
     let temp = Temp::new();
     let relay = Relay::new(temp.0.join("relay.sock"));

@@ -303,8 +303,7 @@ fn pending(job: &Value) -> bool {
     }
 }
 fn not_run(job: &Value) -> bool {
-    field(job, "conclusion") == Some("skipped")
-        || (id(job, "run_attempt") == Some(1) && crate::ci::cancelled_before_assignment(job))
+    field(job, "conclusion") == Some("skipped") || crate::ci::cancelled_before_assignment(job)
 }
 fn stamp(v: &Value, name: &str) -> Option<String> {
     field(v, name)
@@ -352,12 +351,17 @@ fn deadline_key(rest: &str) -> Option<&str> {
     key(k)
 }
 
-// A plain run has no planner decision marker. Only fill gaps accounted for
-// exactly by untraced executions, never a missing skip, early exit or failure.
-fn untraced_gap(t: &Value, marked: &BTreeMap<String, Value>, replays: usize) -> Option<(u64, u64)> {
+// A failed or --no-record fallback can be counted as failed or ran instead
+// of untraced. All other executions must already have decision markers.
+fn untraced_gap(
+    t: &Value,
+    marked: &BTreeMap<String, Value>,
+    replays: usize,
+) -> Option<(u64, u64, bool)> {
     let counter = |k: &str| t.get(k).and_then(Value::as_u64);
-    let gap = counter("untraced")?;
-    if gap == 0 || counter("commands")?.checked_sub(marked.len() as u64)? != gap {
+    let gap = counter("commands")?.checked_sub(marked.len() as u64)?;
+    let other = gap.checked_sub(counter("untraced")?)?;
+    if gap == 0 || other > counter("ran")?.checked_add(counter("failed")?)? {
         return None;
     }
     let mut skips = 0;
@@ -380,7 +384,7 @@ fn untraced_gap(t: &Value, marked: &BTreeMap<String, Value>, replays: usize) -> 
         t.get(k)
             .is_some_and(|n| n.as_u64().is_none_or(|n| n > limit))
     };
-    if runs != marked.len() as u64 - skips - early
+    if runs.checked_sub(other)? != marked.len() as u64 - skips - early
         || counter("skipped")? != skips
         || exceeds("skipped_shared", skips)
         || counter("exited_early")? != early
@@ -397,7 +401,7 @@ fn untraced_gap(t: &Value, marked: &BTreeMap<String, Value>, replays: usize) -> 
     {
         return None;
     }
-    Some((gap, ms))
+    Some((gap, ms, other == 0))
 }
 
 fn plain_run(k: &str, ms: u64) -> Value {
@@ -626,6 +630,14 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                 e.families
                     .insert((parts[0].to_string(), parts[1].to_ascii_lowercase()));
             }
+        }
+        // A later step cannot be part of a ledger snapshot already printed.
+        if e.totals.is_some()
+            && (body.starts_with("stoop: lookup for ")
+                || body.starts_with("stoop: lookup timed out")
+                || body.starts_with("stoop: ci-time-"))
+        {
+            fallback_conflict = true;
         }
         if let Some(rest) = body.strip_prefix("stoop: lookup for ") {
             match deadline_key(rest) {
@@ -902,11 +914,14 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
             c["with_ms"] = json!(spent);
         }
     }
-    e.timing_without_totals =
-        e.totals.is_none() && (!deadlines.is_empty() || !pairs.is_empty() || !times.is_empty());
+    e.timing_without_totals = e.totals.is_none()
+        && (unkeyed_timeouts > 0
+            || !deadlines.is_empty()
+            || !pairs.is_empty()
+            || !times.is_empty());
     // Validate the entire set before inserting anything. Pairing by key alone
     // would let an unrelated clock fill a missing command's slot.
-    if let Some((gap, command_ms)) = e
+    if let Some((gap, command_ms, plain_only)) = e
         .totals
         .as_ref()
         .filter(|_| {
@@ -925,7 +940,18 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         let mut untimed = deadlines.iter().filter(|k| !pairs.contains_key(*k));
         let missing = untimed.next();
         let orphan_count = pairs.keys().filter(|k| !cmds.contains_key(*k)).count();
-        if (deadlines.len() + unkeyed_timeouts) as u64 <= gap
+        // The ledger and v1 measure the same interval. A v3 command-only
+        // duration may legitimately differ; never subtract v3 from the total.
+        let remaining = times.values().try_fold(command_ms, |total, clock| {
+            total.checked_sub(*clock.first()?)
+        });
+        let all_clocks = !cmds.values().any(|c| c["decision"] == "early")
+            && times.len() as u64
+                == gap + cmds.values().filter(|c| c["decision"] == "run").count() as u64;
+        if remaining.is_some()
+            && (!all_clocks || remaining == Some(0))
+            && (plain_only || (all_clocks && missing.is_none()))
+            && (deadlines.len() + unkeyed_timeouts) as u64 <= gap
             && deadlines.iter().all(|k| !cmds.contains_key(k))
             && untimed.next().is_none()
             && (orphan_count + usize::from(missing.is_some())) as u64 == gap
@@ -938,7 +964,8 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
             && times.iter().all(|(k, values)| {
                 values.len() == 1
                     && values[0] <= MAX_COMPARISON_MS
-                    && (cmds.contains_key(k) || pairs.contains_key(k))
+                    && (cmds.get(k).is_some_and(|c| c["decision"] == "run")
+                        || pairs.get(k).is_some_and(|pair| pair[0].0 == "run"))
             })
             && saved.iter().all(|(k, values)| {
                 values.len() == 1
@@ -952,19 +979,15 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
             // other execution. Skips add no work; early stops are ambiguous.
             if let Some(k) = missing {
                 let exact = unkeyed_timeouts == 0
-                    && pairs.len() == cmds.len() + orphan_count
+                    && !cmds.values().any(|c| c["decision"] == "early")
+                    && cmds
+                        .iter()
+                        .all(|(key, c)| c["decision"] == "skip" || times.contains_key(key))
                     && pairs
                         .iter()
-                        .all(|(key, values)| match values[0].0.as_str() {
-                            "run" => times.contains_key(key),
-                            "skip" => !times.contains_key(key),
-                            _ => false,
-                        });
+                        .all(|(key, values)| values[0].0 == "skip" || times.contains_key(key));
                 if exact {
-                    if let Some(ms) = times
-                        .values()
-                        .try_fold(command_ms, |total, clock| total.checked_sub(clock[0]))
-                    {
+                    if let Some(ms) = remaining {
                         let mut c = plain_run(k, ms);
                         if !times.is_empty() {
                             c["source"] = json!("derived");
@@ -1870,8 +1893,66 @@ mod tests {
         assert_eq!(complete["savings"]["realized_ms"], 50);
         totals["command_ms"] = json!(44);
         let inconsistent = fallback_report(&log, &totals);
-        assert_eq!(inconsistent["comparison"]["unmatched"], 1);
+        // The two known v1 clocks alone exceed the ledger total. Neither
+        // unmarked command is attributable, but the marked skip still counts.
+        assert_eq!(inconsistent["comparison"]["unmatched"], 2);
+        assert_eq!(inconsistent["savings"]["realized_ms"], 50);
         assert_eq!(inconsistent["jobs"][0]["coverage"], "partial");
+    }
+
+    #[test]
+    fn explicit_plain_clocks_must_balance_even_for_failed_or_no_record_launches() {
+        let log = format!("{DEADLINE}{V1}{V3}");
+        for field in ["failed", "ran", "untraced"] {
+            let mut totals = untraced_totals(12);
+            totals["untraced"] = json!(0);
+            totals[field] = json!(1);
+            let actual = fallback_report(&log, &totals);
+            assert_eq!(actual["comparison"]["matched"], 1);
+            assert_eq!(actual["savings"]["realized_ms"], 0);
+            assert_eq!(actual["jobs"][0]["totals"][field], 1);
+            for ms in [5, 14] {
+                totals["command_ms"] = json!(ms);
+                let bad = fallback_report(&log, &totals);
+                assert_eq!(bad["jobs"][0]["coverage"], "partial");
+                assert_eq!(bad["comparison"]["matched"], 0);
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_deadline_balances_legacy_v1_but_never_later_or_interrupted_work() {
+        let mut totals = untraced_totals(42);
+        totals["commands"] = json!(2);
+        totals["recorded"] = json!(1);
+        let other = V1.replace("test/abc-1", "build");
+        let measured = format!("stoop: run build: no pass\n{other}");
+        let mixed = fallback_report(&format!("{measured}{DEADLINE}"), &totals);
+        let plain = &mixed["jobs"][0]["commands"][1];
+        assert_eq!(plain["source"], "derived");
+        assert_eq!(plain["with_ms"], 30);
+        assert_eq!(plain["without_ms"], 30);
+        let late = report_for_log(&format!("{measured}stoop: totals {totals}\n{DEADLINE}"));
+        assert_eq!(late["jobs"][0]["coverage"], "partial");
+        assert_eq!(late["jobs"][0]["commands"].as_array().unwrap().len(), 1);
+        let interrupted = report_for_log("stoop: lookup timed out; running without a proof\n");
+        assert_eq!(interrupted["jobs"][0]["coverage"], "partial");
+        assert_eq!(interrupted["savings"]["unknown"], 1);
+    }
+
+    #[test]
+    fn cancellation_coverage_binds_to_this_attempt_even_on_reruns() {
+        let mut raw = json!({"id":8,"name":"check","status":"completed","conclusion":"cancelled",
+            "run_attempt":2,"runner_id":0,"runner_group_id":0,"runner_name":"","runner_group_name":"",
+            "steps":[],"started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:01:00Z"});
+        let (job, _) = build_job(&raw, None, None, None);
+        assert_eq!(job["coverage"], "not-run");
+        assert!(job["seconds"].is_null());
+        raw["runner_name"] = json!("assigned");
+        assert_eq!(
+            build_job(&raw, None, None, None).0["coverage"],
+            "unavailable"
+        );
     }
 
     #[test]

@@ -4987,7 +4987,9 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
             runtime.report.contested |= !result.contested_signatures.is_empty();
             #[cfg(target_os = "linux")]
             {
-                runtime.hosted_snapshot = result.hosted_snapshot;
+                // A rejected log or output can become available without
+                // changing the index. Let the first poll retry that miss.
+                runtime.hosted_snapshot = result.hosted_snapshot.filter(|_| rejected.is_empty());
             }
             if let Some(index) = result.lookup.hit_idx {
                 let proof = &result.lookup.proofs[index];
@@ -5251,7 +5253,6 @@ fn publish_shared(
 #[cfg(unix)]
 struct SharedCandidates {
     entries: std::vec::IntoIter<crate::pass::Candidate>,
-    current: HashMap<String, Option<String>>,
     remaining: usize,
 }
 
@@ -5311,7 +5312,6 @@ impl SharedCandidates {
         });
         Self {
             entries: candidates.into_iter(),
-            current: HashMap::new(),
             remaining: (2 * crate::pass::MAX_BLOB_SIZE) as usize,
         }
     }
@@ -5325,6 +5325,7 @@ impl SharedCandidates {
         deadline: Option<Instant>,
         control: &LookupControl,
     ) -> Result<Option<(Proof, SharedSource)>, crate::pass::CallError> {
+        let mut last_miss: Option<(String, Option<String>)> = None;
         for candidate in &mut self.entries {
             if control.abandoned.load(Ordering::SeqCst)
                 || deadline.is_some_and(|end| Instant::now() >= end)
@@ -5333,11 +5334,13 @@ impl SharedCandidates {
             }
             // Learn each path list from a verified recording. A mismatch
             // saves a download; equality never authorizes a skip.
-            if let Some(current) = self.current.get(&candidate.pathset.id) {
-                if current.as_ref() != Some(&candidate.content) {
-                    continue;
-                }
+            if last_miss.as_ref().is_some_and(|(id, observed)| {
+                *id == candidate.pathset.id && observed.as_ref() != Some(&candidate.content)
+            }) {
+                continue;
             }
+            // Files can change while a download or a probe is in flight.
+            last_miss = None;
             let pass = candidate.pass;
             let mut blob = SharedBlobBudget {
                 bytes: Vec::new(),
@@ -5366,18 +5369,18 @@ impl SharedCandidates {
                 continue;
             }
             let current = crate::proof::pathset_content(root, &pathset);
-            let matches = current.as_ref() == Some(&content);
-            self.current.insert(pathset.id, current);
-            if matches {
-                return Ok(Some((
-                    proof,
-                    SharedSource {
-                        origin: pass.origin,
-                        proof_hash: pass.proof_hash,
-                        output_packs: recording.output_packs,
-                    },
-                )));
+            if current.as_ref() != Some(&content) {
+                last_miss = Some((pathset.id, current));
+                continue;
             }
+            return Ok(Some((
+                proof,
+                SharedSource {
+                    origin: pass.origin,
+                    proof_hash: pass.proof_hash,
+                    output_packs: recording.output_packs,
+                },
+            )));
         }
         Ok(None)
     }
@@ -6030,6 +6033,7 @@ fn lookup_worker(
                         // Only compare the newly available recording. All earlier
                         // candidates have already failed this worker's checks.
                         start = proofs.len();
+                        probe_now = None;
                         shared_origins.insert(proof.digest(), source);
                         proofs.push(proof);
                         continue;
