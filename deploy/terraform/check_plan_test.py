@@ -24,6 +24,8 @@ def resource(address, actions, importing=None):
         value.update({"name": dns_name, "type": record_type})
     if address == guard.METRICS:
         value.update({"rrdatas": ["stoop-metrics-metrics.web.app."], "ttl": 300})
+    if address == guard.REPORTS:
+        value.update({"rrdatas": ["stoop-metrics-reports.web.app."], "ttl": 300})
     change = {"actions": actions, "before": None if actions == ["create"] else value.copy(), "after": value}
     if importing:
         change["importing"] = {"id": importing}
@@ -151,6 +153,49 @@ class PlanGuardTest(unittest.TestCase):
             "address": extra["address"], "mode": "managed", "type": extra["type"], "name": extra["name"],
             "provider_config_key": "google"})
         self.reject(sample, "first plan must import")
+
+    def reports_plan(self):
+        sample = plan()
+        for item in sample["resource_changes"]:
+            item["change"].pop("importing", None)
+        sample["resource_changes"][-1] = resource(guard.METRICS, ["no-op"])
+        sample["prior_state"]["values"]["root_module"]["resources"].append({"address": guard.METRICS})
+        reports = resource(guard.REPORTS, ["create"])
+        sample["resource_changes"].append(reports)
+        sample["configuration"]["root_module"]["resources"].append({
+            "address": reports["address"], "mode": "managed", "type": reports["type"],
+            "name": reports["name"], "provider_config_key": "google"})
+        return sample
+
+    def test_reports_creation_rejects_other_changes(self):
+        sample = self.reports_plan()
+        metrics = next(r for r in sample["resource_changes"] if r["address"] == guard.METRICS)
+        metrics["change"]["actions"] = ["update"]
+        metrics["change"]["before"]["ttl"] = 60
+        self.reject(sample, "reports CNAME creation must be the only change")
+
+        sample = self.reports_plan()
+        protected = sample["resource_changes"][0]
+        protected["change"]["importing"] = {"id": guard.IMPORTS[protected["address"]]}
+        self.reject(sample, "reports CNAME creation must be the only change")
+
+    def test_reports_cname_must_match_exactly(self):
+        sample = self.reports_plan()
+        guard.check(sample)
+
+        for field, value in (("name", "wrong.stoop.build."), ("type", "A"),
+                             ("rrdatas", ["wrong.example."]), ("ttl", 301)):
+            with self.subTest(field=field):
+                bad = copy.deepcopy(sample)
+                bad["resource_changes"][-1]["change"]["after"][field] = value
+                self.reject(bad, "reports record differs")
+
+        bad = copy.deepcopy(sample)
+        bad["resource_changes"][-1]["address"] = "google_dns_record_set.other"
+        bad["resource_changes"][-1]["name"] = "other"
+        bad["configuration"]["root_module"]["resources"][-1].update(
+            {"address": "google_dns_record_set.other", "name": "other"})
+        self.reject(bad, "reports record differs")
 
     def test_first_metrics_cname_values_must_match(self):
         sample = plan()
