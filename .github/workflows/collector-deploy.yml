@@ -10,7 +10,7 @@ on:
         required: true
       METRICS_REPORT_DENIED:
         required: false
-      METRICS_REPORTS_REPOSITORIES:
+      METRICS_REPORTS_OWNERS:
         required: false
     outputs:
       deployed:
@@ -318,7 +318,7 @@ jobs:
         shell: bash
         env:
           TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
-          TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}
+          TF_VAR_reports_owners: ${{ secrets.METRICS_REPORTS_OWNERS }}
         # stoop: unwrapped -- reads remote state and cloud resources without a state lock
         run: collector/scripts/plan-readonly.sh runtime
 
@@ -499,7 +499,7 @@ jobs:
           IMAGE: ${{ steps.image.outputs.image }}
           PREVIEW_ACTIONS: ${{ needs.plan_runtime.outputs.actions }}
           TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
-          TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}
+          TF_VAR_reports_owners: ${{ secrets.METRICS_REPORTS_OWNERS }}
         # stoop: unwrapped -- applies the checked runtime plan to cloud resources
         run: |
           set -euo pipefail
@@ -516,7 +516,7 @@ jobs:
           [[ $STOOP_PASSES_ENABLED == true || $STOOP_PASSES_ENABLED == false ]] || { echo 'Invalid passes activation switch.' >&2; exit 1; }
           [[ $TF_VAR_reports_provisioned == true || $TF_VAR_reports_provisioned == false ]] || { echo 'Invalid reports provisioning switch.' >&2; exit 1; }
           if [[ $TF_VAR_reports_provisioned == false ]]; then
-            export TF_VAR_reports_repositories=""
+            export TF_VAR_reports_owners=""
           fi
           # Terraform records environment inputs as strings in the plan JSON.
           printf '{"passes_provisioned": %s, "passes_enabled": %s, "reports_provisioned": %s}\n' \

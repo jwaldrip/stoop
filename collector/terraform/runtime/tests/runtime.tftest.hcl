@@ -223,7 +223,7 @@ run "hosted_reports_isolated" {
     reports_provisioned      = true
     reports_github_app_id    = "123"
     reports_github_client_id = "Iv1.example"
-    reports_repositories     = "1,2"
+    reports_owners           = "9999999999999999"
   }
 
   assert {
@@ -234,6 +234,86 @@ run "hosted_reports_isolated" {
     condition     = !output.hosted_reports_publish_accepted && !output.hosted_reports_views_accepted
     error_message = "Both hosted reports switches must default off."
   }
+}
+
+run "reports_max_owners" {
+  command = plan
+  variables {
+    reports_provisioned      = true
+    reports_github_app_id    = "123"
+    reports_github_client_id = "Iv1.example"
+    reports_owners           = join(",", range(1, 101))
+  }
+}
+
+run "reports_too_many_owners" {
+  command = plan
+  variables {
+    reports_provisioned = true
+    reports_owners      = join(",", range(1, 102))
+  }
+  expect_failures = [var.reports_owners]
+}
+
+run "reports_missing_owners" {
+  command = plan
+  variables {
+    reports_provisioned = true
+  }
+  expect_failures = [var.reports_owners]
+}
+
+run "reports_unprovisioned_owners" {
+  command = plan
+  variables {
+    reports_owners = "1"
+  }
+  expect_failures = [var.reports_owners]
+}
+
+run "reports_duplicate_owners" {
+  command = plan
+  variables {
+    reports_provisioned = true
+    reports_owners      = "1,2,1"
+  }
+  expect_failures = [var.reports_owners]
+}
+
+run "reports_invalid_owner_width" {
+  command = plan
+  variables {
+    reports_provisioned = true
+    reports_owners      = "10000000000000000"
+  }
+  expect_failures = [var.reports_owners]
+}
+
+run "reports_noncanonical_owner" {
+  command = plan
+  variables {
+    reports_provisioned = true
+    reports_owners      = "01,2"
+  }
+  expect_failures = [var.reports_owners]
+}
+
+run "reports_owner_whitespace" {
+  command = plan
+  variables {
+    reports_provisioned = true
+    reports_owners      = "1, 2"
+  }
+  expect_failures = [var.reports_owners]
+}
+
+run "reports_trailing_separator" {
+  command = plan
+  variables {
+    reports_provisioned = true
+    reports_owners      = "1,"
+  }
+  expect_failures = [var.reports_owners]
 }
 
 run "hosted_reports_module_contract" {
@@ -249,7 +329,11 @@ run "hosted_reports_module_contract" {
     views_accepted   = false
     github_app_id    = "123"
     github_client_id = "client123"
-    repositories     = "1,2"
+    owners           = "1,2,3"
+  }
+  assert {
+    condition     = one([for e in one(one(google_cloud_run_v2_service.reports.template).containers).env : e.value if e.name == "REPORTS_OWNERS"]) == var.owners
+    error_message = "Reports must receive the configured owner list."
   }
   assert {
     condition     = google_cloud_run_v2_service.reports.deletion_protection && google_cloud_run_v2_service.reports.name == "stoop-reports" && one(google_cloud_run_v2_service.reports.template).service_account == "stoop-metrics-reports-run@stoop-ci-test.iam.gserviceaccount.com" && one(one(google_cloud_run_v2_service.reports.template).scaling).max_instance_count == 1

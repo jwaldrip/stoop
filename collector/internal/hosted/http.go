@@ -31,7 +31,7 @@ type Handler struct {
 	GitHub                         githubAPI
 	Sessions                       *sessions
 	ClientID                       string
-	Repositories                   map[string]string
+	Owners                         map[string]struct{}
 	mu                             sync.Mutex
 	limits                         map[string]window
 }
@@ -40,12 +40,12 @@ type window struct {
 	count int
 }
 
-func NewHandler(store Store, v *oidc.Verifier, github githubAPI, key []byte, clientID string, repositories map[string]string, publish, views bool) (*Handler, error) {
+func NewHandler(store Store, v *oidc.Verifier, github githubAPI, key []byte, clientID string, owners map[string]struct{}, publish, views bool) (*Handler, error) {
 	s, err := newSessions(key)
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{Store: store, Verifier: v, GitHub: github, Sessions: s, ClientID: clientID, Repositories: repositories, PublishAccepted: publish, ViewsAccepted: views}, nil
+	return &Handler{Store: store, Verifier: v, GitHub: github, Sessions: s, ClientID: clientID, Owners: owners, PublishAccepted: publish, ViewsAccepted: views}, nil
 }
 
 func headers(w http.ResponseWriter) {
@@ -180,12 +180,11 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		fail(w, 401)
 		return
 	}
-	if !httpapi.Delegates(id) || id.Visibility == "" {
+	if !httpapi.Delegates(id) || !oneOf(id.Visibility, "public", "private", "internal") {
 		fail(w, 403)
 		return
 	}
-	pilotMode, ok := h.Repositories[id.RepositoryID]
-	if !ok || id.Visibility != pilotMode {
+	if _, ok := h.Owners[id.OwnerID]; !ok {
 		fail(w, 403)
 		return
 	}
@@ -199,7 +198,7 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400)
 		return
 	}
-	if rec.Mode != pilotMode {
+	if rec.Mode == "public" && id.Visibility != "public" {
 		fail(w, 403)
 		return
 	}
@@ -343,8 +342,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		}
 		return
 	}
-	pilotMode, ok := h.Repositories[repo.ID]
-	if !ok {
+	if _, ok := h.Owners[repo.OwnerID]; !ok {
 		h.missingHistory(w, r, isJSON, base)
 		return
 	}
@@ -356,7 +354,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 			return
 		}
 	}
-	if repo.Mode != pilotMode || repo.Visibility != pilotMode {
+	if !validRepo(repo) {
 		fail(w, 404)
 		return
 	}
@@ -386,7 +384,7 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		fail(w, 404)
 		return
 	}
-	if live.Visibility != pilotMode {
+	if live.Visibility != repo.Visibility {
 		fail(w, 404)
 		return
 	}
@@ -472,6 +470,10 @@ func (h *Handler) view(w http.ResponseWriter, r *http.Request, route reportRoute
 		data.Next = &next
 	}
 	for _, rec := range records {
+		if rec.Mode != repo.Mode {
+			fail(w, 404)
+			return
+		}
 		l := labelMap[fmt.Sprintf("%d/%d", rec.Run.ID, rec.Run.Attempt)]
 		data.Rows = append(data.Rows, historyRow{RunRecord: rec, Branch: l.Branch, Workflow: l.Workflow})
 	}

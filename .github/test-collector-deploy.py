@@ -62,7 +62,7 @@ class WorkflowTest(unittest.TestCase):
             STOOP_PASSES_PROVISIONED="false",
             STOOP_PASSES_ENABLED="false",
             TF_VAR_reports_provisioned="false",
-            TF_VAR_reports_repositories="",
+            TF_VAR_reports_owners="",
             MOCK_HEAD=NEW,
             MOCK_APIS="run.googleapis.com",
             MOCK_SERVICES="[]",
@@ -358,7 +358,7 @@ args = sys.argv[1:]
 if args[1] == "plan":
     files = {arg.partition("=")[2]: Path(arg.partition("=")[2]).read_text() for arg in args if arg.startswith("-var-file=")}
     with open(os.environ["TF_CALLS"], "a") as calls:
-        calls.write(json.dumps({"args": args, "files": files, "reports_repositories": os.environ.get("TF_VAR_reports_repositories")}) + "\n")
+        calls.write(json.dumps({"args": args, "files": files, "reports_owners": os.environ.get("TF_VAR_reports_owners")}) + "\n")
 elif args[1] == "show":
     sys.stdout.write(Path(os.environ["MOCK_PLAN"]).read_text())
 elif args[1] not in ("init", "apply"):
@@ -378,7 +378,7 @@ elif args[1] not in ("init", "apply"):
             self.assertIs(values["passes_enabled"], enabled)
             self.assertIs(values["passes_provisioned"], value == "true")
             self.assertIs(values["reports_provisioned"], reports)
-            self.assertEqual(call["reports_repositories"], "1,2" if reports else "")
+            self.assertEqual(call["reports_owners"], "1,2" if reports else "")
 
     def test_runtime_apply_plans_take_boolean_provisioning_var_file(self):
         calls = self.directory / "terraform-calls"
@@ -405,24 +405,24 @@ elif args[1] not in ("init", "apply"):
 
     def test_runtime_rejects_invalid_reports_provisioning(self):
         variables = {"RUNNER_TEMP": str(self.directory)}
-        for provisioned, repositories, message in (
+        for provisioned, owners, message in (
             ("True", "", "Invalid reports provisioning switch."),
         ):
             with self.subTest(provisioned=provisioned):
                 result = self.run_step("Apply runtime plan", **(variables | {
                     "TF_VAR_reports_provisioned": provisioned,
-                    "TF_VAR_reports_repositories": repositories,
+                    "TF_VAR_reports_owners": owners,
                 }))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn("1,2", result.stderr)
 
     def test_reports_allowlist_is_masked_and_step_scoped(self):
-        binding = "TF_VAR_reports_repositories: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}"
+        binding = "TF_VAR_reports_owners: ${{ secrets.METRICS_REPORTS_OWNERS }}"
         self.assertEqual(TEXT.count(binding), 2)
-        self.assertNotIn("vars.STOOP_REPORTS_REPOSITORIES", TEXT)
+        self.assertNotIn("vars.STOOP_REPORTS_OWNERS", TEXT)
         caller = (ROOT / ".github/workflows/collector.yml").read_text()
-        self.assertIn("METRICS_REPORTS_REPOSITORIES: ${{ secrets.METRICS_REPORTS_REPOSITORIES }}", caller)
+        self.assertIn("METRICS_REPORTS_OWNERS: ${{ secrets.METRICS_REPORTS_OWNERS }}", caller)
 
     def test_staged_reports_secret_is_not_passed_when_unprovisioned(self):
         calls = self.directory / "terraform-calls"
@@ -430,11 +430,11 @@ elif args[1] not in ("init", "apply"):
         variables = {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
                      "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
                      "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=5, update=0, replace=0, delete=0, no-op=0",
-                     "TF_VAR_reports_provisioned": "false", "TF_VAR_reports_repositories": "1,2"}
+                     "TF_VAR_reports_provisioned": "false", "TF_VAR_reports_owners": "1,2"}
         result = self.run_step("Apply runtime plan", **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("1,2", result.stdout + result.stderr)
-        self.assertEqual([json.loads(line)["reports_repositories"] for line in calls.read_text().splitlines()], ["", ""])
+        self.assertEqual([json.loads(line)["reports_owners"] for line in calls.read_text().splitlines()], ["", ""])
 
     def test_provisioned_reports_secret_reaches_the_runtime_plans(self):
         calls = self.directory / "terraform-calls"
@@ -447,7 +447,7 @@ elif args[1] not in ("init", "apply"):
         variables = {"MOCK_PLAN": str(plan), "TF_CALLS": str(calls),
                      "RUNNER_TEMP": str(self.directory), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary"),
                      "IMAGE": "ignored", "PREVIEW_ACTIONS": "actions: create=3, update=0, replace=0, delete=0, no-op=5",
-                     "TF_VAR_reports_provisioned": "true", "TF_VAR_reports_repositories": "1,2"}
+                     "TF_VAR_reports_provisioned": "true", "TF_VAR_reports_owners": "1,2"}
         result = self.run_step("Apply runtime plan", **variables)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("1,2", result.stdout + result.stderr)
@@ -477,7 +477,7 @@ esac
         temp = self.directory / "runner-temp"
         temp.mkdir()
         env = self.env | {"MOCK_PLAN": str(self.runtime_fixture()), "TF_CALLS": str(calls),
-                          "TF_VAR_reports_repositories": "1,2",
+                          "TF_VAR_reports_owners": "1,2",
                           "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary")}
 
         def preview(value, reports="false"):
@@ -508,7 +508,7 @@ esac
     def test_plan_and_proof_contract(self):
         self.assertEqual(
             set(re.findall(r"\bMETRICS_[A-Z_0-9]+\b", TEXT)),
-            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED", "METRICS_REPORTS_REPOSITORIES"},
+            {"METRICS_GCP_PROJECT", "METRICS_GCP_PROJECT_NUMBER", "METRICS_WIF_PROVIDER", "METRICS_TF_STATE_BUCKET", "METRICS_OWNER_PRINCIPAL_SHA256", "METRICS_REPORT_DENIED", "METRICS_REPORTS_OWNERS"},
         )
         for action in re.findall(r"(?m)^      - uses: ([^\s#]+)", TEXT):
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")

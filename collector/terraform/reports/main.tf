@@ -12,7 +12,7 @@ variable "publish_accepted" { type = bool }
 variable "views_accepted" { type = bool }
 variable "github_app_id" { type = string }
 variable "github_client_id" { type = string }
-variable "repositories" {
+variable "owners" {
   type      = string
   sensitive = true
 }
@@ -59,8 +59,8 @@ resource "google_cloud_run_v2_service" "reports" {
         }
       }
       env {
-        name  = "REPORTS_REPOSITORIES"
-        value = var.repositories
+        name  = "REPORTS_OWNERS"
+        value = var.owners
       }
       dynamic "env" {
         for_each = {

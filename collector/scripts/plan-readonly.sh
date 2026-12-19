@@ -56,7 +56,7 @@ if [[ $root == runtime ]]; then
   [[ ${STOOP_PASSES_ENABLED:-false} == true || ${STOOP_PASSES_ENABLED:-false} == false ]] || { echo 'Invalid passes activation switch.' >&2; exit 1; }
   [[ ${TF_VAR_reports_provisioned:-false} == true || ${TF_VAR_reports_provisioned:-false} == false ]] || { echo 'Invalid reports provisioning switch.' >&2; exit 1; }
   if [[ ${TF_VAR_reports_provisioned:-false} == false ]]; then
-    export TF_VAR_reports_repositories=""
+    export TF_VAR_reports_owners=""
   fi
   # Terraform records environment inputs as strings in the plan JSON.
   printf '{"passes_provisioned": %s, "passes_enabled": %s, "reports_provisioned": %s}\n' \
