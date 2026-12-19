@@ -495,6 +495,33 @@ enum LaterOutcome {
 
 type LaterJob<'a> = (Cow<'a, PastJob>, BTreeMap<String, Vec<LaterOutcome>>);
 
+#[derive(Debug, PartialEq, Eq)]
+enum LaterVeto {
+    Clear,
+    CompareFailure,
+    Unknown,
+}
+
+// Follow check_recording's command and receipt order. An earlier failure
+// needs the candidate's signature and inputs before we can name the refusal.
+fn later_veto(
+    keys: &[String],
+    outcomes: &BTreeMap<String, Vec<LaterOutcome>>,
+    missing_producer: impl Fn(&str) -> bool,
+) -> LaterVeto {
+    for key in keys {
+        for outcome in outcomes.get(key).into_iter().flatten() {
+            match outcome {
+                LaterOutcome::Failed(_) => return LaterVeto::CompareFailure,
+                LaterOutcome::Unknown | LaterOutcome::Unbound => return LaterVeto::Unknown,
+                LaterOutcome::Passed(_) if missing_producer(key) => return LaterVeto::Unknown,
+                LaterOutcome::Passed(_) | LaterOutcome::Skipped => {}
+            }
+        }
+    }
+    LaterVeto::Clear
+}
+
 fn failure_block(signature: &str, expected: &str, changed_input: bool) -> Option<&'static str> {
     if signature == expected {
         Some("pass-contradicted")
@@ -617,6 +644,28 @@ fn uncontested(
                 other.pass.signature == candidate.pass.signature
                     && other.pass.contested_by.is_some()
             })
+    })
+}
+
+fn expected_checkout(job: &PastJob) -> Option<crate::pass::PrCheckout> {
+    job.pr_head.as_ref().map(|_| crate::pass::PrCheckout {
+        sha: job.sha.clone(),
+        job_id: job.job_id.to_string(),
+    })
+}
+
+// An empty iterator rules out a managed receipt without downloading a blob.
+// A match still needs every check in load_managed_pass.
+fn producer_evidence<'a>(
+    rows: &'a [crate::pass::Candidate],
+    run_id: &'a str,
+    attempt: u64,
+    expected: Option<&'a crate::pass::PrCheckout>,
+) -> impl Iterator<Item = (&'a crate::pass::Candidate, &'a str)> {
+    uncontested(rows).flat_map(move |candidate| {
+        candidate
+            .evidence_for(run_id, attempt)
+            .filter_map(move |(hash, checkout)| (checkout == expected).then_some((candidate, hash)))
     })
 }
 
@@ -778,58 +827,51 @@ impl Sources<'_> {
             .ok_or("no hosted candidate")?;
         let producer = proof::actions_source(self.repo, job.run_id, job.attempt, id, &job.sha);
         let run_id = job.run_id.to_string();
-        let expected = job.pr_head.as_ref().map(|_| crate::pass::PrCheckout {
-            sha: job.sha.clone(),
-            job_id: job.job_id.to_string(),
-        });
-        for candidate in uncontested(candidates) {
-            for (hash, checkout) in candidate.evidence_for(&run_id, job.attempt) {
-                if checkout != expected.as_ref() {
-                    continue;
-                }
-                if !self.managed_blobs.contains_key(hash) {
-                    let mut bytes = Vec::new();
-                    let decoded = if client
-                        .get_blob(hash, &mut bytes, Some(self.deadline))
-                        .is_ok()
-                    {
-                        proof::Proof::from_shared(&bytes).and_then(|shared| {
-                            shared.encoded_argv.is_none().then_some(shared.proof)
-                        })
-                    } else {
-                        None
-                    };
-                    self.managed_blobs.insert(hash.to_owned(), decoded);
-                }
-                let Some(p) = self.managed_blobs[hash].as_ref() else {
-                    continue;
-                };
-                if p.digest() != digest
-                    || p.signature(key) != candidate.pass.signature
-                    || verify_command(p, &producer, &self.scope, leg, i).is_err()
-                    || p.shared_index().is_none_or(|(pathset, content)| {
-                        pathset.id != candidate.pathset.id || content != candidate.content
-                    })
-                    || self.ctx.proofs.is_refused(key).unwrap_or(true)
+        let expected = expected_checkout(job);
+        for (candidate, hash) in
+            producer_evidence(candidates, &run_id, job.attempt, expected.as_ref())
+        {
+            if !self.managed_blobs.contains_key(hash) {
+                let mut bytes = Vec::new();
+                let decoded = if client
+                    .get_blob(hash, &mut bytes, Some(self.deadline))
+                    .is_ok()
                 {
-                    continue;
-                }
-                self.ctx
-                    .proofs
-                    .import_verified(key, p.clone())
-                    .map_err(|_| "unreadable proof")?;
-                selected.push(ManagedSelection {
-                    key: key.clone(),
-                    run_id: run_id.clone(),
-                    attempt: job.attempt,
-                    checkout: checkout.cloned(),
-                    signature: candidate.pass.signature.clone(),
-                    pathset: candidate.pathset.clone(),
-                    content: candidate.content.clone(),
-                    hash: hash.to_owned(),
-                });
-                return Ok(p.clone());
+                    proof::Proof::from_shared(&bytes)
+                        .and_then(|shared| shared.encoded_argv.is_none().then_some(shared.proof))
+                } else {
+                    None
+                };
+                self.managed_blobs.insert(hash.to_owned(), decoded);
             }
+            let Some(p) = self.managed_blobs[hash].as_ref() else {
+                continue;
+            };
+            if p.digest() != digest
+                || p.signature(key) != candidate.pass.signature
+                || verify_command(p, &producer, &self.scope, leg, i).is_err()
+                || p.shared_index().is_none_or(|(pathset, content)| {
+                    pathset.id != candidate.pathset.id || content != candidate.content
+                })
+                || self.ctx.proofs.is_refused(key).unwrap_or(true)
+            {
+                continue;
+            }
+            self.ctx
+                .proofs
+                .import_verified(key, p.clone())
+                .map_err(|_| "unreadable proof")?;
+            selected.push(ManagedSelection {
+                key: key.clone(),
+                run_id: run_id.clone(),
+                attempt: job.attempt,
+                checkout: expected.clone(),
+                signature: candidate.pass.signature.clone(),
+                pathset: candidate.pathset.clone(),
+                content: candidate.content.clone(),
+                hash: hash.to_owned(),
+            });
+            return Ok(p.clone());
         }
         Err("recorded proof unavailable".into())
     }
@@ -882,6 +924,7 @@ impl Sources<'_> {
             .filter(|job| job.name == leg.name)
             .peekable();
         let mut later = Vec::new();
+        let mut veto = LaterVeto::Clear;
         let mut pending = Vec::new();
         let mut reason = Rejection::NoRecording;
         while let Some(job) = jobs.next() {
@@ -937,6 +980,9 @@ impl Sources<'_> {
             // Only a possible recording needs logs. Before accepting it, read
             // every intervening outcome, including failed or changed jobs.
             for current in pending.drain(..) {
+                if veto == LaterVeto::Unknown {
+                    return Err("later-outcome-unknown".into());
+                }
                 if Instant::now() >= self.deadline {
                     return Err("budget exhausted".into());
                 }
@@ -963,6 +1009,23 @@ impl Sources<'_> {
                         }
                         Err(err) => reason.note(Rejection::Recording(err)),
                     }
+                }
+                // Only older sources are subject to this log. If the source
+                // itself failed, preserve its reason until another is viable.
+                if veto == LaterVeto::Clear {
+                    veto = later_veto(&leg.commands, &outcomes, |key| {
+                        self.managed.is_some()
+                            && self.managed_candidates.get(key).is_some_and(|rows| {
+                                producer_evidence(
+                                    rows,
+                                    &current.run_id.to_string(),
+                                    current.attempt,
+                                    expected_checkout(&current).as_ref(),
+                                )
+                                .next()
+                                .is_none()
+                            })
+                    });
                 }
                 later.push((current, outcomes));
             }
@@ -1949,6 +2012,37 @@ jobs:
     }
 
     #[test]
+    fn only_definitive_later_outcomes_stop_the_log_search() {
+        use LaterOutcome::{Failed, Passed, Skipped, Unbound, Unknown};
+        use LaterVeto::{Clear, CompareFailure, Unknown as Veto};
+        let keys = ["b".to_owned(), "a".to_owned()];
+        let pass = || Passed("digest".into());
+        let fail = || Failed("signature".into());
+        for (first, second, expected) in [
+            (vec![], vec![], Clear),
+            (vec![Skipped], vec![Skipped], Clear),
+            (vec![pass()], vec![Skipped], Clear),
+            (vec![pass()], vec![pass()], Veto),
+            (vec![Unbound], vec![], Veto),
+            (vec![Unknown, pass()], vec![], Veto),
+            (vec![fail()], vec![Unknown], CompareFailure),
+            (vec![Unknown], vec![fail()], Veto),
+            (vec![fail(), Unknown], vec![], CompareFailure),
+        ] {
+            let outcomes = BTreeMap::from([
+                (keys[0].clone(), first),
+                (keys[1].clone(), second),
+                ("unrelated".into(), vec![Unknown]),
+            ]);
+            assert_eq!(
+                later_veto(&keys, &outcomes, |key| key == "a"),
+                expected,
+                "{outcomes:?}"
+            );
+        }
+    }
+
+    #[test]
     fn retained_pr_checkout_is_bound_and_must_survive_the_final_read() {
         let sha = "a".repeat(40);
         let hash = "5".repeat(64);
@@ -1968,6 +2062,27 @@ jobs:
         .unwrap();
         let rows = [std::slice::from_ref(&row)];
         assert_eq!(checked_merge(rows, "10", 2, "20"), Ok(sha.as_str()));
+        let checkout = crate::pass::PrCheckout {
+            sha,
+            job_id: "20".into(),
+        };
+        let available = |run, attempt, expected| {
+            producer_evidence(rows[0], run, attempt, expected)
+                .next()
+                .is_some()
+        };
+        assert!(available("11", 1, None));
+        assert!(!available("11", 2, None));
+        assert!(!available("11", 1, Some(&checkout)));
+        assert!(available("10", 2, Some(&checkout)));
+        assert!(!available("10", 2, None));
+        assert!(!available("10", 1, Some(&checkout)));
+        let mut wrong = checkout.clone();
+        wrong.job_id = "21".into();
+        assert!(!available("10", 2, Some(&wrong)));
+        let mut wrong = checkout.clone();
+        wrong.sha = "b".repeat(40);
+        assert!(!available("10", 2, Some(&wrong)));
         assert_eq!(
             checked_merge(rows, "10", 1, "20"),
             Err(Rejection::NoProducer)
@@ -1980,10 +2095,7 @@ jobs:
             key: "sh-test".into(),
             run_id: "10".into(),
             attempt: 2,
-            checkout: Some(crate::pass::PrCheckout {
-                sha,
-                job_id: "20".into(),
-            }),
+            checkout: Some(checkout),
             signature: row.pass.signature.clone(),
             pathset: row.pathset.clone(),
             content: row.content.clone(),
@@ -1998,7 +2110,9 @@ jobs:
         );
         let mut contested = row.clone();
         contested.pass.contested_by = Some(row.pass.origin.clone());
-        assert!(selection.revalidate(&[row.clone(), contested]).is_err());
+        let disputed = [row.clone(), contested];
+        assert!(producer_evidence(&disputed, "11", 1, None).next().is_none());
+        assert!(selection.revalidate(&disputed).is_err());
         selection.hash = row.pass.proof_hash.clone();
         assert!(selection.revalidate(rows[0]).is_err());
         selection.checkout = None;
