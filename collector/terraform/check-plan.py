@@ -36,6 +36,8 @@ REPLACEABLE = {
     "google_firestore_index",
 }
 DELETABLE = {"google_firestore_index"}
+# Enable only after the disabled service, DNS and request-log destinations are verified.
+REPORTS_ACTIVATION_ALLOWED = False
 RULES = (
     "rules_version = '2';\n"
     "service cloud.firestore {\n"
@@ -105,6 +107,12 @@ def check_switches(plan, values):
     names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "badge_reads_accepted", "auth_routes_accepted", "claim_route_accepted")
     current = {name: variable(plan, name) for name in names}
     require(all(type(value) is bool for value in current.values()), "switches must be known booleans")
+    for name in ("reports_provisioned", "reports_publish_accepted", "reports_views_accepted"):
+        current[name] = variable(plan, name)
+        require(type(current[name]) is bool, f"{name} must be a known boolean")
+    current["reports_active"] = current["reports_publish_accepted"] or current["reports_views_accepted"]
+    require(not current["reports_active"] or current["reports_provisioned"],
+            "reports switches require provisioned resources")
     outputs = values.get("outputs")
     if outputs is None:
         outputs = {}
@@ -281,18 +289,18 @@ def check_pass_run(after, change, project, plan):
                 f"incorrect passes environment value: {name}")
 
 
-def check_hosted_reports_run(after, change, project, plan):
+def check_hosted_reports_run(after, change, project, switches, plan):
     for key in ("project", "name", "location", "ingress", "invoker_iam_disabled",
                 "default_uri_disabled", "deletion_protection", "labels"):
         known(change, key)
-    require(variable(plan, "reports_provisioned") is True, "reports resources not provisioned")
-    publish = variable(plan, "reports_publish_accepted")
-    views = variable(plan, "reports_views_accepted")
-    require(type(publish) is bool and type(views) is bool, "reports switches must be known booleans")
-    require(not publish and not views,
-            "reports activation is blocked until all project and ancestor request-log destinations are verified")
-    if "create" in change.get("actions", []):
-        require(not publish and not views, "reports switches must be off on service creation")
+    require(switches["reports_provisioned"], "reports resources not provisioned")
+    publish = switches["reports_publish_accepted"]
+    views = switches["reports_views_accepted"]
+    if switches["reports_active"]:
+        require(change["actions"] in (["update"], ["no-op"]),
+                "reports switches must be off on service creation and replacement")
+        require(REPORTS_ACTIVATION_ALLOWED,
+                "reports activation is blocked until DNS and all project and ancestor request-log destinations are verified")
     require(after.get("project") == project and after.get("name") == "stoop-reports"
             and after.get("location") == "us-central1"
             and after.get("ingress") == "INGRESS_TRAFFIC_ALL"
@@ -477,7 +485,7 @@ def check_after(kind, after, change, project, switches, plan):
         if after.get("name") == "stoop-passes":
             check_pass_run(after, change, project, plan)
         elif after.get("name") == "stoop-reports":
-            check_hosted_reports_run(after, change, project, plan)
+            check_hosted_reports_run(after, change, project, switches, plan)
         else:
             check_run(after, change, project, switches, plan)
     elif kind == "google_cloud_scheduler_job":
@@ -661,16 +669,8 @@ def check_plan(root, plan):
         require(type(provisioned) is bool, "passes provisioning must be a known boolean")
         require((("google_cloud_run_v2_service", "stoop-passes") in singletons) == provisioned,
                 "passes service presence must match owner provisioning")
-    if root == "runtime" and (
-        ("google_cloud_run_v2_service", "stoop-reports") in singletons
-        or ("google_firebase_hosting_version", f"{project}-reports") in singletons
-        or ("google_firebase_hosting_release", f"{project}-reports") in singletons
-    ):
-        require("reports_provisioned" in plan.get("variables", {}),
-                "reports resources require an explicit provisioning decision")
-    if root == "runtime" and "reports_provisioned" in plan.get("variables", {}):
-        provisioned = variable(plan, "reports_provisioned")
-        require(type(provisioned) is bool, "reports provisioning must be a known boolean")
+    if root == "runtime":
+        provisioned = switches["reports_provisioned"]
         require((("google_cloud_run_v2_service", "stoop-reports") in singletons) == provisioned,
                 "reports service presence must match owner provisioning")
         require((("google_firebase_hosting_version", f"{project}-reports") in singletons) == provisioned
@@ -686,12 +686,7 @@ def check_plan(root, plan):
             reports_container = one(reports_template.get("containers"), "reports container")
             require(metrics_container.get("image") == reports_container.get("image"),
                     "reports and metrics must use the same reviewed image")
-        publish = variable(plan, "reports_publish_accepted")
-        views = variable(plan, "reports_views_accepted")
-        require(type(publish) is bool and type(views) is bool,
-                "reports switches must be known booleans")
-        if not provisioned:
-            require(not publish and not views, "reports switches require provisioned resources")
+        else:
             require(variable(plan, "reports_owners") == "", "reports allowlist requires provisioned resources")
     if root == "runtime" and (switches["reports_accepted"] or switches["reads_accepted"]):
         require(("google_cloud_run_v2_service", "stoop-metrics") in singletons,
@@ -726,7 +721,7 @@ def check_plan(root, plan):
                                    ("runs", "expire_at"), ("login_states", "expire_at"),
                                    ("runs", "record")} if reports_enabled else set()),
                 "reports Firestore fields must match the retention and index contract")
-    return count, first_plan
+    return count, first_plan, switches
 
 
 def main():
@@ -740,14 +735,15 @@ def main():
         else:
             with open(args.plan, encoding="utf-8") as plan_file:
                 plan = json.load(plan_file)
-        count, first_plan = check_plan(args.root, plan)
+        count, first_plan, switches = check_plan(args.root, plan)
     except (OSError, json.JSONDecodeError, TypeError, AttributeError, ValueError) as error:
         print(f"plan rejected: {error}", file=sys.stderr)
         return 1
     print(f"plan accepted: {args.root}, {count} managed changes, {'initial' if first_plan else 'existing'} state")
     if args.root == "runtime":
         names = ("reports_accepted", "developer_reports_accepted", "reads_accepted", "badge_reads_accepted", "auth_routes_accepted", "claim_route_accepted")
-        print("switches: " + ", ".join(f"{name}={str(variable(plan, name)).lower()}" for name in names))
+        print("switches: " + ", ".join(f"{name}={str(switches[name]).lower()}" for name in names))
+        print(f"reports_active={str(switches['reports_active']).lower()}")
     actions = {"create": 0, "update": 0, "replace": 0, "delete": 0, "no-op": 0}
     for resource in plan.get("resource_changes", []):
         if resource.get("mode") != "managed":
