@@ -33,10 +33,13 @@ case "$endpoint" in
   /repos/example/project/actions/runs/102|/repos/example/project/actions/runs/102/attempts/1)
     printf '%s' '{"id":102,"run_attempt":1,"repository":{"full_name":"example/project"},"head_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","path":".github/workflows/check.yml","name":"Checks","event":"merge_group","conclusion":"success","run_started_at":"2024-01-01T00:00:00Z","updated_at":"2024-01-01T00:01:00Z"}' ;;
   '/repos/example/project/actions/runs/101/attempts/1/jobs?per_page=50&page=1')
-    printf '%s' '{"total_count":3,"jobs":[{"id":201,"run_id":101,"run_attempt":1,"name":"Build","status":"completed","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:02Z"},{"id":202,"run_id":101,"run_attempt":1,"name":"Unknown","status":"completed","conclusion":"success"},{"id":204,"run_id":101,"run_attempt":1,"name":"Report","status":"in_progress","conclusion":null}]}' ;;
+    printf '%s' '{"total_count":6,"jobs":[{"id":201,"run_id":101,"run_attempt":1,"name":"Build","status":"completed","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:02Z"},{"id":202,"run_id":101,"run_attempt":1,"name":"Unknown","status":"completed","conclusion":"success"},{"id":204,"run_id":101,"run_attempt":1,"name":"Report","status":"in_progress","conclusion":null},
+    {"id":205,"run_id":101,"run_attempt":1,"name":"Queued","status":"completed","conclusion":"cancelled","runner_id":0,"runner_name":"","runner_group_id":0,"runner_group_name":"","steps":[],"started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:50Z"},
+    {"id":206,"run_id":101,"run_attempt":1,"name":"Never assigned","status":"completed","conclusion":"cancelled","runner_id":null,"steps":[]},
+    {"id":207,"run_id":101,"run_attempt":1,"name":"Interrupted","status":"completed","conclusion":"cancelled","runner_id":42,"steps":[]}]}' ;;
   '/repos/example/project/actions/runs/102/attempts/1/jobs?per_page=50&page=1')
     printf '%s' '{"total_count":1,"jobs":[{"id":203,"run_id":102,"run_attempt":1,"name":"Build","conclusion":"success","started_at":"2024-01-01T00:00:00Z","completed_at":"2024-01-01T00:00:03Z"}]}' ;;
-  /repos/example/project/actions/jobs/204/logs) touch "$PROBE"; exit 1 ;;
+  /repos/example/project/actions/jobs/20[456]/logs) touch "$PROBE"; exit 1 ;;
   /repos/example/project/actions/jobs/201/logs)
     cat <<'EOF'
 2024-01-01T00:00:00.0000000Z /usr/bin/git log -1 --format=%H
@@ -104,6 +107,14 @@ fn collect_two_attempts_with_log_gaps_and_planner_states() {
     assert_eq!(report["runs"][0]["jobs"][1]["coverage"], "unavailable");
     assert_eq!(report["runs"][0]["jobs"][2]["coverage"], "pending");
     assert_eq!(report["runs"][0]["jobs"][2]["reporter"], true);
+    for i in [3, 4] {
+        let job = &report["runs"][0]["jobs"][i];
+        assert_eq!(job["conclusion"], "cancelled");
+        assert_eq!(job["coverage"], "not-run");
+        assert!(job["seconds"].is_null());
+        assert!(job["warnings"].as_array().unwrap().is_empty());
+    }
+    assert_eq!(report["runs"][0]["jobs"][5]["coverage"], "unavailable");
     assert_eq!(report["runs"][0]["pending"], 1);
     assert_eq!(report["runs"][0]["conclusion"], "in_progress");
     assert_eq!(report["runs"][0]["github_pr"], 12);
