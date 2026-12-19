@@ -27,7 +27,7 @@ func TestRepositoryQuotas(t *testing.T) {
 }
 
 func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
-	for _, name := range []string{"FIRESTORE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST", "PASSES_IDLE_DAYS"} {
+	for _, name := range []string{"FIRESTORE_EMULATOR_HOST", "STORAGE_EMULATOR_HOST", "PASSES_IDLE_DAYS", "PASSES_REQUESTS_PER_SECOND"} {
 		if original, ok := os.LookupEnv(name); ok {
 			if err := os.Unsetenv(name); err != nil {
 				t.Fatal(err)
@@ -47,6 +47,19 @@ func TestReadConfigLoadsRepositoryAllowances(t *testing.T) {
 	cfg, err := readConfig()
 	if err != nil || !cfg.enabled || !cfg.sealed || cfg.repositories["1278135054"] != passes.RepoQuota || cfg.repositories["1461965814"] != 2147483648 {
 		t.Fatalf("config=%+v err=%v", cfg, err)
+	}
+	if cfg.requestsPerSecond != 10 {
+		t.Fatalf("self-hosted rate: %d", cfg.requestsPerSecond)
+	}
+	for _, rate := range []string{"", "-1", "0", "31", "30.1", "NaN"} {
+		t.Setenv("PASSES_REQUESTS_PER_SECOND", rate)
+		if _, err := readConfig(); err == nil {
+			t.Errorf("accepted invalid request rate %q", rate)
+		}
+	}
+	t.Setenv("PASSES_REQUESTS_PER_SECOND", "30")
+	if managed, err := readConfig(); err != nil || managed.requestsPerSecond != 30 {
+		t.Fatalf("managed rate: %d, err: %v", managed.requestsPerSecond, err)
 	}
 	if cfg.idle != 7*24*time.Hour {
 		t.Fatalf("default idle window: %v", cfg.idle)
