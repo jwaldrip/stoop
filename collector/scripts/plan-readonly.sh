@@ -77,7 +77,14 @@ python3 collector/terraform/check-plan.py "$root" "$dir/plan.json" > "$dir/summa
 python3 collector/terraform/plan-report.py changes "$dir/plan.json" >> "$GITHUB_STEP_SUMMARY"
 cat "$dir/summary.txt" | tee -a "$GITHUB_STEP_SUMMARY"
 actions=$(grep -E '^actions: create=[0-9]+, update=[0-9]+, replace=[0-9]+, delete=[0-9]+, no-op=[0-9]+$' "$dir/summary.txt")
-printf 'actions=%s\n' "$actions" >> "$GITHUB_OUTPUT"
-if [[ $root == runtime ]]; then
+ if [[ $root == runtime ]]; then
+  activation=$(grep '^reports_active' "$dir/summary.txt") || { echo 'Missing reports activation state.' >&2; exit 1; }
+  case "$activation" in
+    reports_active=true) collector/scripts/check-domain-ready.sh "$METRICS_GCP_PROJECT" reports ;;
+    reports_active=false) ;;
+    *) echo 'Invalid or duplicate reports activation state.' >&2; exit 1 ;;
+  esac
+  printf '%s\n' "$activation" >> "$GITHUB_OUTPUT"
   echo 'Runtime preview uses a sentinel image digest; the protected deploy builds the image and regenerates its plan.' >> "$GITHUB_STEP_SUMMARY"
 fi
+printf 'actions=%s\n' "$actions" >> "$GITHUB_OUTPUT"

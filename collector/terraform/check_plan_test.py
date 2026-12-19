@@ -1,10 +1,13 @@
 import copy
+import importlib.util
+import io
 import json
 import os
 import pathlib
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 
 GUARD = pathlib.Path(__file__).with_name("check-plan.py")
@@ -107,6 +110,8 @@ def plan(root, *, existing=False, **overrides):
     variables = {"project_id": {"value": PROJECT}}
     if root == "runtime":
         variables.update({"reports_accepted": {"value": False}, "developer_reports_accepted": {"value": False},
+                          "reports_provisioned": {"value": False}, "reports_owners": {"value": ""},
+                          "reports_publish_accepted": {"value": False}, "reports_views_accepted": {"value": False},
                           "reads_accepted": {"value": False}, "badge_reads_accepted": {"value": False}, "auth_routes_accepted": {"value": False},
                           "claim_route_accepted": {"value": False}, "report_denied": {"value": ""}})
     prior = {"values": {"root_module": {"resources": [{"mode": "managed"}]},
@@ -739,12 +744,12 @@ class PassesPlanGuardTest(unittest.TestCase):
 
 
 class HostedReportsPlanGuardTest(unittest.TestCase):
-    def candidate(self, owners="1,2"):
+    def candidate(self, owners="1,2", *, publish=False, views=False, actions=None):
         candidate = plan("runtime", existing=True)
         image = f"us-central1-docker.pkg.dev/{PROJECT}/collector/stoop-metrics@sha256:{DIGEST}"
         values = {
-            "reports_provisioned": True, "reports_publish_accepted": False,
-            "reports_views_accepted": False, "reports_github_app_id": "123",
+            "reports_provisioned": True, "reports_publish_accepted": publish,
+            "reports_views_accepted": views, "reports_github_app_id": "123",
             "reports_github_client_id": "Iv1.example", "reports_owners": owners,
             "commit_sha": "a" * 40, "image": image,
         }
@@ -753,7 +758,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
             "GOOGLE_CLOUD_PROJECT": PROJECT, "FIRESTORE_DATABASE": "reports",
             "PUBLIC_ORIGIN": "https://reports.stoop.build",
             "PUBLISH_AUDIENCE": "https://reports.stoop.build/v1/runs",
-            "PUBLISH_ACCEPTED": "false", "VIEWS_ACCEPTED": "false",
+            "PUBLISH_ACCEPTED": str(publish).lower(), "VIEWS_ACCEPTED": str(views).lower(),
             "GITHUB_APP_ID": "123", "GITHUB_CLIENT_ID": "Iv1.example", "REPORTS_OWNERS": owners,
         }
         env = [{"name": name, "value": value} for name, value in env_values.items()]
@@ -772,7 +777,7 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
                               "scaling": [{"min_instance_count": 0, "max_instance_count": 1}],
                               "containers": [{"image": image, "command": ["/stoop-reports"],
                                               "env": env, "volume_mounts": []}]}],
-            }),
+            }, actions),
             change("google_firebase_hosting_version", {
                 "site_id": f"{PROJECT}-reports", "config": [{"rewrites": [
                     {"glob": "**", "run": [{"service_id": "stoop-reports", "region": "us-central1"}]}]}],
@@ -793,14 +798,57 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
         }}}}}
         return candidate
 
-    def test_accepts_default_off_service_and_denies_creation_enabled(self):
-        candidate = self.candidate()
-        self.assertEqual(check("runtime", candidate).returncode, 0)
-        for switch in ("reports_publish_accepted", "reports_views_accepted"):
-            with self.subTest(switch=switch):
-                invalid = copy.deepcopy(candidate)
-                invalid["variables"][switch]["value"] = True
-                self.assertNotEqual(check("runtime", invalid).returncode, 0)
+    def assert_summary(self, stdout, active):
+        lines = stdout.splitlines()
+        self.assertEqual(stdout.count("reports_active="), 1)
+        self.assertEqual(lines[-2], f"reports_active={str(active).lower()}")
+        self.assertTrue(lines[-1].startswith("actions: "))
+        for excluded in (PROJECT, "Iv1.example", "1,2", "stoop-reports-app-key", "REPORTS_OWNERS"):
+            self.assertNotIn(excluded, stdout)
+
+    def test_reports_summary_only_on_accepted_runtime_plans(self):
+        for candidate in (plan("runtime"), self.candidate(), self.candidate(actions=["update"])):
+            result = check("runtime", candidate)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_summary(result.stdout, False)
+        result = check("bootstrap", plan("bootstrap"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("reports_active=", result.stdout)
+
+    def test_hosted_switches_are_required_native_booleans(self):
+        for name in ("reports_provisioned", "reports_publish_accepted", "reports_views_accepted"):
+            for value in (None, 0, 1, "false", "true"):
+                with self.subTest(name=name, value=value):
+                    candidate = plan("runtime")
+                    candidate["variables"][name]["value"] = value
+                    result = check("runtime", candidate)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{name} must be a known boolean", result.stderr)
+                    self.assertEqual(result.stdout, "")
+            candidate = plan("runtime")
+            del candidate["variables"][name]
+            result = check("runtime", candidate)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"missing plan variable {name}", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_unprovisioned_reports_cannot_activate(self):
+        for name in ("reports_publish_accepted", "reports_views_accepted"):
+            candidate = plan("runtime", existing=True)
+            candidate["variables"][name]["value"] = True
+            result = check("runtime", candidate)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("reports switches require provisioned resources", result.stderr)
+            self.assertEqual(result.stdout, "")
+
+    def test_creation_and_replacement_require_both_switches_off(self):
+        for actions in (["create"], ["create", "delete"], ["delete", "create"]):
+            for switch in ("publish", "views"):
+                with self.subTest(actions=actions, switch=switch):
+                    result = check("runtime", self.candidate(actions=actions, **{switch: True}))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("off on service creation and replacement", result.stderr)
+                    self.assertEqual(result.stdout, "")
 
     def test_denies_environment_and_isolation_drift(self):
         for name, value in (("FIRESTORE_DATABASE", "(default)"), ("PUBLISH_ACCEPTED", "true"),
@@ -907,14 +955,30 @@ class HostedReportsPlanGuardTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("invalid reports owner allowlist", result.stderr)
 
-    def test_existing_service_cannot_enable_until_logging_is_verified(self):
-        for switch in ("reports_publish_accepted", "reports_views_accepted"):
-            candidate = self.candidate()
-            candidate["resource_changes"][-3]["change"]["actions"] = ["update"]
-            candidate["variables"][switch]["value"] = True
-            result = check("runtime", candidate)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("activation is blocked", result.stderr)
+    def test_existing_service_cannot_enable_until_logging_and_dns_are_verified(self):
+        for actions in (["update"], ["no-op"]):
+            for switch in ("publish", "views"):
+                with self.subTest(actions=actions, switch=switch):
+                    result = check("runtime", self.candidate(actions=actions, **{switch: True}))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("activation is blocked", result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+    def test_existing_service_summary_after_reviewed_activation(self):
+        spec = importlib.util.spec_from_file_location("plan_guard", GUARD)
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        for actions in (["update"], ["no-op"]):
+            for publish, views in ((True, False), (False, True), (True, True)):
+                with self.subTest(actions=actions, publish=publish, views=views):
+                    candidate = self.candidate(actions=actions, publish=publish, views=views)
+                    with patch.object(guard, "REPORTS_ACTIVATION_ALLOWED", True), \
+                            patch.object(sys, "argv", [str(GUARD), "runtime", "-"]), \
+                            patch.object(sys, "stdin", io.StringIO(json.dumps(candidate))), \
+                            patch.object(sys, "stdout", io.StringIO()) as stdout, \
+                            patch.dict(os.environ, TF_VAR_report_denied=""):
+                        self.assertEqual(guard.main(), 0)
+                    self.assert_summary(stdout.getvalue(), True)
 
     def test_denies_wrong_rewrite_or_provisioning_state(self):
         candidate = self.candidate()

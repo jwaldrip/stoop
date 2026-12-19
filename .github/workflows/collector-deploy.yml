@@ -288,6 +288,7 @@ jobs:
       id-token: write
     outputs:
       actions: ${{ steps.preview.outputs.actions }}
+      reports_active: ${{ steps.preview.outputs.reports_active }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -498,6 +499,7 @@ jobs:
         env:
           IMAGE: ${{ steps.image.outputs.image }}
           PREVIEW_ACTIONS: ${{ needs.plan_runtime.outputs.actions }}
+          PREVIEW_REPORTS_ACTIVE: ${{ needs.plan_runtime.outputs.reports_active }}
           TF_VAR_report_denied: ${{ secrets.METRICS_REPORT_DENIED }}
           TF_VAR_reports_owners: ${{ secrets.METRICS_REPORTS_OWNERS }}
         # stoop: unwrapped -- applies the checked runtime plan to cloud resources
@@ -530,6 +532,11 @@ jobs:
           echo 'Refreshed runtime apply plan using the built image (regenerated after approval):' >> "$GITHUB_STEP_SUMMARY"
           python3 collector/terraform/check-plan.py runtime "$planjson" > "$summary"
           cat "$summary" | tee -a "$GITHUB_STEP_SUMMARY"
+          activation=$(grep '^reports_active' "$summary")
+          if [[ ! "$PREVIEW_REPORTS_ACTIVE" =~ ^(true|false)$ || "$activation" != "reports_active=$PREVIEW_REPORTS_ACTIVE" ]]; then
+            echo 'Reports activation differs from the checked preview; refusing apply.' >&2
+            exit 1
+          fi
           if [[ "$(tail -n 1 "$summary")" != "$PREVIEW_ACTIONS" ]]; then
             echo 'Runtime action counts changed since approval; refusing apply.' | tee -a "$GITHUB_STEP_SUMMARY" >&2
             exit 1
@@ -611,7 +618,7 @@ jobs:
           fi
           printf 'Passes unauthenticated route: HTTP %s (enabled=%s)\n' "$status" "$enabled" | tee -a "$GITHUB_STEP_SUMMARY"
           printf 'Passes serving revision: %s\nPasses origin: %s\n' "$revision" "$origin" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Verify reports service stays disabled
+      - name: Verify reports service and routes
         if: steps.freshness.outputs.deploy == 'true' && env.TF_VAR_reports_provisioned == 'true'
         shell: bash
         env:
@@ -620,8 +627,9 @@ jobs:
         run: |
           set -euo pipefail
           root=collector/terraform/runtime
-          [[ "$(terraform -chdir="$root" output -raw hosted_reports_publish_accepted)" == false ]]
-          [[ "$(terraform -chdir="$root" output -raw hosted_reports_views_accepted)" == false ]]
+          publish="$(terraform -chdir="$root" output -raw hosted_reports_publish_accepted)"
+          views="$(terraform -chdir="$root" output -raw hosted_reports_views_accepted)"
+          [[ "$publish" =~ ^(true|false)$ && "$views" =~ ^(true|false)$ ]]
           service="$(gcloud run services describe stoop-reports --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
           revision="$(jq -er '.status.latestReadyRevisionName | select(type == "string" and length > 0)' <<< "$service")"
           [[ "$revision" =~ ^stoop-reports-[a-z0-9-]+$ && "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -634,22 +642,49 @@ jobs:
           ' <<< "$service" >/dev/null
           details="$(gcloud run revisions describe "$revision" --project "$METRICS_GCP_PROJECT" --region us-central1 --format=json)"
           expected="us-central1-docker.pkg.dev/$METRICS_GCP_PROJECT/collector/stoop-metrics@$IMAGE_DIGEST"
-          jq -e --arg image "$expected" '.spec.containers | length == 1 and .[0].image == $image' <<< "$details" >/dev/null
+          jq -e --arg image "$expected" --arg publish "$publish" --arg views "$views" '
+            .spec.containers | length == 1 and .[0].image == $image and
+            ([.[0].env[] | select(.name == "PUBLISH_ACCEPTED").value] == [$publish]) and
+            ([.[0].env[] | select(.name == "VIEWS_ACCEPTED").value] == [$views])
+          ' <<< "$details" >/dev/null
           origin="$(terraform -chdir="$root" output -raw hosted_reports_uri)"
           [[ "$origin" =~ ^https://stoop-reports-[a-z0-9.-]+\.run\.app$ ]]
           headers="$(mktemp "$RUNNER_TEMP/reports-headers.XXXXXXXX")"
           trap 'rm -f "$headers"' EXIT
-          for target in "$origin" "https://${METRICS_GCP_PROJECT}-reports.web.app"; do
-            status="$(curl --silent --show-error --max-time 20 -X POST -D "$headers" -o /dev/null -w '%{http_code}' "$target/v1/runs")"
-            [[ "$status" == 410 ]] || { echo 'Reports publish route was not disabled.' >&2; exit 1; }
-            grep -qi '^cache-control: no-store' "$headers"
-            for path in / /example/example /github/example/example; do
-              status="$(curl --silent --show-error --max-time 20 -D "$headers" -o /dev/null -w '%{http_code}' "$target$path")"
-              [[ "$status" == 410 ]] || { echo 'Reports view route was not disabled.' >&2; exit 1; }
-              grep -qi '^cache-control: no-store' "$headers"
-            done
+          targets=("$origin" "https://${METRICS_GCP_PROJECT}-reports.web.app")
+          if [[ "$publish" == true || "$views" == true ]]; then
+            targets+=("https://reports.stoop.build")
+          fi
+          probe() {
+            local method=$1 path=$2 expected=$3 location=${4:-} status
+            # Ignore curlrc and never follow redirects: the login endpoint writes a nonce.
+            status="$(curl -q --silent --max-time 20 -X "$method" -D "$headers" -o /dev/null -w '%{http_code}' "$target$path")"
+            [[ "$status" == "$expected" ]] || { echo "Unexpected reports response: $method $path HTTP $status" >&2; exit 1; }
+            awk -v location="$location" '
+              { sub(/\r$/, "") }
+              tolower($0) ~ /^cache-control:/ && tolower($0) ~ /[:,][ \t]*no-store[ \t]*(,|$)/ { private_cache = 1 }
+              tolower($0) ~ /^location:/ { sub(/^[^:]+:[ \t]*/, ""); redirects++; destination = $0 }
+              END { exit !(private_cache && redirects+0 == (location != "") && destination == location) }
+            ' "$headers" || { echo "Unexpected reports headers: $method $path" >&2; exit 1; }
+          }
+          for target in "${targets[@]}"; do
+            if [[ "$publish" == true ]]; then
+              probe POST /v1/runs 401
+            else
+              probe POST /v1/runs 410
+            fi
+            if [[ "$views" == true ]]; then
+              probe GET / 200
+              probe GET /github/example/example 308 /example/example
+              probe GET /example/example 302 '/auth/login?return=%2Fexample%2Fexample'
+              probe GET /example/example/data.json 401
+            else
+              for path in / /github/example/example /example/example /example/example/data.json; do
+                probe GET "$path" 410
+              done
+            fi
           done
-          echo 'Reports disabled routes returned HTTP 410 with no-store on direct and Hosting origins.' >> "$GITHUB_STEP_SUMMARY"
+          printf 'Reports routes checked on %d origins (publish=%s, views=%s).\n' "${#targets[@]}" "$publish" "$views" >> "$GITHUB_STEP_SUMMARY"
       - name: Publish deployment outputs
         id: publish
         shell: bash

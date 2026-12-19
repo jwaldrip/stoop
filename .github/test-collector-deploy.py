@@ -62,6 +62,7 @@ class WorkflowTest(unittest.TestCase):
             STOOP_PASSES_PROVISIONED="false",
             STOOP_PASSES_ENABLED="false",
             TF_VAR_reports_provisioned="false",
+            PREVIEW_REPORTS_ACTIVE="false",
             TF_VAR_reports_owners="",
             MOCK_HEAD=NEW,
             MOCK_APIS="run.googleapis.com",
@@ -267,6 +268,12 @@ esac
         self.assertFalse(marker.exists())
         self.assertIn("changed since approval", result.stderr)
         matching = "actions: create=5, update=0, replace=0, delete=0, no-op=0"
+        for activation in ("true", "", "unknown"):
+            result = self.run_step("Apply runtime plan", **variables, PREVIEW_ACTIONS=matching,
+                                   PREVIEW_REPORTS_ACTIVE=activation)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(marker.exists())
+            self.assertIn("Reports activation differs", result.stderr)
         result = self.run_step("Apply runtime plan", **(variables | {"PREVIEW_ACTIONS": matching}))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(marker.exists())
@@ -480,9 +487,10 @@ esac
                           "TF_VAR_reports_owners": "1,2",
                           "RUNNER_TEMP": str(temp), "GITHUB_STEP_SUMMARY": str(self.directory / "step-summary")}
 
-        def preview(value, reports="false"):
+        def preview(value, reports="false", root="runtime"):
             calls.unlink(missing_ok=True)
-            return subprocess.run(["bash", "collector/scripts/plan-readonly.sh", "runtime"], cwd=repo,
+            self.output.unlink(missing_ok=True)
+            return subprocess.run(["bash", "collector/scripts/plan-readonly.sh", root], cwd=repo,
                                   env=env | {"STOOP_PASSES_PROVISIONED": value, "STOOP_PASSES_ENABLED": value, "TF_VAR_reports_provisioned": reports},
                                   capture_output=True, text=True, timeout=20, check=False)
 
@@ -492,6 +500,7 @@ esac
                     result = preview(value, reports)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assert_boolean_var_files(calls, value, count=1, reports=reports == "true", enabled=value == "true")
+                    self.assertIn("reports_active=false\n", self.output_text())
                     self.assertEqual(list(temp.iterdir()), [])
         invalid = preview("false", "False")
         self.assertNotEqual(invalid.returncode, 0)
@@ -504,6 +513,38 @@ esac
                 self.assertIn("Invalid passes provisioning switch.", result.stderr)
                 self.assertFalse(calls.exists())
                 self.assertEqual(list(temp.iterdir()), [])
+
+        gate = repo / "collector/scripts/check-domain-ready.sh"
+        gate.write_text('#!/bin/bash\nprintf "%s\\n" "$*" >> "$GATE_CALLS"\nexit "$GATE_RC"\n')
+        gate.chmod(0o755)
+        log = self.directory / "gate-calls"
+        env.update(GATE_CALLS=str(log), GATE_RC="0")
+        guard = repo / "collector/terraform/check-plan.py"
+        def mock_summary(state):
+            guard.write_text(f"print({state!r})\nprint('actions: create=0, update=0, replace=0, delete=0, no-op=0')\n")
+
+        mock_summary("")
+        result = preview("false", root="bootstrap")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("reports_active", self.output_text())
+        for state in ("", "reports_active=yes", "reports_active=false\nreports_active=false",
+                      "reports_active=true\nreports_active=false", "reports_active=true "):
+            with self.subTest(state=state):
+                mock_summary(state)
+                self.assertNotEqual(preview("false", "true").returncode, 0)
+                self.assertFalse(self.output.exists())
+        self.assertFalse(log.exists())
+        mock_summary("reports_active=true")
+        for rc in ("1", "0"):
+            env["GATE_RC"] = rc
+            result = preview("false", "true")
+            self.assertEqual(result.returncode, int(rc), result.stderr)
+            self.assertEqual(log.read_text(), "stoop-example reports\n")
+            log.unlink()
+            if rc == "0":
+                self.assertIn("reports_active=true\n", self.output_text())
+            else:
+                self.assertFalse(self.output.exists())
 
     def test_plan_and_proof_contract(self):
         self.assertEqual(
@@ -1348,8 +1389,8 @@ fi
         old = script.replace(marker, '[[ "$(curl --silent --show-error --max-time 20 -o /dev/null -w \'%{http_code}\' "$origin/healthz")" == 200 ]]\n' + marker, 1)
         self.assertNotEqual(run(script=old).returncode, 0)
 
-    def test_reports_verification_checks_both_disabled_routes(self):
-        name = "Verify reports service stays disabled"
+    def test_reports_verification_checks_applied_routes(self):
+        name = "Verify reports service and routes"
         revision = "stoop-reports-00001-abc"
         digest = "sha256:" + "c" * 64
         image = f"us-central1-docker.pkg.dev/stoop-example/collector/stoop-metrics@{digest}"
@@ -1357,46 +1398,100 @@ fi
                    "status": {"latestReadyRevisionName": revision, "latestCreatedRevisionName": revision,
                               "conditions": [{"type": "Ready", "status": "True"}],
                               "traffic": [{"percent": 100, "revisionName": revision}]}}
-        described = {"spec": {"containers": [{"image": image}]}}
         self._fake("terraform", r'''#!/usr/bin/env bash
 set -eu
 case "$*" in
-  *hosted_reports_publish_accepted|*hosted_reports_views_accepted) printf false ;;
+  *hosted_reports_publish_accepted) printf %s "$PUBLISH" ;;
+  *hosted_reports_views_accepted) printf %s "$VIEWS" ;;
   *hosted_reports_uri) printf 'https://stoop-reports-test.a.run.app' ;;
   *) exit 9 ;;
 esac
 ''')
         self._fake("curl", r'''#!/usr/bin/env bash
 set -eu
-url="" headers=""
+url="" headers="" method=GET
+[[ $1 == -q ]]
 while [[ $# -gt 0 ]]; do
-  case "$1" in -D) headers=$2; shift ;; http*) url=$1 ;; esac
+  case "$1" in
+    -D) headers=$2; shift ;;
+    -X) method=$2; shift ;;
+    -L|--location*|-d|--data*|-H|--header) exit 91 ;;
+    http*) url=$1 ;;
+  esac
   shift
 done
-printf '%s\n' "$url" >> "$CURL_URLS"
-printf 'HTTP/2 410\r\ncache-control: no-store\r\n\r\n' > "$headers"
-if [[ "$url" == *"$BAD_PATH" && -n "$BAD_PATH" ]]; then printf 200; else printf 410; fi
+printf '%s %s\n' "$method" "$url" >> "$CURL_URLS"
+path=${url#https://}; path=/${path#*/}
+status=410 location=""
+if [[ $path == /v1/runs ]]; then
+  if [[ $PUBLISH == true ]]; then status=401; fi
+elif [[ $VIEWS == true ]]; then
+  case "$path" in
+    /) status=200 ;;
+    /github/example/example) status=308; location=/example/example ;;
+    /example/example) status=302; location='/auth/login?return=%2Fexample%2Fexample' ;;
+    /example/example/data.json) status=401 ;;
+    *) exit 92 ;;
+  esac
+fi
+cache=no-store
+if [[ $url == "$BAD_URL" ]]; then
+  case "$FAULT" in
+    status) status=503 ;;
+    cache) cache=no-store-invalid ;;
+    redirect) location=//other.invalid/private ;;
+    duplicate) location=$location$'\r\nLocation: //other.invalid/private' ;;
+    network) exit 7 ;;
+  esac
+fi
+printf 'HTTP/2 %s\r\ncache-control: %s\r\n' "$status" "$cache" > "$headers"
+if [[ -n "$location" ]]; then printf 'Location: %s\r\n' "$location" >> "$headers"; fi
+printf '%s' "$status"
 ''')
         urls = self.directory / "reports-urls"
         env = self.env | {
-            "MOCK_SERVICE": json.dumps(service), "MOCK_REVISION": json.dumps(described),
+            "MOCK_SERVICE": json.dumps(service), "BAD_URL": "", "FAULT": "status",
             "IMAGE_DIGEST": digest, "RUNNER_TEMP": str(self.directory),
-            "GITHUB_STEP_SUMMARY": str(self.directory / "summary"), "CURL_URLS": str(urls), "BAD_PATH": "",
+            "GITHUB_STEP_SUMMARY": str(self.directory / "summary"), "CURL_URLS": str(urls),
         }
-        def run(**changes):
-            return subprocess.run(["bash", "-c", step_script(name)], cwd=ROOT, env=env | changes,
-                                  capture_output=True, text=True, timeout=10, check=False)
-        result = run()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        requested = urls.read_text().splitlines()
-        origins = ("https://stoop-reports-test.a.run.app", "https://stoop-example-reports.web.app")
-        paths = ("/v1/runs", "/", "/example/example", "/github/example/example")
-        self.assertCountEqual(requested, [origin + path for origin in origins for path in paths])
-        self.assertFalse(any("reports.stoop.build" in url for url in requested))
-        for origin in origins:
-            for path in paths:
-                with self.subTest(origin=origin, path=path):
-                    self.assertNotEqual(run(BAD_PATH=origin + path).returncode, 0)
+        def run(publish="false", views="false", **changes):
+            urls.unlink(missing_ok=True)
+            flags = [{"name": "PUBLISH_ACCEPTED", "value": publish}, {"name": "VIEWS_ACCEPTED", "value": views}]
+            described = {"spec": {"containers": [{"image": image, "env": flags}]}}
+            state = {"PUBLISH": publish, "VIEWS": views, "MOCK_REVISION": json.dumps(described)}
+            result = self.run_step(name, **(env | state | changes))
+            self.assertNotIn("other.invalid", result.stdout + result.stderr)
+            return result
+
+        custom = "https://reports.stoop.build"
+        direct = "https://stoop-reports-test.a.run.app"
+        paths = ("/v1/runs", "/", "/example/example", "/github/example/example", "/example/example/data.json")
+        for publish in ("false", "true"):
+            for views in ("false", "true"):
+                origins = [direct, "https://stoop-example-reports.web.app"]
+                if "true" in (publish, views):
+                    origins.append(custom)
+                result = run(publish, views)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertCountEqual(urls.read_text().splitlines(), [
+                    ("POST " if path == "/v1/runs" else "GET ") + origin + path
+                    for origin in origins for path in paths])
+                if publish == views:
+                    for origin in origins:
+                        for path in paths:
+                            with self.subTest(origin=origin, path=path, publish=publish):
+                                self.assertNotEqual(run(publish, views, BAD_URL=origin + path).returncode, 0)
+        for path in ("/github/example/example", "/example/example"):
+            for fault in ("redirect", "duplicate"):
+                self.assertNotEqual(run(views="true", BAD_URL=custom + path, FAULT=fault).returncode, 0)
+        for state in ("false", "true"):
+            for fault in ("cache", "network", "redirect"):
+                self.assertNotEqual(run(state, state, BAD_URL=direct + "/", FAULT=fault).returncode, 0)
+        for changes in ({"PUBLISH": "yes"}, {"VIEWS": ""}, {"VIEWS": "true"}, {"PUBLISH": "true"},
+                        {"GITHUB_SHA": OLD}, {"IMAGE_DIGEST": "sha256:" + "d" * 64},
+                        {"MOCK_SERVICE": json.dumps(service).replace('"percent": 100', '"percent": 99')}):
+            self.assertNotEqual(run(**changes).returncode, 0)
+            self.assertFalse(urls.exists())
 
     def test_domain_readiness_tests_detect_a_weakened_gate(self):
         source = (ROOT / "collector/scripts/check-domain-ready.sh").read_text()
