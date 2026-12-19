@@ -183,6 +183,10 @@ run "hosted_repository_upload_limits" {
     error_message = "Each approved hosted repository must have its own 50 GB upload allowance."
   }
   assert {
+    condition     = module.passes[0].requests_per_second_env == "30"
+    error_message = "The managed pass service must refill 30 requests per second per repository."
+  }
+  assert {
     condition     = module.passes[0].idle_days_env == "5"
     error_message = "The hosted pass service must apply the five-day inactivity policy."
   }

@@ -29,6 +29,7 @@ type config struct {
 	project, database, bucket, origin, account, port string
 	enabled, sealed                                  bool
 	idle                                             time.Duration
+	requestsPerSecond                                int
 	repositories                                     map[string]int64
 	providers                                        ciauth.Config
 }
@@ -111,6 +112,13 @@ func readConfig() (config, error) {
 			return config{}, errors.New("invalid sealed switch")
 		}
 	}
+	c.requestsPerSecond = 10
+	if raw, ok := os.LookupEnv("PASSES_REQUESTS_PER_SECOND"); ok {
+		c.requestsPerSecond, err = strconv.Atoi(raw)
+		if err != nil || c.requestsPerSecond < 1 || c.requestsPerSecond > 30 {
+			return config{}, errors.New("invalid pass request rate")
+		}
+	}
 	c.idle = passes.Retention
 	if raw, ok := os.LookupEnv("PASSES_IDLE_DAYS"); ok {
 		days, err := strconv.Atoi(raw)
@@ -169,7 +177,7 @@ func run() error {
 	}
 	handler := &passes.Handler{
 		Enabled: cfg.enabled, Sealed: cfg.sealed, Idle: cfg.idle, Verifier: verifier,
-		Index: &passes.Firestore{Client: db}, Allowlist: cfg.repositories,
+		Index: &passes.Firestore{Client: db, RequestsPerSecond: cfg.requestsPerSecond}, Allowlist: cfg.repositories,
 		Blobs: &passes.GCS{Client: objects, Bucket: cfg.bucket, ServiceAccount: cfg.account, IAM: iam, Sealed: cfg.sealed, Idle: cfg.idle},
 	}
 	server := &http.Server{Addr: net.JoinHostPort("", cfg.port), Handler: handler, ReadHeaderTimeout: 2 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10, ErrorLog: log.New(io.Discard, "", 0), DisableGeneralOptionsHandler: true}
