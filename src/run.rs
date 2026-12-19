@@ -2022,6 +2022,8 @@ pub(crate) struct Report {
     pub(crate) full: bool,
     pub(crate) lookup_ms: u64,
     pub(crate) command_ms: u64,
+    /// A plain execution before comparison. Only the CI log uses this clock.
+    pub(crate) unmeasured_command_ms: Option<u64>,
     pub(crate) dropped: usize,
     pub(crate) reason: String,
     pub(crate) reason_code: &'static str,
@@ -2041,7 +2043,7 @@ pub(crate) enum LaunchState {
 }
 
 #[cfg(unix)]
-type PassPreflight = Option<(String, Result<(), (String, String)>)>;
+type PassPreflight = Option<(String, Result<crate::pass::CandidatePage, (String, String)>)>;
 
 #[derive(Default)]
 struct Runtime {
@@ -2064,6 +2066,8 @@ struct Runtime {
     pass_preflight: PassPreflight,
     #[cfg(unix)]
     pass_preflight_started: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    hosted_snapshot: Option<blake3::Hash>,
     peer_stopped: bool,
     compared: bool,
     command_duration_ms: Option<u64>,
@@ -2778,6 +2782,13 @@ fn run_internal(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
                 _ => Measure::None,
             }
         };
+    } else if measure_allowed && !explain && runtime.launched && runtime.lookup_timed_out {
+        // A whole-lookup deadline precedes comparison. Keep it out of the metrics counters.
+        runtime.report.unmeasured_command_ms = Some(
+            runtime
+                .command_duration_ms
+                .unwrap_or(runtime.report.command_ms),
+        );
     }
     outcome.report = runtime.report;
     outcome
@@ -3722,10 +3733,9 @@ fn run_core(mut o: Opts, explain: bool, enable_hooks: bool) -> Outcome {
             runtime.report.reason = "lookup timed out".into();
             runtime.report.reason_code = "other";
         });
-        if explain {
-            eprintln!("stoop: lookup for {key} passed STOOP_LOOKUP_TIMEOUT ({lookup_seconds}s); would run it plainly");
-        } else {
-            eprintln!("stoop: lookup for {key} passed STOOP_LOOKUP_TIMEOUT ({lookup_seconds}s); running it plainly");
+        if !o.quiet {
+            let action = if explain { "would run" } else { "running" };
+            eprintln!("stoop: lookup for {key} passed STOOP_LOOKUP_TIMEOUT ({lookup_seconds}s); {action} it plainly");
         }
         return Outcome {
             status: if explain { 1 } else { plain(&o.argv, &[]) },
@@ -4378,8 +4388,6 @@ fn verify_outside_restore(
 struct LookupControl {
     abandoned: AtomicBool,
     probe: Mutex<Option<u32>>,
-    #[cfg(unix)]
-    preflight: PassPreflight,
 }
 
 // The proof digest deliberately excludes the replay log. An unavailable
@@ -4418,6 +4426,8 @@ struct SharedSource {
 
 struct LookupResult {
     lookup: Lookup,
+    #[cfg(target_os = "linux")]
+    hosted_snapshot: Option<blake3::Hash>,
     pending_restore: Option<Proof>,
     pending_log: Option<Proof>,
     remote_import: Option<Vec<u8>>,
@@ -4655,10 +4665,10 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
     #[cfg(unix)]
     let peer_deadline = Instant::now() + Duration::from_secs(30);
     #[cfg(unix)]
-    let (preflight, preflight_started) = RUNTIME.with(|runtime| {
-        let runtime = runtime.borrow();
+    let (mut preflight, preflight_started) = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
         (
-            runtime.pass_preflight.clone(),
+            runtime.pass_preflight.take(),
             runtime.pass_preflight_started,
         )
     });
@@ -4676,11 +4686,10 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
     let mut rejected = HashMap::new();
     let mut vetoed = HashMap::new();
     loop {
-        let control = Arc::new(LookupControl {
-            #[cfg(unix)]
-            preflight: preflight.clone(),
-            ..LookupControl::default()
-        });
+        // A retry after fetching a log or restoring outputs needs fresh rows.
+        #[cfg(unix)]
+        let first = preflight.take();
+        let control = Arc::new(LookupControl::default());
         let worker_control = Arc::clone(&control);
         let (send, receive) = mpsc::sync_channel(1);
         let o = cx.o.clone();
@@ -4734,6 +4743,8 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
                     &key_owned,
                     deadline,
                     &worker_control,
+                    #[cfg(unix)]
+                    first,
                     LookupRejections {
                         restore: &ignored,
                         vetoes: &prior_vetoes,
@@ -4974,6 +4985,12 @@ fn lookup_inner(cx: &RunCx<'_>, key: &str, seconds: u64, fetch_peer: bool) -> Op
             let mut runtime = runtime.borrow_mut();
             runtime.pass_unauthenticated |= result.unauthenticated;
             runtime.report.contested |= !result.contested_signatures.is_empty();
+            #[cfg(target_os = "linux")]
+            {
+                // A rejected log or output can become available without
+                // changing the index. Let the first poll retry that miss.
+                runtime.hosted_snapshot = result.hosted_snapshot.filter(|_| rejected.is_empty());
+            }
             if let Some(index) = result.lookup.hit_idx {
                 let proof = &result.lookup.proofs[index];
                 // Retain the exact blob we verified, not the local proof digest.
@@ -5235,9 +5252,8 @@ fn publish_shared(
 
 #[cfg(unix)]
 struct SharedCandidates {
-    proofs: Vec<Proof>,
-    origins: HashMap<String, SharedSource>,
-    contested: HashMap<String, crate::pass::Origin>,
+    entries: std::vec::IntoIter<crate::pass::Candidate>,
+    remaining: usize,
 }
 
 #[cfg(unix)]
@@ -5266,77 +5282,108 @@ impl std::io::Write for SharedBlobBudget<'_> {
 }
 
 #[cfg(unix)]
-fn shared_candidates(
-    client: &crate::pass::Client,
-    key: &str,
-    o: &Opts,
-    root: &Path,
-    existing: &BTreeSet<String>,
-    deadline: Option<Instant>,
-) -> Result<SharedCandidates, crate::pass::CallError> {
-    let candidates = client.candidates(key, deadline)?;
-    let mut shared = SharedCandidates {
-        proofs: Vec::new(),
-        origins: HashMap::new(),
-        contested: HashMap::new(),
-    };
-    for candidate in &candidates {
-        if let Some(origin) = &candidate.pass.contested_by {
-            shared
-                .contested
-                .insert(candidate.pass.signature.clone(), origin.clone());
+impl SharedCandidates {
+    fn new(
+        mut candidates: Vec<crate::pass::Candidate>,
+        existing: &BTreeSet<String>,
+        vetoes: &mut HashMap<String, crate::pass::Origin>,
+    ) -> Self {
+        // Never try a recording before the entire index, including vetoes,
+        // has been read. Numeric run ids are a preference, not evidence.
+        for candidate in &candidates {
+            let pass = &candidate.pass;
+            if let Some(origin) = &pass.contested_by {
+                vetoes.insert(pass.signature.clone(), origin.clone());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        candidates.retain(|candidate| {
+            let pass = &candidate.pass;
+            !vetoes.contains_key(&pass.signature)
+                && !existing.contains(&pass.signature)
+                && seen.insert(pass.proof_hash.clone())
+        });
+        candidates.sort_by_key(|candidate| {
+            let origin = &candidate.pass.origin;
+            std::cmp::Reverse((
+                origin.run_id.parse::<u128>().unwrap_or(0),
+                origin.run_attempt,
+            ))
+        });
+        Self {
+            entries: candidates.into_iter(),
+            remaining: (2 * crate::pass::MAX_BLOB_SIZE) as usize,
         }
     }
-    let mut seen = BTreeSet::new();
-    let mut remaining = (2 * crate::pass::MAX_BLOB_SIZE) as usize;
-    for candidate in candidates {
-        let pass = candidate.pass;
-        if shared.contested.contains_key(&pass.signature)
-            || existing.contains(&pass.signature)
-            || !seen.insert(pass.proof_hash.clone())
-        {
-            continue;
+
+    fn next(
+        &mut self,
+        client: &crate::pass::Client,
+        key: &str,
+        o: &Opts,
+        root: &Path,
+        deadline: Option<Instant>,
+        control: &LookupControl,
+    ) -> Result<Option<(Proof, SharedSource)>, crate::pass::CallError> {
+        let mut last_miss: Option<(String, Option<String>)> = None;
+        for candidate in &mut self.entries {
+            if control.abandoned.load(Ordering::SeqCst)
+                || deadline.is_some_and(|end| Instant::now() >= end)
+            {
+                break;
+            }
+            // Learn each path list from a verified recording. A mismatch
+            // saves a download; equality never authorizes a skip.
+            if last_miss.as_ref().is_some_and(|(id, observed)| {
+                *id == candidate.pathset.id && observed.as_ref() != Some(&candidate.content)
+            }) {
+                continue;
+            }
+            // Files can change while a download or a probe is in flight.
+            last_miss = None;
+            let pass = candidate.pass;
+            let mut blob = SharedBlobBudget {
+                bytes: Vec::new(),
+                remaining: &mut self.remaining,
+            };
+            client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
+            let Some(recording) = Proof::from_shared(&blob.bytes) else {
+                continue;
+            };
+            let proof = recording.proof;
+            if proof.created > now().saturating_add(600) {
+                continue;
+            }
+            let Some(argv) = decode_shared_argv(&proof, recording.encoded_argv) else {
+                continue;
+            };
+            if !shared_invocation_matches(o, key, &proof, &argv)
+                || proof.signature(key) != pass.signature
+            {
+                continue;
+            }
+            let Some((pathset, content)) = proof.shared_index() else {
+                continue;
+            };
+            if pathset.id != candidate.pathset.id || content != candidate.content {
+                continue;
+            }
+            let current = crate::proof::pathset_content(root, &pathset);
+            if current.as_ref() != Some(&content) {
+                last_miss = Some((pathset.id, current));
+                continue;
+            }
+            return Ok(Some((
+                proof,
+                SharedSource {
+                    origin: pass.origin,
+                    proof_hash: pass.proof_hash,
+                    output_packs: recording.output_packs,
+                },
+            )));
         }
-        let mut blob = SharedBlobBudget {
-            bytes: Vec::new(),
-            remaining: &mut remaining,
-        };
-        client.get_blob(&pass.proof_hash, &mut blob, deadline)?;
-        let Some(recording) = Proof::from_shared(&blob.bytes) else {
-            continue;
-        };
-        let proof = recording.proof;
-        if proof.created > now().saturating_add(600) {
-            continue;
-        }
-        let Some(argv) = decode_shared_argv(&proof, recording.encoded_argv) else {
-            continue;
-        };
-        if !shared_invocation_matches(o, key, &proof, &argv)
-            || proof.signature(key) != pass.signature
-        {
-            continue;
-        }
-        let Some((pathset, content)) = proof.shared_index() else {
-            continue;
-        };
-        if pathset.id != candidate.pathset.id || content != candidate.content {
-            continue;
-        }
-        if crate::proof::pathset_content(root, &pathset).as_deref() != Some(content.as_str()) {
-            continue;
-        }
-        shared.origins.insert(
-            proof.digest(),
-            SharedSource {
-                origin: pass.origin,
-                proof_hash: pass.proof_hash,
-                output_packs: recording.output_packs,
-            },
-        );
-        shared.proofs.push(proof);
+        Ok(None)
     }
-    Ok(shared)
 }
 
 fn lookup_worker(
@@ -5344,6 +5391,7 @@ fn lookup_worker(
     key: &str,
     deadline: Option<Instant>,
     control: &LookupControl,
+    #[cfg(unix)] preflight: PassPreflight,
     rejections: LookupRejections<'_>,
 ) -> LookupResult {
     let rejected = |p: &Proof| {
@@ -5376,12 +5424,12 @@ fn lookup_worker(
     #[allow(unused_mut)]
     let mut unavailable = false;
     #[cfg(unix)]
-    let mut shared_state =
+    let mut first_page = None;
+    #[cfg(unix)]
+    let pass_client =
         if !cx.explain && cx.hook.is_none() && !cx.bypass && (o.key.is_none() || o.shell_key) {
             crate::pass::Client::configured().and_then(|client| {
-                let admission = control
-                    .preflight
-                    .clone()
+                let admission = preflight
                     .filter(|(preflight_key, _)| preflight_key == key)
                     .map(|(_, result)| result)
                     .unwrap_or_else(|| {
@@ -5390,7 +5438,10 @@ fn lookup_worker(
                             .map_err(|error| (error.code, error.message))
                     });
                 match admission {
-                    Ok(()) => Some(client),
+                    Ok(page) => {
+                        first_page = Some(page);
+                        Some(client)
+                    }
                     Err((code, message)) => {
                         unauthenticated = code == "unauthenticated";
                         unavailable = !unauthenticated;
@@ -5405,7 +5456,9 @@ fn lookup_worker(
             None
         };
     #[cfg(unix)]
-    let pass_client = shared_state.clone();
+    let mut shared: Option<SharedCandidates> = None;
+    #[cfg(target_os = "linux")]
+    let mut hosted_snapshot = None;
     let refused = !unauthenticated && store.is_refused(key).unwrap_or(true);
     let bypass = cx.bypass || refused || unauthenticated || unavailable;
     let explain = cx.explain;
@@ -5416,6 +5469,8 @@ fn lookup_worker(
         Ok(ignore) => ignore.patterns(),
         Err(error) => {
             return LookupResult {
+                #[cfg(target_os = "linux")]
+                hosted_snapshot: None,
                 lookup: Lookup {
                     proofs: Vec::new(),
                     hit_idx: None,
@@ -5445,6 +5500,8 @@ fn lookup_worker(
             Ok(proofs) => proofs,
             Err(error) => {
                 return LookupResult {
+                    #[cfg(target_os = "linux")]
+                    hosted_snapshot: None,
                     lookup: Lookup {
                         proofs: Vec::new(),
                         hit_idx: None,
@@ -5484,6 +5541,7 @@ fn lookup_worker(
     let current_view = std::cell::OnceCell::new();
     #[cfg(unix)]
     let check_invocation = crate::outputs_relay::Client::peer().is_some() && cx.hook.is_none();
+    let mut start = 0;
     loop {
         why = if refused {
             "proof refused after failed command".into()
@@ -5495,7 +5553,7 @@ fn lookup_worker(
         pending_restore = None;
         pending_log = None;
         let mut nearest = None;
-        for (i, p) in proofs.iter().enumerate() {
+        for (i, p) in proofs.iter().enumerate().skip(start) {
             if p.command_identity != o.identity {
                 if nearest.is_none() {
                     why = "command identity changed".into();
@@ -5953,21 +6011,34 @@ fn lookup_worker(
         }
         #[cfg(unix)]
         if !bypass && !unavailable && !unauthenticated && hit_idx.is_none() {
-            if let Some(client) = shared_state.take() {
-                let existing = proofs.iter().map(|proof| proof.signature(key)).collect();
-                match shared_candidates(&client, key, o, root, &existing, deadline) {
-                    Ok(shared) => {
-                        vetoes.extend(shared.contested);
-                        proofs.retain(|proof| !vetoes.contains_key(&proof.signature(key)));
-                        proofs.extend(
-                            shared
-                                .proofs
-                                .into_iter()
-                                .filter(|proof| !vetoes.contains_key(&proof.signature(key))),
-                        );
-                        shared_origins = shared.origins;
+            if let Some(client) = &pass_client {
+                let next = (|| {
+                    if let Some(first) = first_page.take() {
+                        let rows = client.candidates_from(key, first, deadline)?;
+                        #[cfg(target_os = "linux")]
+                        {
+                            hosted_snapshot = Some(peer::race::snapshot(&rows));
+                        }
+                        let existing = proofs.iter().map(|p| p.signature(key)).collect();
+                        shared = Some(SharedCandidates::new(rows, &existing, &mut vetoes));
+                        proofs.retain(|p| !vetoes.contains_key(&p.signature(key)));
+                    }
+                    match &mut shared {
+                        Some(cursor) => cursor.next(client, key, o, root, deadline, control),
+                        None => Ok(None),
+                    }
+                })();
+                match next {
+                    Ok(Some((proof, source))) => {
+                        // Only compare the newly available recording. All earlier
+                        // candidates have already failed this worker's checks.
+                        start = proofs.len();
+                        probe_now = None;
+                        shared_origins.insert(proof.digest(), source);
+                        proofs.push(proof);
                         continue;
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         unauthenticated = error.code == "unauthenticated";
                         unavailable = !unauthenticated;
@@ -6037,6 +6108,7 @@ fn lookup_worker(
         }
         match merge_remote_proofs(key, &bytes, &mut proofs) {
             Ok(true) => {
+                start = 0;
                 if !no_record {
                     remote_import = Some(bytes);
                 }
@@ -6049,6 +6121,8 @@ fn lookup_worker(
         }
     }
     LookupResult {
+        #[cfg(target_os = "linux")]
+        hosted_snapshot: hosted_snapshot.filter(|_| !unavailable && !unauthenticated),
         lookup: Lookup {
             proofs,
             hit_idx,
@@ -9692,11 +9766,15 @@ mod tests {
                 }
             });
             let client = crate::pass::Client::for_test(socket);
-            let result =
-                shared_candidates(&client, key, &opts, &root, &BTreeSet::new(), None).unwrap();
+            let mut vetoes = HashMap::new();
+            let rows = client.candidates(key, None).unwrap();
+            let mut cursor = SharedCandidates::new(rows, &BTreeSet::new(), &mut vetoes);
+            let result = cursor
+                .next(&client, key, &opts, &root, None, &LookupControl::default())
+                .unwrap();
             server.join().unwrap();
             std::fs::remove_dir_all(root).unwrap();
-            (result.proofs.len(), result.contested.len())
+            (usize::from(result.is_some()), vetoes.len())
         }
 
         let plain_argv = vec![OsString::from("echo"), OsString::from("ok")];

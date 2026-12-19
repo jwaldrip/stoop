@@ -8,6 +8,33 @@ pub(crate) mod plan;
 mod setup;
 mod verify;
 
+// GitHub supplies start and finish timestamps even when a job never
+// acquired a runner. A missing steps list or missing runner id is inconclusive.
+pub(crate) fn cancelled_before_assignment(job: &serde_json::Value) -> bool {
+    if job["status"] != "completed"
+        || job["conclusion"] != "cancelled"
+        || !job["steps"].as_array().is_some_and(Vec::is_empty)
+    {
+        return false;
+    }
+    // Older rows can omit the names and group when runner_id is null.
+    // The zero sentinel needs all three fields to confirm no assignment.
+    let allow_missing = match job.get("runner_id") {
+        Some(serde_json::Value::Null) => true,
+        Some(id) if id.as_u64() == Some(0) => false,
+        _ => return false,
+    };
+    let unnamed = |key: &str| match job.get(key) {
+        Some(name) => name.is_null() || name.as_str() == Some(""),
+        None => allow_missing,
+    };
+    let no_group = match job.get("runner_group_id") {
+        Some(id) => id.is_null() || id.as_u64() == Some(0),
+        None => allow_missing,
+    };
+    no_group && unnamed("runner_name") && unnamed("runner_group_name")
+}
+
 pub(crate) fn cmd(args: &[std::ffi::OsString]) -> i32 {
     match args.split_first() {
         Some((sub, rest)) if sub == "setup" => setup::cmd(rest),

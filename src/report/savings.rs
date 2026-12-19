@@ -425,13 +425,14 @@ fn reconcile(run: &Value, repo: &str) -> Result<(Value, Option<Value>), String> 
             conflicts += 1;
             continue;
         }
-        if !trusted || !matches!(state, "active" | "shadow") {
-            conflicts += 1;
+        // An interrupted planner can leave a list of ordinary dispatches.
+        // They still disqualify colliding proposals, but claim no savings
+        // and don't conflict just because the planner never finished.
+        if first["decision"] == "run" && first["would_skip"] == false {
             continue;
         }
-        // Run-only jobs can share the empty command set's key. They still
-        // disqualify a colliding proposal, but claim no savings themselves.
-        if first["would_skip"] != true {
+        if !trusted || !matches!(state, "active" | "shadow") || first["would_skip"] != true {
+            conflicts += 1;
             continue;
         }
         if names.get(name.as_str()).copied().unwrap_or(0) > 1
@@ -683,6 +684,25 @@ mod tests {
     }
 
     #[test]
+    fn measured_plain_work_blocks_a_claimed_omission_without_booking_savings() {
+        let mut data = report();
+        data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id":11,"name":"Different job","family":"another","conclusion":"success","coverage":"complete",
+            "commands":[{"key":"cmd-a","decision":"run","reason":"other",
+                "source":"measured","ms":13,"without_ms":13,"with_ms":13}],
+            "totals":{"commands":1,"untraced":1,"command_ms":12,"saved_ms":0}
+        }));
+        let savings = calc(&mut data);
+        assert_eq!(savings["realized_ms"], 0);
+        assert_eq!(savings["unknown"], 0);
+        assert_eq!(savings["conflicts"], 1);
+        assert_eq!(
+            data["runs"][0]["comparison"],
+            json!({"without_ms":13,"with_ms":13,"matched":1,"unmatched":0})
+        );
+    }
+
+    #[test]
     fn comparison_rejects_partial_and_out_of_bounds_pairs() {
         for command in [
             json!({"key":"x","with_ms":1}),
@@ -765,6 +785,26 @@ mod tests {
         let s = calc(&mut r);
         assert_eq!(s["unverified"], 1);
         assert_eq!(s["planner_ms"], 0);
+    }
+    #[test]
+    fn a_cancelled_planner_cannot_claim_savings_or_conflict_with_ordinary_runs() {
+        let mut data = report();
+        data["runs"][0]["jobs"][0]["conclusion"] = json!("cancelled");
+        data["runs"][0]["jobs"][0]["coverage"] = json!("partial");
+        let mut dispatch = leg();
+        dispatch["decision"] = json!("run");
+        dispatch["would_skip"] = json!(false);
+        dispatch["commands"] = Value::Null;
+        dispatch["log"] = Value::Null;
+        data["runs"][0]["plan"]["entries"] = json!([dispatch]);
+        let ordinary = calc(&mut data);
+        assert_eq!(ordinary["conflicts"], 0);
+        assert_eq!(ordinary["realized_ms"], 0);
+        assert_eq!(ordinary["unknown"], 1);
+        data["runs"][0]["plan"]["entries"][0] = leg();
+        let claimed = calc(&mut data);
+        assert_eq!(claimed["conflicts"], 1);
+        assert_eq!(claimed["realized_ms"], 0);
     }
     #[test]
     fn execution_conflicts_across_family_and_keeps_actual_savings() {

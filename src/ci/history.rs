@@ -636,25 +636,6 @@ fn sha(v: &Value) -> Result<String, String> {
     Ok(s.to_ascii_lowercase())
 }
 
-// Older rows can omit the names and group when runner_id is null. A zero
-// sentinel needs all three fields, and neither form can contradict an assignment.
-fn unassigned(job: &Value) -> bool {
-    let allow_missing = match job.get("runner_id") {
-        Some(Value::Null) => true,
-        Some(id) if id.as_u64() == Some(0) => false,
-        _ => return false,
-    };
-    let unnamed = |key: &str| match job.get(key) {
-        Some(name) => name.is_null() || name.as_str() == Some(""),
-        None => allow_missing,
-    };
-    let no_group = match job.get("runner_group_id") {
-        Some(id) => id.is_null() || id.as_u64() == Some(0),
-        None => allow_missing,
-    };
-    no_group && unnamed("runner_name") && unnamed("runner_group_name")
-}
-
 fn trusted_pr_actor(run: &Value) -> bool {
     let eligible = |actor: &Value| {
         text(actor, "login")
@@ -919,11 +900,7 @@ where
                         && job_conclusion == "success"
                         && steps_success
                         && !step_names.is_empty();
-                    let inert = attempt == 1
-                        && status == "completed"
-                        && job_conclusion == "cancelled"
-                        && steps.is_empty()
-                        && unassigned(job);
+                    let inert = attempt == 1 && super::cancelled_before_assignment(job);
                     all_idle &= inert;
                     out.push(PastJob {
                         run_id: id,

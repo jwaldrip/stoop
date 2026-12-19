@@ -42,7 +42,18 @@
   // The page's own path: owner and repository, behind "/github" (in any case) when the owner's name is
   // one the service keeps for itself, then a run attempt for a run page.
   const PAGE = /^(\/[Gg][Ii][Tt][Hh][Uu][Bb])?\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\/runs\/([0-9]+)\/attempts\/([0-9]+))?$/;
-  const NUMBER = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$/;
+  // Energy and carbon come from two averages, never from a measurement or the reader. The sources are
+  // cited without a scheme, since the script names no outside address:
+  // - GitHub's standard private Linux runner has 2 vCPUs
+  //   (docs.github.com/en/actions/reference/runners/github-hosted-runners).
+  // - Cloud Carbon Footprint's Azure averages are 0.78 W per vCPU at the least and 3.76 W at the most, with
+  //   a PUE of 1.185 (www.cloudcarbonfootprint.org/docs/methodology/). At an illustrative half load that is
+  //   2 × (0.78 + 0.5 × (3.76 − 0.78)) × 1.185 = 5.38 W, so 5.4 W: compute only, with no memory figure
+  //   added, so nothing is counted twice.
+  // - The grid is Ember's 2025 world lifecycle intensity of electricity, 458.29 g CO2e per kWh, as
+  //   published by Our World in Data (ourworldindata.org/grapher/carbon-intensity-electricity), so 460.
+  const ENERGY_W = 5.4;
+  const GRID_G = 460;
 
   const EVENT_TEXT = {
     push: "Push", pull_request: "Pull request", pull_request_target: "Pull request target", merge_group: "Merge group",
@@ -130,6 +141,7 @@
   const count = (n) => numbers.format(n);
   const plural = (n, one, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;
   const decimal = (v, digits) => new Intl.NumberFormat("en-US", { maximumFractionDigits: digits }).format(v);
+  const sig = (v, digits) => new Intl.NumberFormat("en-US", { maximumSignificantDigits: digits }).format(v);
   const exact = (ms) => `${count(ms)} ms`;
   function dur(ms) {
     if (ms === 0) return "0 s";
@@ -141,7 +153,8 @@
     const m = Math.round(s / 60);
     return m % 60 ? `${count(Math.floor(m / 60))} h ${m % 60} m` : `${count(m / 60)} h`;
   }
-  const hoursOf = (ms) => decimal(ms / HOUR_MS, ms > 0 && ms < 36000 ? 6 : 4);
+  // Under a hundredth of an hour, three significant figures, so a positive time never reads as 0 h.
+  const hoursOf = (ms) => (ms > 0 && ms < 36000 ? sig(ms / HOUR_MS, 3) : decimal(ms / HOUR_MS, 4));
   const usd = (v) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: v > 0 && v < 1 ? 4 : 2 }).format(v);
   // Millionths of a dollar, as dollars: cents from a dollar up, finer below so a small figure is not 0.
   // A positive estimate never shows as zero: under a hundredth of a cent reads as less than that.
@@ -153,8 +166,15 @@
     return p > 0 && p < 1 ? "<1%" : `${Math.round(p)}%`;
   };
   const microsText = (micros) => `${count(micros)} millionths of a US dollar`;
-  const kwh = (v) => `${decimal(v, v > 0 && v < 1 ? 4 : 2)} kWh`;
-  const grams = (v) => (v >= 1000 ? `${decimal(v / 1000, 2)} kg CO2e` : `${decimal(v, v > 0 && v < 10 ? 2 : 0)} g CO2e`);
+  // Energy and carbon rest on averages, so two significant figures after "about". A positive figure too
+  // small to show reads as less than the smallest one shown, never as zero; a measured zero stays 0.
+  // No-break spaces keep each figure on one line, its number with its unit.
+  const kwhText = (v) => (v === 0 ? "0\u00a0kWh" : v < 0.0001 ? "<0.0001\u00a0kWh" : `about\u00a0${sig(v, 2)}\u00a0kWh`);
+  function co2Text(g) {
+    if (g === 0) return "0\u00a0g\u00a0CO2e";
+    if (g < 0.01) return "<0.01\u00a0g\u00a0CO2e";
+    return Number(g.toPrecision(2)) >= 1000 ? `about\u00a0${sig(g / 1000, 2)}\u00a0kg\u00a0CO2e` : `about\u00a0${sig(g, 2)}\u00a0g\u00a0CO2e`;
+  }
   function share(part, whole) {
     if (whole <= 0) return null;
     const p = (part / whole) * 100;
@@ -574,9 +594,12 @@
     byId("attention").textContent = single ? (flagged ? "Check" : "Clear") : count(flagged);
     byId("attention").classList.toggle("word", Boolean(single));
     byId("attention").classList.toggle("calm", flagged === 0);
+    // Only the causes present are named: runs with evidence gaps and every minute priced are never said
+    // to lack a price.
+    const causes = t.gappy && t.dark ? `${count(t.gappy)} with evidence gaps, ${count(t.dark)} with no price` : t.gappy ? "evidence gaps" : "Saved with no price";
     byId("attention-note").textContent = single
-      ? (flagged ? "evidence gaps, or no runner priced" : t.unpricedRuns ? "timed and matched; some of Saved not priced" : "timed, matched and priced throughout")
-      : flagged ? `of ${plural(t.runs, "run")}: evidence gaps or no price` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
+      ? (flagged ? (t.gappy && t.dark ? "evidence gaps, and no runner priced" : t.gappy ? "evidence gaps" : "no runner priced") : t.unpricedRuns ? "timed and matched; some of Saved not priced" : "timed, matched and priced throughout")
+      : flagged ? `of ${plural(t.runs, "run")}: ${causes}` : t.unpricedRuns ? "no gaps; some of Saved not priced" : "every run in view timed, matched and priced";
     byId("attention-list").replaceChildren(...items.map((item) => el("li", null, item)));
     renderSpark(rows, t);
     let text;
@@ -585,7 +608,13 @@
     else if (!rows.length) text = `No loaded run attempt matches the filters. ${plural(all, "run attempt")} ${all === 1 ? "is" : "are"} loaded.`;
     else if (filtering()) text = `${count(rows.length)} of ${plural(all, "loaded run attempt")} match the filters, started ${span(t.first, t.last)} (UTC).`;
     else text = `${plural(rows.length, "run attempt")} started ${span(t.first, t.last)} (UTC).`;
-    if (rows.length && t.unknown) text += ` ${plural(t.unknown, "skip or omission", "skips or omissions")} without a recorded duration ${t.unknown === 1 ? "is" : "are"} left out.`;
+    // A command without both timings may have run, been skipped, or sat in a job the planner left out.
+    // Only its own time is unknown, so only it is left out.
+    if (rows.length && t.unknown) {
+      text += t.unknown === 1
+        ? " 1 command without both timings is left out of the totals; the rest of its run still counts."
+        : ` ${count(t.unknown)} commands without both timings are left out of the totals; the rest of each run still counts.`;
+    }
     byId("scope").textContent = text;
   }
 
@@ -698,7 +727,7 @@
         { class: t.unpriced ? "flag" : null, title: exact(t.unpriced), data: { metric: "unpriced-ms" } }) : null,
       shadow ? line("Historical shadow estimate", dur(t.projected), `older records only, not added${t.ppriced ? `; ${money(t.pusd)} for ${dur(t.ppriced)} priced, ${dur(t.punpriced)} not` : "; not priced"}`,
         { class: "muted", title: exact(t.projected), data: { metric: "shadow-priced-ms", priced: t.ppriced } }) : null,
-      line("Evidence gaps", count(gaps), gaps ? `${count(t.unknown)} untimed, ${count(t.unverified)} unverified, ${count(t.conflicts)} conflicting; left out` : "every skip and receipt timed and matched",
+      line("Evidence gaps", count(gaps), gaps ? `${plural(t.unknown, "untimed command")}, ${count(t.unverified)} unverified and ${count(t.conflicts)} conflicting receipts; only that work is left out` : "every command and receipt read was timed and matched",
         { class: gaps ? "flag" : null }),
       line("Jobs read in full", `${count(t.tracked)} of ${count(t.jobs)}`, others.length ? `also ${others.slice(0, 2).join(", ")}` : `recorded job time ${dur(t.runner_ms)}`),
       line("Commands", count(t.commands), `${cmdParts.join(", ")}; lookups ${dur(t.lookup_ms)}`),
@@ -849,7 +878,7 @@
             part ? el("span", { class: "share", text: ` ${part}` }) : null,
             el("span", { class: `mini${g.realized ? "" : " zero"}`, "aria-hidden": "true", vars: { "--w": `${max > 0 ? (g.realized / max) * 100 : 0}%`, "--split": `${g.realized > 0 ? (g.planner / g.realized) * 100 : 0}%` } }),
             g.projected ? el("span", { class: "sub shadowed", title: `Historical shadow estimate, ${exact(g.projected)}: not added to Saved.` }, "historical shadow ", el("span", { class: "dur", text: dur(g.projected) })) : null,
-            g.unknown ? el("span", { class: "sub", text: `+ ${count(g.unknown)} untimed` }) : null));
+            g.unknown ? el("span", { class: "sub", title: `Left out of Saved: ${plural(g.unknown, "command")} without both timings. The rest of these runs still counts.`, text: `${count(g.unknown)} untimed, left out` }) : null));
       })));
     const rest = groups.length - shown.length;
     return [table, rest > 0 ? el("p", { class: "more-note", text: `${count(rest)} more in view, with less saved.` }) : null];
@@ -1023,7 +1052,7 @@
     const u = r.run;
     const s = r.savings;
     const ref = u.pr_number !== null ? ` · PR #${u.pr_number}` : r.branch !== null ? ` · ${clip(r.branch)}` : "";
-    const untimed = s.unknown ? `; ${plural(s.unknown, "skip")} untimed` : "";
+    const untimed = s.unknown ? `; ${plural(s.unknown, "command")} without both timings, left out` : "";
     const c = cmpOf(r);
     if (!c) return `${stamp(u.started_at, true)} UTC · run ${u.id}, attempt ${u.attempt}${ref}: an older record with no Full and Stooped timings, left out of the totals.`;
     const priced = pricedOf(r) > 0 ? `, est. ${money(usdOf(r))}` : s.realized_ms ? ", not priced" : "";
@@ -1093,56 +1122,44 @@
     renderRuns(rows);
   }
 
-  // ---------- energy and carbon, from figures the reader enters ----------
-  function reading(id) {
-    const input = byId(id);
-    const error = byId(`${id}-e`);
-    const raw = input.value.trim();
-    let state = "ok";
-    if (raw === "") state = "empty";
-    else if (!NUMBER.test(raw) || !(Number(raw) <= 1e9)) state = "bad";
-    if (state === "bad") input.setAttribute("aria-invalid", "true");
-    else input.removeAttribute("aria-invalid");
-    error.hidden = state !== "bad";
-    return { state, value: state === "ok" ? Number(raw) : null };
-  }
+  // ---------- energy and carbon, from measured Saved and two averages ----------
   // A result line: the figure, then either the formula that made it or why there is none.
   function sumLine(label, result, how, { cls = null, formula = false } = {}) {
     return el("div", { class: cls },
       el("dt", { text: label }),
       el("dd", null, result === null ? null : el("span", { class: "res", text: result }), el("span", { class: result === null ? "none" : formula ? "how formula" : "how", text: how })));
   }
-  function missing(r, what) {
-    return r.state === "bad" ? `Not estimated: the ${what} is not a number of 0 or more.` : `Not estimated: no ${what} entered.`;
-  }
+  const kwhOf = (ms) => ((ms / HOUR_MS) * ENERGY_W) / 1000;
+  // Only measured Saved is figured, so the totals above and these move together with the filters and
+  // every page loaded. Older runs and commands without both timings add nothing, and say so.
   function renderWorth(t) {
     const section = byId("worth");
     section.hidden = Boolean(single) || store.size === 0;
     if (section.hidden) return;
-    const watts = reading("s-watts");
-    const grid = reading("s-grid");
     const sums = byId("sums");
     if (!t.runs) {
       sums.replaceChildren(sumLine("Saved", null, "No run attempts in view, so there is nothing to estimate."));
       return;
     }
-    const h = t.realized / HOUR_MS;
-    const hText = `${hoursOf(t.realized)} h`;
-    const lines = [sumLine("Saved", `${hText}`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view`)];
-    const energy = watts.state === "ok" ? (h * watts.value) / 1000 : null;
-    lines.push(energy !== null
-      ? sumLine("Energy", kwh(energy), `${hText} × ${decimal(watts.value, 4)} W ÷ 1,000`, { formula: true })
-      : sumLine("Energy", null, missing(watts, "power per runner")));
-    if (energy !== null && grid.state === "ok") {
-      lines.push(sumLine("Carbon", grams(energy * grid.value), `${kwh(energy)} × ${decimal(grid.value, 4)} g CO2e/kWh`, { formula: true }));
+    const lines = [];
+    if (t.measured) {
+      const hours = hoursOf(t.realized);
+      const energy = kwhOf(t.realized);
+      const left = [t.left ? plural(t.left, "older run") : null, t.unknown ? plural(t.unknown, "untimed command") : null].filter(Boolean);
+      lines.push(
+        sumLine("Saved", `${hours}\u00a0h`, `${dur(t.realized)} across ${plural(t.measured, "measured run")} in view${left.length ? `; left out: ${left.join(", ")}` : ""}`),
+        sumLine("Energy", kwhText(energy), `${hours} h × ${ENERGY_W} W ÷ 1,000`, { formula: true }),
+        sumLine("Carbon", co2Text(energy * GRID_G), `${sig(energy, 3)} kWh × ${GRID_G} g CO2e/kWh`, { formula: true }));
     } else {
-      lines.push(sumLine("Carbon", null, energy === null ? missing(watts, "power per runner") : missing(grid, "grid intensity")));
+      lines.push(
+        sumLine("Saved", null, "Not measured: no Full and Stooped timings in view"),
+        sumLine("Energy", null, "Not estimated: no measured Saved in view"),
+        sumLine("Carbon", null, "Not estimated: no measured Saved in view"));
     }
-    if (t.projected > 0 && energy !== null) {
-      const hs = t.projected / HOUR_MS;
-      const parts = [kwh((hs * watts.value) / 1000)];
-      if (grid.state === "ok") parts.push(grams(((hs * watts.value) / 1000) * grid.value));
-      lines.push(sumLine("Historical shadow estimate", parts.join(" · "), `The same figures applied to ${hoursOf(t.projected)} h of historical shadow estimate. Not included above.`, { cls: "aside" }));
+    if (t.projected > 0) {
+      const energy = kwhOf(t.projected);
+      lines.push(sumLine("Historical shadow estimate", `${kwhText(energy)} · ${co2Text(energy * GRID_G)}`,
+        `The same averages applied to ${hoursOf(t.projected)} h of historical shadow estimate. Not included above.`, { cls: "aside" }));
     }
     sums.replaceChildren(...lines);
   }
@@ -1164,14 +1181,14 @@
     return [el("span", { class: "lab" }, main), el("span", { class: "sub lab" }, sub)];
   }
   // A cost figure. Dollars when any of Saved has a rate, with a bar of the share priced; "Not priced"
-  // for runners without a rate; "Not measured" for an older record or when the only savings found have
-  // no recorded duration. A zero estimate is never called free.
+  // for runners without a rate; "Not measured" for an older record, or when nothing measured was saved
+  // and some commands lack both timings. A zero estimate is never called free.
   const costOfRun = (r) => ({ usd: usdOf(r), priced: pricedOf(r), realized: savedOf(r), unknown: r.savings.unknown, measured: cmpOf(r) ? 1 : 0 });
   function costFigure({ usd: usdMicros, priced, realized, unknown, measured }) {
     if (!measured) return el("span", { class: "na", title: "No Full and Stooped timings: left out of the totals", text: "Not measured" });
     if (realized === 0) {
       return unknown
-        ? el("span", { class: "na", title: `${plural(unknown, "skip or omission", "skips or omissions")} without a recorded duration: no measured saving to price`, text: "Not measured" })
+        ? el("span", { class: "na", title: `${plural(unknown, "command")} without both timings: no measured saving to price`, text: "Not measured" })
         : el("span", { class: "num soft", title: "Nothing saved", text: money(0) });
     }
     if (priced === 0) return el("span", { class: "na", title: `${exact(realized)} with no published rate`, text: "Not priced" });
@@ -1229,7 +1246,7 @@
         cmpOf(r)
           ? el("span", { class: "num", title: `${exact(s.realized_ms)}: ${dur(s.planner_ms)} in jobs not launched, ${dur(s.post_launch_ms)} in skipped commands`, text: dur(s.realized_ms) })
           : el("span", { class: "na", title: "An older record: its own figure is shown in its details and left out of the totals", text: "Not measured" }),
-        s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "skip or omission", "skips or omissions")} with no recorded duration: their time is unknown and not included.`, text: `+ ${count(s.unknown)} untimed` }) : null),
+        s.unknown ? el("span", { class: "gapnote", title: `${plural(s.unknown, "command")} without both timings: ${s.unknown === 1 ? "its" : "their"} time is unknown and left out of Saved, and the rest of this run still counts.`, text: `${count(s.unknown)} untimed, left out` }) : null),
       shadow ? el("td", { class: "c-shadow" }, el("span", { class: "m-label", text: "Historical shadow " }), el("span", { class: s.projected_ms ? "num" : "num soft", title: exact(s.projected_ms), text: dur(s.projected_ms) })) : null,
       el("td", { class: "c-gaps" }, gapsCell(r)));
   }
@@ -1274,7 +1291,7 @@
   }
   function evidenceFacts(s) {
     return facts("Evidence", [
-      ["Without a recorded duration", count(s.unknown)],
+      ["Commands without both timings", count(s.unknown)],
       ["Unverified planner receipts", count(s.unverified)],
       ["Conflicting receipts", count(s.conflicts)],
     ]);
@@ -1501,7 +1518,6 @@
   byId("f-query").addEventListener("input", (event) => { filter.query = event.target.value.slice(0, 200); changed(); });
   byId("f-gaps").addEventListener("change", (event) => { filter.gaps = event.target.checked; changed(); });
   byId("f-unpriced").addEventListener("change", (event) => { filter.unpriced = event.target.checked; changed(); });
-  for (const id of ["s-watts", "s-grid"]) byId(id).addEventListener("input", () => renderWorth(current.t));
   for (const button of document.querySelectorAll("#runs .sort")) {
     button.addEventListener("click", () => {
       const key = button.dataset.sort;
