@@ -42,6 +42,7 @@ impl Drop for Temp {
 #[derive(Clone)]
 struct Record {
     envelope: wire::Envelope,
+    origin: wire::Origin,
     contested: bool,
 }
 #[derive(Default)]
@@ -55,7 +56,8 @@ struct State {
     corrupt: Option<String>,
     publish_calls: usize,
     candidate_keys: Vec<String>,
-    throttles_after_preflight: usize,
+    blob_reads: Vec<String>,
+    throttle_continuation: usize,
     find_probes: Vec<Vec<wire::Probe>>,
     uses: Vec<wire::Request>,
     rewrite_during_find: Option<(PathBuf, Vec<u8>)>,
@@ -199,10 +201,17 @@ fn error(code: &str) -> wire::Response {
 }
 fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
     let mut state = state.lock().unwrap();
-    if let wire::Request::Candidates { key, .. } = &request {
+    if let wire::Request::Candidates { key, cursor } = &request {
         state.candidate_keys.push(key.clone());
-        if state.candidate_keys.len() > 1 && state.throttles_after_preflight > 0 {
-            state.throttles_after_preflight -= 1;
+        if state.throttle_continuation > 0 {
+            if cursor.is_none() {
+                // An empty first page is legal when its rows have expired.
+                return wire::Response::Candidates {
+                    candidates: Vec::new(),
+                    next_cursor: Some(format!("s-{:064x}", 0)),
+                };
+            }
+            state.throttle_continuation -= 1;
             return wire::Response::Error {
                 code: "rate_limited".into(),
                 message: THROTTLE_DETAIL.into(),
@@ -270,7 +279,7 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                     pass: wire::Pass {
                         signature: record.envelope.signature.clone(),
                         proof_hash: record.envelope.proof_hash.clone(),
-                        origin: origin(),
+                        origin: record.origin.clone(),
                         contested_by: record.contested.then(origin),
                     },
                     pathset: record.envelope.pathset.clone(),
@@ -324,7 +333,7 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 .map(|record| wire::Pass {
                     signature: record.envelope.signature.clone(),
                     proof_hash: record.envelope.proof_hash.clone(),
-                    origin: origin(),
+                    origin: record.origin.clone(),
                     contested_by: record.contested.then(origin),
                 })
                 .collect();
@@ -382,6 +391,9 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
             offset,
             length,
         } => {
+            if offset == 0 {
+                state.blob_reads.push(hash.clone());
+            }
             let Some(blob) = state.blobs.get(&hash) else {
                 return error("missing");
             };
@@ -451,6 +463,7 @@ fn serve(state: &Mutex<State>, request: wire::Request) -> wire::Response {
                 .entry(envelope.signature.clone())
                 .or_insert(Record {
                     envelope,
+                    origin: origin(),
                     contested: false,
                 });
             wire::Response::Queued {
@@ -704,6 +717,54 @@ fn pass_reused_across_workspaces_and_byte_change_runs() {
 }
 
 #[test]
+fn a_cold_lookup_checks_all_pages_but_does_not_fetch_every_recording() {
+    let temp = Temp::new();
+    let relay = Relay::new(temp.0.join("relay.sock"));
+    let producer = workspace(&temp.0, "producer");
+    recorded(&output(&producer, &relay.path, SCRIPT, &[]));
+    let recorded_hash = {
+        let mut state = relay.state.lock().unwrap();
+        let current = state.records.values().next().unwrap().clone();
+        // Older rows sort before the live recording. Their blobs are
+        // unavailable. Reading even one would turn this hit into a miss.
+        for n in 1..=2 * wire::MAX_CANDIDATES_PER_PAGE {
+            let mut old = current.clone();
+            old.origin.run_id = "9".into();
+            old.envelope.signature = format!("s-{n:064x}");
+            old.envelope.proof_hash = format!("{n:064x}");
+            state.records.insert(old.envelope.signature.clone(), old);
+        }
+        state.candidate_keys.clear();
+        current.envelope.proof_hash
+    };
+
+    let consumer = workspace(&temp.0, "consumer");
+    skipped(&output(&consumer, &relay.path, SCRIPT, &[]));
+    {
+        let mut state = relay.state.lock().unwrap();
+        assert_eq!(state.candidate_keys.len(), 3);
+        assert_eq!(state.blob_reads, std::slice::from_ref(&recorded_hash));
+        assert_eq!(state.uses.len(), 1);
+        assert!(!state.find_probes.is_empty());
+        state.blob_reads.clear();
+        state.find_probes.clear();
+        state.candidate_keys.clear();
+    }
+
+    // One verified path list rules out every recording for the old bytes.
+    let changed = workspace(&temp.0, "changed");
+    fs::write(changed.join("input"), b"changed").unwrap();
+    let result = output(&changed, &relay.path, SCRIPT, &[]);
+    recorded(&result);
+    assert!(!stderr(&result).contains("pass store unavailable"));
+    let state = relay.state.lock().unwrap();
+    assert_eq!(state.candidate_keys.len(), 3);
+    assert_eq!(state.blob_reads, [recorded_hash]);
+    assert!(state.find_probes.is_empty());
+    assert_eq!(state.uses.len(), 1);
+}
+
+#[test]
 fn throttled_command_lookup_retries_once_then_runs_if_still_limited() {
     for throttles in [1, 2] {
         let temp = Temp::new();
@@ -714,7 +775,7 @@ fn throttled_command_lookup_retries_once_then_runs_if_still_limited() {
         let key = {
             let mut state = relay.state.lock().unwrap();
             state.candidate_keys.clear();
-            state.throttles_after_preflight = throttles;
+            state.throttle_continuation = throttles;
             state.records.values().next().unwrap().envelope.key.clone()
         };
 
@@ -732,7 +793,7 @@ fn throttled_command_lookup_retries_once_then_runs_if_still_limited() {
                 "{log}"
             );
         }
-        // Preflight, lookup, retry. A third lookup would get the valid pass.
+        // Preflight, continuation, retry. Another retry would get the valid pass.
         let state = relay.state.lock().unwrap();
         assert_eq!(state.candidate_keys.len(), 3, "{log}");
         assert_eq!(state.candidate_keys[1], key);

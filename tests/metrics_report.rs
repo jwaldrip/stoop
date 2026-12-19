@@ -906,6 +906,31 @@ fn report_rejects_bad_arguments() {
     assert!(server.requests().is_empty());
 }
 
+#[test]
+fn off_and_passed_credentials_run_without_ci_timings() {
+    let fixture = Fixture::new();
+    for off in [true, false] {
+        let mut command = fixture.command("http://127.0.0.1:1/v1/reports");
+        command.env("STOOP_REPORT", "end").arg("run");
+        if off {
+            command.env("STOOP_OFF", "1");
+        } else {
+            command
+                .env("STOOP_PASS_ENV", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+                .arg("--allow-id-token");
+        }
+        let output = command
+            .args(["--key", "private", "--", "sh", "-c", "printf ran"])
+            .output()
+            .unwrap();
+        success(&output);
+        assert_eq!(output.stdout, b"ran");
+        let log = stderr(&output);
+        assert!(!log.contains("stoop: ci-time-"), "{log}");
+        assert!(!log.contains("request-secret-token"));
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod traced {
     use super::*;
@@ -993,7 +1018,19 @@ mod traced {
                 .unwrap();
             assert_eq!(output.status.code(), Some(status), "{}", stderr(&output));
             assert_eq!(output.stdout, b"ran");
-            assert!(stderr(&output).contains("pass store unavailable"));
+            let log = stderr(&output);
+            assert!(log.contains("pass store unavailable"));
+            assert!(!log.lines().any(|l| l.starts_with("stoop: run ")), "{log}");
+            assert_eq!(log.matches("stoop: ci-time-v1 ").count(), 1, "{log}");
+            let mut timings = log
+                .lines()
+                .filter_map(|l| l.strip_prefix("stoop: ci-time-v3 "));
+            let pair: Value = serde_json::from_str(timings.next().unwrap()).unwrap();
+            assert!(timings.next().is_none(), "{log}");
+            assert_eq!(pair.as_object().unwrap().len(), 4);
+            assert_eq!(pair["decision"], "run");
+            assert!(pair["full_ms"].is_u64());
+            assert_eq!(pair["full_ms"], pair["work_ms"]);
         }
         success(&fixture.cli(&collector, &["report"]));
         let requests = collector.requests();

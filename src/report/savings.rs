@@ -683,6 +683,25 @@ mod tests {
     }
 
     #[test]
+    fn measured_plain_work_blocks_a_claimed_omission_without_booking_savings() {
+        let mut data = report();
+        data["runs"][0]["jobs"].as_array_mut().unwrap().push(json!({
+            "id":11,"name":"Different job","family":"another","conclusion":"success","coverage":"complete",
+            "commands":[{"key":"cmd-a","decision":"run","reason":"other",
+                "source":"measured","ms":13,"without_ms":13,"with_ms":13}],
+            "totals":{"commands":1,"untraced":1,"command_ms":12,"saved_ms":0}
+        }));
+        let savings = calc(&mut data);
+        assert_eq!(savings["realized_ms"], 0);
+        assert_eq!(savings["unknown"], 0);
+        assert_eq!(savings["conflicts"], 1);
+        assert_eq!(
+            data["runs"][0]["comparison"],
+            json!({"without_ms":13,"with_ms":13,"matched":1,"unmatched":0})
+        );
+    }
+
+    #[test]
     fn comparison_rejects_partial_and_out_of_bounds_pairs() {
         for command in [
             json!({"key":"x","with_ms":1}),

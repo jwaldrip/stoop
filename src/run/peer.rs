@@ -78,10 +78,25 @@ pub(super) mod race {
     use crate::overlay::stop::StopGate;
     use std::os::unix::fs::MetadataExt;
 
+    // Validated candidate pages are in signature order. All four identities
+    // have fixed widths. This digest is a change notification, never a pass.
+    pub(in crate::run) fn snapshot(rows: &[crate::pass::Candidate]) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        for candidate in rows {
+            hash.update(candidate.pass.signature.as_bytes());
+            hash.update(candidate.pass.proof_hash.as_bytes());
+            hash.update(candidate.pathset.id.as_bytes());
+            hash.update(candidate.content.as_bytes());
+            hash.update(&[u8::from(candidate.pass.contested_by.is_some())]);
+        }
+        hash.finalize()
+    }
+
     pub(in crate::run) struct Race {
         pub(in crate::run) gate: Arc<StopGate>,
         client: Option<Client>,
         service: Option<crate::pass::Client>,
+        initial: Option<blake3::Hash>,
         file_commands: crate::gha::file_commands::Snapshot,
     }
 
@@ -114,6 +129,7 @@ pub(super) mod race {
                 gate: StopGate::new(),
                 client,
                 service,
+                initial: RUNTIME.with(|runtime| runtime.borrow_mut().hosted_snapshot.take()),
                 file_commands: crate::gha::file_commands::Snapshot::capture(),
             })
         }
@@ -149,7 +165,7 @@ pub(super) mod race {
                     .map(|m| (m.dev(), m.ino(), m.mtime(), m.mtime_nsec()))
             };
             let mut old = None;
-            let mut hosted = None;
+            let mut hosted = self.initial;
             let mut delay = Duration::from_secs(1);
             let mut more = false;
             let mut retry = false;
@@ -187,29 +203,14 @@ pub(super) mod race {
                 // Candidate metadata is a notification, not a verdict. Keep
                 // the last successful snapshot on errors so a later response
                 // cannot consume a newly published pass without checking it.
-                let changed = self.service.as_ref().is_some_and(|service| {
-                    let Ok(candidates) =
-                        service.watch_candidates(key, Instant::now() + Duration::from_secs(5))
-                    else {
-                        return false;
-                    };
-                    let mut snapshot: Vec<_> = candidates
-                        .into_iter()
-                        .map(|candidate| {
-                            (
-                                candidate.pass.signature,
-                                candidate.pass.proof_hash,
-                                candidate.pathset.id,
-                                candidate.content,
-                                candidate.pass.contested_by.is_some(),
-                            )
-                        })
-                        .collect();
-                    snapshot.sort_unstable();
-                    snapshot.dedup();
-                    let changed = hosted.as_ref() != Some(&snapshot);
-                    hosted = Some(snapshot);
-                    changed
+                let rows = self.service.as_ref().and_then(|service| {
+                    service
+                        .watch_candidates(key, Instant::now() + Duration::from_secs(5))
+                        .ok()
+                });
+                let changed = rows.as_deref().is_some_and(|candidates| {
+                    let latest = snapshot(candidates);
+                    hosted.replace(latest) != Some(latest)
                 });
                 if !pending && !arrived && !changed && old == new {
                     continue;
@@ -242,6 +243,17 @@ pub(super) mod race {
                     salt: cx.salt,
                     remote: None,
                 };
+                // This tick already validated every page. Give the worker
+                // that one snapshot; retries and the final stop check refetch.
+                RUNTIME.with(|runtime| {
+                    runtime.borrow_mut().pass_preflight = rows.map(|candidates| {
+                        let page = crate::pass::CandidatePage {
+                            candidates,
+                            next_cursor: None,
+                        };
+                        (key.to_owned(), Ok(page))
+                    });
+                });
                 let Some(found) = lookup_inner(&check, key, 5, false) else {
                     retry = true;
                     continue;

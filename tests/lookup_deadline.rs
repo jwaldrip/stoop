@@ -239,34 +239,92 @@ fn zero_deadline_allows_a_delayed_lookup_to_skip() {
     );
 }
 
+fn check_deadline_clocks(out: &Output, row: &serde_json::Value) {
+    let log = err(out);
+    assert!(!log.lines().any(|l| l.starts_with("stoop: run ")), "{log}");
+    let mut lines = log.lines().filter(|l| l.starts_with("stoop: ci-time-"));
+    let legacy: serde_json::Value = serde_json::from_str(
+        lines
+            .next()
+            .unwrap()
+            .strip_prefix("stoop: ci-time-v1 ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(legacy["key"], row["key"]);
+    assert_eq!(legacy["ms"], row["command_ms"]);
+    let pair: serde_json::Value = serde_json::from_str(
+        lines
+            .next()
+            .unwrap()
+            .strip_prefix("stoop: ci-time-v3 ")
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pair.as_object().unwrap().len(), 4);
+    assert_eq!(pair["key"], row["key"]);
+    assert_eq!(pair["decision"], "run");
+    assert!(pair["full_ms"].is_u64());
+    assert_eq!(pair["work_ms"], pair["full_ms"]);
+    assert!(lines.next().is_none(), "{log}");
+}
+
 #[test]
 fn timed_out_lookup_records_the_plain_failure_in_the_job_ledger() {
     let work = Work::new("timeout-ledger");
     let probe = "if test -e probe-hang; then exec sleep 60; else printf ok; fi";
-    let invoke = |timeout: Option<&str>| {
+    let invoke = |verb: &str, quiet: bool| {
         let mut command = work.command();
         command
             .env("GITHUB_ACTIONS", "true")
             .env("RUNNER_TEMP", &work.base)
-            .args(["run", "--root", ".", "--key", "deadline"])
-            .args(CONTROL_ENV_OPTIONS)
-            .args([
-                "--ignore", "fail", "--probe", probe, "--", "sh", "-c", SCRIPT,
-            ]);
-        if let Some(timeout) = timeout {
-            command.env("STOOP_LOOKUP_TIMEOUT", timeout);
+            .env("STOOP_REPORT", "end")
+            .env("STOOP_LOOKUP_TIMEOUT", "1s")
+            .args([verb, "--root", ".", "--key", "deadline"])
+            .args(CONTROL_ENV_OPTIONS);
+        if quiet {
+            command.arg("--quiet");
         }
+        command.args([
+            "--ignore", "fail", "--probe", probe, "--", "sh", "-c", SCRIPT,
+        ]);
         bounded_output(command)
     };
-    recorded(&invoke(None));
+    let last_row = || -> serde_json::Value {
+        let ledger = fs::read_to_string(work.base.join("stoop/ledger-v1.jsonl")).unwrap();
+        serde_json::from_str(ledger.lines().last().unwrap()).unwrap()
+    };
+    recorded(&invoke("run", false));
+    let state = work.base.join("stoop/metrics-job-v1.json");
+    let before = fs::read(&state).unwrap();
     fs::write(work.root.join("probe-hang"), b"yes").unwrap();
+
+    let explain = invoke("explain", false);
+    assert_eq!(explain.status.code(), Some(1), "{}", err(&explain));
+    assert!(err(&explain).contains("would run it plainly"));
+    assert!(explain.stdout.is_empty());
+    assert!(!err(&explain).contains("stoop: ci-time-"));
+    let quiet = invoke("run", true);
+    assert_eq!(quiet.stdout, b"ran");
+    assert_eq!(last_row()["reason"], "lookup timed out");
+    assert!(!err(&quiet).contains("stoop: ci-time-"));
+    assert!(!err(&quiet).contains("stoop: lookup for deadline"));
+
+    let success = invoke("run", false);
+    assert!(success.status.success(), "{}", err(&success));
+    assert_eq!(success.stdout, b"ran");
+    let row = last_row();
+    assert_eq!(row["decision"], "untraced");
+    assert_eq!(row["reason"], "lookup timed out");
+    check_deadline_clocks(&success, &row);
+
     fs::write(work.root.join("fail"), b"yes").unwrap();
     let started = Instant::now();
-    let output = invoke(Some("1s"));
+    let output = invoke("run", false);
     timed_out(&output, started.elapsed());
-
-    let ledger = fs::read_to_string(work.base.join("stoop/ledger-v1.jsonl")).unwrap();
-    let row: serde_json::Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+    let row = last_row();
+    check_deadline_clocks(&output, &row);
+    assert_eq!(fs::read(&state).unwrap(), before);
     assert_eq!(row["key"], "deadline");
     assert_eq!(row["decision"], "failed");
     assert_eq!(row["status"], 37);
@@ -294,6 +352,7 @@ fn hung_probe_is_killed_at_lookup_deadline() {
     let start = Instant::now();
     let out = work.invoke(&options, SCRIPT, Some("1s"));
     timed_out(&out, start.elapsed());
+    assert!(!err(&out).contains("stoop: ci-time-"));
     let pid: i32 = fs::read_to_string(work.root.join("probe.pid"))
         .unwrap()
         .trim()

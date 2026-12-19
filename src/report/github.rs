@@ -29,7 +29,8 @@ fn valid_repo(repo: &str) -> bool {
 }
 // Diagnostics can follow the JSON record on the same log line. Reject duplicate fields at
 // every depth rather than silently selecting one of two conflicting counter values.
-fn leading_json(s: &str) -> Option<Value> {
+// The flag distinguishes a complete record from a prefix with trailing text.
+fn leading_json(s: &str) -> Option<(Value, bool)> {
     use serde::Deserialize;
     struct Unique(Value);
     impl<'de> Deserialize<'de> for Unique {
@@ -92,9 +93,9 @@ fn leading_json(s: &str) -> Option<Value> {
             d.deserialize_any(Visitor)
         }
     }
-    Unique::deserialize(&mut serde_json::Deserializer::from_str(s))
-        .ok()
-        .map(|v| v.0)
+    let mut decoder = serde_json::Deserializer::from_str(s);
+    let Unique(value) = Unique::deserialize(&mut decoder).ok()?;
+    Some((value, decoder.end().is_ok()))
 }
 fn valid_sha(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -336,6 +337,76 @@ fn command(k: &str) -> Value {
 }
 const MAX_COMPARISON_MS: u64 = 4_320_000_000_000;
 
+fn deadline_key(rest: &str) -> Option<&str> {
+    let (k, duration) = rest.split_once(" passed STOOP_LOOKUP_TIMEOUT (")?;
+    let seconds = duration.strip_suffix("s); running it plainly")?;
+    // The producer prints a positive integer. Zero disables the deadline.
+    if seconds.starts_with('0') || !seconds.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    seconds.parse::<u64>().ok()?;
+    key(k)
+}
+
+// A plain run has no planner decision marker. Only fill gaps accounted for
+// exactly by untraced executions, never a missing skip, early exit or failure.
+fn untraced_gap(t: &Value, marked: &BTreeMap<String, Value>, replays: usize) -> Option<(u64, u64)> {
+    let counter = |k: &str| t.get(k).and_then(Value::as_u64);
+    let gap = counter("untraced")?;
+    if gap == 0 || counter("commands")?.checked_sub(marked.len() as u64)? != gap {
+        return None;
+    }
+    let mut skips = 0;
+    let mut early = 0;
+    for c in marked.values() {
+        match c["decision"].as_str()? {
+            "skip" => skips += 1,
+            "early" => early += 1,
+            "run" => {}
+            _ => return None,
+        }
+    }
+    // Failed includes would-skip-failed. Do not count the same row twice.
+    let runs = ["ran", "recorded", "unrecorded", "would_skip", "failed"]
+        .iter()
+        .try_fold(0u64, |sum, k| sum.checked_add(counter(k)?))?;
+    let ms = counter("command_ms")?;
+    let saved = counter("saved_ms")?;
+    let exceeds = |k: &str, limit| {
+        t.get(k)
+            .is_some_and(|n| n.as_u64().is_none_or(|n| n > limit))
+    };
+    if runs != marked.len() as u64 - skips - early
+        || counter("skipped")? != skips
+        || exceeds("skipped_shared", skips)
+        || counter("exited_early")? != early
+        || exceeds("would_exit_early", runs)
+        || exceeds("guard_refused_commands", runs)
+        || counter("would_skip_failed")? > counter("failed")?
+        || counter("plain")? != 0
+        || counter("off")? != 0
+        || t["mode"] == "off"
+        || replays as u64 > skips
+        || (skips + early == 0 && saved != 0)
+        || ms > MAX_COMPARISON_MS
+        || counter("lookup_ms").is_none()
+    {
+        return None;
+    }
+    Some((gap, ms))
+}
+
+fn plain_run(k: &str, ms: u64) -> Value {
+    let mut c = command(k);
+    c["decision"] = json!("run");
+    c["reason"] = json!("other");
+    c["ms"] = json!(ms);
+    c["source"] = json!("measured");
+    c["without_ms"] = json!(ms);
+    c["with_ms"] = json!(ms);
+    c
+}
+
 fn clock(s: &str) -> Option<u64> {
     let (minutes, rest) = s.split_once(':')?;
     let (seconds, millis) = rest.split_once('.')?;
@@ -455,6 +526,7 @@ fn plan_entry(v: &Value, repo: &str) -> Option<Value> {
 struct Evidence {
     totals: Option<Value>,
     commands: Vec<Value>,
+    timing_without_totals: bool,
     guards: Map<String, Value>,
     plan: Vec<Value>,
     modes: BTreeSet<bool>,
@@ -474,6 +546,11 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
     let mut old_early = BTreeSet::new();
     let mut saved: BTreeMap<String, Vec<(u64, u64)>> = BTreeMap::new();
     let mut decisions: BTreeMap<String, usize> = BTreeMap::new();
+    let mut marker_lines = 0;
+    let mut deadlines = BTreeSet::new();
+    let mut unkeyed_timeouts = 0;
+    let mut recording_evidence = false;
+    let mut fallback_conflict = false;
     let mut expecting_checkout = false;
     let mut other_checkouts = BTreeSet::new();
     let mut replay_count = 0usize;
@@ -546,8 +623,26 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                     .insert((parts[0].to_string(), parts[1].to_ascii_lowercase()));
             }
         }
+        if let Some(rest) = body.strip_prefix("stoop: lookup for ") {
+            match deadline_key(rest) {
+                Some(k) => fallback_conflict |= !deadlines.insert(k.to_owned()),
+                None => fallback_conflict = true,
+            }
+        } else if body == "stoop: lookup timed out; running without a proof" {
+            unkeyed_timeouts += 1;
+        } else if body.starts_with("stoop: run ") || body.starts_with("stoop: skip ") {
+            marker_lines += 1;
+        } else if body.starts_with("stoop: recorded ") || body.starts_with("stoop: not recorded: ")
+        {
+            recording_evidence = true;
+        } else if body.starts_with("stoop: savings unknown ")
+            || body.starts_with("stoop: lookup timed out")
+        {
+            fallback_conflict = true;
+        }
         if let Some(rest) = body.strip_prefix("stoop: ci-time-v3 ") {
-            if let Some(v) = leading_json(rest) {
+            if let Some((v, complete)) = leading_json(rest) {
+                fallback_conflict |= !complete;
                 if let Some(k) = field(&v, "key").and_then(key) {
                     let decision = field(&v, "decision").unwrap_or("");
                     let full = v.get("full_ms");
@@ -584,9 +679,10 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                 e.malformed = true;
             }
         } else if let Some(rest) = body.strip_prefix("stoop: ci-time-v2 ") {
+            fallback_conflict = true;
             // A draft marker cannot supply work, but it can disqualify a partial
             // execution from being mistaken for a completed legacy run.
-            if let Some(v) = leading_json(rest) {
+            if let Some((v, _)) = leading_json(rest) {
                 if field(&v, "decision") == Some("early") {
                     if let Some(k) = field(&v, "key").and_then(key) {
                         old_early.insert(k.to_owned());
@@ -600,11 +696,12 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                 e.malformed = true;
             }
         } else if let Some(rest) = body.strip_prefix("stoop: ci-time-v1 ") {
-            if let Ok(v) = serde_json::from_str::<Value>(rest) {
+            if let Some((v, true)) = leading_json(rest) {
                 if let (Some(k), Some(ms)) = (
                     field(&v, "key").and_then(key),
                     v.get("ms").and_then(Value::as_u64),
                 ) {
+                    fallback_conflict |= v.as_object().is_none_or(|o| o.len() != 2);
                     times.entry(k.to_string()).or_default().push(ms);
                 } else {
                     e.malformed = true;
@@ -613,7 +710,8 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
                 e.malformed = true;
             }
         } else if let Some(rest) = body.strip_prefix("stoop: totals ") {
-            if let Some(v) = leading_json(rest) {
+            if let Some((v, complete)) = leading_json(rest) {
+                fallback_conflict |= !complete;
                 if v.is_object() && e.totals.is_none() {
                     e.scope = field(&v, "scope").map(str::to_string);
                     e.family = field(&v, "job").and_then(key).map(str::to_string);
@@ -716,6 +814,12 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
             .and_then(key)
         {
             cmds.entry(k.to_string()).or_insert_with(|| command(k))["decision"] = json!("early");
+        } else if body.starts_with("stoop: ci-time-")
+            || body.starts_with("stoop: totals")
+            || body.starts_with("stoop: exited early")
+            || body.starts_with("stoop: shared a pass for ")
+        {
+            fallback_conflict = true;
         }
         if body.starts_with("stoop: replaying the log recorded ") {
             replay_count += 1;
@@ -792,6 +896,71 @@ fn parse_log(bytes: &[u8], repo: &str) -> Evidence {
         if let Some((before, spent)) = pair {
             c["without_ms"] = json!(before);
             c["with_ms"] = json!(spent);
+        }
+    }
+    e.timing_without_totals =
+        e.totals.is_none() && (!deadlines.is_empty() || !pairs.is_empty() || !times.is_empty());
+    // Validate the entire set before inserting anything. Pairing by key alone
+    // would let an unrelated clock fill a missing command's slot.
+    if let Some((gap, command_ms)) = e
+        .totals
+        .as_ref()
+        .filter(|_| {
+            !e.malformed
+                && !fallback_conflict
+                && marker_lines == decisions.len()
+                && decisions.len() == cmds.len()
+                && (!cmds.is_empty()
+                    || (!recording_evidence
+                        && e.families.is_empty()
+                        && e.plan.is_empty()
+                        && e.guards.is_empty()))
+        })
+        .and_then(|t| untraced_gap(t, &cmds, replay_count))
+    {
+        if gap == 1
+            && cmds.is_empty()
+            && pairs.is_empty()
+            && times.is_empty()
+            && saved.is_empty()
+            && deadlines.len() == 1
+            && unkeyed_timeouts == 0
+        {
+            // Older deadlines logged the key but no timing. With exactly one
+            // execution the ledger's command clock belongs to that key alone.
+            let k = deadlines.pop_first().unwrap();
+            let c = plain_run(&k, command_ms);
+            cmds.insert(k, c);
+        } else if (deadlines.len() + unkeyed_timeouts) as u64 <= gap
+            && deadlines
+                .iter()
+                .all(|k| pairs.contains_key(k) && !cmds.contains_key(k))
+            && pairs.keys().filter(|k| !cmds.contains_key(*k)).count() as u64 == gap
+            && pairs.iter().all(|(k, values)| {
+                values.len() == 1
+                    && cmds
+                        .get(k)
+                        .map_or_else(|| values[0].0 == "run", |c| c["decision"] == values[0].0)
+            })
+            && times.iter().all(|(k, values)| {
+                values.len() == 1
+                    && values[0] <= MAX_COMPARISON_MS
+                    && (cmds.contains_key(k) || pairs.contains_key(k))
+            })
+            && saved.iter().all(|(k, values)| {
+                values.len() == 1
+                    && cmds
+                        .get(k)
+                        .is_some_and(|c| c["decision"] == "skip" || c["decision"] == "early")
+            })
+        {
+            // v1 and the aggregate use a separately sampled ledger clock.
+            // Always use the explicit, equal v3 clocks for these runs.
+            for (k, values) in &pairs {
+                if !cmds.contains_key(k) {
+                    cmds.insert(k.clone(), plain_run(k, values[0].2));
+                }
+            }
         }
     }
     if replay_count == 1 {
@@ -1149,7 +1318,7 @@ fn build_job(
             warnings.push("Command evidence is incomplete");
             "partial"
         }
-    } else if !e.commands.is_empty() {
+    } else if !e.commands.is_empty() || e.timing_without_totals {
         warnings.push("Totals unavailable");
         "partial"
     } else {
@@ -1543,6 +1712,207 @@ mod tests {
         assert_eq!(pair("long"), Some((65000, 65000)));
         assert_eq!(pair("unknown"), None);
         assert!(!e.malformed);
+    }
+
+    const DEADLINE: &str =
+        "stoop: lookup for test/abc-1 passed STOOP_LOOKUP_TIMEOUT (30s); running it plainly\n";
+    const V1: &str = "stoop: ci-time-v1 {\"key\":\"test/abc-1\",\"ms\":12}\n";
+    const V3: &str = "stoop: ci-time-v3 {\"key\":\"test/abc-1\",\"decision\":\"run\",\"full_ms\":13,\"work_ms\":13}\n";
+
+    fn untraced_totals(ms: u64) -> Value {
+        json!({"commands":1,"skipped":0,"ran":0,"recorded":0,"unrecorded":0,
+            "failed":0,"exited_early":0,"would_skip":0,"would_skip_failed":0,
+            "untraced":1,"plain":0,"off":0,"command_ms":ms,"saved_ms":0,"lookup_ms":30000})
+    }
+
+    fn fallback_report(log: &str, totals: &Value) -> Value {
+        report_for_log(&format!("{log}stoop: totals {totals}\n"))
+    }
+
+    fn report_for_log(log: &str) -> Value {
+        let (job, _) = build_job(
+            &json!({"id":1,"name":"Test","conclusion":"success"}),
+            Some(parse_log(log.as_bytes(), "example/project")),
+            None,
+            None,
+        );
+        let mut data = json!({"repo":"example/project","runs":[{
+            "jobs":[job], "plan":{"state":"unknown","entries":[]}
+        }]});
+        crate::report::savings::normalize(&mut data).unwrap();
+        data["runs"][0].take()
+    }
+
+    #[test]
+    fn unmarked_run_uses_v3_for_throttles_and_deadlines() {
+        for log in [
+            V3.to_owned(),
+            format!("{V1}{V3}"),
+            format!("{DEADLINE}{V1}{V3}"),
+        ] {
+            let run = fallback_report(&log, &untraced_totals(12));
+            let job = &run["jobs"][0];
+            assert_eq!(job["coverage"], "complete");
+            let c = &job["commands"][0];
+            assert_eq!(c["key"], "test/abc-1");
+            assert_eq!(c["decision"], "run");
+            assert_eq!(c["reason"], "other");
+            assert_eq!(c["ms"], 13);
+            assert_eq!(c["source"], "measured");
+            assert_eq!(
+                run["comparison"],
+                json!({"without_ms":13,"with_ms":13,"matched":1,"unmatched":0})
+            );
+            assert_eq!(run["savings"]["realized_ms"], 0);
+            assert_eq!(run["savings"]["unknown"], 0);
+        }
+    }
+
+    #[test]
+    fn unmarked_run_in_a_mixed_job_does_not_take_the_remainder() {
+        let mut log = format!(
+            "{V1}stoop: skip cached: unchanged (8ms)\n\
+             stoop: ci-time-v3 {{\"key\":\"cached\",\"decision\":\"skip\",\"full_ms\":50,\"work_ms\":0}}\n"
+        );
+        for i in 0..16 {
+            log.push_str(&format!(
+                "stoop: run other-{i}: no pass\n\
+                 stoop: ci-time-v3 {{\"key\":\"other-{i}\",\"decision\":\"run\",\"full_ms\":10,\"work_ms\":10}}\n"
+            ));
+        }
+        log.push_str(V3);
+        let mut totals = untraced_totals(172);
+        totals["commands"] = json!(18);
+        totals["recorded"] = json!(16);
+        totals["skipped"] = json!(1);
+        totals["saved_ms"] = json!(42);
+        let run = fallback_report(&log, &totals);
+        assert_eq!(run["jobs"][0]["coverage"], "complete");
+        assert_eq!(
+            run["comparison"],
+            json!({"without_ms":223,"with_ms":173,"matched":18,"unmatched":0})
+        );
+        assert_eq!(run["savings"]["realized_ms"], 50);
+        assert_eq!(run["savings"]["unknown"], 0);
+    }
+
+    #[test]
+    fn legacy_deadline_uses_only_the_single_measured_command_clock() {
+        for (seconds, ms) in [(1, 0), (30, 412), (300, MAX_COMPARISON_MS)] {
+            let line = DEADLINE.replace("(30s)", &format!("({seconds}s)"));
+            let log = format!("2026-01-01T00:00:00.123Z {line}");
+            let run = fallback_report(&log, &untraced_totals(ms));
+            let job = &run["jobs"][0];
+            assert_eq!(job["coverage"], "complete");
+            let c = &job["commands"][0];
+            assert_eq!(c["key"], "test/abc-1");
+            assert_eq!(c["reason"], "other");
+            assert_eq!(c["ms"], ms);
+            assert_eq!(c["source"], "measured");
+            assert_eq!(
+                run["comparison"],
+                json!({"without_ms":ms,"with_ms":ms,"matched":1,"unmatched":0})
+            );
+            assert_eq!(run["savings"]["unknown"], 0);
+            assert_eq!(run["savings"]["realized_ms"], 0);
+        }
+    }
+
+    #[test]
+    fn missing_or_ambiguous_clocks_leave_untraced_work_unknown() {
+        let totals = untraced_totals(12);
+        for log in [
+            String::new(),
+            V1.into(),
+            "stoop: lookup timed out; running without a proof\n".into(),
+            DEADLINE.replace("(30s)", "(0s)"),
+            DEADLINE.replace("(30s)", "(+1s)"),
+            DEADLINE.replace("(30s)", "(18446744073709551616s)"),
+            DEADLINE.replace("(30s)", "(1m)"),
+            DEADLINE.replace("test/abc-1", "not a key"),
+            DEADLINE.replace("running it plainly", "would run it plainly"),
+            DEADLINE.replace("plainly", "plainly extra"),
+            format!("{DEADLINE}{DEADLINE}"),
+            format!("{DEADLINE}{V1}"),
+            format!("{DEADLINE}{V3}{V3}"),
+            format!("{DEADLINE}{}", V3.replace("test/abc-1", "other")),
+            format!("{DEADLINE}stoop: ci-time-v3 broken\n"),
+            format!("{DEADLINE}stoop: ci-time-v3\n"),
+            format!("{DEADLINE}stoop: recorded 3 inputs for other\n"),
+            format!("{DEADLINE}stoop: totals {totals}\n"),
+            format!("{DEADLINE}stoop: lookup timed out; running without a proof\n"),
+            format!("{V3}{V1}{V1}"),
+            format!("{V3}{}", V3.replace("test/abc-1", "other")),
+            format!("{}{V3}", V3.trim_end()),
+            format!("{V3}stoop: ci-time-v1 [\"test/abc-1\",12]\n"),
+            format!("{V3}{}", V1.replace("test/abc-1", "other")),
+            format!("{V3}stoop: ci-time-v2 {{\"key\":\"test/abc-1\",\"decision\":\"early\"}}\n"),
+            format!(
+                "{V3}stoop: saved 0:00.009 for test/abc-1 (0:00.012 recorded, 0:00.003 spent)\n"
+            ),
+            format!("{V3}stoop: replaying the log recorded yesterday\n"),
+            V3.replace("\"work_ms\":13", "\"work_ms\":12"),
+            V3.replace("13", "4320000000001"),
+            V3.replace("run", "early"),
+            V3.replace("run", "skip")
+                .replace("\"work_ms\":13", "\"work_ms\":0"),
+        ] {
+            let run = fallback_report(&log, &totals);
+            assert_eq!(run["jobs"][0]["coverage"], "partial", "{log}");
+            assert_eq!(run["jobs"][0]["commands"], json!([]), "{log}");
+            assert_eq!(run["comparison"]["unmatched"], 1, "{log}");
+            assert_eq!(run["savings"]["unknown"], 1, "{log}");
+            assert_eq!(run["savings"]["realized_ms"], 0, "{log}");
+        }
+    }
+
+    #[test]
+    fn recovery_requires_one_consistent_ledger_and_no_excess_commands() {
+        for log in [DEADLINE, V3] {
+            let missing = report_for_log(log);
+            assert_eq!(missing["jobs"][0]["commands"], json!([]));
+            assert_eq!(missing["jobs"][0]["coverage"], "partial");
+            assert_eq!(missing["savings"]["unknown"], 1);
+            assert_eq!(missing["comparison"]["matched"], 0);
+            for (field, value) in [
+                ("commands", json!(2)),
+                ("untraced", json!(0)),
+                ("skipped", json!(1)),
+                ("skipped_shared", json!(1)),
+                ("would_exit_early", json!(1)),
+                ("recorded", json!(1)),
+                ("failed", json!(1)),
+                ("would_skip", json!(1)),
+                ("exited_early", json!(1)),
+                ("plain", json!(1)),
+                ("off", json!(1)),
+                ("saved_ms", json!(1)),
+                ("command_ms", json!(MAX_COMPARISON_MS + 1)),
+                ("command_ms", Value::Null),
+            ] {
+                let mut totals = untraced_totals(12);
+                totals[field] = value;
+                let run = fallback_report(log, &totals);
+                assert_eq!(run["jobs"][0]["commands"], json!([]), "{field}: {log}");
+                assert_eq!(run["comparison"]["matched"], 0, "{field}: {log}");
+            }
+            let mut totals = untraced_totals(12);
+            totals["commands"] = json!(2);
+            totals["recorded"] = json!(1);
+            let marked = format!("{log}stoop: run other: no pass\n");
+            let job = &fallback_report(&marked, &untraced_totals(12))["jobs"][0];
+            assert_eq!(job["commands"].as_array().unwrap().len(), 1);
+            assert_eq!(job["commands"][0]["key"], "other");
+            let repeated = format!("{marked}stoop: run other: changed\n");
+            assert_eq!(
+                fallback_report(&repeated, &totals)["comparison"]["matched"],
+                0
+            );
+            let conflict = format!("{log}stoop: skip test/abc-1: unchanged\n");
+            let run = fallback_report(&conflict, &totals);
+            assert_eq!(run["jobs"][0]["commands"][0]["decision"], "skip");
+            assert_eq!(run["comparison"]["matched"], 0);
+        }
     }
 
     #[test]

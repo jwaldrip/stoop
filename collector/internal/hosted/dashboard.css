@@ -317,16 +317,9 @@ button { cursor: pointer; }
 .scroll th:first-child, .scroll td:first-child { text-align: left; }
 .scroll thead th { position: sticky; top: 0; background: var(--sky); font-weight: 600; }
 
-/* What it could be worth. */
+/* Energy and carbon: the two averages, beside what they come to. */
 .worth-grid { display: grid; grid-template-columns: minmax(0, 22rem) minmax(0, 1fr); gap: 1.5rem 3rem; }
-.inputs p { margin: 0 0 1rem; color: var(--soft); }
-.inputs label { display: grid; gap: 0.35rem; margin-top: 0.9rem; font-size: 0.9375rem; font-weight: 500; }
-.inputs input {
-  min-height: 2.6rem; padding: 0.4rem 0.65rem; border: 1px solid var(--rule); border-radius: 2px;
-  background: var(--sheet); font: 1rem var(--mono); font-variant-numeric: tabular-nums;
-}
-.inputs input[aria-invalid="true"] { border-color: var(--fail); }
-.field-error { margin: 0.3rem 0 0; color: var(--fail); font-size: 0.875rem; }
+.assume { margin: 0; color: var(--soft); }
 .sums { margin: 0; border-top: 1px solid var(--line); }
 .sums > div { display: grid; grid-template-columns: minmax(7rem, 11.5rem) minmax(0, 1fr); gap: 0.2rem 1.2rem; padding: 0.8rem 0; border-bottom: 1px solid var(--line); }
 .sums dt { font-weight: 600; }

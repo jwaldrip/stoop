@@ -646,15 +646,12 @@ impl Client {
         })
     }
 
-    #[allow(dead_code)] // Used by the shared-pass consumer in the companion core change.
     pub(crate) fn preflight(
         &self,
         key: &str,
-        deadline: Option<std::time::Instant>,
-    ) -> Result<(), CallError> {
-        CandidateRead::Lookup
-            .page(deadline, |end| self.candidate_page(key, None, end))
-            .map(|_| ())
+        deadline: Option<Instant>,
+    ) -> Result<CandidatePage, CallError> {
+        CandidateRead::Lookup.page(deadline, |end| self.candidate_page(key, None, end))
     }
 
     #[allow(dead_code)] // Used by the shared-pass consumer in the companion core change.
@@ -663,7 +660,16 @@ impl Client {
         key: &str,
         deadline: Option<Instant>,
     ) -> Result<Vec<Candidate>, CallError> {
-        self.scan_candidates(key, deadline, CandidateRead::Lookup)
+        self.candidates_from(key, self.preflight(key, deadline)?, deadline)
+    }
+
+    pub(crate) fn candidates_from(
+        &self,
+        key: &str,
+        first: CandidatePage,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Candidate>, CallError> {
+        self.scan_candidates(key, first, deadline, CandidateRead::Lookup)
     }
 
     // The watcher already polls. A throttle should shed this poll's work.
@@ -673,26 +679,32 @@ impl Client {
         key: &str,
         deadline: Instant,
     ) -> Result<Vec<Candidate>, CallError> {
-        self.scan_candidates(key, Some(deadline), CandidateRead::Watch)
+        let first =
+            CandidateRead::Watch.page(Some(deadline), |end| self.candidate_page(key, None, end))?;
+        self.scan_candidates(key, first, Some(deadline), CandidateRead::Watch)
     }
 
     fn scan_candidates(
         &self,
         key: &str,
+        first: CandidatePage,
         deadline: Option<Instant>,
         read: CandidateRead,
     ) -> Result<Vec<Candidate>, CallError> {
-        let mut cursor: Option<String> = None;
-        let mut all = Vec::new();
-        for _ in 0..MAX_CANDIDATE_PAGES {
-            let page = read.page(deadline, |end| {
-                self.candidate_page(key, cursor.as_deref(), end)
-            })?;
-            all.extend(page.candidates);
-            let Some(next) = page.next_cursor else {
+        // Page one already passed the same cursor and row checks as every
+        // continuation. Count it against the cap, including an empty page.
+        let mut all = first.candidates;
+        let mut cursor = first.next_cursor;
+        for _ in 1..MAX_CANDIDATE_PAGES {
+            let Some(after) = cursor else {
                 return Ok(all);
             };
-            cursor = Some(next);
+            let page = read.page(deadline, |end| self.candidate_page(key, Some(&after), end))?;
+            all.extend(page.candidates);
+            cursor = page.next_cursor;
+        }
+        if cursor.is_none() {
+            return Ok(all);
         }
         Err(CallError {
             code: "too_large".into(),

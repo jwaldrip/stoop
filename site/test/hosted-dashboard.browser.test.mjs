@@ -276,6 +276,15 @@ const TINY = record({
   id: 7000999101, start: T0 + 86400, ref: "branch", event: "push", workflowId: 101, branch: "main", workflow: "CI",
   totals: { tracked: 1, commands: 1, skipped: 1, lookup_ms: 40 }, savings: { post_launch_ms: 300 }, price: { share: 1, rate: 2000 },
 });
+// Runs like those whose commands the reporter could not time: every one measured and every saved minute
+// priced, with commands that ran but carry no timings, in a job that was then partly read.
+const UNTIMED = Array.from({ length: 5 }, (_, i) => record({
+  id: 7000999201 + i, start: T0 + 86400 * (2 + i), ref: "pull_request", event: "pull_request", pr: 900 + i, workflowId: 101,
+  branch: `feature/untimed-${i}`, workflow: "CI",
+  totals: { tracked: 3, partial: 1, commands: 12, skipped: 4, ran: 6, command_ms: 240000, lookup_ms: 900, runner_ms: 3600000 },
+  savings: { post_launch_ms: 180000 + i * 30000, unknown: 1 + (i % 3) },
+  price: { share: 1, rate: 2000 },
+}));
 const FRESH = page([NEWER, ...PAGE1.slice(0, 83)], "c3-fresh");
 const PRIVATE = ALL.slice(118, 121).map((r) => ({ ...r, mode: "private", branch: r.branch === HOSTILE ? "feature/private" : r.branch, workflow: "CI" }));
 // A current history: the shadow setting is gone, so no record in view carries an estimate.
@@ -295,6 +304,7 @@ const FIXTURES = {
   uncompared: page(PAGE1.filter((r) => r.v === 1).slice(0, 8), null),
   tiny: page([TINY], null),
   free: page([{ ...TINY, cost: { ...TINY.cost, usd_micros: 0 } }], null),
+  untimed: page(UNTIMED, null),
 };
 const keyOf = (r) => `${r.run.id}/${r.run.attempt}`;
 // Saved counts only measured records, version 2 with Full and Stooped; older records are left out.
@@ -307,6 +317,24 @@ const sumOf = (rows, key) => compared(rows).reduce((a, r) => a + r.comparison[ke
 const msOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.ms ?? NaN), selector);
 const microsOf = (cdp, selector) => run(cdp, (s) => Number(document.querySelector(s)?.dataset.micros ?? NaN), selector);
 const unique = (rows) => [...new Map(rows.map((r) => [keyOf(r), r])).values()];
+const untimedOf = (rows) => rows.reduce((a, r) => a + r.savings.unknown, 0);
+const projectedOf = (rows) => rows.reduce((a, r) => a + r.savings.projected_ms, 0);
+// Energy and carbon at the page's two averages, figured here from the fixtures: Saved hours × 5.4 W ÷
+// 1,000, then × 460 g CO2e per kWh, to two significant figures after "about". Each figure is held on one
+// line by no-break spaces (NB).
+const NB = "\u00a0";
+const ENERGY_W = 5.4;
+const GRID_G = 460;
+const sig = (v, n) => new Intl.NumberFormat("en-US", { maximumSignificantDigits: n }).format(v);
+const kwhOf = (ms) => ((ms / 3600000) * ENERGY_W) / 1000;
+const kwhText = (v) => (v === 0 ? `0${NB}kWh` : v < 0.0001 ? `<0.0001${NB}kWh` : `about${NB}${sig(v, 2)}${NB}kWh`);
+const co2Text = (g) => (g === 0 ? `0${NB}g${NB}CO2e` : g < 0.01 ? `<0.01${NB}g${NB}CO2e`
+  : Number(g.toPrecision(2)) >= 1000 ? `about${NB}${sig(g / 1000, 2)}${NB}kg${NB}CO2e` : `about${NB}${sig(g, 2)}${NB}g${NB}CO2e`);
+const hoursText = (ms) => (ms > 0 && ms < 36000 ? sig(ms / 3600000, 3) : new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 }).format(ms / 3600000));
+// The energy statement as drawn: each label with its figure (null when there is none) and how it was made.
+const sumsOf = (cdp) => run(cdp, () => Object.fromEntries([...document.querySelectorAll("#sums > div")].map((d) => [
+  d.querySelector("dt").textContent, [d.querySelector(".res")?.textContent ?? null, d.querySelector(".how, .none").textContent],
+])));
 
 // ---------- the browser
 const rendered = goRender(FIXTURES);
@@ -358,6 +386,17 @@ async function shot(cdp, name) {
   if (!dir) return;
   const size = await run(cdp, () => ({ width: document.documentElement.clientWidth, height: document.documentElement.scrollHeight }));
   const { data } = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip: { x: 0, y: 0, width: size.width, height: size.height, scale: 1 } });
+  writeFileSync(join(dir, `${name}.png`), Buffer.from(data, "base64"));
+}
+// One part of the page, cut from the whole document, for a closer look than the full capture gives.
+async function shotOf(cdp, name, selector) {
+  const dir = process.env.STOOP_DASHBOARD_SHOTS;
+  if (!dir) return;
+  const clip = await run(cdp, (s) => {
+    const r = document.querySelector(s).getBoundingClientRect();
+    return { x: Math.max(0, r.left + scrollX), y: Math.max(0, r.top + scrollY), width: Math.ceil(r.width), height: Math.ceil(r.height), scale: 1 };
+  }, selector);
+  const { data } = await cdp.send("Page.captureScreenshot", { format: "png", captureBeyondViewport: true, clip });
   writeFileSync(join(dir, `${name}.png`), Buffer.from(data, "base64"));
 }
 
@@ -459,8 +498,8 @@ test("the history page draws its totals under its own policy, asking for nothing
   assert.equal(await run(cdp, () => document.querySelectorAll("#table-days tbody tr").length), days);
   const scope = await run(cdp, () => document.getElementById("scope").textContent);
   assert.match(scope, /^84 run attempts started from .+ to .+ 2026 \(UTC\)\./);
-  const untimed = PAGE1.reduce((a, r) => a + r.savings.unknown, 0);
-  assert.ok(untimed > 0 && scope.includes(`${untimed} skips or omissions without a recorded duration are left out`), scope);
+  const untimed = untimedOf(PAGE1);
+  assert.ok(untimed > 1 && scope.endsWith(` ${untimed} commands without both timings are left out of the totals; the rest of each run still counts.`), scope);
   // The estimated cost is the sum of the published costs; version 1 records count as not priced.
   assert.ok(PAGE1.some((r) => r.v === 1) && costMicros(PAGE1) > 0);
   assert.equal(await microsOf(cdp, "#cost"), costMicros(PAGE1));
@@ -473,6 +512,9 @@ test("the history page draws its totals under its own policy, asking for nothing
     (r.comparison && r.savings.realized_ms > 0 && r.cost.priced_ms === 0));
   assert.equal(await run(cdp, () => document.getElementById("attention").textContent), String(flagged.length));
   assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list a")].map((a) => a.getAttribute("href"))), ["#ledger?gaps=1", "#ledger?unpriced=1"]);
+  // No run here goes wholly unpriced, so the note names only the gaps; partly priced time is listed apart.
+  assert.equal(PAGE1.filter((r) => r.comparison && r.savings.realized_ms > 0 && r.cost.priced_ms === 0).length, 0);
+  assert.equal(await run(cdp, () => document.getElementById("attention-note").textContent), "of 84 runs: evidence gaps");
   // Without Stoop and with Stoop: the summed pairs of every record that carries them, on one scale.
   assert.ok(compared(PAGE1).length && compared(PAGE1).length < PAGE1.length);
   assert.equal(await msOf(cdp, "#cmp-full"), sumOf(PAGE1, "without_ms"));
@@ -708,6 +750,10 @@ test("older pages load through data.json and each attempt counts once", async ()
   const everything = unique([...PAGE1, ...PAGE2]);
   assert.equal(everything.length, 124);
   assert.equal(await exactOf(cdp, "#saved"), realized(everything));
+  // Energy and carbon follow every page loaded.
+  const s = await sumsOf(cdp);
+  assert.ok(realized(everything) !== realized(PAGE1));
+  assert.deepEqual([s.Energy[0], s.Carbon[0]], [kwhText(kwhOf(realized(everything))), co2Text(kwhOf(realized(everything)) * GRID_G)]);
   assert.equal(await run(cdp, () => document.querySelector("#coverage button")), null, "no more pages to load");
   assert.match(await run(cdp, () => document.getElementById("coverage").textContent), /124 run attempts loaded, newest first\. That is every attempt the report keeps/);
   assert.equal(asked.length, 1);
@@ -829,7 +875,7 @@ test("a run opens with its links, jobs, evidence and command timing", async () =
   assert.equal(detail.links.at(-1)[2], `example-widgets-run-${r.run.id}-attempt-1.json`);
   assert.equal(detail.facts["Read in full"], String(r.totals.tracked));
   assert.equal(detail.facts["Exited early"], String(r.totals.exited_early));
-  assert.equal(detail.facts["Without a recorded duration"], String(r.savings.unknown));
+  assert.equal(detail.facts["Commands without both timings"], String(r.savings.unknown));
   assert.equal(detail.commands, 12);
   // The heaviest command comes first, with its own pair; a command without both timings says so.
   const weight = (c) => Math.max(c.without_ms ?? 0, c.ms ?? 0, c.prior_ms ?? 0);
@@ -858,7 +904,13 @@ test("a run opens with its links, jobs, evidence and command timing", async () =
 test("zero, unknown and unavailable stay distinct in the ledger", async () => {
   const { cdp } = await open(pages.history);
   const cell = (r, c) => run(cdp, (k, col) => document.querySelector(`#rows tr.run[data-key="${k}"] .${col}`).textContent, keyOf(r), c);
-  assert.equal(await cell(ALL[110], "c-saved"), "Saved 0 s+ 2 untimed");
+  const saved = (r) => run(cdp, (k) => {
+    const c = document.querySelector(`#rows tr.run[data-key="${k}"] .c-saved`);
+    return [c.querySelector(".num, .na").textContent, c.querySelector(".gapnote")?.textContent ?? null];
+  }, keyOf(r));
+  // Commands without both timings are left out of Saved on their own: never added to it, never a skip.
+  assert.deepEqual(await saved(ALL[110]), ["0 s", "2 untimed, left out"]);
+  assert.deepEqual(await saved(ALL[105]), ["0 s", null]);
   assert.equal(await cell(ALL[105], "c-saved"), "Saved 0 s");
   // Untimed savings are not measured, not free; a record with no pairs is not paired, not zero.
   assert.equal(await cell(ALL[110], "c-cost"), "Est. cost Not measured");
@@ -874,9 +926,16 @@ test("zero, unknown and unavailable stay distinct in the ledger", async () => {
   assert.match(await cell(ALL[85], "c-source"), /CI$/, "a missing name falls back to the workflow's known name");
   // Unknown time is said to be left out, never counted as zero.
   const why = await run(cdp, () => [...document.querySelectorAll(".tally > div")].find((d) => d.querySelector("dt").textContent === "Evidence gaps").querySelector(".why").textContent);
-  assert.match(why, /^\d+ untimed, \d+ unverified, \d+ conflicting; left out$/);
-  assert.match(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .gapnote`).title, keyOf(ALL[110])), /their time is unknown and not included/);
-  assert.match(await run(cdp, () => document.getElementById("method").textContent), /left out of every total rather than counted as zero/);
+  assert.match(why, /^\d+ untimed commands?, \d+ unverified and \d+ conflicting receipts; only that work is left out$/);
+  assert.equal(await run(cdp, (k) => document.querySelector(`#rows tr.run[data-key="${k}"] .gapnote`).title, keyOf(ALL[110])),
+    "2 commands without both timings: their time is unknown and left out of Saved, and the rest of this run still counts.");
+  const method = await run(cdp, () => document.getElementById("method").textContent);
+  assert.match(method, /left out of every total rather than counted as zero, and only that time: the rest of its job and run still counts/);
+  assert.match(method, /successful command can lack a timing/);
+  assert.match(method, /missing price affects only the cost estimate/);
+  // No sentence or title presumes an untimed command was a skip.
+  const said = await run(cdp, () => `${document.getElementById("main").textContent} ${[...document.querySelectorAll("[title]")].map((n) => n.title).join(" ")}`);
+  assert.doesNotMatch(said, /skips? or omissions?|untimed skips?|skips? untimed/i);
 });
 
 test("the cost needs no input: there is no price field, and runs sort by their estimated cost", async () => {
@@ -911,48 +970,55 @@ test("the cost needs no input: there is no price field, and runs sort by their e
   await clean(cdp, problems, logged, requests);
 });
 
-test("energy and carbon start empty, keep zero apart from missing, and store nothing", async () => {
+test("energy and carbon need no input: measured Saved at two averages, apart from the shadow, storing nothing", async () => {
   const { cdp, problems, logged, requests } = await open(pages.history);
-  const sums = () => run(cdp, () => Object.fromEntries([...document.querySelectorAll("#sums > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector("dd").textContent])));
-  let s = await sums();
-  assert.deepEqual(await run(cdp, () => ["s-watts", "s-grid"].map((id) => document.getElementById(id).value)), ["", ""]);
-  assert.equal(s.Cost, undefined);
-  assert.equal(s.Energy, "Not estimated: no power per runner entered.");
-  assert.equal(s.Carbon, "Not estimated: no power per runner entered.");
+  // Nothing to fill in: the section holds no control at all.
+  assert.equal(await run(cdp, () => document.querySelectorAll("#worth input, #worth select, #worth textarea, #worth button, #s-watts, #s-grid, .field-error").length), 0);
+  // The averages are named beside the figures, and their sources and arithmetic in the notes.
+  const assumptions = await run(cdp, () => document.getElementById("assume").innerText);
+  assert.match(assumptions, /2-vCPU.*half load.*5\.4\sW.*460\sg\sCO2e per kWh/);
+  const method = await run(cdp, () => document.getElementById("method").textContent);
+  for (const part of ["Cloud Carbon Footprint", "1.185", "Ember's 2025", "458.29 g CO2e per kWh", "Our World in Data"]) {
+    assert.ok(method.includes(part), part);
+  }
+  // Every figure is Saved from measured records only: older records and untimed commands add nothing.
   const ms = realized(PAGE1);
-  const h = ms / 3600000;
-  const hours = new Intl.NumberFormat("en-US", { maximumFractionDigits: 4 }).format(h);
-  assert.ok(s.Saved.startsWith(`${hours} h`), s.Saved);
-  await setField(cdp, "#s-watts", "0");
-  s = await sums();
-  assert.ok(s.Energy.startsWith("0 kWh"), s.Energy);
-  assert.equal(s.Carbon, "Not estimated: no grid intensity entered.");
-  await setField(cdp, "#s-grid", "400");
-  s = await sums();
-  assert.ok(s.Carbon.startsWith("0 g CO2e"), s.Carbon);
-  await setField(cdp, "#s-watts", "45");
-  s = await sums();
-  const kwh = (h * 45) / 1000;
-  const grams = kwh * 400;
-  const fmt = (v, d) => new Intl.NumberFormat("en-US", { maximumFractionDigits: d }).format(v);
-  assert.ok(s.Energy.startsWith(`${fmt(kwh, kwh < 1 ? 4 : 2)} kWh${hours} h × 45 W ÷ 1,000`), s.Energy);
-  assert.ok(s.Carbon.startsWith(grams >= 1000 ? `${fmt(grams / 1000, 2)} kg CO2e` : `${fmt(grams, 0)} g CO2e`), s.Carbon);
-  assert.ok("Historical shadow estimate" in s, "an older record's shadow estimate is figured apart, when there is one");
-  await setField(cdp, "#s-watts", "abc");
-  s = await sums();
-  assert.equal(s.Energy, "Not estimated: the power per runner is not a number of 0 or more.");
-  assert.equal(await run(cdp, () => document.getElementById("s-watts").getAttribute("aria-invalid")), "true");
-  assert.equal(await run(cdp, () => document.getElementById("s-watts-e").hidden), false);
-  // Filters carry through to the scenario.
-  await setField(cdp, "#s-watts", "1000");
+  const kwh = kwhOf(ms);
+  let s = await sumsOf(cdp);
+  assert.deepEqual(Object.keys(s), ["Saved", "Energy", "Carbon", "Historical shadow estimate"]);
+  assert.equal(s.Saved[0], `${hoursText(ms)}${NB}h`);
+  assert.match(s.Saved[1], new RegExp(` across ${compared(PAGE1).length} measured runs in view; left out: ${PAGE1.length - compared(PAGE1).length} older runs, ${untimedOf(PAGE1)} untimed commands$`));
+  assert.deepEqual(s.Energy, [kwhText(kwh), `${hoursText(ms)} h × 5.4 W ÷ 1,000`]);
+  assert.deepEqual(s.Carbon, [co2Text(kwh * GRID_G), `${sig(kwh, 3)} kWh × 460 g CO2e/kWh`]);
+  // Rounded, not wrong: the figure drawn is within two significant figures of the arithmetic.
+  const drawn = Number(s.Energy[0].replace(`about${NB}`, "").replace(`${NB}kWh`, ""));
+  assert.ok(kwh > 0.0001 && Math.abs(drawn - kwh) / kwh <= 0.05, `${s.Energy[0]} for ${kwh} kWh`);
+  // The historical shadow estimate is figured the same way and kept apart.
+  const shadowKwh = kwhOf(projectedOf(PAGE1));
+  assert.deepEqual(s["Historical shadow estimate"], [`${kwhText(shadowKwh)} · ${co2Text(shadowKwh * GRID_G)}`,
+    `The same averages applied to ${hoursText(projectedOf(PAGE1))} h of historical shadow estimate. Not included above.`]);
+  // Filters carry through.
   await setField(cdp, "#f-source", "merge_queue");
   const queued = PAGE1.filter((r) => r.run.ref_kind === "merge_queue");
-  s = await sums();
-  const queuedKwh = realized(queued) / 3600000;
-  assert.ok(queued.length > 0 && s.Energy.startsWith(`${fmt(queuedKwh, queuedKwh < 1 ? 4 : 2)} kWh`), s.Energy);
+  s = await sumsOf(cdp);
+  assert.ok(queued.length > 0 && realized(queued) !== ms);
+  assert.deepEqual([s.Energy[0], s.Carbon[0]], [kwhText(kwhOf(realized(queued))), co2Text(kwhOf(realized(queued)) * GRID_G)]);
+  // A measured zero is 0, energy and carbon too, even beside commands without both timings.
+  await setField(cdp, "#f-source", "all");
+  await setField(cdp, "#f-query", ALL[105].run.head_sha.slice(0, 8));
+  s = await sumsOf(cdp);
+  assert.deepEqual([s.Saved, s.Energy, s.Carbon], [[`0${NB}h`, "0 s across 1 measured run in view"], [`0${NB}kWh`, "0 h × 5.4 W ÷ 1,000"], [`0${NB}g${NB}CO2e`, "0 kWh × 460 g CO2e/kWh"]]);
+  await setField(cdp, "#f-query", ALL[110].run.head_sha.slice(0, 8));
+  s = await sumsOf(cdp);
+  assert.deepEqual([s.Saved, s.Energy[0], s.Carbon[0]], [[`0${NB}h`, "0 s across 1 measured run in view; left out: 2 untimed commands"], `0${NB}kWh`, `0${NB}g${NB}CO2e`]);
+  // With no run in view there is nothing to figure.
+  await setField(cdp, "#f-query", "no-such-branch");
+  assert.deepEqual(await sumsOf(cdp), { Saved: [null, "No run attempts in view, so there is nothing to estimate."] });
+  await setField(cdp, "#f-query", "");
   assert.equal(await run(cdp, () => window.localStorage.length + window.sessionStorage.length), 0);
   await clean(cdp, problems, logged, requests);
   await shot(cdp, "history-worth");
+  await shotOf(cdp, "worth-close-desktop", "#worth");
 });
 
 test("a run page is that attempt's own page, one step from every run", async () => {
@@ -1034,8 +1100,6 @@ test("a history with no shadow estimate shows no shadow label, key, column, line
   const { cdp, problems, logged, requests } = await open(pages.current);
   await clean(cdp, problems, logged, requests);
   await press(cdp, "#rows .toggle");
-  await setField(cdp, "#s-watts", "45");
-  await setField(cdp, "#s-grid", "400");
   const seen = await run(cdp, () => ({
     text: document.body.innerText,
     days: document.getElementById("table-days").textContent,
@@ -1068,6 +1132,10 @@ test("older records with no Full and Stooped are left out and say so, never as z
   assert.equal(await run(cdp, () => document.getElementById("cost").textContent), "Not measured");
   assert.equal(await run(cdp, () => document.getElementById("cost-note").textContent), "no Full and Stooped timings in view");
   assert.equal(await run(cdp, () => document.querySelector(".tally [data-metric='left-runs']").textContent), String(rows.length));
+  // With no measured Saved in view, energy and carbon are not estimated, never 0.
+  const s = await sumsOf(cdp);
+  assert.deepEqual([s.Saved, s.Energy, s.Carbon], [[null, "Not measured: no Full and Stooped timings in view"],
+    [null, "Not estimated: no measured Saved in view"], [null, "Not estimated: no measured Saved in view"]]);
   // Each older record keeps its own figure in its details, apart from the totals.
   await press(cdp, "#rows tr.run .toggle");
   assert.match(await run(cdp, () => document.querySelector("tr.detail .old h4").textContent), /^Older measure, not counted$/);
@@ -1080,12 +1148,75 @@ test("a tiny priced estimate never reads as $0.00, and a zero estimate is never 
   assert.equal(TINY.cost.usd_micros, 10);
   assert.equal(await run(tiny.cdp, () => document.getElementById("cost").textContent), "<$0.0001");
   assert.equal(await run(tiny.cdp, () => document.querySelector("#rows tr.run .c-cost .num").textContent), "<$0.0001");
+  // So are its energy and carbon: positive, below the smallest figure shown, and never 0.
+  const s = await sumsOf(tiny.cdp);
+  assert.deepEqual([s.Saved, s.Energy[0], s.Carbon[0]], [[`0.0000833${NB}h`, "300 ms across 1 measured run in view"], `<0.0001${NB}kWh`, `<0.01${NB}g${NB}CO2e`]);
+  assert.equal(s.Energy[1], "0.0000833 h × 5.4 W ÷ 1,000");
   const free = await open(pages.free);
   await clean(free.cdp, free.problems, free.logged, free.requests);
   assert.equal(await run(free.cdp, () => document.getElementById("cost").textContent), "$0.00");
   const note = await run(free.cdp, () => document.getElementById("cost-note").textContent);
   assert.equal(note, "rounds to $0, a free rate or under a millionth");
   assert.doesNotMatch(await run(free.cdp, () => document.getElementById("main").innerText), /free GitHub|nothing saved/i);
+});
+
+test("commands without both timings stay flagged as evidence gaps, never as a price problem or a whole run left out", async () => {
+  const { cdp, problems, logged, requests } = await open(pages.untimed);
+  await clean(cdp, problems, logged, requests);
+  const n = UNTIMED.length;
+  const untimed = untimedOf(UNTIMED);
+  assert.ok(UNTIMED.every((r) => r.comparison && r.cost.unpriced_ms === 0 && r.savings.unknown > 0 && r.totals.partial > 0));
+  // Every run is still flagged, and named only for what is wrong with it.
+  assert.equal(await run(cdp, () => document.getElementById("attention").textContent), String(n));
+  assert.equal(await run(cdp, () => document.getElementById("attention-note").textContent), `of ${n} runs: evidence gaps`);
+  assert.deepEqual(await run(cdp, () => [...document.querySelectorAll("#attention-list li")].map((li) => li.textContent)), [`${n} runs with evidence gaps`]);
+  // Every saved minute has a rate, so nothing above the strip mentions a price, and the statement says so.
+  assert.equal(await run(cdp, () => document.getElementById("cost-note").textContent), "an estimate at published rates, not a bill");
+  assert.doesNotMatch(await run(cdp, () => document.getElementById("top").innerText), /pric/i);
+  const tally = await run(cdp, () => Object.fromEntries([...document.querySelectorAll("#tally > div")].map((d) => [d.querySelector("dt").textContent, d.querySelector(".why").textContent])));
+  assert.equal(tally["Saved, not priced"], "every saved minute has a rate");
+  assert.equal(tally["Evidence gaps"], `${untimed} untimed commands, 0 unverified and 0 conflicting receipts; only that work is left out`);
+  // Commands, not skips, and only their own time is left out.
+  assert.match(await run(cdp, () => document.getElementById("scope").textContent),
+    new RegExp(` ${untimed} commands without both timings are left out of the totals; the rest of each run still counts\\.$`));
+  // Each run keeps its Saved and its price; its untimed commands and its partly read job stay two gaps.
+  for (const r of UNTIMED) {
+    const row = await run(cdp, (k) => {
+      const tr = document.querySelector(`#rows tr.run[data-key="${k}"]`);
+      return { saved: Number(tr.querySelector(".c-saved .num").title.split(" ms")[0].replace(/,/g, "")), note: tr.querySelector(".gapnote").textContent, gaps: tr.querySelector(".c-gaps").textContent, cost: tr.querySelector(".c-cost .num")?.textContent ?? "" };
+    }, keyOf(r));
+    assert.deepEqual([row.saved, row.note, row.gaps], [r.savings.realized_ms, `${r.savings.unknown} untimed, left out`, `${r.savings.unknown} untimed · 1 of ${r.totals.jobs} jobs not fully read`]);
+    assert.match(row.cost, /^\$0\.0[0-9]+$/);
+  }
+  // The evidence filter finds every one of them, and the price filter none.
+  await setField(cdp, "#f-gaps", true);
+  assert.deepEqual((await keysShown(cdp)).sort(), UNTIMED.map(keyOf).sort());
+  await setField(cdp, "#f-gaps", false);
+  await setField(cdp, "#f-unpriced", true);
+  assert.deepEqual(await keysShown(cdp), []);
+  await setField(cdp, "#f-unpriced", false);
+  // 20 minutes of measured Saved: 1/3 h × 5.4 W is 1.8 Wh, and 0.0018 kWh × 460 g per kWh is 0.828 g.
+  assert.deepEqual(await sumsOf(cdp), {
+    Saved: [`0.3333${NB}h`, `20 m across ${n} measured runs in view; left out: ${untimed} untimed commands`],
+    Energy: [`about${NB}0.0018${NB}kWh`, "0.3333 h × 5.4 W ÷ 1,000"],
+    Carbon: [`about${NB}0.83${NB}g${NB}CO2e`, "0.0018 kWh × 460 g CO2e/kWh"],
+  });
+  const said = await run(cdp, () => `${document.getElementById("main").textContent} ${[...document.querySelectorAll("[title]")].map((x) => x.title).join(" ")}`);
+  assert.doesNotMatch(said, /skips? or omissions?|untimed skips?|skips? untimed/i);
+  await run(cdp, () => window.scrollTo(0, 0));
+  await shot(cdp, "untimed-desktop");
+  await shotOf(cdp, "untimed-close-desktop-top", "#top");
+  await shotOf(cdp, "untimed-close-desktop-runs", "#ledger");
+  // On the narrowest screen, with wide fallback faces, the longer notes still fit.
+  const phone = await open(pages.untimed, HISTORY, SMALL);
+  await wideFaces(phone.cdp);
+  const o = await overflow(phone.cdp);
+  assert.ok(o.page <= o.vw, `the page scrolls sideways: ${o.page} > ${o.vw}; ${o.out.join("; ")}`);
+  assert.deepEqual(o.out, [], "elements leave the screen");
+  await clean(phone.cdp, phone.problems, phone.logged, phone.requests);
+  await shotOf(phone.cdp, "untimed-close-small-top", "#top");
+  await shotOf(phone.cdp, "untimed-close-small-runs", "#ledger");
+  await shotOf(phone.cdp, "untimed-close-small-worth", "#worth");
 });
 
 test("an empty history says so and draws nothing else", async () => {
@@ -1139,5 +1270,6 @@ for (const [name, view, dark, wide] of [
     }
     await clean(cdp, problems, logged, requests);
     await shot(cdp, `history-${name}`);
+    await shotOf(cdp, `worth-close-${name}`, "#worth");
   });
 }
