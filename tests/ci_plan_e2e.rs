@@ -1038,8 +1038,13 @@ exec cat "$HOME/$name"
         format!("2026-01-01T00:00:00.000Z {later_receipt}\n"),
     )
     .unwrap();
+    let calls = dir.0.join("gh-calls");
+    fs::write(&calls, "").unwrap();
     let retained = managed_plan("repeated-producer", &restored);
     assert_eq!(retained["skip"], ",test,", "{retained}");
+    assert!(fs::read_to_string(&calls)
+        .unwrap()
+        .contains("/actions/jobs/20/logs"));
     let removed = managed_plan("later-producer-removed", &restored);
     assert_eq!(removed["skip"], ",", "{removed}");
     assert_eq!(
@@ -1073,6 +1078,20 @@ exec cat "$HOME/$name"
     fs::write(dir.0.join("jobs11"), json!({"total_count":1,"jobs":[{"id":21,"run_id":11,"run_attempt":1,"name":"test","status":"completed","conclusion":"success","steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]}]}).to_string()).unwrap();
     fs::write(dir.0.join("log11"), &newer_log).unwrap();
 
+    // The newer local recording has no hosted producer. Managed planning
+    // must run the check, while the local store below can verify both runs.
+    fs::write(&calls, "").unwrap();
+    let unpublished = managed_plan("good", &restored);
+    assert_eq!(unpublished["skip"], ",", "{unpublished}");
+    assert_eq!(
+        unpublished["jobs"][0]["legs"][0]["reason"],
+        "later-outcome-unknown"
+    );
+    let requests = fs::read_to_string(&calls).unwrap();
+    assert!(requests.contains("/actions/jobs/21/logs"));
+    assert!(!requests.contains("/actions/jobs/20/logs"));
+    assert!(!managed_state.lock().unwrap().proof_read);
+
     let selected = plan(&restored, false);
     assert_eq!(selected["skip"], ",test,", "{selected}");
     assert_eq!(
@@ -1085,12 +1104,35 @@ exec cat "$HOME/$name"
         format!("2026-01-01T00:00:00.000Z stoop: run {key}: no pass\n"),
     )
     .unwrap();
+    fs::write(&calls, "").unwrap();
     let unknown = plan(&restored, false);
     assert_eq!(unknown["skip"], ",", "{unknown}");
     assert_eq!(
         unknown["jobs"][0]["legs"][0]["reason"],
         "later-outcome-unknown"
     );
+    assert!(!fs::read_to_string(&calls)
+        .unwrap()
+        .contains("/actions/jobs/20/logs"));
+
+    // Compare the earlier failure before considering a later unknown retry.
+    let signature = managed_state.lock().unwrap().envelopes[key]["signature"].clone();
+    let failure = json!({"key":key,"signature":signature});
+    fs::write(
+        dir.0.join("log11"),
+        format!("2026-01-01T00:00:00.000Z stoop: ci-fail-v1 {failure}\n2026-01-01T00:00:00.001Z stoop: run {key}: no pass\n"),
+    )
+    .unwrap();
+    fs::write(&calls, "").unwrap();
+    let contradicted = managed_plan("good", &restored);
+    assert_eq!(contradicted["skip"], ",", "{contradicted}");
+    assert_eq!(
+        contradicted["jobs"][0]["legs"][0]["reason"],
+        "pass-contradicted"
+    );
+    assert!(fs::read_to_string(&calls)
+        .unwrap()
+        .contains("/actions/jobs/20/logs"));
 
     // The older pass read a tracked file whose content differs in this newer
     // checkout, so a different failure signature cannot veto that pass.
@@ -1218,12 +1260,16 @@ exec cat "$HOME/$name"
         format!("2026-01-01T00:00:00.000Z stoop: run {key}: no pass\n"),
     )
     .unwrap();
+    fs::write(&calls, "").unwrap();
     let veto = plan(&restored_workflow, false);
     assert_eq!(veto["skip"], ",", "{veto}");
     assert_eq!(
         veto["jobs"][0]["legs"][0]["reason"],
         "later-outcome-unknown"
     );
+    assert!(!fs::read_to_string(&calls)
+        .unwrap()
+        .contains("/actions/jobs/20/logs"));
 
     // Once a newer recording proves the leg, an older ambiguity is irrelevant.
     fs::write(dir.0.join("jobs11"), json!({"total_count":2,"jobs":[
@@ -1369,20 +1415,40 @@ jobs:
     let mut expected_uses = Vec::new();
     for (index, leg) in legs.iter().enumerate() {
         let id = leg["leg"]["id"].as_str().unwrap();
-        let recorded = stoop()
+        let recording = || {
+            let mut cmd = stoop();
+            cmd.env("GITHUB_JOB", "test")
+                .env("GITHUB_RUN_ATTEMPT", "1")
+                .env("GITHUB_EVENT_NAME", "merge_group")
+                .env("GITHUB_SHA", &old)
+                .env("GITHUB_WORKFLOW_SHA", &old)
+                .env("STOOP_MATRIX", json!(id).to_string())
+                .env("STOOP_MATRIX_CONTEXT", leg.to_string())
+                .arg("sh")
+                .arg(dir.0.join("script"));
+            cmd
+        };
+        let local = recording()
+            .env("GITHUB_RUN_ID", "11")
+            .env("STOOP_STORE", dir.0.join("unshared"))
+            .output()
+            .unwrap();
+        let local_log = String::from_utf8(local.stderr).unwrap();
+        assert!(local.status.success(), "{local_log}");
+        let receipt = local_log
+            .lines()
+            .find(|line| line.starts_with("stoop: ci-pass-v2 "))
+            .unwrap_or_else(|| panic!("{local_log}"));
+        fs::write(
+            dir.0.join(format!("log{}", 30 + index)),
+            format!("2026-01-01T00:00:00.001Z {receipt}\n"),
+        )
+        .unwrap();
+        let recorded = recording()
             .env("STOOP_PASS_SEALED", "1")
             .env("STOOP_PASS_MODE", "on")
             .env("STOOP_PASS", &managed_socket)
-            .env("GITHUB_JOB", "test")
             .env("GITHUB_RUN_ID", "10")
-            .env("GITHUB_RUN_ATTEMPT", "1")
-            .env("GITHUB_EVENT_NAME", "merge_group")
-            .env("GITHUB_SHA", &old)
-            .env("GITHUB_WORKFLOW_SHA", &old)
-            .env("STOOP_MATRIX", json!(id).to_string())
-            .env("STOOP_MATRIX_CONTEXT", leg.to_string())
-            .arg("sh")
-            .arg(dir.0.join("script"))
             .output()
             .unwrap();
         assert!(
@@ -1420,34 +1486,41 @@ jobs:
     ] {
         fs::write(dir.0.join(name), data.to_string()).unwrap();
     }
-    let write_jobs = |count: usize| {
+    let write_history = |file: &str, run_id: usize, first_job: usize, count: usize| {
         let jobs: Vec<_> = (0..count).map(|i| json!({
-            "id":20+i,"run_id":10,"run_attempt":1,
+            "id":first_job+i,"run_id":run_id,"run_attempt":1,
             "name":format!("Part {}", legs[i]["leg"]["id"].as_str().unwrap()),
             "status":"completed","conclusion":"success",
             "steps":[{"number":3,"name":"Check input","status":"completed","conclusion":"success"}]
         })).collect();
         fs::write(
-            dir.0.join("jobs"),
+            dir.0.join(file),
             json!({"total_count":count,"jobs":jobs}).to_string(),
         )
         .unwrap();
     };
+    let write_jobs = |count| write_history("jobs", 10, 20, count);
     write_jobs(2);
     let gh = dir.0.join("gh");
     fs::write(
         &gh,
         r#"#!/bin/sh
+printf '%s\n' "$6" >> "$HOME/gh-calls"
 case "$6" in
   /rate_limit) printf '{"resources":{"core":{"limit":5000,"remaining":5000}}}\n'; exit 0;;
+  */actions/jobs/30/logs) name=log30;;
+  */actions/jobs/31/logs) name=log31;;
+  */actions/jobs/32/logs) name=log32;;
   */actions/jobs/20/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log20;;
   */actions/jobs/21/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log21;;
   */actions/jobs/22/logs) [ "$7" = --allow-escape-sequences ] || exit 2; name=log22;;
-  */actions/runs/1[01]/attempts/1/jobs\?*) name=jobs;;
+  */actions/runs/11/attempts/1/jobs\?*) if [ -f "$HOME/jobs11" ]; then name=jobs11; else name=jobs; fi;;
+  */actions/runs/10/attempts/1/jobs\?*) name=jobs;;
   */actions/workflows/5/runs\?*) name=runs;;
   */actions/workflows/5) name=workflow;;
   */actions/runs/99) name=current;;
-  */actions/runs/1[01]) name=run;;
+  */actions/runs/11) if [ -f "$HOME/run11" ]; then name=run11; else name=run; fi;;
+  */actions/runs/10) name=run;;
   /repos/example/project) name=repo;;
   *) exit 1;;
 esac
@@ -1576,6 +1649,53 @@ exec cat "$HOME/$name"
         assert!(state.uses.contains(&expected_uses[1]));
         state.uses.clear();
     }
+
+    // Same SHA, but run 11 predates sharing. Only a and b have an older
+    // candidate. Fetch their intervening logs once and no candidate blobs.
+    let mut local_run = run.clone();
+    local_run["id"] = json!(11);
+    fs::write(dir.0.join("run11"), local_run.to_string()).unwrap();
+    write_history("jobs11", 11, 30, 3);
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":2,"workflow_runs":[local_run, run]}).to_string(),
+    )
+    .unwrap();
+    let calls = dir.0.join("gh-calls");
+    fs::write(&calls, "").unwrap();
+    managed_state.lock().unwrap().proof_read = false;
+    let (blocked, emitted) = plan(&legs, false, Some(&managed_socket));
+    assert_eq!(emitted.unwrap()["include"], json!(legs));
+    let decisions = &blocked["jobs"][0]["legs"];
+    for i in [0, 1] {
+        assert_eq!(decisions[i]["reason"], "later-outcome-unknown", "{blocked}");
+    }
+    assert_eq!(
+        decisions[2]["reason"],
+        "no candidate: no hosted pass from a prior run of this job"
+    );
+    let requests = fs::read_to_string(calls).unwrap();
+    let logs: Vec<_> = requests.lines().filter(|s| s.ends_with("/logs")).collect();
+    assert_eq!(
+        logs,
+        [
+            "/repos/example/project/actions/jobs/30/logs",
+            "/repos/example/project/actions/jobs/31/logs"
+        ]
+    );
+    {
+        let state = managed_state.lock().unwrap();
+        assert!(!state.proof_read);
+        assert!(state.uses.is_empty());
+    }
+    fs::remove_file(dir.0.join("run11")).unwrap();
+    fs::remove_file(dir.0.join("jobs11")).unwrap();
+    fs::write(
+        dir.0.join("runs"),
+        json!({"total_count":1,"workflow_runs":[run]}).to_string(),
+    )
+    .unwrap();
+
     fs::write(root.join("unrelated"), "another revision").unwrap();
     git(&["add", "unrelated"]);
     git(&["commit", "-qm", "later"]);

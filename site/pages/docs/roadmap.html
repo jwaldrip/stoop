@@ -16,7 +16,12 @@
   <dd>Scan what a step read for clock, randomness and network calls, and refuse to skip. A static signal can only make stoop run more, never less.</dd>
 </dl>
 
-<h2 id="shipped">Released in 0.21.7</h2>
+<h2 id="shipped">Released in 0.21.8</h2>
+<ul>
+  <li>When a newer job result rules out every older pass, the planner stops fetching logs for that check. It runs the check and saves GitHub requests for the remaining jobs.</li>
+</ul>
+
+<h2 id="release-0-21-7">Released in 0.21.7</h2>
 <ul>
   <li>When the pass service rate limits a lookup, Stoop can <a href="ci.html#service-limits">retry the same page once</a> within the original deadline. A persistent refusal makes the check run.</li>
 </ul>
